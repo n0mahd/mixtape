@@ -10,7 +10,8 @@ publish.workspace = true
 mixtape-core = { path = "../mixtape-core" }
 mixtape-git = { path = "../mixtape-git" }
 mixtape-harness = { path = "../mixtape-harness" }
-mixtape-keystore = { path = "../mixtape-keystore" }
+# Only `Secret<T>` (src/bring_key.rs): no keystore files, so no age for mixtaped.
+mixtape-keystore = { path = "../mixtape-keystore", default-features = false }
 cap-std.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }

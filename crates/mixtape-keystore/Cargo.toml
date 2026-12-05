@@ -6,16 +6,26 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# The keystore's files and backups (src/store.rs). Without it the crate is only
+# `Secret<T>`, for crates that carry a key but never store one (mixtape-fs, mixtaped).
+default = ["store"]
+store = ["dep:age", "dep:mixtape-core", "dep:thiserror"]
+
 [dependencies]
-mixtape-core = { path = "../mixtape-core" }
+mixtape-core = { path = "../mixtape-core", optional = true }
 # Pinned exactly: every stored key and every backup is an age file. X25519 for the hub's
 # own identity, scrypt for passphrase backups; no optional features.
-age = { version = "=0.12.1", default-features = false }
-thiserror.workspace = true
+age = { version = "=0.12.1", default-features = false, optional = true }
+thiserror = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[test]]
+name = "keystore"
+required-features = ["store"]
 
 [lints]
 workspace = true

@@ -8,7 +8,7 @@ use std::path::Path;
 const ALLOWED: &[(&str, usize, &str)] = &[
     // Validating, encrypting and backing up keys inside the keystore itself.
     (
-        "crates/mixtape-keystore/src/lib.rs",
+        "crates/mixtape-keystore/src/store.rs",
         8,
         "validate, encrypt, bundle, passphrase",
     ),

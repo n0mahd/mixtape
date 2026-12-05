@@ -41,6 +41,14 @@ SystemCallArchitectures=native
 # servers alongside the hub.
 MemoryMax=2G
 TasksMax=512
+# Keep the hub's resident memory small: two malloc arenas rather than one per thread,
+# large buffers (tree packs, page renders) mapped and handed back to the kernel as soon as
+# they are freed, and no transparent huge pages (MemoryTHP= needs systemd 260 or later;
+# older ones warn and ignore it). The two variables tune glibc's malloc, so they act on a
+# hub built from source (install.sh); the static musl release build ignores them. Hub-run
+# MCP servers get none of the environment: the gateway clears it before starting one.
+Environment=MALLOC_ARENA_MAX=2 GLIBC_TUNABLES=glibc.malloc.mmap_threshold=2097152:glibc.malloc.trim_threshold=4194304
+MemoryTHP=disable
 
 [Install]
 WantedBy=default.target

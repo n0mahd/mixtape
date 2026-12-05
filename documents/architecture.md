@@ -45,7 +45,7 @@ when this page and the code disagree about which crates exist or which paths it 
 | Instruction files | `crates/mixtape-harness/src/readers.rs`, `crates/mixtape-harness/src/instructions.rs`, `crates/mixtape-web/src/instructions_manage.rs` |
 | Skill updates & Add from GitHub | `crates/mixtape-fs/src/lock.rs`, `crates/mixtape-web/src/updates.rs`, `crates/mixtape-web/src/updates/batch.rs` (Update all & background auto-update), `crates/mixtape-web/src/updates/discover.rs` (Add from GitHub) |
 | Projects and memory on each machine | `crates/mixtape-client/src/project.rs`, `crates/mixtape-client/src/tree.rs` |
-| The MCP gateway and keys | `crates/mixtape-gateway/src/lib.rs` (one request), `crates/mixtape-gateway/src/stdio.rs` and `crates/mixtape-gateway/src/sandbox.rs` (hub-run servers and their walls), `crates/mixtape-web/src/gateway.rs` (signed servers, tokens, pages), `crates/mixtape-web/src/core_mcp/mod.rs` (built-in Mixtape MCP server at `/gateway/mixtape`), `crates/mixtape-keystore/src/lib.rs` |
+| The MCP gateway and keys | `crates/mixtape-gateway/src/lib.rs` (one request), `crates/mixtape-gateway/src/stdio.rs` and `crates/mixtape-gateway/src/sandbox.rs` (hub-run servers and their walls), `crates/mixtape-web/src/gateway.rs` (signed servers, tokens, pages), `crates/mixtape-web/src/core_mcp/mod.rs` (built-in Mixtape MCP server at `/gateway/mixtape`), `crates/mixtape-keystore/src/store.rs` (the key files and backups), `crates/mixtape-keystore/src/secret.rs` |
 | The hub from the terminal (`mixtaped skills …`, CLI tokens) | `crates/mixtape-web/src/admin_api.rs` (`/api/admin/*`: each route calls the same operation as its page), `crates/mixtape-web/src/change.rs` (`Actor`: who a change is from), `crates/mixtape-web/src/tokens.rs` (`CliAuth`), `crates/mixtape-client/src/cli/mod.rs` (the commands), `crates/mixtape-client/src/cli/io.rs` (hub, files, no-echo prompt) |
 | The built-in `mixtape` skill on machines | `crates/mixtape-client/assets/mixtape-skill/SKILL.md`, `crates/mixtape-client/src/builtin.rs` (written read-only, added to the plan unless the owner has one) |
 | Local Mixtape (`mixtaped ui`) | `documents/local-mixtape.md`, `crates/mixtape-client/src/ui/mod.rs` (server), `crates/mixtape-client/src/ui/gate.rs` (who may reach it), `crates/mixtape-client/templates/ui/` |
@@ -80,7 +80,7 @@ Built:
 | `mixtape-client` | `mixtaped`: fetch, verify, plan, apply, report; `mixtaped wake`, which starts a pass when the hub stores a newer update; `mixtaped daemon`, which runs the same passes from one process and remembers checked copies in memory; the `mixtaped machines` workstation commands; and Local Mixtape, the page `mixtaped ui` serves on `127.0.0.1` (axum + askama + htmx, built with the hub's stylesheet, scripts and marks from `crates/mixtape-web/`). |
 | `mixtape-tailscale` | Who a request is from: the login `tailscale serve` sets, believed only on a connection whose user id, as the kernel reports it (`SO_PEERCRED`), is tailscaled's. It doesn't call Tailscale's WhoIs: over a Unix socket the peer's address is only another header. |
 | `mixtape-hub` | The hub binary: configuration, the Unix socket, first run. |
-| `mixtape-keystore` | MCP keys on the hub: one age file per key (X25519, to the hub's own identity), read only into `Secret<T>`; export and restore of an encrypted backup. No serde, no web types. |
+| `mixtape-keystore` | MCP keys on the hub: one age file per key (X25519, to the hub's own identity), read only into `Secret<T>`; export and restore of an encrypted backup. No serde, no web types. The key files are the default `store` feature; `Secret<T>` alone builds without it, which is how `mixtape-fs` takes it, so mixtaped builds no `age`, scrypt or ML-KEM (`cargo tree -i age -p mixtape-client` finds nothing). |
 | `mixtape-gateway` | The MCP gateway: agents speak Streamable HTTP to it with their machine's gateway token; it checks the token and the server's scope and tool allowlist, adds the key from the keystore and forwards (remote servers) or bridges to a stdio child it runs walled off in a bubblewrap sandbox (hub servers). It reads only `method`, the tool name and `tools/list` results, and logs machine, server, tool and verdict, never arguments or results. |
 
 Planned (none of these exists, and nothing below may assume they do):
@@ -342,9 +342,10 @@ Planned: `ScopedPath`.
   "The login header counts only on tailscaled's connections"). Writing: a passkey session
   as well (decision 0016).
 - Strict CSP with no inline script, CSRF tokens (masked afresh in every page),
-  `SameSite=Strict` cookies. Pages and JSON are compressed only for the hub's own pages
-  (`Sec-Fetch-Site`), never where a one-time secret or a stream is (`compress.rs`); built-in
-  files are served from versioned URLs, pre-compressed and cached for good (`assets.rs`).
+  `SameSite=Strict` cookies. Pages and JSON are gzip-compressed only for the hub's own
+  pages (`Sec-Fetch-Site`), never where a one-time secret or a stream is (`compress.rs`);
+  built-in files are served from versioned URLs, pre-compressed (Brotli and gzip) and cached
+  for good (`assets.rs`).
 - Markdown is sanitised; askama auto-escapes everything else.
 - Pairing: the Machines page (or `mixtape-hub pair-code`) issues a one-time code such as
   `K7QF-9XMR2D` and shows `curl <hub>/install | sh -s -- <code>`; the hub takes at most
@@ -437,7 +438,11 @@ binaries with `SHA256SUMS` and, on `v*` tags, GitHub build-provenance attestatio
 workflow action is pinned by commit. CI also runs cargo-deny (`deny.toml`): it fails on a
 known advisory or yanked crate, a licence outside the allowed list, a crate from anywhere
 but crates.io, or a second version of a crate that isn't listed with its reason. Shared
-dependencies are declared once, in the workspace `Cargo.toml`. `deploy/get.sh` and
+dependencies are declared once, in the workspace `Cargo.toml`, which also sets the release
+profile: fat LTO, one codegen unit, `opt-level = "s"` and stripped symbols, with every hot
+crate (the core and its scanner, signature checks, hashing, TLS through `aws-lc-rs`,
+JSON, compression) kept at `opt-level = 3`, and `panic = "unwind"` left as it is, since
+saves roll back and the hub's workers survive a panic by unwinding. `deploy/get.sh` and
 `deploy/install.sh` check `SHA256SUMS` from the same release before installing anything
 (catching corrupted or mismatched files; the trust root is the release and
 `deploy/get.sh` on `main`).

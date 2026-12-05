@@ -116,6 +116,14 @@ browser aborts (and the journey fails on) anything but GET. Pass the hub's addre
 `MIXTAPE_VERIFY_LIVE` (never in the repo); without it the journey skips. Its screenshots hold
 the owner's real data, so they stay in `target/verify/` and are never committed or shared.
 
+Also check the live hub's memory on its own machine, after the change is deployed and the
+hub has served a few pages: `systemctl --user show mixtape-hub -p MemoryCurrent -p
+MemoryPeak` for the unit (hub-run MCP servers included), and `ps -o rss= -p "$(systemctl
+--user show -p MainPID --value mixtape-hub)"` for the hub alone, in KiB. Report both with
+the run; a resident size well above the last report's is a finding, as is a unit missing
+`MALLOC_ARENA_MAX`, `GLIBC_TUNABLES` or `MemoryTHP=disable` (`systemctl --user cat
+mixtape-hub`).
+
 ## VMs
 
 The main suite's machines are fake homes on this machine, with `systemctl` and `loginctl`
@@ -160,7 +168,12 @@ aborted run, stop leftover hubs with `kill $(cat target/verify/<run>/worlds/*/hu
 The VM level's `fleet` fixture powers off every VM it started; after an aborted run, stop
 leftovers with `kill $(cat target/verify/<run>/worlds/*/vms/*/qemu.pid)`. Delete the baked
 images and key with `e2e/vm/bake.sh --clean` (or `rm -rf ~/.cache/mixtape-vm`). Every file in `target/verify/<run>/` stays as
-evidence. Delete old runs by hand (`rm -rf target/verify/2026-*`) when the disk needs it.
+evidence until the next run. Keep only the last two runs: after the report is written and
+leftovers are stopped, delete older ones, newest kept by time, never by name pattern alone:
+`ls -1dt target/verify/2*/ | tail -n +3 | xargs -r rm -rf`. A world's repos, machines and VM
+overlays (`worlds/`) are the bulk of a run; once the report is read, delete the previous
+run's `worlds/` too (`rm -rf target/verify/<previous run>/worlds`), keeping its report,
+screenshots and video.
 
 ## Maintain
 

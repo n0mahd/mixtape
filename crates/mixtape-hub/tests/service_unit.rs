@@ -51,6 +51,24 @@ fn the_hub_unit_keeps_its_hardening() {
     assert!(unit.contains_key("MemoryMax") && unit.contains_key("TasksMax"));
 }
 
+/// The hub stays small in memory: few malloc arenas, freed memory returned to the kernel,
+/// no huge pages (decision "Release profile, RSS limits, dependency diet, and gzip-only
+/// dynamic compression"). None of these needs a mount namespace, so bubblewrap still works.
+#[test]
+fn the_hub_unit_keeps_its_memory_small() {
+    let unit = service();
+    let env = unit.get("Environment").map_or("", String::as_str);
+    let vars: Vec<&str> = env.split_whitespace().collect();
+    assert!(vars.contains(&"MALLOC_ARENA_MAX=2"), "{env}");
+    assert!(
+        vars.contains(
+            &"GLIBC_TUNABLES=glibc.malloc.mmap_threshold=2097152:glibc.malloc.trim_threshold=4194304"
+        ),
+        "{env}"
+    );
+    assert_eq!(unit.get("MemoryTHP").map(String::as_str), Some("disable"));
+}
+
 /// Each of these breaks the bubblewrap sandbox that hub-run MCP servers need, so the hub
 /// would refuse to start any. In a user service, anything needing a mount namespace maps
 /// only the hub's user, so `/usr/bin/bwrap` looks owned by nobody to the gateway's
