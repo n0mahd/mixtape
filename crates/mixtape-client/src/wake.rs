@@ -7,8 +7,11 @@
 //! higher than the update this login last applied, it starts one ordinary pass through a
 //! fixed command that takes nothing from the network: `systemctl --user start --no-block
 //! mixtaped.service`, `launchctl kickstart` of mixtaped's launchd agent, or this program's
-//! own `run`. The pass fetches, verifies and applies as always. The listener reads
-//! `client.toml` and `state.json` and writes nothing: no harness file, no manifest, no state.
+//! own `run`. When `mixtaped daemon` runs for this login, it pokes the daemon's socket
+//! instead (a connection that carries nothing, [`crate::daemon::poke`]), and falls back to
+//! the command when nothing listens there. The pass fetches, verifies and applies as
+//! always. The listener reads `client.toml` and `state.json` and writes nothing: no harness
+//! file, no manifest, no state.
 //!
 //! A hub that floods numbers can start a pass at most once every [`COOLDOWN`]; the same
 //! update starts at most [`TRIES_PER_UPDATE`] passes (one may land while a timer's pass
@@ -257,11 +260,12 @@ pub trait Start {
     fn start(&mut self) -> Result<(), String>;
 }
 
-/// Starts passes with a [`Trigger`].
+/// Starts passes with a [`Trigger`], or by poking `mixtaped daemon` when one listens.
 #[derive(Debug)]
 pub struct Runner {
     trigger: Trigger,
     running: Arc<AtomicBool>,
+    daemon: Option<PathBuf>,
 }
 
 impl Runner {
@@ -270,8 +274,39 @@ impl Runner {
         Self {
             trigger,
             running: Arc::new(AtomicBool::new(false)),
+            daemon: None,
         }
     }
+
+    /// Pokes the daemon's socket at `socket` first, when one listens there.
+    #[must_use]
+    pub fn poking(mut self, socket: PathBuf) -> Self {
+        self.daemon = Some(socket);
+        self
+    }
+}
+
+/// How a pass was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Started {
+    /// `mixtaped daemon` was poked; it runs the pass.
+    Poked,
+    /// The fixed command ran.
+    Command,
+}
+
+/// Pokes the daemon at `socket` when one listens there, else runs `command`.
+///
+/// # Errors
+/// Nothing listens and `command` failed.
+pub fn poke_or(
+    socket: Option<&std::path::Path>,
+    command: impl FnOnce() -> Result<(), String>,
+) -> Result<Started, String> {
+    if socket.is_some_and(|s| crate::daemon::poke(s).is_ok()) {
+        return Ok(Started::Poked);
+    }
+    command().map(|()| Started::Command)
 }
 
 fn ran(cmd: &mut Command) -> Result<(), String> {
@@ -305,6 +340,13 @@ impl Start for Runner {
     }
 
     fn start(&mut self) -> Result<(), String> {
+        let socket = self.daemon.clone();
+        poke_or(socket.as_deref(), || self.command()).map(|_| ())
+    }
+}
+
+impl Runner {
+    fn command(&mut self) -> Result<(), String> {
         match self.trigger {
             Trigger::Systemd => ran(Command::new("systemctl").args([
                 "--user",
@@ -458,7 +500,10 @@ pub fn run(paths: &Paths, trigger: Trigger) -> Result<ExitCode, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let mut starter = Runner::new(trigger);
+    let mut starter = Runner::new(trigger).poking(crate::daemon::socket_path(
+        paths,
+        crate::daemon::runtime_dir().as_deref(),
+    ));
     let mut waker = Waker::default();
     let mut backoff = Backoff::default();
     // The last problem said, so an outage is said once; and whether "Listening" was.
@@ -670,6 +715,36 @@ mod tests {
         assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
         b.reset();
         assert_eq!(b.wait().as_secs(), 1);
+    }
+
+    #[test]
+    fn a_listening_daemon_is_poked_and_without_one_the_command_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("run").join(crate::daemon::SOCKET);
+        let mut ran = 0;
+        // No daemon: the command, as before.
+        assert_eq!(
+            poke_or(Some(&socket), || {
+                ran += 1;
+                Ok(())
+            }),
+            Ok(Started::Command)
+        );
+        assert_eq!(poke_or(None, || Err("no".into())), Err("no".to_owned()));
+        // A daemon listening: poked, and nothing else runs.
+        let listener = crate::daemon::listen(&socket).unwrap();
+        assert_eq!(
+            poke_or(Some(&socket), || {
+                ran += 1;
+                Ok(())
+            }),
+            Ok(Started::Poked)
+        );
+        assert_eq!(ran, 1);
+        listener.accept().unwrap();
+        // It stopped: back to the command.
+        drop(listener);
+        assert_eq!(poke_or(Some(&socket), || Ok(())), Ok(Started::Command));
     }
 
     #[test]

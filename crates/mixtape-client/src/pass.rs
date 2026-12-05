@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use mixtape_core::distribution::{
     ContactError, KeptCopy, MAX_KEPT_EDITS, PROTOCOL_VERSION, ProblemKind, Report, ReportedProblem,
 };
-use mixtape_core::release::{Manifest, SignedRelease, SourceId};
+use mixtape_core::release::{Manifest, ProjectRef, SignedRelease, SourceId};
 use mixtape_verify::{ApplicableRelease, TrustLevel};
 
 use crate::clock::Clock;
@@ -16,6 +16,7 @@ use crate::config::{Config, HOW_TO_PAIR, Paths, State};
 use crate::keep::Keeper;
 use crate::plan::Action;
 use crate::sources::Copies;
+use crate::warm::Warm;
 use crate::{checkout, desired, display, plan, project, release, report, sources};
 
 /// What asking the hub for its latest release gave.
@@ -55,9 +56,21 @@ pub struct Pass {
     /// The network library's own words for why the hub couldn't be reached, which can
     /// differ from run to run: `mixtaped run` logs them only when the problems change.
     pub detail: Option<String>,
+    /// The project checkouts this pass planned with, and the projects it looked for: what
+    /// sending Claude Code's notes back needs, found once ([`Pass::checkouts_for`]).
+    pub checkouts: Option<(Vec<ProjectRef>, Vec<checkout::Checkout>)>,
 }
 
 impl Pass {
+    /// The checkouts this pass found, when it looked for exactly `projects`.
+    #[must_use]
+    pub fn checkouts_for(&self, projects: &[ProjectRef]) -> Option<&[checkout::Checkout]> {
+        self.checkouts
+            .as_ref()
+            .filter(|(looked_for, _)| looked_for.as_slice() == projects)
+            .map(|(_, found)| found.as_slice())
+    }
+
     /// Adds a problem found after the pass (by the binary) to what it says and reports.
     pub fn add_problem(&mut self, kind: ProblemKind, text: String) {
         self.problems.push(text.clone());
@@ -146,6 +159,32 @@ pub fn run_with(
     dry_run: bool,
     clock: Clock,
 ) -> Pass {
+    run_warm(
+        paths,
+        config,
+        state,
+        fetched,
+        hub,
+        (dry_run, clock),
+        &mut Warm::cold(),
+    )
+}
+
+/// [`run_with`], remembering between passes in `warm` (`mixtaped daemon`): a copy that
+/// hasn't changed in any way since it was last checked in full, for the update already
+/// applied, is used without running git, and outside skill folders that haven't changed
+/// aren't read again ([`Warm`]). Everything else is as [`run_with`]: the plan is made
+/// afresh every pass.
+#[must_use]
+pub fn run_warm(
+    paths: &Paths,
+    config: &Config,
+    state: &State,
+    fetched: Fetched,
+    hub: &dyn sources::Hub,
+    (dry_run, clock): (bool, Clock),
+    warm: &mut Warm,
+) -> Pass {
     let now = clock.now;
     let mut out = Outcome::default();
     let mut failed = false;
@@ -154,7 +193,7 @@ pub fn run_with(
     let keeper = Keeper::new(&paths.replaced, &paths.home, now);
 
     let Ok(mut lock) = begin(paths, &keeper, &mut out) else {
-        return busy(paths, config, state, now, &keeper, out);
+        return busy(paths, config, state, (now, &keeper, warm), out);
     };
 
     match fetched {
@@ -205,7 +244,7 @@ pub fn run_with(
                             lock = Some(l);
                             not_busy(paths);
                         }
-                        Ok(None) => return busy(paths, config, state, now, &keeper, out),
+                        Ok(None) => return busy(paths, config, state, (now, &keeper, warm), out),
                         Err(e) => {
                             out.problems.push(format!("refused update {n}: {e}"));
                             return finish(
@@ -213,7 +252,7 @@ pub fn run_with(
                                 config,
                                 state.clone(),
                                 (true, None, now),
-                                &keeper,
+                                (&keeper, warm),
                                 out,
                             );
                         }
@@ -226,7 +265,7 @@ pub fn run_with(
                     &mut next,
                     checked,
                     hub,
-                    (dry_run, &keeper),
+                    (dry_run, &keeper, &mut *warm),
                     &mut out,
                 );
                 if !ok {
@@ -242,7 +281,7 @@ pub fn run_with(
         config,
         next,
         (failed, changed_for, now),
-        &keeper,
+        (&keeper, warm),
         out,
     );
     // Held to the end of the pass.
@@ -305,10 +344,13 @@ fn run_checked(
     next: &mut State,
     checked: release::Checked,
     hub: &dyn sources::Hub,
-    (dry_run, keeper): (bool, &Keeper),
+    (dry_run, keeper, warm): (bool, &Keeper, &mut Warm),
     out: &mut Outcome,
 ) -> (bool, Option<u64>) {
     let n = checked.release.number();
+    // This very update was applied here before: checked, scope and all, when it was.
+    let applied_before = !checked.newer
+        && state.last_digest.as_deref() == Some(checked.release.digest_hex().as_str());
     if checked.newer
         && matches!(checked.release.trust_level(), TrustLevel::Delegated { .. })
         && let Err(reason) = crate::scope::check_manifest(checked.release.manifest(), state)
@@ -324,7 +366,14 @@ fn run_checked(
         out.lines.extend(notes);
         copies
     } else {
-        sources::sync(&checked.release, &paths.sources, hub, keeper)
+        sources::sync_with(
+            &checked.release,
+            &paths.sources,
+            hub,
+            keeper,
+            warm,
+            applied_before,
+        )
     };
     out.lines.extend(copies.notes.iter().cloned());
     let edits = kept_edits(paths, &copies.kept, out);
@@ -402,8 +451,7 @@ fn busy(
     paths: &Paths,
     config: &Config,
     state: &State,
-    now: u64,
-    keeper: &Keeper,
+    (now, keeper, warm): (u64, &Keeper, &mut Warm),
     mut out: Outcome,
 ) -> Pass {
     out.lines.push(
@@ -434,7 +482,7 @@ fn busy(
         config,
         state.clone(),
         (false, None, now),
-        keeper,
+        (keeper, warm),
         out,
     )
 }
@@ -461,10 +509,10 @@ fn finish(
     config: &Config,
     next: State,
     (failed, changed, now): (bool, Option<u64>, u64),
-    keeper: &Keeper,
+    (keeper, warm): (&Keeper, &mut Warm),
     mut out: Outcome,
 ) -> Pass {
-    let report = make_report(paths, config, (&next, now), keeper, &mut out);
+    let report = make_report(paths, config, (&next, now), (keeper, warm), &mut out);
     Pass {
         lines: out.lines,
         problems: out.problems,
@@ -475,6 +523,7 @@ fn finish(
         state: next,
         report,
         detail: out.detail,
+        checkouts: out.checkouts,
     }
 }
 
@@ -518,7 +567,7 @@ fn make_report(
     paths: &Paths,
     config: &Config,
     (state, now): (&State, u64),
-    keeper: &Keeper,
+    (keeper, warm): (&Keeper, &mut Warm),
     out: &mut Outcome,
 ) -> Report {
     let problems: Vec<String> = out.problems.iter().chain(&out.standing).cloned().collect();
@@ -545,7 +594,7 @@ fn make_report(
         client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         last_hub_ok_at: state.last_hub_ok_at,
         last_contact_error: state.last_contact_error,
-        outside: report::outside(&paths.home, &managed),
+        outside: report::outside_with(&paths.home, &managed, warm),
         kept: std::mem::take(&mut out.kept)
             .into_iter()
             .take(MAX_KEPT_EDITS)
@@ -577,6 +626,8 @@ struct Outcome {
     kinds: Vec<(String, ProblemKind)>,
     /// See [`Pass::detail`].
     detail: Option<String>,
+    /// See [`Pass::checkouts`].
+    checkouts: Option<(Vec<ProjectRef>, Vec<checkout::Checkout>)>,
 }
 
 impl Outcome {
@@ -689,6 +740,7 @@ fn apply_release(
     let mut roots = vec![paths.sources.clone(), paths.builtin_skills.clone()];
     roots.extend(config.adopt_roots(&paths.home));
     let machine = machine(paths, config, manifest, &mut out.lines);
+    out.checkouts = Some((manifest.projects.clone(), machine.checkouts.clone()));
     let plan = plan::plan_machine(&paths.home, &desired, &roots, &machine);
     out.lines.extend(plan.notes.iter().cloned());
     out.problems.extend(plan.conflicts.iter().cloned());

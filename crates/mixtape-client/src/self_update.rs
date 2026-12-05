@@ -291,7 +291,7 @@ pub fn update(req: &Request, source: &dyn Source) -> Outcome {
     let Some(running) = installed(layout) else {
         return Outcome::Idle;
     };
-    let Ok(running_sha) = sha256_file(&running) else {
+    let Ok(running_sha) = running_sha256(&running) else {
         return Outcome::Idle;
     };
     let expected = req.expected.sha256.as_str();
@@ -447,6 +447,73 @@ fn installed(layout: &Layout) -> Option<PathBuf> {
     let target = fs::canonicalize(&layout.bin_link).ok()?;
     let versions = fs::canonicalize(layout.versions()).ok()?;
     (meta.is_symlink() && target.starts_with(versions) && target.is_file()).then_some(target)
+}
+
+/// What tells one file from another without reading it: device, inode, size, and the
+/// modification and change times to the nanosecond. A file's bytes can't change without
+/// its change time moving, and nothing but the kernel sets that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    /// The stamp of the file at `path`, links followed (the running build is reached
+    /// through `current`).
+    ///
+    /// # Errors
+    /// It can't be read.
+    pub fn of(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = fs::metadata(path)?;
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+
+    /// Whether the file changed within the last two seconds of `now` (Unix seconds), when
+    /// a change made in the same clock tick could leave its stamp as it was.
+    fn recent(&self, now: i64) -> bool {
+        self.mtime.0 >= now - 2 || self.ctime.0 >= now - 2
+    }
+}
+
+/// The running build's SHA-256, remembered in memory for as long as its file keeps the
+/// same [`FileStamp`]: an idle pass of `mixtaped daemon` reads the build once, not every
+/// minute (on a Raspberry Pi that is most of an idle pass). A file changed in the last
+/// two seconds is read again every time. Nothing is written anywhere.
+///
+/// # Errors
+/// The file can't be read.
+pub fn running_sha256(path: &Path) -> io::Result<String> {
+    static SEEN: std::sync::Mutex<Option<(PathBuf, FileStamp, String)>> =
+        std::sync::Mutex::new(None);
+    let stamp = FileStamp::of(path)?;
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((p, s, sha)) = seen.as_ref()
+        && p == path
+        && *s == stamp
+    {
+        return Ok(sha.clone());
+    }
+    let sha = sha256_file(path)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    // Kept only when the file is the same after reading it, and not too new to trust.
+    *seen = (FileStamp::of(path).ok() == Some(stamp) && !stamp.recent(now))
+        .then(|| (path.to_path_buf(), stamp, sha.clone()));
+    Ok(sha)
 }
 
 /// SHA-256 of a file, lowercase hex.
@@ -752,5 +819,43 @@ mod tests {
             .said(),
             None
         );
+    }
+
+    #[test]
+    fn the_running_builds_digest_follows_its_bytes_whatever_was_remembered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("mixtaped");
+        fs::write(&bin, b"one").unwrap();
+        let one = running_sha256(&bin).unwrap();
+        assert_eq!(one, sha256_file(&bin).unwrap());
+        assert_eq!(running_sha256(&bin).unwrap(), one);
+        // Rewritten in place, then swapped for another file: read afresh each time.
+        fs::write(&bin, b"two").unwrap();
+        let two = running_sha256(&bin).unwrap();
+        assert_ne!(two, one);
+        assert_eq!(two, sha256_file(&bin).unwrap());
+        let other = tmp.path().join("other");
+        fs::write(&other, b"three").unwrap();
+        fs::rename(&other, &bin).unwrap();
+        assert_eq!(running_sha256(&bin).unwrap(), sha256_file(&bin).unwrap());
+        // An old build (this test's own binary) is remembered and still answers right.
+        let exe = std::env::current_exe().unwrap();
+        let exe_sha = sha256_file(&exe).unwrap();
+        assert_eq!(running_sha256(&exe).unwrap(), exe_sha);
+        assert_eq!(running_sha256(&exe).unwrap(), exe_sha);
+    }
+
+    #[test]
+    fn a_file_changed_in_the_last_two_seconds_is_never_trusted_by_its_stamp() {
+        let stamp = FileStamp {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime: (100, 0),
+            ctime: (100, 5),
+        };
+        assert!(stamp.recent(101));
+        assert!(stamp.recent(102));
+        assert!(!stamp.recent(103));
     }
 }

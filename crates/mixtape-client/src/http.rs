@@ -20,11 +20,21 @@ fn builder() -> ClientBuilder {
         .default_headers(headers)
 }
 
+/// The one client this process asks the hub's JSON API through (`/api/release`,
+/// `/api/report`, `/api/proposals` and the rest), so a pass, and every tick of
+/// `mixtaped daemon`, reuses its connections instead of opening and securing a new one
+/// per request. Tree packs and builds keep their own clients: those never follow a
+/// redirect and have longer timeouts.
 fn client() -> Result<Client, String> {
-    builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())
+    static SHARED: std::sync::OnceLock<Result<Client, String>> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
 }
 
 /// What kind of failure a request that got no answer met, read from the error and the
@@ -258,6 +268,19 @@ impl std::fmt::Debug for HubTrees {
 
 impl crate::sources::Hub for HubTrees {
     fn tree(&self, key: &str, commit: &str) -> Result<Box<dyn std::io::Read>, String> {
+        self.tree_having(key, commit, None)
+    }
+
+    /// With `have`, the hub may send only what that tree lacks (a hub that doesn't know
+    /// `?have=` ignores it and sends the whole tree, as before). Whatever comes is checked
+    /// against the pinned tree all the same; the caller asks again without `have` if it
+    /// can't be.
+    fn tree_having(
+        &self,
+        key: &str,
+        commit: &str,
+        have: Option<&str>,
+    ) -> Result<Box<dyn std::io::Read>, String> {
         use mixtape_core::release::SourceId;
         if !matches!(
             SourceId::from_key(key),
@@ -276,8 +299,11 @@ impl crate::sources::Hub for HubTrees {
             .timeout(Duration::from_mins(10))
             .build()
             .map_err(|e| e.to_string())?;
+        let have = have
+            .filter(|h| mixtape_git::check_oid(h).is_ok())
+            .map_or_else(String::new, |h| format!("?have={h}"));
         let resp = client
-            .get(format!("{}/api/source/{key}/{commit}", self.hub))
+            .get(format!("{}/api/source/{key}/{commit}{have}", self.hub))
             .bearer_auth(&self.token)
             .send()
             .map_err(|e| e.to_string())?;
@@ -522,8 +548,12 @@ pub fn admin_remove_machine(
 pub enum ProposalError {
     /// The hub refused it for good (a rule it breaks, or this login is unpaired), in words.
     Refused(String),
-    /// The hub couldn't be reached or is busy; try again later.
+    /// The hub couldn't be reached; try again later. Every other proposal would meet the
+    /// same, so a flush stops here.
     Later(String),
+    /// The hub answered but couldn't take this one now (a server error, too many
+    /// requests); try it again later, and the others meanwhile.
+    Busy(String),
 }
 
 /// Sends one proposal (Local Mixtape). The hub keeps it aside until the owner decides.
@@ -546,11 +576,11 @@ pub fn send_proposal(
     if status.is_success() {
         return resp
             .json()
-            .map_err(|e| ProposalError::Later(format!("the hub's answer isn't valid: {e}")));
+            .map_err(|e| ProposalError::Busy(format!("the hub's answer isn't valid: {e}")));
     }
     let why = refused(resp);
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-        Err(ProposalError::Later(why))
+        Err(ProposalError::Busy(why))
     } else {
         Err(ProposalError::Refused(why))
     }

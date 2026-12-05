@@ -18,6 +18,7 @@ pub mod checkout;
 pub mod cli;
 pub mod clock;
 pub mod config;
+pub mod daemon;
 pub mod defs;
 pub mod desired;
 mod fsx;
@@ -43,6 +44,7 @@ pub mod ssh;
 pub mod tree;
 pub mod ui;
 pub mod wake;
+pub mod warm;
 
 use std::path::Path;
 

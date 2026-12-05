@@ -1,0 +1,39 @@
+# mixtaped daemon: the same passes as mixtaped.service, from one long-lived process that
+# keeps, in memory only, what makes an idle pass cheap. It runs a pass at once, every
+# minute, and the moment mixtaped-wake.service pokes it over
+# $XDG_RUNTIME_DIR/mixtape/apply.sock (0600; a poke carries nothing). An idle pass still
+# writes nothing. When a pass swaps in a new mixtaped build it stops, and Restart= starts
+# the new build.
+#
+# Opt in, in place of mixtaped.timer (the install script doesn't do this):
+#   cp mixtaped-daemon.service ~/.config/systemd/user/
+#   ~/.local/bin/mixtaped sandbox-paths >> ~/.config/systemd/user/mixtaped-daemon.service
+#   systemctl --user daemon-reload
+#   systemctl --user disable --now mixtaped.timer
+#   systemctl --user enable --now mixtaped-daemon.service
+# Back to the timer: the same in reverse. mixtaped-wake.service needs no change: it starts
+# mixtaped.service as before whenever nothing listens on the socket.
+#
+# The sandbox is mixtaped.service's, plus its own runtime folder for the socket. Keep
+# [Service] the last section: `mixtaped sandbox-paths` lines are appended to the end.
+[Unit]
+Description=Mixtape client: apply signed updates from one long-lived process
+
+[Install]
+WantedBy=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mixtaped daemon
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+RuntimeDirectory=mixtape
+RuntimeDirectoryMode=0700
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+ProtectKernelTunables=yes
+SystemCallArchitectures=native

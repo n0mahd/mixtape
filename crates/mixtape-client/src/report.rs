@@ -171,6 +171,19 @@ pub const MAX_OUTSIDE: usize = 300;
 /// links. Hidden entries are skipped; links are read, never followed to write anything.
 #[must_use]
 pub fn outside(home: &Path, managed: &[std::path::PathBuf]) -> Vec<OutsideSkill> {
+    outside_with(home, managed, &mut crate::warm::Warm::cold())
+}
+
+/// [`outside`], taking each folder's digest from `warm` while nothing in the folder has
+/// changed since it was read ([`crate::warm::Warm`]), so `mixtaped daemon` reads a big
+/// folder of the owner's own skills once rather than every minute.
+#[must_use]
+pub fn outside_with(
+    home: &Path,
+    managed: &[std::path::PathBuf],
+    warm: &mut crate::warm::Warm,
+) -> Vec<OutsideSkill> {
+    let mut seen = Vec::new();
     let managed: Vec<std::path::PathBuf> = managed
         .iter()
         .filter_map(|r| fs::canonicalize(r).ok())
@@ -217,23 +230,30 @@ pub fn outside(home: &Path, managed: &[std::path::PathBuf]) -> Vec<OutsideSkill>
                         digest: None,
                     },
                     Ok(resolved) if managed.iter().any(|r| resolved.starts_with(r)) => continue,
-                    Ok(resolved) => OutsideSkill {
-                        name,
-                        path: shown,
-                        kind: OutsideKind::Link,
-                        target,
-                        digest: mixtape_fs::library::read_tree(&resolved)
-                            .ok()
-                            .and_then(|t| t.exact_digest()),
-                    },
+                    Ok(resolved) => {
+                        seen.push(resolved.clone());
+                        OutsideSkill {
+                            name,
+                            path: shown,
+                            kind: OutsideKind::Link,
+                            target,
+                            digest: warm.outside_digest(&resolved, || {
+                                mixtape_fs::library::read_tree(&resolved)
+                                    .ok()
+                                    .and_then(|t| t.exact_digest())
+                            }),
+                        }
+                    }
                 }
             } else if meta.is_dir() {
+                seen.push(path.clone());
                 OutsideSkill {
                     name,
                     path: shown,
                     kind: OutsideKind::Folder,
                     target: None,
-                    digest: crate::tree::exact(&path).map(|(_, d)| d),
+                    digest: warm
+                        .outside_digest(&path, || crate::tree::exact(&path).map(|(_, d)| d)),
                 }
             } else {
                 continue;
@@ -241,5 +261,6 @@ pub fn outside(home: &Path, managed: &[std::path::PathBuf]) -> Vec<OutsideSkill>
             out.push(item);
         }
     }
+    warm.keep_outside(&seen);
     out
 }

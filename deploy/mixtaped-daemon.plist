@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- mixtaped daemon on macOS: one long-lived process for this login that runs a pass at
+     once, every minute, and when mixtaped-wake.plist's listener pokes it over
+     ~/.local/state/mixtape-client/run/apply.sock (0600; a poke carries nothing). It takes
+     the place of mixtaped.plist's every-minute run (the install script doesn't set it up):
+     fill in __HOME__, save it as ~/Library/LaunchAgents/mixtaped-daemon.plist, then
+       launchctl bootout gui/$(id -u)/dev.mixtapeai.mixtaped
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/mixtaped-daemon.plist
+     When a pass swaps in a new mixtaped build it stops, and KeepAlive starts the new one. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.mixtapeai.mixtaped-daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/mixtaped</string>
+    <string>daemon</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/mixtaped.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/mixtaped.log</string>
+</dict>
+</plist>

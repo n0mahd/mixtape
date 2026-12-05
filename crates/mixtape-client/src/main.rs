@@ -1,18 +1,20 @@
 //! mixtaped: keeps one login's harnesses in step with the owner's signed releases.
 //!
-//! Runs as the login (a systemd user timer, or a launchd agent on macOS), never as root,
+//! Runs as the login (a systemd user timer, or a launchd agent on macOS; or, opted into,
+//! one long-lived `mixtaped daemon` service), never as root,
 //! and never runs anything it receives. What it prints calls releases "updates" and
 //! harnesses "agents", as the hub's pages do.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mixtape_client::clock::{self, Clock};
 use mixtape_client::config::{self as client_config, CliConfig, Config, Paths, State};
 use mixtape_client::pass::{self, Fetched};
 use mixtape_client::wake::Trigger;
-use mixtape_client::{http, release, self_update, ssh};
+use mixtape_client::warm::Warm;
+use mixtape_client::{daemon, http, outbox, release, self_update, ssh};
 use mixtape_core::distribution::{PairRequest, ProblemKind};
 use mixtape_core::release::OwnerKey;
 
@@ -29,6 +31,10 @@ usage:
                                                   what changed in two or three lines. When the
                                                   update names a newer mixtaped build your
                                                   passkey signed, it swaps that in first
+  mixtaped daemon                                   run passes from one long-lived process: at
+                                                  once, every minute, and when `mixtaped wake`
+                                                  pokes it; remembers in memory what makes an
+                                                  idle pass cheap (deploy/mixtaped-daemon.service)
   mixtaped wake [--trigger=systemd|launchd|exec]    listen to the hub and start a pass as soon
                                                   as it has a newer update (the timer stays
                                                   the fallback); --trigger says how a pass is
@@ -83,6 +89,7 @@ fn main() -> ExitCode {
             // The first run of a build that just replaced the one running it (self_update).
             ["run", "--after-self-update"] => after_self_update(&paths, Mode::Full),
             ["run", "--summary", "--after-self-update"] => after_self_update(&paths, Mode::Summary),
+            ["daemon"] => run_daemon(&paths),
             ["wake"] => mixtape_client::wake::run(&paths, Trigger::detect()),
             ["wake", flag] => match flag.strip_prefix("--trigger=").and_then(Trigger::parse) {
                 Some(t) => mixtape_client::wake::run(&paths, t),
@@ -172,14 +179,22 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Whether the clock's synchronization is never asked about.
+fn skip_clock_check() -> bool {
+    std::env::var_os("MIXTAPE_SKIP_CLOCK_SYNC_CHECK").is_some()
+}
+
 /// The wall clock, asking whether it is synchronized before a delegated update is taken
-/// (`mixtape_client::clock`). `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` (any value) skips asking, for
-/// a machine that keeps time some way the kernel doesn't report.
+/// (`mixtape_client::clock`), from memory when a fresh answer is there.
+/// `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` (any value) skips asking, for a machine that keeps time
+/// some way the kernel doesn't report.
 fn clock() -> Clock {
     let mut clock = Clock::system();
-    if std::env::var_os("MIXTAPE_SKIP_CLOCK_SYNC_CHECK").is_some() {
-        clock.synchronized = clock::unknown;
-    }
+    clock.synchronized = if skip_clock_check() {
+        clock::unknown
+    } else {
+        clock::cached
+    };
     clock
 }
 
@@ -285,11 +300,50 @@ fn trees(config: &Config) -> http::HubTrees {
 }
 
 fn fetch(config: &Config, state: &State) -> (Fetched, http::Answer) {
-    http::Answer::fetched(http::release(
+    let fetched = http::Answer::fetched(http::release(
         &config.hub,
         &config.token,
         state.last_applied,
-    ))
+    ));
+    // A new delegated update will want the clock's answer: ask while the update and the
+    // build it names are checked.
+    if let Fetched::Release(signed) = &fetched.0
+        && signed.delegated.is_some()
+        && state.last_applied.is_none_or(|a| signed.number > a)
+        && !skip_clock_check()
+    {
+        clock::start_asking();
+    }
+    fetched
+}
+
+/// What a run keeps from one pass to the next: nothing for a one-shot `mixtaped run`;
+/// for `mixtaped daemon`, what makes its idle passes cheap, in memory only.
+struct Session {
+    warm: Warm,
+    /// Proposals the hub couldn't take, waiting their turn.
+    backoff: outbox::Backoff,
+    /// The last pass couldn't reach the hub.
+    unreachable: bool,
+}
+
+impl Session {
+    fn one_shot() -> Self {
+        Self {
+            warm: Warm::cold(),
+            backoff: outbox::Backoff::default(),
+            unreachable: false,
+        }
+    }
+}
+
+/// How a run ended.
+#[derive(Clone, Copy)]
+enum Ran {
+    /// A pass ran here, with this code.
+    Pass(ExitCode),
+    /// The signed mixtaped build was swapped in and ran the pass itself.
+    SelfUpdated,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -306,6 +360,75 @@ enum Mode {
 /// pass's problems); only a build that can't run a pass at all is rolled back.
 fn after_self_update(paths: &Paths, mode: Mode) -> Result<ExitCode, String> {
     run(paths, mode, true).map(|_| ExitCode::SUCCESS)
+}
+
+fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, String> {
+    run_in(paths, mode, after_self_update, &mut Session::one_shot()).map(|ran| match ran {
+        Ran::Pass(code) => code,
+        Ran::SelfUpdated => ExitCode::SUCCESS,
+    })
+}
+
+/// `mixtaped daemon` (`mixtape_client::daemon`): a pass at once, every minute and when
+/// poked, each one the same as `mixtaped run`'s. Stops (for the service manager to start
+/// it again) once a new mixtaped build is in place, whoever swapped it in.
+fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
+    let socket = daemon::socket_path(paths, daemon::runtime_dir().as_deref());
+    let listener = match daemon::listen(&socket) {
+        Ok(l) => Some(l),
+        Err(e) if e.contains("another mixtaped daemon") => return Err(e),
+        Err(e) => {
+            eprintln!("problem: {e}; passes still run every minute");
+            None
+        }
+    };
+    if !skip_clock_check() {
+        clock::keep_fresh(Duration::from_mins(1));
+    }
+    let layout = self_update::Layout::new(&paths.home);
+    let build = || std::fs::canonicalize(&layout.bin_link).ok();
+    let started_as = build();
+    println!(
+        "mixtaped {} runs passes every minute{}.",
+        env!("CARGO_PKG_VERSION"),
+        if listener.is_some() {
+            format!(" and when poked at {}", socket.display())
+        } else {
+            String::new()
+        }
+    );
+    let mut session = Session {
+        warm: Warm::daemon(),
+        ..Session::one_shot()
+    };
+    // A run that can't start (not paired yet) is said once, not every minute.
+    let mut said: Option<String> = None;
+    let code = daemon::serve(listener, daemon::Timing::default(), |_why| {
+        // Another run swapped in a new build: stop, so the service starts that one.
+        if build() != started_as {
+            println!("A new mixtaped build is in place; stopping so it starts instead.");
+            return daemon::After::Exit(0);
+        }
+        match run_in(paths, Mode::Full, false, &mut session) {
+            Ok(Ran::SelfUpdated) => {
+                println!("A new mixtaped build is in place; stopping so it starts instead.");
+                daemon::After::Exit(0)
+            }
+            Ok(Ran::Pass(_)) => {
+                said = None;
+                daemon::After::Continue
+            }
+            Err(e) => {
+                if said.as_deref() != Some(e.as_str()) {
+                    eprintln!("mixtaped: {e}");
+                    said = Some(e);
+                }
+                daemon::After::Continue
+            }
+        }
+    });
+    let _ = std::fs::remove_file(&socket);
+    Ok(code)
 }
 
 /// Brings this machine's mixtaped to the build the owner signed for it, before the pass
@@ -333,7 +456,12 @@ fn self_update(
     )
 }
 
-fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, String> {
+fn run_in(
+    paths: &Paths,
+    mode: Mode,
+    after_self_update: bool,
+    session: &mut Session,
+) -> Result<Ran, String> {
     let dry_run = mode == Mode::DryRun;
     let config = Config::load(&paths.config)?;
     let mut state = State::load(&paths.state)?;
@@ -343,6 +471,13 @@ fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, S
     loop {
         let (fetched, answer) = fetch(&config, &state);
         let reachable = !matches!(fetched, Fetched::Unreachable(_) | Fetched::Unpaired);
+        if first {
+            // Back after an outage: every waiting proposal is tried again.
+            if reachable && session.unreachable {
+                session.backoff.hub_back();
+            }
+            session.unreachable = !reachable;
+        }
         if first
             && !dry_run
             && !after_self_update
@@ -350,7 +485,7 @@ fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, S
         {
             match self_update(paths, &config, &state, signed, mode) {
                 // The new build ran this pass and sent its report.
-                self_update::Outcome::Updated => return Ok(ExitCode::SUCCESS),
+                self_update::Outcome::Updated => return Ok(Ran::SelfUpdated),
                 self_update::Outcome::Problem(p) => swap_problem = Some(p),
                 self_update::Outcome::Idle => {}
             }
@@ -358,14 +493,14 @@ fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, S
         if first && !dry_run && reachable {
             gateway = gateway_token(paths, &config, answer.gateway.as_deref());
         }
-        let mut pass = pass::run_with(
+        let mut pass = pass::run_warm(
             paths,
             &config,
             &state,
             fetched,
             &trees(&config),
-            dry_run,
-            clock(),
+            (dry_run, clock()),
+            &mut session.warm,
         );
         // A swap that failed or stands refused is a fault on this machine.
         if let Some(p) = &swap_problem {
@@ -418,14 +553,18 @@ fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, S
             state = pass.state;
             continue;
         }
-        if !dry_run && reachable && report(paths, &config, &pass) && !pass.failed {
+        if !dry_run
+            && reachable
+            && report(paths, &config, &pass, &mut session.backoff)
+            && !pass.failed
+        {
             reported(paths, &mut pass.state)?;
         }
-        return Ok(if pass.failed {
+        return Ok(Ran::Pass(if pass.failed {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS
-        });
+        }));
     }
 }
 
@@ -470,7 +609,12 @@ fn reported(paths: &Paths, state: &mut State) -> Result<(), String> {
 /// Sends the pass's report, then the proposals waiting in the outbox: those made in Local
 /// Mixtape while the hub couldn't be reached, and Claude Code's notes this machine holds
 /// that Mixtape doesn't yet (`memory_return`, queued here once per note and content).
-fn report(paths: &Paths, config: &Config, pass: &pass::Pass) -> bool {
+fn report(
+    paths: &Paths,
+    config: &Config,
+    pass: &pass::Pass,
+    backoff: &mut outbox::Backoff,
+) -> bool {
     let sent = match http::report(&config.hub, &config.token, &pass.report) {
         Ok(()) => true,
         Err(e) => {
@@ -478,11 +622,17 @@ fn report(paths: &Paths, config: &Config, pass: &pass::Pass) -> bool {
             false
         }
     };
-    let returned = mixtape_client::memory_return::queue_new(paths, config, &pass.state, now());
+    let returned = mixtape_client::memory_return::queue_new_with(
+        paths,
+        config,
+        &pass.state,
+        now(),
+        pass.checkouts_for(&pass.state.last_projects),
+    );
     for line in &returned.held {
         eprintln!("problem: {line}");
     }
-    let flushed = mixtape_client::outbox::flush(&paths.outbox, config);
+    let flushed = outbox::flush_with(&paths.outbox, config, backoff, Instant::now());
     for s in &flushed.sent {
         println!("Sent the proposal {} {} to the hub.", s.kind.word(), s.name);
     }
@@ -553,13 +703,15 @@ fn status(paths: &Paths) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The systemd user unit the install script writes, when there is one.
-fn installed_unit(paths: &Paths) -> PathBuf {
+/// The systemd user unit that runs passes: the install script's, and the daemon's for a
+/// login that opted into it.
+fn installed_unit(paths: &Paths, name: &str) -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| paths.home.join(".config"))
-        .join("systemd/user/mixtaped.service")
+        .join("systemd/user")
+        .join(name)
 }
 
 /// What `mixtaped status` says about folders outside the home that the installed service
@@ -568,24 +720,29 @@ fn sandbox_notes(paths: &Paths, config: &Config) -> Vec<String> {
     if !cfg!(target_os = "linux") {
         return Vec::new();
     }
-    let Ok(unit) = std::fs::read_to_string(installed_unit(paths)) else {
-        return Vec::new();
-    };
-    let named: Vec<&str> = unit.lines().map(str::trim).collect();
-    config
-        .outside_home_writes(&paths.home)
-        .into_iter()
-        .filter_map(|folder| match folder {
-            Ok(dir) if named.contains(&client_config::unit_line(&dir).as_str()) => None,
-            Ok(dir) => Some(format!(
-                "{dir} is outside your home, and the mixtaped service can't write there (ProtectSystem=strict). Run the hub's install command again, or add `{}` under [Service] in ~/.config/systemd/user/mixtaped.service and run `systemctl --user daemon-reload`.",
-                client_config::unit_line(&dir)
-            )),
-            Err(why) => Some(format!(
-                "{why}, so the mixtaped service can't be let write there; move that folder somewhere plainer or into your home."
-            )),
-        })
-        .collect()
+    let mut notes = Vec::new();
+    for name in ["mixtaped.service", "mixtaped-daemon.service"] {
+        let Ok(unit) = std::fs::read_to_string(installed_unit(paths, name)) else {
+            continue;
+        };
+        let named: Vec<&str> = unit.lines().map(str::trim).collect();
+        for folder in config.outside_home_writes(&paths.home) {
+            let note = match folder {
+                Ok(dir) if named.contains(&client_config::unit_line(&dir).as_str()) => continue,
+                Ok(dir) => format!(
+                    "{dir} is outside your home, and the mixtaped service can't write there (ProtectSystem=strict). Run the hub's install command again, or add `{}` under [Service] in ~/.config/systemd/user/{name} and run `systemctl --user daemon-reload`.",
+                    client_config::unit_line(&dir)
+                ),
+                Err(why) => format!(
+                    "{why}, so the mixtaped service can't be let write there; move that folder somewhere plainer or into your home."
+                ),
+            };
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+    }
+    notes
 }
 
 /// The `ReadWritePaths=` lines the service needs, one per line, for the install script to

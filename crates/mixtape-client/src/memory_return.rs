@@ -82,14 +82,32 @@ fn read_ledger(path: &Path) -> BTreeSet<String> {
 /// chose to leave outside).
 #[must_use]
 pub fn found(paths: &Paths, config: &Config, state: &State) -> Vec<Found> {
+    found_with(paths, config, state, None)
+}
+
+/// [`found`], with the checkouts of `state.last_projects` when the pass already found them
+/// (so `.git` folders aren't read twice in one run).
+#[must_use]
+pub fn found_with(
+    paths: &Paths,
+    config: &Config,
+    state: &State,
+    known: Option<&[checkout::Checkout]>,
+) -> Vec<Found> {
     let knowledge = paths.sources.join(sources::key(&SourceId::Knowledge));
     if state.last_projects.is_empty() || !knowledge.is_dir() {
         return Vec::new();
     }
-    let (checkouts, _) = checkout::find(
-        &config.project_root_paths(&paths.home),
-        &state.last_projects,
-    );
+    let checkouts = match known {
+        Some(known) => known.to_vec(),
+        None => {
+            checkout::find(
+                &config.project_root_paths(&paths.home),
+                &state.last_projects,
+            )
+            .0
+        }
+    };
     if checkouts.is_empty() {
         return Vec::new();
     }
@@ -189,11 +207,24 @@ pub fn proposal_for(note: &Found) -> Result<NewProposal, String> {
 /// flushes the outbox. Writes the ledger only when the notes handled changed.
 #[must_use]
 pub fn queue_new(paths: &Paths, config: &Config, state: &State, now: u64) -> Returned {
+    queue_new_with(paths, config, state, now, None)
+}
+
+/// [`queue_new`], with the checkouts of `state.last_projects` when the pass already found
+/// them ([`crate::pass::Pass::checkouts_for`]).
+#[must_use]
+pub fn queue_new_with(
+    paths: &Paths,
+    config: &Config,
+    state: &State,
+    now: u64,
+    known: Option<&[checkout::Checkout]>,
+) -> Returned {
     let ledger_file = ledger_path(paths);
     let before = read_ledger(&ledger_file);
     let mut out = Returned::default();
     let mut present = BTreeSet::new();
-    for note in found(paths, config, state) {
+    for note in found_with(paths, config, state, known) {
         let k = key(note.project.as_str(), &note.file, &note.bytes);
         present.insert(k.clone());
         if before.contains(&k) {

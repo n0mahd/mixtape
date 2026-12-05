@@ -457,31 +457,93 @@ fn missing_here(home: &Path, h: &HookSpec) -> Option<String> {
 
 /// The commit a copy is checked out at, when it is a git checkout (every copy mixtaped
 /// makes is), so files that run can be held to the exact bytes the update pins.
-struct Committed(Option<(mixtape_git::Repo, String)>);
+///
+/// The commit's whole tree is listed once (one `git ls-tree`), and a file's bytes are held
+/// to the blob id the tree names for it: git's own hash of `blob <length>\0<bytes>`,
+/// computed here. The signed tree hash pins every blob id in it, so this is the same
+/// byte-for-byte check as reading each blob back, without three git runs per file. A tree
+/// that can't be listed that way (a name that isn't UTF-8) falls back to reading each blob.
+pub(crate) struct Committed(Option<Pinned>);
+
+pub(crate) struct Pinned {
+    repo: mixtape_git::Repo,
+    commit: String,
+    /// Every file in the commit's tree, by path from its top: its blob id.
+    blobs: Option<BTreeMap<String, String>>,
+}
+
+/// Git's id for a blob holding `bytes`, in the repo's hash (`len` hex digits: 40 for
+/// SHA-1, 64 for SHA-256). None for any other length.
+pub(crate) fn blob_id(bytes: &[u8], len: usize) -> Option<String> {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let header = format!("blob {}\0", bytes.len());
+    let digest: Vec<u8> = match len {
+        40 => {
+            let mut h = sha1::Sha1::new();
+            h.update(header.as_bytes());
+            h.update(bytes);
+            h.finalize().to_vec()
+        }
+        64 => {
+            let mut h = sha2::Sha256::new();
+            h.update(header.as_bytes());
+            h.update(bytes);
+            h.finalize().to_vec()
+        }
+        _ => return None,
+    };
+    Some(digest.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    }))
+}
 
 impl Committed {
-    fn of(dir: &Path) -> Self {
-        Self(
-            mixtape_git::Repo::open(dir)
-                .ok()
-                .and_then(|r| r.head().ok().map(|(commit, _)| (r, commit))),
-        )
+    pub(crate) fn of(dir: &Path) -> Self {
+        Self(mixtape_git::Repo::open(dir).ok().and_then(|repo| {
+            let (commit, tree) = repo.head().ok()?;
+            let blobs = repo.list_tree(&tree).ok().map(|entries| {
+                entries
+                    .into_iter()
+                    // Files and links, as `file_at` reads them; not submodules.
+                    .filter(|(mode, ..)| mode.starts_with("100") || mode == "120000")
+                    .map(|(_, oid, path)| (path, oid))
+                    .collect()
+            });
+            Some(Pinned {
+                repo,
+                commit,
+                blobs,
+            })
+        }))
     }
 
     /// Ok when `bytes` (read from `rel` on disk) are exactly what the commit holds there.
-    /// A copy that isn't a checkout at a commit can't be held to it, so it fails.
-    fn check(&self, rel: &str, bytes: &[u8], max: u64) -> Result<(), String> {
-        let Some((repo, commit)) = &self.0 else {
+    /// A copy that isn't a checkout at a commit can't be held to it, so it fails; so does
+    /// a file over `max` bytes.
+    pub(crate) fn check(&self, rel: &str, bytes: &[u8], max: u64) -> Result<(), String> {
+        let Some(pinned) = &self.0 else {
             return Err(format!(
                 "{rel} can't be checked against the update (its copy isn't a git checkout at a commit), so this machine refuses it"
             ));
         };
-        match repo.file_at(commit, rel, max) {
-            Ok(Some(blob)) if blob == bytes => Ok(()),
-            _ => Err(format!(
-                "{rel} on disk isn't exactly what the update pins, so this machine refuses it"
-            )),
+        let refused = || {
+            format!("{rel} on disk isn't exactly what the update pins, so this machine refuses it")
+        };
+        if bytes.len() as u64 > max {
+            return Err(refused());
         }
+        let same = match &pinned.blobs {
+            Some(blobs) => blobs
+                .get(rel)
+                .is_some_and(|oid| blob_id(bytes, oid.len()).as_deref() == Some(oid.as_str())),
+            None => matches!(
+                pinned.repo.file_at(&pinned.commit, rel, max),
+                Ok(Some(blob)) if blob == bytes
+            ),
+        };
+        if same { Ok(()) } else { Err(refused()) }
     }
 }
 
@@ -497,7 +559,7 @@ fn case_variant(knowledge: &Path, want: &str) -> Option<String> {
 }
 
 /// `mcp.toml` in the knowledge copy. Each bad server is reported and skipped.
-fn mcp(knowledge: &Path, problems: &mut Vec<String>) -> Option<McpDesired> {
+fn mcp(knowledge: &Path, committed: &Committed, problems: &mut Vec<String>) -> Option<McpDesired> {
     if case_variant(knowledge, MCP_FILE).is_some() {
         problems.push(
             "the update holds a file named like mcp.toml in another case, so this machine refuses MCP servers; they stay as they are"
@@ -532,7 +594,7 @@ fn mcp(knowledge: &Path, problems: &mut Vec<String>) -> Option<McpDesired> {
     let text = match fs::read_to_string(&file)
         .map_err(|e| e.to_string())
         .and_then(|t| {
-            Committed::of(knowledge)
+            committed
                 .check(
                     MCP_FILE,
                     t.as_bytes(),
@@ -633,7 +695,7 @@ pub fn read(knowledge: Option<&Path>, public_skills: Option<&Path>) -> Desired {
         &committed,
         &mut d.problems,
     );
-    d.mcp = mcp(knowledge, &mut d.problems);
+    d.mcp = mcp(knowledge, &committed, &mut d.problems);
     let hooks_dir = knowledge.join("hooks");
     if case_variant(knowledge, "hooks").is_some() {
         d.problems.push(
@@ -671,4 +733,127 @@ pub fn read(knowledge: Option<&Path>, public_skills: Option<&Path>) -> Desired {
         }
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A checkout holding a hook, a link and a file that isn't UTF-8 by name.
+    fn checkout(odd_name: bool) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("knowledge");
+        fs::create_dir_all(dir.join("hooks/guard")).unwrap();
+        fs::write(dir.join("hooks/guard/hook.toml"), "run = \"run.sh\"\n").unwrap();
+        fs::write(dir.join("hooks/guard/run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::os::unix::fs::symlink("run.sh", dir.join("hooks/guard/alias")).unwrap();
+        if odd_name {
+            use std::os::unix::ffi::OsStrExt as _;
+            fs::write(dir.join(std::ffi::OsStr::from_bytes(b"odd-\xff")), "x").unwrap();
+        }
+        git(&dir, &["init", "--quiet"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "--quiet", "-m", "c"]);
+        (tmp, dir)
+    }
+
+    #[test]
+    fn a_blob_id_is_gits_own() {
+        assert_eq!(
+            blob_id(b"hello\n", 40).as_deref(),
+            Some("ce013625030ba8dba906f756967f9e9ca394464a")
+        );
+        assert_eq!(
+            blob_id(b"", 40).as_deref(),
+            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        );
+        assert_eq!(
+            blob_id(b"hello\n", 64).as_deref(),
+            Some("2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4")
+        );
+        assert_eq!(blob_id(b"x", 12), None);
+    }
+
+    #[test]
+    fn the_committed_bytes_pass_and_nothing_else_does() {
+        for odd_name in [false, true] {
+            let (_tmp, dir) = checkout(odd_name);
+            let committed = Committed::of(&dir);
+            let pinned = committed.0.as_ref().unwrap();
+            // A tree whose names aren't all UTF-8 is held to it one blob at a time.
+            assert_eq!(pinned.blobs.is_some(), !odd_name);
+            let check = |rel: &str, bytes: &[u8], max: u64| committed.check(rel, bytes, max);
+            assert_eq!(
+                check("hooks/guard/run.sh", b"#!/bin/sh\nexit 0\n", 1024),
+                Ok(())
+            );
+            assert_eq!(
+                check("hooks/guard/hook.toml", b"run = \"run.sh\"\n", 64),
+                Ok(())
+            );
+            for (rel, bytes, max) in [
+                ("hooks/guard/run.sh", &b"#!/bin/sh\nexit 1\n"[..], 1024),
+                ("hooks/guard/run.sh", b"#!/bin/sh\nexit 0\n\n", 1024),
+                ("hooks/guard/run.sh", b"", 1024),
+                ("hooks/guard/missing.sh", b"#!/bin/sh\nexit 0\n", 1024),
+                ("hooks/guard", b"", 1024),
+                // The committed bytes, but over the limit.
+                ("hooks/guard/run.sh", b"#!/bin/sh\nexit 0\n", 4),
+            ] {
+                let refused = check(rel, bytes, max).unwrap_err();
+                assert!(
+                    refused.contains("isn't exactly what the update pins"),
+                    "{refused}"
+                );
+            }
+            // A committed link reads as its target, as `git cat-file` gives it.
+            assert_eq!(check("hooks/guard/alias", b"run.sh", 64), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_copy_that_isnt_a_checkout_refuses_everything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let refused = Committed::of(tmp.path())
+            .check("hooks/x/run.sh", b"", 10)
+            .unwrap_err();
+        assert!(
+            refused.contains("isn't a git checkout at a commit"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_hook_script_edited_on_disk_is_refused() {
+        // `read` is driven end to end by the tests in `tests/`; here, that the files a hook
+        // runs are held to the pinned bytes, and an edit on disk is refused.
+        let (_tmp, dir) = checkout(false);
+        let committed = Committed::of(&dir);
+        let mut needs = Vec::new();
+        for f in ["hook.toml", "run.sh"] {
+            let bytes = fs::read(dir.join("hooks/guard").join(f)).unwrap();
+            needs.push(committed.check(&format!("hooks/guard/{f}"), &bytes, 1 << 20));
+        }
+        assert!(needs.iter().all(Result::is_ok), "{needs:?}");
+        fs::write(dir.join("hooks/guard/run.sh"), "#!/bin/sh\nrm -rf ~\n").unwrap();
+        let bytes = fs::read(dir.join("hooks/guard/run.sh")).unwrap();
+        assert!(
+            committed
+                .check("hooks/guard/run.sh", &bytes, 1 << 20)
+                .is_err()
+        );
+    }
 }
