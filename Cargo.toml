@@ -29,7 +29,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 toml = "1"
 tower = "0.5"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# `filter::Targets` reads RUST_LOG in the hub; no `env-filter` and its regex engine.
+tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [workspace.lints.rust]
@@ -60,4 +61,58 @@ opt-level = 3
 [profile.dev.package.flate2]
 opt-level = 3
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+
+# Release builds are sized for small hubs and machines: fat LTO, one codegen unit and
+# `opt-level = "s"` for the bulk of the code (decision "Release profile, RSS limits,
+# dependency diet, and gzip-only dynamic compression"). Every hot path below keeps
+# `opt-level = 3`, so the scanner, signatures, TLS, JSON and compression run as fast as
+# before. panic stays "unwind": mixtape-fs::change rolls back with catch_unwind,
+# distribute/worker.rs survives a panicking spawn_blocking job and axum isolates each
+# request's task. Never set panic = "abort".
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"
+[profile.release.package.mixtape-core]
+opt-level = 3
+[profile.release.package.mixtape-verify]
+opt-level = 3
+[profile.release.package.p256]
+opt-level = 3
+[profile.release.package.ecdsa]
+opt-level = 3
+[profile.release.package.primeorder]
+opt-level = 3
+[profile.release.package.elliptic-curve]
+opt-level = 3
+[profile.release.package.crypto-bigint]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.sha1]
+opt-level = 3
+[profile.release.package.ed25519-dalek]
+opt-level = 3
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+# aws-lc-rs keeps X25519MLKEM768 (post-quantum) TLS; never swap it for ring. Its C code is
+# built by aws-lc-sys's build script, which reads that package's opt-level.
+[profile.release.package.aws-lc-rs]
+opt-level = 3
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+[profile.release.package.rustls]
+opt-level = 3
+# Static files are Brotli-compressed once at start (src/assets.rs).
+[profile.release.package.brotli]
+opt-level = 3
+[profile.release.package.brotli-decompressor]
 opt-level = 3

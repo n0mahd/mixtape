@@ -188,11 +188,17 @@ async fn pages_are_compressed_only_for_the_hubs_own_pages() {
         &[enc[0], ("sec-fetch-site", "same-origin")],
     )
     .await;
-    assert_eq!(header_of(&h, header::CONTENT_ENCODING), "br");
+    // Dynamic answers are gzip even when the browser offers Brotli; only built-in files
+    // (compressed once at start) come as Brotli.
+    assert_eq!(header_of(&h, header::CONTENT_ENCODING), "gzip");
     assert_eq!(header_of(&h, header::CACHE_CONTROL), "no-store");
-    let mut plain = Vec::new();
-    brotli::BrotliDecompress(&mut body.as_slice(), &mut plain).unwrap();
-    assert!(String::from_utf8(plain).unwrap().contains("skill-39"));
+    let mut plain = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(body.as_slice()),
+        &mut plain,
+    )
+    .unwrap();
+    assert!(plain.contains("skill-39"));
     let (_, h, _) = get(
         &app,
         "/skills",

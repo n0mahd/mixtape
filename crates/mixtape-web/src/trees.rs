@@ -47,9 +47,11 @@ pub(crate) const MAX_CONCURRENT_PACKS: usize = 4;
 
 /// The largest pack the hub keeps in memory for the next machine; larger ones stream.
 const KEEP_PACK_BYTES: usize = 16 << 20;
-/// What all kept packs may take together, and how many are kept.
-const KEPT_BYTES: usize = 64 << 20;
-const KEPT_PACKS: usize = 32;
+/// What all kept packs may take together, and how many are kept. The total still holds
+/// one pack of the largest size kept, so every keepable pack fits.
+const KEPT_BYTES: usize = 16 << 20;
+const KEPT_PACKS: usize = 16;
+const _: () = assert!(KEPT_BYTES >= KEEP_PACK_BYTES);
 
 /// The tree some stored, signature-verified update (`VerifiedRelease`) pins for `id` at
 /// `commit`, newest update first. None when no verified update pins that commit for that

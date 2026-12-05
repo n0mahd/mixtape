@@ -152,10 +152,11 @@ test("pages are compressed only for the hub's own pages, never with a secret or 
   const session = `__Host-mixtape=${cookie.value}`;
   const enc = { "accept-encoding": "br, gzip", cookie: session };
   const same = await request(world, { path: "/skills", headers: { ...enc, "sec-fetch-site": "same-origin" } });
-  expect(same.headers["content-encoding"]).toBe("br");
+  // Dynamic answers are gzip only; built-in files above still come as Brotli.
+  expect(same.headers["content-encoding"]).toBe("gzip");
   expect(same.headers["cache-control"]).toBe("no-store");
   const typed = await request(world, { path: "/skills", headers: { ...enc, "sec-fetch-site": "none" } });
-  expect(typed.headers["content-encoding"]).toBe("br");
+  expect(typed.headers["content-encoding"]).toBe("gzip");
   for (const site of ["cross-site", "same-site"]) {
     // Attacker: another site (or a sibling service on another port) making the browser
     // fetch a signed-in page many times, to read the CSRF token from compressed sizes.
@@ -176,7 +177,7 @@ test("pages are compressed only for the hub's own pages, never with a secret or 
   // In the browser: an ordinary page comes compressed; the page showing a new pairing
   // code, and the one showing a new CLI token, don't.
   const plainRes = await owner.goto("/settings");
-  expect((await plainRes.allHeaders())["content-encoding"]).toBe("br");
+  expect((await plainRes.allHeaders())["content-encoding"]).toBe("gzip");
   await owner.goto("/machines");
   const [pair] = await Promise.all([
     owner.waitForResponse((r) => new URL(r.url()).pathname === "/machines/pair" && r.request().method() === "POST"),

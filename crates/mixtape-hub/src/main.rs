@@ -238,7 +238,37 @@ fn subcommand(home: &Path, args: &[String]) -> bool {
     true
 }
 
-#[tokio::main]
+/// Logs to stderr at `info`, or as `RUST_LOG` says: `warn`, `mixtape_web=debug`, or
+/// `info,mixtape_gateway=trace` (a level for everything and one per crate). A directive
+/// that doesn't parse is ignored rather than stopping the hub.
+fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|v| log_filter(&v))
+        .unwrap_or_else(|| {
+            tracing_subscriber::filter::Targets::new()
+                .with_default(tracing_subscriber::filter::LevelFilter::INFO)
+        });
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer())
+        .with(filter)
+        .init();
+}
+
+/// `RUST_LOG` as per-target levels; `None` when it is empty or doesn't parse.
+fn log_filter(value: &str) -> Option<tracing_subscriber::filter::Targets> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    value.parse().ok()
+}
+
+// Four workers serve the hub's pages and streams; blocking work (git, packs, the scanner)
+// runs on tokio's separate blocking pool, which is not capped by this.
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| fail("HOME is not set")));
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -246,11 +276,7 @@ async fn main() {
         return;
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    init_logging();
     let config = load_config(&home);
     if config.allowed_logins.is_empty() {
         fail("allowed_logins is empty, so nobody could get in");
@@ -402,6 +428,25 @@ fn check_private(socket: &Path) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `RUST_LOG` still works without `EnvFilter`: a level, a level per crate, or both.
+    #[test]
+    fn rust_log_sets_levels_per_crate() {
+        use tracing::Level;
+        let f = log_filter("warn").unwrap();
+        assert!(f.would_enable("mixtape_web", &Level::WARN));
+        assert!(!f.would_enable("mixtape_web", &Level::INFO));
+        let f = log_filter("info,mixtape_gateway=trace").unwrap();
+        assert!(f.would_enable("mixtape_gateway::stdio", &Level::TRACE));
+        assert!(f.would_enable("mixtape_web", &Level::INFO));
+        assert!(!f.would_enable("mixtape_web", &Level::DEBUG));
+        let f = log_filter("mixtape_web=debug").unwrap();
+        assert!(f.would_enable("mixtape_web::edit", &Level::DEBUG));
+        assert!(!f.would_enable("hyper", &Level::ERROR));
+        // Empty or unreadable: the caller falls back to info.
+        assert!(log_filter("  ").is_none());
+        assert!(log_filter("mixtape_web=loud").is_none());
+    }
 
     /// Only root and the hub's own user can open the socket, so any other `serve_uid` is
     /// refused at start instead of locking every request out.

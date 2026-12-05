@@ -15,8 +15,9 @@
 //!    pairing, gateway tokens, the setup link, and any page showing a new secret (it adds
 //!    [`NoCompress`] to its answer).
 //!
-//! Only text kinds above [`MIN_SIZE`] are compressed. Static files are compressed once at
-//! start instead (`crate::assets`).
+//! Only text kinds above [`MIN_SIZE`] are compressed, and only with gzip: a Brotli encoder
+//! per answer costs more memory and time than its few percent save on a page this size.
+//! Static files are compressed once at start instead, Brotli included (`crate::assets`).
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, header};
@@ -121,7 +122,7 @@ impl Predicate for Answers {
     }
 }
 
-/// The compressor for the hub's dynamic answers: Brotli or gzip, at a quick level.
+/// The compressor for the hub's dynamic answers: gzip, at a quick level.
 #[must_use]
 pub fn layer() -> CompressionLayer<Answers> {
     CompressionLayer::new()
@@ -210,11 +211,11 @@ mod tests {
             answer("/skills", Some("same-origin"), false)
                 .await
                 .as_deref(),
-            Some("br")
+            Some("gzip")
         );
         assert_eq!(
             answer("/skills", Some("none"), false).await.as_deref(),
-            Some("br")
+            Some("gzip")
         );
         assert_eq!(answer("/skills", Some("cross-site"), false).await, None);
         assert_eq!(answer("/skills", Some("same-site"), false).await, None);

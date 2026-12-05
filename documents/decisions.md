@@ -2897,3 +2897,65 @@ or does.
   and `a_closed_row_waits_for_its_drawer_and_the_drawer_comes_alone` in
   `crates/mixtape-web/tests/placement.rs`, `e2e/journeys/security/headers.spec.mjs` and
   `e2e/journeys/day-in-the-life/optimistic-ui.spec.mjs`.
+
+## 00XX · 2026-12-05 · Release profile, RSS limits, dependency diet, and gzip-only dynamic compression
+The hub and mixtaped get smaller on disk and in memory, and mixtaped builds about a third
+fewer crates, with no capability, security wall or earlier speedup given up.
+- **Release profile** (root `Cargo.toml`): `lto = "fat"`, `codegen-units = 1`,
+  `opt-level = "s"`, `strip = "symbols"`. The hot crates keep `opt-level = 3`, so nothing
+  that was fast gets slower: `mixtape-core` (the scanner and catalog rules),
+  `mixtape-verify`, the signature and hash crates (`p256`, `ecdsa`, `primeorder`,
+  `elliptic-curve`, `crypto-bigint`, `sha2`, `sha1`, `ed25519-dalek`, `curve25519-dalek`),
+  TLS (`rustls`, `aws-lc-rs` and `aws-lc-sys`, whose C code its build script compiles at
+  that package's level), `serde_json`, and compression (`flate2`, `miniz_oxide`, `brotli`,
+  `brotli-decompressor`). Release builds on x86_64 Linux (glibc), before → after:
+  mixtape-hub 34,031,576 → 17,080,160 bytes (−50%), mixtaped 16,295,120 → 8,979,096
+  (−45%). The benches, best of 5 over two runs each on the same machine, are no slower:
+  `scan_bench` scan 127–130 ms → 122–125 ms and `secret_lines` 65–67 ms → 65–66 ms;
+  `catalog_bench` `load_catalog` 34–36 ms → 33–35 ms and warm cache 11.7–11.9 ms →
+  11.5–11.9 ms. A clean release build of both binaries takes about 3 minutes.
+- **panic stays `unwind`.** `mixtape-fs::change` rolls a failed save back through
+  `catch_unwind`, background sync answers a panicking check instead of dying
+  (`distribute/worker.rs`), and axum keeps one request's panic to its own task;
+  `panic = "abort"` would turn each into a dead hub. A release hub still has
+  `.gcc_except_table`.
+- **`aws-lc-rs` stays.** It gives rustls the `X25519MLKEM768` post-quantum key exchange;
+  `ring` would be smaller but drop it.
+- **No regex engine in the hub.** Logging filters with `tracing_subscriber::filter::Targets`
+  instead of `EnvFilter`, and the `env-filter` feature is gone (`regex-automata`,
+  `regex-syntax`, `aho-corasick`, `matchers` leave the lockfile). `RUST_LOG` still takes a
+  level, per-crate levels or both (`info,mixtape_gateway=trace`); span and field
+  directives, which nothing used, are no longer understood, and a value that doesn't
+  parse falls back to `info` rather than stopping the hub.
+- **mixtaped builds no `age`.** `mixtape-keystore`'s key files and backups moved to
+  `src/store.rs` behind a default `store` feature (`age`, `mixtape-core`, `thiserror`);
+  `Secret<T>` is always there. `mixtape-fs` needs only `Secret<T>` (bringing a key in) and
+  takes the crate with `default-features = false`, so `cargo tree -i age -p
+  mixtape-client` finds nothing and mixtaped's graph drops from 292 crates to 195 (age,
+  scrypt, ML-KEM, the i18n stack and the previous RustCrypto generation). The hub, the
+  gateway and the web crate take the default and are unchanged; it is the same `Secret`
+  type everywhere, and `crates/mixtape-gateway/tests/expose_sites.rs` lists the same
+  `expose()` calls, now in `store.rs`.
+- **Dynamic answers are gzip only.** tower-http is built with `compression-gzip` alone;
+  a per-answer Brotli encoder took more memory and time than its few percent saved on a
+  page. All three BREACH walls are unchanged (masked CSRF, the `Sec-Fetch-Site` gate,
+  `NoCompress` and the never list). Built-in files are still Brotli-compressed once at
+  start (`assets.rs`), so the `brotli` crate stays a dependency until that moves to build
+  time; that change also owns tuning its window to each file's size.
+- **Hub memory.** Four tokio workers (`#[tokio::main(flavor = "multi_thread",
+  worker_threads = 4)]`) instead of one per core; git, packs and the scanner run on the
+  separate blocking pool, which this doesn't cap. The tree-pack cache keeps at most 16
+  packs and 16 MiB (was 32 and 64 MiB), still enough for one pack of the largest kept size
+  (16 MiB; a compile-time assert holds it). The hub's unit sets `MALLOC_ARENA_MAX=2`,
+  glibc's `mmap_threshold` at 2 MiB and `trim_threshold` at 4 MiB, and `MemoryTHP=disable`
+  (systemd 260 or later); none needs a mount namespace, so hub-run servers' bubblewrap is
+  untouched, and the gateway clears the environment before starting one. The malloc
+  variables tune glibc only: the static musl release hub ignores them.
+- **Verify** keeps only its last two runs and drops an older run's `worlds/`, and reads
+  the live hub's RSS and unit settings (`.agents/skills/verify/SKILL.md`).
+- Tests: `rust_log_sets_levels_per_crate` in `crates/mixtape-hub/src/main.rs`,
+  `the_hub_unit_keeps_its_memory_small` in `crates/mixtape-hub/tests/service_unit.rs`,
+  `the_compressor_follows_the_gate` in `crates/mixtape-web/src/compress.rs`,
+  `pages_are_compressed_only_for_the_hubs_own_pages` in
+  `crates/mixtape-web/tests/wire.rs`, `e2e/journeys/security/headers.spec.mjs`, and
+  `crates/mixtape-keystore/tests/` with and without the `store` feature.

@@ -131,13 +131,21 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `the_light_pages_never_read_the_catalog` in `crates/mixtape-web/src/snapshot.rs`, and
   `the_page_cache_reads_the_store_as_a_fresh_read_would` in
   `crates/mixtape-fs/tests/store.rs`; that release building takes no cache is convention.
+- Release builds unwind on a panic, never abort: a save rolls back through
+  `catch_unwind` (`crates/mixtape-fs/src/change.rs`), background sync survives a panicking
+  check and each request's task is isolated. Their size comes from LTO, one codegen unit,
+  `opt-level = "s"` and stripping instead, with the scanner, signatures, TLS (`aws-lc-rs`,
+  for post-quantum key exchange), JSON and compression kept at `opt-level = 3` (root
+  `Cargo.toml`). Convention; `readelf -S` on a release hub still shows
+  `.gcc_except_table`.
 - The docs describe the code. `crates/mixtape-core/tests/architecture_map.rs` checks the
   crate tables and every repo path the docs name; the rest is convention.
 
 - No secret is compressed beside text another site can make the page reflect (BREACH):
   the CSRF token in a page is masked afresh in every answer (`auth::mask_csrf`), only
   requests the browser marks `Sec-Fetch-Site: same-origin` or `none` (or a client without
-  the header and without the session cookie) get compressed answers, and the gateway, the
+  the header and without the session cookie) get compressed answers (gzip; Brotli only for
+  built-in files), and the gateway, the
   wake stream, tree packs, pairing, tokens, the setup link and a page showing a new secret
   are never compressed (`crates/mixtape-web/src/compress.rs`, `NoCompress`). Built-in
   files are versioned by content and cached for good; dynamic pages stay `no-store`.
@@ -348,6 +356,13 @@ Then the standing items:
   from its own node and asking for a passkey session before showing pages to it, which
   closes "reads the hub's pages" for every local process, walled or not. There is no
   seccomp filter beyond the hub unit's.
+- The hub's own memory is kept small by settings, not measured by a test: four tokio
+  workers, at most 16 MiB of kept tree packs, and in its unit two malloc arenas, early
+  trim and no transparent huge pages (`deploy/mixtape-hub.service`; the verify skill reads
+  the live hub's RSS). The malloc variables act only on a glibc build; the static musl
+  release hub ignores them. Built-in files are still Brotli-compressed at start, at the
+  largest window whatever the file's size, so the hub still carries a Brotli encoder;
+  compressing them at build time would drop both.
 - Hub-run servers share the hub unit's `TasksMax=512` and `MemoryMax=2G`, enough for
   several node servers, but one that misbehaves can still starve the hub. A slice or
   per-server limits would separate them.
