@@ -542,7 +542,9 @@ pub fn sync_with(
     // Cryptographic routine-only scope enforcement BEFORE touching any working tree,
     // sealing any copy, or updating refs/mixtape/applied. An update applied here before
     // passed it then, against the same trees.
-    if !applied_before && matches!(release.trust_level(), TrustLevel::Delegated { .. }) {
+    if !applied_before
+        && matches!(release.trust_level(), TrustLevel::Delegated { scope, .. } if crate::scope::checks_trees(scope))
+    {
         let public_copy = ready
             .iter()
             .find(|(s, ..)| s.id == SourceId::PublicSkills)
@@ -629,7 +631,7 @@ pub fn existing(
             continue;
         }
         let fetched = fetch_and_check(source, &dir, hub).and_then(|(repo, commit, pack)| {
-            if matches!(release.trust_level(), TrustLevel::Delegated { .. })
+            if matches!(release.trust_level(), TrustLevel::Delegated { scope, .. } if crate::scope::checks_trees(scope))
                 // A dry run fetches one copy at a time, so the public skills repo can't be
                 // read alongside: no global skill may be turned on through this one.
                 && let Err(reason) = crate::scope::check_source_tree(

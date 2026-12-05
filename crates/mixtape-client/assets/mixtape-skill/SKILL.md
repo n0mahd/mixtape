@@ -58,11 +58,12 @@ once with `mixtaped login <hub-url>`. Add `--json` to read commands for machine 
 
 ## 4. Security and sync
 
-- Your MCP writes are committed on the hub but **wait for the owner**: they reach machines
-  only after the owner reviews them and taps their passkey. After a write, tell the user
-  plainly: "Saved to your Mixtape hub. Open the hub to review and send it."
-- CLI changes the background sync can send go out on their own while Live sync is on.
-  Hooks, MCP servers and scripts always need the owner's passkey; the CLI says so.
+- Your MCP writes and CLI changes are committed on the hub and **sync to the owner's
+  machines in the background** once the owner has turned background sync on with their
+  passkey (the write's answer says `"syncing": true`). Tell the user plainly: "Saved to
+  your Mixtape hub; it syncs to your machines on its own." If sync is paused, the answer
+  says so: tell the user to resume it on the hub's Settings.
+- A new passkey list or a new `mixtaped` build always waits for the owner's own passkey.
 - Never put an API key or token in `mcp.toml`, a skill, a hook or git. Ask the user to
   store it under **MCP → Secrets** on the hub (or `mixtaped mcp secrets set <name>`) and
   reference it as `{secret:<name>}`. Never ask the user to paste a secret into chat.

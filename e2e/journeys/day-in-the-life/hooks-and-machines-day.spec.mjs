@@ -17,7 +17,7 @@ import { execFileSync } from "node:child_process";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
 import { atHead, lastCommit } from "../../lib/catalog.mjs";
-import { copy, installHarnesses, mixtaped, pairMachine, put, sendNow } from "../../lib/distribute.mjs";
+import { copy, installHarnesses, mixtaped, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { press, remoteHead } from "../../lib/library.mjs";
 import { clientRow, noSideScroll, taps } from "../../lib/day.mjs";
 
@@ -55,7 +55,11 @@ function claudeHooks(m) {
   return out;
 }
 
-test("both machines pair and take update 1", async ({ owner, world }) => {
+/** The first update both machines take, and update `k` of this day counted from it. */
+let first = 1;
+const u = (k) => first + k - 1;
+
+test("both machines pair and take the newest update", async ({ owner, world }) => {
   workstation = machine(world, "workstation");
   laptop = machine(world, "laptop");
   for (const m of [workstation, laptop]) installHarnesses(m, ["claude", "codex", "gemini"]);
@@ -63,8 +67,9 @@ test("both machines pair and take update 1", async ({ owner, world }) => {
   await pairMachine(owner, world, workstation);
   await pairMachine(owner, world, laptop);
   await sendNow(owner);
+  first = await updateCount(owner);
   for (const m of [workstation, laptop]) {
-    expect(await run(m)).toContain("Update 1 is applied.");
+    expect(await run(m)).toContain(`Update ${u(1)} is applied.`);
     expect(Object.keys(claudeHooks(m))).toEqual(["no-rm"]);
   }
 });
@@ -95,13 +100,14 @@ test("New hook refuses a key in place, then creates a clean hook that every agen
   await owner.getByLabel("Text").fill("#!/bin/sh\ncargo fmt --check >/dev/null 2>&1 || exit 2\nexit 0\n");
   const tapped = await taps(auth);
   await press(owner, owner.getByRole("button", { name: "Create" }), /\/hooks\?.*sent=1/);
-  expect(await taps(auth), "a new hook takes one tap").toBe(tapped + 1);
+  expect(await taps(auth), "background sync sends a new hook with no tap").toBe(tapped);
   const commit = lastCommit(world, world.knowledge);
   expect(commit.subject).toBe("Create hook fmt-check in Mixtape");
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15_000 }).toBe(commit.sha);
+  await expect.poll(() => updateCount(owner), { timeout: 15_000 }).toBe(u(2));
   await shot(owner, "fmt-check created and sent");
 
-  expect(await run(workstation)).toContain("Update 2 is applied.");
+  expect(await run(workstation)).toContain(`Update ${u(2)} is applied.`);
   const script = copy(workstation, "knowledge/hooks/fmt-check/run.sh");
   expect(claudeHooks(workstation)["fmt-check"]).toEqual({
     event: "PreToolUse",
@@ -132,7 +138,7 @@ test("Edit hook changes its script and tools; the next update rewrites every age
   expect(atHead(world, world.knowledge, "hooks/fmt-check/hook.toml")).toContain('matcher = "Bash|Edit"');
 
   for (const m of [workstation, laptop]) {
-    expect(await run(m)).toContain("Update 3 is applied.");
+    expect(await run(m)).toContain(`Update ${u(3)} is applied.`);
     expect(claudeHooks(m)["fmt-check"].matcher).toBe("Bash|Edit");
     expect(fs.readFileSync(copy(m, "knowledge/hooks/fmt-check/run.sh"), "utf8")).toContain("Also after edits.");
   }
@@ -149,12 +155,12 @@ test("a hook wrapping workstation's own script: installed there, skipped on lapt
   expect(lastCommit(world, world.knowledge).subject).toBe("Create hook guard in Mixtape");
 
   let out = await run(workstation);
-  expect(out).toContain("Update 4 is applied.");
+  expect(out).toContain(`Update ${u(4)} is applied.`);
   expect(out).not.toContain("hook guard skipped");
   expect(Object.keys(claudeHooks(workstation)).sort()).toEqual(["fmt-check", "guard", "no-rm"]);
 
   out = await run(laptop);
-  expect(out).toContain("Update 4 is applied.");
+  expect(out).toContain(`Update ${u(4)} is applied.`);
   expect(out).toContain(SKIPPED);
   expect(Object.keys(claudeHooks(laptop)).sort(), "the rest still go in").toEqual(["fmt-check", "no-rm"]);
   expect(laptop.read(".codex/hooks.json")).not.toContain("mixtape:guard");
@@ -162,7 +168,7 @@ test("a hook wrapping workstation's own script: installed there, skipped on lapt
 
   // A hook skipped where its script isn't is the owner's choice working, not a fault.
   await owner.goto("/machines");
-  await expect(clientRow(owner, "laptop").locator(".row-desc.ok")).toHaveText(/^Update 4, up to date/);
+  await expect(clientRow(owner, "laptop").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${u(4)}, up to date`));
   for (const name of ["laptop", "workstation"]) {
     await expect(clientRow(owner, name)).not.toContainText("skipped here");
     await expect(clientRow(owner, name).locator(".row-desc.warn"), `${name}'s card isn't red`).toHaveCount(0);
@@ -203,7 +209,7 @@ test("laptop's memory notes Mixtape lacks wait on Home, not Machines; a skill li
   // Notes to bring in aren't a fault: laptop's card stays calm.
   await owner.goto("/machines");
   const row = clientRow(owner, "laptop");
-  await expect(row.locator(".row-desc.ok")).toHaveText(/^Update 4, up to date/);
+  await expect(row.locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${u(4)}, up to date`));
   await expect(row).not.toContainText("in Mixtape yet");
   await expect(row.locator(".row-desc.warn"), "laptop's card isn't red").toHaveCount(0);
   await expect(row.getByRole("link")).toHaveCount(0);

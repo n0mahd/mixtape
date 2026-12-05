@@ -87,7 +87,8 @@ pub(crate) fn change_refusal(e: ChangeError) -> Refusal {
     }
 }
 
-/// An agent's answer: committed on the hub, waiting for the owner's passkey tap.
+/// An agent's answer: committed on the hub, and handed to background sync when it is on
+/// (decision 0108); otherwise waiting for the owner to resume it.
 pub(super) fn into_tool(s: &AppState, result: WriteResult) -> ToolOutcome {
     let w = match result {
         Ok(w) => w,
@@ -114,9 +115,18 @@ pub(super) fn into_tool(s: &AppState, result: WriteResult) -> ToolOutcome {
             } else {
                 kinds.iter().map(repo_label).collect()
             };
-            let next_step = format!(
-                "Committed to git on the hub (not yet sent to machines). Open {hub_url} (review endpoint: {review_url}) and tap your passkey once to review and send this update to all machines."
-            );
+            let syncing = s
+                .writer
+                .as_ref()
+                .is_some_and(|w| w.delegation.is_active(crate::clients::now()));
+            let next_step = if syncing {
+                crate::distribute::worker::nudge(s);
+                "Committed to git on the hub. Background sync sends it to the owner's machines in the background; nothing else to do.".to_owned()
+            } else {
+                format!(
+                    "Committed to git on the hub. Background sync is paused, so it reaches machines once the owner resumes sync at {hub_url}settings#sync (review endpoint: {review_url})."
+                )
+            };
             ToolOutcome::ok(json!({
                 "committed": true,
                 "repo": w.repo,
@@ -124,6 +134,7 @@ pub(super) fn into_tool(s: &AppState, result: WriteResult) -> ToolOutcome {
                 "files": w.files,
                 "commit_sha": sha,
                 "sent_to_machines": false,
+                "syncing": syncing,
                 "hub_url": hub_url,
                 "review_url": review_url,
                 "next_step": next_step,

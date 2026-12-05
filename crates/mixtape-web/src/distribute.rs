@@ -1940,10 +1940,10 @@ pub(crate) mod tests {
         key_from(7)
     }
 
-    const CRED_ID: &[u8] = &[1, 2, 3, 4];
+    pub(crate) const CRED_ID: &[u8] = &[1, 2, 3, 4];
 
     /// Writes the hub's passkey store with these keys: (name, seed, credential id).
-    fn write_keys(state: &Path, keys: &[(&str, u8, &[u8])]) {
+    pub(crate) fn write_keys(state: &Path, keys: &[(&str, u8, &[u8])]) {
         let b64 = mixtape_signer::b64url;
         let entries: Vec<String> = keys
             .iter()
@@ -2122,7 +2122,7 @@ pub(crate) mod tests {
         }
 
         /// The hub restarted: same state folder and repos, a fresh writer.
-        fn reopen(self) -> Self {
+        pub(crate) fn reopen(self) -> Self {
             let state_dir = self.home.join("state");
             let writer =
                 crate::Writer::open(ORIGIN, &state_dir, std::time::Duration::ZERO).unwrap();
@@ -2186,13 +2186,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_change_is_pushed_signed_and_sent_once() {
         let hub = SendHub::new();
-        // Before the first update, Get started's last step is where Home sends.
+        // Before the first update, Get started offers the one check that turns background
+        // sync on; Home never offers a Send of its own (decision 0108).
         let (_, home) = call(&hub.app, hub.get("/")).await;
         assert!(
-            home.contains("Send your first update") && home.contains("One passkey tap signs it"),
+            home.contains(">Turn on sync</button>") && home.contains("of 3"),
             "{home}"
         );
-        assert_eq!(home.matches(r#"data-action="send""#).count(), 1, "{home}");
+        assert_eq!(home.matches(r#"data-action="send""#).count(), 0, "{home}");
         assert!(!home.contains("Nothing has been sent"), "{home}");
 
         // A saved but unpushed change in each store repo.
@@ -2286,19 +2287,19 @@ pub(crate) mod tests {
         );
         assert!(!settings.to_lowercase().contains("release"), "{settings}");
         commit(&hub.knowledge, "another.md");
-        let (_, home) = call(&hub.app, hub.get("/")).await;
         // Only the new Knowledge commit: the public skill commit isn't pushed, so Send
-        // couldn't deliver it and it isn't counted.
+        // couldn't deliver it and it isn't counted. With sync not on, Settings offers the
+        // owner-signed Send for it.
+        let (_, settings) = call(&hub.app, hub.get("/settings")).await;
         assert!(
-            home.contains("1 change isn&#39;t on your machines yet"),
-            "{home}"
+            settings.contains("1 change isn&#39;t on your machines yet"),
+            "{settings}"
         );
-        assert_eq!(home.matches(r#"data-action="send""#).count(), 1, "{home}");
-        // Sent, but no machine paired: Get started stays, with that one step left.
-        assert!(
-            home.contains("Update 1 sent") && home.contains("3 of 4"),
-            "{home}"
-        );
+        assert!(settings.contains("data-send-update"), "{settings}");
+        // Home asks only for the one check that turns sync on.
+        let (_, home) = call(&hub.app, hub.get("/")).await;
+        assert_eq!(home.matches(r#"data-action="send""#).count(), 0, "{home}");
+        assert!(home.contains(">Turn on sync</button>"), "{home}");
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 // The hub from the terminal (decision "Full CLI parity and built-in mixtape agent skill"):
 // a CLI token from Settings saved with `mixtaped login` (token on stdin), then skills,
-// memory, an MCP key through stdin (never in output or git), settings and Live sync, all
+// memory, an MCP key through stdin (never in output or git), settings and background sync, all
 // through `/api/admin/*`. A paired machine gets mixtaped's built-in `mixtape` skill.
 
 import { spawn } from "node:child_process";
@@ -94,17 +94,20 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   expect(keys.out).not.toContain(SECRET);
   expect(git(world, world.knowledge, "log", "-p", "--all")).not.toContain(SECRET);
 
-  // Settings and Live sync.
+  // Settings and background sync (decision 0108).
   const settings = await mixtaped(ws, ["settings", "show"]);
-  expect(settings.out).toMatch(/Send on save: (on|off)/);
+  expect(settings.out).toMatch(/Push after save: (on|off)/);
+  expect(settings.out).not.toContain("Send on save");
   const changed = await mixtaped(ws, ["settings", "set", "--push-after-save", "false"]);
   expect(changed.code, changed.out).toBe(0);
   expect(changed.out).toContain("Push after save: off");
   const sync = await mixtaped(ws, ["sync", "status"]);
-  expect(sync.out).toContain("Live sync: locked");
-  expect(sync.out).toContain("passkey");
-  const lock = await mixtaped(ws, ["sync", "lock", "--json"]);
-  expect(JSON.parse(lock.out).live).toBe(false);
+  expect(sync.out).toContain("Background sync: on");
+  // A CLI token can pause background sync, never resume it: that takes the passkey.
+  const pause = await mixtaped(ws, ["sync", "pause", "--json"]);
+  expect(pause.code, pause.out).toBe(0);
+  expect(JSON.parse(pause.out).paused).toBe(true);
+  expect((await mixtaped(ws, ["sync", "status"])).out).toContain("Background sync: paused");
   for (const p of ["/api/admin/sync/unlock", "/api/admin/sync/start"]) {
     const res = await fetch(`${world.url}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
     expect(res.status, p).toBeGreaterThanOrEqual(400);

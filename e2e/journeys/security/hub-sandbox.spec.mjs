@@ -32,6 +32,8 @@ test.use({
     env: (w) => ({ PATH: fakeBwrapFirst(w), STATE_DIRECTORY: w.state, MIXTAPE_VERIFY_HUB_TOKEN: HUB_ONLY }),
   },
 });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 test.describe.configure({ mode: "serial" });
 test.beforeEach(({}, info) => test.skip(info.project.name !== "desktop", "one run covers every width"));
 
@@ -117,7 +119,7 @@ test("setup: a hub server with a key, sent in a signed update; the check page sa
 
   manualReview(owner);
   await owner.goto("/settings");
-  await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+  await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
   await owner.waitForURL(/\/send\/review\//);
   const row = owner.locator('[data-mcp="probe"]');
   await expect(row.locator(".row-flag")).toHaveText(HUB_REACH);

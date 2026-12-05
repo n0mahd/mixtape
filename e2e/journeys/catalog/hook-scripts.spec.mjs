@@ -10,11 +10,11 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
+import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine, sandboxEnv } from "../../lib/world.mjs";
 import { SNAPSHOT_TTL_MS, atHead, lastCommit } from "../../lib/catalog.mjs";
 import { agentsOnHub, press, write } from "../../lib/library.mjs";
-import { mixtaped, commitFiles, installHarnesses, pairMachine } from "../../lib/distribute.mjs";
+import { mixtaped, commitFiles, installHarnesses, pairMachine, sendNow } from "../../lib/distribute.mjs";
 
 const GUARD = "bash ~/.claude/hooks/guard.sh";
 const LEGACY = "bash ~/.claude/hooks/legacy.sh";
@@ -64,20 +64,8 @@ test("a hook brought in before is flagged, skipped where its script is missing, 
   installHarnesses(laptop, ["claude"]);
   await pairMachine(owner, world, laptop);
 
-  manualReview(owner);
-  try {
-    await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
-    await owner.waitForURL(/\/send\/review\//);
-    const legacy = owner.locator("li.hook-check", { hasText: "legacy" });
-    await expect(legacy.locator("[data-outside]")).toContainText("~/.claude/hooks/legacy.sh, outside its folder.");
-    await expect(legacy.locator("[data-outside] [aria-label='Problem']")).toHaveCount(1);
-    await shot(owner, "check before sending names the outside script");
-    await owner.locator("section[data-pending] [data-action='send']").click();
-    await owner.waitForURL(/flash=sent/);
-  } finally {
-    manualReview(owner, false);
-  }
+  // The commit made by hand syncs on its own (decision 0108).
+  await sendNow(owner);
 
   const run = await mixtaped(laptop, ["run"]);
   test.info().attach("mixtaped run before the repair", { body: run.out, contentType: "text/plain" });
@@ -118,26 +106,13 @@ test("bringing in a hook that calls a script carries it, shows it before sending
   await expect(row.locator(".problem-line")).toHaveCount(0);
   await row.getByLabel("Name").fill("guard");
   await shot(owner, "hook outside mixtape with its script");
-  manualReview(owner);
-  try {
-    await press(owner, row.getByRole("button", { name: "Import" }), /\/send\/review\//);
-    const check = owner.locator("li.hook-check", { hasText: "guard" });
-    await expect(check.locator(".file-name")).toHaveText(["run.sh", "guard.sh", ]);
-    await expect(check).toContainText('bash "$(dirname "$0")/guard.sh"');
-    await expect(check).toContainText('echo "guard ran"');
-    await expect(check.locator("[data-outside]"), "nothing outside its folder").toHaveCount(0);
-    await expect(check.locator("[data-carries]")).toHaveText("Carries guard.sh. Read it for keys before sending.");
-    await expect(check.locator("[data-carries] [aria-label='Problem']")).toHaveCount(1);
-    await shot(owner, "check before sending shows the carried script");
-    const commit = lastCommit(world, world.knowledge);
-    expect(commit.subject).toBe("Bring the hook guard into Mixtape from ~/.claude/settings.json");
-    expect(commit.files.sort()).toEqual(["hooks/guard/guard.sh", "hooks/guard/hook.toml", "hooks/guard/run.sh"]);
-    expect(atHead(world, world.knowledge, "hooks/guard/hook.toml")).not.toContain("machines");
-    await owner.locator("section[data-pending] [data-action='send']").click();
-    await owner.waitForURL(/sent=1/);
-  } finally {
-    manualReview(owner, false);
-  }
+  // It syncs with no check page or tap (decision 0108).
+  await press(owner, row.getByRole("button", { name: "Import" }), /sent=1/);
+  const commit = lastCommit(world, world.knowledge);
+  expect(commit.subject).toBe("Bring the hook guard into Mixtape from ~/.claude/settings.json");
+  expect(commit.files.sort()).toEqual(["hooks/guard/guard.sh", "hooks/guard/hook.toml", "hooks/guard/run.sh"]);
+  expect(atHead(world, world.knowledge, "hooks/guard/hook.toml")).not.toContain("machines");
+  await sendNow(owner);
 
   const run = await mixtaped(laptop, ["run"]);
   test.info().attach("mixtaped run", { body: run.out, contentType: "text/plain" });

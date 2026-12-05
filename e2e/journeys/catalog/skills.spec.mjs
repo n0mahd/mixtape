@@ -128,7 +128,7 @@ test("saving a private skill commits it to Knowledge and sends it", async ({ own
   const editor = await openEditor(owner, "deploy");
   await expect(editor).toHaveValue(/Run the deploy script\./);
   await expect(owner.locator(".editor-bar")).toContainText("~/Knowledge/skills/deploy/SKILL.md");
-  await expect(owner.locator(".editor-note")).toHaveText("Saving commits to the knowledge repo and sends it to your machines.");
+  await expect(owner.locator(".editor-note")).toHaveText("Saving commits to the knowledge repo and syncs it to your machines.");
   await shot(owner, "editing deploy");
 
   const text = skillMd("deploy", "Ship the app to production", "Run the deploy script, then watch the logs for five minutes.");
@@ -143,9 +143,9 @@ test("saving a private skill commits it to Knowledge and sends it", async ({ own
   expect(commit.subject).toBe("Edit skill deploy in Mixtape");
   expect(commit.files).toEqual([rel]);
   expect(atHead(world, world.knowledge, rel)).toContain("watch the logs for five minutes");
-  // Sending pushed Knowledge to its remote.
+  // Background sync pushed Knowledge to its remote, just after the save answered.
+  await expect.poll(() => git(world, path.join(world.remotes, "Knowledge.git"), "rev-parse", "main")).toBe(commit.sha);
   expect(git(world, world.knowledge, "rev-parse", "origin/main")).toBe(commit.sha);
-  expect(git(world, path.join(world.remotes, "Knowledge.git"), "rev-parse", "main")).toBe(commit.sha);
   // The owner's hand edit is still there, uncommitted.
   expect(git(world, world.knowledge, "status", "--porcelain", "AGENTS.md")).toBe("M AGENTS.md");
   git(world, world.knowledge, "checkout", "--", "AGENTS.md");

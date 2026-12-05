@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine, git } from "../../lib/world.mjs";
+import { sendNow, updateCount } from "../../lib/distribute.mjs";
 import {
   HARNESSES,
   mixtaped,
@@ -18,7 +19,6 @@ import {
   pair,
   probeAll,
   readsFile,
-  sendFromFrontPage,
 } from "../../lib/harnesses.mjs";
 
 test.describe.configure({ mode: "serial" });
@@ -32,6 +32,7 @@ const MARKER = "Always use the simplest solution that works.";
 const OFF_FOR = ["claude-code", "codex", "pi"];
 
 let laptop;
+let first; // the update the laptop takes first
 let probes;
 let scratch; // a cwd outside any repo and the real HOME, for the home-level probes
 test.afterAll(() => scratch && fs.rmSync(scratch, { recursive: true, force: true }));
@@ -61,20 +62,23 @@ async function run(m) {
 test.use({ worldOptions: { tag: "harnesses" } });
 
 test("the owner sends and a laptop with every harness applies it", async ({ owner, world }) => {
+  // Background sync sent Update 1 at the first check; the new mixtaped build waits for
+  // Send update in Settings.
   await owner.goto("/");
-  await expect(owner.locator("section.get-started")).toContainText("Send your first update");
-  await shot(owner, "front page before Send");
-  await sendFromFrontPage(owner);
+  await expect(owner.locator("section.get-started")).not.toContainText("Send");
+  await shot(owner, "front page: synced");
+  await sendNow(owner);
   await shot(owner, "sent");
+  first = await updateCount(owner);
 
   laptop = machine(world, "laptop");
   createMarkers(laptop.home);
   await pair(world, laptop);
   const out = await run(laptop);
-  expect(out).toContain("Update 1 is applied");
+  expect(out).toContain(`Update ${first} is applied`);
 
   await owner.goto("/machines");
-  await expect(owner.getByText("Update 1, up to date")).toBeVisible();
+  await expect(owner.getByText(`Update ${first}, up to date`)).toBeVisible();
   await shot(owner, "machines: laptop up to date");
 });
 
@@ -144,14 +148,13 @@ test("a skill switched off for some agents is gone for them only", async ({ owne
   git(world, world.knowledge, "add", "mixtape/placements.toml");
   git(world, world.knowledge, "commit", "-q", "-m", "Switch pdf-tools off for Claude Code, Codex and Pi");
 
+  // Background sync sends the hand commit on its own.
+  await sendNow(owner);
   await owner.goto("/");
-  await expect(owner.getByText("1 change isn't on your machines yet")).toBeVisible();
-  await shot(owner, "front page: the placements change is waiting");
-  await sendFromFrontPage(owner);
   await shot(owner, "placements sent");
   expect(git(world, world.knowledge, "status", "-sb")).not.toContain("ahead");
   const out = await run(laptop);
-  expect(out).toContain("Update 2 is applied");
+  expect(out).toContain(`Update ${first + 1} is applied`);
 
   const after = await probeAll({ home: laptop.home, cwd: outside(), marker: MARKER, check: ["pdf-tools"] });
   const installed = await evidence(after, "pdf-tools switched off");

@@ -46,11 +46,14 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   full check, keeping first. Enforced by `crates/mixtape-client/tests/run.rs`,
   `nothing_lost.rs` and `warm.rs`.
 - An update is applied only if the owner's passkey signed it — or an active, unexpired
-  (or explicitly never-expiring) and unrevoked owner-signed delegation signed it and mixtaped independently verified that every
-  changed path stays within routine scope (`crates/mixtape-client/src/scope.rs`; for
-  `placements.toml` that is switching a global skill on or off, or choosing its projects,
-  only when the skill was in the last applied update and is plain, clean text in it —
-  `crates/mixtape-fs/src/review/turn_on.rs`) — its
+  (or never-expiring) and unrevoked owner-signed delegation signed it within its scope,
+  as mixtaped checks for itself (`crates/mixtape-client/src/scope.rs`). A full-scope
+  delegation (background sync, decision 0108) never changes the trusted owner passkeys or
+  the mixtaped builds; it may carry a machine's first update and every content and config
+  change. A routine-only delegation (signed before 0108) also keeps every changed path
+  within routine scope (for `placements.toml` that is switching a global skill on or off,
+  or choosing its projects, only when the skill was in the last applied update and is
+  plain, clean text in it — `crates/mixtape-fs/src/review/turn_on.rs`) — its
   number is higher than the last one applied and its content matches the signed tree hash,
   whether it came from the hub or a remote. Enforced by the tests in
   `crates/mixtape-verify/tests/` and `crates/mixtape-client/tests/`, and by the type
@@ -59,11 +62,14 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - Background sync signs only with the time taken after the git lock, pushes only the
   exact commit it checked and signed (never `HEAD`), and stores the update only after the
   push, under the lock again, with the delegation still active and no other update stored
-  since; one agent or outside commit, hook, MCP server, script or build in the range holds
-  the whole batch for the tap. Enforced by the tests in
-  `crates/mixtape-web/src/distribute/worker.rs` and `crates/mixtape-web/src/delegation.rs`.
-- The hub's two hottest paths stay cheap in git processes: a Live toggle at most 18, an
-  owner-signed Send at most 20. Enforced by `crates/mixtape-web/src/fork_budget.rs`.
+  since. It never signs a new passkey list or a new mixtaped build: those, and every
+  change while sync is paused, wait for the owner's own tap. Pause sync ends the
+  delegation at once, advances the revocation epoch the next update carries, and stays
+  paused across sign-ins until the owner resumes it with a passkey tap. Enforced by the
+  tests in `crates/mixtape-web/src/distribute/worker.rs`,
+  `crates/mixtape-web/src/delegation.rs` and `crates/mixtape-client/tests/full_delegation.rs`.
+- The hub's two hottest paths stay cheap in git processes: a toggle synced in the
+  background at most 18, an owner-signed Send at most 20. Enforced by `crates/mixtape-web/src/fork_budget.rs`.
 - The wake stream (`GET /api/events`) carries only the newest update's number, and
   `mixtaped wake` acts on it only by starting an ordinary pass, at most once every 5
   seconds: a poke carrying nothing to the daemon's 0600 socket when one listens, else a
@@ -76,18 +82,19 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `Secret<T>`; enforced by the tests in `crates/mixtape-keystore/tests/` and
   `crates/mixtape-gateway/tests/` (no key in any answer, log or file, `expose()` call sites
   listed). Elsewhere convention.
-- The hub serves and runs user-configured MCP servers only from the latest owner-signed
-  update; the built-in `mixtape` MCP server (`/gateway/mixtape`) commits changes locally to
-  git (`Mixtape-Change: mcp`) and never auto-releases them — agent-written changes always
-  wait for an owner passkey tap. Enforced by
-  `the_hub_runs_a_command_only_from_the_signed_update` in `crates/mixtape-web/src/gateway.rs`,
-  `crates/mixtape-web/tests/core_mcp.rs` and `crates/mixtape-web/src/delegation.rs`.
+- The hub serves and runs user-configured MCP servers only from the latest signed update
+  (owner-signed, or signed under a full-scope delegation whose owner signature checks out
+  against the hub's passkeys); never from the working copy or an unsent commit. The
+  built-in `mixtape` MCP server (`/gateway/mixtape`) commits changes to git
+  (`Mixtape-Change: mcp`) and background sync sends them like any other save while it is
+  on. Enforced by `the_hub_runs_a_command_only_from_the_signed_update` in
+  `crates/mixtape-web/src/gateway.rs`, `crates/mixtape-web/tests/core_mcp.rs` and
+  `crates/mixtape-web/src/delegation.rs`.
 - A CLI token is never a passkey: through `/api/admin/*` it commits (`Mixtape-Change:
-  cli`), sets MCP keys write-only and can lock Live sync, and its routine changes go out
-  only under a delegation the owner's passkey already signed; it can't unlock Live sync,
-  enrol or remove passkeys, or sign an update, and hooks, MCP servers, scripts and builds
-  wait for the owner's tap. Enforced by
-  `a_cli_token_sends_routine_saves_under_live_sync_but_never_unlocks_it`,
+  cli`), sets MCP keys write-only and can pause background sync, and its changes go out
+  only under a delegation the owner's passkey already signed; it can't turn sync on or
+  resume it, enrol or remove passkeys, or sign an update. Enforced by
+  `a_cli_token_syncs_saves_in_the_background_but_never_resumes_it`,
   `an_mcp_key_is_write_only` and `refused_without_a_live_token_and_on_a_read_only_hub` in
   `crates/mixtape-web/src/admin_api.rs`, and `e2e/journeys/distribute/cli-parity.spec.mjs`.
 - Everything the hub's pages change can be changed from the terminal (`mixtaped skills|
@@ -290,15 +297,26 @@ Then the standing items:
   compression, SVG sprites, lazy drawers, and POST fragment settles"); only pages
   `crates/mixtape-web/src/fragments.rs` doesn't draw still read the whole page again, and
   the hub draws the whole page to cut those parts out, so the saving is on the wire and in
-  the browser, not on the hub. A cancelled passkey tap keeps the
-  saved commit and offers Send rather than undoing it. Background sync's push runs after
+  the browser, not on the hub. Background sync's push runs after
   the save answers (decision "Coalesced Live release worker, batched git reads, and cached
-  delta tree packs"), so a save answers `sent` before its push lands, and a failed push
-  shows only as the change still waiting on Home. A save made while an earlier push runs
-  answers `Saved` with no verdict, even when it isn't routine and will need the tap; Home's
-  Send line shows it. A page-level wake when the update lands would fix both. Turning a
-  project skill, command or subagent back on still asks for a passkey under background
-  sync, because project repos aren't pinned in the update.
+  delta tree packs"), so a save answers `sent` before its push lands; a failed push shows
+  as a calm "Not synced yet" row on Home and the sync key turning amber, and the watcher
+  retries it on a doubling pause (30 s up to 15 min). A save made while an earlier push
+  runs answers `Saved` with no verdict. A page-level wake when the update lands would fix
+  both.
+- Background sync (decision 0108) trusts the hub more than per-update taps did: while it
+  is on, anything that commits to the store repos (an agent through `/gateway/mixtape`, a
+  CLI token, an outside commit, a clean GitHub auto-update) reaches every machine without
+  the owner looking at it, hooks, scripts and MCP servers included, and an MCP server it
+  carries runs on the hub's gateway at once. A prompt-injected agent with MCP write access
+  can therefore get code run on the owner's machines. What still bounds it: the passkey
+  list and the mixtaped builds stay owner-signed, Pause sync ends it everywhere, every
+  update is recorded in Settings → Updates, flagged GitHub updates still wait in To review,
+  and hub-run servers stay walled off. Pairing doesn't record `last_client_builds`, so on
+  a hub whose updates name builds a newly paired machine refuses background updates
+  until the next owner-signed Send (Settings offers it while a build waits). A machine
+  on a mixtaped from before 0108 refuses a full-scope delegation (an unknown scope) and
+  waits for an owner-signed Send or an upgrade.
 - mixtaped's Linux service runs with `ProtectSystem=strict`: only the home stays writable.
   A `project_roots` or `memory_store` folder outside the home gets a `ReadWritePaths=` line
   when the install script writes the unit (`mixtaped sandbox-paths`); one added to
@@ -443,7 +461,7 @@ Then the standing items:
   copies never repack on their own; nothing runs `git maintenance` or `gc` for them yet.
   Fine at today's sizes; a weekly `git maintenance run` per repo would bound it.
 - Each update still reads every project's remote (`remote_url`, two git processes per
-  project); a hub with many projects pays for each on every Live save.
+  project); a hub with many projects pays for each on every background-sync save.
 - MCP slice 1 (decision 0055) writes local servers for Claude Code, Codex, OpenCode, Pi and
   Antigravity only; Amp (`amp.mcpServers`), Muse (`mcpServers` in its `settings.json`) and
   Grok Build (`[mcp_servers]` in `.grok/config.toml`) come later. OpenCode's MCP format

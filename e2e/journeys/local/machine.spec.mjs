@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
-import { mixtaped, commitFiles, installHarnesses, pairMachine, put, sendNow } from "../../lib/distribute.mjs";
+import { mixtaped, commitFiles, installHarnesses, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { raw, reviewShot, startLocal } from "../../lib/local.mjs";
 
 test.use({ worldOptions: { tag: "local" } });
@@ -15,6 +15,7 @@ test("laptop: This machine shows the agents, what's outside Mixtape, the last up
   installHarnesses(m, ["claude", "codex"]);
   put(m, ".claude/skills/scratchpad/SKILL.md", "---\nname: scratchpad\ndescription: made on this laptop\n---\nNotes.\n");
   await sendNow(owner);
+  const n = await updateCount(owner);
   await pairMachine(owner, world, m);
   const first = await mixtaped(m, ["run"]);
   expect(first.code, first.out).toBe(0);
@@ -43,13 +44,13 @@ test("laptop: This machine shows the agents, what's outside Mixtape, the last up
     await expect(found.locator(".drawer").first()).toContainText("~/.claude/skills/scratchpad");
 
     const last = page.locator("#last");
-    await expect(last.locator(".row-name")).toHaveText(/Update 1 · (just now|1 minute ago)/);
+    await expect(last.locator(".row-name")).toHaveText(new RegExp(`Update ${n} · (just now|1 minute ago)`));
     await last.locator("summary").first().click();
-    await expect(last.locator(".drawer")).toContainText("Applied update 1");
+    await expect(last.locator(".drawer")).toContainText(`Applied update ${n}`);
     await expect(last.locator(".others summary")).toHaveText(/^Every change · \d+$/);
 
     const next = page.locator("#next");
-    await expect(next.locator(".row-name")).toHaveText("The hub's latest is update 1, which this machine has.");
+    await expect(next.locator(".row-name")).toHaveText(`The hub's latest is update ${n}, which this machine has.`);
     await next.locator("summary").click();
     await expect(next.locator(".drawer")).toContainText("Nothing would change on this machine.");
     await shot(page, "local mixtape: this machine");

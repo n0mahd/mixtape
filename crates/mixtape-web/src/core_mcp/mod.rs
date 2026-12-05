@@ -159,7 +159,7 @@ async fn handle_request(
                         "name": BUILTIN_SERVER,
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Built-in Mixtape hub MCP server. Read skills, hooks, instructions, memory, MCP servers, and paired machines. Write tools commit locally to git with Mixtape-Change: mcp; changes reach your machines only after you review and tap your passkey on the hub.",
+                    "instructions": "Built-in Mixtape hub MCP server. Read skills, hooks, instructions, memory, MCP servers, and paired machines. Write tools commit to git on the hub with Mixtape-Change: mcp; while the owner's background sync is on, they reach the owner's machines on their own.",
                 }
             })
         }

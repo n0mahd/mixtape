@@ -11,7 +11,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
+import { test, expect, shot } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import { SNAPSHOT_TTL_MS, atHead, lastCommit } from "../../lib/catalog.mjs";
 import {
@@ -183,7 +183,7 @@ test("a note, then all notes, come into memory/projects byte for byte", async ({
   await expect(owner.locator("section#outside").getByRole("button", { name: /^Import (?!all)/ })).toHaveCount(0);
 });
 
-test("Import all on Hooks brings every hand-made hook, through Check before sending", async ({ owner, world }) => {
+test("Import all on Hooks brings every hand-made hook, and background sync sends them", async ({ owner, world }) => {
   const before = lastCommit(world, world.knowledge).sha;
   const updates = signed(world);
   await owner.goto("/hooks");
@@ -191,27 +191,20 @@ test("Import all on Hooks brings every hand-made hook, through Check before send
   await expect(outside).toContainText(STOP_CMD);
   await expect(outside).toContainText(STOP_CMD_2);
   await shot(owner, "hooks outside Mixtape");
-  manualReview(owner);
-  try {
-    await press(owner, outside.getByRole("button", { name: "Import all" }), /\/send\/review\//);
-    await expect(owner.locator("li.hook-check")).toHaveCount(2);
-    await shot(owner, "check before sending both hooks");
-    expect(commitsSince(world, world.knowledge, before).length, "one commit").toBe(1);
-    const scripts = lastCommit(world, world.knowledge).files.filter((f) => f.endsWith("/run.sh"));
-    expect(scripts).toHaveLength(2);
-    const texts = scripts.map((f) => atHead(world, world.knowledge, f)).join("\n");
-    expect(texts).toContain(STOP_CMD);
-    expect(texts).toContain(STOP_CMD_2);
-    for (const f of scripts) expect(git(world, world.knowledge, "ls-files", "-s", f), f).toMatch(/^100755 /);
-    expect(signed(world), "nothing signed before the owner looks").toBe(updates);
-    await press(owner, owner.locator("section[data-pending] [data-action='send']"), /\/hooks\?.*sent=1/);
-    expect(signed(world), "one update signed after the check").toBe(updates + 1);
-  } finally {
-    manualReview(owner, false);
-  }
+  // Hooks and their scripts sync like any save (decision 0108): no check page, no tap.
+  await press(owner, outside.getByRole("button", { name: "Import all" }), /\/hooks\?.*sent=1/);
+  expect(commitsSince(world, world.knowledge, before).length, "one commit").toBe(1);
+  const scripts = lastCommit(world, world.knowledge).files.filter((f) => f.endsWith("/run.sh"));
+  expect(scripts).toHaveLength(2);
+  const texts = scripts.map((f) => atHead(world, world.knowledge, f)).join("\n");
+  expect(texts).toContain(STOP_CMD);
+  expect(texts).toContain(STOP_CMD_2);
+  for (const f of scripts) expect(git(world, world.knowledge, "ls-files", "-s", f), f).toMatch(/^100755 /);
+  await expect.poll(() => signed(world), "one update, signed by background sync").toBe(updates + 1);
+  await shot(owner, "both hooks synced");
 });
 
-test("bringing one hook in commits it as hook.toml and run.sh and stops at Check before sending", async ({ owner, world }) => {
+test("bringing one hook in commits it as hook.toml and run.sh and syncs it", async ({ owner, world }) => {
   // The owner adds a hook to Claude Code by hand.
   const settings = path.join(world.home, ".claude/settings.json");
   const json = JSON.parse(read(settings));
@@ -226,36 +219,22 @@ test("bringing one hook in commits it as hook.toml and run.sh and stops at Check
   await expect(row.locator("pre.ink-block")).toHaveText(HOOK_CMD);
   await row.getByLabel("Name").fill("fmt");
   await shot(owner, "hook outside Mixtape");
-  manualReview(owner);
-  try {
-    await press(owner, row.getByRole("button", { name: "Import" }), /\/send\/review\//);
-    await expect(owner.locator("li.hook-check")).toHaveCount(1);
-    await expect(owner.locator("li.hook-check")).toContainText("fmt");
-    await expect(owner.locator("li.hook-check")).toContainText(HOOK_CMD);
-    await shot(owner, "check before sending the hook");
+  await press(owner, row.getByRole("button", { name: "Import" }), /\/hooks\?done=hook&.*sent=1/);
 
-    const commit = lastCommit(world, world.knowledge);
-    expect(commit.subject).toBe("Bring the hook fmt into Mixtape from ~/.claude/settings.json");
-    expect(commit.files.sort()).toEqual(["hooks/fmt/hook.toml", "hooks/fmt/run.sh"]);
-    const toml = atHead(world, world.knowledge, "hooks/fmt/hook.toml");
-    expect(toml).toMatch(/^event = "post-tool-use"$/m);
-    expect(toml).toMatch(/^matcher = "Edit\|Write"$/m);
-    expect(toml).toMatch(/^timeout = 30$/m);
-    expect(toml).toMatch(/^harnesses = \["claude-code"\]$/m);
-    expect(atHead(world, world.knowledge, "hooks/fmt/run.sh")).toBe(`#!/bin/sh\n# Brought into Mixtape from ~/.claude/settings.json (PostToolUse).\n${HOOK_CMD}`);
-    expect(git(world, world.knowledge, "ls-files", "-s", "hooks/fmt/run.sh")).toMatch(/^100755 /);
-    // Decision 0040 & 0068: nothing is pushed or signed for the machines until the owner
-    // has looked and tapped their passkey on Check before sending.
-    expect(remoteHead(world, "Knowledge"), "not pushed before the passkey tap").not.toBe(commit.sha);
-    expect(signed(world), "no update signed before the owner looks").toBe(updates);
-
-    await press(owner, owner.locator("section[data-pending] [data-action='send']"), /\/hooks\?done=hook&.*sent=1/);
-    expect(remoteHead(world, "Knowledge"), "pushed after the passkey tap").toBe(commit.sha);
-    expect(signed(world), "one update signed after the check").toBe(updates + 1);
-    await shot(owner, "hook sent");
-  } finally {
-    manualReview(owner, false);
-  }
+  const commit = lastCommit(world, world.knowledge);
+  expect(commit.subject).toBe("Bring the hook fmt into Mixtape from ~/.claude/settings.json");
+  expect(commit.files.sort()).toEqual(["hooks/fmt/hook.toml", "hooks/fmt/run.sh"]);
+  const toml = atHead(world, world.knowledge, "hooks/fmt/hook.toml");
+  expect(toml).toMatch(/^event = "post-tool-use"$/m);
+  expect(toml).toMatch(/^matcher = "Edit\|Write"$/m);
+  expect(toml).toMatch(/^timeout = 30$/m);
+  expect(toml).toMatch(/^harnesses = \["claude-code"\]$/m);
+  expect(atHead(world, world.knowledge, "hooks/fmt/run.sh")).toBe(`#!/bin/sh\n# Brought into Mixtape from ~/.claude/settings.json (PostToolUse).\n${HOOK_CMD}`);
+  expect(git(world, world.knowledge, "ls-files", "-s", "hooks/fmt/run.sh")).toMatch(/^100755 /);
+  // Background sync pushes and signs it with no tap (decision 0108).
+  await expect.poll(() => remoteHead(world, "Knowledge"), "pushed by background sync").toBe(commit.sha);
+  await expect.poll(() => signed(world), "one update, signed by background sync").toBe(updates + 1);
+  await shot(owner, "hook synced");
 });
 
 test("a hook already brought into Mixtape isn't offered again", async ({ owner, world }) => {

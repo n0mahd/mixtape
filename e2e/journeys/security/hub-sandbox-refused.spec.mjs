@@ -15,6 +15,8 @@ import { commitFiles } from "../../lib/distribute.mjs";
 // The hub looks for bubblewrap only where root alone can change it; pointed at a place with
 // none, it finds none, as on a hub without the package.
 test.use({ worldOptions: { label: "hub-sandbox-refused", env: (w) => ({ MIXTAPE_HUB_BWRAP: path.join(w.root, "no-bubblewrap/bwrap") }) } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 test.describe.configure({ mode: "serial" });
 test.beforeEach(({}, info) => test.skip(info.project.name !== "desktop", "one run covers every width"));
 
@@ -56,7 +58,7 @@ test("without bubblewrap a hub server is never started, and the MCP page says so
   );
   manualReview(owner);
   await owner.goto("/settings");
-  await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+  await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
   await owner.waitForURL(/\/send\/review\//);
   await owner.locator("section[data-pending] [data-action='send']").click();
   await owner.waitForURL((u) => u.searchParams.has("flash") || u.searchParams.has("sent"));

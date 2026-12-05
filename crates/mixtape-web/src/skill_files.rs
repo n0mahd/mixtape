@@ -122,7 +122,7 @@ fn needs_session(
 fn notes(s: &AppState, at: &At, rel: &str) -> (String, bool, Vec<String>) {
     let settings = s.writer.as_ref().map_or_default(|w| w.settings());
     let note = note_for(&at.kind, &settings);
-    let send = settings.send_on_save && at.kind == RepoKind::Knowledge;
+    let send = at.kind == RepoKind::Knowledge;
     let mut extra = Vec::new();
     // Project skills aren't carried in updates, so only store skills are checked there.
     if at.hooks && matches!(at.kind, RepoKind::Knowledge | RepoKind::PublicSkills) {

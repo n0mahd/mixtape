@@ -18,38 +18,30 @@
     </div>
   </section>
   {% if let Some(sy) = sync %}
-  <section class="section" id="background-sync" data-sync="{% if sy.active %}live{% else %}locked{% endif %}">
-    <div class="section-head"><span class="num" aria-hidden="true">I</span><h2>Sync mode</h2><span class="count sync-pill"><span class="led {% if sy.active %}live{% else %}locked{% endif %}" aria-hidden="true"></span>{% if sy.active %}Live{% else %}Locked{% endif %}</span></div>
-    {% if sy.active %}
-    <form method="post" action="/delegation/revoke" class="setting-row">
+  <section class="section" id="sync" data-sync="{{ sy.state.key() }}">
+    <div class="section-head"><span class="num" aria-hidden="true">I</span><h2>Background sync</h2><span class="count sync-pill"><span class="led {{ sy.state.led() }}" aria-hidden="true"></span>{{ sy.state.word() }}</span></div>
+    {% if sy.state.on() %}
+    <form method="post" action="/settings/sync/pause" class="setting-row">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <input type="hidden" name="next" value="/settings#background-sync">
-      <span class="led live" aria-hidden="true"></span>
-      <span class="row-main"><span class="row-name">Live sync{% include "info_live_sync.html" %}</span>{% if sy.never %}<span class="row-desc">Live · no expiry</span>{% else %}<span class="row-desc">Live until <span class="mono">{{ sy.until }}</span> · <span data-expires-at="{{ sy.expires_at }}">{{ sy.left }}</span> left</span>{% endif %}</span>
-      <button class="button-plain" type="submit">Lock</button>
+      <input type="hidden" name="next" value="/settings#sync">
+      <span class="led {{ sy.state.led() }}" aria-hidden="true"></span>
+      <span class="row-main"><span class="row-name">Syncing automatically{% include "info_live_sync.html" %}</span><span class="row-desc">Every change you save syncs to your machines in the background.</span></span>
+      <button class="button-plain" type="submit">Pause sync</button>
     </form>
     {% else %}
-    <div class="setting-row"{% if !sy.first %} data-delegation{% endif %}>
+    <div class="setting-row" data-delegation>
       <span class="led locked" aria-hidden="true"></span>
-      <span class="row-main"><span class="row-name">Live sync{% include "info_live_sync.html" %}</span><span class="row-desc">{% if sy.first %}Locked. Send your first update with a passkey tap, then you can go live.{% else %}Locked. Every change waits for a passkey tap. Go live {{ sy.for_how_long() }}.{% endif %}</span></span>
-      {% if !sy.first %}<button class="button-ink" type="button" data-delegation-unlock data-delegation-ttl="{{ sy.ttl() }}">Go live</button>{% endif %}
+      <span class="row-main"><span class="row-name">{% if sy.state == crate::delegation::SyncState::Paused %}Paused{% else %}Needs one passkey check{% endif %}{% include "info_live_sync.html" %}</span><span class="row-desc">{% if sy.state == crate::delegation::SyncState::Paused %}Changes you save stay on the hub until you resume. One passkey tap turns sync back on.{% else %}One passkey tap turns on background sync for good: every change you save then reaches your machines on its own.{% endif %}</span></span>
+      <button class="button-ink" type="button" data-delegation-unlock>{% if sy.state == crate::delegation::SyncState::Paused %}Resume sync{% else %}Turn on background sync{% endif %}</button>
       <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
     </div>
     {% endif %}
-    <form method="post" action="/settings/sync-lifetime" class="setting-row" id="sync-lifetime" data-optimistic="autosave">
-      <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <span class="row-main"><span class="row-name"><label for="sync-ttl">Live duration</label><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Live duration" aria-expanded="false" aria-controls="info-sync-ttl">i</button><span class="info-pop" role="tooltip" id="info-sync-ttl">How long one passkey tap keeps sync Live{% if sy.active %}, from the next time you go live{% endif %}. Lock stops it at once, and your next passkey-signed update retires the key on every machine.</span></span></span></span>
-      <select id="sync-ttl" class="select" name="ttl" data-delegation-ttl-pick>
-        {% for (key, label, chosen) in sy.lifetimes() %}<option value="{{ key }}"{% if chosen %} selected{% endif %}>{{ label }}</option>{% endfor %}
-      </select>
-      <button class="button-plain" type="submit">Save</button>
-    </form>
-    {% if !sy.older.is_empty() %}<p class="marginalia sync-older" role="note" data-older-clients{% if sy.never %} data-always{% endif %}{% if !sy.warns_older() %} hidden{% endif %}>{{ sy.older_note() }}</p>{% endif %}
-    <form method="post" action="/skills/updates/auto" class="setting-row"{% if send_on_save %} data-send-on-save{% endif %} id="auto-update-all" data-optimistic>
+    {% if let Some(p) = sy.problem %}<p class="marginalia warn-note" role="status" data-sync-problem>{{ p }}</p>{% endif %}
+    <form method="post" action="/skills/updates/auto" class="setting-row" data-send-on-save id="auto-update-all" data-optimistic>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="scope" value="all">
       <input type="hidden" name="mode" value="{% if auto_update_all %}off{% else %}on{% endif %}" data-flip>
-      <input type="hidden" name="next" value="/settings#background-sync">
+      <input type="hidden" name="next" value="/settings#sync">
       <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ auto_update_all }}" aria-describedby="auto-update-why"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto-update tracked skills</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{% if auto_update_all %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Auto-update tracked skills" aria-expanded="false" aria-controls="auto-update-why">i</button><span class="info-pop" role="tooltip" id="auto-update-why">Checks GitHub every 6 hours and commits only clean, unedited, unflagged updates. Edited, flagged and script updates wait in Home's To review. Each skill can opt out.</span></span></span>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
@@ -59,18 +51,21 @@
     <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}II{% else %}I{% endif %}</span><h2>Updates</h2><span class="count">{{ updates.len() }}</span></div>
     <form method="post" action="/settings" class="setting-row" data-optimistic="autosave">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <span class="switch-line"><label class="switch"><input type="checkbox" name="send_on_save" value="1"{% if send_on_save %} checked{% endif %} aria-describedby="info-send-on-save"><span class="switch-track" aria-hidden="true"></span><span class="row-main"><span class="row-name">Send on save</span></span></label><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Send on save" aria-expanded="false" aria-controls="info-send-on-save">i</button><span class="info-pop" role="tooltip" id="info-send-on-save">Saving also sends the change to your machines, with one passkey tap (none while sync is Live and the change is routine). Machines update within a minute.</span></span></span>
       <span class="switch-line"><label class="switch"><input type="checkbox" name="push_after_save" value="1"{% if push_after_save %} checked{% endif %} aria-describedby="info-push"><span class="switch-track" aria-hidden="true"></span><span class="row-main"><span class="row-name">Push project repos</span></span></label><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Push project repos" aria-expanded="false" aria-controls="info-push">i</button><span class="info-pop" role="tooltip" id="info-push">After saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.</span></span></span>
       <button class="button-plain" type="submit">Save</button>
     </form>
-    <form method="post" action="/send/review" class="setting-row">
+    {% if offers_send %}
+    <form method="post" action="/send/review" class="setting-row" data-send-update>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="next" value="/settings?flash=sent#updates">
       <input type="hidden" name="back" value="/settings#updates">
-      <span class="row-main"><span class="row-name plain">{% if let Some(w) = waiting %}{{ w }}{% else %}Your machines have every saved change{% endif %}</span></span>
-      <button class="button-ink" type="submit" data-action="send">Send now</button>
+      <span class="row-main"><span class="row-name plain">{% if let Some(t) = needs_tap %}{{ t }}{% else if let Some(w) = waiting %}{{ w }}{% else if let Some(b) = builds_waiting %}{{ b }}{% else %}Your machines have every saved change{% endif %}</span></span>
+      <button class="button-ink" type="submit" data-action="send">Send update</button>
     </form>
-    {% if let Some(b) = builds_waiting %}<p class="marginalia" data-builds-waiting>{{ b }}</p>{% endif %}
+    {% else if let Some(w) = waiting %}
+    <div class="setting-row"><span class="row-main"><span class="row-name plain">{{ w }}</span><span class="row-desc">Background sync is sending it.</span></span></div>
+    {% endif %}
+    {% if !offers_send %}{% if let Some(b) = builds_waiting %}<p class="marginalia" data-builds-waiting>{{ b }}</p>{% endif %}{% endif %}
     <p class="marginalia warn-note" data-error hidden role="alert"></p>
     {% if !updates.is_empty() %}
     <ul class="rows">

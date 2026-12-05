@@ -7,7 +7,7 @@ Home banner and the landing page. The working app is quiet, crisp and easy to sc
 
 Refinement (2026-12-04): **Tactile Studio**. The working app feels like a piece of studio
 hardware in both themes: an anodized dark chassis or warm paper with a micro-grain, beveled
-sheets, recessed wells, tactile hardware keys that press, and a Live / Locked LED. All of it is
+sheets, recessed wells, tactile hardware keys that press, and a sync LED (Synced / Syncing… / Paused). All of it is
 CSS gradients and shadows: no images, no `data:` URLs, no inline styles.
 
 Refinement (2026-12-05): **Top transport bar, hardware keys, and slab headers**. The dark side
@@ -58,7 +58,7 @@ never the only way something is told apart, and never text colour.
 | accent | `#1A6F82` | `#3EC6E0` | links, on switches, focus |
 | problem | `#BA2A20` | `#FF6B60` | conflicts, drift, destructive actions |
 | cream | `#FFF4DC` | `#FFF4DC` | the cassette label, wordmark on dark |
-| live, locked | `#3DBE7A`, `#FFB800` | same | the sync LED: emerald while Live, amber while Locked, always beside its word |
+| live, locked | `#3DBE7A`, `#FFB800` | same | the sync LED: emerald while **Synced**, amber breathing while **Syncing…**, muted amber while **Paused** (or not synced yet), always beside its word |
 | tape | `#0A0A0C` | `#0A0A0C` | the brand banner and logo ground |
 | tape-text | `#D6D2DC` | `#D6D2DC` | the Home banner's line on tape |
 | diff-add, diff-del, diff-hunk | `#8FDCEB`, `#FF9C94`, `#A29DAA` | same | diff line text on `code-bg` (dark in both themes) |
@@ -83,13 +83,16 @@ extra text behind an intentional expand or click.
 - Top transport bar (`nav.rail`): full-width sticky faceplate under the 3px stripe trim, with
   the cassette mark and `MIXTAPE` slab wordmark on the left, beveled hardware keys for the five
   stripe sections (each wearing its stripe lamp, lit when active) plus a divider and Machines,
-  and right-aligned Live/Locked LED key, Settings / Sign out (or Sign in), and a recessed
+  and right-aligned sync key (LED and word, to Settings → Background sync), Settings / Sign out (or Sign in), and a recessed
   System / Light / Dark switch. On phones (`<= 720px`) it compacts into an icon-first bar with
   Settings holding the Appearance switch. In an installed PWA with Window Controls Overlay, the
   bar blends into the window titlebar (`env(titlebar-area-*)`).
 - Home opens directly with working content (no billboard hero banner): on a new hub only, a Get
-  started sheet (four numbered steps, done ones ticked and muted, one solid button); then five
-  count tiles in stripe order; then sync mode (when signed in) and To review.
+  started sheet (three numbered steps, done ones ticked and muted, one solid button; the
+  passkey step's one check turns background sync on); then five count tiles in stripe
+  order; then To review. Home never shows a Send row while sync is on: a sync row appears
+  in To review only when sync is paused, a new passkey list or build waits for the owner,
+  or a push failed (calmly, with no passkey ask).
 - Masthead is one clean row: optional back button on sub-pages, `24px` uppercase `Alfa Slab One`
   `h1`, quiet count, scope picker.
 - Sections sit in rounded sheets (`8px` radius, `1px` borders, a bevel and soft depth, subtle
@@ -102,8 +105,10 @@ extra text behind an intentional expand or click.
 - Explanations live behind a round **(i)** button beside a setting's name, not in sentences
   under every row: one popover open at a time, Escape or a click elsewhere closes it, and on a
   phone it docks to the bottom of the screen.
-- Sync mode reads **Live** or **Locked**, with an LED in the rail footer, on Home and on
-  Settings. The buttons are **Go live** and **Lock**.
+- Background sync (decision 0108) reads **Synced**, **Syncing…** or **Paused** on the sync
+  key in the transport bar and in Settings' **Background sync** section (`#sync`). The
+  buttons are **Pause sync** and **Resume sync** (**Turn on background sync** before the
+  first check). No durations, no Send on save, no Lock.
 - One word for bringing something into Mixtape: **Import** (and **Import all**), with the
   item named in the button's accessible name. Sensitive MCP values are **Secrets**.
 - Conflicts and problems use a red circle-exclamation icon (`!`) and terse copy.
@@ -111,14 +116,15 @@ extra text behind an intentional expand or click.
   owner has to fix on that machine (decision 0089). Things to bring in, such as Claude Code
   notes not in Mixtape yet, go to Home's To review; a choice working as meant (a hook
   skipped where its script isn't, skills outside Mixtape) is never red.
-- Words for non-technical owners: changes reach machines as "updates", never "releases"; Save
-  sends them with one passkey tap (decision 0022).
+- Words for non-technical owners: changes reach machines as "updates", never "releases";
+  Save syncs them in the background with no tap once the owner's passkey is checked
+  (decision 0108).
 
 ## Desktop app
 The tray app (`desktop/ui/`) is one ~480×680 window in the same Tactile Studio look: the 3px
 trim, the mark and `MIXTAPE` wordmark in its header, sheets, wells and keys, the System /
 Light / Dark switch, and the hub's tokens (repeated in `desktop/ui/app.css`). Its light is
-about this machine, not the hub's sync mode, so it never says Live or Locked: **Synced**
+about this machine, not the hub's background sync, so it never says Paused: **Synced**
 (emerald), **Syncing** (cyan, blinking), **Waiting** (amber: paired, no update yet),
 **Attention** (red: a fault to fix here) and **Not paired** (grey), always beside its word.
 The tray menu leads with the same line ("Synced · Update 14"). The Attention card follows

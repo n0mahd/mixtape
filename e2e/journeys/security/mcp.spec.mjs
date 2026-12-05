@@ -15,6 +15,8 @@ import { commitFiles } from "../../lib/distribute.mjs";
 import { filesContaining } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "mcp-security" } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 test.describe.configure({ mode: "serial" });
 
 /** Made up, shaped like a GitHub token; unique so any copy of it can be found. */
@@ -26,14 +28,14 @@ const history = (world, dir) =>
   execFileSync("git", ["log", "--all", "-p", "--format=%H %s"], { cwd: dir, env: sandboxEnv(world.home), encoding: "utf8", maxBuffer: 64 << 20 });
 
 /**
- * Send now from Settings. With `look`, stop on "Check before sending" and let the journey
+ * Send update from Settings. With `look`, stop on "Check before sending" and let the journey
  * inspect it (it must appear); otherwise confirm it if it appears (a first update lists
  * every hook) and wait for the sent flash.
  */
 async function send(owner, { look = false } = {}) {
   manualReview(owner);
   await owner.goto("/settings");
-  await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+  await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
   await owner.waitForURL((u) => u.pathname.startsWith("/send/review/") || u.searchParams.has("flash"));
   const onPage = new URL(owner.url()).pathname.startsWith("/send/review/");
   if (look) {

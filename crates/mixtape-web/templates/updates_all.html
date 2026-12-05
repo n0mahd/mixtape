@@ -42,7 +42,7 @@
         {% endfor %}
       </ul>
       <div class="preview-foot">
-        <p class="editor-note">{% if applicable == 0 %}Nothing here can update in one go. Open each skill to review it.{% else if !send_on_save %}Updates commit to your hub; they reach your machines with your next send.{% else if sync_active %}Sync is Live, so these routine updates reach your machines without a passkey tap.{% else %}Saving asks for one passkey tap to send these updates to your machines.{% endif %} Flagged, clashing and script updates never update in one go.</p>
+        <p class="editor-note">{% if applicable == 0 %}Nothing here can update in one go. Open each skill to review it.{% else if sync_active %}Background sync sends these updates to your machines on its own.{% else %}Background sync is paused, so these updates reach your machines once you resume it.{% endif %} Flagged, clashing and script updates never update in one go.</p>
         <a class="button-plain" href="/skills/updates">Cancel</a>
         {% if applicable > 0 %}<button class="button-ink" type="submit">Update selected</button>{% endif %}
       </div>

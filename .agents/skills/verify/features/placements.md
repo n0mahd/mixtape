@@ -17,7 +17,7 @@
 ## Sub-features
 - Per-agent switches: one switch per skill on its collapsed row (all agents) and one per
   agent in its drawer and on its page. Every switch toggles in place: one press is one
-  commit (and, with Send on save, one passkey tap), back on the same list or page with the
+  commit (sent by background sync with no tap), back on the same list or page with the
   row left open; there is no "Turn X off?" page any more. An agent that reads the same folder as another and has no setting of its own shows a
   locked switch with the reason behind an ⓘ.
 - mixtaped: an agent a skill is off for gets no link, or, when it reads a folder that must

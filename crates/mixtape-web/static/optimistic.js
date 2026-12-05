@@ -2,7 +2,7 @@
 // toggles"). A form marked data-optimistic changes the page at once and saves in the
 // background, one request at a time per form action, so quick clicks never race and are
 // never dropped. A status pill says Saving…, then Synced (background sync sent it) or
-// Saved, and asks for the passkey tap only when the hub answers that the change needs one.
+// Saved; it never asks for a passkey tap (decision 0108).
 // A refused change puts the page back as it was and says why. Without this script (or
 // without fetch) every form posts the plain way.
 //
@@ -31,7 +31,7 @@
   // and the fragments that came back still current (`ready`).
   var version = {};
   var ready = {};
-  function fresh() { return { sent: false, passkey: false, saved: false, failed: false, kept: {} }; }
+  function fresh() { return { sent: false, saved: false, failed: false, kept: {} }; }
   var round = fresh();
   var pillEl = null;
   var fadeTimer = null;
@@ -298,7 +298,6 @@
     }
     round.saved = true;
     if (j.sent) round.sent = true;
-    if (j.needs_passkey || j.send) round.passkey = true;
     item.form.querySelectorAll("[data-saved-value]").forEach(function (f) {
       f.setAttribute("data-saved-value", f.type === "checkbox" ? String(f.checked) : f.value);
     });
@@ -326,9 +325,9 @@
     });
     ids = rest;
     var sending = null;
-    // After a refusal the pill keeps the reason; anything saved waits for Send.
+    // After a refusal the pill keeps the reason. A save never asks for a passkey:
+    // background sync sends it (decision 0108).
     if (r.failed) sending = null;
-    else if (r.passkey) sending = askToSend();
     else if (r.sent) say("synced", "Synced to your machines");
     else if (r.saved) say("saved", "Saved");
     Promise.all([refresh(ids), sending]).then(function () {
@@ -336,22 +335,6 @@
       document.documentElement.removeAttribute("data-saving");
       guard(false);
       waiters.splice(0).forEach(function (run) { run(); });
-    });
-  }
-
-  // Saved, but the hub needs the owner's passkey to send it (sync is locked, or the change
-  // isn't routine). One tap sends everything saved; closing the prompt keeps it saved.
-  function askToSend() {
-    var send = window.mixtapePasskeySend;
-    var later = { label: "Send", run: askToSend };
-    if (!send || !window.PublicKeyCredential) return say("passkey", "Saved · tap your passkey to send", null);
-    var here = location.pathname + location.search + location.hash;
-    say("saving", "Tap your passkey to send…");
-    return send(here, here, "", null).then(function (done) {
-      if (done.review) return go(done.review);
-      say("synced", done.nothing ? (done.message || "Your machines have every saved change") : "Sent to your machines");
-    }, function () {
-      say("passkey", "Saved · tap your passkey to send", later);
     });
   }
 

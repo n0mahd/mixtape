@@ -1,7 +1,7 @@
-// Background sync and updatable skills (decisions 0081 and 0082), driven as the owner would:
-// one passkey tap on Home (Go live) makes routine syncing Live for 24 hours, a routine save then reaches
-// the machines with no second tap, and Lock ends it. Settings' Live duration picks a
-// longer one, up to Never expire (decision "Configurable background sync key lifetime"). Auto-update has a default on
+// Background sync and updatable skills (decisions 0082 and 0108), driven as the owner would:
+// the first passkey's one check turns background sync on for good, every save (a memory
+// note, a hook with its script, an MCP server) then reaches the machines with no tap, and
+// Pause sync stops it until Resume, one tap. Auto-update has a default on
 // Settings and a per-skill switch in a tracked skill's drawer on Skills. Update all and Add
 // from GitHub run against the GitHub stand-in (lib/github.mjs); nothing reaches the network.
 //
@@ -13,7 +13,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot } from "../../lib/owner.mjs";
+import { test, expect, shot, signIn } from "../../lib/owner.mjs";
 import { git, sandboxEnv } from "../../lib/world.mjs";
 import { lastCommit } from "../../lib/catalog.mjs";
 import { remoteHead, updateCount } from "../../lib/distribute.mjs";
@@ -96,160 +96,137 @@ async function noSideScroll(page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
 }
 
-test("one tap goes Live; a routine save then sends with no second tap; Lock locks it", async ({ owner, world, auth }) => {
-  // The first update is always signed with the passkey: Home leaves background sync out until then.
+/** Saves `text` over memory note `name`'s editor and waits for the answer. */
+async function saveNote(owner, name, edit) {
+  await owner.goto(`/memory/${name}/edit`);
+  const text = owner.locator("#editor-text");
+  await text.fill(edit(await text.inputValue()));
+  await owner.getByRole("button", { name: "Save" }).click();
+  await owner.waitForURL(/saved=/);
+}
+
+test("the first check turns sync on; saves, hooks and MCP servers then sync with no tap", async ({ owner, world, auth }) => {
+  // Enrolment ran the one check: sync is on, and Update 1 went out on its own.
+  await expect.poll(() => updateCount(owner)).toBeGreaterThanOrEqual(1);
   await owner.goto("/");
-  await expect(owner.locator("section[data-sync]")).toHaveCount(0);
-  const first = await taps(auth);
-  await owner.locator("section.get-started").getByRole("button", { name: "Send" }).click();
-  await owner.waitForURL(/\/\?sent=1/);
-  expect(await taps(auth), "the first update takes one tap").toBe(first + 1);
-
-  const band = owner.locator("section[data-sync]");
-  await expect(band).toHaveAttribute("data-sync", "locked");
-  await expect(band).toContainText("Locked");
+  const key = owner.locator("a.live-pill");
+  await expect(key).toHaveAttribute("data-sync", /synced|syncing/);
+  await expect(key).toContainText(/Synced|Syncing…/);
+  await expect(key).toHaveAttribute("href", "/settings#sync");
+  await expect(owner.locator("section.get-started")).not.toContainText("Turn on sync");
+  await expect(owner.locator("[data-sync-notice]")).toHaveCount(0);
+  await expect(owner.locator('[data-action="send"]'), "no Send while sync is on").toHaveCount(0);
   await noSideScroll(owner);
-  await shot(owner, "home: background sync locked");
+  await shot(owner, "home: synced");
 
-  const before = await taps(auth);
-  await owner.goto("/");
-  await band.getByRole("button", { name: "Go live" }).click();
-  await expect(band).toHaveAttribute("data-sync", "live");
-  await expect(band).toContainText(/Live · (23h 59m|24h 0m) left/);
-  await expect(band.getByRole("button", { name: "Lock", exact: true })).toBeVisible();
-  expect(await taps(auth), "unlocking takes one tap").toBe(before + 1);
-  await noSideScroll(owner);
-  await shot(owner, "home: background sync unlocked");
-
-  await owner.goto("/settings");
-  const section = owner.locator("#background-sync");
-  await expect(section.locator(".section-head .count")).toHaveText("Live");
-  await expect(section).toContainText(/Live until .*\d\d:\d\d UTC/);
-  // What syncs on its own and what always asks sits behind Live sync's (i).
-  await section.getByRole("button", { name: "About Live sync" }).click();
+  await owner.goto("/settings#sync");
+  const section = owner.locator("#sync");
+  await expect(section).toContainText("Syncing automatically");
+  await expect(section.getByRole("button", { name: "Pause sync" })).toBeVisible();
+  for (const gone of ["Send on save", "Live duration", "Go live", "Send now"]) {
+    await expect(owner.getByText(gone, { exact: false }), gone).toHaveCount(0);
+  }
+  // What syncs on its own and what always asks sits behind the (i).
+  await section.getByRole("button", { name: "About background sync" }).click();
   await expect(section.getByRole("tooltip")).toBeVisible();
   await expect(section.getByRole("tooltip")).toContainText("Always asks for your passkey");
   await owner.keyboard.press("Escape");
   await expect(section.getByRole("tooltip")).toBeHidden();
+  expect(await axe(owner)).toEqual([]);
   await noSideScroll(owner);
-  await shot(owner, "settings: background sync unlocked");
+  await shot(owner, "settings: background sync on");
 
-  // A routine save: committed, signed by the hub's delegation and sent, with no prompt.
-  const updates = await updateCount(owner);
-  const unlocked = await taps(auth);
-  await owner.goto("/memory/user-tz/edit");
-  const text = owner.locator("#editor-text");
-  await text.fill((await text.inputValue()).replace("Eastern.", "Eastern, synced on its own."));
-  await owner.getByRole("button", { name: "Save" }).click();
-  await owner.waitForURL(/sent=1/);
+  const tapped = await taps(auth);
+  // A memory save: committed, signed by background sync and pushed, with no prompt.
+  let updates = await updateCount(owner);
+  await saveNote(owner, "user-tz", (t) => t.replace("Eastern.", "Eastern, synced on its own."));
+  await expect(owner).toHaveURL(/sent=1/);
   await expect(owner.locator(".flash")).toHaveText("Saved");
-  await shot(owner, "routine save sent without a tap");
-  expect(await taps(auth), "no second passkey tap").toBe(unlocked);
-  expect(remoteHead(world, "Knowledge")).toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
-  expect(await updateCount(owner), "the save became the next update").toBe(updates + 1);
+  await expect.poll(() => remoteHead(world, "Knowledge")).toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
+  await expect.poll(() => updateCount(owner), "the save became the next update").toBe(updates + 1);
+  await shot(owner, "memory save synced without a tap");
 
-  // Lock now on Home returns to Home, locked.
-  await owner.goto("/");
-  await band.getByRole("button", { name: "Lock", exact: true }).click();
-  await owner.waitForURL((u) => u.pathname === "/");
-  await expect(band).toHaveAttribute("data-sync", "locked");
-  await owner.goto("/settings");
-  await expect(section.locator(".section-head .count")).toHaveText("Locked");
-  await expect(section.getByRole("button", { name: "Go live" })).toBeVisible();
-  await shot(owner, "settings: background sync locked again");
+  // A hook with its script syncs too: no check page.
+  updates = await updateCount(owner);
+  await owner.goto("/hooks/new");
+  await owner.getByLabel("Name", { exact: true }).fill("guard");
+  await owner.getByLabel("Description").fill("Guard every tool call");
+  await owner.getByText("Before a tool", { exact: true }).click();
+  await owner.getByLabel("Tools").fill("Bash");
+  await owner.getByLabel("Text").fill("#!/bin/sh\nexit 0\n");
+  await owner.getByRole("button", { name: "Create" }).click();
+  await owner.waitForURL(/\/hooks\?.*sent=1/);
+  await expect.poll(() => updateCount(owner), "the hook became the next update").toBe(updates + 1);
+
+  // An MCP server too.
+  updates = await updateCount(owner);
+  await owner.goto("/mcp/new");
+  await owner.getByLabel("Name", { exact: true }).fill("docs");
+  await owner.getByLabel("Description").fill("The team's docs");
+  await owner.getByLabel("Command", { exact: true }).fill("docs-mcp");
+  await owner.getByRole("button", { name: "Save" }).click();
+  await owner.waitForURL((u) => u.pathname === "/mcp" && u.searchParams.has("sent"));
+  await expect.poll(() => updateCount(owner), "the server became the next update").toBe(updates + 1);
+
+  expect(await taps(auth), "not one passkey tap for any of it").toBe(tapped);
 });
 
-test("a closed passkey prompt leaves sync Locked and says so", async ({ owner, auth }) => {
-  await owner.goto("/settings");
-  const section = owner.locator("#background-sync");
+test("Pause sync holds saves, survives a sign-in, and Resume is one tap", async ({ owner, world, auth }) => {
+  await owner.goto("/settings#sync");
+  const section = owner.locator("#sync");
+  await section.getByRole("button", { name: "Pause sync" }).click();
+  await owner.waitForURL(/\/settings/);
+  await expect(section).toHaveAttribute("data-sync", "paused");
+  await expect(owner.locator("a.live-pill")).toContainText("Paused");
+  await expect(section.getByRole("button", { name: "Resume sync" })).toBeVisible();
+  await shot(owner, "settings: paused");
+
+  // A save while paused stays on the hub; Home says so and offers Resume.
+  const updates = await updateCount(owner);
+  await saveNote(owner, "user-tz", (t) => `${t.trimEnd()}\nSaved while paused.\n`);
+  await expect(owner).not.toHaveURL(/sent=1/);
+  expect(await updateCount(owner), "nothing sent while paused").toBe(updates);
+  await owner.goto("/");
+  const notice = owner.locator('[data-sync-notice="paused"]');
+  await expect(notice).toContainText("Background sync is paused");
+  await expect(notice.getByRole("button", { name: "Resume" })).toBeVisible();
+  await noSideScroll(owner);
+  await shot(owner, "home: paused, a change waits");
+
+  // Signing in again doesn't resume it.
+  await owner.context().clearCookies();
+  await signIn(owner, world, "/");
+  await expect(owner.locator('[data-sync-notice="paused"]')).toBeVisible();
+
+  // Resume: one tap, and what waited goes out.
+  const before = await taps(auth);
+  await owner.locator('[data-sync-notice="paused"]').getByRole("button", { name: "Resume" }).click();
+  await expect(owner.locator("a.live-pill")).toHaveAttribute("data-sync", /synced|syncing/);
+  expect(await taps(auth), "resuming takes one tap").toBe(before + 1);
+  await expect.poll(() => updateCount(owner), "what waited went out").toBe(updates + 1);
+  await owner.goto("/");
+  await expect(owner.locator("[data-sync-notice]")).toHaveCount(0);
+  await shot(owner, "home: resumed");
+});
+
+test("a closed passkey prompt on Resume leaves sync paused and says so", async ({ owner, auth }) => {
+  await owner.goto("/settings#sync");
+  const section = owner.locator("#sync");
+  await section.getByRole("button", { name: "Pause sync" }).click();
+  await expect(section).toHaveAttribute("data-sync", "paused");
   await auth.refuse();
   try {
-    await section.getByRole("button", { name: "Go live" }).click();
-    await expect(section.getByRole("alert")).toContainText(/sync stays Locked|passkey/i);
+    await section.getByRole("button", { name: "Resume sync" }).click();
+    await expect(section.getByRole("alert")).toContainText(/sync stays paused|passkey/i);
   } finally {
     await auth.refuse(false);
   }
-  await expect(section.locator(".section-head .count")).toHaveText("Locked");
-  await shot(owner, "settings: unlock cancelled");
-});
-
-test("Live duration: 1 week goes live in one step, Never expire shows no expiry and still syncs routine saves, Lock locks it", async ({ owner, world, auth }) => {
-  await owner.goto("/settings");
-  const section = owner.locator("#background-sync");
-  const lifetime = section.getByLabel("Live duration", { exact: true });
-  await expect(lifetime).toHaveValue("24h");
-  await noSideScroll(owner);
-  await shot(owner, "settings: key lifetime picker");
-
-  // Picking 1 week counts at once: going live without Save asks for a week and keeps it.
-  await lifetime.selectOption("1w");
-  const week = section.getByRole("button", { name: "Go live" });
-  await expect(week).toBeVisible();
-  const before = await taps(auth);
-  await week.click();
-  await expect(section.locator(".section-head .count")).toHaveText("Live");
-  expect(await taps(auth), "unlocking takes one tap").toBe(before + 1);
-  await expect(section).toContainText(/Live until \d{4}-\d\d-\d\d \d\d:\d\d UTC/);
-  await expect(section).toContainText(/(6d 23h|7d 0h) left/);
-  await expect(section.getByLabel("Live duration", { exact: true })).toHaveValue("1w");
-  await shot(owner, "settings: unlocked for a week");
-  await section.getByRole("button", { name: "Lock", exact: true }).click();
-  await owner.waitForURL(/\/settings/);
-  await expect(section.locator(".section-head .count")).toHaveText("Locked");
-  await owner.goto("/");
-  await expect(owner.locator("section[data-sync]").getByRole("button", { name: "Go live" })).toBeVisible();
-
-  // Never expire, saved with the picker's own Save.
-  await owner.goto("/settings");
-  await section.getByLabel("Live duration", { exact: true }).selectOption("never");
-  await section.locator("#sync-lifetime").getByRole("button", { name: "Save" }).click();
-  await owner.waitForURL(/flash=saved/);
-  await expect(section.getByLabel("Live duration", { exact: true })).toHaveValue("never");
-  await expect(section).toContainText("Go live until you lock it.");
-  const never = section.getByRole("button", { name: "Go live" });
-  await expect(never).toBeVisible();
-  const locked = await taps(auth);
-  await never.click();
-  await expect(section.locator(".section-head .count")).toHaveText("Live");
-  expect(await taps(auth), "unlocking takes one tap").toBe(locked + 1);
-  await expect(section).toContainText("Live · no expiry");
-  await expect(section.locator("[data-expires-at]")).toHaveCount(0);
-  await expect(section.getByRole("button", { name: "Lock", exact: true })).toBeVisible();
-  expect(await axe(owner)).toEqual([]);
-  await noSideScroll(owner);
-  await shot(owner, "settings: unlocked with no expiry");
-
-  const band = owner.locator("section[data-sync]");
-  await owner.goto("/");
-  await expect(band).toHaveAttribute("data-sync", "live");
-  await expect(band).toContainText("Live · no expiry");
-  await expect(band.locator("[data-expires-at]")).toHaveCount(0);
-  expect(await axe(owner)).toEqual([]);
-  await noSideScroll(owner);
-  await shot(owner, "home: background sync unlocked, no expiry");
-
-  // A routine save still sends on its own, with no tap.
-  const updates = await updateCount(owner);
-  const unlocked = await taps(auth);
-  await owner.goto("/memory/user-tz/edit");
-  const text = owner.locator("#editor-text");
-  await text.fill(`${(await text.inputValue()).trimEnd()}\nKept in sync without expiry.\n`);
-  await owner.getByRole("button", { name: "Save" }).click();
-  await owner.waitForURL(/sent=1/);
-  await expect(owner.locator(".flash")).toHaveText("Saved");
-  expect(await taps(auth), "no second passkey tap").toBe(unlocked);
-  expect(remoteHead(world, "Knowledge")).toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
-  expect(await updateCount(owner), "the save became the next update").toBe(updates + 1);
-  await shot(owner, "routine save sent under a key with no expiry");
-
-  // Lock now ends it.
-  await owner.goto("/");
-  await band.getByRole("button", { name: "Lock", exact: true }).click();
-  await owner.waitForURL((u) => u.pathname === "/");
-  await expect(band).toHaveAttribute("data-sync", "locked");
-  await expect(band.getByRole("button", { name: "Go live" })).toBeVisible();
-  await expect(band).toContainText("on their own until you lock it");
-  await shot(owner, "home: locked again, next unlock until locked");
+  await owner.reload();
+  await expect(section).toHaveAttribute("data-sync", "paused");
+  await shot(owner, "settings: resume cancelled");
+  // Back on for the rest of the file.
+  await section.getByRole("button", { name: "Resume sync" }).click();
+  await expect(owner.locator("a.live-pill")).toHaveAttribute("data-sync", /synced|syncing/);
 });
 
 test("Auto-update: the default on Settings and one skill's own setting on Skills", async ({ owner, world }) => {
@@ -297,7 +274,7 @@ test("Update all lists what can go in one go and updates the ticked skills", asy
   const tick = owner.getByRole("checkbox", { name: /tone/ });
   await expect(tick).toBeChecked();
   await expect(owner.locator(".preview-list li", { hasText: "tone" }).locator(".row-kind")).toHaveText("Clean");
-  await expect(owner.locator(".preview-foot")).toContainText("Saving asks for one passkey tap");
+  await expect(owner.locator(".preview-foot")).toContainText("Background sync sends these updates to your machines on its own.");
   expect(await axe(owner)).toEqual([]);
   await noSideScroll(owner);
   await shot(owner, "update all preview");

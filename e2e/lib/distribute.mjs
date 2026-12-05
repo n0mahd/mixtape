@@ -97,15 +97,57 @@ export async function updateCount(owner) {
   return Number(await owner.locator("#updates .section-head .count").textContent());
 }
 
-/** Presses Send now in Settings (one passkey tap) and waits for the page it leads to. */
+/**
+ * Gets every saved change into an update and waits until it is stored. Background sync
+ * (decision 0108) sends saves on its own, with no tap: this waits for it to settle. While
+ * sync is paused, or a new passkey list or mixtaped build waits for the owner, Settings
+ * offers Send update instead, and this presses it (one passkey tap).
+ */
 export async function sendNow(owner) {
-  await owner.goto("/settings");
-  await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
-  // Sent (through "Check before sending" when hooks changed), or nothing new to send.
+  let state = "";
+  await expect
+    .poll(
+      async () => {
+        state = await syncState(owner);
+        return state;
+      },
+      { timeout: 30000, intervals: [250, 500, 1000] },
+    )
+    .not.toBe("busy");
+  if (state !== "send") return;
+  await owner.locator("#updates [data-send-update] [data-action='send']").click();
+  // Sent (through "Check before sending" when hooks or passkeys changed), or nothing new.
   await Promise.race([
     owner.waitForURL(/flash=sent/),
     owner.locator("#updates").getByText(NOTHING_NEW).waitFor(),
   ]);
+}
+
+/**
+ * Settings' view of background sync: "send" when it offers an owner-signed Send, "busy"
+ * while a round runs or a change waits for one, else the sync key's state ("synced",
+ * "held", "paused" or "off").
+ */
+export async function syncState(owner) {
+  await owner.goto("/settings");
+  if (await owner.locator("#updates [data-send-update]").count()) return "send";
+  const state = (await owner.locator("#sync").getAttribute("data-sync")) ?? "off";
+  const sending = await owner.locator("#updates").getByText("Background sync is sending it.").count();
+  return state === "syncing" || sending ? "busy" : state;
+}
+
+/** Pause sync in Settings: changes stay on the hub until Resume. */
+export async function pauseSync(owner) {
+  await owner.goto("/settings#sync");
+  await owner.locator("#sync").getByRole("button", { name: "Pause sync" }).click();
+  await owner.locator('#sync[data-sync="paused"]').waitFor();
+}
+
+/** Resume sync in Settings: one passkey tap. */
+export async function resumeSync(owner) {
+  await owner.goto("/settings#sync");
+  await owner.locator("#sync").getByRole("button", { name: "Resume sync" }).click();
+  await owner.locator('#sync[data-sync]:not([data-sync="paused"]):not([data-sync="off"])').waitFor();
 }
 
 /** What Send says when the machines already have everything (decision 0040's branch). */

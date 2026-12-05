@@ -58,7 +58,8 @@ test("Add a machine shows one install command that works once", async ({ owner, 
 
   await owner.goto("/machines");
   await expect(ledgerOf(owner, "first").locator(".ledger-sum")).toHaveText("1 paired");
-  await expect(ledgerOf(owner, "first").locator(".client-row")).toContainText("No update yet");
+  // Background sync sent update 1 when the passkey was checked; first hasn't taken it yet.
+  await expect(ledgerOf(owner, "first").locator(".client-row")).toContainText("Hasn't applied an update");
   await shot(owner, "two machines paired");
 });
 

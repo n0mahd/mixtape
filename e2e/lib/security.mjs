@@ -9,7 +9,7 @@ import path from "node:path";
 import { expect } from "@playwright/test";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { BIN, REPO, machine, rawRequest, sandboxEnv, stopHub } from "./world.mjs";
-import { pairCode } from "./distribute.mjs";
+import { pairCode, sendNow as syncOrSend } from "./distribute.mjs";
 
 /**
  * Runs mixtaped for machine `m` without blocking the event loop. `m.mixtaped()` is
@@ -62,13 +62,13 @@ export async function ownerSecrets(page) {
   return { cookie, csrf };
 }
 
-/** Sends from Settings → Updates with one passkey tap; returns the number shown. */
+/**
+ * Gets what is saved into an update (background sync sends it, or Send update while sync
+ * is paused or a build waits, with one tap); returns the newest update's number.
+ */
 export async function sendNow(page) {
+  await syncOrSend(page);
   await page.goto("/settings#updates");
-  const before = await page.locator("#updates .rows li").count();
-  await page.getByRole("button", { name: "Send now" }).click();
-  await page.waitForURL(/flash=sent/);
-  await expect(page.locator("#updates .rows li")).toHaveCount(before + 1);
   const top = await page.locator("#updates .rows li").first().innerText();
   return Number(/Update (\d+)/.exec(top)[1]);
 }

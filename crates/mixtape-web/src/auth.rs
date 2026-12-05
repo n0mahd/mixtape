@@ -74,6 +74,14 @@ pub enum Flow {
         state: Box<PasskeyAuthentication>,
         next: String,
     },
+    /// A sign-in whose one passkey tap also signs a full-scope background sync delegation
+    /// (decision 0108): the challenge is the delegation's, `pending` its ceremony in
+    /// [`crate::delegation::DelegationStore`], bound to `bind`.
+    SignInSync {
+        pending: String,
+        bind: String,
+        next: String,
+    },
     /// A fresh tap from an enrolled passkey for one sensitive action.
     Confirm {
         state: Box<PasskeyAuthentication>,

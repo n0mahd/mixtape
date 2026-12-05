@@ -3,13 +3,14 @@
 // hand after the install: every update reaches the VMs through their own
 // mixtaped.timer, so this is the day as the owner's machines live it.
 //
-// One tap unlocks background sync; a skill and the global instructions then reach both
-// VMs with no further tap. Ubuntu goes offline (its hub link dropped), a routine save
-// goes out signed by the 24-hour delegation, and Ubuntu's own clock moves past the
-// delegation's expiry. Back online, Ubuntu refuses that update on its own clock, and a
-// hook change, which always takes the passkey, brings it back. Last, the check the hub
-// makes before it runs an MCP server walled off, run on stock Ubuntu: AppArmor's
-// unprivileged-userns restriction stops bubblewrap until the sysctl is turned off.
+// Background sync is on from the first passkey check (decision 0108); the one tap is
+// Send update for the guests' mixtaped build. A skill and the global instructions then
+// reach both VMs with no tap. Ubuntu goes offline (its hub link dropped), a routine save
+// and a hook change go out signed by the delegation, and Ubuntu's own clock moves a day
+// on. Back online, Ubuntu takes both on its own timer: the delegation never expires, it
+// ends only with Pause. Last, the check the hub makes before it runs an MCP server walled
+// off, run on stock Ubuntu: AppArmor's unprivileged-userns restriction stops bubblewrap
+// until the sysctl is turned off.
 
 import { test, expect, shot, publishGuestBuild, waitUntil, GUEST_HOME } from "../../lib/vm.mjs";
 import { pairCode, sendNow, updateCount } from "../../lib/distribute.mjs";
@@ -29,49 +30,34 @@ const copyOf = (rel) => `${GUEST_HOME}/.local/share/mixtape/sources/knowledge/${
 const appliedByTimer = (vm, n) =>
   waitUntil(async () => (await vm.lastApplied()) === n, `${vm.name} to apply update ${n} on its own timer`, { timeout: 180000 });
 
-/** The Machines page, reloaded until `vm`'s row says `text` (mixtaped reports each pass). */
-async function machinesSay(owner, vm, text) {
-  await waitUntil(
-    async () => {
-      await owner.goto("/machines");
-      return ((await clientRow(owner, vm.hostname).textContent()) ?? "").includes(text);
-    },
-    `Machines to say "${text}" for ${vm.hostname}`,
-    { timeout: 180000, every: 10000 },
-  );
-}
-
-test("Ubuntu and Arch install from the one-liner and take update 1", async ({ owner, world, fleet }) => {
+test("Ubuntu and Arch install from the one-liner and take the newest update", async ({ owner, world, fleet }) => {
   publishGuestBuild(world);
   [ubuntu, arch] = await Promise.all([
     fleet.start({ name: "ubuntu", distro: "ubuntu", hostname: "vm-ubuntu" }),
     fleet.start({ name: "arch", distro: "arch", hostname: "vm-arch" }),
   ]);
   await sendNow(owner);
+  const first = await updateCount(owner);
   for (const vm of [ubuntu, arch]) {
     await vm.exec("mkdir -p ~/.claude ~/.codex", { check: true });
     const { command } = await pairCode(owner);
     const r = await vm.exec(command);
     test.info().attach(`install on ${vm.name}`, { body: both(r) });
     expect(r.code, both(r)).toBe(0);
-    expect(await vm.lastApplied()).toBe(1);
+    expect(await vm.lastApplied()).toBe(first);
   }
   await owner.goto("/machines");
   for (const vm of [ubuntu, arch])
-    await expect(clientRow(owner, vm.hostname).locator(".row-desc.ok")).toHaveText(/^Update 1, up to date/);
-  await shot(owner, "machines: two real machines on update 1");
+    await expect(clientRow(owner, vm.hostname).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${first}, up to date`));
+  await shot(owner, "machines: two real machines up to date");
 });
 
-test("one tap unlocks background sync; a skill and the instructions reach both VMs by their timers with no tap", async ({ owner, auth }) => {
+test("a skill and the instructions reach both VMs by their timers with no tap", async ({ owner, auth }) => {
   await owner.goto("/");
-  const band = owner.locator("section[data-sync]");
-  let before = await taps(auth);
-  await band.getByRole("button", { name: "Go live" }).click();
-  await expect(band).toHaveAttribute("data-sync", "live");
-  expect(await taps(auth), "unlocking takes one tap").toBe(before + 1);
-  await shot(owner, "home: background sync unlocked");
+  await expect(owner.locator("a.live-pill")).toHaveAttribute("data-sync", /synced|syncing/);
+  await shot(owner, "home: background sync on");
 
-  before = await taps(auth);
+  const before = await taps(auth);
   const start = await updateCount(owner);
   await owner.goto("/skills/private/pdf-tools");
   await openEditor(owner, "pdf-tools");
@@ -98,56 +84,44 @@ test("one tap unlocks background sync; a skill and the instructions reach both V
   expect(await taps(auth)).toBe(before);
 });
 
-test("offline past the delegation's expiry on its own clock, Ubuntu refuses the delegated update; a passkey-signed hook change brings it back", async ({ owner, auth }) => {
+test("offline a day on its own clock, Ubuntu takes the delegated updates when it is back", async ({ owner, auth }) => {
   const kept = await ubuntu.lastApplied();
   await ubuntu.disconnectHub();
   expect(await ubuntu.reachesHub(), "Ubuntu is offline").toBe(false);
 
-  // A routine save while Ubuntu is away: the delegation signs it, Arch takes it.
-  let before = await taps(auth);
+  // While Ubuntu is away: a routine save and a hook change, both signed by the
+  // delegation with no tap; Arch takes them.
+  const before = await taps(auth);
   await owner.goto("/memory/user-tz");
   await openEditor(owner, "user-tz");
   await saveText(owner, "---\nname: user-tz\ndescription: The owner's time zone\nmetadata:\n  type: user\n  host: all\n---\nEastern, and the VMs keep their own clocks. See [[verify-outcomes]].\n");
   await expect(owner).toHaveURL(/sent=1/);
-  expect(await taps(auth), "routine: no tap").toBe(before);
-  const delegated = await updateCount(owner);
-  await appliedByTimer(arch, delegated);
-
-  // A day passes on Ubuntu's clock (and only there): the delegation it was signed under
-  // has expired by the time Ubuntu sees it.
-  await ubuntu.setClockOffset(25 * 3600);
-  expect(await ubuntu.clock()).toBeGreaterThan(Math.floor(Date.now() / 1000) + 24 * 3600);
-  await ubuntu.reconnectHub();
-  await machinesSay(owner, ubuntu, `refused update ${delegated}`);
-  const log = await ubuntu.mixtapedLog();
-  test.info().attach("mixtaped.service on Ubuntu (clock +25h)", { body: log });
-  expect(log).toContain(`refused update ${delegated}`);
-  expect(log).toContain("the delegation has expired");
-  expect(await ubuntu.lastApplied(), "nothing applied").toBe(kept);
-  await expect(clientRow(owner, ubuntu.hostname)).toContainText(`refused update ${delegated}`);
-  await shot(owner, "machines: ubuntu refused the expired delegation");
-
-  // The owner's passkey signs a hook change; owner-signed updates don't expire, so
-  // Ubuntu takes it, and with it everything it refused.
-  before = await taps(auth);
   await owner.goto("/hooks/global/no-rm/edit");
   await owner.getByLabel("Script text").fill("#!/bin/sh\n# Tightened today.\nexit 0\n");
   await press(owner, owner.getByRole("button", { name: "Save" }), /\/hooks\?.*sent=1/);
-  expect(await taps(auth), "a hook change takes the passkey even while unlocked").toBe(before + 1);
-  const signed = await updateCount(owner);
-  expect(signed).toBe(delegated + 1);
-  for (const vm of [ubuntu, arch]) {
-    await appliedByTimer(vm, signed);
-    expect(await vm.read(copyOf("hooks/no-rm/check.sh"))).toContain("Tightened today.");
-  }
+  expect(await taps(auth), "no tap for either").toBe(before);
+  await waitUntil(async () => (await updateCount(owner)) === kept + 2, "both saves to become updates", { timeout: 30000 });
+  const newest = await updateCount(owner);
+  await appliedByTimer(arch, newest);
+
+  // A day passes on Ubuntu's clock (and only there). The delegation never expires, so
+  // back online Ubuntu takes both on its own timer.
+  await ubuntu.setClockOffset(25 * 3600);
+  expect(await ubuntu.clock()).toBeGreaterThan(Math.floor(Date.now() / 1000) + 24 * 3600);
+  await ubuntu.reconnectHub();
+  await appliedByTimer(ubuntu, newest);
+  const log = await ubuntu.mixtapedLog();
+  test.info().attach("mixtaped.service on Ubuntu (clock +25h)", { body: log });
+  expect(log).not.toContain("refused");
+  for (const vm of [ubuntu, arch]) expect(await vm.read(copyOf("hooks/no-rm/check.sh"))).toContain("Tightened today.");
   expect(await ubuntu.read("~/.claude/settings.json")).toContain("mixtape:no-rm");
   await ubuntu.restoreClock();
   expect(Math.abs((await ubuntu.clock()) - Math.floor(Date.now() / 1000))).toBeLessThan(120);
 
   await owner.goto("/machines");
   for (const vm of [ubuntu, arch])
-    await expect(clientRow(owner, vm.hostname).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${signed}, up to date`));
-  await shot(owner, "machines: ubuntu caught up after the passkey-signed update");
+    await expect(clientRow(owner, vm.hostname).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${newest}, up to date`));
+  await shot(owner, "machines: ubuntu caught up after a day away");
 });
 
 test("stock Ubuntu 24.04: AppArmor stops the hub's bubblewrap check until unprivileged user namespaces are allowed", async () => {

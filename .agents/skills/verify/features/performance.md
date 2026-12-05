@@ -33,7 +33,7 @@ and apply.
   places all 300 bulk skills in `~/.claude/skills`.
 
 ## How to get to it (owner's view)
-Settings → untick "Send on save" → Save; Skills → a skill →
+Skills → a skill →
 Edit → Save; front page → Send. On the machine: the install command's code, then mixtaped.
 
 ## Journeys

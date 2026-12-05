@@ -15,6 +15,8 @@ import { agentsOnHub } from "../../lib/library.mjs";
 // Three agents on the hub, as an owner has: every skill row gets its switches and drawer.
 const seed = bigStore({ skills: 300, notes: 300, projects: 5 });
 test.use({ worldOptions: { purpose: "perf", seedWith: (world) => { seed(world); agentsOnHub(world, ".claude", ".codex", ".pi/agent"); } } });
+// Sync paused (decision 0108), so Save is timed alone and Send update on its own.
+test.use({ sync: false });
 
 const BASELINE = path.join(import.meta.dirname, "../../perf-baseline.json");
 const FLOOR = { fcp: 1000, load: 1000, save: 2000, send: 3000, mixtaped_run: 3000 };
@@ -55,13 +57,7 @@ test("a big store stays quick to read, save, send and apply", async ({ owner, wo
     return { sent: n.encodedBodySize, html: n.decodedBodySize, nodes: document.getElementsByTagName("*").length };
   });
 
-  // Save alone: switch off "send when I save" first, so Send is timed on its own.
-  await owner.goto("/settings");
-  const sendOnSave = owner.getByRole("checkbox", { name: /Send on save/ });
-  if (await sendOnSave.isChecked()) await sendOnSave.uncheck({ force: true });
-  await owner.locator("form.setting-row", { has: sendOnSave }).getByRole("button", { name: "Save", exact: true }).click();
-  await expect(sendOnSave).not.toBeChecked();
-
+  // Save alone: sync is paused, so the save only commits.
   const before = git(world, world.knowledge, "rev-parse", "HEAD");
   await owner.goto("/skills/private/bulk-skill-150/edit");
   const text = owner.getByLabel("File text");
@@ -74,11 +70,11 @@ test("a big store stays quick to read, save, send and apply", async ({ owner, wo
   expect(git(world, world.knowledge, "rev-parse", "HEAD")).not.toBe(before);
   expect(git(world, world.knowledge, "show", "HEAD:skills/bulk-skill-150/SKILL.md")).toContain("Timed save.");
 
-  // Send: one passkey tap builds and signs the update.
-  await owner.goto("/");
+  // Send update: one passkey tap builds and signs the update.
+  await owner.goto("/settings#updates");
   t0 = Date.now();
-  await owner.getByRole("button", { name: "Send", exact: true }).click();
-  await owner.waitForURL(/sent=1/, { timeout: 60000 });
+  await owner.locator("#updates [data-send-update] [data-action='send']").click();
+  await owner.waitForURL(/flash=sent/, { timeout: 60000 });
   numbers.send = Date.now() - t0;
   await shot(owner, "sent");
 

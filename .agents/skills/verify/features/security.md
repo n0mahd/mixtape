@@ -39,6 +39,7 @@ until the product changes.
 - `POST /delegation/start`
 - `POST /delegation/finish`
 - `POST /delegation/revoke`
+- `POST /settings/sync/pause`
 - `GET /delegation/status`
 - `POST /machines/pair`
 - `POST /machines/forget`
@@ -66,7 +67,7 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 
 | Threat / promise | Proven by |
 |---|---|
-| Hub compromise: the hub can't sign | `updates.spec.mjs`: edited update bytes refused; update signed by a key the machine never enrolled refused (with a control signed by the owner's key, accepted); `send.spec.mjs`: a stolen session can't finish a send without the passkey, and an old owner assertion can't sign a new update. Timed 24-hour delegation (`POST /delegation/start`, `POST /delegation/finish`, `POST /delegation/revoke`, `GET /delegation/status`) requires a passkey tap and is cryptographically bounded to routine-only diffs on every client (`crates/mixtape-verify/tests/verify.rs`, `crates/mixtape-client/tests/delegation.rs`, `crates/mixtape-web/src/delegation.rs`) |
+| Hub compromise: the hub can't sign | `updates.spec.mjs`: edited update bytes refused; update signed by a key the machine never enrolled refused (with a control signed by the owner's key, accepted); `send.spec.mjs`: a stolen session can't finish a send without the passkey, and an old owner assertion can't sign a new update. Background sync's delegation (`POST /delegation/start`, `POST /delegation/finish`, Pause via `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status`; also signed by the sign-in tap) requires a passkey tap, ends everywhere with Pause's revocation epoch, and can never change the trusted passkeys or mixtaped builds on any client (`crates/mixtape-verify/tests/verify.rs`, `crates/mixtape-client/tests/full_delegation.rs`, `crates/mixtape-client/tests/delegation.rs`, `crates/mixtape-web/src/delegation.rs`) |
 | Passkey enrolment | `enrolment.spec.mjs`: first run claimed once; enrol needs a session and its CSRF token once a passkey exists; setup link works once; `enrolment-clock.spec.mjs`: first-run window closes, setup link expires |
 | Another tailnet device | `identity.spec.mjs` (no login, near-miss logins, socket 0600 in a 0700 folder); `stranger.spec.mjs` (login not allowed, forged header replaced by the proxy, no first-run enrolment); `sessions.spec.mjs`; `client-api.spec.mjs` |
 | A taken-over hub reaching machines over SSH | The hub runs no SSH: `distribute/ssh.spec.mjs` (the old `/machines/pair/ssh` route answers 404, `mixtape-hub add-machine` gone, nothing reaches ssh); installs over SSH run only from the owner's computer with `mixtaped machines add` |
@@ -89,8 +90,8 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 | A compromised MCP package run on the hub | Rust: `crates/mixtape-gateway/src/sandbox.rs` tests (`only_narrow_unhidden_paths_are_read`: `~`, `/`, `~/.ssh`, credential and agent stores, `~/.bash_history`, the state folder, a parent of it or a link into it, sockets, `/run`, `/dev`, `/proc`, `/sys` are never shown; `a_home_behind_a_link_is_walled_off_the_same`; `only_a_bubblewrap_root_alone_can_change_is_used`), `tests/sandbox.rs` `a_home_behind_a_link_hides_the_keystore_the_same`, `tests/hub_run.rs` (`each_start_gets_its_own_work_folder`, `a_changed_command_starts_with_an_empty_home`); `hub-sandbox.spec.mjs`: a hub server reads none of the keystore, its identity, `hub.toml`, the repos or `~/.ssh`, sees only its own folder of the state, and still answers a tool call with its key; `hub-sandbox-refused.spec.mjs`: without bubblewrap none starts; Rust: `crates/mixtape-gateway/tests/sandbox.rs` (its `/tmp` and work folder are its own, the network works, a daemon dies with its server); `crates/mixtape-hub/tests/service_unit.rs`: the hub's systemd unit keeps its hardening and none of the settings that would stop bubblewrap (any mount-namespace setting makes bwrap look not root's) |
 
 ## How to get to it (owner's view)
-- Send: Settings → Updates → **Send now** (one passkey tap), or save an edit with
-  "Send on save" on.
+- Send: any save, sent by background sync once the passkey was checked; while sync is
+  paused, Settings → Updates → **Send update** (one passkey tap).
 - Pair: Machines → **Pair** shows `curl … | sh -s -- <code>`; the journeys run
   `mixtaped pair <hub> <code>` with that code.
 - CLI token: Settings → CLI tokens → name → **Create token**; revoke with the bin icon.

@@ -818,7 +818,8 @@ fn valid_delegation_and_delegated_release_verify() {
     assert_eq!(
         verified.trust_level(),
         TrustLevel::Delegated {
-            expires_at: del.expires_at
+            expires_at: del.expires_at,
+            scope: DelegationScope::RoutineOnly,
         }
     );
 
@@ -1087,7 +1088,8 @@ fn l1_already_applied_preserves_real_trust_level_and_m5_verify_stored_allows_exp
     assert_eq!(
         reapplied.trust_level(),
         TrustLevel::Delegated {
-            expires_at: del.expires_at
+            expires_at: del.expires_at,
+            scope: DelegationScope::RoutineOnly,
         }
     );
 
@@ -1141,7 +1143,8 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
         assert_eq!(
             verified.trust_level(),
             TrustLevel::Delegated {
-                expires_at: del.expires_at
+                expires_at: del.expires_at,
+                scope: DelegationScope::RoutineOnly,
             }
         );
         let applied = already_applied(rel, 2, &verified.digest_hex()).unwrap();
@@ -1217,5 +1220,85 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
     assert_eq!(
         verify_delegation(&forged, ORIGIN, &keys, now).unwrap_err(),
         VerifyError::UnknownKey
+    );
+}
+
+/// Decision 0108: a full-scope, never-expiring delegation carries a newly paired machine's
+/// first update, but never a change to the owner keys, and Pause's revocation epoch ends it.
+#[test]
+fn a_full_delegation_signs_the_first_update_but_never_a_key_change() {
+    let owner = Owner::es256(1);
+    let extra = Owner::es256(2);
+    let delegate = ed25519_dalek::SigningKey::from_bytes(&[41u8; 32]);
+    let now = 1_700_000_000;
+    let keys = [owner.key()];
+    let full = Delegation {
+        format: FORMAT,
+        hub: ORIGIN.to_owned(),
+        delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        issued_at: now,
+        expires_at: None,
+        scope: DelegationScope::Full,
+    };
+    assert_eq!(
+        verify_delegation(&sign_delegation(&owner, &full), ORIGIN, &keys, now + 5).unwrap(),
+        full
+    );
+
+    // Update 1 on a machine that has applied nothing yet.
+    let m1 = manifest_with_keys(1, now + 10, keys.to_vec());
+    let first = make_delegated_release(&owner, &delegate, &full, &m1, 1);
+    let verified = verify_release_at(&first, ORIGIN, &keys, None, now + 10, None).unwrap();
+    assert_eq!(
+        verified.trust_level(),
+        TrustLevel::Delegated {
+            expires_at: None,
+            scope: DelegationScope::Full,
+        }
+    );
+    let applied = already_applied(first, 1, &verified.digest_hex()).unwrap();
+    assert_eq!(applied.trust_level(), verified.trust_level());
+
+    // A routine-only delegation still can't carry a first update.
+    let routine = Delegation {
+        scope: DelegationScope::RoutineOnly,
+        ..full.clone()
+    };
+    let routine_first = make_delegated_release(&owner, &delegate, &routine, &m1, 1);
+    assert_eq!(
+        verify_release_at(&routine_first, ORIGIN, &keys, None, now + 10, None).unwrap_err(),
+        ReleaseRefused::DelegatedFirstRelease
+    );
+
+    // Adding a passkey (or removing one) always needs the owner's own signature, first
+    // update or not.
+    for last in [None, Some(1)] {
+        let m_keys = manifest_with_keys(2, now + 10, vec![owner.key(), extra.key()]);
+        let rel = make_delegated_release(&owner, &delegate, &full, &m_keys, 2);
+        assert_eq!(
+            verify_release_at(&rel, ORIGIN, &keys, last, now + 10, None).unwrap_err(),
+            ReleaseRefused::DelegatedKeyChange
+        );
+    }
+
+    // A full delegation signed by a key this machine doesn't trust is refused.
+    let stranger_del = sign_delegation(&extra, &full);
+    assert_eq!(
+        verify_delegation(&stranger_del, ORIGIN, &keys, now).unwrap_err(),
+        VerifyError::UnknownKey
+    );
+    // So is one for another hub.
+    let elsewhere = Delegation {
+        hub: "https://other.example.ts.net".to_owned(),
+        ..full.clone()
+    };
+    assert!(verify_delegation(&sign_delegation(&owner, &elsewhere), ORIGIN, &keys, now).is_err());
+
+    // Pause sync advances the revocation epoch past its issue: refused from then on.
+    let m2 = manifest_with_keys(2, now + 20, keys.to_vec());
+    let later = make_delegated_release(&owner, &delegate, &full, &m2, 2);
+    assert_eq!(
+        verify_release_at(&later, ORIGIN, &keys, Some(1), now + 20, Some(now + 1)).unwrap_err(),
+        ReleaseRefused::Signature(VerifyError::DelegationRevoked)
     );
 }

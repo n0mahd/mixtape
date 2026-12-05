@@ -73,7 +73,7 @@
     pk.user.id = toBuf(pk.user.id);
     (pk.excludeCredentials || []).forEach(function (c) { c.id = toBuf(c.id); });
     var cred = await navigator.credentials.create({ publicKey: pk });
-    var done = await post("/auth/enrol/finish", {
+    var enrolled = await post("/auth/enrol/finish", {
       flow: start.flow,
       credential: {
         id: cred.id,
@@ -87,13 +87,23 @@
         }
       }
     });
-    location.assign(done.next);
+    // A new owner checks the passkey once more: that tap signs in and turns on background
+    // sync for good (decision 0108). Closing the prompt leaves it for Home to offer.
+    if (enrolled.verify) {
+      try { await signInTo(enrolled.next); } catch (e) {}
+    }
+    location.assign(enrolled.next);
+  }
+
+  // One passkey tap: signs in, and turns on background sync when it isn't on yet.
+  async function signInTo(next) {
+    var start = await post("/auth/signin/start", { next: next || "/" });
+    var credential = await assertion(start.options.publicKey);
+    return post("/auth/signin/finish", { flow: start.flow, credential: credential });
   }
 
   async function signIn(box) {
-    var start = await post("/auth/signin/start", { next: box.dataset.next || "/" });
-    var credential = await assertion(start.options.publicKey);
-    var done = await post("/auth/signin/finish", { flow: start.flow, credential: credential });
+    var done = await signInTo(box.dataset.next || "/");
     location.assign(done.next);
   }
 
@@ -146,11 +156,10 @@
   // Background saves (optimistic.js) ask for the tap through this when the hub needs one.
   window.mixtapePasskeySend = send;
 
-  // Background sync (decision 0081): one tap signs a routine-only delegation that lets the
-  // hub send routine updates on its own for the chosen lifetime (24 hours by default, or
-  // until locked). Resolves once the hub holds it.
-  async function unlockSync(ttl) {
-    var opts = await post("/delegation/start", ttl ? { ttl: ttl } : {});
+  // Background sync (decision 0108): one tap signs the delegation that lets the hub sync
+  // every change on its own until the owner pauses it. Resolves once the hub holds it.
+  async function unlockSync() {
+    var opts = await post("/delegation/start", {});
     var cred = await navigator.credentials.get({ publicKey: {
       challenge: toBuf(opts.challenge),
       rpId: opts.rpId,
@@ -183,55 +192,12 @@
     if (!window.PublicKeyCredential || !window.fetch) return fail("This browser can't use passkeys.");
     if (error) error.hidden = true;
     button.disabled = true;
-    // Settings' Live duration picker counts even before its Save: going live saves it too.
-    var pick = document.querySelector("[data-delegation-ttl-pick]");
-    var ttl = pick ? pick.value : button.dataset.delegationTtl;
-    // The page shows the Live state, and any update going live sent at once.
-    unlockSync(ttl).then(function () { location.reload(); }).catch(function (e) {
+    // The page then shows sync on, and anything waiting already on its way.
+    unlockSync().then(function () { location.reload(); }).catch(function (e) {
       button.disabled = false;
-      fail(e && e.name === "NotAllowedError" ? "The passkey prompt was closed, so sync stays Locked." : (e.message || String(e)));
+      fail(e && e.name === "NotAllowedError" ? "The passkey prompt was closed, so sync stays paused." : (e.message || String(e)));
     });
   });
-
-  // Go live asks for the lifetime picked on Settings, before it is saved.
-  document.addEventListener("change", function (event) {
-    var pick = event.target.closest("[data-delegation-ttl-pick]");
-    if (!pick) return;
-    document.querySelectorAll("[data-delegation-unlock]").forEach(function (b) {
-      b.dataset.delegationTtl = pick.value;
-    });
-    // Machines too old for a never-expiring key are named while Never expire is picked.
-    document.querySelectorAll("[data-older-clients]").forEach(function (note) {
-      note.hidden = pick.value !== "never" && !note.hasAttribute("data-always");
-    });
-  });
-
-  // What is left of a Live sync, counted down on the page. A delegation
-  // that never expires has no data-expires-at value, and no countdown.
-  function left(secs) {
-    var d = Math.floor(secs / 86400), h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60);
-    if (d >= 2) return d + "d " + (h % 24) + "h";
-    if (h > 0) return h + "h " + m + "m";
-    return m > 0 ? m + "m" : "under a minute";
-  }
-  function timed() {
-    return Array.prototype.filter.call(document.querySelectorAll("[data-expires-at]"), function (el) {
-      return (el.getAttribute("data-expires-at") || "").trim() !== "";
-    });
-  }
-  function countdown() {
-    var now = Date.now() / 1000, ended = false;
-    timed().forEach(function (el) {
-      var secs = Number(el.getAttribute("data-expires-at")) - now;
-      if (secs <= 0) ended = true;
-      else el.textContent = left(secs);
-    });
-    if (ended) location.reload();
-  }
-  if (timed().length) {
-    countdown();
-    setInterval(countdown, 30000);
-  }
 
   function withParam(url, key) {
     var u = new URL(url, location.href);

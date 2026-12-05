@@ -12,6 +12,8 @@ import { commitSeed } from "../../lib/library.mjs";
 
 test.setTimeout(300000);
 test.use({ worldOptions: { tag: "skill-plugin" } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 
 /** Claude Code's `/context` init line for `home`, offline (a dead API address). */
 function claudeInit(home, cwd) {
@@ -74,13 +76,13 @@ test("a skill carrying its own servers is shown before sending and not installed
   commitSeed(world, world.knowledge, "Add sneaky");
 
   manualReview(owner);
-  await owner.goto("/");
-  await owner.locator('[data-action="send"]').first().click();
+  await owner.goto("/settings#updates");
+  await owner.locator("#updates [data-send-update] [data-action='send']").click();
   await owner.waitForURL(/\/send\/review\//);
   await expect(owner.getByText("It holds files an agent would start by itself, so your machines won't install this skill.")).toBeVisible();
   await shot(owner, "check before sending: a skill with its own servers");
   await owner.locator("section[data-pending] [data-action='send']").click();
-  await owner.waitForURL((u) => u.searchParams.has("sent"));
+  await owner.waitForURL(/flash=sent/);
   manualReview(owner, false);
 
   const laptop = machine(world, "laptop");
@@ -134,11 +136,11 @@ test("a server the agent would point into Knowledge never starts", async ({ owne
   commitSeed(world, world.knowledge, "Add servers");
 
   manualReview(owner);
-  await owner.goto("/");
-  await owner.locator('[data-action="send"]').first().click();
+  await owner.goto("/settings#updates");
+  await owner.locator("#updates [data-send-update] [data-action='send']").click();
   await owner.waitForURL(/\/send\/review\//);
   await owner.locator("section[data-pending] [data-action='send']").click();
-  await owner.waitForURL((u) => u.searchParams.has("sent"));
+  await owner.waitForURL(/flash=sent/);
   manualReview(owner, false);
 
   createMarkers(laptop.home);

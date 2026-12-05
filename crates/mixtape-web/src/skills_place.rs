@@ -442,7 +442,7 @@ fn placements_problem(snap: &Snapshot) -> Option<String> {
 }
 
 fn send_on_save(s: &AppState) -> bool {
-    s.writer.as_ref().is_some_and(|w| w.settings().send_on_save)
+    s.writer.is_some()
 }
 
 fn registered(s: &AppState) -> Vec<Slug> {

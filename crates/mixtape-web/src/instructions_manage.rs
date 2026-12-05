@@ -1013,7 +1013,7 @@ pub(crate) async fn confirm(
         format!("/instructions?scope={scope}")
     };
     page.totals = String::new();
-    let send_on_save = c.sends && s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
+    let send_on_save = c.sends && s.writer.is_some();
     Ok(Html(
         ConfirmPage {
             page,

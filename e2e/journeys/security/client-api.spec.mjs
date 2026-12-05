@@ -44,7 +44,8 @@ test("setup: a paired laptop and a CLI token, made the owner's way", async ({ ow
   await owner.getByRole("button", { name: "Create token" }).click();
   t.cli = /mixtaped auth \S+ ([0-9a-f]{64})/.exec(await owner.locator("#cli-tokens pre.ink-block").innerText())[1];
   // Controls: each token works where it belongs.
-  expect((await call(world, routes.client[0], `Bearer ${t.client}`)).status).toBe(204);
+  // Background sync sent Update 1 at enrolment, so the laptop is handed it.
+  expect((await call(world, routes.client[0], `Bearer ${t.client}`)).status).toBe(200);
   expect((await call(world, routes.admin[0], `Bearer ${t.cli}`)).status).toBe(200);
 });
 
@@ -106,5 +107,5 @@ test("a machine the owner unpairs loses access at once", async ({ owner, world }
   // The other paired machine still works.
   const desk = machine(world, "desk");
   const token = /token = "([0-9a-f]{64})"/.exec(desk.read(".config/mixtape/client.toml"))[1];
-  expect((await call(world, routes.client[0], `Bearer ${token}`)).status).toBe(204);
+  expect((await call(world, routes.client[0], `Bearer ${token}`)).status).toBe(200);
 });

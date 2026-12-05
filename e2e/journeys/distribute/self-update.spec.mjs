@@ -1,5 +1,5 @@
 // Signed self-updating mixtaped (decision "Signed self-updating mixtaped"). A machine
-// installed with build A takes update 1, which names A, and writes nothing more. The owner
+// installed with build A takes the owner's update that names A, and writes nothing more. The owner
 // puts build B in the hub's dist folder: Home and Settings say it is ready, Check before
 // sending lists it, and the passkey signs it. The machine's next run checks B's digest,
 // swaps it in under ~/.local/lib/mixtape/versions/ (A kept as previous) and B runs the pass.
@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
 import { BIN, machine, overrideResponse, sandboxEnv } from "../../lib/world.mjs";
-import { installHarnesses, pairMachine, run, sendNow, writeExecutable } from "../../lib/distribute.mjs";
+import { installHarnesses, pairMachine, run, sendNow, writeExecutable, updateCount } from "../../lib/distribute.mjs";
 import { clientRow, noSideScroll } from "../../lib/day.mjs";
 
 test.use({ worldOptions: { tag: "self-update" } });
@@ -65,6 +65,10 @@ function libFootprint() {
 
 const updateState = () => JSON.parse(fs.readFileSync(path.join(m.home, ".local/state/mixtape-client/update-state.json"), "utf8"));
 
+/** The first update the machines take, and update `k` counted from it. */
+let first = 1;
+const u = (k) => first + k - 1;
+
 test("a machine on the signed build writes nothing", async ({ owner, world }) => {
   dist = path.join(world.state, "dist", `mixtaped-${TARGET}`);
   writeExecutable(dist, A);
@@ -73,10 +77,11 @@ test("a machine on the signed build writes nothing", async ({ owner, world }) =>
   writeExecutable(installed(), A);
   await pairMachine(owner, world, m);
   await sendNow(owner);
+  first = await updateCount(owner);
 
-  const r = await runInstalled("update 1, build A");
+  const r = await runInstalled("the update naming build A");
   expect(r.code, r.out).toBe(0);
-  expect(r.out).toContain("Update 1 is applied.");
+  expect(r.out).toContain(`Update ${u(1)} is applied.`);
   expect(fs.existsSync(lib()), "the signed build already runs: no versions folder").toBe(false);
   expect(fs.existsSync(path.join(m.home, ".local/state/mixtape-client/update-state.json"))).toBe(false);
   expect(fs.lstatSync(installed()).isFile()).toBe(true);
@@ -94,13 +99,14 @@ test("a new build is shown before the tap, then swapped in on the machine", asyn
   await noSideScroll(owner);
   await shot(owner, "home: a new mixtaped build is ready");
   await owner.goto("/settings#updates");
-  await expect(owner.locator("[data-builds-waiting]")).toHaveText(ready);
+  // Background sync never sends a build: Settings offers Send update for it.
+  await expect(owner.locator("#updates [data-send-update]")).toContainText(ready);
   await noSideScroll(owner);
   await shot(owner, "settings: the build waits for the passkey");
 
   manualReview(owner);
   try {
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL(/\/send\/review\//);
     const section = owner.locator("section[data-pending]");
     await expect(section.getByRole("heading", { name: "mixtaped builds" })).toBeVisible();
@@ -115,9 +121,9 @@ test("a new build is shown before the tap, then swapped in on the machine", asyn
     manualReview(owner, false);
   }
 
-  const r = await runInstalled("update 2 swaps in build B");
+  const r = await runInstalled("the next update swaps in build B");
   expect(r.code, r.out).toBe(0);
-  expect(r.out).toContain("Update 2 is applied.");
+  expect(r.out).toContain(`Update ${u(2)} is applied.`);
   const b = sha(B).slice(0, 16);
   const a = sha(A).slice(0, 16);
   expect(fs.readFileSync(lib(`versions/${b}/mixtaped`), "utf8")).toBe(B);
@@ -151,10 +157,10 @@ test("a build that fails its first run is rolled back and not tried again", asyn
   writeExecutable(dist, C);
   await sendNow(owner);
 
-  const r = await runInstalled("update 3 tries build C");
+  const r = await runInstalled("the next update tries build C");
   expect(r.out).toContain("build C can't run a pass");
   expect(r.out).toContain("went back to build");
-  expect(r.out).toContain("Update 3 is applied.");
+  expect(r.out).toContain(`Update ${u(3)} is applied.`);
   const b = sha(B).slice(0, 16);
   expect(fs.readlinkSync(lib("current")), "build B is back").toBe(`versions/${b}/mixtaped`);
   expect(fs.readFileSync(installed(), "utf8")).toBe(B);

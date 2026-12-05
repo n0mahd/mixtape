@@ -785,7 +785,12 @@ async fn the_page_script_gets_json_answers() {
     )
     .await;
     assert_eq!(done.status, StatusCode::OK);
-    assert!(done.body.contains("\"send\":true"), "{}", done.body);
+    // No save asks the page to send (decision 0108): background sync does, once it is on.
+    assert!(
+        done.body.contains("\"ok\":true") && done.body.contains("\"send\":false"),
+        "{}",
+        done.body
+    );
 }
 
 #[tokio::test]
@@ -901,10 +906,14 @@ async fn nothing_is_flagged_missing_before_an_update_reaches_this_machine() {
         attention.body
     );
     let home = get(&hub, "/").await;
-    // Even without a remote, Knowledge is ready to send once a passkey exists (machines fetch
-    // pinned trees from the hub, so no remote warning appears).
+    // Even without a remote, Knowledge is ready to sync once a passkey exists (machines fetch
+    // pinned trees from the hub, so no remote warning appears): the passkey leads, and its
+    // one check turns background sync on.
     assert!(
-        home.body.contains("Send your first update") && home.body.contains("Needs your passkey"),
+        home.body.contains("Add your passkey")
+            && home
+                .body
+                .contains("Check it once and everything syncs on its own"),
         "{}",
         home.body
     );

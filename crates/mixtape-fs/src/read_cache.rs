@@ -423,7 +423,8 @@ fn fingerprint(folder: &Path) -> Option<Vec<(PathBuf, PathKey)>> {
 /// only when a slice's TTL runs out.
 const MAX_WATCHED: usize = 50_000;
 
-/// A stat fingerprint of paths: [`store_fingerprint`] and [`git_fingerprint`].
+/// A stat fingerprint of paths: [`store_fingerprint`], [`git_fingerprint`] and
+/// [`commit_fingerprint`].
 #[derive(Default)]
 struct Print {
     h: std::collections::hash_map::DefaultHasher,
@@ -500,6 +501,32 @@ impl Print {
         }
         self.tree(&git.join("refs"), 8);
     }
+
+    /// What in a repo's `.git` moves when a local commit or branch switch lands: not the
+    /// index (a mere `git status` writes it again) nor the remote-tracking refs (a push or
+    /// fetch moves them).
+    fn commits(&mut self, root: &Path) {
+        let git = root.join(".git");
+        for f in ["HEAD", "packed-refs", "logs/HEAD"] {
+            self.entry(&git.join(f));
+        }
+        self.tree(&git.join("refs/heads"), 8);
+    }
+}
+
+/// A fingerprint of each repo's local commits alone, with no racy check: background
+/// sync's watcher compares one with the last to see that a commit landed. Reading a repo's
+/// status rewrites its index, so a fingerprint that waits for the index to settle would
+/// never settle while someone keeps a page open; and the sync's own push moves the
+/// remote-tracking refs, which would ask for a round after every round.
+#[must_use]
+pub fn commit_fingerprint(roots: &[&Path]) -> u64 {
+    use std::hash::Hasher as _;
+    let mut p = Print::default();
+    for root in roots {
+        p.commits(root);
+    }
+    p.h.finish()
 }
 
 /// A fingerprint of what moves in each repo's `.git` when a commit, push or fetch lands
@@ -728,6 +755,24 @@ mod tests {
         assert_ne!(third, second, "a commit");
         std::os::unix::fs::symlink(k.join("skills/a"), home.join(".claude/skills/a")).unwrap();
         assert_ne!(print(), third, "an agent's folder");
+    }
+
+    #[test]
+    fn the_commit_fingerprint_moves_with_a_commit_but_not_with_the_index_or_a_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let k = tmp.path().join("Knowledge");
+        fs::create_dir_all(k.join(".git/refs/heads")).unwrap();
+        fs::write(k.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        fs::write(k.join(".git/index"), "one").unwrap();
+        let print = || commit_fingerprint(&[k.as_path()]);
+        let first = print();
+        fs::write(k.join(".git/index"), "two").unwrap();
+        assert_eq!(print(), first, "a status read that rewrites the index");
+        fs::create_dir_all(k.join(".git/refs/remotes/origin")).unwrap();
+        fs::write(k.join(".git/refs/remotes/origin/main"), "0000").unwrap();
+        assert_eq!(print(), first, "a push moving the remote-tracking ref");
+        fs::write(k.join(".git/refs/heads/main"), "0000").unwrap();
+        assert_ne!(print(), first, "a commit, even one made a moment ago");
     }
 
     #[test]

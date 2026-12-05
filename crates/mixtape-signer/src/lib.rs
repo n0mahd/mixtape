@@ -338,6 +338,25 @@ impl Signer {
         Ok(used)
     }
 
+    /// Records a sign-in whose assertion was checked elsewhere (the hub's sign-in that also
+    /// signs a background sync delegation, checked with `mixtape-verify` against
+    /// [`owner_keys`](Self::owner_keys)): the key's last use, by its credential id.
+    ///
+    /// # Errors
+    /// Unknown id, or the store can't be written.
+    pub fn mark_used(&self, credential_id: &str) -> Result<KeyInfo, SignerError> {
+        let mut file = self.lock();
+        let key = file
+            .keys
+            .iter_mut()
+            .find(|k| key_id(&k.passkey) == credential_id)
+            .ok_or(SignerError::UnknownKey)?;
+        key.last_used = Some(now());
+        let used = info(key);
+        self.save(&file)?;
+        Ok(used)
+    }
+
     /// The owner's passkeys as public keys for release signatures, in the form clients
     /// keep (decision 0007). Enrolment admits only keys that can sign, so this is every
     /// key; one of another kind from an older store is left out.

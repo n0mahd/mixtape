@@ -59,6 +59,18 @@ export async function settle(page) {
 }
 
 /**
+ * Reloads a freshly opened page while background sync is mid-round, so the sync key reads
+ * Synced rather than "Syncing…" in a baseline. Call it right after `goto`, before anything
+ * is opened on the page.
+ */
+export async function quietSync(page) {
+  for (let i = 0; i < 40 && (await page.locator('a.live-pill[data-sync="syncing"]').count()); i++) {
+    await page.waitForTimeout(250);
+    await page.reload();
+  }
+}
+
+/**
  * A second browser context in the same project (device, viewport) with nobody signed in,
  * for sign-in screens; `credentials` (from another authenticator) let it sign in.
  * Returns { context, page, auth, problems }.

@@ -363,6 +363,8 @@ pub(crate) struct Done {
     /// Where a page without the background script goes next.
     pub next: String,
     /// The page should ask for the passkey tap that sends it (older pages read this).
+    /// Always false since decision 0108: a save never asks for a tap; background sync
+    /// sends it.
     pub send: bool,
     /// The same as `send`, by its name for the background script.
     pub needs_passkey: bool,
@@ -380,22 +382,22 @@ pub(crate) struct Done {
 }
 
 impl Done {
-    /// A save that sends nothing by itself (settings, or a change with Send on save off).
+    /// A save that sends nothing by itself (settings, or a change outside Knowledge).
     pub(crate) fn saved(next: String) -> Self {
-        Self::of(next, false, false, None)
+        Self::of(next, false, None)
     }
 
-    fn of(next: String, needs_passkey: bool, sent: bool, update: Option<u64>) -> Self {
-        let message = match (sent, needs_passkey) {
-            (true, _) => "Synced to your machines".to_owned(),
-            (false, true) => "Saved · tap your passkey to send".to_owned(),
-            (false, false) => "Saved".to_owned(),
+    fn of(next: String, sent: bool, update: Option<u64>) -> Self {
+        let message = if sent {
+            "Syncing to your machines".to_owned()
+        } else {
+            "Saved".to_owned()
         };
         Self {
             ok: true,
             next,
-            send: needs_passkey,
-            needs_passkey,
+            send: false,
+            needs_passkey: false,
             sent,
             update,
             message,
@@ -438,38 +440,37 @@ fn with_flash(next: &str, outcome: &Outcome) -> String {
     format!("{path}{sep}{params}{fragment}")
 }
 
-/// What a Knowledge save tells the page about sending it: `(needs_passkey, sent, update)`.
-/// The page script (`json`) gets background sync's verdict as soon as its checks have one,
-/// and the push runs after the answer ([`crate::distribute::worker`]). A plain form post
-/// leads to a new page, which should show the update stored, so it waits for the round.
-pub(crate) async fn send_after_save(s: &AppState, json: bool) -> (bool, bool, Option<u64>) {
+/// What a save tells the page about syncing it: `(sent, update)`. The page script
+/// (`json`) gets background sync's verdict as soon as its checks have one, and the push
+/// runs after the answer ([`crate::distribute::worker`]). A plain form post leads to a new
+/// page, which should show the update stored, so it waits for the round. Never a request
+/// for a passkey tap: a change background sync can't send (sync paused, a new passkey
+/// list) waits on Home, where the owner resumes or sends it (decision 0108).
+pub(crate) async fn send_after_save(s: &AppState, json: bool) -> (bool, Option<u64>) {
     use crate::distribute::AutoReleaseOutcome;
     use crate::distribute::worker::{AfterSave, after_save};
     if json {
         return match after_save(s).await {
-            AfterSave::Sending(n) => (false, true, Some(n)),
-            AfterSave::Queued => (false, false, None),
-            AfterSave::NeedsPasskey => (true, false, None),
+            AfterSave::Sending(n) => (true, Some(n)),
+            // An earlier update is still pushing: the next round, already asked for,
+            // carries this save, so it is on its way too (its number isn't known yet).
+            AfterSave::Queued => (true, None),
+            AfterSave::NeedsPasskey => (false, None),
         };
     }
     match crate::distribute::try_auto_release(s).await {
-        AutoReleaseOutcome::Released(n) => (false, true, Some(n)),
-        AutoReleaseOutcome::UpToDate => match s
+        AutoReleaseOutcome::Released(n) => (true, Some(n)),
+        AutoReleaseOutcome::UpToDate => s
             .writer
             .as_ref()
             .and_then(|w| w.releases.numbers().last().copied())
-        {
-            Some(n) => (false, true, Some(n)),
-            None => (true, false, None),
-        },
-        _ => (true, false, None),
+            .map_or((false, None), |n| (true, Some(n))),
+        _ => (false, None),
     }
 }
 
-/// The answer to a change: JSON [`Done`] for the page script (`send`/`needs_passkey` when
-/// it should ask for the passkey tap that sends it, `sent` and `update` when an active
-/// timed delegation signed a routine change and is sending it), or a redirect without
-/// script.
+/// The answer to a change: JSON [`Done`] for the page script (`sent` and `update` when
+/// background sync signed it and is sending it), or a redirect without script.
 pub(crate) async fn respond(
     s: &AppState,
     headers: &HeaderMap,
@@ -501,17 +502,20 @@ async fn answer(
     let mut next = with_flash(next, outcome);
     let knowledge =
         matches!(outcome, Outcome::Committed { kinds, .. } if kinds.contains(&RepoKind::Knowledge));
-    let want_send = knowledge && s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
-    let (send, auto_sent, update) = if want_send {
+    let (auto_sent, update) = if knowledge {
         send_after_save(s, optimistic).await
     } else {
-        (false, false, None)
+        // A project or public skills commit: background sync looks at it too.
+        if matches!(outcome, Outcome::Committed { .. }) {
+            crate::distribute::worker::nudge(s);
+        }
+        (false, None)
     };
     if auto_sent {
         next = append_sent_param(&next);
     }
     if wants_json(headers) {
-        let mut done = Done::of(next, send, auto_sent, update);
+        let mut done = Done::of(next, auto_sent, update);
         done.fragments = crate::fragments::render(s, headers).await;
         Json(done).into_response()
     } else {

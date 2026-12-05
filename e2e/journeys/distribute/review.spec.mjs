@@ -9,6 +9,8 @@ import { mixtaped, commitFiles, installHarnesses, pairMachine } from "../../lib/
 import { ownerSecrets, request } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { tag: "review" } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 test.describe.configure({ mode: "serial" });
 
 const hook = (name) => ({
@@ -59,7 +61,7 @@ test("a hook can't be sent without its check page having been shown", async ({ o
   manualReview(owner);
   try {
     await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL(/\/send\/review\//);
     await expect(owner.locator("li", { hasText: "outside" })).toContainText("exit 0");
     await shot(owner, "check before sending lists the new hook");
@@ -78,7 +80,7 @@ test("a hook pushed after the page was opened is not in what machines receive", 
   manualReview(owner);
   try {
     await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL(/\/send\/review\//);
     await expect(owner.locator("li", { hasText: "shown" })).toBeVisible();
     await expect(owner.locator("li", { hasText: "late" })).toHaveCount(0);
@@ -102,7 +104,7 @@ test("a hook pushed after the page was opened is not in what machines receive", 
   manualReview(owner);
   try {
     await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL(/\/send\/review\//);
     await expect(owner.locator("li", { hasText: "late" })).toBeVisible();
     await shot(owner, "the late hook gets its own check");

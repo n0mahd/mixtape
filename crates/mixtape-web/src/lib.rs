@@ -393,6 +393,15 @@ impl AppState {
         updates::Updates::spawn_auto_update_loop(self.clone(), interval)
     }
 
+    /// Starts background sync's watcher (decision 0108): it sends what waits at start, and
+    /// then every commit made outside the hub's pages (an agent's write, a `git commit` in
+    /// a terminal) once the repos' refs move, retrying a failed push with a growing pause.
+    /// None on a read-only hub.
+    #[must_use]
+    pub fn spawn_background_sync(&self) -> Option<tokio::task::JoinHandle<()>> {
+        distribute::worker::watch(self)
+    }
+
     /// Ends every machine's wake stream (`GET /api/events`) and opens no more, so the
     /// hub's graceful shutdown isn't held open by them. The hub calls this when it is
     /// asked to stop.
@@ -678,7 +687,7 @@ pub fn router(state: AppState, access: Access) -> Router {
             "/settings",
             get(edit::settings_page).post(edit::settings_save),
         )
-        .route("/settings/sync-lifetime", post(edit::sync_lifetime_save))
+        .route("/settings/sync/pause", post(delegation::revoke))
         .route("/settings/keys/{id}/remove", post(edit::remove_key))
         .route("/settings/tokens", post(edit::create_token))
         .route("/settings/tokens/{id}/remove", post(edit::remove_token))
@@ -821,15 +830,11 @@ struct OverviewPage {
     v: views::Overview,
     /// Get started, until the hub is set up (`home`).
     start: Option<home::GetStarted>,
-    /// "3 changes aren't on your machines yet", when some are waiting and Get started
-    /// isn't offering the first Send itself.
-    waiting: Option<String>,
-    /// Send can deliver something (offered only then).
-    can_send: bool,
+    /// To review's line about background sync, only when it needs the owner (paused,
+    /// never turned on, an update that needs their own passkey, a push that failed).
+    sync_notice: Option<home::SyncNotice>,
     /// Skill updates the auto-update loop held back for the owner (edits, clashes, flags).
     held: Vec<AutoReviewItem>,
-    /// Background sync, for a signed-in owner once the first update is signed.
-    sync: Option<delegation::SyncView>,
 }
 
 #[derive(Template)]
@@ -1108,14 +1113,19 @@ async fn overview(
     let mut page = s.page(&headers, "/", "Home", &snap, &Scope::Global, false);
     page.totals = format!("Hub · {}", page.hub);
     q.apply(&mut page, &s);
-    let waiting = distribute::waiting(&s).await;
-    let can_send = waiting.as_ref().is_some_and(distribute::Waiting::sendable);
-    let text = waiting.as_ref().and_then(distribute::Waiting::text);
-    let start = home::facts(&s, &snap, page.signed_in, waiting)
+    let start = home::facts(&s, &snap, page.signed_in)
         .as_ref()
         .and_then(home::get_started);
-    // Until the first update is sent, Get started's last step is where Send lives.
-    let waiting = text.filter(|_| start.as_ref().is_none_or(|g| g.sent));
+    let sync = delegation::SyncView::of(&s, page.signed_in);
+    let waiting = match &sync {
+        Some(_) => distribute::waiting(&s).await.and_then(|w| w.text()),
+        None => None,
+    };
+    let sync_notice = home::sync_notice(
+        sync.as_ref(),
+        waiting.as_deref(),
+        start.as_ref().is_some_and(home::GetStarted::verifies),
+    );
     let bringing_in = start.as_ref().is_some_and(|g| g.bringing_in);
     let clients = s
         .writer
@@ -1143,17 +1153,13 @@ async fn overview(
         });
     }
     let held = s.updates.review_items().await;
-    // Until the first update is signed, Get started's Send is the step that matters.
-    let sync = delegation::SyncView::of(&s, page.signed_in).filter(|v| !v.first);
     Ok(Html(
         OverviewPage {
             page,
             v,
             start,
-            waiting,
-            can_send,
+            sync_notice,
             held,
-            sync,
         }
         .render()?,
     ))
