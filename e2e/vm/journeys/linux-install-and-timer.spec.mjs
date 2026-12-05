@@ -10,7 +10,7 @@
 
 import fs from "node:fs";
 import { test, expect, shot, publishGuestBuild, waitUntil, GUEST_HOME } from "../../lib/vm.mjs";
-import { pairCode, hubCommand, mixtaped, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { pairCode, hubCommand, mixtaped, updateCount } from "../../lib/distribute.mjs";
 import { machine } from "../../lib/world.mjs";
 import { openEditor, saveText } from "../../lib/catalog.mjs";
 import { skillMd } from "../../lib/library.mjs";
@@ -97,10 +97,9 @@ test("three stock distributions boot under KVM and reach the hub at its own addr
   const userns = await ubuntu.exec("cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns", { check: true });
   expect(userns.stdout.trim(), "stock Ubuntu 24.04 restricts unprivileged user namespaces").toBe("1");
 
-  const before = await taps(auth);
-  await sendNow(owner);
+  // Under decision 0108, the owner's first passkey sign-in activates seamless background
+  // sync and sends Update 1 automatically without a separate Send tap.
   expect(await updateCount(owner)).toBe(1);
-  expect(await taps(auth), "update 1 takes one tap").toBe(before + 1);
 });
 
 test("Ubuntu 24.04 (headless): the one-liner from Machines installs, checks, pairs and starts the timer, and adds no launcher", async ({ owner, world }) => {
@@ -258,7 +257,7 @@ test("after a real reboot, lingering keeps Ubuntu syncing with nobody logged in;
   await openEditor(owner, "pdf-tools");
   await saveText(owner, skillMd("pdf-tools", "Read and merge PDF files", "Rebooted machines get this too."));
   await expect(owner).toHaveURL(/sent=1/);
-  expect(await taps(auth), "locked: the save asks for the passkey once").toBe(before + 1);
+  expect(await taps(auth), "background sync needs no extra passkey tap").toBe(before);
   const n = await updateCount(owner);
   const skill = `${GUEST_HOME}/.local/share/mixtape/sources/knowledge/skills/pdf-tools/SKILL.md`;
 
