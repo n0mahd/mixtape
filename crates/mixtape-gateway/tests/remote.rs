@@ -430,7 +430,9 @@ async fn only_post_and_bodiless_get_and_delete_reach_the_server() {
             .recent(100)
             .into_iter()
             .filter(|e| e.reason == "method not allowed")
-            .count();
+            .map(|e| e.times)
+            .sum::<u32>();
+    // Repeats while the log's writer is behind fold into one entry, counted in `times`.
     assert!(refused >= 20, "each refusal is in the log ({refused})");
 }
 

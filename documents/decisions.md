@@ -2629,3 +2629,78 @@ client.
   `desktop/src/status.rs` (the token never serialized; LED, headline and tray labels;
   faults versus notes), `desktop/src/agents.rs`, `desktop/src/process.rs` (no shell, time
   limit, redaction), `desktop/src/setup.rs` and `desktop/src/services.rs`.
+
+## 00XX · 2026-12-05 · Parallel content scanner, sliced snapshot cache, and non-blocking gateway I/O
+The hub was slow where it did the same work again: every page read the whole store and
+scanned every file, the Machines list (polled every 10 seconds) waited on that read, and
+the gateway wrote to disk on the request path. Everything it could do before, it still
+does, with the same answers.
+- **Scanner fast paths.** `mixtape_core::scan` and `catalog::secret` skip a check only
+  when a cheap test shows it can't fire: a byte scan for the characters an invisible
+  check needs, one pass for a set of words (`secret/quick.rs`), the next line's
+  normalisation reused, a name checked for a secret-like word before the full rule. Each
+  skip is a necessary condition of its check. A test-only copy of the plain scanner
+  (`scan/oracle.rs`, `secret/oracle.rs`) must give identical flags and secret lines on
+  the repo's files and on generated text seeded with every trigger; breaking a gate makes
+  those tests fail (checked by hand). `mixtape-core` stays pure.
+- **Parallel catalog read.** `load_catalog` walks the store as before, then runs the
+  scans on up to 8 threads (`std::thread::scope`, no new crate, no `unsafe`), keeping
+  order and the scan budgets.
+- **A memo for the hub only.** `mixtape_fs::read_cache` remembers scanner answers by
+  SHA-256 of the bytes and the format, guarded by each file's stat (device, inode, size,
+  mode, change and modify times, and a link's target and its stat); a file changed within
+  2 seconds of being read is always read again, so a write in the same clock tick is
+  never missed. Folder digests for "same skill elsewhere" and clash checks are kept the
+  same way. Both are bounded.
+- **Never for what is signed.** Nothing remembered feeds building an update, the check
+  before sending, delegation scope or `check_mcp_keys_at`: those read pinned commits
+  from git. `release::client_builds` now hashes every build afresh;
+  `client_builds_shown`, keyed by the full stat with the same 2-second rule, serves only
+  the page line that says new builds are ready.
+- **Slices instead of one snapshot.** `mixtape-web/src/snapshot.rs` keeps the catalog,
+  the projects, this machine's agent folders with its count of skills outside Mixtape,
+  and the full snapshot as separate slices. Settings, Machines, its polled list, sign-in,
+  the editor and the check pages read only the frame (projects, and the problem count of
+  the last catalog read), so they never read the catalog, scan outside Mixtape or
+  compare folders; the built-in MCP server reads only the catalog slice. Each slice is
+  read at most once at a time, without a lock held during the read. A save bumps a
+  generation number and waits for nothing: no slice from before it is served after it,
+  and a read begun before it can't replace one begun after. Past its 3 seconds a slice of
+  the current generation is served while it is read again behind; never after a save.
+  Home's "changes waiting" and "delivered" are kept per generation, keyed too by the
+  releases folder's stat and the repos' refs, and worked out afresh while any of those
+  is racily new.
+- **A watcher without a new crate.** `notify` isn't in the lock file and its licence
+  isn't in `deny.toml`'s list, so instead a task takes a fingerprint of what the slices
+  read (`lstat` only, `.git` by HEAD, index, refs and reflog) every 2 seconds and bumps
+  the generation when it moves. Past 50,000 entries the 3-second expiry is the net.
+- **Gateway I/O off the request path.** A stdio child's output is read through a
+  bounded line reader that drops a line past 16 MB as it streams, so a hostile child
+  can't make the hub hold it; at most 1,024 calls wait on one child (more are answered
+  busy), and calls their caller gave up on are swept every 30 seconds. A gateway token's
+  last use is stamped in memory and written behind the request; issue, revoke and unpair
+  still save and sync before they return, and every write copies the list under one
+  lock so a late stamp never undoes a revoke. The use log writes in the background:
+  repeats of one refusal fold into one entry (`times`), past 1,000 waiting entries uses
+  are counted and the next write says how many went unwritten, and what waits is written
+  when the gateway goes. Arguments are never logged. Each posted body is parsed once
+  (`rpc::Message::parsed` beside the exact `canonical` bytes), and the built-in server's
+  tool list is built once. The keystore closes `identity.txt` to others when it opens,
+  not on every read; the gateway reads a key on a blocking thread, and no decrypted key
+  is kept.
+- **CLI tokens.** `cli-tokens.json` is read again only when its stat moves (or is racily
+  new), and every change takes a lock on `cli-tokens.lock` shared with `mixtape-hub` in
+  another process and is made on the file as it is then, so tokens made at once are all
+  kept and a revoke from either side holds from the very next request.
+- **Measured** (release build, a 4.2 MB store built from the repo's own files): the
+  scanner 445 ms → 125 ms and `secret_lines` 185 ms → 63 ms; `load_catalog` 508 ms →
+  53 ms, and 14.5 ms warm with the memo. The benchmarks are ignored tests:
+  `crates/mixtape-core/tests/scan_bench.rs` and `crates/mixtape-fs/tests/catalog_bench.rs`.
+- Tests: the oracle tests in `crates/mixtape-core/src/scan.rs`;
+  `crates/mixtape-fs/src/read_cache.rs`; `the_page_cache_reads_the_store_as_a_fresh_read_would`
+  in `crates/mixtape-fs/tests/store.rs`; `the_page_cache_and_the_machines_count_agree_with_a_full_scan`
+  in `crates/mixtape-fs/tests/outside.rs`; `crates/mixtape-web/src/snapshot.rs`;
+  `crates/mixtape-web/src/tokens.rs`; `crates/mixtape-gateway/src/stdio.rs`,
+  `crates/mixtape-gateway/src/tokens.rs`, `crates/mixtape-gateway/src/log.rs` and
+  `a_line_past_the_limit_is_dropped_and_the_child_still_answers` in
+  `crates/mixtape-gateway/tests/hub_run.rs`; `crates/mixtape-keystore/tests/keystore.rs`.

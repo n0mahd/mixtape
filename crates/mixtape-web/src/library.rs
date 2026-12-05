@@ -32,6 +32,7 @@ impl Index {
         global_lock: &Path,
         catalog: &Catalog,
         harnesses: &[HarnessView],
+        cache: Option<&mixtape_fs::read_cache::ReadCache>,
     ) -> Self {
         let read = |path: &Path, kind| {
             lock::read_lock(path, kind)
@@ -56,7 +57,7 @@ impl Index {
                     )
                 })
                 .collect(),
-            copies: skill_folder::same_named(sources, catalog, harnesses),
+            copies: skill_folder::same_named_with(sources, catalog, harnesses, cache),
         }
     }
 

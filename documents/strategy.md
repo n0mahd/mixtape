@@ -101,6 +101,22 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs`.
 - `mixtape-core` stays pure. Enforced by
   `crates/mixtape-core/tests/dependency_allowlist.rs`.
+- The content scanner's fast paths never change an answer: each skip is a necessary
+  condition of the check it skips, and a test-only copy of the plain scanner
+  (`crates/mixtape-core/src/scan/oracle.rs`, `crates/mixtape-core/src/catalog/secret/oracle.rs`)
+  must give the same flags and secret lines on the repo's files and on generated text
+  seeded with every trigger. Enforced by the `the_fast_paths_change_no_answer_*` tests in
+  `crates/mixtape-core/src/scan.rs`.
+- What the hub's pages remember of the store (`crates/mixtape-web/src/snapshot.rs`,
+  `crates/mixtape-fs/src/read_cache.rs`) never feeds what is sent or signed: building an
+  update, the check before sending, delegation scope and the MCP key check read pinned
+  commits from git, and the builds an update names are hashed afresh. A save through
+  Mixtape is seen by the very next page, and the Settings and Machines pages never read
+  the catalog. Enforced by `a_save_is_seen_by_the_very_next_request`,
+  `a_read_begun_before_a_save_never_answers_after_it` and
+  `the_light_pages_never_read_the_catalog` in `crates/mixtape-web/src/snapshot.rs`, and
+  `the_page_cache_reads_the_store_as_a_fresh_read_would` in
+  `crates/mixtape-fs/tests/store.rs`; that release building takes no cache is convention.
 - The docs describe the code. `crates/mixtape-core/tests/architecture_map.rs` checks the
   crate tables and every repo path the docs name; the rest is convention.
 
@@ -179,9 +195,13 @@ Then the standing items:
 - Passkey ceremonies, confirmation grants and a just-created CLI token waiting to be
   shown live in memory, so a hub restart in the middle of one means starting it again.
   Sessions are kept on disk (decision 0034) and name the passkey that opened them (decision 0038).
-- Pages share one read of the store for 3 seconds (saves through Mixtape clear it), so a
-  change made outside Mixtape can take that long to show. A file watcher would remove the
-  delay if it ever matters.
+- Pages share reads of the store, slice by slice, for 3 seconds (decision "Parallel
+  content scanner, sliced snapshot cache, and non-blocking gateway I/O"); saves through
+  Mixtape mark them stale at once. A change made outside Mixtape shows once the watcher
+  sees it: a poll of `lstat` every 2 seconds, not inotify (`notify` would need a licence
+  exception in `deny.toml`). Past its 50,000 entries, a change further on waits for the
+  3-second expiry, served stale meanwhile. The header's problem dot on Settings and
+  Machines counts the last catalog read, so it shows none until a page has read one.
 - The first-run window trusts any allowed Tailscale login while no passkey exists
   (decision 0018); finishing re-checks it (decision 0038), and the local app's first-run wizard
   takes onboarding over in phase 3.
@@ -316,7 +336,10 @@ Then the standing items:
   only at their next start; the MCP page's Set and Replace restart them at once.
 - The gateway has no per-token rate or concurrency limit and no upstream timeout beyond
   the connect timeout; the use log keeps the last 500 entries, so a flood can push older
-  ones out. The stdio bridge has no limit on calls waiting for one child.
+  ones out (while its writer is behind, repeated refusals fold into one entry and past
+  1,000 waiting entries uses are counted, never dropped unsaid). The stdio bridge holds at
+  most 1,024 calls waiting for one child and answers more as busy; a call its caller gave
+  up on frees its place within 30 seconds.
 - `crates/mixtape-gateway/tests/expose_sites.rs` matches `.expose()` as text; a call written
   another way (a method path, a line break) would get past it.
 - Codex and Antigravity get no hub or remote servers: they take a bearer token only inline

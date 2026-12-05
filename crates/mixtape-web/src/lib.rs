@@ -33,6 +33,7 @@ mod memory_ops;
 mod proposal_review;
 mod proposals;
 pub mod release;
+mod snapshot;
 // What an update changes, read from its pinned commits; shared with Local Mixtape.
 use mixtape_fs::review;
 mod skill_files;
@@ -106,8 +107,8 @@ pub struct AppState {
     others: Arc<[String]>,
     /// Passkeys, sessions and saving. None keeps the hub read-only.
     writer: Option<Arc<Writer>>,
-    /// The last read of the store, shared by requests for a few seconds.
-    cache: Arc<tokio::sync::Mutex<Option<Cached>>>,
+    /// The reads of the store, slice by slice, shared by requests (`snapshot`).
+    slices: Arc<snapshot::Slices>,
     /// The MCP gateway, when the hub can write (it needs the state folder).
     gateway: Option<Arc<mixtape_gateway::Gateway>>,
     /// Check for updates: the GitHub reader and the last check (`updates`).
@@ -115,20 +116,6 @@ pub struct AppState {
     /// Bounds concurrent `/api/source/{key}/{commit}` pack streams.
     tree_packs: Arc<tokio::sync::Semaphore>,
 }
-
-/// A read of the store and when it was made.
-#[derive(Debug)]
-struct Cached {
-    at: std::time::Instant,
-    snap: Arc<Snapshot>,
-    /// The Instructions pages' facts about this machine, read on first use with this
-    /// snapshot and dropped with it.
-    instructions: instructions_manage::FactsSlot,
-}
-
-/// How long one read of the store serves requests. Changes made outside Mixtape show up
-/// within this; saves made through Mixtape clear it at once.
-const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl AppState {
     #[must_use]
@@ -157,7 +144,7 @@ impl AppState {
             hub: Arc::from(hub),
             others: others.into(),
             writer: writer.map(Arc::new),
-            cache: Arc::new(tokio::sync::Mutex::new(None)),
+            slices: Arc::new(snapshot::Slices::default()),
             tree_packs: Arc::new(tokio::sync::Semaphore::new(trees::MAX_CONCURRENT_PACKS)),
         }
     }
@@ -239,8 +226,8 @@ impl AppState {
             .map_or_else(|| self.others.to_vec(), |w| w.machines.list())
     }
 
-    /// The store as of at most [`SNAPSHOT_TTL`] ago. Requests that arrive while it's being
-    /// read wait for that one read instead of starting their own.
+    /// Everything the pages show of the store ([`snapshot`]): read at most once at a
+    /// time, shared for a few seconds, and never from before the last save.
     async fn snapshot(&self) -> Result<Arc<Snapshot>, AppError> {
         Ok(self.cached().await?.0)
     }
@@ -248,26 +235,40 @@ impl AppState {
     /// [`AppState::snapshot`] with the slot that keeps the Instructions pages' facts for
     /// as long as that snapshot serves.
     async fn cached(&self) -> Result<(Arc<Snapshot>, instructions_manage::FactsSlot), AppError> {
-        let mut slot = self.cache.lock().await;
-        if let Some(c) = slot.as_ref()
-            && c.at.elapsed() < SNAPSHOT_TTL
-        {
-            return Ok((Arc::clone(&c.snap), Arc::clone(&c.instructions)));
-        }
+        self.watch();
+        let this = self.clone();
+        let read: snapshot::Read<snapshot::Full> = Arc::new(move || {
+            let s = this.clone();
+            Box::pin(async move { s.read_full().await })
+        });
+        let full = self
+            .slices
+            .full
+            .get(&self.slices.generation, read)
+            .await
+            .ok_or(AppError::Internal)?;
+        Ok((Arc::clone(&full.snap), Arc::clone(&full.instructions)))
+    }
+
+    /// Reads the full snapshot, on the catalog slice (shared with the MCP server).
+    async fn read_full(&self) -> Option<snapshot::Full> {
+        let catalog = self.catalog().await.ok()?;
         let sources = Arc::clone(&self.sources);
         let lock = self.updates.global_lock().to_path_buf();
+        let cache = Arc::clone(&self.slices.cache);
+        let c = Arc::clone(&catalog);
         let snap = tokio::task::spawn_blocking(move || {
-            let catalog = mixtape_fs::load_catalog(&sources);
             let harnesses = mixtape_fs::scan_harnesses(&sources);
-            let library = library::Index::read(&sources, &lock, &catalog, &harnesses);
-            let outside = mixtape_fs::outside::scan(
+            let library = library::Index::read(&sources, &lock, &c, &harnesses, Some(&cache));
+            let outside = mixtape_fs::outside::scan_with(
                 &sources,
-                &catalog,
+                &c,
                 &harnesses,
                 &mixtape_fs::outside::Rules::default(),
+                Some(&cache),
             );
             Snapshot {
-                catalog,
+                catalog: c,
                 harnesses,
                 projects: mixtape_fs::scan_projects(&sources),
                 library,
@@ -276,18 +277,98 @@ impl AppState {
             }
         })
         .await
-        .map_err(|_| AppError::Internal)?;
-        let snap = Arc::new(Snapshot {
-            delivered: distribute::delivered(self).await,
-            ..snap
+        .ok()?;
+        Some(snapshot::Full {
+            snap: Arc::new(Snapshot {
+                delivered: distribute::delivered(self).await,
+                ..snap
+            }),
+            instructions: instructions_manage::FactsSlot::default(),
+        })
+    }
+
+    /// The store's items alone, without anything outside Mixtape or the agents' folders:
+    /// what the built-in MCP server reads.
+    async fn catalog(&self) -> Result<Arc<mixtape_core::catalog::Catalog>, AppError> {
+        self.watch();
+        let sources = Arc::clone(&self.sources);
+        let cache = Arc::clone(&self.slices.cache);
+        let read: snapshot::Read<mixtape_core::catalog::Catalog> = Arc::new(move || {
+            let (sources, cache) = (Arc::clone(&sources), Arc::clone(&cache));
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    mixtape_fs::load_catalog_with(&sources, Some(&cache))
+                })
+                .await
+                .ok()
+            })
         });
-        let instructions = instructions_manage::FactsSlot::default();
-        *slot = Some(Cached {
-            at: std::time::Instant::now(),
-            snap: Arc::clone(&snap),
-            instructions: Arc::clone(&instructions),
+        self.slices
+            .catalog
+            .get(&self.slices.generation, read)
+            .await
+            .ok_or(AppError::Internal)
+    }
+
+    /// What a page's header needs: the projects for the scope picker, and the problem
+    /// count of the last catalog read when there has been one. It never reads the catalog.
+    async fn frame(&self) -> Result<snapshot::Frame, AppError> {
+        self.watch();
+        let sources = Arc::clone(&self.sources);
+        let read: snapshot::Read<Vec<mixtape_core::distribution::ProjectView>> =
+            Arc::new(move || {
+                let sources = Arc::clone(&sources);
+                Box::pin(async move {
+                    tokio::task::spawn_blocking(move || mixtape_fs::scan_projects(&sources))
+                        .await
+                        .ok()
+                })
+            });
+        let projects = self
+            .slices
+            .projects
+            .get(&self.slices.generation, read)
+            .await
+            .ok_or(AppError::Internal)?;
+        let problems = self.slices.catalog.peek().map_or(0, |c| c.problems.len());
+        Ok(snapshot::Frame { projects, problems })
+    }
+
+    /// This machine's agent folders and its count of skills outside Mixtape, for the
+    /// Machines page, without reading the store or comparing any folder.
+    async fn machine_facts(&self) -> Result<Arc<snapshot::MachineFacts>, AppError> {
+        self.watch();
+        let sources = Arc::clone(&self.sources);
+        let read: snapshot::Read<snapshot::MachineFacts> = Arc::new(move || {
+            let sources = Arc::clone(&sources);
+            Box::pin(async move {
+                let s = Arc::clone(&sources);
+                let harnesses = tokio::task::spawn_blocking(move || mixtape_fs::scan_harnesses(&s));
+                let s = Arc::clone(&sources);
+                let outside = tokio::task::spawn_blocking(move || {
+                    mixtape_fs::outside::skills_outside_count(
+                        &s,
+                        &mixtape_fs::outside::Rules::default(),
+                    )
+                });
+                let (harnesses, outside_skills) = tokio::join!(harnesses, outside);
+                Some(snapshot::MachineFacts {
+                    harnesses: harnesses.ok()?,
+                    outside_skills: outside_skills.ok()?,
+                })
+            })
         });
-        Ok((snap, instructions))
+        self.slices
+            .machine
+            .get(&self.slices.generation, read)
+            .await
+            .ok_or(AppError::Internal)
+    }
+
+    /// Starts the store watcher, once, from inside the runtime.
+    fn watch(&self) {
+        let extra = vec![self.updates.global_lock().to_path_buf()];
+        self.slices.watch(&self.sources, extra);
     }
 
     /// Loads the MCP gateway's servers from the latest signed update, starting any that
@@ -321,9 +402,12 @@ impl AppState {
         }
     }
 
-    /// Drops the cached read, so the next page shows a change just made.
+    /// Marks every read of the store out of date, so the next page shows a change just
+    /// made. It waits for nothing (`snapshot::Slices::invalidate`); it stays `async` so
+    /// its callers needn't change.
+    #[allow(clippy::unused_async)]
     async fn invalidate(&self) {
-        *self.cache.lock().await = None;
+        self.slices.invalidate();
     }
 
     fn page(
@@ -341,7 +425,41 @@ impl AppState {
             .as_ref()
             .map_or_else(Vec::new, |w| w.clients.list());
         let mut page = Page::new(
-            section, title, &self.hub, &others, &clients, snap, scope, scoped,
+            section,
+            title,
+            &self.hub,
+            &others,
+            &clients,
+            (&snap.projects, snap.catalog.problems.len()),
+            scope,
+            scoped,
+        );
+        edit::decorate(&mut page, self, headers);
+        page
+    }
+
+    /// [`AppState::page`] for a page that shows nothing of the store but its header.
+    fn page_frame(
+        &self,
+        headers: &HeaderMap,
+        section: &'static str,
+        title: impl Into<String>,
+        frame: &snapshot::Frame,
+    ) -> Page {
+        let others = self.known_machines();
+        let clients = self
+            .writer
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.clients.list());
+        let mut page = Page::new(
+            section,
+            title,
+            &self.hub,
+            &others,
+            &clients,
+            (&frame.projects, frame.problems),
+            &Scope::Global,
+            false,
         );
         edit::decorate(&mut page, self, headers);
         page
@@ -1243,21 +1361,20 @@ async fn machines_data(
     s: &AppState,
     headers: &HeaderMap,
 ) -> Result<(Page, Vec<views::Machine>), AppError> {
-    let snap = s.snapshot().await?;
-    let mut page = s.page(
-        headers,
-        "/machines",
-        "Machines",
-        &snap,
-        &Scope::Global,
-        false,
-    );
+    let (frame, facts) = tokio::try_join!(s.frame(), s.machine_facts())?;
+    let mut page = s.page_frame(headers, "/machines", "Machines", &frame);
     let (clients, latest) = s.writer.as_ref().map_or_else(
         || (Vec::new(), None),
         |w| (w.clients.list(), w.releases.numbers().last().copied()),
     );
     let others = s.known_machines();
-    let mut machines = views::machines(&snap, &s.hub, &others, &clients, latest);
+    let mut machines = views::machines(
+        (&facts.harnesses, facts.outside_skills),
+        &s.hub,
+        &others,
+        &clients,
+        latest,
+    );
     for c in machines.iter_mut().flat_map(|m| m.clients.iter_mut()) {
         (c.gateway, c.gateway_live) = gateway::token_line(s.gateway.as_ref(), &c.id);
     }

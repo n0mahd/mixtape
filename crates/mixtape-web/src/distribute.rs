@@ -163,7 +163,7 @@ pub(crate) fn history(w: &Writer) -> Vec<UpdateRow> {
 }
 
 /// Saved changes that aren't on the machines yet.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Waiting {
     /// Knowledge has no commits yet: nothing to send, and nothing to say.
     Empty,
@@ -211,9 +211,37 @@ fn unsendable(knowledge: &std::path::Path) -> Option<Waiting> {
     None
 }
 
-/// Counts what's waiting. None on a read-only hub.
+/// What a page's memo of [`waiting`] or [`changes_since_sent`] is keyed by: the store's
+/// generation (bumped by every save and by the watcher), the releases folder's stat and
+/// the repos' refs. None, so the answer is worked out afresh, while the folder is missing
+/// or any of them changed within the racy window.
+fn page_memo_key(s: &AppState) -> Option<crate::snapshot::MemoKey> {
+    let releases = s.writer.as_ref()?.releases.stat_key()?;
+    let mut repos = vec![s.sources.knowledge.as_path()];
+    repos.extend(s.sources.public_skills.as_deref());
+    Some(crate::snapshot::MemoKey {
+        generation: s.slices.generation(),
+        releases: Some(releases),
+        repos: mixtape_fs::read_cache::git_fingerprint(&repos)?,
+    })
+}
+
+/// Counts what's waiting, for a page: never what Send itself checks. None on a
+/// read-only hub.
 pub(crate) async fn waiting(s: &AppState) -> Option<Waiting> {
     s.writer.as_ref()?;
+    let key = page_memo_key(s);
+    if let Some(kept) = key.as_ref().and_then(|k| s.slices.waiting.get(k)) {
+        return kept;
+    }
+    let answer = count_waiting(s).await;
+    if let Some(k) = key {
+        s.slices.waiting.keep(k, answer.clone());
+    }
+    answer
+}
+
+async fn count_waiting(s: &AppState) -> Option<Waiting> {
     let knowledge = s.sources.knowledge.clone();
     if let Some(stuck) = tokio::task::spawn_blocking(move || unsendable(&knowledge))
         .await
@@ -227,6 +255,18 @@ pub(crate) async fn waiting(s: &AppState) -> Option<Waiting> {
 /// Commits in Knowledge and public skills since the latest update's pins (`NeverSent`
 /// when there is none), whether or not Send could deliver them now.
 async fn changes_since_sent(s: &AppState) -> Option<Waiting> {
+    let key = page_memo_key(s);
+    if let Some(kept) = key.as_ref().and_then(|k| s.slices.unsent.get(k)) {
+        return kept;
+    }
+    let answer = count_changes_since_sent(s).await;
+    if let Some(k) = key {
+        s.slices.unsent.keep(k, answer.clone());
+    }
+    answer
+}
+
+async fn count_changes_since_sent(s: &AppState) -> Option<Waiting> {
     let w = s.writer.as_ref()?;
     let Some(latest) = w.releases.latest().and_then(|r| decode_manifest(&r)) else {
         return Some(Waiting::NeverSent);
@@ -270,7 +310,7 @@ pub(crate) async fn builds_waiting(s: &AppState) -> Option<String> {
     let latest = w.releases.latest().and_then(|r| decode_manifest(&r))?;
     let dist = w.state_dir.join("dist");
     let targets = tokio::task::spawn_blocking(move || {
-        release::builds_to_send(&release::client_builds(&dist), &latest.client_builds)
+        release::builds_to_send(&release::client_builds_shown(&dist), &latest.client_builds)
     })
     .await
     .ok()?;
@@ -1163,15 +1203,8 @@ pub(crate) async fn review_page(
     let Some(p) = found else {
         return Ok(Redirect::to("/settings#updates").into_response());
     };
-    let snap = s.snapshot().await?;
-    let mut page = s.page(
-        &headers,
-        "/settings",
-        "Check before sending",
-        &snap,
-        &mixtape_core::kernel::Scope::Global,
-        false,
-    );
+    let frame = s.frame().await?;
+    let mut page = s.page_frame(&headers, "/settings", "Check before sending", &frame);
     page.totals = format!("Update {}", p.number);
     let mut page = crate::SendReviewPage {
         page,
@@ -1264,15 +1297,8 @@ pub(crate) async fn check_page(
     if session_of(w, &headers).is_none() {
         return Ok(Redirect::to("/signin?next=/send/check").into_response());
     }
-    let snap = s.snapshot().await?;
-    let page = s.page(
-        &headers,
-        "/settings",
-        "Check on a machine",
-        &snap,
-        &mixtape_core::kernel::Scope::Global,
-        false,
-    );
+    let frame = s.frame().await?;
+    let page = s.page_frame(&headers, "/settings", "Check on a machine", &frame);
     let html = crate::SendCheckPage { page }.render()?;
     Ok(axum::response::Html(html).into_response())
 }

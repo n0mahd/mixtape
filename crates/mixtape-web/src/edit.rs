@@ -322,8 +322,8 @@ async fn render_signin(
     token: String,
 ) -> Result<Response, AppError> {
     let w = writer(s)?;
-    let snap = s.snapshot().await?;
-    let page = s.page(headers, "/signin", title, &snap, &Scope::Global, false);
+    let frame = s.frame().await?;
+    let page = s.page_frame(headers, "/signin", title, &frame);
     Ok(Html(
         SignInPage {
             page,
@@ -890,15 +890,8 @@ async fn render_settings(
     token_error: String,
 ) -> Result<Response, AppError> {
     let w = writer(s)?;
-    let snap = s.snapshot().await?;
-    let mut page = s.page(
-        headers,
-        "/settings",
-        "Settings",
-        &snap,
-        &Scope::Global,
-        false,
-    );
+    let frame = s.frame().await?;
+    let mut page = s.page_frame(headers, "/settings", "Settings", &frame);
     if flash == SENT {
         page.flash_more = crate::distribute::sent_others(s);
     }
@@ -944,7 +937,8 @@ async fn render_settings(
             flash: flash.to_owned(),
             gateway_log: crate::gateway::log_rows(s, GATEWAY_LOG_ROWS),
             sync,
-            auto_update_all: snap.catalog.placements.updates.auto_update_all,
+            auto_update_all: mixtape_fs::library::read_placements(&s.sources.knowledge)
+                .is_ok_and(|(p, _)| p.updates.auto_update_all),
         }
         .render()?,
     )
@@ -1182,9 +1176,8 @@ fn skill_item(home: &str, name: &str, snap_projects: &[Slug]) -> Option<Item> {
 }
 
 /// A store memory note, found by name in the catalog (which knows its file).
-fn memory_item(snap: &crate::views::Snapshot, name: &str) -> Option<Item> {
-    let page = snap
-        .catalog
+fn memory_item(catalog: &mixtape_core::catalog::Catalog, name: &str) -> Option<Item> {
+    let page = catalog
         .memory
         .iter()
         .find(|m| m.name == name && m.scope == Scope::Global && !m.file.is_empty())?;
@@ -1280,14 +1273,12 @@ async fn render_edit(
     error: String,
 ) -> Result<Response, AppError> {
     let w = writer(s)?;
-    let snap = s.snapshot().await?;
-    let page = s.page(
+    let frame = s.frame().await?;
+    let page = s.page_frame(
         headers,
         item.section,
         format!("Edit {}", item.title),
-        &snap,
-        &Scope::Global,
-        false,
+        &frame,
     );
     let settings = w.settings();
     let note = note_for(&located.kind, &settings);
@@ -1531,8 +1522,8 @@ pub(crate) async fn edit_memory(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Response, AppError> {
-    let snap = s.snapshot().await?;
-    let item = memory_item(&snap, &name).ok_or(AppError::NotFound)?;
+    let catalog = s.catalog().await?;
+    let item = memory_item(&catalog, &name).ok_or(AppError::NotFound)?;
     show_edit(&s, &headers, item).await
 }
 
@@ -1542,8 +1533,8 @@ pub(crate) async fn save_memory(
     Path(name): Path<String>,
     Form(f): Form<EditForm>,
 ) -> Result<Response, AppError> {
-    let snap = s.snapshot().await?;
-    let item = memory_item(&snap, &name).ok_or(AppError::NotFound)?;
+    let catalog = s.catalog().await?;
+    let item = memory_item(&catalog, &name).ok_or(AppError::NotFound)?;
     save(&s, &headers, item, f).await
 }
 

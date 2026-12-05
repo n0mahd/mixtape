@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::library;
 use crate::paths::Sources;
+use crate::read_cache::ReadCache;
 
 /// Folders outside the home that tools install into.
 pub const TOOL_ROOTS: [&str; 8] = [
@@ -543,6 +544,8 @@ impl Outside {
 struct Ctx<'a> {
     sources: &'a Sources,
     rules: &'a Rules,
+    /// The hub's page memo of folder fingerprints, when this scan is for its pages.
+    cache: Option<&'a ReadCache>,
     /// The home with links resolved, which resolved targets are compared with.
     home: PathBuf,
     keep: Keep,
@@ -578,13 +581,12 @@ pub fn skill_folder(sources: &Sources, home: &SkillHome, name: &str) -> Option<P
 
 /// Whether two folders hold exactly the same files. Unreadable, or holding anything a
 /// copy leaves out, counts as different.
-fn same_tree(a: &Path, b: &Path) -> bool {
-    match (library::read_tree(a), library::read_tree(b)) {
-        (Ok(a), Ok(b)) => a
-            .exact_digest()
-            .is_some_and(|d| Some(d) == b.exact_digest()),
-        _ => false,
-    }
+fn same_tree(ctx: &Ctx, a: &Path, b: &Path) -> bool {
+    let digest = |f: &Path| match ctx.cache {
+        Some(c) => c.exact_digest(f),
+        None => library::read_tree(f).ok()?.exact_digest(),
+    };
+    digest(a).is_some_and(|d| Some(d) == digest(b))
 }
 
 /// What a copy of `folder` would leave out: links, `.git` and anything that isn't a plain
@@ -621,15 +623,30 @@ pub fn scan(
     harnesses: &[HarnessView],
     rules: &Rules,
 ) -> Outside {
+    scan_with(sources, catalog, harnesses, rules, None)
+}
+
+/// [`scan`], comparing folders through the hub's page memo ([`ReadCache::exact_digest`]):
+/// a folder whose entries' stats are unchanged and settled isn't read and hashed again.
+/// The answer is the same; only the hub's page snapshot passes a cache.
+#[must_use]
+pub fn scan_with(
+    sources: &Sources,
+    catalog: &Catalog,
+    harnesses: &[HarnessView],
+    rules: &Rules,
+    cache: Option<&ReadCache>,
+) -> Outside {
     let placements = &catalog.placements;
     let ctx = Ctx {
         sources,
         rules,
+        cache,
         home: fs::canonicalize(&sources.home).unwrap_or_else(|_| sources.home.clone()),
         keep: placements.keep.clone(),
     };
     let mut out = Outside::default();
-    skills(&ctx, catalog, &mut out);
+    skills(&ctx, Some(catalog), &mut out);
     defs(&ctx, &mut out);
     built_in(&ctx, &mut out);
     hooks(&ctx, catalog, harnesses, &mut out);
@@ -637,6 +654,25 @@ pub fn scan(
     memory(&ctx, &mut out);
     projects(&ctx, catalog, harnesses, placements, &mut out);
     out
+}
+
+/// How many skills outside Mixtape the owner hasn't chosen to keep:
+/// `scan(…).skills` without the kept ones, counted without reading or comparing any
+/// folder's files, so the Machines page can say it without a full scan.
+#[must_use]
+pub fn skills_outside_count(sources: &Sources, rules: &Rules) -> usize {
+    let keep = library::read_placements(&sources.knowledge)
+        .map_or_else(|_| Keep::default(), |(p, _)| p.keep);
+    let ctx = Ctx {
+        sources,
+        rules,
+        cache: None,
+        home: fs::canonicalize(&sources.home).unwrap_or_else(|_| sources.home.clone()),
+        keep,
+    };
+    let mut out = Outside::default();
+    skills(&ctx, None, &mut out);
+    out.skills.iter().filter(|s| !s.kept).count()
 }
 
 fn list_dir(dir: &Path) -> Vec<(String, PathBuf)> {
@@ -674,7 +710,9 @@ fn store_homes(sources: &Sources) -> Vec<PathBuf> {
         .collect()
 }
 
-fn skills(ctx: &Ctx, catalog: &Catalog, out: &mut Outside) {
+/// The skills in agents' folders that aren't Mixtape's. Without `catalog` (a count only),
+/// no folder's files are read: `left_out` and `clash` stay empty.
+fn skills(ctx: &Ctx, catalog: Option<&Catalog>, out: &mut Outside) {
     let store = store_homes(ctx.sources);
     let projects: Vec<(Slug, PathBuf)> = ctx
         .sources
@@ -708,7 +746,10 @@ fn skills(ctx: &Ctx, catalog: &Catalog, out: &mut Outside) {
                     });
                     OutsideSkill {
                         key: Keep::key(KeepKind::Skill, &shown),
-                        left_out: real.as_deref().map_or_else(Vec::new, left_out),
+                        left_out: match (catalog, real.as_deref()) {
+                            (Some(_), Some(r)) => left_out(r),
+                            _ => Vec::new(),
+                        },
                         has_skill_md: real.as_deref().is_some_and(has_skill_md),
                         shown_real: real.as_deref().map_or_else(String::new, |r| ctx.shown(r)),
                         name: name.clone(),
@@ -732,7 +773,7 @@ fn skills(ctx: &Ctx, catalog: &Catalog, out: &mut Outside) {
     }
     for mut skill in found.into_values() {
         skill.kept = skill.entries.iter().any(|e| ctx.kept(KeepKind::Skill, e));
-        skill.clash = clash(ctx, catalog, &skill);
+        skill.clash = catalog.and_then(|c| clash(ctx, c, &skill));
         out.skills.push(skill);
     }
     out.skills
@@ -978,7 +1019,7 @@ fn clash(ctx: &Ctx, catalog: &Catalog, skill: &OutsideSkill) -> Option<Clash> {
     let folder = skill_folder(ctx.sources, &hit.home, &skill.name)?;
     Some(Clash {
         home: hit.home.clone(),
-        same: same_tree(real, &folder),
+        same: same_tree(ctx, real, &folder),
     })
 }
 
@@ -1327,6 +1368,7 @@ pub fn project_notes(sources: &Sources, keep: &Keep) -> Vec<ProjectNotes> {
     let ctx = Ctx {
         sources,
         rules: &rules,
+        cache: None,
         home: fs::canonicalize(&sources.home).unwrap_or_else(|_| sources.home.clone()),
         keep: keep.clone(),
     };
@@ -1457,7 +1499,7 @@ fn projects(
             skill_folder(ctx.sources, &s.home, s.name.as_str()),
             skill_folder(ctx.sources, &global.home, s.name.as_str()),
         ) {
-            (Some(a), Some(b)) => same_tree(&a, &b),
+            (Some(a), Some(b)) => same_tree(ctx, &a, &b),
             _ => false,
         };
         out.duplicates.push(Duplicate {

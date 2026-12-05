@@ -2,10 +2,15 @@
 
 use serde_json::{Value, json};
 
-/// All tools exposed by `/gateway/mixtape`, in stable order.
-#[must_use]
+/// All tools exposed by `/gateway/mixtape`, in stable order, as a JSON array: built once,
+/// on the first `tools/list`.
+pub(super) fn tools() -> &'static Value {
+    static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| Value::Array(build()));
+    &TOOLS
+}
+
 #[allow(clippy::too_many_lines)]
-pub(super) fn tools() -> Vec<Value> {
+fn build() -> Vec<Value> {
     vec![
         tool(
             "mixtape_status",

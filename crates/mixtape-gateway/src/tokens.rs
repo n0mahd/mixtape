@@ -4,9 +4,16 @@
 //!
 //! Revoking keeps the record, marked revoked, so the machine can't simply ask for a new
 //! one: it gets one again only after it is paired again (a new client).
+//!
+//! Issuing, revoking and unpairing are saved (and synced) before they return. A token's
+//! `last_used` stamp, which changes on use, is kept in memory at once and written behind
+//! the request ([`GatewayTokens::flush`]), so checking a token never waits on the disk.
+//! Every write takes one lock first and copies the list under it, so a later write never
+//! puts back what an earlier one changed.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -75,11 +82,20 @@ pub enum IssueError {
 
 #[derive(Debug)]
 pub struct GatewayTokens {
-    path: PathBuf,
-    list: Mutex<Vec<Record>>,
+    inner: Arc<Inner>,
     /// The file is there but can't be read: every token is refused and none is issued,
     /// rather than starting from an empty list.
     unreadable: bool,
+}
+
+#[derive(Debug)]
+struct Inner {
+    path: PathBuf,
+    list: Mutex<Vec<Record>>,
+    /// Held across each write of the file, taken before `list`.
+    writing: Mutex<()>,
+    /// A `last_used` stamp changed and isn't on disk yet.
+    dirty: AtomicBool,
 }
 
 const LAST_USED_EVERY: u64 = 60;
@@ -136,16 +152,68 @@ impl GatewayTokens {
             );
         }
         Self {
-            path,
-            list: Mutex::new(list),
+            inner: Arc::new(Inner {
+                path,
+                list: Mutex::new(list),
+                writing: Mutex::new(()),
+                dirty: AtomicBool::new(false),
+            }),
             unreadable,
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Record>> {
+        self.inner.lock()
+    }
+
+    /// Writes a changed `last_used` stamp, if any. Called behind requests, and when the
+    /// gateway goes; a no-op when nothing changed.
+    ///
+    /// # Errors
+    /// If the list can't be saved (the stamp is tried again on the next flush).
+    pub fn flush(&self) -> Result<(), String> {
+        self.inner.flush()
+    }
+
+    /// Runs `change` on the list and saves it before returning, under the write lock.
+    fn change<T>(&self, change: impl FnOnce(&mut Vec<Record>) -> (T, bool)) -> Result<T, String> {
+        let _writing = self.inner.writing();
+        let mut list = self.lock();
+        let (answer, save) = change(&mut list);
+        if save {
+            // This write carries every stamp too.
+            self.inner.dirty.store(false, Ordering::SeqCst);
+            if let Err(e) = self.inner.save(&list) {
+                self.inner.dirty.store(true, Ordering::SeqCst);
+                return Err(e);
+            }
+        }
+        Ok(answer)
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Record>> {
         self.list
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn writing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        let _writing = self.writing();
+        if !self.dirty.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let list = self.lock().clone();
+        self.save(&list).inspect_err(|_| {
+            self.dirty.store(true, Ordering::SeqCst);
+        })
     }
 
     fn save(&self, list: &[Record]) -> Result<(), String> {
@@ -168,7 +236,9 @@ impl GatewayTokens {
             .map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
     }
+}
 
+impl GatewayTokens {
     /// A new token for `client`, replacing any earlier one (which stops working). Returns
     /// the raw token, which is never stored.
     ///
@@ -181,26 +251,29 @@ impl GatewayTokens {
             ));
         }
         let token = fresh_token();
-        let mut list = self.lock();
-        if let Some(r) = list.iter_mut().find(|r| r.client == client) {
-            if r.revoked.is_some() {
-                return Err(IssueError::Revoked);
-            }
-            r.token_hash = Some(hash(&token));
-            r.issued = now();
-        } else {
-            list.push(Record {
-                client: client.to_owned(),
-                machine: machine.to_owned(),
-                user: user.to_owned(),
-                token_hash: Some(hash(&token)),
-                issued: now(),
-                last_used: None,
-                revoked: None,
-            });
-        }
-        self.save(&list).map_err(IssueError::Save)?;
-        Ok(token)
+        let issued = self
+            .change(|list| {
+                if let Some(r) = list.iter_mut().find(|r| r.client == client) {
+                    if r.revoked.is_some() {
+                        return (Err(IssueError::Revoked), false);
+                    }
+                    r.token_hash = Some(hash(&token));
+                    r.issued = now();
+                } else {
+                    list.push(Record {
+                        client: client.to_owned(),
+                        machine: machine.to_owned(),
+                        user: user.to_owned(),
+                        token_hash: Some(hash(&token)),
+                        issued: now(),
+                        last_used: None,
+                        revoked: None,
+                    });
+                }
+                (Ok(()), true)
+            })
+            .map_err(IssueError::Save)?;
+        issued.map(|()| token)
     }
 
     /// The live record behind a raw token.
@@ -225,10 +298,29 @@ impl GatewayTokens {
         {
             found.last_used = Some(t);
             let record = found.clone();
-            let _ = self.save(&list);
+            drop(list);
+            self.flush_behind();
             return Some(record);
         }
         Some(found.clone())
+    }
+
+    /// Marks a stamp to write, and starts a write in the background unless one is due.
+    /// Outside a runtime it writes at once.
+    fn flush_behind(&self) {
+        if self.inner.dirty.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let write = move || {
+            if let Err(e) = inner.flush() {
+                tracing::warn!("couldn't save when gateway tokens were last used: {e}");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(write)),
+            Err(_) => write(),
+        }
     }
 
     /// Revokes `client`'s token at once. Returns whether there was a live one.
@@ -236,14 +328,14 @@ impl GatewayTokens {
     /// # Errors
     /// If the list can't be saved.
     pub fn revoke(&self, client: &str) -> Result<bool, String> {
-        let mut list = self.lock();
-        let Some(r) = list.iter_mut().find(|r| r.client == client && r.active()) else {
-            return Ok(false);
-        };
-        r.token_hash = None;
-        r.revoked = Some(now());
-        self.save(&list)?;
-        Ok(true)
+        self.change(|list| {
+            let Some(r) = list.iter_mut().find(|r| r.client == client && r.active()) else {
+                return (false, false);
+            };
+            r.token_hash = None;
+            r.revoked = Some(now());
+            (true, true)
+        })
     }
 
     /// Drops every record whose client is not in `paired` (unpaired or removed machines),
@@ -252,14 +344,12 @@ impl GatewayTokens {
     /// # Errors
     /// If the list can't be saved.
     pub fn keep_only(&self, paired: &[String]) -> Result<usize, String> {
-        let mut list = self.lock();
-        let before = list.len();
-        list.retain(|r| paired.contains(&r.client));
-        let gone = before - list.len();
-        if gone > 0 {
-            self.save(&list)?;
-        }
-        Ok(gone)
+        self.change(|list| {
+            let before = list.len();
+            list.retain(|r| paired.contains(&r.client));
+            let gone = before - list.len();
+            (gone, gone > 0)
+        })
     }
 
     #[must_use]
@@ -283,9 +373,63 @@ impl GatewayTokens {
     }
 }
 
+impl Drop for GatewayTokens {
+    /// The last stamps go to disk with the gateway.
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            tracing::warn!("couldn't save when gateway tokens were last used: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn on_disk(dir: &Path) -> Vec<Record> {
+        serde_json::from_slice(&std::fs::read(dir.join("gateway-tokens.json")).unwrap()).unwrap()
+    }
+
+    /// A use is stamped in memory at once and on disk behind the request; a revoke made
+    /// meanwhile is never undone by that later write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn last_used_is_written_behind_and_never_undoes_a_revoke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = GatewayTokens::open(tmp.path());
+        let a = t.issue("c1", "laptop", "me").unwrap();
+        t.issue("c2", "desk", "me").unwrap();
+        assert!(on_disk(tmp.path()).iter().all(|r| r.last_used.is_none()));
+        assert!(t.authenticate(&a).unwrap().last_used.is_some());
+        // Revoked while the stamp may still be on its way: revoked on disk at once.
+        assert!(t.revoke("c1").unwrap());
+        assert!(on_disk(tmp.path())[0].revoked.is_some());
+        for _ in 0..100 {
+            if on_disk(tmp.path())[0].last_used.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let disk = on_disk(tmp.path());
+        assert!(disk[0].last_used.is_some(), "the stamp reached the disk");
+        assert!(
+            disk[0].revoked.is_some() && !disk[0].active(),
+            "and the revoke stayed"
+        );
+        assert!(t.authenticate(&a).is_none());
+    }
+
+    #[test]
+    fn a_stamp_not_yet_written_is_written_when_the_gateway_goes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = GatewayTokens::open(tmp.path());
+        let a = t.issue("c1", "laptop", "me").unwrap();
+        // Outside a runtime the stamp is written at once; mark one pending by hand.
+        t.authenticate(&a).unwrap();
+        t.lock()[0].last_used = Some(42);
+        t.inner.dirty.store(true, Ordering::SeqCst);
+        drop(t);
+        assert_eq!(on_disk(tmp.path())[0].last_used, Some(42));
+    }
 
     #[test]
     fn tokens_are_hashed_rotate_and_stay_revoked() {

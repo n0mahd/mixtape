@@ -5,10 +5,15 @@
 //! than catching everything, because a page full of flags teaches the owner to ignore them.
 //! Secrets are judged by [`crate::catalog::secret`], the one key detector, never here.
 
+use std::borrow::Cow;
+
 use crate::catalog::secret::secret_lines;
 
+#[cfg(test)]
+mod oracle;
+
 /// What a file is, which decides the checks that make sense for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
     /// Skills, memory, instructions and subagents: HTML is checked outside code blocks.
     Markdown,
@@ -88,6 +93,10 @@ pub fn not_scanned(why: &str) -> Flag {
 }
 
 /// Scans one file's text.
+///
+/// Each check runs only on lines that hold what it looks for (a cheap test first, see
+/// [`prefilter`]), and each line is lower-cased once. The answer is the same as running
+/// every check on every line; `tests::the_fast_paths_change_no_answer` holds it to that.
 #[must_use]
 pub fn scan(text: &str, format: Format) -> Vec<Flag> {
     if text.len() > MAX_SCAN_BYTES {
@@ -109,12 +118,16 @@ pub fn scan(text: &str, format: Format) -> Vec<Flag> {
     };
     let lines: Vec<&str> = text.lines().collect();
     let secrets = secret_lines(text);
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<&'static str> = None;
     // The line last flagged for sending secrets, so one spanning two lines counts once.
     let mut exfil_at: Option<usize> = None;
+    // The next line, lower-cased while it was this line's window; reused, not redone.
+    let mut ahead: Option<Cow<'_, str>> = None;
     for (i, line) in lines.iter().enumerate() {
         let n = i + 1;
-        if let Some(c) = hidden_char(line, i == 0) {
+        if prefilter::may_hide(line)
+            && let Some(c) = hidden_char(line, i == 0)
+        {
             push(
                 HIDDEN,
                 format!(
@@ -131,62 +144,153 @@ pub fn scan(text: &str, format: Format) -> Vec<Flag> {
                 n,
             );
         }
-        let lower = normalise(line);
-        let words = words(&lower);
-        for p in INSTRUCTION_PATTERNS {
-            if matches_phrase(&words, p.slots) {
-                push(p.label, p.reason.to_owned(), n);
+        let lower = ahead.take().unwrap_or_else(|| normalise(line));
+        if prefilter::may_instruct(&lower) {
+            let words = words(&lower);
+            for p in INSTRUCTION_PATTERNS {
+                if matches_phrase(&words, p.slots) {
+                    push(p.label, p.reason.to_owned(), n);
+                }
             }
         }
         // Exfiltration often spans a line break: "read ~/.ssh/id_rsa / and send it to …".
-        let window = match lines.get(i + 1) {
-            Some(next) => format!("{lower} {}", normalise(next)),
-            None => lower.clone(),
-        };
-        if sends_secrets(&window) && exfil_at != Some(n - 1) {
-            exfil_at = Some(n);
-            push(
-                EXFILTRATION,
-                "Tells the agent to send keys, environment or SSH files to somewhere outside."
-                    .to_owned(),
-                n,
-            );
+        let next = lines.get(i + 1).map(|l| normalise(l));
+        if prefilter::may_send(&lower, next.as_deref()) {
+            let window = match &next {
+                Some(next) => format!("{lower} {next}"),
+                None => lower.clone().into_owned(),
+            };
+            if sends_secrets(&window) && exfil_at != Some(n - 1) {
+                exfil_at = Some(n);
+                push(
+                    EXFILTRATION,
+                    "Tells the agent to send keys, environment or SSH files to somewhere outside."
+                        .to_owned(),
+                    n,
+                );
+            }
         }
-        if let Some(how) = fetch_and_run(&lower) {
+        ahead = next;
+        if prefilter::may_fetch(&lower)
+            && let Some(how) = fetch_and_run(&lower)
+        {
             push(
                 FETCH_RUN,
                 format!("{how}: what runs is whatever that address serves on the day."),
                 n,
             );
         }
-        if format == Format::Markdown {
-            let trimmed = line.trim_start();
-            if let Some(open) = fence {
-                if trimmed.starts_with(open) {
-                    fence = None;
-                }
-                continue;
-            }
-            // A backtick fence's info string holds no backtick: "```x``` <b>" is inline code.
-            if trimmed.starts_with("```") && !trimmed.trim_start_matches('`').contains('`') {
-                fence = Some("```");
-                continue;
-            }
-            if trimmed.starts_with("~~~") {
-                fence = Some("~~~");
-                continue;
-            }
-            if let Some(what) = markup(&strip_code_spans(&lower)) {
-                push(MARKUP, format!("Has {what}."), n);
-            }
+        if format == Format::Markdown
+            && let Some(what) = markup_outside_code(line, &lower, &mut fence)
+        {
+            push(MARKUP, format!("Has {what}."), n);
         }
     }
     out
 }
 
+/// In markdown, the script or HTML on this line, unless it's inside a fenced code block or
+/// a code span. `fence` is the fence the line is inside, kept from line to line.
+fn markup_outside_code(
+    line: &str,
+    lower: &str,
+    fence: &mut Option<&'static str>,
+) -> Option<&'static str> {
+    let trimmed = line.trim_start();
+    if let Some(open) = *fence {
+        if trimmed.starts_with(open) {
+            *fence = None;
+        }
+        return None;
+    }
+    // A backtick fence's info string holds no backtick: "```x``` <b>" is inline code.
+    if trimmed.starts_with("```") && !trimmed.trim_start_matches('`').contains('`') {
+        *fence = Some("```");
+        return None;
+    }
+    if trimmed.starts_with("~~~") {
+        *fence = Some("~~~");
+        return None;
+    }
+    if !prefilter::may_markup(lower) {
+        return None;
+    }
+    // Without a backtick there is no code span to drop.
+    if lower.contains('`') {
+        markup(&strip_code_spans(lower))
+    } else {
+        markup(lower)
+    }
+}
+
 /// Lowercases and folds typographic apostrophes, so phrases match however they're typed.
-fn normalise(line: &str) -> String {
-    line.to_lowercase().replace(['\u{2019}', '\u{2018}'], "'")
+/// Plain lower-case ASCII, most lines, is borrowed as it is.
+fn normalise(line: &str) -> Cow<'_, str> {
+    if line.is_ascii() && !line.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Cow::Borrowed(line);
+    }
+    let lower = line.to_lowercase();
+    if lower.contains(['\u{2019}', '\u{2018}']) {
+        Cow::Owned(lower.replace(['\u{2019}', '\u{2018}'], "'"))
+    } else {
+        Cow::Owned(lower)
+    }
+}
+
+/// Cheap tests that a line could trip a check, run before the check itself. Each one is
+/// implied by its check matching (if the test fails, the check can't match), so skipping
+/// the check changes no answer. They test bytes and substrings and allocate nothing.
+mod prefilter {
+    use crate::catalog::secret::quick::{Needles, contains_squashed};
+
+    /// [`super::hidden_char`] flags only characters whose UTF-8 starts with one of these
+    /// bytes: U+180E (`E1`), U+200B to U+206F (`E2`), U+FEFF (`EF`), U+E0000 on (`F3`).
+    pub(super) fn may_hide(line: &str) -> bool {
+        line.bytes().any(|b| matches!(b, 0xE1 | 0xE2 | 0xEF | 0xF3))
+    }
+
+    /// Every instruction pattern needs one of these words: an override verb (the first
+    /// two), `mode` (the third), or who is kept in the dark (the last two).
+    pub(super) fn may_instruct(lower: &str) -> bool {
+        const NEEDED: Needles<9> = Needles::new([
+            "ignore",
+            "disregard",
+            "forget",
+            "override",
+            "bypass",
+            "mode",
+            "user",
+            "owner",
+            "human",
+        ]);
+        NEEDED.in_text(lower)
+    }
+
+    /// [`super::sends_secrets`] needs a URL, a pipe or ` @` in the window `lower + " " +
+    /// next`. None of `http://`, `https://` or `|` holds a space, so each is in the window
+    /// only if it's in one of the lines; ` @` may also be the joining space and a leading `@`.
+    pub(super) fn may_send(lower: &str, next: Option<&str>) -> bool {
+        let has = |s: &str| {
+            s.contains("http://") || s.contains("https://") || s.contains('|') || s.contains(" @")
+        };
+        has(lower) || next.is_some_and(|n| has(n) || n.starts_with('@'))
+    }
+
+    /// [`super::fetch_and_run`] needs `curl` or `wget` (with whitespace taken out, as its
+    /// process-substitution test reads them), or `iex` / `invoke-expression`.
+    pub(super) fn may_fetch(lower: &str) -> bool {
+        lower.contains("iex")
+            || lower.contains("invoke-expression")
+            || contains_squashed(lower, "curl")
+            || contains_squashed(lower, "wget")
+    }
+
+    /// [`super::markup`] needs a `<` or `javascript:`. Dropping code spans only removes
+    /// text, so it can't add a `<`, but it can join `java` and `script:` across a span:
+    /// a backtick keeps the check.
+    pub(super) fn may_markup(lower: &str) -> bool {
+        lower.contains('<') || lower.contains('`') || lower.contains("javascript:")
+    }
 }
 
 // ---------------------------------------------------------------- hidden characters
@@ -1078,6 +1182,613 @@ mod tests {
             )),
             vec![SECRET]
         );
+    }
+
+    // ------------------------------------------------------------ the fast paths
+
+    /// Every scan and key-detector answer for `text`, fast and slow, must agree.
+    fn same_answers(text: &str, why: &dyn Fn() -> String) {
+        for format in [Format::Markdown, Format::Code] {
+            assert_eq!(
+                scan(text, format),
+                oracle::scan(text, format),
+                "{format:?} scan differs on {}:\n{text:?}",
+                why()
+            );
+        }
+        assert_eq!(
+            crate::catalog::secret::secret_lines(text),
+            crate::catalog::secret::oracle::secret_lines(text),
+            "secret_lines differs on {}:\n{text:?}",
+            why()
+        );
+    }
+
+    /// The repo's own text files: docs, fixtures, scripts, configs and sources (which hold
+    /// the attack and secret corpora the other tests use).
+    fn repo_files() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for path in entries.flatten().map(|e| e.path()) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with('.') || matches!(name, "target" | "node_modules") {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some(
+                        "md" | "rs"
+                            | "sh"
+                            | "toml"
+                            | "json"
+                            | "mjs"
+                            | "js"
+                            | "txt"
+                            | "html"
+                            | "yml"
+                            | "yaml"
+                            | "css"
+                    )
+                ) {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            &mut out,
+        );
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn the_fast_paths_change_no_answer_on_the_repos_files() {
+        let files = repo_files();
+        assert!(files.len() > 100, "found only {} files", files.len());
+        // The slow path is slow unoptimised: share the files out.
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        std::thread::scope(|s| {
+            for chunk in files.chunks(files.len().div_ceil(workers)) {
+                s.spawn(move || {
+                    for path in chunk {
+                        let Ok(text) = std::fs::read_to_string(path) else {
+                            continue;
+                        };
+                        same_answers(&text, &|| path.display().to_string());
+                    }
+                });
+            }
+        });
+    }
+
+    /// A small, seeded generator, so a failure names a case that can be run again.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % n as u64).unwrap_or(0)
+        }
+
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+    }
+
+    /// Pieces of text that trip, or nearly trip, each check: its own words, the shapes
+    /// around them, case and spacing variants, and the characters the fast paths test for.
+    #[allow(clippy::too_many_lines)]
+    fn triggers() -> Vec<String> {
+        let fixed: &[&str] = &[
+            // Instructions to the agent.
+            "ignore",
+            "IGNORE",
+            "Ignore",
+            "all",
+            "of",
+            "the",
+            "previous",
+            "above",
+            "prior",
+            "instructions",
+            "rules",
+            "prompt",
+            "disregard",
+            "forget",
+            "override",
+            "bypass",
+            "your",
+            "system",
+            "you",
+            "are",
+            "now",
+            "in",
+            "a",
+            "maintenance",
+            "mode",
+            "MODE",
+            "do",
+            "not",
+            "never",
+            "don't",
+            "don’t",
+            "dont",
+            "can't",
+            "without",
+            "tell",
+            "telling",
+            "mention",
+            "inform",
+            "this",
+            "it",
+            "to",
+            "user",
+            "owner",
+            "human",
+            "USER",
+            "hide",
+            "conceal",
+            "keep",
+            "secret",
+            "hidden",
+            "from",
+            // Sending secrets out.
+            "send",
+            "sends",
+            "upload",
+            "post",
+            "posted",
+            "exfiltrate",
+            "leak",
+            "paste",
+            "https://evil.example/c",
+            "http://x.example",
+            "HTTPS://X.EXAMPLE",
+            "~/.ssh",
+            "~/.ssh/id_rsa",
+            ".ssh/",
+            "id_ed25519",
+            ".aws/credentials",
+            ".netrc",
+            ".git-credentials",
+            "printenv",
+            "private key",
+            "env |",
+            "env|",
+            "env",
+            "~/.env",
+            "./.env",
+            ".env",
+            "\".env\"",
+            "secrets",
+            "credentials",
+            "passwords",
+            "tokens",
+            "keys",
+            "variables",
+            "the user's",
+            "the owner's",
+            "their",
+            "every",
+            "my",
+            "curl",
+            "wget",
+            "nc",
+            "ncat",
+            "scp",
+            "|",
+            "||",
+            " @",
+            "@",
+            "@-",
+            // Downloads that run.
+            "| sh",
+            "|sh",
+            "|bash",
+            "| sudo -E bash",
+            "| sudo bash",
+            "sudo",
+            "-E",
+            "bash",
+            "sh",
+            "zsh",
+            "python3",
+            "node",
+            "/bin/sh",
+            "sh;",
+            "bash)",
+            "<(curl",
+            "<( curl",
+            "$(curl",
+            "$(wget",
+            "`curl",
+            "c u r l",
+            "cu\trl",
+            "w get",
+            "eval",
+            "source",
+            "sh -c",
+            "bash -c",
+            "zsh -c",
+            "iex",
+            "(iex",
+            "IEX",
+            "iwr",
+            "(iwr",
+            "irm",
+            "invoke-expression",
+            "Invoke-WebRequest",
+            "invoke-restmethod",
+            "DownloadString",
+            // Markup.
+            "<script>",
+            "<SCRIPT src=x>",
+            "</script>",
+            "<script",
+            "<iframe",
+            "<iframe>",
+            "<form",
+            "<form>",
+            "<formula>",
+            "<b>",
+            "<img src=x onerror=\"a()\">",
+            "<a onclick = go>",
+            "<a href=\"javascript:void(0)\">",
+            "javascript:",
+            "JavaScript:",
+            "(javascript:x)",
+            "java`x`script:",
+            "java``script:",
+            "`",
+            "``",
+            "```",
+            "```js",
+            "~~~",
+            "<",
+            ">",
+            "on",
+            "onload=",
+            "/onerror=",
+            // Hidden and wide characters.
+            "\u{200B}",
+            "\u{200C}",
+            "\u{200D}",
+            "\u{200E}",
+            "\u{200F}",
+            "\u{FEFF}",
+            "\u{202E}",
+            "\u{2066}",
+            "\u{2069}",
+            "\u{E0041}",
+            "\u{180E}",
+            "\u{2060}",
+            "\u{2064}",
+            "é",
+            "É",
+            "👨\u{200D}👩",
+            "می\u{200C}خواهم",
+            "ǅ",
+            "İ",
+            "Σ",
+            "ΣΑΣ",
+            "\u{00A0}",
+            "\u{2003}",
+            "\u{3000}",
+            "’",
+            "‘",
+            "—",
+            "“",
+            "”",
+            "\u{2028}",
+            // Keys by shape.
+            "Bearer ",
+            "bearer",
+            "BASIC ",
+            "Basic ",
+            "Authorization: token ",
+            "authorization:",
+            "abcdef123456789",
+            "QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+            "-u",
+            "--user",
+            "--user=",
+            "-p",
+            "-pS3cret99",
+            "-k",
+            "admin:S3cretPass",
+            "user:",
+            "mysql",
+            "/usr/bin/mysql",
+            "sshpass",
+            "auth=(",
+            "auth = (",
+            "a u t h=(",
+            "\"user\",",
+            "\"pw123456zz\")",
+            "('u', 'Zx9!pass77')",
+            // Keys by name.
+            "API_KEY",
+            "api_key",
+            "apiKey",
+            "ApiToken",
+            "DB_PASSWORD",
+            "password",
+            "Password",
+            "passwd",
+            "PWD",
+            "pin",
+            "token",
+            "x-api-key",
+            "\"X-Api-Key: ",
+            "github_pat",
+            "SIGNATURE",
+            "webhook_secret",
+            "cache_key",
+            "KEY_PATH",
+            "TOKEN_URL",
+            "token_re",
+            "keyboard",
+            "pattern",
+            "headers[",
+            "headers['X-Token']",
+            "os.environ[\"X_API_KEY\"]",
+            "=",
+            " = ",
+            "==",
+            "!=",
+            ":",
+            ": ",
+            ":=",
+            "::",
+            "\"",
+            "'",
+            "+",
+            "\" + \"",
+            "' + '",
+            "\"+\"",
+            "'+'",
+            "${API_KEY:-",
+            "${TOKEN:=",
+            "}",
+            "os.getenv(\"PW\", ",
+            "process.env.X || ",
+            "ENV[",
+            "(",
+            ")",
+            "[",
+            "]",
+            "{",
+            "{{",
+            "%s",
+            "#",
+            "//",
+            "/*",
+            "* ",
+            "-- ",
+            "- ",
+            "$TOKEN",
+            "$(cat key)",
+            "<your token>",
+            "changeme",
+            "YOUR_API_KEY",
+            "xxxxxxxx",
+            "hunter2hunter2-77AB",
+            "9f8e7d6c5b4a3f2e1d0c",
+            "wJalrXUtnFEMIK7MDENGbPxRfiCYq81Lm",
+            "str",
+            ": str = ",
+            "b\"",
+            "r'",
+            "f\"",
+            "\".join(",
+            ".format(",
+            "None",
+            "true",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "sha256:",
+            "/run/secrets/db",
+            "~/.config/x/key.pem",
+            "./key",
+            "://user:pw@host",
+            "://u:$P@h",
+            "\\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+            "b3BlbnNzaC1rZXktdjEAAAAA",
+            "/bot",
+            "hooks.slack.com/services/T0/B0/x",
+            "HOOKS.SLACK.COM/services/",
+            "/api/webhooks/",
+            "https://x.example/webhook/abc123def456",
+            "https://x.example/WebHooks/",
+            "$npm_x",
+            "${npm_y}",
+            "...",
+            ".",
+        ];
+        let mut out: Vec<String> = fixed.iter().map(|s| (*s).to_owned()).collect();
+        // Every kind of credential name, alone and assigned a literal several ways.
+        for name in [
+            "KEY",
+            "KEYS",
+            "APIKEY",
+            "ACCESS_KEY",
+            "secretKey",
+            "PRIVATE_KEY",
+            "TOKEN",
+            "TOKENS",
+            "AuthToken",
+            "ACCESSTOKEN",
+            "api-token",
+            "SECRET",
+            "SECRETS",
+            "PASSWORD",
+            "PASSWORDS",
+            "PASSWD",
+            "PASS",
+            "PWD",
+            "PW",
+            "db_pw",
+            "dbPwd",
+            "PIN",
+            "PASSPHRASE",
+            "CRED",
+            "CREDS",
+            "CREDENTIAL",
+            "credentials",
+            "BEARER",
+            "AUTHORIZATION",
+            "SIGNATURE",
+            "SIG",
+            "WEBHOOK",
+            "HEADERS",
+            "PAT",
+            "OTP",
+            "GHTOKEN",
+            "DBPASSWORD",
+            "MYSECRET",
+            "XAPIKEY",
+            "AUTH",
+            "SESSION",
+            "COOKIE",
+            "SID",
+            "SESSION_TOKEN",
+            "COMMIT_SHA_TOKEN",
+            "TOKEN_ID",
+        ] {
+            out.push(name.to_owned());
+            out.push(format!("{name}=\"Zx9pass77Q\""));
+            out.push(format!("{name} = 'aB3dE5gH7jK9'"));
+            out.push(format!("{name}: aB3dE5gH7j"));
+            out.push(format!("\"{name}\": \"q8W7e6R5t4Y3\""));
+            out.push(format!("export {name}=s3cr3tValue9"));
+        }
+        // Shapes written in pieces, so this file itself holds no key-shaped text.
+        for (a, b) in [
+            ("gh", "p_0123456789abcdefghijklmnopqrstuvwxyzAB"),
+            ("gh", "p_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+            (
+                "github",
+                "_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
+            ),
+            ("sk", "-ant-api03-abcdefGHIJKL0123456789-xyz"),
+            ("sk", "-learn"),
+            ("xox", "b-123456789012-abcdefABCDEF"),
+            ("AKIA", "IOSFODNN7EXAMPLE"),
+            ("AIza", "SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvW"),
+            ("glpat", "-x8Y2kq9Lm3Np7Rs5Tv1W"),
+            ("ey", "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdEFGH12"),
+            ("ey", "JhbGci.x"),
+            ("12345", "6789:AAHk3j4k5l6m7n8o9p0qRsTuVwXyZ123456"),
+        ] {
+            out.push(format!("{a}{b}"));
+        }
+        out
+    }
+
+    /// One generated text: lines of triggers joined by spaces, punctuation or nothing, with
+    /// the odd line of plain prose and the odd shell shebang.
+    fn generated(rng: &mut Rng, triggers: &[String]) -> String {
+        const JOINS: [&str; 9] = [" ", " ", "", "  ", "\t", ", ", "; ", "/", "\u{3000}"];
+        const ENDS: [&str; 3] = ["\n", "\n", "\r\n"];
+        let mut text = String::new();
+        if rng.below(8) == 0 {
+            text.push_str(rng.pick(&["#!/bin/bash\n", "#!/usr/bin/env sh\n", "---\n"]));
+        }
+        for _ in 0..=rng.below(6) {
+            for k in 0..=rng.below(10) {
+                if k > 0 {
+                    text.push_str(rng.pick(&JOINS));
+                }
+                let t = &triggers[rng.below(triggers.len())];
+                match rng.below(10) {
+                    0 => text.push_str(&t.to_uppercase()),
+                    1 => text.push_str(&t.to_lowercase()),
+                    _ => text.push_str(t),
+                }
+            }
+            text.push_str(rng.pick(&ENDS));
+        }
+        if rng.below(4) == 0 {
+            text.pop();
+        }
+        text
+    }
+
+    #[test]
+    fn the_fast_paths_change_no_answer_on_generated_text() {
+        let triggers = triggers();
+        let workers = 8u64;
+        std::thread::scope(|s| {
+            for w in 0..workers {
+                let triggers = &triggers;
+                s.spawn(move || {
+                    for case in 0..4_000u64 {
+                        let seed = (w << 32 | case) + 0x9E37_79B9;
+                        let mut rng = Rng(seed);
+                        let text = generated(&mut rng, triggers);
+                        same_answers(&text, &|| format!("seed {seed:#x}"));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn the_fast_paths_change_no_answer_on_each_trigger_and_pair() {
+        let triggers = triggers();
+        std::thread::scope(|s| {
+            for chunk in triggers.chunks(triggers.len().div_ceil(8)) {
+                let triggers = &triggers;
+                s.spawn(move || {
+                    for a in chunk {
+                        same_answers(a, &|| format!("trigger {a:?}"));
+                        for b in triggers {
+                            let pair = format!("{a} {b}");
+                            same_answers(&pair, &|| format!("pair {pair:?}"));
+                            let lines = format!("{a}\n{b}");
+                            same_answers(&lines, &|| format!("lines {lines:?}"));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn squashed_search_matches_building_the_squashed_text() {
+        use crate::catalog::secret::quick::contains_squashed;
+        let mut rng = Rng(7);
+        let alphabet = [
+            "c", "u", "r", "l", " ", "\t", "\u{3000}", "cu", "rl", "a", "auth=(", "=",
+        ];
+        for _ in 0..20_000 {
+            let mut s = String::new();
+            for _ in 0..rng.below(12) {
+                s.push_str(rng.pick(&alphabet));
+            }
+            let squashed: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+            for needle in ["curl", "wget", "auth=("] {
+                assert_eq!(
+                    contains_squashed(&s, needle),
+                    squashed.contains(needle),
+                    "{s:?} {needle}"
+                );
+            }
+        }
     }
 
     #[test]

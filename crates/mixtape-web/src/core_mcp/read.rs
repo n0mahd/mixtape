@@ -204,12 +204,11 @@ pub(crate) async fn list_skills(s: &AppState, args: Value) -> ToolOutcome {
         Ok(a) => a,
         Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
     };
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
     let filter = args.scope.as_deref().map_or("all", str::trim);
-    let skills: Vec<Value> = snap
-        .catalog
+    let skills: Vec<Value> = catalog
         .skills
         .iter()
         .filter(|sk| match filter {
@@ -220,7 +219,7 @@ pub(crate) async fn list_skills(s: &AppState, args: Value) -> ToolOutcome {
             other => matches!(&sk.home, SkillHome::Project(p) if p.as_str() == other),
         })
         .map(|sk| {
-            let p = snap.catalog.placements.of(&sk.home, &sk.name);
+            let p = catalog.placements.of(&sk.home, &sk.name);
             json!({
                 "name": sk.name.as_str(),
                 "scope": sk.home.key(),
@@ -273,17 +272,15 @@ pub(crate) async fn read_skill(s: &AppState, args: Value) -> ToolOutcome {
     if let Err(e) = skill_files::check_path(&file) {
         return ToolOutcome::err("invalid input", format!("{e}."));
     }
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
-    let Some(skill) = snap
-        .catalog
+    let Some(skill) = catalog
         .skills
         .iter()
         .find(|sk| sk.home == home && sk.name == slug)
     else {
-        let others: Vec<&str> = snap
-            .catalog
+        let others: Vec<&str> = catalog
             .skills
             .iter()
             .filter(|sk| sk.name == slug)
@@ -331,12 +328,11 @@ pub(crate) async fn list_hooks(s: &AppState, args: Value) -> ToolOutcome {
         Ok(a) => a,
         Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
     };
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
     let filter = args.scope.as_deref().map_or("all", str::trim);
-    let hooks: Vec<Value> = snap
-        .catalog
+    let hooks: Vec<Value> = catalog
         .hooks
         .iter()
         .filter(|h| match filter {
@@ -410,11 +406,10 @@ pub(crate) async fn read_hook(s: &AppState, args: Value) -> ToolOutcome {
         }
         Scope::Project(p)
     };
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
-    let Some(hook_def) = snap
-        .catalog
+    let Some(hook_def) = catalog
         .hooks
         .iter()
         .find(|h| h.scope == scope && h.name == slug)
@@ -481,12 +476,11 @@ pub(crate) async fn list_instructions(s: &AppState, args: Value) -> ToolOutcome 
         Ok(a) => a,
         Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
     };
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
     let filter = args.scope.as_deref().map_or("all", str::trim);
-    let instructions: Vec<Value> = snap
-        .catalog
+    let instructions: Vec<Value> = catalog
         .instructions
         .iter()
         .filter(|inst| match filter {
@@ -546,11 +540,10 @@ pub(crate) async fn read_instruction(s: &AppState, args: Value) -> ToolOutcome {
         }
         Scope::Project(slug)
     };
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
-    let Some(inst) = snap
-        .catalog
+    let Some(inst) = catalog
         .instructions
         .iter()
         .find(|i| i.scope == scope && i.file_name == file)
@@ -586,7 +579,7 @@ pub(crate) async fn list_memory(s: &AppState, args: Value) -> ToolOutcome {
         Ok(a) => a,
         Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
     };
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
     let kind_f = args.kind.as_deref().map_or("", str::trim);
@@ -595,8 +588,7 @@ pub(crate) async fn list_memory(s: &AppState, args: Value) -> ToolOutcome {
         .query
         .as_deref()
         .map_or_default(|q| q.trim().to_ascii_lowercase());
-    let notes: Vec<Value> = snap
-        .catalog
+    let notes: Vec<Value> = catalog
         .memory
         .iter()
         .filter(|m| m.scope == Scope::Global)
@@ -637,10 +629,10 @@ pub(crate) async fn read_memory(s: &AppState, args: Value) -> ToolOutcome {
     if needle.is_empty() {
         return ToolOutcome::err("invalid input", "Memory note name is required.");
     }
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
-    let Some(page) = snap.catalog.memory.iter().find(|m| {
+    let Some(page) = catalog.memory.iter().find(|m| {
         m.scope == Scope::Global && (m.name == needle || (!m.file.is_empty() && m.file == needle))
     }) else {
         return ToolOutcome::err(
@@ -679,7 +671,7 @@ pub(crate) async fn read_memory(s: &AppState, args: Value) -> ToolOutcome {
 }
 
 pub(crate) async fn list_mcp_servers(s: &AppState) -> ToolOutcome {
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
     let active = s.gateway.as_ref().map_or_default(|gw| gw.servers());
@@ -690,8 +682,7 @@ pub(crate) async fn list_mcp_servers(s: &AppState) -> ToolOutcome {
         .unwrap_or_default();
     let origin = hub_url(s);
 
-    let local: Vec<Value> = snap
-        .catalog
+    let local: Vec<Value> = catalog
         .mcp_servers
         .iter()
         .map(|sv| {
@@ -708,8 +699,7 @@ pub(crate) async fn list_mcp_servers(s: &AppState) -> ToolOutcome {
         })
         .collect();
 
-    let gateway: Vec<Value> = snap
-        .catalog
+    let gateway: Vec<Value> = catalog
         .mcp_gateway
         .iter()
         .map(|sv| {

@@ -471,11 +471,10 @@ pub(crate) async fn set_skill_placement(
         Ok(h) => h,
         Err(msg) => return refuse("invalid input", msg),
     };
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return refuse("snapshot failed", "Couldn't read the Mixtape store.");
     };
-    if !snap
-        .catalog
+    if !catalog
         .skills
         .iter()
         .any(|sk| sk.home == home && sk.name == slug)
@@ -1039,11 +1038,10 @@ pub(crate) async fn set_skill_agents(s: &AppState, actor: Actor<'_>, args: Value
             None => return refuse("invalid input", format!("Unknown agent {id:?}.")),
         },
     };
-    let Ok(snap) = s.snapshot().await else {
+    let Ok(catalog) = s.catalog().await else {
         return refuse("snapshot failed", "Couldn't read the Mixtape store.");
     };
-    if !snap
-        .catalog
+    if !catalog
         .skills
         .iter()
         .any(|k| k.home == home && k.name == slug)

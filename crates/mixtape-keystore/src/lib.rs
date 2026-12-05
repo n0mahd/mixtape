@@ -155,10 +155,12 @@ fn secret_from(bytes: &[u8]) -> Option<Secret<String>> {
 }
 
 impl Keystore {
-    /// The keystore under `state_dir/keystore`, made (mode 0700) if it's missing.
+    /// The keystore under `state_dir/keystore`, made (mode 0700) if it's missing. The
+    /// folder, and the identity when there is one, are closed to others here, once, rather
+    /// than on every read of a key.
     ///
     /// # Errors
-    /// If the folder can't be made or closed to others.
+    /// If the folder or the identity can't be closed to others.
     pub fn open(state_dir: &Path) -> Result<Self, KeystoreError> {
         let dir = state_dir.join("keystore");
         std::fs::DirBuilder::new()
@@ -166,6 +168,10 @@ impl Keystore {
             .mode(0o700)
             .create(&dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let identity = dir.join(IDENTITY);
+        if std::fs::symlink_metadata(&identity).is_ok_and(|m| m.is_file()) {
+            std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(Self { dir })
     }
 
@@ -187,10 +193,7 @@ impl Keystore {
     fn identity(&self) -> Result<age::x25519::Identity, KeystoreError> {
         let path = self.dir.join(IDENTITY);
         match read_private(&path) {
-            Ok(bytes) => {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-                parse_identity(&bytes).ok_or(KeystoreError::BadIdentity)
-            }
+            Ok(bytes) => parse_identity(&bytes).ok_or(KeystoreError::BadIdentity),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let identity = age::x25519::Identity::generate();
                 let text = Zeroizing::new(format!(
