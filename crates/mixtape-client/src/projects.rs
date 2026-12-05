@@ -149,7 +149,7 @@ pub fn save(
     let apply: change::Apply =
         Box::new(
             move || match edit::write_if_unchanged(&at, &base, &prepared) {
-                Ok(_) => Ok(()),
+                Ok(()) => Ok(()),
                 Err(EditError::Changed) => {
                     Err("The file changed since you opened it; reload to see it.".to_owned())
                 }

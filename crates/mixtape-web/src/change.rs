@@ -3,10 +3,13 @@
 //! ([`mixtape_fs::change::run`]: the git lock, `main` for projects, clean paths, one commit
 //! per repo, everything put back on failure), and the answer to the page.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Form, FromRequest, Request};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use mixtape_core::catalog::edit::RepoKind;
@@ -16,7 +19,7 @@ use serde::Serialize;
 pub(crate) use mixtape_fs::change::{Apply, Outcome, RepoChange, rewrite_placements};
 
 use crate::auth::safe_next;
-use crate::edit::{forbidden, wants_json};
+use crate::edit::{Writer, csrf_header, forbidden, wants_json};
 use crate::tokens::CliAuth;
 use crate::{AppError, AppState};
 
@@ -59,13 +62,139 @@ impl ChangeError {
 }
 
 /// Checks the hub can write and the request carries a live session and its CSRF token
-/// from this origin. Every handler that changes something calls it first, before reading
-/// the store or checking the form, so a signed-out or cross-origin post does no work.
+/// from this origin. Handlers get it through [`Owner`]; a change checks it again in
+/// [`commit_as`].
 pub(crate) fn authorise(s: &AppState, headers: &HeaderMap, csrf: &str) -> Result<(), ChangeError> {
     match &s.writer {
         None => Err(ChangeError::ReadOnly),
         Some(w) if w.authorised(headers, csrf) => Ok(()),
         Some(_) => Err(ChangeError::Forbidden),
+    }
+}
+
+/// Where a request's CSRF token is: a form's `csrf` field, or the `X-Mixtape-CSRF` header
+/// a page script sends with JSON.
+pub(crate) trait Csrf {
+    fn csrf<'a>(&'a self, headers: &'a HeaderMap) -> Cow<'a, str>;
+}
+
+/// A form that carries the CSRF token in its `csrf` field.
+pub(crate) trait CsrfField {
+    fn csrf_field(&self) -> &str;
+}
+
+impl<F: CsrfField> Csrf for Form<F> {
+    fn csrf<'a>(&'a self, _: &'a HeaderMap) -> Cow<'a, str> {
+        Cow::Borrowed(self.0.csrf_field())
+    }
+}
+
+impl<T> Csrf for Json<T> {
+    fn csrf<'a>(&'a self, headers: &'a HeaderMap) -> Cow<'a, str> {
+        Cow::Borrowed(csrf_header(headers))
+    }
+}
+
+/// A body read as it is: the header's token, or else a form's `csrf` field (a Lock button
+/// posts a plain form; the page script sends the header).
+impl Csrf for Bytes {
+    fn csrf<'a>(&'a self, headers: &'a HeaderMap) -> Cow<'a, str> {
+        let header = csrf_header(headers);
+        if !header.is_empty() {
+            return Cow::Borrowed(header);
+        }
+        form_urlencoded::parse(self)
+            .find(|(k, _)| k == "csrf")
+            .map_or(Cow::Borrowed(""), |(_, v)| v)
+    }
+}
+
+/// A form read as its fields in order (one with repeated names).
+impl CsrfField for Vec<(String, String)> {
+    fn csrf_field(&self) -> &str {
+        self.iter()
+            .find(|(k, _)| k == "csrf")
+            .map_or("", |(_, v)| v.as_str())
+    }
+}
+
+/// Implements [`CsrfField`] for forms whose token is their `csrf` field.
+macro_rules! csrf_field {
+    ($($form:ty),+ $(,)?) => {
+        $(impl $crate::change::CsrfField for $form {
+            fn csrf_field(&self) -> &str {
+                &self.csrf
+            }
+        })+
+    };
+}
+pub(crate) use csrf_field;
+
+/// A form body read by its own parser ([`FormText`]), for forms `Form` can't read (one
+/// with repeated names).
+pub(crate) struct Parsed<T>(pub T);
+
+/// A form that parses its own `application/x-www-form-urlencoded` text.
+pub(crate) trait FormText {
+    fn parse(text: &str) -> Self;
+}
+
+impl<T: FormText + Send> FromRequest<AppState> for Parsed<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, s: &AppState) -> Result<Self, Response> {
+        let text = String::from_request(req, s)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self(T::parse(&text)))
+    }
+}
+
+impl<T: CsrfField> Csrf for Parsed<T> {
+    fn csrf<'a>(&'a self, _: &'a HeaderMap) -> Cow<'a, str> {
+        Cow::Borrowed(self.0.csrf_field())
+    }
+}
+
+/// A request from the owner: the hub can write, and the request carries a live passkey
+/// session and its CSRF token from this origin. A handler that changes something takes
+/// its body through this extractor, so it can't run, read the store or check the form for
+/// a signed-out or cross-origin post. Refused: `404` on a read-only hub, `403` otherwise
+/// (`{error}` JSON for the page script), as [`ChangeError::into_response`] answers.
+pub(crate) struct Owner<E> {
+    pub w: Arc<Writer>,
+    /// The session's id for flows bound to it (its CSRF secret, as `auth` keeps it).
+    pub session: String,
+    pub body: E,
+}
+
+impl<E> FromRequest<AppState> for Owner<E>
+where
+    E: FromRequest<AppState> + Csrf + Send,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, s: &AppState) -> Result<Self, Response> {
+        let headers = req.headers().clone();
+        let Some(w) = s.writer.clone() else {
+            return Err(ChangeError::ReadOnly.into_response(&headers));
+        };
+        let body = E::from_request(req, s)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let session = w
+            .authorised(&headers, &body.csrf(&headers))
+            .then(|| w.session_id(&headers))
+            .flatten();
+        let Some(session) = session else {
+            tracing::warn!(
+                "change refused: origin {:?}, signed in {}",
+                headers.get(axum::http::header::ORIGIN),
+                w.auth.session(&headers).is_some()
+            );
+            return Err(ChangeError::Forbidden.into_response(&headers));
+        };
+        Ok(Self { w, session, body })
     }
 }
 
@@ -347,12 +476,34 @@ pub(crate) async fn respond(
     outcome: &Outcome,
     next: &str,
 ) -> Response {
+    answer(s, headers, outcome, next, wants_json(headers)).await
+}
+
+/// [`respond`] for the full-page editor's save: even the page script's answer waits for
+/// background sync's round, since it goes on to a new page that should show the update
+/// stored (`?sent=1`) rather than optimistically.
+pub(crate) async fn respond_settled(
+    s: &AppState,
+    headers: &HeaderMap,
+    outcome: &Outcome,
+    next: &str,
+) -> Response {
+    answer(s, headers, outcome, next, false).await
+}
+
+async fn answer(
+    s: &AppState,
+    headers: &HeaderMap,
+    outcome: &Outcome,
+    next: &str,
+    optimistic: bool,
+) -> Response {
     let mut next = with_flash(next, outcome);
     let knowledge =
         matches!(outcome, Outcome::Committed { kinds, .. } if kinds.contains(&RepoKind::Knowledge));
     let want_send = knowledge && s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
     let (send, auto_sent, update) = if want_send {
-        send_after_save(s, wants_json(headers)).await
+        send_after_save(s, optimistic).await
     } else {
         (false, false, None)
     };

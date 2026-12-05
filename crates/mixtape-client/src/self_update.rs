@@ -37,6 +37,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mixtape_core::release::{ClientBuild, SignedRelease};
+use mixtape_fs::read_cache::{ReadCache, StatKey};
 use mixtape_verify::{ApplicableRelease, TrustLevel};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -449,54 +450,19 @@ fn installed(layout: &Layout) -> Option<PathBuf> {
     (meta.is_symlink() && target.starts_with(versions) && target.is_file()).then_some(target)
 }
 
-/// What tells one file from another without reading it: device, inode, size, and the
-/// modification and change times to the nanosecond. A file's bytes can't change without
-/// its change time moving, and nothing but the kernel sets that.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileStamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-}
-
-impl FileStamp {
-    /// The stamp of the file at `path`, links followed (the running build is reached
-    /// through `current`).
-    ///
-    /// # Errors
-    /// It can't be read.
-    pub fn of(path: &Path) -> io::Result<Self> {
-        use std::os::unix::fs::MetadataExt as _;
-        let m = fs::metadata(path)?;
-        Ok(Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
-        })
-    }
-
-    /// Whether the file changed within the last two seconds of `now` (Unix seconds), when
-    /// a change made in the same clock tick could leave its stamp as it was.
-    fn recent(&self, now: i64) -> bool {
-        self.mtime.0 >= now - 2 || self.ctime.0 >= now - 2
-    }
-}
-
 /// The running build's SHA-256, remembered in memory for as long as its file keeps the
-/// same [`FileStamp`]: an idle pass of `mixtaped daemon` reads the build once, not every
+/// same stat ([`StatKey`]): an idle pass of `mixtaped daemon` reads the build once, not every
 /// minute (on a Raspberry Pi that is most of an idle pass). A file changed in the last
 /// two seconds is read again every time. Nothing is written anywhere.
 ///
 /// # Errors
 /// The file can't be read.
 pub fn running_sha256(path: &Path) -> io::Result<String> {
-    static SEEN: std::sync::Mutex<Option<(PathBuf, FileStamp, String)>> =
-        std::sync::Mutex::new(None);
-    let stamp = FileStamp::of(path)?;
+    static SEEN: std::sync::Mutex<Option<(PathBuf, StatKey, String)>> = std::sync::Mutex::new(None);
+    // Links followed: the running build is reached through `current`.
+    let stamp_of = |p: &Path| fs::metadata(p).map(|m| StatKey::of(&m));
+    let seen_ns = ReadCache::now();
+    let stamp = stamp_of(path)?;
     let mut seen = SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -507,11 +473,8 @@ pub fn running_sha256(path: &Path) -> io::Result<String> {
         return Ok(sha.clone());
     }
     let sha = sha256_file(path)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    // Kept only when the file is the same after reading it, and not too new to trust.
-    *seen = (FileStamp::of(path).ok() == Some(stamp) && !stamp.recent(now))
+    // Kept only when the file is the same after reading it, and had settled before.
+    *seen = (stamp_of(path).ok() == Some(stamp) && stamp.settled_at(seen_ns))
         .then(|| (path.to_path_buf(), stamp, sha.clone()));
     Ok(sha)
 }
@@ -847,15 +810,17 @@ mod tests {
 
     #[test]
     fn a_file_changed_in_the_last_two_seconds_is_never_trusted_by_its_stamp() {
-        let stamp = FileStamp {
+        let second = 1_000_000_000;
+        let stamp = StatKey {
             dev: 1,
             ino: 2,
             size: 3,
-            mtime: (100, 0),
-            ctime: (100, 5),
+            mode: 0o100_755,
+            mtime_ns: 100 * second,
+            ctime_ns: 100 * second + 5,
         };
-        assert!(stamp.recent(101));
-        assert!(stamp.recent(102));
-        assert!(!stamp.recent(103));
+        assert!(!stamp.settled_at(101 * second));
+        assert!(!stamp.settled_at(102 * second));
+        assert!(stamp.settled_at(102 * second + 5));
     }
 }

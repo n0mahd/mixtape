@@ -246,21 +246,15 @@ impl Inner {
         }
     }
 
-    fn open_file(&self, append: bool) -> std::io::Result<std::fs::File> {
+    fn open_append(&self) -> std::io::Result<std::fs::File> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::OpenOptions::new()
             .create(true)
-            .append(append)
-            .write(true)
-            .truncate(!append)
+            .append(true)
             .mode(0o600)
-            .open(if append {
-                self.path.clone()
-            } else {
-                self.path.with_extension("jsonl.tmp")
-            })
+            .open(&self.path)
     }
 
     fn lines<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> std::io::Result<Vec<u8>> {
@@ -273,14 +267,11 @@ impl Inner {
     }
 
     fn append(&self, batch: &[Entry]) -> std::io::Result<()> {
-        self.open_file(true)?.write_all(&Self::lines(batch)?)
+        self.open_append()?.write_all(&Self::lines(batch)?)
     }
 
     fn rewrite(&self, entries: &VecDeque<Entry>) -> std::io::Result<()> {
-        let mut f = self.open_file(false)?;
-        f.write_all(&Self::lines(entries)?)?;
-        f.sync_all()?;
-        std::fs::rename(self.path.with_extension("jsonl.tmp"), &self.path)
+        mixtape_fs::atomic::write_private(&self.path, &Self::lines(entries)?)
     }
 }
 

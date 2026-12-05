@@ -266,14 +266,11 @@ pub(crate) async fn revoke(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(f): Form<RevokeForm>,
+    crate::change::Owner {
+        w, body: Form(f), ..
+    }: crate::change::Owner<Form<RevokeForm>>,
 ) -> Result<Response, crate::AppError> {
-    let w = crate::edit::writer(&s)?;
-    let Some(session) = w
-        .authorised(&headers, &f.csrf)
-        .then(|| w.auth.session_key(&headers))
-        .flatten()
-    else {
+    let Some(session) = w.auth.session_key(&headers) else {
         return Ok(crate::edit::forbidden(
             "Sign in again to revoke a gateway token.\n",
         ));
@@ -357,6 +354,8 @@ pub(crate) fn log_rows(s: &AppState, n: usize) -> Vec<LogRow> {
             .collect()
     })
 }
+
+crate::change::csrf_field!(RevokeForm);
 
 #[cfg(test)]
 mod tests {

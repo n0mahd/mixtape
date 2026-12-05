@@ -45,12 +45,35 @@ pub(crate) fn secret_check(manifest: &str, script: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks the input and returns the manifest text and script to write.
-pub(crate) fn checked(input: &HookInput) -> Result<(String, String), String> {
-    let manifest = hook_files::manifest_text(&input.fields)?;
+/// Why [`checked`] refused a hook: the sentence for the owner, and whether it was a secret
+/// (the MCP server's use log records that reason apart from the others).
+#[derive(Debug)]
+pub(crate) struct Refused {
+    pub secret: bool,
+    pub message: String,
+}
+
+impl From<Refused> for String {
+    fn from(r: Refused) -> Self {
+        r.message
+    }
+}
+
+/// Checks the input and returns the manifest text and script to write. Every front end
+/// (the hub's editor, the CLI and the built-in MCP server) checks a hook here, so they
+/// refuse the same things.
+pub(crate) fn checked(input: &HookInput) -> Result<(String, String), Refused> {
+    let invalid = |message| Refused {
+        secret: false,
+        message,
+    };
+    let manifest = hook_files::manifest_text(&input.fields).map_err(invalid)?;
     let script = plain_script(&input.script);
-    hook_files::check_script(&script)?;
-    secret_check(&manifest, &script)?;
+    hook_files::check_script(&script).map_err(invalid)?;
+    secret_check(&manifest, &script).map_err(|message| Refused {
+        secret: true,
+        message,
+    })?;
     Ok((manifest, script))
 }
 

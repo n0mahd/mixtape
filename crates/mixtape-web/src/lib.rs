@@ -393,11 +393,6 @@ impl AppState {
         updates::Updates::spawn_auto_update_loop(self.clone(), interval)
     }
 
-    /// Skills whose upstream updates were held for owner review by the auto-update loop.
-    pub async fn auto_update_review_items(&self) -> Vec<AutoReviewItem> {
-        self.updates.review_items().await
-    }
-
     /// Ends every machine's wake stream (`GET /api/events`) and opens no more, so the
     /// hub's graceful shutdown isn't held open by them. The hub calls this when it is
     /// asked to stop.

@@ -17,7 +17,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use mixtape_core::catalog::mcp::BUILTIN_SERVER;
-use mixtape_gateway::{Gateway, log, rpc, tokens};
+use mixtape_gateway::{Gateway, bearer, json, log, plain, rpc, tokens};
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -46,28 +46,6 @@ impl ToolOutcome {
             message: message.into(),
         }
     }
-}
-
-fn plain(status: StatusCode, text: &'static str) -> Response {
-    (status, text).into_response()
-}
-
-fn json_resp(status: StatusCode, v: &Value) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::to_vec(v).unwrap_or_default(),
-    )
-        .into_response()
-}
-
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .map(str::trim)
 }
 
 fn note(gw: &Gateway, machine: &str, tool: &str, refused: Option<&str>) {
@@ -150,7 +128,7 @@ pub(crate) async fn handle(
     }
 
     let answer = handle_request(s, gw, &who.machine, &message, &message.parsed).await;
-    json_resp(StatusCode::OK, &answer)
+    json(StatusCode::OK, &answer)
 }
 
 async fn handle_request(

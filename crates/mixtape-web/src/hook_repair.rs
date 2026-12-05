@@ -21,6 +21,7 @@ use mixtape_fs::library::{self, TreeFile};
 use mixtape_fs::outside::{self, Outside, WrappedHook};
 
 use crate::AppState;
+use crate::change::Owner;
 use crate::import::{self, ItemForm, Plan, Write};
 
 const GONE: &str =
@@ -279,7 +280,7 @@ pub(crate) async fn bring_script(
     State(s): State<AppState>,
     headers: HeaderMap,
     UrlPath((scope, name)): UrlPath<(String, String)>,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
     act(&s, &headers, &scope, &name, &f, plan_bring_script, "script").await
 }
@@ -289,7 +290,7 @@ pub(crate) async fn this_machine(
     State(s): State<AppState>,
     headers: HeaderMap,
     UrlPath((scope, name)): UrlPath<(String, String)>,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
     act(
         &s,
@@ -332,9 +333,6 @@ async fn act(
     plan: Planner,
     done: &str,
 ) -> Response {
-    if let Some(r) = import::rejected(s, headers, &f.csrf) {
-        return r;
-    }
     if scope != "global"
         || s.sources
             .projects

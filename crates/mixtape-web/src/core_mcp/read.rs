@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
+use mixtape_core::catalog::SkillHome;
 use mixtape_core::catalog::mcp::{BUILTIN_SERVER, HarnessFilter};
 use mixtape_core::catalog::mcp_gateway::GatewayKind;
-use mixtape_core::catalog::{HookEvent, SkillHome};
 use mixtape_core::kernel::{Scope, Slug};
 use mixtape_fs::library::Saved;
 use mixtape_fs::skill_files::{self, SKILL_MD};
@@ -16,16 +16,6 @@ use crate::distribute::Waiting;
 use crate::views;
 
 use super::ToolOutcome;
-
-pub(super) fn event_str(event: HookEvent) -> &'static str {
-    match event {
-        HookEvent::SessionStart => "session-start",
-        HookEvent::UserPrompt => "user-prompt",
-        HookEvent::PreToolUse => "pre-tool-use",
-        HookEvent::PostToolUse => "post-tool-use",
-        HookEvent::Stop => "stop",
-    }
-}
 
 fn filter_json(filter: Option<&HarnessFilter>) -> Value {
     match filter {
@@ -345,7 +335,7 @@ pub(crate) async fn list_hooks(s: &AppState, args: Value) -> ToolOutcome {
                 "name": h.name.as_str(),
                 "scope": scope_label(&h.scope),
                 "description": h.manifest.description,
-                "event": event_str(h.manifest.event),
+                "event": h.manifest.event.id(),
                 "matcher": h.manifest.matcher,
                 "run": h.manifest.run,
                 "timeout": h.manifest.timeout,

@@ -80,7 +80,7 @@ pub(crate) struct NextPart {
 }
 
 fn plural(n: u32, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
+    crate::pass::plural(n as usize, one, many)
 }
 
 fn agent(h: &HarnessReport, dirs: Vec<String>) -> Agent {

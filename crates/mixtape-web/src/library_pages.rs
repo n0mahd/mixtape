@@ -15,8 +15,9 @@ use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_core::untrusted::{Markdown, Untrusted};
 use serde::{Deserialize, Serialize};
 
-use crate::change::{self, ChangeError, respond};
+use crate::change::{self, ChangeError, Owner, Parsed, respond};
 use crate::edit::{wants_json, writer};
+use crate::import::plural;
 use crate::views::{Page, Snapshot};
 use crate::{AppError, AppState, markdown, skill_ops, skills_place};
 
@@ -69,7 +70,7 @@ pub(crate) fn pct_path(s: &str) -> String {
 /// The bulk form's fields. Repeated `s` fields name the skills, so it is parsed by hand
 /// (serde's form decoding keeps only one value per name).
 #[derive(Debug, Default)]
-struct Bulk {
+pub(crate) struct Bulk {
     csrf: String,
     action: String,
     skills: Vec<String>,
@@ -79,7 +80,7 @@ struct Bulk {
     confirmed: bool,
 }
 
-impl Bulk {
+impl change::FormText for Bulk {
     fn parse(text: &str) -> Self {
         let mut b = Self::default();
         for (k, v) in form_urlencoded::parse(text.as_bytes()) {
@@ -96,7 +97,9 @@ impl Bulk {
         }
         b
     }
+}
 
+impl Bulk {
     /// The confirmation page's address for this request (no CSRF token in it).
     fn confirm_url(&self) -> String {
         let mut q = form_urlencoded::Serializer::new(String::new());
@@ -189,11 +192,13 @@ struct Next {
 /// POST /skills/bulk: turn many on or off, move or delete them. Turning several off,
 /// moving and deleting first go to the confirmation page; its form comes back here with
 /// `confirmed=1`.
-pub(crate) async fn bulk(State(s): State<AppState>, headers: HeaderMap, body: String) -> Response {
-    let b = Bulk::parse(&body);
-    if let Err(e) = change::authorise(&s, &headers, &b.csrf) {
-        return e.into_response(&headers);
-    }
+pub(crate) async fn bulk(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        body: Parsed(b), ..
+    }: Owner<Parsed<Bulk>>,
+) -> Response {
     let asked = match check(&s, &b) {
         Ok(a) => a,
         Err(msg) => return change::form_error(&headers, AppError::Bad(msg)),
@@ -301,14 +306,6 @@ async fn refused_page(s: &AppState, headers: &HeaderMap, msg: &str, back: &str) 
     }
 }
 
-fn plural(n: usize, one: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {one}s")
-    }
-}
-
 /// GET /skills/confirm: what a change will do, before it does it.
 pub(crate) async fn confirm(
     State(s): State<AppState>,
@@ -321,7 +318,7 @@ pub(crate) async fn confirm(
         let next = format!("/skills/confirm?{query}");
         return Ok(Redirect::to(&format!("/signin?next={}", pct(&next))).into_response());
     }
-    let bulk = Bulk::parse(&query);
+    let bulk = <Bulk as change::FormText>::parse(&query);
     let back = safe_back(&bulk.back);
     let asked = check(&s, &bulk).map_err(AppError::Bad)?;
     let count = asked.skills.len();
@@ -343,7 +340,10 @@ pub(crate) async fn confirm(
                 "off"
             };
             (
-                format!("Turn {} {verb} for {agent_words}?", plural(count, "skill")),
+                format!(
+                    "Turn {} {verb} for {agent_words}?",
+                    plural(count, "skill", "skills")
+                ),
                 format!("Turn {verb}"),
                 Ok(skill_ops::Preview {
                     lines: names(),
@@ -359,15 +359,15 @@ pub(crate) async fn confirm(
                 _ => "Global".to_owned(),
             };
             (
-                format!("Move {} to {words}?", plural(count, "skill")),
+                format!("Move {} to {words}?", plural(count, "skill", "skills")),
                 "Move".to_owned(),
                 skill_ops::preview_move(&s, asked.skills.clone(), to).await,
                 false,
             )
         }
         Action::Delete => (
-            format!("Delete {}?", plural(count, "skill")),
-            format!("Delete {}", plural(count, "skill")),
+            format!("Delete {}?", plural(count, "skill", "skills")),
+            format!("Delete {}", plural(count, "skill", "skills")),
             skill_ops::preview_delete(&s, asked.skills.clone()).await,
             true,
         ),
@@ -509,11 +509,8 @@ pub(crate) async fn new_form(
 pub(crate) async fn new_save(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<NewForm>,
+    Owner { body: Form(f), .. }: Owner<Form<NewForm>>,
 ) -> Response {
-    if let Err(e) = change::authorise(&s, &headers, &f.csrf) {
-        return e.into_response(&headers);
-    }
     new_skill(&s, &headers, &f)
         .await
         .unwrap_or_else(|e| change::form_error(&headers, e))
@@ -759,6 +756,8 @@ pub(crate) async fn file_view(
     .into_response())
 }
 
+change::csrf_field!(NewForm, Bulk);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,7 +772,9 @@ mod tests {
 
     #[test]
     fn bulk_forms_keep_every_skill() {
-        let b = Bulk::parse("csrf=t&action=delete&s=private%2Fa&s=shop%2Fb&confirmed=1");
+        let b = <Bulk as change::FormText>::parse(
+            "csrf=t&action=delete&s=private%2Fa&s=shop%2Fb&confirmed=1",
+        );
         assert_eq!(b.skills, ["private/a", "shop/b"]);
         assert!(b.confirmed);
         assert!(!b.confirm_url().contains("csrf"));

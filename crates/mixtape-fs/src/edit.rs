@@ -161,28 +161,23 @@ pub fn read_raw(located: &Located) -> Result<String, EditError> {
 }
 
 /// Replaces the file with `text` if it still matches `expected` (a [`content_hash`]).
-/// Returns the text it replaced, so a failed commit can put it back.
+/// Callers run it inside a [`crate::change`] apply step, which puts the old text back if
+/// the commit fails.
 ///
 /// # Errors
 /// The file changed meanwhile, is a link, or can't be written.
-pub fn write_if_unchanged(
-    located: &Located,
-    expected: &str,
-    text: &str,
-) -> Result<String, EditError> {
-    let before = read_raw(located)?;
-    if content_hash(&before) != expected {
+pub fn write_if_unchanged(located: &Located, expected: &str, text: &str) -> Result<(), EditError> {
+    if content_hash(&read_raw(located)?) != expected {
         return Err(EditError::Changed);
     }
-    write_raw(located, text)?;
-    Ok(before)
+    write_raw(located, text)
 }
 
 /// Writes the file atomically: a temporary file beside it, then a rename.
 ///
 /// # Errors
 /// A link, or the write fails.
-pub fn write_raw(located: &Located, text: &str) -> Result<(), EditError> {
+fn write_raw(located: &Located, text: &str) -> Result<(), EditError> {
     use crate::library::{LibraryError, write_file};
     write_file(&located.root, &located.rel, text.as_bytes()).map_err(|e| match e {
         LibraryError::Symlink(_) => EditError::Symlink,

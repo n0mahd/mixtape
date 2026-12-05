@@ -1145,18 +1145,6 @@ pub fn mixtape_event(harness_event: &str) -> Option<HookEvent> {
     })
 }
 
-/// `hook.toml`'s name for an event.
-#[must_use]
-pub const fn event_id(event: HookEvent) -> &'static str {
-    match event {
-        HookEvent::SessionStart => "session-start",
-        HookEvent::UserPrompt => "user-prompt",
-        HookEvent::PreToolUse => "pre-tool-use",
-        HookEvent::PostToolUse => "post-tool-use",
-        HookEvent::Stop => "stop",
-    }
-}
-
 /// The words of a command, quotes removed.
 fn words(command: &str) -> impl Iterator<Item = &str> {
     command
@@ -1574,7 +1562,7 @@ pub fn hook_manifest(hook: &OutsideHook, machine: &str) -> Result<String, String
             hook.kind.display_name(),
             hook.config
         )),
-        event_id(event)
+        event.id()
     );
     if let Some(m) = &hook.matcher {
         let _ = writeln!(text, "matcher = {}", q(m));

@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use mixtape_client::clock::{self, Clock};
 use mixtape_client::config::{self as client_config, CliConfig, Config, Paths, State};
@@ -171,12 +171,6 @@ fn hostname() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned())
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Whether the clock's synchronization is never asked about.
@@ -451,7 +445,7 @@ fn self_update(
         &config.hub,
         state,
         signed,
-        (&child_args, now()),
+        (&child_args, release::now_secs()),
         &self_update::FromHub { hub: &config.hub },
     )
 }
@@ -532,7 +526,7 @@ fn run_in(
             if let Some(number) = pass.changed {
                 let last = mixtape_client::last::LastUpdate {
                     number,
-                    at: now(),
+                    at: release::now_secs(),
                     summary: pass.summary.clone(),
                     lines: pass.lines.clone(),
                     problems: pass.problems.clone(),
@@ -602,7 +596,7 @@ fn reported(paths: &Paths, state: &mut State) -> Result<(), String> {
         return Ok(());
     }
     state.last_contact_error = None;
-    state.last_hub_ok_at = Some(now());
+    state.last_hub_ok_at = Some(release::now_secs());
     state.save(&paths.state)
 }
 
@@ -626,7 +620,7 @@ fn report(
         paths,
         config,
         &pass.state,
-        now(),
+        release::now_secs(),
         pass.checkouts_for(&pass.state.last_projects),
     );
     for line in &returned.held {

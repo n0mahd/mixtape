@@ -26,29 +26,6 @@ pub const MAX_TIMEOUT: u32 = 3600;
 /// The longest one-line description.
 pub const MAX_DESCRIPTION: usize = 1024;
 
-/// Every event, in the order the editor offers them.
-pub const EVENTS: [HookEvent; 5] = [
-    HookEvent::SessionStart,
-    HookEvent::UserPrompt,
-    HookEvent::PreToolUse,
-    HookEvent::PostToolUse,
-    HookEvent::Stop,
-];
-
-/// An event from its id in `hook.toml` (`pre-tool-use`).
-#[must_use]
-pub fn event_from_id(id: &str) -> Option<HookEvent> {
-    EVENTS
-        .into_iter()
-        .find(|e| crate::outside::event_id(*e) == id)
-}
-
-/// Whether the event is about a tool, so a matcher means something.
-#[must_use]
-pub const fn takes_matcher(event: HookEvent) -> bool {
-    matches!(event, HookEvent::PreToolUse | HookEvent::PostToolUse)
-}
-
 /// Harnesses Mixtape writes hooks for (their layout has a hook config), for the editor's
 /// "Only for" choice.
 #[must_use]
@@ -141,7 +118,7 @@ pub fn manifest_text(fields: &Fields) -> Result<String, String> {
         .map(str::trim)
         .filter(|m| !m.is_empty());
     if let Some(m) = matcher {
-        if !takes_matcher(fields.event) {
+        if !fields.event.takes_matcher() {
             return Err(format!(
                 "Only the tool events take a matcher; \"{}\" runs without one.",
                 fields.event.label()
@@ -175,7 +152,7 @@ pub fn manifest_text(fields: &Fields) -> Result<String, String> {
     let mut text = format!(
         "description = {}\nevent = \"{}\"\n",
         q(description),
-        crate::outside::event_id(fields.event)
+        fields.event.id()
     );
     if let Some(m) = matcher {
         let _ = writeln!(text, "matcher = {}", q(m));
@@ -422,8 +399,8 @@ mod tests {
         assert!(check_script("#!/bin/sh\necho hi\n").is_ok());
         assert!(check_script("echo hi\n").unwrap_err().contains("#!"));
         assert!(check_script("#!/bin/sh\n\0").unwrap_err().contains("NUL"));
-        assert_eq!(event_from_id("user-prompt"), Some(HookEvent::UserPrompt));
-        assert_eq!(event_from_id("Stop"), None);
+        assert_eq!("user-prompt".parse(), Ok(HookEvent::UserPrompt));
+        assert!("Stop".parse::<HookEvent>().is_err());
     }
 
     #[test]

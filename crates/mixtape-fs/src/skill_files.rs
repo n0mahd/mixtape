@@ -258,16 +258,6 @@ fn prune(root: &Path, folder: &str, rel: &str) {
     }
 }
 
-/// Checks a save of `file` without writing: it exists, is a plain text file, and `text`
-/// is text within the limit.
-///
-/// # Errors
-/// See [`FileError`].
-pub fn check_save(root: &Path, folder: &str, file: &str, text: &str) -> Result<(), FileError> {
-    check_text(file, text)?;
-    read_text(root, folder, file).map(drop)
-}
-
 /// Saves `text` over `file` if it still has the [`content_hash`] `expected`. Writing the
 /// same text writes nothing. The execute bit is kept.
 ///

@@ -2,7 +2,7 @@
 //! folders) and the placements file. Bounded, never follows a link, never writes under
 //! `.git`, and everything a write touches stays inside the repo (cap-std). Shared by every
 //! feature that changes more than one file, so there is one way to do it (decision 0027).
-//! `edit::write_raw` uses [`write_file`] too.
+//! `edit::write_if_unchanged` uses [`write_file`] too.
 
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};

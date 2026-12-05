@@ -6,14 +6,13 @@
 //! update to all machines. No release is ever signed or stored here.
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use mixtape_core::catalog::edit::RepoKind;
 use mixtape_core::catalog::hook_command::{OWN_FOLDER, plain_file_name};
-use mixtape_core::catalog::{HookEvent, HookManifest, PLACEMENTS_FILE, SkillHome};
+use mixtape_core::catalog::{HookEvent, PLACEMENTS_FILE, SkillHome};
 use mixtape_core::kernel::{HarnessKind, Slug};
-use mixtape_fs::hook_carry::SCRIPT_MAX;
+use mixtape_fs::hook_files::{self, Fields};
 use mixtape_fs::library::{self, Tree, TreeFile};
 use mixtape_fs::skill_files::{self, MAX_FILE_BYTES, SKILL_MD};
 use serde::Deserialize;
@@ -21,24 +20,14 @@ use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::change::{self, Actor, Apply, ChangeError, Outcome, RepoChange};
+use crate::hook_ops::{self, HookInput};
 
 use super::ToolOutcome;
-use super::read::{event_str, parse_skill_home};
+use super::read::parse_skill_home;
 
 const MAX_SKILL_FILES: usize = 50;
-
-fn parse_event(raw: &str) -> Result<HookEvent, String> {
-    match raw.trim() {
-        "session-start" => Ok(HookEvent::SessionStart),
-        "user-prompt" => Ok(HookEvent::UserPrompt),
-        "pre-tool-use" => Ok(HookEvent::PreToolUse),
-        "post-tool-use" => Ok(HookEvent::PostToolUse),
-        "stop" => Ok(HookEvent::Stop),
-        other => Err(format!(
-            "Unknown hook event {other:?}. Use one of: session-start, user-prompt, pre-tool-use, post-tool-use, stop."
-        )),
-    }
-}
+/// The wrapper an MCP-written hook's manifest runs; it execs the carried script.
+const RUN_SH: &str = "run.sh";
 
 fn repo_label(kind: &RepoKind) -> String {
     match kind {
@@ -547,6 +536,8 @@ struct PreparedHook {
     script_content: String,
 }
 
+/// Harness ids as given. Which of them Mixtape writes hooks for is
+/// [`hook_files::manifest_text`]'s rule, the same as the hub's editor.
 fn parse_hook_harnesses(
     harnesses: Option<Vec<String>>,
 ) -> Result<Option<Vec<HarnessKind>>, (&'static str, String)> {
@@ -561,17 +552,12 @@ fn parse_hook_harnesses(
     }
     let mut out = Vec::with_capacity(list.len());
     for raw in list {
-        let kind = raw
-            .trim()
-            .parse::<HarnessKind>()
-            .ok()
-            .filter(|k| !k.is_host())
-            .ok_or_else(|| {
-                (
-                    "invalid input",
-                    format!("Unknown harness {raw:?} in harnesses."),
-                )
-            })?;
+        let kind = raw.trim().parse::<HarnessKind>().map_err(|_| {
+            (
+                "invalid input",
+                format!("Unknown harness {raw:?} in harnesses."),
+            )
+        })?;
         if !out.contains(&kind) {
             out.push(kind);
         }
@@ -614,67 +600,9 @@ fn parse_hook_machines(
     Ok(Some(out))
 }
 
-fn check_single_line_field(value: &str, label: &str) -> Result<(), (&'static str, String)> {
-    if value.len() > 256 || value.contains(['\n', '\r']) || value.chars().any(char::is_control) {
-        return Err((
-            "invalid input",
-            format!("{label} must be a single line of at most 256 characters."),
-        ));
-    }
-    if mixtape_core::catalog::secret::looks_secret(value) {
-        return Err((
-            "secret detected",
-            format!("{label} looks like a secret; secrets never go in git."),
-        ));
-    }
-    Ok(())
-}
-
-fn render_hook_toml(
-    description: &str,
-    event: HookEvent,
-    matcher: Option<&str>,
-    timeout: Option<u32>,
-    harnesses: Option<&[HarnessKind]>,
-    machines: Option<&[String]>,
-) -> Result<String, (&'static str, String)> {
-    let q = |v: &str| toml::Value::String(v.to_owned()).to_string();
-    let mut manifest_toml = format!(
-        "description = {}\nevent = \"{}\"\n",
-        q(description),
-        event_str(event)
-    );
-    if let Some(m) = matcher {
-        let _ = writeln!(manifest_toml, "matcher = {}", q(m));
-    }
-    let _ = writeln!(manifest_toml, "run = \"run.sh\"");
-    if let Some(t) = timeout {
-        if t == 0 || t > 3600 {
-            return Err((
-                "invalid input",
-                "`timeout` must be between 1 and 3600 seconds.".to_owned(),
-            ));
-        }
-        let _ = writeln!(manifest_toml, "timeout = {t}");
-    }
-    if let Some(list) = harnesses {
-        let items: Vec<String> = list.iter().map(|k| q(k.id())).collect();
-        let _ = writeln!(manifest_toml, "harnesses = [{}]", items.join(", "));
-    }
-    if let Some(list) = machines {
-        let items: Vec<String> = list.iter().map(|m| q(m)).collect();
-        let _ = writeln!(manifest_toml, "machines = [{}]", items.join(", "));
-    }
-    toml::from_str::<HookManifest>(&manifest_toml).map_err(|e| {
-        (
-            "invalid input",
-            format!("Invalid hook.toml: {}", e.message()),
-        )
-    })?;
-    Ok(manifest_toml)
-}
-
-/// Validates and builds `hook.toml`, `run.sh`, and the carried script (pure of axum / `AppState`).
+/// Validates and builds `hook.toml`, `run.sh`, and the carried script (pure of axum /
+/// `AppState`). The manifest and the carried script are checked by
+/// [`crate::hook_ops::checked`], exactly as the hub's editor checks them.
 fn prepare_hook(args: UpsertHookArgs) -> Result<PreparedHook, (&'static str, String)> {
     let slug = Slug::new(args.name.trim()).map_err(|_| {
         (
@@ -682,29 +610,44 @@ fn prepare_hook(args: UpsertHookArgs) -> Result<PreparedHook, (&'static str, Str
             "Hook name must be lowercase a-z, 0-9 and single hyphens.".to_owned(),
         )
     })?;
-    let event = parse_event(&args.event).map_err(|m| ("invalid input", m))?;
+    let event = args
+        .event
+        .trim()
+        .parse::<HookEvent>()
+        .map_err(|m| ("invalid input", m))?;
     let description = args
         .description
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty())
         .map_or_else(|| format!("Hook {slug}"), str::to_owned);
-    check_single_line_field(&description, "Description")?;
+    if mixtape_core::catalog::secret::looks_secret(&description) {
+        return Err((
+            "secret detected",
+            "Description looks like a secret; secrets never go in git.".to_owned(),
+        ));
+    }
     let matcher = args
         .matcher
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .map(str::to_owned);
-    if let Some(m) = &matcher {
-        check_single_line_field(m, "Matcher")?;
+    if matcher
+        .as_deref()
+        .is_some_and(mixtape_core::catalog::secret::looks_secret)
+    {
+        return Err((
+            "secret detected",
+            "Matcher looks like a secret; secrets never go in git.".to_owned(),
+        ));
     }
     let harnesses = parse_hook_harnesses(args.harnesses)?;
     let machines = parse_hook_machines(args.machines)?;
     let script_filename = args.script_filename.trim().to_owned();
     if !plain_file_name(&script_filename)
-        || script_filename.eq_ignore_ascii_case("hook.toml")
-        || script_filename.eq_ignore_ascii_case("run.sh")
+        || script_filename.eq_ignore_ascii_case(hook_files::MANIFEST)
+        || script_filename.eq_ignore_ascii_case(RUN_SH)
     {
         return Err((
             "invalid input",
@@ -712,36 +655,29 @@ fn prepare_hook(args: UpsertHookArgs) -> Result<PreparedHook, (&'static str, Str
                 .to_owned(),
         ));
     }
-    let script_content = mixtape_core::catalog::edit::prepare(&args.script_content, false)
+    let script = mixtape_core::catalog::edit::prepare(&args.script_content, false)
         .map_err(|e| ("invalid input", format!("Invalid script_content: {e}.")))?;
-    if script_content.is_empty() {
-        return Err((
-            "invalid input",
-            "`script_content` must not be empty.".to_owned(),
-        ));
-    }
-    if script_content.len() as u64 > SCRIPT_MAX {
-        return Err((
-            "invalid input",
-            "`script_content` exceeds the 256 KiB limit.".to_owned(),
-        ));
-    }
-    // Never let secrets enter git: report only the line number, never the line's text.
-    if let Some(line) = mixtape_core::catalog::secret::secret_line(&script_content) {
-        return Err((
-            "secret detected",
-            format!("script_content line {line} looks like a secret; secrets never go in git."),
-        ));
-    }
-
-    let manifest_toml = render_hook_toml(
-        &description,
-        event,
-        matcher.as_deref(),
-        args.timeout,
-        harnesses.as_deref(),
-        machines.as_deref(),
-    )?;
+    let input = HookInput {
+        fields: Fields {
+            description,
+            event,
+            matcher,
+            run: RUN_SH.to_owned(),
+            timeout: args.timeout,
+            harnesses,
+            replaces: None,
+            machines,
+        },
+        script,
+    };
+    let (manifest_toml, script_content) = hook_ops::checked(&input).map_err(|r| {
+        let reason = if r.secret {
+            "secret detected"
+        } else {
+            "invalid input"
+        };
+        (reason, r.message)
+    })?;
     // Uses Mixtape's OWN_FOLDER wrapper form so mixtaped recognises the carried script
     // inside the hook's folder on every machine without flagging a relative path.
     let run_sh = format!("#!/bin/sh\nexec {OWN_FOLDER}{script_filename}\"\n");
@@ -1102,5 +1038,133 @@ pub(crate) async fn add_skill_from_github(
     match result {
         Ok((outcome, names)) => done(outcome, &repo, &names),
         Err(e) => Err(change_refusal(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(extra: &Value) -> UpsertHookArgs {
+        let mut base = json!({
+            "name": "guard",
+            "event": "pre-tool-use",
+            "matcher": "Bash",
+            "script_filename": "check.sh",
+            "script_content": "#!/bin/sh\nexit 0\n",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            base[k] = v.clone();
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    /// What the hub's editor says for the same fields and script.
+    fn web_refusal(fields: Fields, script: &str) -> String {
+        hook_ops::checked(&HookInput {
+            fields,
+            script: script.to_owned(),
+        })
+        .unwrap_err()
+        .message
+    }
+
+    fn fields(
+        event: HookEvent,
+        matcher: Option<&str>,
+        harnesses: Option<Vec<HarnessKind>>,
+    ) -> Fields {
+        Fields {
+            description: "Hook guard".to_owned(),
+            event,
+            matcher: matcher.map(str::to_owned),
+            run: RUN_SH.to_owned(),
+            timeout: None,
+            harnesses,
+            replaces: None,
+            machines: None,
+        }
+    }
+
+    fn mcp_refusal(extra: &Value) -> (&'static str, String) {
+        match prepare_hook(args(extra)) {
+            Ok(_) => panic!("must be refused"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn a_clean_hook_is_prepared_with_the_editors_manifest() {
+        let hook = prepare_hook(args(&json!({ "harnesses": ["claude-code"] }))).unwrap();
+        let expected = hook_files::manifest_text(&fields(
+            HookEvent::PreToolUse,
+            Some("Bash"),
+            Some(vec![HarnessKind::ClaudeCode]),
+        ))
+        .unwrap();
+        assert_eq!(hook.manifest_toml, expected);
+    }
+
+    #[test]
+    fn a_matcher_on_an_event_without_a_tool_is_refused_as_the_editor_refuses_it() {
+        let (reason, message) = mcp_refusal(&json!({ "event": "stop" }));
+        assert_eq!(reason, "invalid input");
+        assert_eq!(
+            message,
+            web_refusal(
+                fields(HookEvent::Stop, Some("Bash"), None),
+                "#!/bin/sh\nexit 0\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_harness_mixtape_writes_no_hooks_for_is_refused_as_the_editor_refuses_it() {
+        // T3 is a host and OpenCode has no hook config: neither is in `hook_harnesses()`.
+        for (id, kind) in [
+            ("t3", HarnessKind::T3),
+            ("open-code", HarnessKind::OpenCode),
+        ] {
+            assert!(!hook_files::hook_harnesses().contains(&kind));
+            let (reason, message) = mcp_refusal(&json!({ "harnesses": [id] }));
+            assert_eq!(reason, "invalid input");
+            assert_eq!(
+                message,
+                web_refusal(
+                    fields(HookEvent::PreToolUse, Some("Bash"), Some(vec![kind])),
+                    "#!/bin/sh\nexit 0\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_the_editor_would_refuse_is_refused_the_same_way() {
+        let big = format!("#!/bin/sh\n{}\n", "x".repeat(70 * 1024));
+        for script in ["echo no shebang\n", big.as_str()] {
+            let (reason, message) = mcp_refusal(&json!({ "script_content": script }));
+            assert_eq!(reason, "invalid input");
+            assert_eq!(
+                message,
+                web_refusal(fields(HookEvent::PreToolUse, Some("Bash"), None), script)
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_in_the_script_is_refused_as_a_secret_without_repeating_it() {
+        let secret = "ghp_000000000000000000000000000000000000";
+        let script = format!("#!/bin/sh\nTOKEN={secret}\n");
+        let (reason, message) = mcp_refusal(&json!({ "script_content": script }));
+        assert_eq!(reason, "secret detected");
+        assert!(message.contains("Line 2"), "{message}");
+        assert!(!message.contains(secret));
+    }
+
+    #[test]
+    fn an_unknown_event_names_the_ones_there_are() {
+        let (reason, message) = mcp_refusal(&json!({ "event": "Stop" }));
+        assert_eq!(reason, "invalid input");
+        assert!(message.contains("pre-tool-use"), "{message}");
     }
 }
