@@ -1,18 +1,31 @@
 //! Client-side cryptographic scope enforcement for delegated releases.
 //!
-//! `mixtaped` never trusts the hub's word that a delegated update is routine. Before
+//! `mixtaped` never trusts the hub's word about what a delegated update may change. Before
 //! checking out any copy or touching any harness for a [`TrustLevel::Delegated`] release,
-//! this module independently verifies:
+//! this module independently verifies what the delegation's owner-signed scope allows.
 //!
-//! 1. Trusted owner keys are unchanged (`manifest.owner_keys == state.owner_keys`).
-//! 2. Registered project remotes are unchanged (`manifest.projects == state.last_projects`).
-//! 3. Source repositories and their remotes/metadata are unchanged (every source matches
+//! Under every scope, routine-only and full (decision 0108):
+//!
+//! - Trusted owner keys are unchanged (`manifest.owner_keys == state.owner_keys`): adding or
+//!   removing a passkey always needs the owner's own signature over the update.
+//! - The mixtaped builds it names are unchanged (`manifest.client_builds ==
+//!   state.last_client_builds`): swapping the client binary runs new code on every machine,
+//!   so it always needs the owner's passkey (decision "Signed self-updating mixtaped"). A
+//!   machine's very first update under a full delegation may name no builds at all.
+//!
+//! A [`DelegationScope::Full`] delegation (seamless background sync) then allows every
+//! content and config change: skills, instructions, memory, hooks, MCP servers, carried
+//! scripts, links, scanner-flagged text, projects and sources. The tree hashes, tree limits,
+//! read-only copies and the revocation epoch are enforced as for every update, elsewhere.
+//!
+//! A [`DelegationScope::RoutineOnly`] delegation (signed before decision 0108) also needs:
+//!
+//! 1. A machine that has applied an update before.
+//! 2. Registered project remotes unchanged (`manifest.projects == state.last_projects`).
+//! 3. Source repositories and their remotes/metadata unchanged (every source matches
 //!    `state.last_sources` in every field other than `commit` and `tree`, and upgraded
 //!    clients without `last_sources` fail closed until an owner-signed update is applied).
-//! 4. The mixtaped builds it names are unchanged (`manifest.client_builds ==
-//!    state.last_client_builds`): swapping the client binary runs new code on every machine,
-//!    so it always needs the owner's passkey (decision "Signed self-updating mixtaped").
-//! 5. Every added, modified, deleted, or mode-changed path between the previously applied
+//! 4. Every added, modified, deleted, or mode-changed path between the previously applied
 //!    tree and the newly fetched verified tree passes [`mixtape_fs::review::routine_diff_reasons`]
 //!    (strict path allow-list, no case collisions, mode `100644` only, NUL-free UTF-8 `<= 1 MiB`,
 //!    no shebangs or executable/code extensions, strict frontmatter key allow-lists and YAML
@@ -24,8 +37,10 @@
 //!
 //! If any check fails, the entire release is refused without modifying any harness, copy,
 //! or client state.
+//!
+//! [`TrustLevel::Delegated`]: mixtape_verify::TrustLevel::Delegated
 
-use mixtape_core::release::{Manifest, Source, SourceId};
+use mixtape_core::release::{DelegationScope, Manifest, Source, SourceId};
 use mixtape_fs::review::PublicSkillsTrees;
 use mixtape_git::Repo;
 
@@ -39,12 +54,19 @@ fn source_label(id: &SourceId) -> String {
     }
 }
 
-/// Checks manifest-level invariants for a delegated release before fetching or applying
-/// anything.
+/// Checks manifest-level invariants for a release delegated with `scope` before fetching
+/// or applying anything.
 ///
 /// # Errors
 /// Plain-English explanation of why the update requires an owner passkey tap.
-pub fn check_manifest(manifest: &Manifest, state: &State) -> Result<(), String> {
+pub fn check_manifest(
+    manifest: &Manifest,
+    state: &State,
+    scope: DelegationScope,
+) -> Result<(), String> {
+    if scope == DelegationScope::Full {
+        return check_full(manifest, state);
+    }
     if state.last_applied.is_none() {
         return Err(
             "the first update on this machine must be signed with an owner passkey, not a delegation"
@@ -96,6 +118,34 @@ pub fn check_manifest(manifest: &Manifest, state: &State) -> Result<(), String> 
         );
     }
     Ok(())
+}
+
+/// What a full-scope delegation may never change: the trusted owner passkeys and the
+/// mixtaped builds machines run. A machine's first update may name no builds, or the ones
+/// it already knows.
+fn check_full(manifest: &Manifest, state: &State) -> Result<(), String> {
+    if manifest.owner_keys != state.owner_keys {
+        return Err(
+            "delegated updates cannot add, remove, or modify trusted owner passkeys; tap your passkey on the hub to send this update"
+                .to_owned(),
+        );
+    }
+    let builds_unchanged = manifest.client_builds == state.last_client_builds
+        || (state.last_applied.is_none() && manifest.client_builds.is_empty());
+    if !builds_unchanged {
+        return Err(
+            "this delegated update changes mixtaped client builds (requires a passkey tap); tap your passkey on the hub to send this update"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether a delegated update of `scope` has each changed path checked for routine scope
+/// ([`check_source_tree`]): only a routine-only delegation's.
+#[must_use]
+pub fn checks_trees(scope: DelegationScope) -> bool {
+    scope == DelegationScope::RoutineOnly
 }
 
 /// The public skills repo's trees for [`check_source_tree`]: `copy` is its fetched copy

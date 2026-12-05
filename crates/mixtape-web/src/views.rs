@@ -153,10 +153,10 @@ pub struct Page {
     pub flash_action: Option<&'static str>,
     /// After sending: what else the update changed, as one line with an expand.
     pub flash_more: Option<OthersView>,
-    /// Background sync for the rail's Live / Locked LED: `Some(true)` while Live. Only a
-    /// signed-in owner on a hub that can sign gets one, so a visitor can't tell whether the
-    /// hub holds a live delegation.
-    pub live: Option<bool>,
+    /// Background sync for the transport bar's sync key (Synced, Syncing…, Paused). Only
+    /// a signed-in owner on a hub that can sign gets one, so a visitor can't tell whether
+    /// the hub holds a live delegation.
+    pub sync: Option<crate::delegation::SyncState>,
 }
 
 /// "3 notes and 1 skill changed outside Mixtape", and what they are.
@@ -2351,7 +2351,7 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>) -> PairedClient {
     });
     let next = match (behind, needs_tap, checking) {
         (false, ..) => "",
-        (true, true, _) => "Needs an update signed with your passkey: Send now in Settings",
+        (true, true, _) => "Needs an update signed with your passkey: Send update in Settings",
         (true, false, true) => "Applies at the next check, within a minute",
         (true, false, false) => "Applies when this machine next checks in",
     };
@@ -2604,7 +2604,7 @@ mod tests {
             }))
             .unwrap()
         };
-        let tap = "Needs an update signed with your passkey: Send now in Settings";
+        let tap = "Needs an update signed with your passkey: Send update in Settings";
         // What mixtaped says (crates/mixtape-client/src/pass.rs and scope.rs).
         for refused in [
             "refused update 9: this delegated update goes outside routine sync scope and needs an owner passkey tap: hooks/no-rm/check.sh changes hooks (requires a passkey tap)",
@@ -2930,7 +2930,7 @@ mod tests {
             }))
             .unwrap()
         };
-        let tap = "Needs an update signed with your passkey: Send now in Settings";
+        let tap = "Needs an update signed with your passkey: Send update in Settings";
         assert_eq!(paired(&client("delegation-refused"), Some(9)).next, tap);
         assert_eq!(paired(&client("clock-untrusted"), Some(9)).next, tap);
         assert_eq!(

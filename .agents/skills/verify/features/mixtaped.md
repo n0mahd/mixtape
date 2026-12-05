@@ -34,7 +34,7 @@ the hub can't serve it and the update names one (decision 00XX).
   `DELETE /api/admin/mcp/secrets/{name}`, `GET /api/admin/proposals`,
   `POST /api/admin/proposals/{id}/approve`, `POST /api/admin/proposals/{id}/decline`,
   `GET /api/admin/settings`, `PATCH /api/admin/settings`, `GET /api/admin/sync`,
-  `POST /api/admin/sync/lock`
+  `POST /api/admin/sync/pause`, `POST /api/admin/sync/lock`
 
 ## Sub-features
 - **The hub from the terminal** (decision 0098, "Full CLI parity and built-in mixtape
@@ -43,11 +43,12 @@ the hub can't serve it and the update names one (decision 00XX).
   memory|hooks|mcp|proposals|settings|sync …` do what the hub's pages do, with `--json`
   for the hub's answer. 401 without a live CLI token (the message names `mixtaped login`),
   403 on a read-only hub. Each change is one commit with `Mixtape-Change: cli` and
-  `Mixtape-Cli-Token: <id>` (never the token). With Live sync on, a routine change is sent
-  ("Saved to hub and sent to your machines as update N."); otherwise, and always for hooks and MCP servers,
-  `{committed: true, sent: false, needs_passkey: true, hub_url}` and "Saved to hub. Open
-  <hub>/settings to send with your passkey." `mixtaped sync lock` locks Live sync; there is
-  no unlock, passkey or signing route for a token. `mixtaped mcp secrets set <name>` reads
+  `Mixtape-Cli-Token: <id>` (never the token). With background sync on, every change,
+  hooks and MCP servers included, is sent ("Saved to hub and sent to your machines as
+  update N."); while it is paused or off, `{committed: true, sent: false, needs_passkey:
+  true, hub_url}` and a message naming `<hub>/settings#sync`. `mixtaped sync pause`
+  (`lock`, its old name) pauses background sync; there is no resume, passkey or signing
+  route for a token. `mixtaped mcp secrets set <name>` reads
   the value from stdin or a no-echo prompt (a value as an argument is refused before
   anything is sent); the hub stores it in the keystore and never answers with it;
   `secrets list` gives names only.

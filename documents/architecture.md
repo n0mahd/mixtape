@@ -12,14 +12,14 @@ when this page and the code disagree about which crates exist or which paths it 
 | A page or form in the hub | `crates/mixtape-web/src/lib.rs` (routes), then the handler's module and `crates/mixtape-web/templates/` |
 | Saving an edit as a commit | `crates/mixtape-web/src/edit.rs` (locates the file, then the one pipeline), `crates/mixtape-fs/src/change.rs`, `crates/mixtape-git/src/lib.rs` |
 | Sign-in, sessions, passkeys | `crates/mixtape-web/src/auth.rs`, `crates/mixtape-signer/src/lib.rs`; who a request is from: `crates/mixtape-tailscale/src/lib.rs` |
-| Sending an update | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/distribute/worker.rs` (background sync's rounds: check and sign under the lock, push, store), `crates/mixtape-web/src/delegation.rs` (routine delegation for the owner's chosen key lifetime), `crates/mixtape-web/src/release.rs`, `crates/mixtape-core/src/release.rs`, `crates/mixtape-fs/src/review.rs` (what an update changes, for the check before sending, routine delegation scope, and Local Mixtape), `crates/mixtape-fs/src/review/turn_on.rs` (when background sync may turn a skill on) |
+| Sending an update | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/distribute/worker.rs` (background sync's rounds: check and sign under the lock, push, store; the watcher for outside commits), `crates/mixtape-web/src/delegation.rs` (background sync's full-scope delegation, pause and resume, the sync key's state), `crates/mixtape-web/src/release.rs`, `crates/mixtape-core/src/release.rs`, `crates/mixtape-fs/src/review.rs` (what an update changes, for the check before sending, routine delegation scope, and Local Mixtape), `crates/mixtape-fs/src/review/turn_on.rs` (when background sync may turn a skill on) |
 | Pairing and installing on a machine | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/clients.rs` (who a paired machine is), `crates/mixtape-web/src/install.rs`, `crates/mixtape-client/src/ssh.rs` (`mixtaped machines add`) |
-| What mixtaped does on a machine | `crates/mixtape-client/src/pass.rs` (one run), `crates/mixtape-client/src/self_update.rs` (swapping in the mixtaped build the owner signed, with rollback), `crates/mixtape-client/src/scope.rs` (delegated routine-only enforcement), `crates/mixtape-client/src/clock.rs` (whether the clock can judge a delegation's expiry), `crates/mixtape-client/src/plan.rs`, `crates/mixtape-client/src/apply.rs`, `crates/mixtape-client/src/warm.rs` (what a long-lived mixtaped remembers between passes, in memory only), `crates/mixtape-client/src/daemon.rs` (`mixtaped daemon`: one pass at a time, every minute and when poked), `deploy/mixtaped-daemon.service` (opt-in) |
+| What mixtaped does on a machine | `crates/mixtape-client/src/pass.rs` (one run), `crates/mixtape-client/src/self_update.rs` (swapping in the mixtaped build the owner signed, with rollback), `crates/mixtape-client/src/scope.rs` (what a delegation's scope lets an update change), `crates/mixtape-client/src/clock.rs` (whether the clock can judge a delegation's expiry), `crates/mixtape-client/src/plan.rs`, `crates/mixtape-client/src/apply.rs`, `crates/mixtape-client/src/warm.rs` (what a long-lived mixtaped remembers between passes, in memory only), `crates/mixtape-client/src/daemon.rs` (`mixtaped daemon`: one pass at a time, every minute and when poked), `deploy/mixtaped-daemon.service` (opt-in) |
 | How a machine hears of a new update at once | `crates/mixtape-web/src/events.rs` (`GET /api/events`: the newest number only), `crates/mixtape-client/src/wake.rs` (`mixtaped wake`, which pokes the daemon's socket or starts a pass with a fixed command), `deploy/mixtaped-wake.service` |
 | How a machine gets the pinned files | `crates/mixtape-web/src/trees.rs` (hub side, with `?have=` delta packs and the cache of verified packs), `crates/mixtape-client/src/sources.rs` (machine side), the pack and tree-validation functions in `crates/mixtape-git/src/lib.rs` |
 | How one agent's config is written | `crates/mixtape-harness/src/lib.rs` and that format's module; golden files in `crates/mixtape-harness/tests/` |
 | MCP servers | `crates/mixtape-core/src/catalog/mcp.rs` (rules), `crates/mixtape-core/src/catalog/secret.rs` (the one key detector), `crates/mixtape-fs/src/mcp.rs` (parsing, editing `mcp.toml`, scanning agents' own configs, `Unpinned`: which repo a path lives in), `crates/mixtape-fs/src/gitconfig.rs` (a checkout's remotes, read from `.git`), `crates/mixtape-harness/src/mcp/` (formats, and `outside.rs` reading agents' own servers), `crates/mixtape-client/src/plan/mcp.rs` (mixtaped), `crates/mixtape-web/src/mcp.rs` (the page), `crates/mixtape-fs/src/review/mcp.rs` (the check before sending) |
-| Reading the store and agent folders | `crates/mixtape-fs/src/catalog.rs` (scans run in parallel after the walk), `crates/mixtape-fs/src/harness.rs`, `crates/mixtape-fs/src/read_cache.rs` (the hub's scanner and folder-digest memo, and the watcher's fingerprint) |
+| Reading the store and agent folders | `crates/mixtape-fs/src/catalog.rs` (scans run in parallel after the walk), `crates/mixtape-fs/src/harness.rs`, `crates/mixtape-fs/src/read_cache.rs` (the hub's scanner and folder-digest memo, the page watcher's fingerprint, and background sync's refs-only `commit_fingerprint`) |
 | How the hub's pages share reads of the store | `crates/mixtape-web/src/snapshot.rs` (slices, generation, watcher), `AppState::snapshot`, `catalog`, `frame` and `machine_facts` in `crates/mixtape-web/src/lib.rs` |
 | The content scanner and its flags | `crates/mixtape-core/src/scan.rs` (the checks and their fast paths; secrets go to `crates/mixtape-core/src/catalog/secret.rs`, its prefilters in `crates/mixtape-core/src/catalog/secret/quick.rs`; the test-only plain versions in `crates/mixtape-core/src/scan/oracle.rs` and `crates/mixtape-core/src/catalog/secret/oracle.rs`), `crates/mixtape-fs/src/catalog.rs` (each item's flags), `crates/mixtape-web/src/views.rs` (`Risk`), `crates/mixtape-fs/src/review.rs` (`flagged_files`), `crates/mixtape-web/templates/risk.html` |
 | Where a skill goes (agents, projects) | `documents/skills.md`, `crates/mixtape-core/src/catalog/placement.rs`, `crates/mixtape-harness/src/placement.rs`, `crates/mixtape-web/src/skills_place.rs` |
@@ -204,30 +204,34 @@ cross-machine memory return"). A machine never commits.
 
 ## Trust model
 - The hub proposes; the user's passkey authorises (decision 0007). Nobody can send a
-  change to the machines without a tap from the owner's passkey: not a stolen session,
-  not another device on the Tailscale network, not GitHub. With timed delegation enabled
-  (one passkey tap over a domain-separated challenge, for the lifetime the owner picks:
-  24 hours by default, up to a year, or no expiry, signed into the delegation; stored at
-  `<state>/delegation.json` mode `0600` with an OS-CSPRNG zeroized ephemeral Ed25519 key),
-  the hub may auto-release, in a background worker that signs under the git lock with the
-  time read after it, pushes exactly the signed commit and stores the update only after that
-  push (decision "Coalesced Live release worker, batched git reads, and cached delta tree
-  packs"), strictly routine UI updates (skills, instructions, memory,
-  `placements.toml` changes that only switch things off, or that turn a plain-text global
-  skill the machines already have on or change its projects (decision "Optimistic background
-  updates and live skill placement toggles"), read-only subagents and plain commands; agent
-  writes via `/gateway/mixtape` never auto-release and always wait for a passkey tap). Every
-  client machine (`crates/mixtape-client/src/scope.rs`) cryptographically verifies the
-  delegation (enforcing any signed expiry on its local clock and any owner-signed revocation
-  epoch `delegations_not_before`, which is the only end of a never-expiring one), checks frozen `owner_keys`, `projects`, and full `Source`
-  identities (failing closed if `last_sources` is empty), and independently diffs the new
-  tree against `refs/mixtape/applied^{tree}` against a strict path, mode (`100644`), UTF-8/NUL,
-  shebang, extension, case-collision, hook-reference, frontmatter/YAML, `placements.toml`,
-  1 MiB, and zero-scanner-flag allow-list. Any violation is refused without modifying any
-  copy or harness and always requires an owner passkey tap. So a machine that missed an
-  owner-signed update (or was paired since, or saw the delegation expire) waits for one the
-  passkey signs: Machines says so, and Send signs the newest content again when only the
-  delegation signed it (decision "Send signs again after an update the delegation signed").
+  change to the machines without the owner's passkey: not a stolen session, not another
+  device on the Tailscale network, not GitHub. Since decision 0108 the authorising tap is
+  made once: the sign-in tap (or Resume sync) also signs a full-scope delegation with no
+  expiry over a domain-separated challenge (`<state>/delegation.json`, mode `0600`, with
+  an OS-CSPRNG zeroized ephemeral Ed25519 key), and from then on background sync sends
+  every saved change on its own: page saves, CLI and agent writes, outside commits the
+  watcher sees (`distribute::worker::watch`, every 2 s on the store repos' refs, with a
+  doubling retry after a failed push), and clean GitHub auto-updates. The worker signs
+  under the git lock with the time read after it, pushes exactly the signed commit and
+  stores the update only after that push (decision "Coalesced Live release worker,
+  batched git reads, and cached delta tree packs"), then reloads the MCP gateway so a new
+  server is live on the hub at once. It never signs a new passkey list or a new mixtaped
+  build: those wait for the owner's own Send. Pause sync (`/settings/sync/pause`) drops
+  the key, advances `revoked_before` (the next update's `delegations_not_before`) and is
+  remembered in `<state>/delegation-revoked.json`, so a later sign-in doesn't resume it.
+  Every client machine (`crates/mixtape-client/src/scope.rs`) cryptographically verifies
+  the delegation (enforcing any signed expiry on its local clock and the owner-signed
+  revocation epoch, which is the only end of a never-expiring one) and refuses a
+  delegated update that changes `owner_keys` or `client_builds`. Delegations signed before
+  0108 have the routine-only scope, which machines still enforce in full: frozen
+  `owner_keys`, `projects` and `Source` identities (failing closed if `last_sources` is
+  empty), and a diff of the new tree against `refs/mixtape/applied^{tree}` against a
+  strict path, mode (`100644`), UTF-8/NUL, shebang, extension, case-collision,
+  hook-reference, frontmatter/YAML, `placements.toml`, 1 MiB and zero-scanner-flag
+  allow-list. Any violation is refused without modifying any copy or harness. A machine
+  that refuses a delegated update waits for one the passkey signs: Machines says so, and
+  Send signs the newest content again when only the delegation signed it (decision "Send
+  signs again after an update the delegation signed").
 - The limit of that promise: the hub serves the page that asks for the tap, so a hub
   machine or account that has itself been taken over can misuse the owner's next tap.
   The passkey protects against everyone who cannot get the owner to tap; it does not
@@ -249,11 +253,10 @@ cross-machine memory return"). A machine never commits.
   tag or separate login for the hub machine that isn't in `allowed_logins`.
 - A CLI token (made in Settings with a fresh tap) can do what the pages' Save buttons do
   through `/api/admin/*`: commit changes, set or remove an MCP key (write-only; its value
-  never comes back), lock Live sync, and, while the owner has Live sync unlocked, have
-  routine changes sent as delegated updates like a Save. It can't sign anything: there is
-  no route for it to unlock Live sync, enrol or remove a passkey, or sign an update, and
-  hooks, MCP servers, scripts and mixtaped builds still wait for the owner's tap (decision
-  "Full CLI parity and built-in mixtape agent skill").
+  never comes back), pause background sync, and, while sync is on, have its changes sent
+  as delegated updates like a Save. It can't sign anything: there is no route for it to
+  turn sync on or resume it, enrol or remove a passkey, or sign an update (decision "Full
+  CLI parity and built-in mixtape agent skill", decision 0108).
 - GitHub is untrusted storage, and so is the hub as a file server: whatever arrives,
   from either, must have the tree hash the owner signed (decision 00XX).
 - A machine token (never a gateway or CLI admin token) reads the client API, and since
@@ -336,7 +339,8 @@ Clone, zeroed on drop, reached only through `expose()`, whose production call si
 trailer it carries. `Owner` is a passkey session with its CSRF token (`Mixtape-Change:
 hub`); `Cli` holds a `CliAuth` (`crates/mixtape-web/src/tokens.rs`), which only
 `CliTokens::check` makes from a live token (`Mixtape-Change: cli`, plus the token's id);
-`Agent` is a built-in MCP call (`Mixtape-Change: mcp`, never sent by background sync).
+`Agent` is a built-in MCP call (`Mixtape-Change: mcp`; sent by background sync like any
+save since decision 0108, and held by a routine-only delegation).
 Every operation the pages and the CLI API share takes one, so the two can't drift.
 
 Planned: `ScopedPath`.

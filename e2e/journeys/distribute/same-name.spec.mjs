@@ -6,7 +6,7 @@
 
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
-import { mixtaped, pairCode, sendNow } from "../../lib/distribute.mjs";
+import { mixtaped, pairCode, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { clientRow, noSideScroll } from "../../lib/day.mjs";
 
 test.use({ worldOptions: { tag: "same-name" } });
@@ -23,6 +23,10 @@ async function pairAsUbuntu(owner, world, m) {
   return r;
 }
 
+/** The first update the machines take, and update `k` counted from it. */
+let first = 1;
+const u = (k) => first + k - 1;
+
 test("two machines called ubuntu both stay paired; pairing one again replaces only itself", async ({ owner, world }) => {
   const a = machine(world, "image-a");
   const b = machine(world, "image-b");
@@ -33,14 +37,15 @@ test("two machines called ubuntu both stay paired; pairing one again replaces on
   expect(b.read(".config/mixtape/client.toml")).toContain('machine = "ubuntu-2"');
 
   await sendNow(owner);
+  first = await updateCount(owner);
   for (const m of [a, b]) {
     const r = await mixtaped(m, ["run"]);
     expect(r.code, r.out).toBe(0);
-    expect(r.out).toContain("Update 1 is applied.");
+    expect(r.out).toContain(`Update ${u(1)} is applied.`);
   }
   await owner.goto("/machines");
-  await expect(clientRow(owner, "ubuntu").locator(".row-desc.ok")).toHaveText(/^Update 1, up to date · seen just now$/);
-  await expect(clientRow(owner, "ubuntu-2").locator(".row-desc.ok")).toHaveText(/^Update 1, up to date · seen just now$/);
+  await expect(clientRow(owner, "ubuntu").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${u(1)}, up to date · seen just now$`));
+  await expect(clientRow(owner, "ubuntu-2").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${u(1)}, up to date · seen just now$`));
   await noSideScroll(owner);
   await shot(owner, "machines: two machines called ubuntu, both reporting");
 
@@ -48,7 +53,7 @@ test("two machines called ubuntu both stay paired; pairing one again replaces on
   expect((await pairAsUbuntu(owner, world, a)).out).toMatch(/^Paired ubuntu \(/);
   const old = await fetch(`${world.url}/api/release`, { headers: { authorization: `Bearer ${tokenA}` } });
   expect(old.status, "its old token stops working").toBe(401);
-  expect(appliedOn(a), "it keeps the update it had applied").toBe(1);
+  expect(appliedOn(a), "it keeps the update it had applied").toBe(first);
   for (const m of [a, b]) {
     const r = await mixtaped(m, ["run"]);
     expect(r.code, `${m.name} is still paired: ${r.out}`).toBe(0);
@@ -59,6 +64,6 @@ test("two machines called ubuntu both stay paired; pairing one again replaces on
   await expect(clientRow(owner, "ubuntu")).toHaveCount(1);
   await expect(clientRow(owner, "ubuntu-2")).toHaveCount(1);
   for (const name of ["ubuntu", "ubuntu-2"])
-    await expect(clientRow(owner, name).locator(".row-desc.ok")).toHaveText(/^Update 1, up to date/);
+    await expect(clientRow(owner, name).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${u(1)}, up to date`));
   await shot(owner, "machines: ubuntu paired again, ubuntu-2 untouched");
 });

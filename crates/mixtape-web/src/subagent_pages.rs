@@ -396,7 +396,7 @@ async fn edit_page(
     } else {
         StatusCode::CONFLICT
     };
-    let send_on_save = s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
+    let send_on_save = s.writer.is_some();
     Ok((
         status,
         Html(

@@ -12,7 +12,6 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { RUN_DIR, BIN, sandboxEnv, hubCli } from "./world.mjs";
-import { expect } from "./owner.mjs";
 
 /** Mixtape's agent ids (as in `mixtape/placements.toml`) and the binary each runs as. */
 export const HARNESSES = {
@@ -37,16 +36,6 @@ export function createMarkers(home) {
 }
 
 // ---------------------------------------------------------------- the owner's steps
-
-/** Clicks Send on the front page and taps the passkey; lands on `/?sent=1`. */
-export async function sendFromFrontPage(page) {
-  await page.goto("/");
-  const send = page.locator('[data-action="send"]').first();
-  await expect(send).toBeVisible();
-  await send.click();
-  await page.waitForURL((u) => u.searchParams.has("sent"));
-  await expect(page.getByText("Sent", { exact: true })).toBeVisible();
-}
 
 /** A one-time pairing code from `mixtape-hub pair-code` (the end of its install command). */
 export function pairCode(world) {

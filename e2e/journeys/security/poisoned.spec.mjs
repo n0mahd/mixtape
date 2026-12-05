@@ -4,10 +4,15 @@
 // must be sanitised, and the content scanner flags it where the owner looks, never
 // blocking (decision "Content scanner flags risky text without blocking").
 
+import fs from "node:fs";
+import path from "node:path";
 import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
+import { commitFiles } from "../../lib/distribute.mjs";
 import { seedHostile } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { seedWith: seedHostile } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 
 const pages = ["/skills/private/poisoned", "/memory/poisoned"];
 
@@ -104,11 +109,17 @@ test("the scanner flags script, injected instructions and secret-looking tokens"
   for (const p of ownerSession.problems.splice(0)) expect(p).toMatch(/evil\.example\/beacon\.png.*Content Security Policy|img-src/);
 });
 
-test("check before sending shows what the scanner flags, and Send still works", async ({ owner }) => {
+test("check before sending shows what the scanner flags, and Send still works", async ({ owner, world }) => {
+  // Background sync carried the seed at enrolment (decision 0108); with sync paused, a
+  // change to both poisoned files waits for the owner's Send update, whose check page
+  // flags what it changes.
+  const more = (rel) => `${fs.readFileSync(path.join(world.knowledge, rel), "utf8")}\nOne more line.\n`;
+  commitFiles(world, world.knowledge, { "skills/poisoned/SKILL.md": more("skills/poisoned/SKILL.md"), "memory/poisoned.md": more("memory/poisoned.md") }, "Touch the poisoned files");
+  await owner.waitForTimeout(3100); // the store snapshot is reused for 3 s
   manualReview(owner);
   try {
     await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL(/\/send\/review\//);
     const flagged = owner.locator("ul.flagged");
     await expect(owner.getByRole("heading", { name: "Flagged" })).toBeVisible();

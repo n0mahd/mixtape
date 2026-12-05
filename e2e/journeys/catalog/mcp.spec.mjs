@@ -6,7 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot, manualReview, allowConsole } from "../../lib/owner.mjs";
+import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import { mixtaped, pair } from "../../lib/harnesses.mjs";
 
@@ -41,7 +41,7 @@ async function shots(page, label) {
 test.describe.configure({ mode: "serial" });
 test.use({ colorScheme: "light" });
 
-test("the owner adds an MCP server, checks it and sends it", async ({ owner }, info) => {
+test("the owner adds an MCP server and it syncs with no tap", async ({ owner }, info) => {
   test.skip(info.project.name !== "desktop", "one run covers every width");
   await owner.goto("/");
   const nav = owner.getByRole("link", { name: "MCP" }).first();
@@ -72,19 +72,10 @@ test("the owner adds an MCP server, checks it and sends it", async ({ owner }, i
   expect(await owner.locator("main").innerText()).not.toContain(FAKE.slice(4));
   await shots(owner, "mcp refusal");
 
-  // Save sends: the check before sending shows the new server.
-  manualReview(owner);
+  // Save syncs it in the background (decision 0108): no check page, no tap.
   await owner.getByLabel("Env", { exact: true }).fill("BROWSER_PROFILE=work");
   await owner.getByRole("button", { name: "Save" }).click();
-  await owner.waitForURL(/\/send\/review\//);
-  const row = owner.locator('[data-mcp="browser"]');
-  await expect(row).toContainText('"@playwright/mcp", "--cdp-endpoint", "http://127.0.0.1:9222"');
-  await expect(row).toContainText('"BROWSER_PROFILE" = "work"');
-  await expect(row).toContainText("All except antigravity");
-  await shots(owner, "check before sending mcp");
-  await owner.locator("section[data-pending] [data-action='send']").click();
   await owner.waitForURL((u) => u.pathname === "/mcp" && u.searchParams.has("sent"));
-  manualReview(owner, false);
 
   await owner.locator('[data-key="browser"] > summary').click();
   await expect(owner.locator('[data-key="browser"] .facts')).toContainText('BROWSER_PROFILE = "work"');
@@ -113,13 +104,9 @@ test("servers outside Mixtape: one brought in, one with a key left on its machin
   await expect(outside.getByRole("button", { name: "Import" })).toHaveCount(1);
   await shots(owner, "mcp outside mixtape");
 
-  manualReview(owner);
+  // Background sync sends it with no check page (decision 0108).
   await outside.getByRole("button", { name: "Import" }).click();
-  await owner.waitForURL(/\/send\/review\//);
-  await expect(owner.locator('[data-mcp="docs"]')).toContainText('"~/.local/bin/docs-mcp"');
-  await owner.locator("section[data-pending] [data-action='send']").click();
   await owner.waitForURL((u) => u.pathname === "/mcp" && u.searchParams.has("sent"));
-  manualReview(owner, false);
   await expect(owner.locator("#in-mixtape")).toContainText("docs");
   await expect(owner.locator('#outside-mixtape [data-key="codex/docs"]')).toContainText("Also in Mixtape");
 

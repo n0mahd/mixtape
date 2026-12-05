@@ -18,6 +18,8 @@ import { mixtaped, commitFiles, hubCommand } from "../../lib/distribute.mjs";
 import { pairCodeFrom } from "../../lib/screens.mjs";
 
 test.use({ worldOptions: { label: "gateway-security" } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 test.describe.configure({ mode: "serial" });
 test.beforeEach(({}, info) => test.skip(info.project.name !== "desktop", "nothing here depends on the width"));
 
@@ -100,7 +102,7 @@ async function send(owner) {
   manualReview(owner);
   try {
     await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL((u) => u.pathname.startsWith("/send/review/") || u.searchParams.has("flash"));
     if (new URL(owner.url()).pathname.startsWith("/send/review/")) {
       await owner.locator("section[data-pending] [data-action='send']").click();

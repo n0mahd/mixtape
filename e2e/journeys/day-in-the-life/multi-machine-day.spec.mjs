@@ -1,17 +1,13 @@
-// A day with two machines, as the owner lives it. `workstation` (Claude Code, Codex, Pi,
-// OpenCode) and `laptop` (Claude Code, Gemini CLI, Cursor) pair and take update 1. One tap
-// on Home unlocks background sync; the day's routine work (a skill, the global
-// instructions, a memory note brought in, a skill turned off for one agent) then reaches
-// workstation with no further tap while laptop stays off. A new hook still asks for the
-// passkey and shows on Check before sending. Lock now makes the next routine save ask
-// again, and that owner-signed update carries the revocation cutoff. Last, laptop comes
-// back with a hand edit in one of Mixtape's copies: it catches up to the newest update in
-// one run, keeps the edit in ~/.local/state/mixtape-client/replaced, and Machines says so.
-// Then a fringe case: with background sync unlocked again, an owner-signed hook change
-// followed by a delegated routine update while both machines are off. A delegated update
-// can't vouch for a hook change a machine never saw, so the hub hands each machine the
-// owner-signed update first, and one run takes it and then the delegated one on top, with
-// no further tap (decision "Bootstrap from the newest owner-signed update").
+// A day with two machines, as the owner lives it (decision 0108). `workstation` (Claude
+// Code, Codex, Pi, OpenCode) and `laptop` (Claude Code, Gemini CLI, Cursor) pair and take
+// the newest update; the only tap is the one Send update the new mixtaped build needs.
+// Background sync has been on since the first passkey's check, so the day's work (a
+// skill, the global instructions, a memory note brought in, a skill turned off for one
+// agent, a new hook) reaches workstation with no tap while laptop stays off. Pause holds a
+// save on the hub; Resume is one tap, and the update it sends carries the revocation
+// cutoff. Last, laptop comes back with a hand edit in one of Mixtape's copies: it catches
+// up to the newest update in one run, keeps the edit in
+// ~/.local/state/mixtape-client/replaced, and Machines says so.
 //
 // Everything runs for real: the hub and mixtaped binaries, the passkey ceremonies (a
 // virtual authenticator, whose signature counter is the tap count), git pushes to the
@@ -19,7 +15,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
+import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine } from "../../lib/world.mjs";
 import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
 import { copy, installHarnesses, mixtaped, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
@@ -74,7 +70,7 @@ async function expectAutoSent(owner, world, auth, before) {
   return before.updates + 1;
 }
 
-test("two machines pair, take update 1 with one tap, and both show up to date", async ({ owner, world, auth }) => {
+test("two machines pair, take the newest update, and both show up to date", async ({ owner, world, auth }) => {
   workstation = machine(world, "workstation");
   installHarnesses(workstation, ["claude", "codex", "pi", "opencode"]);
   laptop = machine(world, "laptop");
@@ -82,12 +78,15 @@ test("two machines pair, take update 1 with one tap, and both show up to date", 
   await pairMachine(owner, world, workstation);
   await pairMachine(owner, world, laptop);
 
+  // Background sync sent Update 1 at the first check; the world's new mixtaped build
+  // waits for the owner's Send update, the one tap of the day.
   const before = await taps(auth);
   await sendNow(owner);
-  expect(await taps(auth), "update 1 takes one tap").toBe(before + 1);
-  expect(await updateCount(owner)).toBe(1);
-  await runOn(workstation, 1);
-  await runOn(laptop, 1);
+  expect(await taps(auth), "the new build takes one tap").toBe(before + 1);
+  const n = await updateCount(owner);
+  expect((await served(world, workstation)).by, `update ${n} is signed by the passkey`).toBe("passkey");
+  await runOn(workstation, n);
+  await runOn(laptop, n);
 
   // What each machine got, for its own agents only.
   expect(workstation.link(".claude/skills/pdf-tools")).toBe(copy(workstation, "knowledge/skills/pdf-tools"));
@@ -98,25 +97,22 @@ test("two machines pair, take update 1 with one tap, and both show up to date", 
 
   await owner.goto("/machines");
   for (const name of ["workstation", "laptop"]) {
-    await expect(clientRow(owner, name).locator(".row-desc.ok")).toHaveText(/^Update 1, up to date · seen just now$/);
+    await expect(clientRow(owner, name).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${n}, up to date · seen just now$`));
   }
   await expect(ledgerOf(owner, "workstation").locator(".agent-name")).toHaveText(["Claude", "Codex", "OpenCode", "Pi"]);
   await expect(ledgerOf(owner, "laptop").locator(".agent-name")).toHaveText(["Claude", "Cursor", "Gemini"]);
   await noSideScroll(owner);
-  await shot(owner, "machines: both up to date on update 1");
+  await shot(owner, "machines: both up to date");
 });
 
-test("one tap on Home unlocks background sync for 24 hours", async ({ owner, auth }) => {
+test("background sync is on from the first check, with no Go live and no Send", async ({ owner }) => {
   await owner.goto("/");
-  const band = owner.locator("section[data-sync]");
-  await expect(band).toHaveAttribute("data-sync", "locked");
-  const before = await taps(auth);
-  await band.getByRole("button", { name: "Go live" }).click();
-  await expect(band).toHaveAttribute("data-sync", "live");
-  await expect(band).toContainText(/Live · (23h 59m|24h 0m) left/);
-  expect(await taps(auth), "unlocking takes one tap").toBe(before + 1);
+  const key = owner.locator("a.live-pill");
+  await expect(key).toHaveAttribute("data-sync", /synced|syncing/);
+  await expect(owner.locator('[data-action="send"]'), "no Send while sync is on").toHaveCount(0);
+  await expect(owner.locator("[data-sync-notice]")).toHaveCount(0);
   await noSideScroll(owner);
-  await shot(owner, "home: background sync unlocked");
+  await shot(owner, "home: background sync on");
 });
 
 test("the day's routine work reaches workstation with no tap while laptop is off", async ({ owner, world, auth }) => {
@@ -174,63 +170,43 @@ test("the day's routine work reaches workstation with no tap while laptop is off
   expect(workstation.link(".claude/skills/deploy"), "its other skills stay").toBe(copy(workstation, "knowledge/skills/deploy"));
   expect(workstation.link(".agents/skills/pdf-tools"), "Codex still gets it").toBe(copy(workstation, "knowledge/skills/pdf-tools"));
 
-  expect(await taps(auth), "four routine changes, no passkey tap").toBe(start);
-
-  // Machines: workstation up to date, laptop four updates behind.
-  await owner.goto("/machines");
-  await expect(clientRow(owner, "workstation").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${n}, up to date`));
-  await expect(clientRow(owner, "laptop").locator(".row-desc.warn").first()).toHaveText(/^Update 1, 4 behind · seen/);
-  await expect(clientRow(owner, "laptop")).toContainText("Applies at the next check, within a minute");
-  await noSideScroll(owner);
-  await shot(owner, "machines: workstation current, laptop 4 behind");
-});
-
-test("a new hook doesn't sync on its own: Check before sending, then one tap", async ({ owner, world, auth }) => {
-  const before = await taps(auth);
-  const updates = await updateCount(owner);
+  // 5. A new hook with its script: it syncs too, with no check page.
+  before = await state();
   await owner.goto("/hooks/new");
   await owner.getByLabel("Name", { exact: true }).fill(HOOK);
   await owner.getByLabel("Description").fill("Stop git push --force");
   await owner.getByText("Before a tool", { exact: true }).click();
   await owner.getByLabel("Tools").fill("Bash");
   await owner.getByLabel("Text").fill('#!/bin/sh\ncase "$*" in *"push --force"*) exit 2 ;; esac\nexit 0\n');
-  manualReview(owner);
-  try {
-    await press(owner, owner.getByRole("button", { name: "Create" }), /\/send\/review\//);
-    expect(await taps(auth), "nothing signed yet").toBe(before);
-    expect(remoteHead(world, "Knowledge"), "nothing leaves the hub before the tap").not.toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
-    const check = owner.locator("li.hook-check");
-    await expect(check).toHaveCount(1);
-    await expect(check.locator(".row-name")).toHaveText(HOOK);
-    await expect(check.getByRole("img", { name: "New hook" })).toBeVisible();
-    await expect(check).toContainText('push --force"*) exit 2');
-    await noSideScroll(owner);
-    await shot(owner, "check before sending: the new hook");
-    await press(owner, owner.locator("section[data-pending] [data-action='send']"), /sent=1/);
-  } finally {
-    manualReview(owner, false);
-  }
-  expect(await taps(auth), "the hook took one tap").toBe(before + 1);
-  const n = updates + 1;
-  expect(await updateCount(owner), "one update: nothing went out on its own").toBe(n);
-  expect(remoteHead(world, "Knowledge")).toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
+  await press(owner, owner.getByRole("button", { name: "Create" }), /\/hooks\?.*sent=1/);
+  await shot(owner, "new hook synced with no tap");
+  n = await expectAutoSent(owner, world, auth, before);
   expect(lastCommit(world, world.knowledge).subject).toBe(`Create hook ${HOOK} in Mixtape`);
-  expect((await served(world, workstation)).by, "the owner's passkey signed it").toBe("passkey");
+  expect((await served(world, workstation)).by, "the delegation signed the hook").toBe("delegation");
   await runOn(workstation, n);
   const settings = JSON.parse(workstation.read(".claude/settings.json"));
   expect(JSON.stringify(settings.hooks.PreToolUse)).toContain(`# mixtape:${HOOK}`);
   expect(workstation.read(".codex/hooks.json")).toContain(`mixtape:${HOOK}`);
+
+  expect(await taps(auth), "five changes, no passkey tap").toBe(start);
+
+  // Machines: workstation up to date, laptop five updates behind.
+  await owner.goto("/machines");
+  await expect(clientRow(owner, "workstation").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${n}, up to date`));
+  await expect(clientRow(owner, "laptop").locator(".row-desc.warn").first()).toHaveText(new RegExp(`^Update ${applied.laptop}, 5 behind · seen`));
+  await expect(clientRow(owner, "laptop")).toContainText("Applies at the next check, within a minute");
+  await noSideScroll(owner);
+  await shot(owner, "machines: workstation current, laptop 5 behind");
 });
 
-test("Lock now: the next routine save asks for the passkey and carries the cutoff", async ({ owner, world, auth }) => {
-  await owner.goto("/");
-  const band = owner.locator("section[data-sync]");
-  await expect(band).toHaveAttribute("data-sync", "live");
-  await band.getByRole("button", { name: "Lock", exact: true }).click();
-  await owner.waitForURL((u) => u.pathname === "/");
-  await expect(band).toHaveAttribute("data-sync", "locked");
-  await shot(owner, "home: locked again");
-  const locked = Math.floor(Date.now() / 1000);
+test("Pause holds a save; Resume is one tap and its update carries the cutoff", async ({ owner, world, auth }) => {
+  await owner.goto("/settings#sync");
+  const section = owner.locator("#sync");
+  await section.getByRole("button", { name: "Pause sync" }).click();
+  await expect(section).toHaveAttribute("data-sync", "paused");
+  await expect(owner.locator("a.live-pill")).toContainText("Paused");
+  await shot(owner, "settings: sync paused");
+  const paused = Math.floor(Date.now() / 1000);
 
   const before = await taps(auth);
   const updates = await updateCount(owner);
@@ -240,15 +216,20 @@ test("Lock now: the next routine save asks for the passkey and carries the cutof
     owner,
     "---\nname: user-tz\ndescription: The owner's time zone\nmetadata:\n  type: user\n  host: all\n---\nEastern, and stand-up is in UTC. See [[verify-outcomes]].\n",
   );
-  await expect(owner).toHaveURL(/sent=1/);
-  expect(await taps(auth), "a routine save asks for the passkey again").toBe(before + 1);
+  await expect(owner).not.toHaveURL(/sent=1/);
+  expect(await taps(auth), "a save while paused asks for nothing").toBe(before);
+  expect(await updateCount(owner), "and stays on the hub").toBe(updates);
+
+  await owner.goto("/");
+  await owner.locator('[data-sync-notice="paused"]').getByRole("button", { name: "Resume" }).click();
+  await expect(owner.locator("a.live-pill")).toHaveAttribute("data-sync", /synced|syncing/);
+  expect(await taps(auth), "Resume takes one tap").toBe(before + 1);
   const n = updates + 1;
-  expect(await updateCount(owner)).toBe(n);
+  await expect.poll(() => updateCount(owner), { message: "what waited went out", timeout: 15_000 }).toBe(n);
   const update = await served(world, workstation);
-  expect(update.number).toBe(n);
-  expect(update.by).toBe("passkey");
-  expect(update.manifest.delegations_not_before, "the owner's update revokes earlier delegations").toBeGreaterThanOrEqual(locked - 5);
-  expect(update.manifest.delegations_not_before).toBeLessThanOrEqual(locked + 5);
+  expect([update.number, update.by]).toEqual([n, "delegation"]);
+  expect(update.manifest.delegations_not_before, "the new delegation's first update ends the old one").toBeGreaterThanOrEqual(paused - 5);
+  expect(update.manifest.delegations_not_before).toBeLessThanOrEqual(paused + 5);
   await runOn(workstation, n);
   const state = JSON.parse(workstation.read(".local/state/mixtape-client/state.json"));
   expect(state.delegations_not_before, "workstation keeps the cutoff").toBe(update.manifest.delegations_not_before);
@@ -256,8 +237,8 @@ test("Lock now: the next routine save asks for the passkey and carries the cutof
 
 test("laptop comes back, catches up in one run and keeps its own edit", async ({ owner, world }) => {
   const latest = await updateCount(owner);
-  expect(applied.laptop).toBe(1);
-  expect(latest - applied.laptop, "laptop missed delegated and owner-signed updates").toBeGreaterThanOrEqual(6);
+  expect(applied.laptop).toBeLessThan(applied.workstation);
+  expect(latest - applied.laptop, "laptop missed six updates, every one delegated").toBeGreaterThanOrEqual(6);
 
   // The owner edits Mixtape's copy of deploy on laptop by hand (it is read-only).
   const file = copy(laptop, "knowledge/skills/deploy/SKILL.md");
@@ -301,64 +282,4 @@ test("laptop comes back, catches up in one run and keeps its own edit", async ({
     expect(again.out).not.toContain("is applied.");
   }
   expect(atHead(world, world.knowledge, "skills/deploy/SKILL.md"), "the hand edit never reached the hub").not.toContain(LAPTOP_EDIT);
-});
-
-test("a machine that missed an owner-signed hook change takes it, then the delegated update after it, in one run", async ({ owner, world, auth }) => {
-  await owner.goto("/");
-  const band = owner.locator("section[data-sync]");
-  await band.getByRole("button", { name: "Go live" }).click();
-  await expect(band).toHaveAttribute("data-sync", "live");
-
-  // While both machines are off: an owner-signed hook change...
-  let before = await taps(auth);
-  await owner.goto("/hooks/global/no-rm/edit");
-  await owner.getByLabel("Script text").fill("#!/bin/sh\n# Tightened today.\nexit 0\n");
-  await press(owner, owner.getByRole("button", { name: "Save" }), /\/hooks\?.*sent=1/);
-  expect(await taps(auth), "a hook change takes a tap even while unlocked").toBe(before + 1);
-  const hookUpdate = await updateCount(owner);
-  // ...then a routine save, which the delegation signs.
-  before = await taps(auth);
-  await owner.goto("/memory/user-tz");
-  await openEditor(owner, "user-tz");
-  await saveText(owner, "---\nname: user-tz\ndescription: The owner's time zone\nmetadata:\n  type: user\n  host: all\n---\nEastern. See [[verify-outcomes]].\n");
-  await expect(owner).toHaveURL(/sent=1/);
-  expect(await taps(auth)).toBe(before);
-  const newest = hookUpdate + 1;
-  expect(await updateCount(owner)).toBe(newest);
-
-  // The hub hands each machine the owner-signed hook change first, never the delegated
-  // update on its own word.
-  const first = await served(world, workstation);
-  expect([first.number, first.by]).toEqual([hookUpdate, "passkey"]);
-
-  // One run takes both: the hook change, then the routine update on top.
-  for (const m of [workstation, laptop]) {
-    const r = await mixtaped(m, ["run"]);
-    test.info().attach(`mixtaped on ${m.name}`, { body: r.out });
-    expect(r.code, r.out).toBe(0);
-    expect(r.out).toContain(`Update ${hookUpdate} is applied.`);
-    expect(r.out).toContain(`Update ${newest} is applied.`);
-    expect(r.out).not.toContain("refused");
-    expect(fs.readFileSync(copy(m, "knowledge/hooks/no-rm/check.sh"), "utf8")).toContain("Tightened today.");
-    applied[m.name] = newest;
-  }
-  expect(await taps(auth), "no tap to catch up").toBe(before);
-
-  await owner.goto("/machines");
-  for (const name of ["workstation", "laptop"]) {
-    const row = clientRow(owner, name);
-    await expect(row.locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${newest}, up to date`));
-    await expect(row).not.toContainText("Needs an update signed with your passkey");
-  }
-  await noSideScroll(owner);
-  await shot(owner, "machines: both caught up through the hook change in one run");
-
-  // And background sync carries on for both: the next routine save applies everywhere.
-  await owner.goto("/memory/verify-outcomes");
-  await openEditor(owner, "verify-outcomes");
-  await saveText(owner, "---\nname: verify-outcomes\ndescription: Verify outcomes, not status\nmetadata:\n  type: feedback\n  host: all\n---\nLook at the screen.\n");
-  await expect(owner).toHaveURL(/sent=1/);
-  const next = await served(world, workstation);
-  expect(next.by).toBe("delegation");
-  for (const m of [workstation, laptop]) await runOn(m, next.number);
 });

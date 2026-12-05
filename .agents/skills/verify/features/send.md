@@ -1,7 +1,9 @@
 # Send (updates)
 
-Saved changes become a numbered update that the owner's passkey signs (decisions 0019,
-0024). The UI says "update", never "release".
+Saved changes become a numbered update (decisions 0019, 0024). Since decision 0108 the
+owner's passkey is checked once, and background sync then signs and sends every saved
+change on its own; an owner-signed Send remains for when sync is paused or a new passkey
+list or mixtaped build waits. The UI says "update", never "release".
 
 ## Routes
 - `POST /send/review` (no-JS: builds the pending update and goes to its check page)
@@ -13,18 +15,20 @@ Saved changes become a numbered update that the owner's passkey signs (decisions
 - `POST /delegation/start`
 - `POST /delegation/finish`
 - `POST /delegation/revoke`
+- `POST /settings/sync/pause`
 - `GET /delegation/status`
 - `GET /releases`
 - `GET /memory/{name}/edit`
 - `POST /memory/{name}/edit`
 
 ## Sub-features
-- Send on Home when changes are waiting (Get started's "Send your first update" before the
-  first update, a To review row with **Send** after it; see `home.md`), and **Send now**
-  in Settings → Updates; one passkey tap signs update N.
+- Background sync (decision 0108): the first passkey's enrolment runs the sign-in tap at
+  once, and that tap signs a full-scope, never-expiring delegation, so every save after
+  it (pages, CLI, `/gateway/mixtape`, outside commits, hooks, MCP servers, scripts) becomes
+  the next update with no tap. Home shows no Send while sync is on.
+- **Send update** in Settings → Updates (and To review's row when a passkey list or build
+  waits) while sync is paused or off, or a boundary waits; one passkey tap signs update N.
 - Send pushes Knowledge first when it has unpushed commits; public skills are never pushed.
-- Save sends: with "Send on save" on, Save on an edit page saves
-  and sends with the same tap (the flash says "Saved"; a send on its own says "Sent").
 - Nothing new: no tap, no new update; Settings says "Your machines have every saved change".
   Nothing is new only when the newest update carries the owner's signature: after an
   update background sync's delegation signed, Send signs the same content again as the
@@ -52,37 +56,39 @@ Saved changes become a numbered update that the owner's passkey signs (decisions
   case needs a look. Rust: `distribute::tests` `inline_code_is_left_to_the_owner`,
   `removing_a_case_variant_mcp_toml_needs_a_look`.
 - Settings → Updates lists "Update N · date · passkey name", newest first (delegated updates show "(delegated)").
-- Background sync delegation (`POST /delegation/start` with optional `{ "ttl": "24h" | "1w" | "3m" | "1y" | "never" }`, `POST /delegation/finish`, `POST /delegation/revoke`, `GET /delegation/status` with `never_expires`; Live duration saved by `POST /settings/sync-lifetime`): one passkey tap unlocks routine background syncing for the chosen lifetime (24 hours by default, or until Lock); routine UI saves (with `send_on_save` on) auto-release without another tap, while agent writes via `/gateway/mixtape` (`Mixtape-Change: mcp`) and all non-routine changes (hooks, MCP servers, key changes, project/source remote changes, non-allow-listed paths, executable/code/binary/shebang/hook-referenced files, symlinks, disallowed frontmatter/YAML features, non-restrictive `placements.toml` edits, `runs_by_itself` commands/subagents, and content-scanner-flagged files) stay queued for a passkey tap and are refused cryptographically by every client machine (`crates/mixtape-client/tests/delegation.rs`, `crates/mixtape-web/src/delegation.rs`).
+- Background sync delegation (`POST /delegation/start` — Resume or Turn on — with no
+  expiry unless a script asks for a `ttl`, `POST /delegation/finish`, Pause through
+  `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status` with
+  `never_expires` and `paused`): full scope, so machines take every content and config
+  change and refuse only a changed passkey list or mixtaped build
+  (`crates/mixtape-client/tests/full_delegation.rs`, `crates/mixtape-web/src/delegation.rs`).
+  Delegations signed before 0108 keep the routine-only scope and its strict checks
+  (`crates/mixtape-client/tests/delegation.rs`).
 - `/releases` redirects to Settings → Updates.
 - The check page also opens when the update carries a new or changed file the content
   scanner flags, or that is too large to check ("Not scanned: too large"), in a
   **Flagged** section: each file with the red `!`, its path and a few words; its lines
   (where, what, why; never the secret) behind the row's expand. Send still works.
 
-- **Sync mode** on Home (signed-in owner, once the first update is signed) and in
-  Settings (`#background-sync`, which explains the first tap before then), with
-  `data-sync="live"|"locked"`: an emerald LED and "Live · Xh Ym left" (Settings: "Live
-  until 09:40 UTC · Xh Ym left"; or "6d 23h"; counted down by `passkey.js`), or
-  "Live · no expiry" with no countdown for Never expire, with **Lock**
-  (`POST /delegation/revoke`, back to its `next`), or an amber LED, "Locked" and **Go live**
-  (the row's sentence names the saved Live duration: "for 1 week", "until you lock it";
-  `[data-delegation-unlock][data-delegation-ttl]`: `/delegation/start` → passkey →
-  `/delegation/finish`, then reload). Settings' Live sync **(i)** lists what syncs on its
-  own and what always asks for a passkey, and the **Live duration** picker (`#sync-ttl`; Go
-  live uses its value, before Save) has its own (i).
-  The rail footer shows the same LED with Live or Locked (`a.live-pill[data-live]`, to
-  Settings) on every page. Signed-out visitors see none of it.
+- **Background sync** (signed-in owner): the sync key in the transport bar
+  (`a.live-pill[data-sync]`, `synced` | `syncing` | `held` | `paused` | `off`, to
+  `/settings#sync`) reads Synced, Syncing… or Paused; Settings' **Background sync**
+  section (`#sync[data-sync]`) has **Pause sync** while on and **Resume sync** /
+  **Turn on background sync** otherwise, its (i) listing what syncs on its own and what
+  always asks for a passkey. Home's To review shows a sync row only when paused
+  (`data-sync-notice="paused"`, **Resume**), off (`off`), a boundary waits (`needs-tap`,
+  **Send update**) or a push failed (`failed`, calm, no passkey ask). Signed-out visitors
+  see none of it.
 
 ## How to get to it (owner's view)
-Home → Get started's step 4, or To review → Send. Or Settings → Updates → Send now. Or any Knowledge edit page
-(Memory → a note → Edit) → Save.
+Any edit page → Save (background sync sends it). Settings → Background sync → Pause /
+Resume. While paused: Settings → Updates → Send update.
 
 ## Journeys
 - `e2e/journeys/distribute/review.spec.mjs`: a hook can't be sent without its check page having been shown (no challenge from `/send/start` until the page was served); a hook pushed after the page was opened is not in what machines receive, and gets its own check next time.
 - Every other Send goes through the check page when it lists hooks or passkeys: the owner fixture screenshots it ("check before sending") and confirms (`autoReview` in `e2e/lib/owner.mjs`). Journeys about the page call `manualReview(page)`.
 `e2e/journeys/distribute/send.spec.mjs`:
-- Send on the front page pushes Knowledge and signs the next update
-- Save sends: one tap saves the note and sends it
+- Send (sync paused) pushes Knowledge and signs the next update
 - Send with nothing new asks for no tap and adds no update
 - Closing the passkey prompt sends nothing
 - Public skills reach machines only after the owner pushes them
@@ -100,45 +106,47 @@ Also used by every other distribute journey (`sendNow` in `e2e/lib/distribute.mj
   `update N signed and sent`.
 
 `e2e/journeys/distribute/background-sync.spec.mjs`:
-- one tap on Home's **Go live** makes sync Live for 24 hours (Home and Settings show
-  Live with the time left; Live sync's (i) opens and Escape closes it); a routine memory save then becomes the next update with
-  no second tap (the virtual passkey's sign count doesn't move); **Lock** on Home
-  returns to Home, locked
-- a closed passkey prompt leaves it locked and says so in place
-- Live duration: picking 1 week counts at once and going live without Save keeps it;
-  Never expire goes Live with "no expiry" and no countdown, a routine save still sends with no
-  tap, and Lock locks it
+- first run: enrolling the first passkey and its one check turn sync on (Synced on the
+  sync key); a memory save, a hook with its script and an MCP server each become the next
+  update with no tap (the virtual passkey's sign count doesn't move)
+- Pause sync: the key reads Paused, a save waits and Home offers Resume; signing in again
+  keeps it paused; Resume is one tap and sends what waited
+- a closed passkey prompt on Resume leaves it paused and says so in place
 
 `e2e/journeys/day-in-the-life/multi-machine-day.spec.mjs` (two paired machines, real
 mixtaped, sign counts checked at every step):
-- two machines pair, take update 1 with one tap, and both show up to date
-- one tap on Home unlocks background sync; a skill edit, the global AGENTS.md, a memory
-  note brought in and a skill turned off for Claude Code each become a delegation-signed
-  update with no tap and apply on workstation while laptop stays off
-- a new hook (Hook editor) doesn't sync on its own: Check before sending, nothing pushed
-  before the tap, then one tap and an owner-signed update
-- Lock: the next routine save asks for the passkey, and that update carries
-  `delegations_not_before`, which workstation and later laptop keep
+- two machines pair and take the newest update; the one tap is Send update for the
+  world's new mixtaped build, and both show up to date
+- background sync is on from the first check: the sync key reads Synced, Home shows no Send
+- a skill edit, the global AGENTS.md, a memory note brought in, a skill turned off for
+  Claude Code and a new hook each become a delegation-signed update with no tap and apply
+  on workstation while laptop stays off
+- Pause: a save waits on the hub with no tap; Resume on Home is one tap, and the update it
+  sends carries `delegations_not_before`, which workstation keeps
 - laptop comes back six updates behind, catches up in one run and keeps its hand edit to
   Mixtape's copy in `~/.local/state/mixtape-client/replaced` ("Kept 1 local edit")
-- machines that missed an owner-signed hook change are handed it first (never the
-  delegated update after it on its own word) and one run takes both, with no tap; then
-  background sync carries on. The "Needs an update signed with your passkey" note and Send
-  signing the same content again (decision 0083) remain for an expired delegation, covered
+- a machine paired during background sync takes the owner's update, then the newest, in
+  one run (`e2e/journeys/distribute/catch-up.spec.mjs`). The "Needs an update signed with
+  your passkey" note and Send signing the same content again (decision 0083) are covered
   by `views::paired` and `distribute` tests, not a journey
 
 ## Gaps
 - The note a send carries (`SignOptions.note`, e.g. the public-skills note or a source
   left out) is shown only when there is nothing else to send: `passkey.js` ignores it on a
   real send, so the owner never sees it then. Not asserted as a bug; noted.
-- Send now with nothing new still lands on `?flash=sent` ("Sent"), which reads as if
+- Send update with nothing new still lands on `?flash=sent` ("Sent"), which reads as if
   something was sent. The journey asserts no update and no tap.
 - Two tabs sending at once (one pending update per hub) isn't driven.
 
 ## Gotchas
-- A first update lists every hook, so after a worker restarts (a failed test gives a fresh world) the next Send shows the check page again.
+- Every world publishes a mixtaped build to the hub's `dist`, so after enrolment Update 1
+  is background sync's (no builds) and the first `sendNow` taps Send update for Update 2.
+  Read update numbers from Settings; never assume "Update 1".
+- Background sync picks up a commit made outside the hub within a few seconds (the
+  watcher polls the refs every 2 s); `sendNow` waits for it rather than pressing anything.
+- A first owner-signed update lists every hook, so after a worker restarts (a failed test gives a fresh world) the next Send update shows the check page again.
 - Hook scripts must be committed executable (`git update-index --chmod=+x`), or mixtaped skips them and the page flags them; `seed.mjs` commits `*.sh` as 0755.
-- With nothing new, Send now answers "Your machines already have everything." in place, with no navigation.
+- With nothing new, Send update answers "Your machines already have everything." in place, with no navigation.
 - The hub reuses a read of the store for 3 s; after a commit made by hand outside Mixtape,
   wait 3 s before expecting Home's "N changes" count to move (Send itself invalidates).
 - `auth.refuse()` must be undone in a `finally`, or every later tap in the worker fails.

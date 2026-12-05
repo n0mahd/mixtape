@@ -1,11 +1,11 @@
 // Changes show at once and save in the background (decision "Optimistic background updates
-// and live skill placement toggles"). With background sync unlocked, quick clicks on a
-// skill's agent switches flip at once, never reload the page, never ask for the passkey,
-// and every one lands: the hub commits each in order and sends them (saves made while an
-// earlier update is still pushing go out together in the next), and a paired machine ends
-// up with exactly the switches the owner left. Settings' switches and Key lifetime save as
-// they change. A change the hub refuses goes back and says why. A skill with a script
-// still waits for the passkey: the switch stays as saved and the page asks for the tap.
+// and live skill placement toggles"). Background sync is on from the first passkey's
+// check (decision 0108), so quick clicks on a skill's agent switches flip at once, never
+// reload the page, never ask for the passkey, and every one lands: the hub commits each in
+// order and sends them (saves made while an earlier update is still pushing go out
+// together in the next), and a paired machine ends up with exactly the switches the owner
+// left. A skill with a script syncs the same way. Settings' switches save as they change.
+// A change the hub refuses goes back and says why.
 //
 // Everything is real: the hub, the passkey ceremonies (a virtual authenticator whose
 // signature counter counts taps) and mixtaped writing each agent's own files.
@@ -67,21 +67,17 @@ async function runOn(m, n) {
   expect(r.out).toContain(`Update ${n} is applied.`);
 }
 
-test("a machine pairs, takes update 1 with a tap, and one more tap unlocks background sync", async ({ owner, world, auth }) => {
+test("a machine pairs and takes the newest update, with background sync already on", async ({ owner, world }) => {
   workstation = machine(world, "workstation");
   installHarnesses(workstation, ["claude", "codex", "pi"]);
   await pairMachine(owner, world, workstation);
   await sendNow(owner);
-  await runOn(workstation, 1);
+  await runOn(workstation, await updateCount(owner));
   expect(sees(workstation, "codex", "runner"), "runner starts off for Codex").toBe(false);
   expect(sees(workstation, "claude-code", "runner")).toBe(true);
 
   await owner.goto("/");
-  const band = owner.locator("section[data-sync]");
-  const before = await taps(auth);
-  await band.getByRole("button", { name: "Go live" }).click();
-  await expect(band).toHaveAttribute("data-sync", "live");
-  expect(await taps(auth), "unlocking takes one tap").toBe(before + 1);
+  await expect(owner.locator("a.live-pill")).toHaveAttribute("data-sync", /synced|syncing/);
 });
 
 /** Every GET of `pathname` the page makes from now on (not counting navigations). */
@@ -153,7 +149,7 @@ test("quick agent switches flip at once, never reload or ask for a tap, and the 
   await noSideScroll(owner);
 });
 
-test("a skill with a script is saved at once but still asks for the passkey to send", async ({ owner, world, auth }) => {
+test("a skill with a script syncs with no tap too", async ({ owner, world, auth }) => {
   const before = { taps: await taps(auth), updates: await updateCount(owner) };
   await owner.goto("/skills/private/runner");
   await owner.evaluate(() => { window.__noReload = true; });
@@ -161,40 +157,16 @@ test("a skill with a script is saved at once but still asks for the passkey to s
   await sw(owner, "Codex", "runner").click();
   expect(await checked(sw(owner, "Codex", "runner")), "flips at once").toBe("true");
   await settled(owner);
-  // The hub saved it but couldn't send it on its own: the page asked for the tap and sent it.
-  expect(await taps(auth), "one tap sends it").toBe(before.taps + 1);
+  await expect(savedStatus(owner)).toContainText(/Synced to your machines|Saved/);
+  await expect(savedStatus(owner)).not.toContainText("tap your passkey");
+  expect(await taps(auth), "no tap").toBe(before.taps);
   expect(await owner.evaluate(() => window.__noReload), "the page never reloaded").toBe(true);
-  await expect(sw(owner, "Codex", "runner")).toHaveAttribute("aria-checked", "true");
   expect(tomlTable(placements(world), "global.runner")).toBe("");
-  expect((await served(world, workstation)).by, "signed with the passkey").toBe("passkey");
-  expect(await updateCount(owner)).toBe(before.updates + 1);
-  await owner.goto("/skills/private/runner");
-
-  // Off again is routine: sent with no tap.
-  const off = await taps(auth);
-  await sw(owner, "Codex", "runner").click();
-  await settled(owner);
-  await expect(savedStatus(owner)).toContainText("Synced to your machines");
-  expect(await taps(auth)).toBe(off);
-  expect(tomlTable(placements(world), "global.runner")).toMatch(/^off = \["codex"\]$/m);
-
-  // Closing the passkey prompt keeps the change saved, as shown, and offers the tap again.
-  await auth.refuse();
-  try {
-    await sw(owner, "Codex", "runner").click();
-    await settled(owner);
-    await expect(savedStatus(owner)).toContainText("Saved · tap your passkey to send");
-    await expect(savedStatus(owner).getByRole("button", { name: "Send" })).toBeVisible();
-  } finally {
-    await auth.refuse(false);
-  }
-  await expect(sw(owner, "Codex", "runner")).toHaveAttribute("aria-checked", "true");
-  expect(tomlTable(placements(world), "global.runner")).toBe("");
-  await shot(owner, "saved, waiting for the passkey");
-  const waiting = await taps(auth);
-  await savedStatus(owner).getByRole("button", { name: "Send" }).click();
-  await expect(savedStatus(owner)).toContainText("Sent to your machines");
-  expect(await taps(auth)).toBe(waiting + 1);
+  await expect.poll(() => updateCount(owner), { timeout: 15_000 }).toBe(before.updates + 1);
+  expect((await served(world, workstation)).by, "signed by background sync").toBe("delegation");
+  await runOn(workstation, before.updates + 1);
+  expect(sees(workstation, "codex", "runner"), "Codex now loads runner").toBe(true);
+  await shot(owner, "a skill with a script, synced with no tap");
 });
 
 test("on the Skills list a closed drawer loads when opened, and quick toggles settle without reading the page again", async ({ owner, world, auth }) => {
@@ -285,19 +257,15 @@ test("a refused change goes back and says why", async ({ owner, world }) => {
   await shot(owner, "refused switch put back");
 });
 
-test("Settings switches and Live duration save as they change, with no reload", async ({ owner }) => {
+test("Settings switches save as they change, with no reload", async ({ owner }) => {
   await owner.goto("/settings");
   await owner.evaluate(() => { window.__noReload = true; });
-  const send = owner.getByRole("checkbox", { name: /Send on save/ });
-  await expect(send).toBeChecked();
-  await owner.locator("label.switch", { hasText: "Send on save" }).click();
-  await expect(send).not.toBeChecked();
+  const push = owner.getByRole("checkbox", { name: /Push project repos/ });
+  const pushed = await push.isChecked();
+  await owner.locator("label.switch", { hasText: "Push project repos" }).click();
+  await expect(push).toBeChecked({ checked: !pushed });
   await settled(owner);
   await expect(savedStatus(owner)).toContainText("Saved");
-
-  const lifetime = owner.locator("#background-sync").getByLabel("Live duration", { exact: true });
-  await lifetime.selectOption("1w");
-  await settled(owner);
 
   const auto = owner.getByRole("switch", { name: "Auto-update tracked skills" });
   const was = await checked(auto);
@@ -311,12 +279,11 @@ test("Settings switches and Live duration save as they change, with no reload", 
 
   // What was saved is what the page shows after a reload.
   await owner.reload();
-  await expect(send).not.toBeChecked();
-  await expect(owner.locator("#background-sync").getByLabel("Live duration", { exact: true })).toHaveValue("1w");
+  await expect(push).toBeChecked({ checked: !pushed });
   await expect(owner.getByRole("switch", { name: "Auto-update tracked skills" })).toHaveAttribute("aria-checked", was === "true" ? "false" : "true");
-  // Put sending back for the rest of the day.
-  await owner.locator("label.switch", { hasText: "Send on save" }).click();
+  // Put pushing back for the rest of the day.
+  await owner.locator("label.switch", { hasText: "Push project repos" }).click();
   await settled(owner);
   await owner.reload();
-  await expect(send).toBeChecked();
+  await expect(push).toBeChecked({ checked: pushed });
 });

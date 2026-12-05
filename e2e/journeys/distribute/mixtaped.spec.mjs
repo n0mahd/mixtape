@@ -20,6 +20,8 @@ import {
 } from "../../lib/distribute.mjs";
 
 test.use({ worldOptions: { tag: "mixtaped" } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 
 const SKILLS = ["deploy", "pdf-tools", "review"];
 const json = (v) => JSON.stringify(v, null, 2) + "\n";
@@ -304,7 +306,7 @@ test("a hook whose script isn't executable is flagged before sending and skipped
   manualReview(owner);
   try {
     await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL(/\/send\/review\//);
     const loose = owner.locator("li", { hasText: "loose" });
     await expect(loose).toContainText("Its script isn't marked as runnable, so your machines will skip this hook.");

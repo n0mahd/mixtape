@@ -1,17 +1,19 @@
-//! Passkey delegation for routine background sync.
+//! Passkey delegation for seamless background sync (decision 0108).
 //!
-//! One passkey tap authorises an ephemeral Ed25519 keypair held by the hub for the lifetime
-//! the owner chose (24 hours by default, up to a year, or until locked:
-//! [`DelegationLifetime`]) with `DelegationScope::RoutineOnly`. Routine updates (skills,
-//! instructions, memory, placements, non-executing commands/subagents) can then
-//! auto-release without another passkey tap, while every client machine (`mixtaped`) cryptographically enforces the
-//! routine-only scope before applying any delegated release.
+//! One passkey tap (the sign-in tap, or Resume sync) authorises an ephemeral Ed25519
+//! keypair held by the hub with `DelegationScope::Full` and no expiry. Every saved change
+//! (skills, instructions, memory, hooks, MCP servers, scripts, projects, outside commits)
+//! then syncs in the background without another tap, while every machine (`mixtaped`)
+//! still refuses a delegated update that changes the trusted passkeys or the mixtaped
+//! builds (`mixtape_client::scope`). Delegations signed before decision 0108 keep their
+//! routine-only scope and bounded lifetimes.
 //!
 //! The active delegation and its ephemeral Ed25519 secret key are stored in
 //! `<state>/delegation.json` (mode `0600`), wrapped in [`zeroize::Zeroizing`] in memory,
-//! cleared automatically on expiry or revoke, and never logged or returned in HTTP
-//! responses or `Debug`. A delegation that never expires ends only with Lock (and, on
-//! the machines, the revocation epoch the next owner-signed update carries).
+//! cleared on expiry, revoke or Pause, and never logged or returned in HTTP responses or
+//! `Debug`. Pause sync ends it, advances the revocation epoch machines learn from the next
+//! update, and is remembered (`<state>/delegation-revoked.json`), so a sign-in elsewhere
+//! doesn't quietly turn sync back on.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -43,15 +45,17 @@ const CEREMONY_TTL: Duration = Duration::from_mins(5);
 /// Maximum concurrent pending delegation ceremonies per session.
 const CEREMONIES_PER_SESSION: usize = 4;
 
-/// Public status of the hub's timed delegation. Never includes any secret key material.
+/// Public status of the hub's delegation. Never includes any secret key material.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DelegationStatus {
     pub active: bool,
-    /// When an active delegation ends; `None` while locked or when it never expires.
+    /// When an active delegation ends; `None` while paused or when it never expires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
-    /// Active with no expiry: it lasts until Lock now.
+    /// Active with no expiry: it lasts until Pause sync.
     pub never_expires: bool,
+    /// The owner paused background sync; only a passkey tap on Resume starts it again.
+    pub paused: bool,
 }
 
 impl DelegationStatus {
@@ -60,6 +64,7 @@ impl DelegationStatus {
             active: true,
             expires_at,
             never_expires: expires_at.is_none(),
+            paused: false,
         }
     }
 }
@@ -76,14 +81,17 @@ struct ActiveDelegation {
     secret_key: Zeroizing<[u8; 32]>,
     issued_at: u64,
     expires_at: Option<u64>,
+    /// From the owner-signed bytes: what background sync may send under it.
+    scope: DelegationScope,
 }
 
 /// A delegation ceremony waiting for the owner's passkey tap.
-struct PendingDelegation {
+pub(crate) struct PendingDelegation {
     delegation_bytes: Vec<u8>,
     secret_key: Zeroizing<[u8; 32]>,
     issued_at: u64,
     expires_at: Option<u64>,
+    scope: DelegationScope,
     session: String,
     expires: Instant,
 }
@@ -128,19 +136,25 @@ struct StoredDelegation {
     expires_at: Option<u64>,
 }
 
-/// On-disk JSON representation stored at `<state>/delegation-revoked.json` (mode `0600`).
-#[derive(Serialize, Deserialize)]
+/// On-disk JSON representation stored at `<state>/delegation-revoked.json` (mode `0600`):
+/// the revocation epoch, and whether the owner paused background sync. Files written
+/// before decision 0108 have no `paused` and read as not paused.
+#[derive(Default, Serialize, Deserialize)]
 struct StoredRevocation {
-    revoked_before: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_before: Option<u64>,
+    #[serde(default)]
+    paused: bool,
 }
 
-/// Stores the active timed delegation on disk (`0600`), the monotonic revocation epoch,
-/// and pending ceremonies in memory.
+/// Stores the active delegation on disk (`0600`), the monotonic revocation epoch and the
+/// owner's pause, and pending ceremonies in memory.
 pub struct DelegationStore {
     path: PathBuf,
     revoked_path: PathBuf,
     active: Mutex<Option<ActiveDelegation>>,
-    revoked_before: Mutex<Option<u64>>,
+    /// The revocation epoch and the pause, as `<state>/delegation-revoked.json` holds them.
+    revoked: Mutex<StoredRevocation>,
     pending: Mutex<HashMap<String, PendingDelegation>>,
 }
 
@@ -168,23 +182,50 @@ impl DelegationStore {
     pub fn open(state_dir: &Path) -> Self {
         let path = state_dir.join("delegation.json");
         let revoked_path = state_dir.join("delegation-revoked.json");
-        let revoked_before = load_revoked_from_disk(&revoked_path);
-        let loaded = load_from_disk(&path, crate::clients::now(), revoked_before);
+        let revoked = load_revoked_from_disk(&revoked_path);
+        let mut loaded = load_from_disk(&path, crate::clients::now(), revoked.revoked_before);
+        if revoked.paused && loaded.take().is_some() {
+            // Paused, yet a key was left on disk (a crash mid-pause): it goes now.
+            remove_file_quiet(&path);
+        }
         Self {
             path,
             revoked_path,
             active: Mutex::new(loaded),
-            revoked_before: Mutex::new(revoked_before),
+            revoked: Mutex::new(revoked),
             pending: Mutex::new(HashMap::new()),
         }
     }
 
     /// Monotonic client-side revocation cutoff (`delegations_not_before`) persisted across
-    /// revocations and passkey removals. Included in subsequent owner-signed manifests so
-    /// paired machines cryptographically reject earlier delegations.
+    /// revocations, pauses and passkey removals. Carried in every later manifest so paired
+    /// machines cryptographically reject earlier delegations.
     #[must_use]
     pub fn revoked_before(&self) -> Option<u64> {
-        self.revoked_before.lock().ok().and_then(|g| *g)
+        self.revoked.lock().ok().and_then(|g| g.revoked_before)
+    }
+
+    /// The owner paused background sync (Pause sync on Settings, or the CLI): signing in
+    /// doesn't turn it back on; only Resume sync's passkey tap does.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.revoked.lock().is_ok_and(|g| g.paused)
+    }
+
+    /// The scope of the live delegation at `now`, if one is active.
+    #[must_use]
+    pub fn scope(&self, now: u64) -> Option<DelegationScope> {
+        let slot = self.active.lock().ok()?;
+        slot.as_ref()
+            .filter(|a| live(a.expires_at, now))
+            .map(|a| a.scope)
+    }
+
+    /// Whether signing in should also turn background sync on: no live delegation, and
+    /// the owner hasn't paused it.
+    #[must_use]
+    pub fn wants_activation(&self, now: u64) -> bool {
+        !self.is_active(now) && !self.is_paused()
     }
 
     /// Current status at Unix time `now`. Automatically clears and removes an expired
@@ -201,7 +242,10 @@ impl DelegationStore {
             *slot = None;
             remove_file_quiet(&self.path);
         }
-        DelegationStatus::default()
+        DelegationStatus {
+            paused: self.is_paused(),
+            ..DelegationStatus::default()
+        }
     }
 
     /// True if a live delegation (unexpired, or without an expiry) is active at `now`.
@@ -212,13 +256,27 @@ impl DelegationStore {
 
     /// Revokes any active delegation, zeroizing the secret key in memory, deleting
     /// `<state>/delegation.json`, and advancing the persisted `revoked_before` epoch so
-    /// the next owner-signed update cryptographically revokes earlier delegations on all
-    /// paired machines.
+    /// the next update cryptographically revokes earlier delegations on all paired
+    /// machines. Doesn't pause: removing a passkey revokes, and the next sign-in starts
+    /// sync again.
     ///
     /// # Errors
     /// If persisting `<state>/delegation-revoked.json` fails (the active hub key is still
     /// cleared in memory and removed from disk first).
     pub fn revoke(&self) -> Result<(), String> {
+        self.end(None)
+    }
+
+    /// Pause sync: [`revoke`](Self::revoke), and remember the pause so no sign-in turns
+    /// it back on.
+    ///
+    /// # Errors
+    /// As [`revoke`](Self::revoke).
+    pub fn pause(&self) -> Result<(), String> {
+        self.end(Some(true))
+    }
+
+    fn end(&self, paused: Option<bool>) -> Result<(), String> {
         let active_issued = self
             .active
             .lock()
@@ -228,24 +286,45 @@ impl DelegationStore {
 
         let now = crate::clients::now();
         let min_cutoff = active_issued.map_or(now, |issued| now.max(issued.saturating_add(1)));
-        if let Ok(mut guard) = self.revoked_before.lock() {
-            let next = guard.map_or(min_cutoff, |prev| prev.max(min_cutoff));
-            *guard = Some(next);
-            write_private_json(
-                &self.revoked_path,
-                &StoredRevocation {
-                    revoked_before: next,
-                },
-            )
-            .map_err(|e| format!("couldn't persist delegation revocation epoch: {e}"))?;
+        if let Ok(mut guard) = self.revoked.lock() {
+            let next = guard
+                .revoked_before
+                .map_or(min_cutoff, |prev| prev.max(min_cutoff));
+            let stored = StoredRevocation {
+                revoked_before: Some(next),
+                paused: paused.unwrap_or(guard.paused),
+            };
+            write_private_json(&self.revoked_path, &stored)
+                .map_err(|e| format!("couldn't persist delegation revocation epoch: {e}"))?;
+            *guard = stored;
         }
         Ok(())
     }
 
-    /// Starts a delegation ceremony: generates a fresh ephemeral Ed25519 keypair, builds
-    /// the [`Delegation`] bytes (`issued_at`, `expires_at = issued_at + ttl`, or no expiry
-    /// when `ttl_secs` is `None`), stores the pending ceremony bound to `session`, and
-    /// returns `(pending_id, challenge_digest, expires_at)`.
+    /// Clears a pause once the owner's passkey signed a new delegation (Resume sync).
+    fn unpause(&self) -> Result<(), String> {
+        let Ok(mut guard) = self.revoked.lock() else {
+            return Ok(());
+        };
+        if !guard.paused {
+            return Ok(());
+        }
+        let stored = StoredRevocation {
+            revoked_before: guard.revoked_before,
+            paused: false,
+        };
+        write_private_json(&self.revoked_path, &stored)
+            .map_err(|e| format!("couldn't save that background sync resumed: {e}"))?;
+        *guard = stored;
+        Ok(())
+    }
+
+    /// Starts a delegation ceremony: generates a fresh ephemeral Ed25519 keypair (32 bytes
+    /// from the OS CSPRNG), builds the full-scope [`Delegation`] bytes (`issued_at`,
+    /// `expires_at = issued_at + ttl`, or no expiry when `ttl_secs` is `None`, as
+    /// background sync asks), stores the pending ceremony bound to `session`, and returns
+    /// `(pending_id, challenge_digest, expires_at)`. The challenge, SHA-256 over the domain
+    /// and those bytes, carries the fresh key's 256 bits, so it is never reused.
     ///
     /// # Errors
     /// If OS randomness fails or the delegation JSON cannot be serialised.
@@ -269,7 +348,7 @@ impl DelegationStore {
             delegate_public_key,
             issued_at,
             expires_at,
-            scope: DelegationScope::RoutineOnly,
+            scope: DelegationScope::Full,
         };
         let delegation_bytes = serde_json::to_vec(&delegation).map_err(|e| e.to_string())?;
         let digest = mixtape_verify::delegation_challenge(&delegation_bytes);
@@ -295,6 +374,7 @@ impl DelegationStore {
                     secret_key,
                     issued_at,
                     expires_at,
+                    scope: delegation.scope,
                     session,
                     expires: instant_now + CEREMONY_TTL,
                 },
@@ -307,6 +387,62 @@ impl DelegationStore {
         let mut map = self.pending.lock().ok()?;
         let pending = map.remove(id)?;
         pending.usable_by(session).then_some(pending)
+    }
+
+    /// Finishes a ceremony started with [`start_ceremony`](Self::start_ceremony) for
+    /// `session`: checks the owner's passkey assertion over the challenge with
+    /// [`mixtape_verify::verify_delegation_at`] (the exact hub origin and relying party,
+    /// user present and verified, one of `keys`, the revocation epoch), then persists the
+    /// delegation (`0600`), clears any pause, and makes it the live one. A ceremony is used
+    /// once, whether or not it checks out. Answers [`Activated::StillPaused`] when it
+    /// checked out but the owner paused sync meanwhile and this isn't `resume`.
+    ///
+    /// # Errors
+    /// [`Finish::Expired`] for an unknown or expired ceremony, [`Finish::Refused`] when the
+    /// assertion doesn't check out, [`Finish::Failed`] when it can't be saved.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_ceremony(
+        &self,
+        id: &str,
+        session: &str,
+        credential: Signature,
+        origin: &str,
+        keys: &[mixtape_core::release::OwnerKey],
+        now: u64,
+        resume: bool,
+    ) -> Result<Activated, Finish> {
+        let pending = self.take_ceremony(id, session).ok_or(Finish::Expired)?;
+        let signed = SignedDelegation {
+            bytes: pending.delegation_bytes,
+            signature: credential,
+        };
+        if let Err(e) =
+            mixtape_verify::verify_delegation_at(&signed, origin, keys, now, self.revoked_before())
+        {
+            tracing::warn!("delegation signature refused: {e:?}");
+            return Err(Finish::Refused);
+        }
+        // A sign-in started before the owner paused sync elsewhere doesn't undo the pause.
+        if !resume && self.is_paused() {
+            return Ok(Activated::StillPaused);
+        }
+        self.unpause().map_err(Finish::Failed)?;
+        self.activate(ActiveDelegation {
+            delegation: signed,
+            secret_key: pending.secret_key,
+            issued_at: pending.issued_at,
+            expires_at: pending.expires_at,
+            scope: pending.scope,
+        })
+        .map_err(Finish::Failed)?;
+        if let Some(at) = pending.expires_at {
+            tracing::warn!("background sync turned on (expires at {at})");
+        } else {
+            tracing::warn!("background sync turned on (no expiry; ends with Pause)");
+        }
+        Ok(Activated::On {
+            expires_at: pending.expires_at,
+        })
     }
 
     /// Persists a verified delegation (`0600`) and activates it in memory.
@@ -362,13 +498,37 @@ impl DelegationStore {
         issued_at: u64,
         expires_at: Option<u64>,
     ) -> Result<(), String> {
+        let scope = serde_json::from_slice::<Delegation>(&delegation.bytes)
+            .map_err(|e| e.to_string())?
+            .scope;
         self.activate(ActiveDelegation {
             delegation,
             secret_key: Zeroizing::new(secret_key),
             issued_at,
             expires_at,
+            scope,
         })
     }
+}
+
+/// What a delegation ceremony that checked out turned on.
+#[derive(Debug)]
+pub(crate) enum Activated {
+    /// Background sync is on with the new delegation, ending at `expires_at` (`None`: never).
+    On { expires_at: Option<u64> },
+    /// The assertion checked out, but sync was paused meanwhile and stays paused.
+    StillPaused,
+}
+
+/// Why [`DelegationStore::finish_ceremony`] turned nothing on.
+#[derive(Debug)]
+pub(crate) enum Finish {
+    /// Unknown, expired or someone else's.
+    Expired,
+    /// The passkey assertion didn't check out.
+    Refused,
+    /// It checked out but couldn't be saved.
+    Failed(String),
 }
 
 fn remove_file_quiet(path: &Path) {
@@ -377,11 +537,11 @@ fn remove_file_quiet(path: &Path) {
     }
 }
 
-fn load_revoked_from_disk(path: &Path) -> Option<u64> {
-    let raw = std::fs::read(path).ok()?;
-    serde_json::from_slice::<StoredRevocation>(&raw)
+fn load_revoked_from_disk(path: &Path) -> StoredRevocation {
+    std::fs::read(path)
         .ok()
-        .map(|s| s.revoked_before)
+        .and_then(|raw| serde_json::from_slice::<StoredRevocation>(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn load_from_disk(path: &Path, now: u64, revoked_before: Option<u64>) -> Option<ActiveDelegation> {
@@ -415,6 +575,7 @@ fn load_from_disk(path: &Path, now: u64, revoked_before: Option<u64>) -> Option<
         secret_key: arr,
         issued_at: signed.issued_at,
         expires_at: signed.expires_at,
+        scope: signed.scope,
     })
 }
 
@@ -427,74 +588,124 @@ pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result
 
 // ---------------------------------------------------------------- What pages show
 
+/// Background sync's state, as the transport bar's key, Home and Settings show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncState {
+    /// On, and nothing is being sent.
+    Synced,
+    /// On, and a round is checking, signing or pushing.
+    Syncing,
+    /// On, but the last round couldn't send (a remote out of reach, an update that needs
+    /// the owner's own passkey): changes wait.
+    Held,
+    /// The owner paused it.
+    Paused,
+    /// Not turned on yet: one passkey check turns it on.
+    Off,
+}
+
+impl SyncState {
+    /// The word beside the LED.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Synced => "Synced",
+            Self::Syncing => "Syncing…",
+            Self::Held => "Not synced",
+            Self::Paused | Self::Off => "Paused",
+        }
+    }
+
+    /// The LED's class: emerald, pulsing amber, or muted amber.
+    #[must_use]
+    pub const fn led(self) -> &'static str {
+        match self {
+            Self::Synced => "live",
+            Self::Syncing => "syncing",
+            Self::Held | Self::Paused | Self::Off => "locked",
+        }
+    }
+
+    /// The key's `data-sync` value, for styles and tests.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::Syncing => "syncing",
+            Self::Held => "held",
+            Self::Paused => "paused",
+            Self::Off => "off",
+        }
+    }
+
+    /// The key's tooltip.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Synced => "Background sync is on: every change you save reaches your machines",
+            Self::Syncing => "Background sync is sending your latest changes",
+            Self::Held => "Background sync couldn't send the latest changes yet",
+            Self::Paused => "Background sync is paused",
+            Self::Off => "Background sync needs one passkey check",
+        }
+    }
+
+    /// Background sync signs on its own.
+    #[must_use]
+    pub const fn on(self) -> bool {
+        matches!(self, Self::Synced | Self::Syncing | Self::Held)
+    }
+
+    /// The state at `now`, from the store and the worker's last round. Cheap: no git.
+    pub(crate) fn of(w: &crate::edit::Writer, now: u64) -> Self {
+        if !w.delegation.is_active(now) {
+            return if w.delegation.is_paused() {
+                Self::Paused
+            } else {
+                Self::Off
+            };
+        }
+        let (running, last) = w.sync.activity();
+        if running {
+            Self::Syncing
+        } else if matches!(
+            last,
+            Some(AutoReleaseOutcome::Failed(_) | AutoReleaseOutcome::NeedsPasskey(_))
+        ) {
+            Self::Held
+        } else {
+            Self::Synced
+        }
+    }
+}
+
 /// Background sync as Home and Settings show it to a signed-in owner. Signed-out visitors
 /// never get one, so a page can't tell them whether the hub holds a live delegation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SyncView {
-    pub active: bool,
-    /// Active and without an expiry: it lasts until Lock now.
-    pub never: bool,
-    /// Unix time the delegation ends, for the page script's countdown (0 when it never does).
-    pub expires_at: u64,
-    /// "22h 15m" or "6d 23h", what is left of an active delegation.
-    pub left: String,
-    /// "09:40 UTC", "tomorrow 09:40 UTC" or "2026-12-11 09:40 UTC", when it ends.
-    pub until: String,
-    /// No update is signed with the owner's passkey yet, so nothing can sync on its own:
-    /// machines learn the owner's keys from that first tap.
-    pub first: bool,
-    /// The lifetime the next unlock asks for (the owner's setting).
-    pub lifetime: DelegationLifetime,
-    /// Paired machines whose mixtaped is too old to accept a never-expiring delegation
-    /// (`clients::older_machines`), by name.
-    pub older: Vec<String>,
+    pub state: SyncState,
+    /// Why the last background round couldn't send, in calm words (a remote out of
+    /// reach); never a request to tap a passkey.
+    pub problem: Option<String>,
+    /// What waits for the owner's own passkey: the trusted passkeys changed since the
+    /// last update. (New mixtaped builds are told apart, on Home's To review.)
+    pub needs_tap: Option<String>,
 }
 
-impl SyncView {
-    /// The setting's short name, for the Go live button's `data-delegation-ttl`.
-    pub(crate) fn ttl(&self) -> &'static str {
-        self.lifetime.key()
-    }
-
-    /// "for 24 hours", or "until you lock it", to end a sentence about going live.
-    pub(crate) fn for_how_long(&self) -> String {
-        match self.lifetime.ttl_secs() {
-            Some(_) => format!("for {}", self.lifetime.label()),
-            None => "until you lock it".to_owned(),
+/// The words for a round that couldn't send, as Home and Settings show them.
+fn calm(outcome: &AutoReleaseOutcome) -> Option<String> {
+    match outcome {
+        AutoReleaseOutcome::Failed(e) if e.contains("couldn't be pushed") => Some(
+            "Background sync couldn't reach Knowledge's remote, so your latest changes wait here. It tries again on its own."
+                .to_owned(),
+        ),
+        AutoReleaseOutcome::Failed(e) => Some(format!(
+            "Background sync couldn't send your latest changes yet: {e}"
+        )),
+        AutoReleaseOutcome::NeedsPasskey(reasons) if !reasons.iter().any(|r| r.contains("owner passkeys")) => {
+            Some(format!("Background sync is holding your latest changes: {}.", reasons.join("; ")))
         }
-    }
-
-    /// Whether the notice about older machines applies now: a never-expiring key is in use
-    /// or is what the next unlock asks for. (Settings also shows it while the picker is
-    /// on Never expire, before Save.)
-    pub(crate) fn warns_older(&self) -> bool {
-        !self.older.is_empty() && (self.never || self.lifetime == DelegationLifetime::Never)
-    }
-
-    /// "laptop runs an older mixtaped, …": which machines won't take a never-expiring key.
-    pub(crate) fn older_note(&self) -> String {
-        let names = match self.older.as_slice() {
-            [] => return String::new(),
-            [one] => one.clone(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-        };
-        let (runs, it) = if self.older.len() == 1 {
-            ("runs", "it")
-        } else {
-            ("run", "them")
-        };
-        format!(
-            "{names} {runs} an older mixtaped, which won't accept a never-expiring key: routine \
-             updates wait there for your passkey until mixtaped is updated on {it}."
-        )
-    }
-
-    /// The choices Settings offers, as `(key, label, chosen)`.
-    pub(crate) fn lifetimes(&self) -> Vec<(&'static str, &'static str, bool)> {
-        DelegationLifetime::ALL
-            .into_iter()
-            .map(|l| (l.key(), l.label(), l == self.lifetime))
-            .collect()
+        _ => None,
     }
 }
 
@@ -503,53 +714,36 @@ impl SyncView {
     /// signed in, or a hub without a passkey that can sign.
     pub(crate) fn of(s: &AppState, signed_in: bool) -> Option<Self> {
         let w = s.writer.as_ref()?;
-        if !signed_in || w.signer.owner_keys().is_empty() {
+        if !signed_in {
+            return None;
+        }
+        let keys = w.signer.owner_keys();
+        if keys.is_empty() {
             return None;
         }
         let now = crate::clients::now();
-        let status = w.delegation.status(now);
-        let first = !crate::distribute::has_owner_release(w);
-        let mut view = Self::at(status, first, now, w.settings().delegation_ttl);
-        view.older = crate::clients::older_machines(&w.clients.list());
-        Some(view)
+        let state = SyncState::of(w, now);
+        let (_, last) = w.sync.activity();
+        let problem = last.as_ref().filter(|_| state.on()).and_then(calm);
+        let keys_changed = w
+            .releases
+            .latest()
+            .and_then(|r| crate::distribute::decode_manifest(&r))
+            .is_some_and(|m| m.owner_keys != keys);
+        let needs_tap = keys_changed.then(|| {
+            "Your passkeys changed. Machines take a new passkey list only from an update your passkey signs.".to_owned()
+        });
+        Some(Self {
+            state,
+            problem,
+            needs_tap,
+        })
     }
 
-    fn at(status: DelegationStatus, first: bool, now: u64, lifetime: DelegationLifetime) -> Self {
-        let never = status.active && status.expires_at.is_none();
-        let expires_at = status.expires_at.filter(|_| status.active).unwrap_or(0);
-        Self {
-            active: never || (status.active && expires_at > now),
-            never,
-            expires_at,
-            left: time_left(expires_at.saturating_sub(now)),
-            until: until(expires_at, now),
-            first,
-            lifetime,
-            older: Vec::new(),
-        }
-    }
-}
-
-/// "6d 23h", "22h 15m", "40m" or "under a minute".
-pub(crate) fn time_left(secs: u64) -> String {
-    let (d, h, m) = (secs / 86_400, (secs % 86_400) / 3600, (secs % 3600) / 60);
-    match (d, h, m) {
-        (0, 0, 0) => "under a minute".to_owned(),
-        (0, 0, m) => format!("{m}m"),
-        // Under two days reads in hours, as a day's unlock always has.
-        (0 | 1, _, m) => format!("{}h {m}m", secs / 3600),
-        (d, h, _) => format!("{d}d {h}h"),
-    }
-}
-
-/// When `at` falls, in UTC: the time alone on the same UTC day as `now`, "tomorrow" on the
-/// next, and the date after that.
-fn until(at: u64, now: u64) -> String {
-    let clock = format!("{:02}:{:02} UTC", (at / 3600) % 24, (at / 60) % 60);
-    match (at / 86_400).saturating_sub(now / 86_400) {
-        0 => clock,
-        1 => format!("tomorrow {clock}"),
-        _ => crate::edit::when(at),
+    /// Settings and Home offer Send (one passkey tap over the update itself): while sync
+    /// is paused or off, or when the passkeys changed.
+    pub(crate) fn offers_send(&self) -> bool {
+        !self.state.on() || self.needs_tap.is_some()
     }
 }
 
@@ -557,7 +751,8 @@ fn until(at: u64, now: u64) -> String {
 
 #[derive(Default, Deserialize)]
 struct StartRequest {
-    /// One of the presets (`24h`, `1w`, `3m`, `1y`, `never`). Left out, the hub's setting.
+    /// One of the presets (`24h`, `1w`, `3m`, `1y`, `never`), for scripts. Left out, no
+    /// expiry: background sync lasts until Pause sync.
     #[serde(default)]
     ttl: Option<String>,
     /// An exact lifetime in seconds, for tests and scripts; at most a year.
@@ -566,10 +761,10 @@ struct StartRequest {
 }
 
 #[derive(Serialize)]
-struct AllowedKey {
-    id: String,
+pub(crate) struct AllowedKey {
+    pub id: String,
     #[serde(rename = "type")]
-    kind: &'static str,
+    pub kind: &'static str,
 }
 
 #[derive(Serialize)]
@@ -586,10 +781,20 @@ struct StartOptions {
     expires_at: Option<u64>,
 }
 
-/// `POST /delegation/start`: creates a fresh ephemeral Ed25519 keypair, builds the
-/// `Delegation` bytes (`RoutineOnly`, for the requested preset or the hub's setting; a
-/// preset named here also becomes the setting), stores the 5-minute pending ceremony, and
-/// returns WebAuthn `PublicKeyCredentialRequestOptions` with challenge
+/// The owner's keys as WebAuthn's `allowCredentials`.
+pub(crate) fn allowed(keys: Vec<mixtape_core::release::OwnerKey>) -> Vec<AllowedKey> {
+    keys.into_iter()
+        .map(|k| AllowedKey {
+            id: k.credential_id,
+            kind: "public-key",
+        })
+        .collect()
+}
+
+/// `POST /delegation/start` (Resume sync, or Turn on background sync): creates a fresh
+/// ephemeral Ed25519 keypair, builds the full-scope `Delegation` bytes (no expiry unless a
+/// script asks for one), stores the 5-minute pending ceremony, and returns WebAuthn
+/// `PublicKeyCredentialRequestOptions` with challenge
 /// `SHA-256(DELEGATION_CHALLENGE_DOMAIN || delegation.bytes)`.
 pub(crate) async fn start(Owner { w, session, body }: Owner<Bytes>) -> Result<Response, AppError> {
     let req: StartRequest = if body.is_empty() {
@@ -605,22 +810,12 @@ pub(crate) async fn start(Owner { w, session, body }: Owner<Bytes>) -> Result<Re
         ));
     }
     let ttl = match (req.ttl.as_deref(), req.ttl_secs) {
-        (Some(key), _) => {
-            let Some(lifetime) = DelegationLifetime::from_key(key) else {
-                return Err(AppError::Bad(
-                    "Choose 24 hours, 1 week, 3 months, 1 year or Never expire.".into(),
-                ));
-            };
-            let settings = w.settings();
-            if settings.delegation_ttl != lifetime {
-                w.save_settings(crate::edit::Settings {
-                    delegation_ttl: lifetime,
-                    ..settings
-                })
-                .map_err(AppError::Bad)?;
+        (Some(key), _) => match DelegationLifetime::from_key(key) {
+            Some(lifetime) => lifetime.ttl_secs(),
+            None => {
+                return Err(AppError::Bad("Choose 24h, 1w, 3m, 1y or never.".into()));
             }
-            lifetime.ttl_secs()
-        }
+        },
         (None, Some(secs)) => {
             if secs == 0 || secs > MAX_DELEGATION_TTL {
                 return Err(AppError::Bad(
@@ -629,24 +824,17 @@ pub(crate) async fn start(Owner { w, session, body }: Owner<Bytes>) -> Result<Re
             }
             Some(secs)
         }
-        (None, None) => w.settings().delegation_ttl.ttl_secs(),
+        (None, None) => DelegationLifetime::default().ttl_secs(),
     };
     let now = crate::clients::now();
     let (pending, digest, expires_at) = w
         .delegation
         .start_ceremony(w.origin(), session, now, ttl)
         .map_err(AppError::Bad)?;
-    let allow = keys
-        .into_iter()
-        .map(|k| AllowedKey {
-            id: k.credential_id,
-            kind: "public-key",
-        })
-        .collect();
     Ok(Json(StartOptions {
         challenge: mixtape_signer::b64url(&digest),
         rp_id: rp_id(&w),
-        allow,
+        allow: allowed(keys),
         user_verification: "required",
         timeout: 120_000,
         pending,
@@ -670,8 +858,9 @@ struct FinishResponse {
 }
 
 /// `POST /delegation/finish`: verifies the passkey assertion with
-/// [`mixtape_verify::verify_delegation`], persists the active delegation (`0600`), triggers
-/// [`crate::distribute::try_auto_release`], and returns `{ active, expires_at, released }`.
+/// [`mixtape_verify::verify_delegation_at`], clears any pause, persists the active
+/// delegation (`0600`), sends whatever is waiting
+/// ([`crate::distribute::try_auto_release`]), and returns `{ active, expires_at, released }`.
 pub(crate) async fn finish(
     State(s): State<AppState>,
     Owner {
@@ -680,95 +869,79 @@ pub(crate) async fn finish(
         body: Json(req),
     }: Owner<Json<FinishRequest>>,
 ) -> Result<Response, AppError> {
-    let Some(pending) = w.delegation.take_ceremony(&req.pending, &session) else {
-        return Ok(forbidden("That delegation request expired. Try again.\n"));
-    };
-    let signed = SignedDelegation {
-        bytes: pending.delegation_bytes,
-        signature: req.credential,
-    };
     let now = crate::clients::now();
     let keys = w.signer.owner_keys();
-    if let Err(e) = mixtape_verify::verify_delegation_at(
-        &signed,
+    let expires_at = match w.delegation.finish_ceremony(
+        &req.pending,
+        &session,
+        req.credential,
         w.origin(),
         &keys,
         now,
-        w.delegation.revoked_before(),
+        true,
     ) {
-        tracing::warn!("delegation signature refused: {e:?}");
-        return Ok(forbidden(
-            "That passkey signature didn't check out, so sync stays Locked.\n",
-        ));
-    }
-    w.delegation
-        .activate(ActiveDelegation {
-            delegation: signed,
-            secret_key: pending.secret_key,
-            issued_at: pending.issued_at,
-            expires_at: pending.expires_at,
-        })
-        .map_err(|e| {
+        Ok(Activated::On { expires_at }) => expires_at,
+        Ok(Activated::StillPaused) | Err(Finish::Expired) => {
+            return Ok(forbidden("That passkey request expired. Try again.\n"));
+        }
+        Err(Finish::Refused) => {
+            return Ok(forbidden(
+                "That passkey signature didn't check out, so sync stays paused.\n",
+            ));
+        }
+        Err(Finish::Failed(e)) => {
             tracing::error!("couldn't persist active delegation: {e}");
-            AppError::Internal
-        })?;
-    if let Some(at) = pending.expires_at {
-        tracing::warn!("routine background sync delegation unlocked (expires at {at})");
-    } else {
-        tracing::warn!("routine background sync delegation unlocked (no expiry; ends with Lock)");
-    }
+            return Err(AppError::Internal);
+        }
+    };
     let released = match crate::distribute::try_auto_release(&s).await {
         AutoReleaseOutcome::Released(n) => Some(n),
         _ => None,
     };
     Ok(Json(FinishResponse {
         active: true,
-        expires_at: pending.expires_at,
-        never_expires: pending.expires_at.is_none(),
+        expires_at,
+        never_expires: expires_at.is_none(),
         released,
     })
     .into_response())
 }
 
-/// `POST /delegation/revoke`: deletes `<state>/delegation.json` and zeroizes the ephemeral
-/// key in memory. Accepts CSRF via `X-Mixtape-CSRF` header or form `csrf` field; a form
-/// post returns to its local `next` (Settings by default).
+/// `POST /delegation/revoke` and `POST /settings/sync/pause`: Pause sync. Deletes
+/// `<state>/delegation.json`, zeroizes the ephemeral key in memory, advances the
+/// revocation epoch and remembers the pause. Accepts CSRF via `X-Mixtape-CSRF` header or
+/// form `csrf` field; a form post returns to its local `next` (Settings by default).
 pub(crate) async fn revoke(
     headers: HeaderMap,
     Owner { w, body, .. }: Owner<Bytes>,
 ) -> Result<Response, AppError> {
-    if let Err(e) = w.delegation.revoke() {
+    const NOT_SAVED: &str = "Background sync stopped, but the pause couldn't be saved to disk.";
+    if let Err(e) = w.delegation.pause() {
         tracing::error!("{e}");
         return Ok(if wants_json(&headers) {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "Background sync was locked in memory, but the revocation timestamp couldn't be saved to disk."
-                })),
+                Json(serde_json::json!({ "error": NOT_SAVED })),
             )
                 .into_response()
         } else {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Background sync was locked in memory, but the revocation timestamp couldn't be saved to disk.\n",
-            )
-                .into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("{NOT_SAVED}\n")).into_response()
         });
     }
-    tracing::warn!("timed background sync delegation revoked");
+    tracing::warn!("background sync paused");
     if wants_json(&headers) {
-        Ok(Json(DelegationStatus::default()).into_response())
+        Ok(Json(w.delegation.status(crate::clients::now())).into_response())
     } else {
-        // A Lock form names the page it sits on; anything else goes to Settings.
+        // A Pause form names the page it sits on; anything else goes to Settings.
         let next = form_urlencoded::parse(&body)
             .find(|(k, _)| k == "next")
-            .map_or_else(|| "/settings".to_owned(), |(_, v)| auth::safe_next(&v));
+            .map_or_else(|| "/settings#sync".to_owned(), |(_, v)| auth::safe_next(&v));
         Ok(Redirect::to(&next).into_response())
     }
 }
 
 /// `GET /delegation/status`: requires an authenticated passkey session and returns
-/// `{ active, expires_at, never_expires }` (never secret key material).
+/// `{ active, expires_at, never_expires, paused }` (never secret key material).
 pub(crate) async fn status(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -799,70 +972,48 @@ mod tests {
     use crate::distribute::tests::{LOGIN, ORIGIN, SendHub, assertion, call, git};
 
     #[test]
-    fn pages_say_how_long_background_sync_has_left() {
-        assert_eq!(time_left(0), "under a minute");
-        assert_eq!(time_left(59), "under a minute");
-        assert_eq!(time_left(40 * 60), "40m");
-        assert_eq!(time_left(22 * 3600 + 15 * 60 + 30), "22h 15m");
-        // 2026-12-03 09:00 UTC, unlocked until 10:30 the same day or 08:00 the next.
-        let now = 1_796_288_400;
-        assert_eq!(until(now + 5400, now), "10:30 UTC");
-        assert_eq!(until(now + 23 * 3600, now), "tomorrow 08:00 UTC");
-        // Longer lifetimes: days and a date.
-        assert_eq!(time_left(30 * 3600 + 60), "30h 1m");
-        assert_eq!(time_left(7 * 86_400 - 60), "6d 23h");
-        assert_eq!(time_left(365 * 86_400), "365d 0h");
-        assert_eq!(until(now + 7 * 86_400, now), "2026-12-10 09:00 UTC");
-        let day = DelegationLifetime::Day;
-        let on = DelegationStatus::active(Some(now + 3600));
-        let v = SyncView::at(on, false, now, day);
-        assert!(v.active && !v.never && v.left == "1h 0m" && v.expires_at == now + 3600);
-        let off = SyncView::at(DelegationStatus::default(), true, now, day);
-        assert!(!off.active && off.first && off.expires_at == 0);
-        assert_eq!(off.for_how_long(), "for 24 hours");
-
-        // Never expire: active with no countdown.
-        let never = SyncView::at(
-            DelegationStatus::active(None),
-            false,
-            now,
-            DelegationLifetime::Never,
-        );
-        assert!(never.active && never.never && never.expires_at == 0);
-        assert_eq!(never.for_how_long(), "until you lock it");
-        assert_eq!(never.ttl(), "never");
-        // Machines whose mixtaped won't take a never-expiring key are named, calmly.
-        assert!(!never.warns_older(), "no older machines, no notice");
-        let older = SyncView {
-            older: vec!["laptop".to_owned(), "pi".to_owned()],
-            ..never.clone()
-        };
-        assert!(older.warns_older());
+    fn the_sync_key_reads_synced_syncing_or_paused() {
+        let words: Vec<_> = [
+            SyncState::Synced,
+            SyncState::Syncing,
+            SyncState::Held,
+            SyncState::Paused,
+            SyncState::Off,
+        ]
+        .iter()
+        .map(|s| (s.word(), s.led(), s.key(), s.on()))
+        .collect();
         assert_eq!(
-            older.older_note(),
-            "laptop and pi run an older mixtaped, which won't accept a never-expiring key: \
-             routine updates wait there for your passkey until mixtaped is updated on them."
+            words,
+            vec![
+                ("Synced", "live", "synced", true),
+                ("Syncing…", "syncing", "syncing", true),
+                ("Not synced", "locked", "held", true),
+                ("Paused", "locked", "paused", false),
+                ("Paused", "locked", "off", false),
+            ]
         );
-        let bounded = SyncView {
-            older: vec!["laptop".to_owned()],
-            ..v.clone()
+        // Send is offered only while sync is off or a boundary waits for the owner.
+        let view = |state, needs_tap: Option<&str>| SyncView {
+            state,
+            problem: None,
+            needs_tap: needs_tap.map(str::to_owned),
         };
-        assert!(
-            !bounded.warns_older(),
-            "a key that expires works on every build"
-        );
-        let picked = SyncView {
-            lifetime: DelegationLifetime::Never,
-            ..bounded
-        };
-        assert!(picked.warns_older(), "the next unlock would never expire");
-        assert!(
-            picked
-                .older_note()
-                .starts_with("laptop runs an older mixtaped")
-        );
+        assert!(!view(SyncState::Synced, None).offers_send());
+        assert!(!view(SyncState::Held, None).offers_send());
+        assert!(view(SyncState::Paused, None).offers_send());
+        assert!(view(SyncState::Off, None).offers_send());
+        assert!(view(SyncState::Synced, Some("A new passkey")).offers_send());
+        // A push that failed reads calmly and never asks for a passkey.
+        let failed = calm(&AutoReleaseOutcome::Failed(
+            "Update 3 couldn't be pushed: timeout".into(),
+        ))
+        .unwrap();
+        assert!(failed.contains("tries again on its own"), "{failed}");
+        assert!(!failed.to_lowercase().contains("passkey"), "{failed}");
     }
 
+    /// Turns background sync on (Resume / Turn on), as the page script does.
     async fn unlock(hub: &SendHub) -> Value {
         unlock_with(hub, "{}").await
     }
@@ -881,8 +1032,46 @@ mod tests {
         serde_json::from_str(&body).unwrap()
     }
 
+    /// The delegation the hub holds, as stored, and its signed bytes.
+    fn on_disk(hub: &SendHub) -> (Delegation, Vec<u8>) {
+        let raw = std::fs::read(hub.writer().state_dir.join("delegation.json")).unwrap();
+        let stored: StoredDelegation = serde_json::from_slice(&raw).unwrap();
+        let bytes = stored.delegation.bytes.clone();
+        (serde_json::from_slice(&bytes).unwrap(), bytes)
+    }
+
+    /// Installs a delegation of `scope` signed by the owner's passkey, as one signed before
+    /// decision 0108 (routine-only) or a timed one would be.
+    fn install(hub: &SendHub, scope: DelegationScope, expires_at: Option<u64>) {
+        let now = crate::clients::now();
+        let seed = fresh_secret_seed().unwrap();
+        let signing = SigningKey::from_bytes(&seed);
+        let del = Delegation {
+            format: FORMAT,
+            hub: ORIGIN.to_owned(),
+            delegate_public_key: mixtape_verify::encode(signing.verifying_key().as_bytes()),
+            issued_at: now,
+            expires_at,
+            scope,
+        };
+        let bytes = serde_json::to_vec(&del).unwrap();
+        let digest = mixtape_verify::delegation_challenge(&bytes);
+        let finish: Value = serde_json::from_str(&assertion(&digest, "p")).unwrap();
+        let signature: Signature = serde_json::from_value(finish["credential"].clone()).unwrap();
+        hub.writer()
+            .delegation
+            .install_for_test(
+                SignedDelegation { bytes, signature },
+                *seed,
+                now,
+                expires_at,
+            )
+            .unwrap();
+        assert!(hub.writer().delegation.is_active(now));
+    }
+
     #[tokio::test]
-    async fn delegation_lifecycle_security_persistence_and_expiry() {
+    async fn delegation_lifecycle_security_persistence_and_pause() {
         let hub = SendHub::new();
 
         // Auth checks: unauthenticated, wrong CSRF, wrong origin are all refused.
@@ -913,20 +1102,24 @@ mod tests {
             "GET /delegation/status must require an authenticated passkey session"
         );
 
-        // Initially inactive (authenticated).
+        // Initially inactive and not paused (authenticated).
         let (st, body) = call(&hub.app, hub.get("/delegation/status")).await;
         assert_eq!(st, StatusCode::OK);
         let status_json: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(status_json["active"], false);
+        assert_eq!(status_json["paused"], false);
         assert!(status_json.get("secret_key").is_none());
 
-        // Start & finish with valid passkey assertion.
+        // One check turns it on with the full scope and no expiry.
         let done = unlock(&hub).await;
         assert_eq!(done["active"], true);
-        let expires_at = done["expires_at"].as_u64().unwrap();
-        assert!(expires_at > crate::clients::now());
-        // No prior owner release yet, so nothing auto-released on unlock.
-        assert!(done["released"].is_null());
+        assert!(done["expires_at"].is_null(), "{done}");
+        assert_eq!(done["never_expires"], true);
+        // No prior update and nothing new in Knowledge's empty repo: Update 1 carries it.
+        let (signed, bytes) = on_disk(&hub);
+        assert_eq!(signed.scope, DelegationScope::Full);
+        assert_eq!(signed.expires_at, None);
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""scope":"full""#));
 
         // Disk file exists with mode 0600.
         let file = hub.writer().state_dir.join("delegation.json");
@@ -943,14 +1136,20 @@ mod tests {
         let debug_str = format!("{:?}", hub.writer().delegation);
         assert!(!debug_str.contains(secret));
 
-        // Persists across restart while unexpired.
+        // Persists across restart, without expiry: years later it is still on.
+        let ten_years = crate::clients::now() + 10 * 365 * 86_400;
         let reopened = DelegationStore::open(&hub.writer().state_dir);
-        assert!(reopened.is_active(crate::clients::now()));
-        // Automatically clears & removes file when expired.
+        assert!(reopened.is_active(ten_years));
+        assert_eq!(reopened.scope(ten_years), Some(DelegationScope::Full));
+
+        // A timed delegation a script asks for still ends, and its file goes.
+        let timed = unlock_with(&hub, r#"{"ttl":"24h"}"#).await;
+        let expires_at = timed["expires_at"].as_u64().unwrap();
+        let reopened = DelegationStore::open(&hub.writer().state_dir);
         assert!(!reopened.is_active(expires_at));
         assert!(!file.exists(), "expired delegation file should be deleted");
 
-        // Re-unlock and test POST /delegation/revoke (JSON).
+        // Pause sync (JSON) ends it, remembers the pause and records the epoch.
         let _ = unlock(&hub).await;
         assert!(file.exists());
         let revoke_req = Request::post("/delegation/revoke")
@@ -966,21 +1165,31 @@ mod tests {
             .unwrap();
         let (st, body) = call(&hub.app, revoke_req).await;
         assert_eq!(st, StatusCode::OK, "{body}");
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["active"],
-            false
-        );
-        assert!(!file.exists(), "revoked delegation file should be deleted");
+        let paused: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(paused["active"], false);
+        assert_eq!(paused["paused"], true);
+        assert!(!file.exists(), "paused delegation file should be deleted");
         assert!(!hub.writer().delegation.is_active(crate::clients::now()));
 
-        // M4: Revocation persists a monotonic `revoked_before` cutoff across restarts.
+        // M4: the pause and a monotonic `revoked_before` cutoff persist across restarts.
         let cutoff = hub
             .writer()
             .delegation
             .revoked_before()
-            .expect("revoke must record revoked_before");
-        let reopened_after_revoke = DelegationStore::open(&hub.writer().state_dir);
-        assert_eq!(reopened_after_revoke.revoked_before(), Some(cutoff));
+            .expect("pause must record revoked_before");
+        let reopened_after_pause = DelegationStore::open(&hub.writer().state_dir);
+        assert_eq!(reopened_after_pause.revoked_before(), Some(cutoff));
+        assert!(reopened_after_pause.is_paused());
+        assert!(!reopened_after_pause.wants_activation(crate::clients::now()));
+
+        // Resume is one tap: it clears the pause and turns sync on again.
+        let resumed = unlock(&hub).await;
+        assert_eq!(resumed["active"], true);
+        assert!(!hub.writer().delegation.is_paused());
+        let reopened = DelegationStore::open(&hub.writer().state_dir);
+        assert!(!reopened.is_paused() && reopened.is_active(crate::clients::now()));
+        let (signed, _) = on_disk(&hub);
+        assert!(signed.issued_at >= cutoff, "the new key isn't revoked");
     }
 
     async fn seed_owner_v1(hub: &SendHub) {
@@ -1002,9 +1211,48 @@ mod tests {
         assert_eq!(hub.writer().releases.numbers(), vec![1]);
     }
 
-    /// Home and Settings show background sync only to the signed-in owner: Home once the
-    /// first update is signed, Settings always (with the first tap explained before then).
-    /// Lock now goes back to the page it was pressed on.
+    /// Update 1 needs no owner-signed update before it: the one check signs it.
+    #[tokio::test]
+    async fn turning_sync_on_signs_update_one_under_the_full_scope() {
+        let hub = SendHub::new();
+        std::fs::write(hub.knowledge.join("AGENTS.md"), "# First rules\n").unwrap();
+        git(&hub.knowledge, &["add", "-A"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "first"]);
+        let done = unlock(&hub).await;
+        assert_eq!(done["released"], 1, "{done}");
+        let r1 = hub.writer().releases.get(1).unwrap();
+        assert!(r1.delegated.is_some() && r1.signature.is_none());
+        let keys = hub.writer().signer.owner_keys();
+        let verified = mixtape_verify::verify_release_at(
+            &r1,
+            ORIGIN,
+            &keys,
+            None,
+            crate::clients::now() + 365 * 86_400,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            verified.trust_level(),
+            mixtape_core::release::TrustLevel::Delegated {
+                expires_at: None,
+                scope: DelegationScope::Full
+            }
+        );
+        assert_eq!(verified.manifest().owner_keys, keys);
+        assert!(
+            verified.manifest().client_builds.is_empty(),
+            "Update 1 names no builds: a new build waits for the owner"
+        );
+        assert!(
+            crate::distribute::builds_waiting(&hub.state)
+                .await
+                .is_some()
+        );
+    }
+
+    /// Home and Settings show background sync only to the signed-in owner: the sync key,
+    /// Pause and Resume. Pause goes back to the page it was pressed on.
     #[tokio::test]
     async fn home_and_settings_show_background_sync_to_the_owner_only() {
         let hub = SendHub::new();
@@ -1016,79 +1264,103 @@ mod tests {
                 .unwrap()
         };
 
-        // Before the first signed update: Home stays quiet, Settings explains the first tap.
-        let (_, home) = page("/").await;
-        assert!(!home.contains("data-sync"), "{home}");
-        let (_, settings) = page("/settings").await;
-        assert!(
-            settings.contains("Send your first update with a passkey tap"),
-            "{settings}"
-        );
-        assert!(!settings.contains("data-delegation-unlock"), "{settings}");
-
         seed_owner_v1(&hub).await;
         let (_, home) = page("/").await;
-        assert!(home.contains(r#"data-sync="locked""#), "{home}");
+        assert!(home.contains(r#"data-sync="off""#), "{home}");
         assert!(home.contains("data-delegation-unlock"), "{home}");
-        assert!(home.contains(r#"data-live="locked""#), "{home}");
         let (_, settings) = page("/settings").await;
-        assert!(settings.contains(">Go live</button>"), "{settings}");
-        assert!(settings.contains("for 24 hours"), "{settings}");
+        assert!(settings.contains(r#"id="sync""#), "{settings}");
+        assert!(
+            settings.contains("Turn on background sync</button>"),
+            "{settings}"
+        );
         assert!(
             settings.contains("Auto-update tracked skills"),
             "{settings}"
         );
+        for gone in [
+            "Send on save",
+            "Go live",
+            "Lock now",
+            "sync-lifetime",
+            "data-delegation-ttl",
+        ] {
+            assert!(!settings.contains(gone), "{gone}: {settings}");
+            assert!(!home.contains(gone), "{gone}: {home}");
+        }
 
-        let done = unlock(&hub).await;
-        let expires = done["expires_at"].as_u64().unwrap();
+        let _ = unlock(&hub).await;
+        crate::distribute::settle(&hub.state).await;
         let (_, home) = page("/").await;
-        assert!(home.contains(r#"data-sync="live""#), "{home}");
-        assert!(home.contains(r#"data-live="live""#), "{home}");
+        assert!(home.contains(r#"data-sync="synced""#), "{home}");
+        assert!(home.contains(">Synced<"), "{home}");
         assert!(
-            home.contains(&format!(r#"data-expires-at="{expires}""#)),
-            "{home}"
+            !home.contains("data-sync-notice"),
+            "nothing to review: {home}"
+        );
+        assert!(
+            !home.contains("data-action=\"send\""),
+            "no Send row: {home}"
         );
         let (_, settings) = page("/settings").await;
-        assert!(settings.contains("Live until"), "{settings}");
+        assert!(settings.contains("Syncing automatically"), "{settings}");
+        assert!(settings.contains(">Pause sync</button>"), "{settings}");
+        assert!(
+            !settings.contains("data-send-update"),
+            "no Send while sync is on: {settings}"
+        );
 
         // L5: a visitor who isn't signed in learns nothing about it.
         let (st, anon) = call(&hub.app, signed_out()).await;
         assert_eq!(st, StatusCode::OK);
         assert!(!anon.contains("data-sync"), "{anon}");
-        assert!(!anon.contains("data-live"), "{anon}");
-        assert!(!anon.contains("data-expires-at"), "{anon}");
+        assert!(!anon.contains("live-pill"), "{anon}");
 
-        // Lock from Home returns to Home; an off-site next falls back to the hub's root.
-        let form = |next: &str| {
-            Request::post("/delegation/revoke")
-                .header("tailscale-user-login", LOGIN)
-                .header(header::ORIGIN, ORIGIN)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(
-                    header::COOKIE,
-                    format!("{}={}", crate::auth::COOKIE, hub.cookie),
-                )
-                .body(Body::from(format!("csrf={}&next={next}", hub.csrf)))
-                .unwrap()
+        // Pause from Home returns to Home; an off-site next falls back to the hub's root.
+        let pause = |next: &str| {
+            form(
+                &hub,
+                "/settings/sync/pause",
+                format!("csrf={}&next={next}", hub.csrf),
+            )
         };
-        let res = hub.app.clone().oneshot(form("%2F")).await.unwrap();
+        let res = hub.app.clone().oneshot(pause("%2F")).await.unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         assert_eq!(res.headers()[header::LOCATION], "/");
         assert!(!hub.writer().delegation.is_active(crate::clients::now()));
+        assert!(hub.writer().delegation.is_paused());
         let (_, home) = page("/").await;
-        assert!(home.contains(r#"data-sync="locked""#), "{home}");
+        assert!(home.contains(r#"data-sync="paused""#), "{home}");
+        assert!(home.contains(r#"data-sync-notice="paused""#), "{home}");
+        assert!(home.contains(">Resume</button>"), "{home}");
+        let (_, settings) = page("/settings").await;
+        assert!(settings.contains(">Resume sync</button>"), "{settings}");
+        assert!(
+            settings.contains("data-send-update"),
+            "paused: an owner-signed Send stays: {settings}"
+        );
         let res = hub
             .app
             .clone()
-            .oneshot(form("https%3A%2F%2Fevil.test%2F"))
+            .oneshot(pause("https%3A%2F%2Fevil.test%2F"))
             .await
             .unwrap();
         assert_eq!(res.headers()[header::LOCATION], "/");
+
+        // Pause needs the session's CSRF token.
+        let res = hub
+            .app
+            .clone()
+            .oneshot(form(&hub, "/settings/sync/pause", "csrf=nope".into()))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
     }
 
-    /// A machine that missed an owner-signed update (or was paired since) refuses the
-    /// delegated one after it, so Send signs the same content again with the passkey
-    /// instead of answering that the machines already have everything.
+    /// A machine that missed an owner-signed update (or was paired since) may refuse the
+    /// delegated one after it, so Send (offered while sync is paused) signs the same
+    /// content again with the passkey instead of answering that the machines already have
+    /// everything.
     #[tokio::test]
     async fn send_after_a_delegated_update_signs_it_again_with_the_passkey() {
         let hub = SendHub::new();
@@ -1120,12 +1392,19 @@ mod tests {
         assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3]);
     }
 
+    /// A signed-in JSON save, as the page script posts it.
+    fn json_form(hub: &SendHub, path: &str, body: String) -> Request<Body> {
+        let mut req = form(hub, path, body);
+        req.headers_mut()
+            .insert(header::ACCEPT, "application/json".parse().unwrap());
+        req
+    }
+
     #[tokio::test]
-    async fn delegation_auto_releases_routine_ui_saves() {
+    async fn every_page_save_syncs_with_no_tap() {
         let hub = SendHub::new();
         seed_owner_v1(&hub).await;
-
-        // Commit a routine hub UI change BEFORE unlocking: unlocking should auto-release it as Update 2!
+        // A change saved before sync was on goes out with the check that turns it on.
         std::fs::write(hub.knowledge.join("AGENTS.md"), "# Updated before unlock\n").unwrap();
         git(&hub.knowledge, &["add", "AGENTS.md"]);
         git(
@@ -1137,97 +1416,34 @@ mod tests {
                 "routine pre-unlock\n\nMixtape-Change: hub",
             ],
         );
-
         let unlocked = unlock(&hub).await;
         assert_eq!(unlocked["active"], true);
         assert_eq!(unlocked["released"], 2);
-        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
         assert!(hub.writer().releases.get(2).unwrap().delegated.is_some());
 
-        // Routine UI save via edit.rs (`POST /instructions/global/AGENTS.md/edit`):
-        // should auto-release as Update 3 and return { send: false, sent: true, update: 3 }!
+        // An instructions edit: sent at once, the page never asks for a tap.
         let base = mixtape_fs::edit::content_hash("# Updated before unlock\n");
-        let form = form_urlencoded::Serializer::new(String::new())
+        let body = form_urlencoded::Serializer::new(String::new())
             .append_pair("csrf", &hub.csrf)
             .append_pair("base", &base)
             .append_pair("text", "# Updated via UI edit\n")
             .finish();
-        let edit_req = Request::post("/instructions/global/AGENTS.md/edit")
-            .header("tailscale-user-login", LOGIN)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::ACCEPT, "application/json")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(
-                header::COOKIE,
-                format!("{}={}", crate::auth::COOKIE, hub.cookie),
-            )
-            .body(Body::from(form))
-            .unwrap();
-        let (st, body) = call(&hub.app, edit_req).await;
+        let (st, body) = call(
+            &hub.app,
+            json_form(&hub, "/instructions/global/AGENTS.md/edit", body),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{body}");
         let saved: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            saved["send"], false,
-            "browser should skip WebAuthn prompt: {saved}"
-        );
+        assert_eq!(saved["send"], false, "{saved}");
+        assert_eq!(saved["needs_passkey"], false, "{saved}");
         assert_eq!(saved["sent"], true, "{saved}");
         assert_eq!(saved["update"], 3, "{saved}");
-        assert!(
-            saved["next"].as_str().unwrap().contains("sent=1"),
-            "{saved}"
-        );
-        // The update is pushed and stored after the answer.
+        assert_eq!(saved["message"], "Syncing to your machines", "{saved}");
         crate::distribute::settle(&hub.state).await;
         assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3]);
 
-        // Routine UI save via change.rs (`POST /skills/private/notes/agents`):
-        // should auto-release as Update 4!
-        let place_form = form_urlencoded::Serializer::new(String::new())
-            .append_pair("csrf", &hub.csrf)
-            .append_pair("agent", "claude-code")
-            .append_pair("on", "0")
-            .finish();
-        let place_req = Request::post("/skills/private/notes/agents")
-            .header("tailscale-user-login", LOGIN)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::ACCEPT, "application/json")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(
-                header::COOKIE,
-                format!("{}={}", crate::auth::COOKIE, hub.cookie),
-            )
-            .body(Body::from(place_form))
-            .unwrap();
-        let (st, body) = call(&hub.app, place_req).await;
-        assert_eq!(st, StatusCode::OK, "{body}");
-        let placed: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(placed["send"], false, "{placed}");
-        assert_eq!(placed["sent"], true, "{placed}");
-        assert_eq!(placed["update"], 4, "{placed}");
-        crate::distribute::settle(&hub.state).await;
-        assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3, 4]);
-    }
-
-    /// One agent's switch for a Global skill, as the page script posts it.
-    async fn switch(hub: &SendHub, skill: &str, agent: &str, on: bool) -> (StatusCode, Value) {
-        let body = form_urlencoded::Serializer::new(String::new())
-            .append_pair("csrf", &hub.csrf)
-            .append_pair("agent", agent)
-            .append_pair("on", if on { "1" } else { "0" })
-            .finish();
-        let mut req = form(hub, &format!("/skills/private/{skill}/agents"), body);
-        req.headers_mut()
-            .insert(header::ACCEPT, "application/json".parse().unwrap());
-        let (st, body) = call(&hub.app, req).await;
-        (st, serde_json::from_str(&body).unwrap_or(Value::Null))
-    }
-
-    /// With background sync unlocked, a clean skill already sent turns off and back on for
-    /// an agent with no tap; one carrying a script stays waiting for the passkey.
-    #[tokio::test]
-    async fn live_sync_turns_a_clean_skill_back_on_but_not_one_with_a_script() {
-        let hub = SendHub::new();
-        seed_owner_v1(&hub).await;
+        // A skill with a script, turned on for an agent: it syncs too.
         let tooling = hub.knowledge.join("skills/tooling");
         std::fs::create_dir_all(&tooling).unwrap();
         std::fs::write(
@@ -1249,67 +1465,49 @@ mod tests {
         .unwrap();
         git(&hub.knowledge, &["add", "-A"]);
         git(&hub.knowledge, &["commit", "-q", "-m", "tooling"]);
-        hub.send_all().await;
-        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
-        unlock(&hub).await;
+        let body = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf", &hub.csrf)
+            .append_pair("agent", "claude-code")
+            .append_pair("on", "1")
+            .finish();
+        let (st, body) = call(
+            &hub.app,
+            json_form(&hub, "/skills/private/tooling/agents", body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let done: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(done["needs_passkey"], false, "{done}");
+        assert_eq!(done["sent"], true, "{done}");
+        crate::distribute::settle(&hub.state).await;
+        let latest = hub.latest_manifest();
+        assert_eq!(latest.number, 4);
+        assert!(hub.writer().releases.get(4).unwrap().delegated.is_some());
 
-        // Off, then back on: each is sent at once, and the page needn't ask for a tap.
-        for (on, update) in [(false, 3), (true, 4)] {
-            let (st, done) = switch(&hub, "notes", "claude-code", on).await;
-            assert_eq!(st, StatusCode::OK, "{done}");
-            assert_eq!(done["ok"], true, "{done}");
-            assert_eq!(done["sent"], true, "{done}");
-            assert_eq!(done["needs_passkey"], false, "{done}");
-            assert_eq!(done["send"], false, "{done}");
-            assert_eq!(done["update"], update, "{done}");
-            assert_eq!(done["message"], "Synced to your machines", "{done}");
-            // Pushed and stored after the answer.
-            crate::distribute::settle(&hub.state).await;
-            assert!(
-                hub.writer()
-                    .releases
-                    .get(update)
-                    .unwrap()
-                    .delegated
-                    .is_some()
-            );
-        }
-
-        // A skill with a script is saved, but sending it waits for the owner's passkey.
-        let (st, done) = switch(&hub, "tooling", "claude-code", true).await;
-        assert_eq!(st, StatusCode::OK, "{done}");
-        assert_eq!(done["ok"], true, "{done}");
-        assert_eq!(done["sent"], false, "{done}");
-        assert_eq!(done["needs_passkey"], true, "{done}");
-        assert_eq!(
-            done["message"], "Saved · tap your passkey to send",
-            "{done}"
-        );
-        assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3, 4]);
-
-        // Settings switches answer the page script in JSON too, without a page.
+        // Settings answer the page script in JSON, with no tap; an old field is ignored.
         let body = form_urlencoded::Serializer::new(String::new())
             .append_pair("csrf", &hub.csrf)
             .append_pair("send_on_save", "1")
             .finish();
-        let mut req = form(&hub, "/settings", body);
-        req.headers_mut()
-            .insert(header::ACCEPT, "application/json".parse().unwrap());
-        let (st, body) = call(&hub.app, req).await;
+        let (st, body) = call(&hub.app, json_form(&hub, "/settings", body)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         let saved: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(saved["ok"], true, "{saved}");
         assert_eq!(saved["needs_passkey"], false, "{saved}");
-        let body = form_urlencoded::Serializer::new(String::new())
-            .append_pair("csrf", &hub.csrf)
-            .append_pair("ttl", "forever")
-            .finish();
-        let mut req = form(&hub, "/settings/sync-lifetime", body);
-        req.headers_mut()
-            .insert(header::ACCEPT, "application/json".parse().unwrap());
-        let (st, body) = call(&hub.app, req).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("\"error\""), "{body}");
+        // The lifetime picker is gone.
+        let (st, _) = call(
+            &hub.app,
+            json_form(
+                &hub,
+                "/settings/sync-lifetime",
+                format!("csrf={}&ttl=1w", hub.csrf),
+            ),
+        )
+        .await;
+        assert!(
+            st == StatusCode::NOT_FOUND || st == StatusCode::METHOD_NOT_ALLOWED,
+            "{st}"
+        );
     }
 
     async fn mint_mcp_tokens(hub: &SendHub) -> (String, String) {
@@ -1350,16 +1548,8 @@ mod tests {
         serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 
-    #[tokio::test]
-    async fn h4_core_mcp_writes_never_auto_release_even_with_active_delegation() {
-        let hub = SendHub::new();
-        seed_owner_v1(&hub).await;
-        let _ = unlock(&hub).await;
-        let (_client_token, gw_token) = mint_mcp_tokens(&hub).await;
-
-        // H4: upsert_skill, upsert_instruction, upsert_memory, and upsert_hook via
-        // `/gateway/mixtape` must NEVER auto-release, even while delegation is active.
-        for (tool, args) in [
+    fn mcp_writes() -> Vec<(&'static str, Value)> {
+        vec![
             (
                 "upsert_skill",
                 json!({
@@ -1370,10 +1560,7 @@ mod tests {
             ),
             (
                 "upsert_instruction",
-                json!({
-                    "scope": "global",
-                    "content": "# MCP edited instructions\n"
-                }),
+                json!({ "scope": "global", "content": "# MCP edited instructions\n" }),
             ),
             (
                 "upsert_memory",
@@ -1391,27 +1578,113 @@ mod tests {
                     "script_content": "#!/bin/sh\nexit 0\n"
                 }),
             ),
-        ] {
+        ]
+    }
+
+    /// An agent's writes through `/gateway/mixtape` (hooks with scripts included) sync on
+    /// their own under background sync, and its answer says so.
+    #[tokio::test]
+    async fn core_mcp_writes_sync_in_the_background() {
+        let hub = SendHub::new();
+        seed_owner_v1(&hub).await;
+        let _ = unlock(&hub).await;
+        let (_client_token, gw_token) = mint_mcp_tokens(&hub).await;
+        for (tool, args) in mcp_writes() {
+            let before = hub.writer().releases.numbers().len();
             let inner = call_mcp_tool(&hub, &gw_token, tool, args).await;
             assert_eq!(inner["committed"], true, "{tool}: {inner}");
-            assert_eq!(
-                inner["sent_to_machines"], false,
-                "{tool} must never auto-release: {inner}"
-            );
+            assert_eq!(inner["syncing"], true, "{tool}: {inner}");
             assert!(
-                inner.get("update").is_none() || inner["update"].is_null(),
-                "{tool} must not create an update: {inner}"
+                !inner["next_step"].as_str().unwrap().contains("passkey"),
+                "{tool}: {inner}"
             );
+            crate::distribute::settle(&hub.state).await;
+            assert_eq!(
+                hub.writer().releases.numbers().len(),
+                before + 1,
+                "{tool} syncs as its own update"
+            );
+            assert!(hub.writer().releases.latest().unwrap().delegated.is_some());
         }
+        let latest = hub.latest_manifest();
+        let k = latest
+            .source(&mixtape_core::release::SourceId::Knowledge)
+            .unwrap();
+        let tree = git(&hub.knowledge, &["rev-parse", "HEAD^{tree}"]);
         assert_eq!(
-            hub.writer().releases.numbers(),
-            vec![1],
-            "no MCP write may ever create a release without an owner passkey tap"
+            k.tree.as_str(),
+            tree,
+            "every agent commit is in the latest update"
         );
     }
 
-    /// A new mixtaped build is never routine: background sync carries the builds the last
-    /// update named forward and never takes new ones from `dist`, which wait for a tap.
+    /// Paused, an agent's write waits, and its answer says how it gets out.
+    #[tokio::test]
+    async fn a_paused_hub_holds_agent_writes_until_resume() {
+        let hub = SendHub::new();
+        seed_owner_v1(&hub).await;
+        let _ = unlock(&hub).await;
+        hub.writer().delegation.pause().unwrap();
+        let (_client_token, gw_token) = mint_mcp_tokens(&hub).await;
+        let (tool, args) = mcp_writes().remove(2);
+        let inner = call_mcp_tool(&hub, &gw_token, tool, args).await;
+        assert_eq!(inner["committed"], true, "{inner}");
+        assert_eq!(inner["syncing"], false, "{inner}");
+        assert!(
+            inner["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("resumes sync"),
+            "{inner}"
+        );
+        crate::distribute::settle(&hub.state).await;
+        assert_eq!(hub.writer().releases.numbers(), vec![1]);
+        // Resume sends it.
+        assert_eq!(unlock(&hub).await["released"], 2);
+    }
+
+    /// A new or edited MCP server, committed from a terminal with no trailer, syncs and
+    /// goes live on the hub's gateway with no tap.
+    #[tokio::test]
+    async fn outside_commits_and_mcp_servers_sync_and_reload_the_gateway() {
+        let hub = SendHub::new();
+        seed_owner_v1(&hub).await;
+        hub.state.load_gateway().await;
+        let gw = hub.state.gateway.clone().unwrap();
+        assert!(gw.servers().is_empty(), "a local server runs on machines");
+        let _ = unlock(&hub).await;
+
+        std::fs::write(
+            hub.knowledge.join("mcp.toml"),
+            "version = 1\n[servers.docs]\nkind = \"local\"\ncommand = \"docs-mcp\"\ndescription = \"Docs\"\n\
+             [servers.search]\nkind = \"remote\"\nurl = \"https://127.0.0.1:9/mcp\"\nkey = \"search\"\ntools = [\"search\"]\n",
+        )
+        .unwrap();
+        git(&hub.knowledge, &["add", "mcp.toml"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "add search"]);
+        let outcome = crate::distribute::try_auto_release(&hub.state).await;
+        assert_eq!(outcome, AutoReleaseOutcome::Released(2), "{outcome:?}");
+        assert!(hub.writer().releases.get(2).unwrap().delegated.is_some());
+        assert!(
+            gw.servers().contains_key("search"),
+            "live on the gateway at once: {:?}",
+            gw.servers().keys().collect::<Vec<_>>()
+        );
+        let w = Arc::clone(hub.state.writer.as_ref().unwrap());
+        let k = hub.knowledge.clone();
+        let (servers, problems) =
+            tokio::task::spawn_blocking(move || crate::gateway::signed_servers(&w, &k))
+                .await
+                .unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(
+            servers.iter().any(|sv| sv.name.as_str() == "search"),
+            "{servers:?}"
+        );
+    }
+
+    /// A new mixtaped build is never sent by background sync: the builds the last update
+    /// named are carried forward, and new ones from `dist` wait for a tap.
     #[tokio::test]
     async fn background_sync_never_sends_a_new_mixtaped_build() {
         let hub = SendHub::new();
@@ -1442,6 +1715,11 @@ mod tests {
         );
         let note = crate::distribute::builds_waiting(&hub.state).await.unwrap();
         assert!(note.contains("linux-x86_64, macos-aarch64"), "{note}");
+        let (_, settings) = call(&hub.app, hub.get("/settings")).await;
+        assert!(
+            settings.contains("data-send-update"),
+            "a new build is a boundary: {settings}"
+        );
 
         // The next passkey-signed update names them.
         hub.send_all().await;
@@ -1455,6 +1733,119 @@ mod tests {
         );
     }
 
+    /// A new passkey list is a boundary: background sync holds, Home and Settings offer the
+    /// owner's own Send, and after it background sync carries on.
+    #[tokio::test]
+    async fn a_changed_passkey_list_waits_for_the_owners_tap() {
+        let hub = SendHub::new();
+        seed_owner_v1(&hub).await;
+        // A second passkey is enrolled (the hub restarts with it).
+        crate::distribute::tests::write_keys(
+            &hub.home.join("state"),
+            &[
+                ("Laptop", 7, crate::distribute::tests::CRED_ID),
+                ("Phone", 8, &[9, 9, 9, 9]),
+            ],
+        );
+        let hub = hub.reopen();
+        let _ = unlock(&hub).await;
+        std::fs::write(hub.knowledge.join("AGENTS.md"), "# After key change\n").unwrap();
+        git(&hub.knowledge, &["add", "AGENTS.md"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "edit"]);
+        let outcome = crate::distribute::try_auto_release(&hub.state).await;
+        assert!(
+            matches!(&outcome, AutoReleaseOutcome::NeedsPasskey(r) if r.iter().any(|r| r.contains("owner passkeys"))),
+            "{outcome:?}"
+        );
+        assert_eq!(hub.writer().releases.numbers(), vec![1]);
+        let (_, home) = call(&hub.app, hub.get("/")).await;
+        assert!(home.contains(r#"data-sync-notice="needs-tap""#), "{home}");
+        assert!(home.contains("Your passkeys changed"), "{home}");
+        let (_, settings) = call(&hub.app, hub.get("/settings")).await;
+        assert!(settings.contains("data-send-update"), "{settings}");
+
+        // The owner's Send carries the new list; then sync carries on with no tap.
+        hub.send_all().await;
+        assert_eq!(hub.latest_manifest().owner_keys.len(), 2);
+        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Then routine\n").unwrap();
+        git(&hub.knowledge, &["add", "AGENTS.md"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "edit"]);
+        let outcome = crate::distribute::try_auto_release(&hub.state).await;
+        assert_eq!(outcome, AutoReleaseOutcome::Released(3), "{outcome:?}");
+        let (_, home) = call(&hub.app, hub.get("/")).await;
+        assert!(!home.contains("data-sync-notice"), "{home}");
+    }
+
+    /// Delegations signed before decision 0108 keep their routine-only scope: an agent's
+    /// write or an outside commit can't ride along, and a script waits for a tap.
+    #[tokio::test]
+    async fn a_routine_only_delegation_stays_strict() {
+        let hub = SendHub::new();
+        seed_owner_v1(&hub).await;
+        install(&hub, DelegationScope::RoutineOnly, None);
+        let (_client_token, gw_token) = mint_mcp_tokens(&hub).await;
+        let inner = call_mcp_tool(
+            &hub,
+            &gw_token,
+            "upsert_memory",
+            json!({
+                "name": "ride-along",
+                "content": "---\nname: ride-along\ndescription: From agent\n---\nAgent note.\n",
+            }),
+        )
+        .await;
+        assert_eq!(inner["committed"], true);
+        let outcome = crate::distribute::try_auto_release(&hub.state).await;
+        assert!(
+            matches!(outcome, AutoReleaseOutcome::NeedsPasskey(_)),
+            "an agent commit can't ride along: {outcome:?}"
+        );
+        assert_eq!(hub.writer().releases.numbers(), vec![1]);
+
+        // After an owner tap, an outside commit can't ride along either.
+        hub.send_all().await;
+        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Outside commit\n").unwrap();
+        git(&hub.knowledge, &["add", "AGENTS.md"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "manual git edit"]);
+        let outcome = crate::distribute::try_auto_release(&hub.state).await;
+        assert!(
+            matches!(outcome, AutoReleaseOutcome::NeedsPasskey(_)),
+            "outside git commit must not ride along: {outcome:?}"
+        );
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
+
+        // A hub save is still routine.
+        hub.send_all().await;
+        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Hub save\n").unwrap();
+        git(&hub.knowledge, &["add", "AGENTS.md"]);
+        git(
+            &hub.knowledge,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "Edit AGENTS.md\n\nMixtape-Change: hub",
+            ],
+        );
+        let outcome = crate::distribute::try_auto_release(&hub.state).await;
+        assert_eq!(outcome, AutoReleaseOutcome::Released(4), "{outcome:?}");
+        // With no owner-signed update yet, it signs nothing (no Update 1).
+        let fresh = SendHub::new();
+        install(&fresh, DelegationScope::RoutineOnly, None);
+        std::fs::write(fresh.knowledge.join("AGENTS.md"), "# First\n").unwrap();
+        git(&fresh.knowledge, &["add", "AGENTS.md"]);
+        git(
+            &fresh.knowledge,
+            &["commit", "-q", "-m", "first\n\nMixtape-Change: hub"],
+        );
+        let outcome = crate::distribute::try_auto_release(&fresh.state).await;
+        assert!(
+            !matches!(outcome, AutoReleaseOutcome::Released(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(fresh.writer().releases.numbers(), Vec::<u64>::new());
+    }
+
     /// Background sync takes its time after the git lock: a delegation that expires while
     /// a round waits for the lock can't sign, and nothing is stored.
     #[tokio::test]
@@ -1462,30 +1853,7 @@ mod tests {
         let hub = SendHub::new();
         seed_owner_v1(&hub).await;
         let now = crate::clients::now();
-        let seed = fresh_secret_seed().unwrap();
-        let signing = SigningKey::from_bytes(&seed);
-        let del = Delegation {
-            format: FORMAT,
-            hub: ORIGIN.to_owned(),
-            delegate_public_key: mixtape_verify::encode(signing.verifying_key().as_bytes()),
-            issued_at: now,
-            expires_at: Some(now + 1),
-            scope: DelegationScope::RoutineOnly,
-        };
-        let bytes = serde_json::to_vec(&del).unwrap();
-        let digest = mixtape_verify::delegation_challenge(&bytes);
-        let finish: Value = serde_json::from_str(&assertion(&digest, "p")).unwrap();
-        let signature: Signature = serde_json::from_value(finish["credential"].clone()).unwrap();
-        hub.writer()
-            .delegation
-            .install_for_test(
-                SignedDelegation { bytes, signature },
-                *seed,
-                now,
-                Some(now + 1),
-            )
-            .unwrap();
-        assert!(hub.writer().delegation.is_active(now));
+        install(&hub, DelegationScope::RoutineOnly, Some(now + 1));
         std::fs::write(hub.knowledge.join("AGENTS.md"), "# Routine\n").unwrap();
         git(&hub.knowledge, &["add", "AGENTS.md"]);
         git(
@@ -1503,7 +1871,6 @@ mod tests {
         held.join().unwrap();
         assert_eq!(hub.writer().releases.numbers(), vec![1]);
     }
-
     #[tokio::test]
     async fn m5_hub_serves_tree_for_already_stored_expired_delegated_release() {
         let hub = SendHub::new();
@@ -1617,89 +1984,6 @@ mod tests {
         assert_eq!(m2.delegations_not_before, Some(expected_cutoff));
     }
 
-    #[tokio::test]
-    async fn h4_mcp_and_outside_commits_cannot_ride_along_on_ui_save_or_unlock() {
-        // Case A & B: MCP write before unlock, then unlock + subsequent hub UI save.
-        let hub = SendHub::new();
-        seed_owner_v1(&hub).await;
-        let (_client_token, gw_token) = mint_mcp_tokens(&hub).await;
-
-        let inner = call_mcp_tool(
-            &hub,
-            &gw_token,
-            "upsert_memory",
-            serde_json::json!({
-                "name": "ride-along",
-                "content": "---\nname: ride-along\ndescription: From agent\n---\nAgent note.\n",
-            }),
-        )
-        .await;
-        assert_eq!(inner["committed"], true);
-        assert_eq!(hub.writer().releases.numbers(), vec![1]);
-
-        // Unlocking delegation while an MCP commit is pending MUST NOT auto-release it.
-        let finish_body = unlock(&hub).await;
-        assert!(
-            finish_body["released"].is_null(),
-            "unlock must not auto-release pending MCP commit: {finish_body}"
-        );
-        assert_eq!(hub.writer().releases.numbers(), vec![1]);
-
-        // A later routine hub UI commit MUST NOT carry the pending MCP commit along.
-        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Routine UI edit\n").unwrap();
-        git(&hub.knowledge, &["add", "AGENTS.md"]);
-        git(
-            &hub.knowledge,
-            &[
-                "commit",
-                "-q",
-                "-m",
-                "Edit AGENTS.md\n\nMixtape-Change: hub",
-            ],
-        );
-        let outcome = crate::distribute::try_auto_release(&hub.state).await;
-        assert!(
-            matches!(
-                outcome,
-                crate::distribute::AutoReleaseOutcome::NeedsPasskey(_)
-            ),
-            "UI save must not carry pending MCP commit: {outcome:?}"
-        );
-        assert_eq!(hub.writer().releases.numbers(), vec![1]);
-
-        // Case C: After an owner tap clears the queue, an outside git commit (no trailer)
-        // also cannot ride along on a later hub UI commit.
-        hub.send_all().await;
-        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
-        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Outside commit\n").unwrap();
-        git(&hub.knowledge, &["add", "AGENTS.md"]);
-        git(&hub.knowledge, &["commit", "-q", "-m", "manual git edit"]);
-        std::fs::write(
-            hub.knowledge.join("AGENTS.md"),
-            "# Hub edit after outside\n",
-        )
-        .unwrap();
-        git(&hub.knowledge, &["add", "AGENTS.md"]);
-        git(
-            &hub.knowledge,
-            &[
-                "commit",
-                "-q",
-                "-m",
-                "Edit AGENTS.md\n\nMixtape-Change: hub",
-            ],
-        );
-        let outcome = crate::distribute::try_auto_release(&hub.state).await;
-        assert!(
-            matches!(
-                outcome,
-                crate::distribute::AutoReleaseOutcome::NeedsPasskey(_)
-            ),
-            "outside git commit must not ride along: {outcome:?}"
-        );
-        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
-    }
-
     /// A signed-in form post, as a browser sends one.
     fn form(hub: &SendHub, path: &str, body: String) -> Request<Body> {
         Request::post(path)
@@ -1714,311 +1998,17 @@ mod tests {
             .unwrap()
     }
 
-    /// The owner picks how long one tap keeps background sync unlocked. The choice is
-    /// kept, offered only as the five presets, and signed into the delegation.
-    #[tokio::test]
-    async fn the_chosen_key_lifetime_is_kept_and_signed_into_the_delegation() {
-        let hub = SendHub::new();
-        seed_owner_v1(&hub).await;
-        let page = |path: &str| call(&hub.app, hub.get(path));
-        let form = |path: &str, body: String| form(&hub, path, body);
-
-        // The default is a day.
-        assert_eq!(
-            hub.writer().settings().delegation_ttl,
-            DelegationLifetime::Day
-        );
-        let (_, settings) = page("/settings").await;
-        assert!(
-            settings.contains(r#"<option value="24h" selected>24 hours</option>"#),
-            "{settings}"
-        );
-        assert!(
-            settings.contains(r#"data-delegation-ttl="24h""#),
-            "{settings}"
-        );
-
-        // Only the presets are accepted, and only with the session's CSRF token.
-        let (st, _) = call(
-            &hub.app,
-            form(
-                "/settings/sync-lifetime",
-                format!("csrf={}&ttl=2y", hub.csrf),
-            ),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-        let (st, _) = call(
-            &hub.app,
-            form("/settings/sync-lifetime", "csrf=nope&ttl=1w".into()),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-        assert_eq!(
-            hub.writer().settings().delegation_ttl,
-            DelegationLifetime::Day
-        );
-
-        let res = hub
-            .app
-            .clone()
-            .oneshot(form(
-                "/settings/sync-lifetime",
-                format!("csrf={}&ttl=1w", hub.csrf),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            hub.writer().settings().delegation_ttl,
-            DelegationLifetime::Week
-        );
-        let (_, settings) = page("/settings").await;
-        assert!(settings.contains("for 1 week"), "{settings}");
-        assert!(
-            settings.contains(r#"<option value="1w" selected>1 week</option>"#),
-            "{settings}"
-        );
-        let (_, home) = page("/").await;
-        assert!(home.contains(">Go live</button>"), "{home}");
-        assert!(home.contains("on their own for 1 week"), "{home}");
-
-        // Saving the other settings keeps it; it is persisted across restarts.
-        let (st, _) = call(
-            &hub.app,
-            form("/settings", format!("csrf={}&send_on_save=1", hub.csrf)),
-        )
-        .await;
-        assert_eq!(st, StatusCode::SEE_OTHER);
-        assert_eq!(
-            hub.writer().settings().delegation_ttl,
-            DelegationLifetime::Week
-        );
-        let saved: Value = serde_json::from_slice(
-            &std::fs::read(hub.writer().state_dir.join("settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(saved["delegation_ttl"], "1w");
-
-        // Unlocking with the default asks for the saved week, signed into the delegation.
-        let done = unlock(&hub).await;
-        let now = crate::clients::now();
-        let week_end = done["expires_at"].as_u64().unwrap();
-        assert!(
-            (now + 7 * 86_400 - 5..=now + 7 * 86_400 + 5).contains(&week_end),
-            "{done}"
-        );
-        assert_eq!(done["never_expires"], false);
-        assert!(hub.writer().delegation.revoke().is_ok());
-
-        // A preset other than the five is refused at unlock too.
-        let (st, _) = call(
-            &hub.app,
-            hub.post("/delegation/start", r#"{"ttl":"2y"}"#, true),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-    }
-
-    /// A paired machine whose mixtaped is too old for a never-expiring key is named, in a
-    /// calm note: on Settings while Never expire is picked (held hidden for the picker
-    /// otherwise), on Home when the key in use or the next unlock never expires, and no
-    /// longer once that machine runs a current mixtaped.
-    #[tokio::test]
-    async fn machines_too_old_for_a_never_expiring_key_are_named_calmly() {
-        let hub = SendHub::new();
-        seed_owner_v1(&hub).await;
-        let page = |path: &str| call(&hub.app, hub.get(path));
-        let clients = &hub.writer().clients;
-        let laptop = clients.pair("laptop", "me", None).unwrap();
-        let mut ua = HeaderMap::new();
-        ua.insert(header::USER_AGENT, "mixtaped/0.0.9".parse().unwrap());
-        clients
-            .record(&laptop.id, None, &crate::clients::Build::of(&ua))
-            .unwrap();
-        let note = "laptop runs an older mixtaped, which won";
-
-        // A key that expires works on every build: held hidden for the picker, not on Home.
-        let (_, settings) = page("/settings").await;
-        assert!(
-            settings.contains("data-older-clients hidden>laptop runs an older mixtaped"),
-            "{settings}"
-        );
-        let (_, home) = page("/").await;
-        assert!(!home.contains("data-older-clients"), "{home}");
-
-        // Never expire saved: shown on both, before any unlock.
-        let (st, _) = call(
-            &hub.app,
-            form(
-                &hub,
-                "/settings/sync-lifetime",
-                format!("csrf={}&ttl=never", hub.csrf),
-            ),
-        )
-        .await;
-        assert_eq!(st, StatusCode::SEE_OTHER);
-        let (_, settings) = page("/settings").await;
-        assert!(
-            settings.contains("data-older-clients>laptop runs an older mixtaped"),
-            "{settings}"
-        );
-        let (_, home) = page("/").await;
-        assert!(home.contains(note), "{home}");
-
-        // Unlocked with no expiry: shown whatever the picker says, and never in red.
-        let done = unlock_with(&hub, r#"{"ttl":"never"}"#).await;
-        assert_eq!(done["never_expires"], true, "{done}");
-        let (_, settings) = page("/settings").await;
-        assert!(
-            settings.contains("data-older-clients data-always>"),
-            "{settings}"
-        );
-        let tag = settings
-            .split("data-older-clients")
-            .next()
-            .unwrap()
-            .rsplit('<')
-            .next()
-            .unwrap();
-        assert!(!tag.contains("warn"), "never red: {tag}");
-        let (_, home) = page("/").await;
-        assert!(home.contains(note), "{home}");
-
-        // Updated there: it says so, and the note goes.
-        ua.insert(
-            mixtape_core::distribution::PROTOCOL_HEADER,
-            mixtape_core::distribution::PROTOCOL_VERSION.into(),
-        );
-        ua.insert(header::USER_AGENT, "mixtaped/0.1.0".parse().unwrap());
-        clients
-            .record(&laptop.id, None, &crate::clients::Build::of(&ua))
-            .unwrap();
-        for path in ["/", "/settings"] {
-            let (_, body) = page(path).await;
-            assert!(!body.contains("data-older-clients"), "{path}: {body}");
-        }
-    }
-
-    /// "Never expire" stays unlocked until Lock now, and machines verify its updates at any
-    /// later time until the revocation epoch Lock now records reaches them.
-    #[tokio::test]
-    async fn never_expire_lasts_until_lock_now_and_lock_now_revokes_it_on_machines() {
-        let hub = SendHub::new();
-        seed_owner_v1(&hub).await;
-        let page = |path: &str| call(&hub.app, hub.get(path));
-        let form = |path: &str, body: String| form(&hub, path, body);
-
-        // Never expire: picked at unlock, it becomes the setting and leaves no expiry in the
-        // signed bytes.
-        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Routine forever\n").unwrap();
-        git(&hub.knowledge, &["add", "AGENTS.md"]);
-        git(
-            &hub.knowledge,
-            &["commit", "-q", "-m", "routine\n\nMixtape-Change: hub"],
-        );
-        let done = unlock_with(&hub, r#"{"ttl":"never"}"#).await;
-        assert_eq!(done["never_expires"], true, "{done}");
-        assert!(done["expires_at"].is_null(), "{done}");
-        assert_eq!(
-            hub.writer().settings().delegation_ttl,
-            DelegationLifetime::Never
-        );
-        let released = done["released"]
-            .as_u64()
-            .expect("the routine edit goes out at once");
-
-        let ten_years = crate::clients::now() + 10 * 365 * 86_400;
-        assert!(hub.writer().delegation.is_active(ten_years));
-        let reopened = DelegationStore::open(&hub.writer().state_dir);
-        assert!(
-            reopened.is_active(ten_years),
-            "survives a restart, without expiry"
-        );
-        let (_, status) = page("/delegation/status").await;
-        let status: Value = serde_json::from_str(&status).unwrap();
-        assert_eq!(status["active"], true);
-        assert_eq!(status["never_expires"], true);
-        assert!(status.get("expires_at").is_none(), "{status}");
-
-        // The delegated update verifies on a machine years later, as Delegated with no expiry.
-        let rel = hub.writer().releases.get(released).unwrap();
-        let del = rel.delegated.as_ref().unwrap();
-        let signed: Delegation = serde_json::from_slice(&del.delegation.bytes).unwrap();
-        assert_eq!(signed.expires_at, None);
-        assert!(!String::from_utf8_lossy(&del.delegation.bytes).contains("expires_at"));
-        let keys = hub.writer().signer.owner_keys();
-        let verified = mixtape_verify::verify_release_at(
-            &rel,
-            ORIGIN,
-            &keys,
-            Some(released - 1),
-            ten_years,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            verified.trust_level(),
-            mixtape_core::release::TrustLevel::Delegated { expires_at: None }
-        );
-
-        // Pages say so, with no countdown.
-        let (_, home) = page("/").await;
-        assert!(home.contains(r#"data-sync="live""#), "{home}");
-        assert!(home.contains("no expiry"), "{home}");
-        assert!(!home.contains("data-expires-at"), "{home}");
-        let (_, settings) = page("/settings").await;
-        assert!(settings.contains("no expiry"), "{settings}");
-        assert!(settings.contains(">Lock</button>"), "{settings}");
-        assert!(!settings.contains("data-expires-at"), "{settings}");
-
-        // Lock ends it, and the cutoff it records revokes it on the machines.
-        let res = hub
-            .app
-            .clone()
-            .oneshot(form(
-                "/delegation/revoke",
-                format!("csrf={}&next=%2F", hub.csrf),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::SEE_OTHER);
-        assert!(!hub.writer().delegation.is_active(crate::clients::now()));
-        assert!(!hub.writer().state_dir.join("delegation.json").exists());
-        let cutoff = hub.writer().delegation.revoked_before().unwrap();
-        assert!(cutoff > signed.issued_at);
-        assert_eq!(
-            mixtape_verify::verify_release_at(
-                &rel,
-                ORIGIN,
-                &keys,
-                Some(released - 1),
-                ten_years,
-                Some(cutoff),
-            )
-            .unwrap_err(),
-            mixtape_verify::ReleaseRefused::Signature(
-                mixtape_verify::VerifyError::DelegationRevoked
-            )
-        );
-        let (_, home) = page("/").await;
-        assert!(home.contains(">Go live</button>"), "{home}");
-        assert!(home.contains("until you lock it"), "{home}");
-    }
-
-    /// Settings written before the lifetime existed read as a day; an unknown value too,
-    /// without losing the other settings.
+    /// Settings written before decision 0108 keep their other choices; Send on save and
+    /// the lifetime they held are gone.
     #[test]
-    fn older_settings_files_read_as_a_day() {
-        let old: crate::edit::Settings =
-            serde_json::from_str(r#"{"push_after_save":true,"send_on_save":false}"#).unwrap();
-        assert_eq!(old.delegation_ttl, DelegationLifetime::Day);
-        assert!(old.push_after_save && !old.send_on_save);
-        let odd: crate::edit::Settings = serde_json::from_str(
-            r#"{"push_after_save":true,"send_on_save":true,"delegation_ttl":"forever"}"#,
+    fn older_settings_files_keep_their_other_choices() {
+        let old: crate::edit::Settings = serde_json::from_str(
+            r#"{"push_after_save":true,"send_on_save":false,"delegation_ttl":"1w"}"#,
         )
         .unwrap();
-        assert_eq!(odd.delegation_ttl, DelegationLifetime::Day);
-        assert!(odd.push_after_save);
+        assert!(old.push_after_save);
+        let saved = serde_json::to_string(&old).unwrap();
+        assert!(!saved.contains("send_on_save"), "{saved}");
+        assert!(!saved.contains("delegation_ttl"), "{saved}");
     }
 }

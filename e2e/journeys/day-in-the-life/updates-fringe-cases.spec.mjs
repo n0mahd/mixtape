@@ -158,14 +158,14 @@ test("Update all: unticked and unsafe rows are skipped, every row after them sti
 
   const tapped = await taps(auth);
   await press(owner, owner.getByRole("button", { name: "Update selected" }), /\/skills\/updates\?/);
-  expect(await taps(auth), "one tap sends the batch").toBe(tapped + 1);
+  expect(await taps(auth), "background sync sends the batch with no tap").toBe(tapped);
   await shot(owner, "update all applied");
 
   const commits = git(world, world.knowledge, "log", "--format=%s", `${before}..HEAD`).split("\n");
   expect(commits).toHaveLength(1);
   const files = git(world, world.knowledge, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean).sort();
   expect(files).toEqual(["skills/layout/SKILL.md", "skills/notes/SKILL.md", "skills/tone/SKILL.md"]);
-  expect(remoteHead(world, "Knowledge"), "sent").toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
+  await expect.poll(() => remoteHead(world, "Knowledge"), { message: "sent", timeout: 15_000 }).toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
   expect(atHead(world, world.knowledge, "skills/tone/SKILL.md")).toContain("Write plainly and briefly.");
   expect(atHead(world, world.knowledge, "skills/notes/SKILL.md")).toContain("Take short notes.");
   expect(atHead(world, world.knowledge, "skills/layout/SKILL.md"), "both edits kept").toContain("ONE (mine)");

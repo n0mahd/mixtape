@@ -58,10 +58,9 @@ pub const USAGE: &str = "\
                                                   prompt, never from an argument
   mixtaped proposals list [--json] | approve <id> | decline <id>
   mixtaped settings show [--json]
-  mixtaped settings set [--send-on-save true|false] [--push-after-save true|false]
-                        [--auto-update true|false] [--live-duration 24h|1w|3m|1y|never]
-  mixtaped sync status [--json] | lock             Live sync's state; lock it now (unlocking
-                                                  needs your passkey on the hub)";
+  mixtaped settings set [--push-after-save true|false] [--auto-update true|false]
+  mixtaped sync status [--json] | pause            Background sync's state; pause it now
+                                                  (resuming needs your passkey on the hub)";
 
 /// Flags that take a value.
 const VALUE_FLAGS: &[&str] = &[
@@ -70,10 +69,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--name",
     "--agent",
     "--projects",
-    "--send-on-save",
     "--push-after-save",
     "--auto-update",
-    "--live-duration",
     "--scope",
 ];
 
@@ -242,8 +239,9 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         ("settings", "show" | "") => settings_show(io, &a),
         ("settings", "set") => settings_set(io, &a),
         ("sync", "status" | "") => sync_status(io, &a),
-        ("sync", "lock") => {
-            let v = io.call("POST", "/api/admin/sync/lock", None)?;
+        // `lock` is pause's name before decision 0108.
+        ("sync", "pause" | "lock") => {
+            let v = io.call("POST", "/api/admin/sync/pause", None)?;
             done(io, &a, &v, text(&v, "message"))
         }
         _ => Err(format!(
@@ -884,26 +882,18 @@ fn print_settings(io: &mut dyn Io, a: &Args, v: &Value) -> Result<ExitCode, Stri
             "off"
         }
     };
-    io.say(&format!("Send on save: {}", yes("send_on_save")));
     io.say(&format!("Push after save: {}", yes("push_after_save")));
     io.say(&format!(
         "Auto-update all skills: {}",
         yes("auto_update_all")
     ));
-    io.say(&format!("Live sync lasts: {}", text(v, "delegation_ttl")));
     Ok(ExitCode::SUCCESS)
 }
 
 fn settings_set(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    a.only(&[
-        "--send-on-save",
-        "--push-after-save",
-        "--auto-update",
-        "--live-duration",
-    ])?;
+    a.only(&["--push-after-save", "--auto-update"])?;
     let mut patch = serde_json::Map::new();
     for (flag, key) in [
-        ("--send-on-save", "send_on_save"),
         ("--push-after-save", "push_after_save"),
         ("--auto-update", "auto_update_all"),
     ] {
@@ -911,11 +901,8 @@ fn settings_set(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             patch.insert(key.to_owned(), json!(on_off(v, flag)?));
         }
     }
-    if let Some(d) = a.value("--live-duration") {
-        patch.insert("delegation_ttl".to_owned(), json!(d));
-    }
     if patch.is_empty() {
-        return Err("say what to change, such as --send-on-save false".to_owned());
+        return Err("say what to change, such as --auto-update false".to_owned());
     }
     let v = io.call("PATCH", "/api/admin/settings", Some(&Value::Object(patch)))?;
     print_settings(io, a, &v)
@@ -927,10 +914,12 @@ fn sync_status(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         return print_json(io, &v);
     }
     let live = v["live"].as_bool() == Some(true);
-    io.say(&if !live {
-        "Live sync: locked".to_owned()
+    io.say(&if !live && v["paused"].as_bool() == Some(true) {
+        "Background sync: paused".to_owned()
+    } else if !live {
+        "Background sync: off".to_owned()
     } else if v["never_expires"].as_bool() == Some(true) {
-        "Live sync: on, until you lock it".to_owned()
+        "Background sync: on".to_owned()
     } else {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -938,7 +927,7 @@ fn sync_status(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         let left = v["expires_at"]
             .as_u64()
             .map_or(0, |at| at.saturating_sub(now) / 3600);
-        format!("Live sync: on, about {left} hours left")
+        format!("Background sync: on, about {left} hours left")
     });
     match v["latest_update"].as_u64() {
         Some(n) => io.say(&format!("Latest update: {n}")),
@@ -1139,18 +1128,26 @@ mod tests {
             ),
             (
                 "settings",
-                vec!["set", "--send-on-save", "false", "--live-duration", "1w"],
+                vec!["set", "--push-after-save", "true", "--auto-update", "false"],
                 vec![],
                 "PATCH",
                 "/api/admin/settings",
-                Some(json!({ "send_on_save": false, "delegation_ttl": "1w" })),
+                Some(json!({ "push_after_save": true, "auto_update_all": false })),
+            ),
+            (
+                "sync",
+                vec!["pause"],
+                vec![],
+                "POST",
+                "/api/admin/sync/pause",
+                None,
             ),
             (
                 "sync",
                 vec!["lock"],
                 vec![],
                 "POST",
-                "/api/admin/sync/lock",
+                "/api/admin/sync/pause",
                 None,
             ),
         ];

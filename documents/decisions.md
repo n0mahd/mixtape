@@ -3104,3 +3104,80 @@ D-Bus stack. This decision removes all of that without changing what any page sh
 - Tests: the `core_mcp::write` and `core_mcp::schema` tests, `crates/mixtape-web/tests/core_mcp.rs`,
   the `edit::tests` saves, `mixtape-fs`'s `atomic` and `change` tests, `warm::tests` and
   `self_update::tests` in mixtaped.
+
+## 0108 · 2026-12-05 · Seamless background sync after one passkey verification
+- **Context.** Background sync (decisions 0081 and later) was a timed, routine-only
+  delegation the owner had to "Go live" for, pick a duration for and re-unlock when it ran
+  out, and anything outside routine scope (a hook, an MCP server, a script, a flagged file,
+  a project, an agent's or an outside commit) still queued for a passkey tap on a "N
+  changes · Send" row. The owner asked for sync that works like a phone's cloud sync: check
+  the passkey once, and from then on every change goes through in the background, with no
+  per-change verification, queue or batch Send.
+- **Decision.**
+  - Core: `DelegationScope::Full` (serialised `"full"`) beside `RoutineOnly`, and
+    `DelegationLifetime::default()` is `Never`. `TrustLevel::Delegated` carries the scope.
+  - Machines: `mixtape-verify` accepts both scopes with the same assertion checks; a full
+    delegation may sign a machine's first update (`DelegatedFirstRelease` stays for
+    routine-only). `mixtape-client::scope` lets a full delegation change everything except
+    the trusted `owner_keys` and the `client_builds` (a first update may name none, or the
+    ones the machine trusts); tree hashes, tree limits, read-only copies and the
+    revocation epoch apply to every update as before. Routine-only keeps every strict check.
+    A delegated update now also moves `last_projects`, `last_sources` and
+    `delegations_not_before` forward.
+  - Hub: the sign-in tap signs the delegation. While sync isn't on and isn't paused,
+    `/auth/signin/start` hands out a fresh full, never-expiring delegation's challenge as
+    the WebAuthn challenge; `/auth/signin/finish` checks it with `verify_delegation_at`,
+    signs the browser in, stores `delegation.json` (`0600`) and sends what waits. After
+    the first passkey is enrolled the page runs that tap at once, so first run is one
+    enrolment and one check. **Pause sync** (`/settings/sync/pause`, `/delegation/revoke`,
+    `/api/admin/sync/pause`) drops the key, advances `revoked_before` and remembers
+    `paused` in `delegation-revoked.json`, so signing in elsewhere doesn't resume it;
+    **Resume sync** is one tap on a fresh full delegation.
+  - Worker: under the full scope there is no owner-update prerequisite and nothing is held
+    for hooks, MCP servers, scripts, flagged files, projects, sources, CLI, `/gateway/mixtape`
+    or outside commits. `client_builds` are carried forward; the round stops for the
+    owner only when the passkey list changed or a new build waits. A stored update reloads
+    the MCP gateway, and `gateway::signed_servers` takes `mcp.toml` from a latest update a
+    full delegation signed once that delegation checks out against the hub's passkeys. A
+    watcher (`worker::watch`, every 2 s) nudges a round when the store repos' refs move,
+    deduped by fingerprint, and retries a failed push on a doubling pause (30 s to 15 min).
+    Its fingerprint (`read_cache::commit_fingerprint`) reads only `HEAD`, its reflog,
+    `packed-refs` and `refs/heads`, never the index or the remote-tracking refs, and has no
+    racy-window guard: the hub's own status reads rewrite the index, so a fingerprint that
+    waits for it to settle never settles while a page is open, and the sync's own push
+    moves `refs/remotes`, which would ask for a round after every round. It notes the refs before the start-up round, so a commit landing between
+    the two still counts as a move.
+    Flagged or edited GitHub auto-updates still wait in To review.
+  - UI: the transport bar's pill is a sync key (Synced, emerald; Syncing…, breathing
+    amber; Paused, muted amber) leading to Settings' **Background sync** (`#sync`), with
+    Pause and Resume / Turn on. Get started has three steps. The sync sheet, Home's
+    "N changes · Send" row, Send on save, Send now, the Live duration picker and the
+    Go live / Lock wording are gone; Settings offers an owner-signed **Send update** only
+    while sync is paused or off, or a passkey list or build waits. A failed push shows a
+    calm "Not synced yet" row that never asks for a passkey. The CLI drops
+    `--send-on-save` and `--live-duration` and gains `mixtaped sync pause` (`lock` kept as
+    its old name). Re-verification stays only on account and security boundaries: a new
+    browser's sign-in, adding or removing a passkey, CLI tokens, keystore export.
+- **Consequences.**
+  - Trade-off, accepted by the owner: while sync is on, whatever commits to the store repos
+    reaches every machine without the owner looking at it, hooks and scripts included, and
+    an MCP server it adds runs on the hub's gateway at once. A prompt-injected agent with
+    MCP write access can get code run on the owner's machines. What still bounds it: the
+    passkey list and mixtaped builds stay owner-signed; Pause ends it everywhere; every
+    update is listed in Settings → Updates; flagged GitHub updates wait; hub-run servers
+    stay walled off. A key compromise of the hub is now worth more than before.
+  - Debt: pairing doesn't record `last_client_builds`, so on a hub whose updates name
+    builds a newly paired machine refuses background updates until the next owner-signed
+    Send. A machine on a mixtaped from before 0108 reads `"scope":"full"` as unknown and
+    refuses delegated updates until it is upgraded or the owner sends one. `for_machine`
+    still bootstraps a machine from the latest owner-signed update when one exists.
+    `DelegationScopeExceeded` is now unused. The template attribute `data-send-on-save`
+    keeps its old name.
+- Tests: `crates/mixtape-client/tests/full_delegation.rs`; `mixtape-verify`'s
+  `a_full_delegation_signs_the_first_update_but_never_a_key_change`; in `mixtape-web`,
+  `delegation::tests` (lifecycle and pause, Update 1, every page save, agent writes,
+  outside commits with the gateway reload, builds and passkey-list boundaries, legacy
+  routine-only strictness), `edit::tests::one_sign_in_tap_turns_background_sync_on_for_good`,
+  `worker::tests::the_watcher_asks_on_new_commits_and_backs_off_after_a_failed_push` and
+  `admin_api::tests::a_cli_token_syncs_saves_in_the_background_but_never_resumes_it`; the
+  Playwright journeys under `e2e/journeys/distribute/background-sync.spec.mjs`.

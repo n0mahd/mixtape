@@ -1,18 +1,15 @@
-MIXTAPE
-Skills, instructions, memory, hooks and MCP servers, kept once and carried to every agent.
-Get started2 of 4
-Add your passkeyAdded
+Mixtape
+Get started2 of 3
+Add your passkeyAdded · syncing in the background
 Import what's here5 skills, 3 notes and 1 hook in Mixtape
 3
 Add a machineEach one takes every update you send
 Add
-4
-Send your first updateOne passkey tap signs it
-Send
 5Skills3 global, 2 in projects
 2Instructionsfiles
 3Memorynotes in Mixtape
 1Hooks0 outside Mixtape
 0MCP servers0 local, 0 through the hub
-§To review1
+§To review2
 1 project skillTidy up
+A new mixtaped build for linux-x86_64 is ready. It goes out with your next passkey-signed update.Send

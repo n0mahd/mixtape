@@ -17,12 +17,12 @@ const MIN = 60;
 const HOUR = 60 * MIN;
 
 /** Saving Settings: a session-authenticated state-changing POST (303 /settings?flash=saved when accepted, 403 when expired). */
-const saveSettings = (world, { cookie, csrf }, sendOnSave = "1") =>
+const saveSettings = (world, { cookie, csrf }, pushAfterSave = "1") =>
   request(world, {
     method: "POST",
     path: "/settings",
     headers: { "content-type": "application/x-www-form-urlencoded", origin: world.url, cookie: `__Host-mixtape=${cookie.value}` },
-    body: form(sendOnSave ? { csrf, send_on_save: sendOnSave } : { csrf }),
+    body: form(pushAfterSave ? { csrf, push_after_save: pushAfterSave } : { csrf }),
   });
 
 /** Holds the browser's next request to `route` while the hub's clock moves `seconds` on. */
@@ -96,7 +96,7 @@ test("a sign-in finished after 5 minutes is refused; a fresh one works", async (
   await expect(owner.locator('meta[name="mixtape-csrf"]')).toHaveCount(1);
   await shot(owner, "signed in with a fresh attempt");
   // The new session writes cleanly, and the earlier save stayed put while expired writes were refused.
-  await expect(owner.locator('input[name="send_on_save"]')).toBeChecked();
+  await expect(owner.locator('input[name="push_after_save"]')).toBeChecked();
   const saved = await saveSettings(world, await ownerSecrets(owner), "");
   expect(saved.status).toBe(303);
   expect(saved.headers.location).toBe("/settings?flash=saved");
@@ -107,9 +107,10 @@ test("a Send signed after 10 minutes is refused and stores nothing; Send again w
   await owner.goto("/settings#updates");
   const before = await owner.locator("#updates .rows li").count();
   let stop = await lateFinish(owner, world, "/send/finish", 10 * MIN + 5);
-  await owner.getByRole("button", { name: "Send now" }).click();
-  // Update 1 carries hooks/passkeys, so Send goes through Check before sending where
-  // the owner fixture taps Send and /send/finish is held past the 10-minute window.
+  await owner.getByRole("button", { name: "Send update" }).click();
+  // The world's new mixtaped build waits for the owner's Send update. The first
+  // owner-signed update carries hooks/passkeys, so Send goes through Check before sending
+  // where the owner fixture taps Send and /send/finish is held past the 10-minute window.
   await expect(owner.locator("[data-error]").first()).toHaveText("That request expired. Send again.");
   await shot(owner, "send expired");
   await stop();
@@ -119,7 +120,7 @@ test("a Send signed after 10 minutes is refused and stores nothing; Send again w
 
   // Control: Send again, signed just inside the window.
   stop = await lateFinish(owner, world, "/send/finish", 9 * MIN + 50);
-  await owner.getByRole("button", { name: "Send now" }).click();
+  await owner.getByRole("button", { name: "Send update" }).click();
   await owner.waitForURL(/flash=sent/);
   await stop();
   await expect(owner.locator("#updates .rows li")).toHaveCount(before + 1);

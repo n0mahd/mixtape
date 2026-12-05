@@ -14,6 +14,8 @@ import { mixtaped, commitFiles, hubCommand, sendNow } from "../../lib/distribute
 import { pairCodeFrom } from "../../lib/screens.mjs";
 
 test.use({ worldOptions: { tag: "gateway" } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 
 const KEY = "test-key-not-real-0001";
 // Made up; not a real credential.
@@ -89,7 +91,7 @@ test("An agent reaches a keyed server through the gateway; the owner sees it and
   manualReview(owner);
   try {
     await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send now" }).click();
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL(/\/send\/review\//);
     const server = owner.locator("li", { hasText: "search" }).first();
     await expect(server).toContainText("search from the hub's keystore");

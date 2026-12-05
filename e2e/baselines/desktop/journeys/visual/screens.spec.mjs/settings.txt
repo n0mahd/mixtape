@@ -6,18 +6,16 @@ Light
 Dark
 Install appiOpens Mixtape in its own window, from your dock or home screen. In Chrome, Edge or Brave, press Install. In Safari on a Mac, choose File → Add to Dock; on an iPhone or iPad, Share → Add to Home Screen. Nothing is stored offline: the app always reads your hub live.Your own window for this hub.
 Install
-ISync modeLocked
-Live synciLive lets routine changes reach your machines on their own, signed by a key one passkey tap made. Locked waits for a tap every time.Synced on its own while LiveEdits to skills, instructions and memoryTurning a plain-text skill on or off for an agent, or choosing its projectsClean skill updates from GitHub: no local edits, no scripts, nothing flaggedAlways asks for your passkeyHooks and MCP serversTurning a project skill, command or subagent back onPasskeys, CLI tokens and projectsScripts, executable files and anything the scanner flagsChanges an agent makes through Mixtape's MCP serverLocking out a lost passkey on every machine, with your next tapLocked. Send your first update with a passkey tap, then you can go live.
-Live durationiHow long one passkey tap keeps sync Live. Lock stops it at once, and your next passkey-signed update retires the key on every machine.
-24 hours1 week3 months1 yearNever expire
-Save
+IBackground syncSynced
+Syncing automaticallyiLike your phone's cloud sync: you check your passkey once, and from then on every change you save reaches your machines on its own, signed by a key that one check made. Pause sync stops it at once and retires that key on every machine.Syncs on its ownSkills, instructions, memory, hooks and MCP serversScripts, projects, and commits made in a terminal or by an agentClean skill updates from GitHub (flagged ones wait in To review)Always asks for your passkeySigning in from a new browserAdding or removing a passkey, CLI tokens, keystore exportA new passkey list or a new mixtaped build reaching your machinesResuming sync after you paused itEvery change you save syncs to your machines in the background.
+Pause sync
 Auto-update tracked skillsOffiChecks GitHub every 6 hours and commits only clean, unedited, unflagged updates. Edited, flagged and script updates wait in Home's To review. Each skill can opt out.
-IIUpdates0
-Send on saveiSaving also sends the change to your machines, with one passkey tap (none while sync is Live and the change is routine). Machines update within a minute.
+IIUpdates1
 Push project reposiAfter saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.
 Save
-Nothing has been sent to your machines yet
-Send now
+A new mixtaped build for linux-x86_64 is ready. It goes out with your next passkey-signed update.
+Send update
+Update 1 · DATE · Verify laptop (delegated)
 IIIPasskeys1
 Verify laptop[masked]
 Add a second passkey, such as your phone or a security key, so losing one doesn't lock you out.

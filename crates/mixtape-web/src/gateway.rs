@@ -3,7 +3,8 @@
 //!
 //! **What the gateway serves, and what the hub runs, comes only from the latest stored
 //! signed update.** [`signed_servers`] takes the newest release in the hub's store, checks
-//! its passkey signature again against the hub's enrolled keys, takes the Knowledge commit
+//! its passkey signature (or, for background sync, the passkey-signed delegation and the
+//! delegate's signature) again against the hub's enrolled keys, takes the Knowledge commit
 //! it pins, checks that commit's tree against the pinned tree hash, and reads `mcp.toml`
 //! from that commit with `git cat-file` (never from the working copy or HEAD). Only that
 //! list reaches [`mixtape_gateway::Gateway::set_servers`], which is also what starts and
@@ -24,6 +25,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::edit::Writer;
+
+/// A delegated stored release checked against the hub's passkeys and origin: `Some` when
+/// its delegation has the full scope of background sync (so it may carry `mcp.toml`),
+/// `None` for an older routine-only delegation.
+fn verify_delegated(
+    w: &Writer,
+    release: &SignedRelease,
+) -> Result<Option<VerifiedRelease>, String> {
+    let previous = release.number.checked_sub(1).filter(|n| *n > 0);
+    let verified = mixtape_verify::verify_stored_release(
+        release,
+        w.origin(),
+        &w.signer.owner_keys(),
+        previous,
+    )
+    .map_err(|e| format!("its delegation doesn't check out against this hub's passkeys ({e})"))?;
+    Ok(match verified.trust_level() {
+        mixtape_verify::TrustLevel::Delegated {
+            scope: mixtape_core::release::DelegationScope::Full,
+            ..
+        } => Some(verified),
+        _ => None,
+    })
+}
 
 /// The largest `mcp.toml` the hub reads.
 const MAX_MCP_TOML: u64 = 256 * 1024;
@@ -48,11 +73,14 @@ fn verify_stored(w: &Writer, release: SignedRelease) -> Result<VerifiedRelease, 
         .map_err(|e| format!("its signature doesn't check out against this hub's passkeys ({e})"))
 }
 
-/// The gateway's servers from the latest owner-signed update, and a sentence per problem.
-/// Delegated updates cannot change `mcp.toml`, so when the latest stored update is
-/// delegated the hub reads `mcp.toml` from the latest owner-signed update instead (and
-/// still refuses if the latest update itself is a forged owner-signed update).
-/// No update, or one that fails a check, means no servers.
+/// The gateway's servers from the latest signed update, and a sentence per problem.
+/// An owner-signed latest update is checked against the hub's passkeys. A delegated one
+/// signed under background sync's full scope (decision 0108) may change `mcp.toml`, so it
+/// is used once its delegation checks out against those passkeys and this hub. A delegated
+/// one of the older routine-only scope could not change `mcp.toml`, so the hub reads it
+/// from the latest owner-signed update instead (and still refuses if the latest update
+/// itself is a forged owner-signed update). No update, or one that fails a check, means no
+/// servers.
 pub(crate) fn signed_servers(
     w: &Writer,
     knowledge: &std::path::Path,
@@ -60,33 +88,36 @@ pub(crate) fn signed_servers(
     let Some(latest) = w.releases.latest() else {
         return (Vec::new(), Vec::new());
     };
-    let release = if latest.signature.is_some() {
-        latest
-    } else if latest.delegated.is_some() {
-        let Some(owner_rel) = w.releases.latest_owner() else {
-            return (
-                Vec::new(),
-                vec![format!(
-                    "Update {} isn't used for MCP servers: no owner-signed update exists",
-                    latest.number
-                )],
-            );
-        };
-        owner_rel
-    } else {
-        latest
-    };
-    let number = release.number;
-    let refuse = |why: String| {
+    let refuse_for = |number: u64, why: String| {
         (
             Vec::new(),
             vec![format!("Update {number} isn't used for MCP servers: {why}")],
         )
     };
-    let verified = match verify_stored(w, release) {
-        Ok(v) => v,
-        Err(e) => return refuse(e),
+    let verified = if latest.delegated.is_some() {
+        match verify_delegated(w, &latest) {
+            Ok(Some(full)) => full,
+            Ok(None) => {
+                let Some(owner_rel) = w.releases.latest_owner() else {
+                    return refuse_for(latest.number, "no owner-signed update exists".to_owned());
+                };
+                let number = owner_rel.number;
+                match verify_stored(w, owner_rel) {
+                    Ok(v) => v,
+                    Err(e) => return refuse_for(number, e),
+                }
+            }
+            Err(e) => return refuse_for(latest.number, e),
+        }
+    } else {
+        let number = latest.number;
+        match verify_stored(w, latest) {
+            Ok(v) => v,
+            Err(e) => return refuse_for(number, e),
+        }
     };
+    let number = verified.signed().number;
+    let refuse = |why: String| refuse_for(number, why);
     let Some(source) = verified.manifest().source(&SourceId::Knowledge) else {
         return (Vec::new(), Vec::new());
     };

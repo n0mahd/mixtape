@@ -340,6 +340,11 @@ body::before {
 .led { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
 .led.live { background: #3DBE7A; box-shadow: 0 0 0 2px rgba(61, 190, 122, 0.18), 0 0 7px rgba(61, 190, 122, 0.75); }
 .led.locked { background: #FFB800; box-shadow: 0 0 0 2px rgba(255, 184, 0, 0.16), 0 0 6px rgba(255, 184, 0, 0.55); }
+/* Background sync sending: the amber LED breathes until the update is stored. Paused is the
+   same amber, still and muted. */
+.led.syncing { background: #FFB800; box-shadow: 0 0 0 2px rgba(255, 184, 0, 0.16), 0 0 7px rgba(255, 184, 0, 0.7); animation: led-breathe 1.2s ease-in-out infinite; }
+[data-sync="paused"] .led.locked, [data-sync="off"] .led.locked, .row .led.locked { opacity: 0.7; box-shadow: 0 0 0 2px rgba(255, 184, 0, 0.12); }
+@keyframes led-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .live-pill {
   display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
   border-radius: var(--rad-xs); background: var(--key-bg); color: var(--ink); text-decoration: none;
@@ -662,6 +667,8 @@ main[data-stripe="mcp"] { --page-stripe: var(--stripe-mcp); }
 /* Get started: a numbered checklist in a sheet, gone once the hub is set up. */
 .get-started { margin-bottom: 18px; }
 .steps .step { gap: 12px; }
+/* A step's button keeps its label on one line; the step's words wrap instead. */
+.steps .step .button-small { flex: none; white-space: nowrap; }
 .step-mark {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: 22px; height: 22px; border-radius: 50%;
@@ -1363,19 +1370,15 @@ a.button-ink, a.button-plain { text-decoration: none; }
 }
 
 /* ------------------------------------------------------------ background sync and skill updates */
-/* Sync mode on Home and Settings wears the same LED as the rail: emerald while Live, amber
-   while Locked, always beside the word. */
-.sync-sheet { margin-bottom: 18px; }
-.sync-line .led, .setting-row > .led { width: 9px; height: 9px; }
+/* Background sync on Settings and Home's To review wears the same LED as the transport
+   bar: emerald when synced, breathing amber while syncing, muted amber when paused, always
+   beside the word. */
+.setting-row > .led, .row > .led { width: 9px; height: 9px; }
 .sync-pill { gap: 6px; }
 .sync-pill .led { width: 6px; height: 6px; }
-.sync-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 12px 14px; }
-.sync-line .row-main { flex: 1 1 260px; }
-.sync-line .row-name { white-space: normal; }
-.sync-left { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
 .section > .sync-error { margin: 0 14px 12px; }
-.section > .sync-older { margin: 0 14px 12px; font-size: 13px; }
-.setting-row > .sync-error { flex-basis: 100%; margin: 0; }
+.setting-row > .sync-error, .row > .sync-error { flex-basis: 100%; margin: 0; }
+.section > [data-sync-problem] { margin: 0 14px 12px; }
 .row-kind.ok { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .row-kind.warn { display: inline-flex; align-items: center; gap: 4px; }
 .setting-row > .toggle-why { flex: 1 1 100%; }

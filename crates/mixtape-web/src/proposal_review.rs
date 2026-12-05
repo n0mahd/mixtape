@@ -715,8 +715,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let done: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
-            done["send"], true,
-            "it waits for the tap that sends it: {done}"
+            done["send"], false,
+            "background sync sends it, never a tap per save: {done}"
         );
         assert!(done["next"].as_str().unwrap().contains("done=proposal"));
         assert_eq!(

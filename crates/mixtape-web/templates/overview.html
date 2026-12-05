@@ -3,7 +3,7 @@
 <h1 class="sr">Mixtape</h1>
 
 {% if let Some(g) = start %}
-<section class="section get-started" aria-labelledby="get-started"{% if g.sends() %} data-passkey data-next="/?sent=1" data-back="/"{% endif %}>
+<section class="section get-started" aria-labelledby="get-started"{% if g.verifies() %} data-delegation{% endif %}>
   <div class="section-head"><h2 id="get-started">Get started</h2><span class="count">{{ g.done }} of {{ g.steps.len() }}</span></div>
   <ol class="rows steps">
     {% for st in g.steps %}
@@ -12,13 +12,13 @@
       <span class="row-main"><span class="row-name plain">{{ st.title }}</span><span class="row-desc wrap{% if st.warn %} warn{% endif %}">{{ st.detail }}</span></span>
       {% match st.offer %}
       {% when home::Offer::Link(label, href) %}<a class="{% if st.primary %}button-ink{% else %}button-plain{% endif %} button-small" href="{{ href }}">{{ label }}</a>
-      {% when home::Offer::Send %}<form class="inline-form" method="post" action="/send/review"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="next" value="/?sent=1"><input type="hidden" name="back" value="/"><button class="{% if st.primary %}button-ink{% else %}button-plain{% endif %} button-small" type="submit" data-action="send">Send</button></form>
+      {% when home::Offer::Verify %}<button class="{% if st.primary %}button-ink{% else %}button-plain{% endif %} button-small" type="button" data-delegation-unlock>Turn on sync</button>
       {% when home::Offer::None %}
       {% endmatch %}
     </div></li>
     {% endfor %}
   </ol>
-  {% if g.sends() %}<p class="marginalia warn-note" data-error hidden role="alert"></p>{% endif %}
+  {% if g.verifies() %}<p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>{% endif %}
 </section>
 {% endif %}
 
@@ -30,32 +30,17 @@
 </section>
 {% endif %}
 
-{% if let Some(sy) = sync %}
-<section class="section sync-sheet" aria-labelledby="sync-home" data-sync="{% if sy.active %}live{% else %}locked{% endif %}">
-  {% if sy.active %}
-  <div class="sync-line">
-    <span class="led live" aria-hidden="true"></span>
-    <span class="row-main"><span class="row-name plain" id="sync-home">Live <span class="sync-left">· {% if sy.never %}no expiry{% else %}<span data-expires-at="{{ sy.expires_at }}">{{ sy.left }}</span> left{% endif %}</span></span><span class="row-desc wrap">Routine edits and clean skill updates sync on their own. Hooks, MCP servers, secrets, scripts and flagged files still ask for your passkey.</span></span>
-    <form class="inline-form" method="post" action="/delegation/revoke"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="next" value="/"><button class="button-plain button-small" type="submit">Lock</button></form>
-  </div>
-  {% else %}
-  <div class="sync-line" data-delegation>
-    <span class="led locked" aria-hidden="true"></span>
-    <span class="row-main"><span class="row-name plain" id="sync-home">Locked</span><span class="row-desc wrap">Every change waits for a passkey tap. Go live to let routine edits and clean skill updates sync on their own {{ sy.for_how_long() }}.</span></span>
-    <button class="button-ink button-small" type="button" data-delegation-unlock data-delegation-ttl="{{ sy.ttl() }}">Go live</button>
-  </div>
-  <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
-  {% endif %}
-  {% if sy.warns_older() %}<p class="marginalia sync-older" role="note" data-older-clients>{{ sy.older_note() }}</p>{% endif %}
-</section>
-{% endif %}
-
-{% if waiting.is_some() || !v.flagged.is_empty() || !v.notices.is_empty() || !v.problems.is_empty() || !v.repairs.is_empty() || !held.is_empty() %}
-<section class="section"{% if waiting.is_some() && can_send %} data-passkey data-next="/?sent=1" data-back="/"{% endif %}>
-  <div class="section-head"><span class="num" aria-hidden="true">§</span><h2>To review</h2><span class="count">{{ v.flagged.len() + v.notices.len() + v.problems.len() + v.repairs.len() + held.len() + waiting.iter().count() }}</span></div>
+{% if sync_notice.is_some() || !v.flagged.is_empty() || !v.notices.is_empty() || !v.problems.is_empty() || !v.repairs.is_empty() || !held.is_empty() %}
+<section class="section"{% if let Some(n) = sync_notice %}{% if n.sends() %} data-passkey data-next="/?sent=1" data-back="/"{% endif %}{% endif %}>
+  <div class="section-head"><span class="num" aria-hidden="true">§</span><h2>To review</h2><span class="count">{{ v.flagged.len() + v.notices.len() + v.problems.len() + v.repairs.len() + held.len() + sync_notice.iter().count() }}</span></div>
   <ul class="rows">
-    {% if let Some(w) = waiting %}
-    <li>{% if page.signed_in && can_send %}<form class="row static" method="post" action="/send/review"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="next" value="/?sent=1"><input type="hidden" name="back" value="/"><span class="row-main"><span class="row-name plain">{{ w }}</span></span><button class="button-ink" type="submit" data-action="send">Send</button></form>{% else %}<div class="row static"><span class="row-main"><span class="row-name plain">{{ w }}</span></span>{% if !page.signed_in && can_send %}<a class="link-cap" href="/signin?next=/">Sign in</a>{% endif %}</div>{% endif %}</li>
+    {% if let Some(n) = sync_notice %}
+    <li data-sync-notice="{{ n.kind() }}">{% match n %}
+    {% when home::SyncNotice::Paused(text) %}<div class="row static" data-delegation><span class="led locked" aria-hidden="true"></span><span class="row-main"><span class="row-name plain">Background sync is paused</span><span class="row-desc wrap">{{ text }}</span></span><button class="button-ink button-small" type="button" data-delegation-unlock>Resume</button><p class="marginalia warn-note sync-error" data-error hidden role="alert"></p></div>
+    {% when home::SyncNotice::Off(text) %}<div class="row static" data-delegation><span class="led locked" aria-hidden="true"></span><span class="row-main"><span class="row-name plain">Background sync needs one passkey check</span><span class="row-desc wrap">{{ text }}</span></span><button class="button-ink button-small" type="button" data-delegation-unlock>Turn on</button><p class="marginalia warn-note sync-error" data-error hidden role="alert"></p></div>
+    {% when home::SyncNotice::NeedsTap(text) %}<form class="row static" method="post" action="/send/review"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="next" value="/?sent=1"><input type="hidden" name="back" value="/">{% include "problem_icon.html" %}<span class="row-main"><span class="row-name plain">{{ text }}</span></span><button class="button-ink button-small" type="submit" data-action="send">Send update</button></form>
+    {% when home::SyncNotice::Failed(text) %}<div class="row static" role="status"><span class="led locked" aria-hidden="true"></span><span class="row-main"><span class="row-name plain">Not synced yet</span><span class="row-desc wrap">{{ text }}</span></span></div>
+    {% endmatch %}</li>
     {% endif %}
     {% for f in v.flagged %}
     <li><a class="row" href="{{ f.href }}" data-flagged>{% include "flag_icon.html" %}<span class="row-main"><span class="row-name plain">{{ f.what }} {{ f.name }}</span><span class="row-desc">{{ f.summary }}</span></span><span class="link-cap">Show</span></a></li>
@@ -73,7 +58,7 @@
     <li><div class="row static"><span class="row-flag-icon" role="img" aria-label="Problem" title="Problem"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span><span class="row-main"><span class="row-name plain">{{ p.message }}</span><span class="row-desc mono">{{ crate::views::breakable(p.path)|safe }}</span></span></div></li>
     {% endfor %}
   </ul>
-  {% if waiting.is_some() && can_send %}<p class="marginalia warn-note" data-error hidden role="alert"></p>{% endif %}
+  {% if let Some(n) = sync_notice %}{% if n.sends() %}<p class="marginalia warn-note" data-error hidden role="alert"></p>{% endif %}{% endif %}
 </section>
 {% endif %}
 {% endblock %}

@@ -14,7 +14,6 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use mixtape_core::catalog::SkillHome;
 use mixtape_core::catalog::edit::{EditTarget, RepoKind};
 use mixtape_core::kernel::{Scope, Slug};
-use mixtape_core::release::DelegationLifetime;
 use mixtape_fs::edit::{EditError, Located};
 use mixtape_signer::{PublicKeyCredential, RegisterPublicKeyCredential, Signer};
 use serde::{Deserialize, Serialize};
@@ -24,41 +23,15 @@ use crate::change::{Apply, ChangeError, Owner, RepoChange};
 use crate::views::Page;
 use crate::{AppError, AppState};
 
-/// The owner's settings, kept in the hub's state folder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The owner's settings, kept in the hub's state folder. Files from before decision 0108
+/// also hold `send_on_save` and `delegation_ttl`, which are read past: every save syncs
+/// in the background, and background sync lasts until Pause sync.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     /// Push project repos after each saved edit. Knowledge is pushed by sending; the public
     /// skills repo never is.
     #[serde(default)]
     pub push_after_save: bool,
-    /// Saving also sends the change to the owner's machines (one passkey tap).
-    #[serde(default = "yes")]
-    pub send_on_save: bool,
-    /// How long one tap keeps background sync unlocked (`24h`, `1w`, `3m`, `1y`, `never`).
-    /// A value this build doesn't know reads as the default, a day.
-    #[serde(default, deserialize_with = "lenient_lifetime")]
-    pub delegation_ttl: DelegationLifetime,
-}
-
-const fn yes() -> bool {
-    true
-}
-
-fn lenient_lifetime<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<DelegationLifetime, D::Error> {
-    let raw = String::deserialize(d)?;
-    Ok(DelegationLifetime::from_key(&raw).unwrap_or_default())
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            push_after_save: false,
-            send_on_save: true,
-            delegation_ttl: DelegationLifetime::default(),
-        }
-    }
 }
 
 /// Everything writes need. Absent when the hub has no public address configured, in
@@ -265,7 +238,7 @@ pub(crate) fn decorate(page: &mut Page, state: &AppState, headers: &HeaderMap) {
                 page.notice = w.auth.take_notice(headers).unwrap_or_default();
             }
             if !w.signer.owner_keys().is_empty() {
-                page.live = Some(w.delegation.is_active(crate::clients::now()));
+                page.sync = Some(crate::delegation::SyncState::of(w, crate::clients::now()));
             }
         }
     }
@@ -586,6 +559,13 @@ struct Done {
     next: String,
 }
 
+#[derive(Serialize)]
+struct Enrolled {
+    next: String,
+    /// The page should run the sign-in tap at once, which turns on background sync.
+    verify: bool,
+}
+
 pub(crate) async fn enrol_finish(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -632,8 +612,13 @@ pub(crate) async fn enrol_finish(
         Err(e) => return Err(AppError::Bad(e.to_string())),
     };
     tracing::warn!("passkey \"{}\" enrolled ({added_by})", key.name);
-    let mut res = Json(Done {
+    // A new owner (first run, or a setup link) checks the passkey once more right away:
+    // that tap signs in and turns on background sync for good (decision 0108).
+    let verify = !matches!(authority, Authority::Session(_))
+        && w.delegation.wants_activation(crate::clients::now());
+    let mut res = Json(Enrolled {
         next: "/settings".into(),
+        verify,
     })
     .into_response();
     if !matches!(authority, Authority::Session(_)) {
@@ -653,6 +638,32 @@ pub(crate) async fn signin_start(
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
+    let next = auth::safe_next(&q.next);
+    let keys = w.signer.owner_keys();
+    // Background sync isn't on (and the owner didn't pause it): this one tap also signs
+    // the delegation that turns it on for good (decision 0108).
+    if !keys.is_empty() && w.delegation.wants_activation(crate::clients::now()) {
+        let bind = auth::token();
+        let (pending, digest, _) = w
+            .delegation
+            .start_ceremony(w.origin(), bind.clone(), crate::clients::now(), None)
+            .map_err(AppError::Bad)?;
+        let options = serde_json::json!({
+            "publicKey": {
+                "challenge": mixtape_signer::b64url(&digest),
+                "rpId": crate::distribute::rp_id(w),
+                "allowCredentials": crate::delegation::allowed(keys),
+                "userVerification": "required",
+                "timeout": 120_000,
+            }
+        });
+        let flow = w.auth.start_flow(Flow::SignInSync {
+            pending,
+            bind,
+            next,
+        });
+        return Ok(Json(Started { flow, options }).into_response());
+    }
     let Some((options, state)) = w
         .signer
         .start_sign_in()
@@ -662,7 +673,7 @@ pub(crate) async fn signin_start(
     };
     let flow = w.auth.start_flow(Flow::SignIn {
         state: Box::new(state),
-        next: auth::safe_next(&q.next),
+        next,
     });
     Ok(Json(Started { flow, options }).into_response())
 }
@@ -682,11 +693,22 @@ pub(crate) async fn signin_finish(
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
-    let Some(Flow::SignIn { state, next }) = w.auth.take_flow(&req.flow) else {
-        return Ok(forbidden("That sign-in expired. Try again.\n"));
-    };
-    let Ok(key) = w.signer.finish_sign_in(&req.credential, &state) else {
-        return Ok(forbidden("That passkey didn't check out.\n"));
+    let (key, next) = match w.auth.take_flow(&req.flow) {
+        Some(Flow::SignIn { state, next }) => {
+            let Ok(key) = w.signer.finish_sign_in(&req.credential, &state) else {
+                return Ok(forbidden("That passkey didn't check out.\n"));
+            };
+            (key, next)
+        }
+        Some(Flow::SignInSync {
+            pending,
+            bind,
+            next,
+        }) => match sign_in_with_sync(&s, w, &pending, &bind, &req.credential) {
+            Ok(key) => (key, next),
+            Err(refused) => return Ok(*refused),
+        },
+        _ => return Ok(forbidden("That sign-in expired. Try again.\n")),
     };
     let notice = w
         .signer
@@ -703,6 +725,54 @@ pub(crate) async fn signin_finish(
     res.headers_mut()
         .insert(header::SET_COOKIE, auth::set_cookie(&id));
     Ok(res)
+}
+
+/// The sign-in tap that also signs the background sync delegation: checks the assertion
+/// with `mixtape-verify` exactly as a machine checks a delegation (one of the owner's keys,
+/// this hub's origin and relying party, user present and verified, over the delegation's
+/// fresh single-use challenge), then turns background sync on and sends what waits, in the
+/// background. A delegation that checked out but couldn't be saved doesn't stop the
+/// sign-in: Home then offers the check again.
+fn sign_in_with_sync(
+    s: &AppState,
+    w: &Arc<Writer>,
+    pending: &str,
+    bind: &str,
+    credential: &PublicKeyCredential,
+) -> Result<mixtape_signer::KeyInfo, Box<Response>> {
+    let signature = mixtape_core::release::Signature {
+        credential_id: mixtape_signer::b64url(&credential.raw_id),
+        authenticator_data: mixtape_signer::b64url(&credential.response.authenticator_data),
+        client_data_json: mixtape_signer::b64url(&credential.response.client_data_json),
+        signature: mixtape_signer::b64url(&credential.response.signature),
+    };
+    let credential_id = signature.credential_id.clone();
+    let keys = w.signer.owner_keys();
+    let now = crate::clients::now();
+    match w
+        .delegation
+        .finish_ceremony(pending, bind, signature, w.origin(), &keys, now, false)
+    {
+        Ok(crate::delegation::Activated::On { .. }) => {
+            let state = s.clone();
+            tokio::spawn(async move {
+                crate::distribute::try_auto_release(&state).await;
+            });
+        }
+        Ok(crate::delegation::Activated::StillPaused) => {}
+        Err(crate::delegation::Finish::Expired) => {
+            return Err(Box::new(forbidden("That sign-in expired. Try again.\n")));
+        }
+        Err(crate::delegation::Finish::Refused) => {
+            return Err(Box::new(forbidden("That passkey didn't check out.\n")));
+        }
+        Err(crate::delegation::Finish::Failed(e)) => {
+            tracing::error!("signed in, but background sync couldn't be turned on: {e}");
+        }
+    }
+    w.signer
+        .mark_used(&credential_id)
+        .map_err(|_| Box::new(forbidden("That passkey didn't check out.\n")))
 }
 
 #[derive(Deserialize)]
@@ -747,9 +817,13 @@ struct SettingsPage {
     new_token: Option<NewToken>,
     token_error: String,
     push_after_save: bool,
-    send_on_save: bool,
     /// "3 changes aren't on your machines yet", when some are waiting.
     waiting: Option<String>,
+    /// Offer Send (one passkey tap over the update): sync is paused or off, or an update
+    /// needs the owner's own signature (new passkeys, new mixtaped builds).
+    offers_send: bool,
+    /// Why an update waits for the owner's own passkey, when one does.
+    needs_tap: Option<String>,
     /// New mixtaped builds waiting for the next passkey-signed update.
     builds_waiting: Option<String>,
     updates: Vec<crate::distribute::UpdateRow>,
@@ -932,6 +1006,11 @@ async fn render_settings(
     let waiting = crate::distribute::waiting(s).await.and_then(|w| w.text());
     let builds_waiting = crate::distribute::builds_waiting(s).await;
     let sync = crate::delegation::SyncView::of(s, page.signed_in);
+    let offers_send = builds_waiting.is_some()
+        || sync
+            .as_ref()
+            .is_some_and(super::delegation::SyncView::offers_send);
+    let needs_tap = sync.as_ref().and_then(|v| v.needs_tap.clone());
     // A page showing a just-created token is never compressed (`crate::compress`).
     let secret_shown = new_token.is_some();
     let mut res = Html(
@@ -942,8 +1021,9 @@ async fn render_settings(
             new_token,
             token_error,
             push_after_save: settings.push_after_save,
-            send_on_save: settings.send_on_save,
             waiting,
+            offers_send,
+            needs_tap,
             builds_waiting,
             updates: crate::distribute::history(w),
             flash: flash.to_owned(),
@@ -1021,8 +1101,6 @@ pub struct SettingsForm {
     csrf: String,
     #[serde(default)]
     push_after_save: Option<String>,
-    #[serde(default)]
-    send_on_save: Option<String>,
 }
 
 pub(crate) async fn settings_save(
@@ -1033,8 +1111,6 @@ pub(crate) async fn settings_save(
 ) -> Result<Response, AppError> {
     if let Err(e) = w.save_settings(Settings {
         push_after_save: f.push_after_save.is_some(),
-        send_on_save: f.send_on_save.is_some(),
-        ..w.settings()
     }) {
         return Ok(crate::change::form_error(&headers, AppError::Bad(e)));
     }
@@ -1048,40 +1124,6 @@ fn settings_saved(headers: &HeaderMap, next: &str) -> Response {
         return axum::Json(crate::change::Done::saved(next.to_owned())).into_response();
     }
     Redirect::to(next).into_response()
-}
-
-#[derive(Deserialize)]
-pub struct LifetimeForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    ttl: String,
-}
-
-/// `POST /settings/sync-lifetime`: how long the next background sync unlock lasts. Only
-/// the five presets are accepted; the passkey still signs the expiry at unlock.
-pub(crate) async fn sync_lifetime_save(
-    headers: HeaderMap,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<LifetimeForm>>,
-) -> Result<Response, AppError> {
-    let Some(lifetime) = DelegationLifetime::from_key(&f.ttl) else {
-        return Ok(crate::change::form_error(
-            &headers,
-            AppError::Bad("Choose 24 hours, 1 week, 3 months, 1 year or Never expire.".into()),
-        ));
-    };
-    if let Err(e) = w.save_settings(Settings {
-        delegation_ttl: lifetime,
-        ..w.settings()
-    }) {
-        return Ok(crate::change::form_error(&headers, AppError::Bad(e)));
-    }
-    Ok(settings_saved(
-        &headers,
-        "/settings?flash=saved#background-sync",
-    ))
 }
 
 #[derive(Deserialize)]
@@ -1224,7 +1266,7 @@ pub(crate) fn note_for(kind: &RepoKind, settings: &Settings) -> String {
     match kind {
         RepoKind::PublicSkills => "Saving commits to the public skills repo. Mixtape never pushes it: check it for private details, then push by hand.".to_owned(),
         RepoKind::Project(p) => format!("Saving commits to {p}'s main branch{}.", if kind.may_push(settings.push_after_save) { " and pushes it, which may deploy it" } else { "" }),
-        RepoKind::Knowledge => format!("Saving commits to the knowledge repo{}.", if settings.send_on_save { " and sends it to your machines" } else { "" }),
+        RepoKind::Knowledge => "Saving commits to the knowledge repo and syncs it to your machines.".to_owned(),
     }
 }
 
@@ -1278,7 +1320,7 @@ async fn render_edit(
     );
     let settings = w.settings();
     let note = note_for(&located.kind, &settings);
-    let send_on_save = settings.send_on_save && located.kind == RepoKind::Knowledge;
+    let send_on_save = located.kind == RepoKind::Knowledge;
     let status = if error.is_empty() {
         StatusCode::OK
     } else {
@@ -1469,7 +1511,7 @@ pub fn hours_minutes(minutes: u64) -> String {
     }
 }
 
-crate::change::csrf_field!(SettingsForm, LifetimeForm, TokenForm, RemoveKeyForm);
+crate::change::csrf_field!(SettingsForm, TokenForm, RemoveKeyForm);
 
 #[cfg(test)]
 mod tests {
@@ -1730,7 +1772,7 @@ mod tests {
         let state_before = files(&hub);
         for path in [
             "/settings",
-            "/settings/sync-lifetime",
+            "/settings/sync/pause",
             "/settings/tokens",
             "/settings/signout-everywhere",
             "/auth/signout",
@@ -1886,7 +1928,10 @@ mod tests {
             saved["next"].as_str().unwrap(),
             format!("/memory/fact?saved={}", sha.trim())
         );
-        assert_eq!(saved["send"], true);
+        // Never a tap per save (decision 0108): background sync sends it, or it waits for
+        // sync to be turned on.
+        assert_eq!(saved["send"], false);
+        assert_eq!(saved["needs_passkey"], false);
         let (_, _, view) = send(
             &hub,
             get(
@@ -1931,16 +1976,6 @@ mod tests {
         let (status, _, body) = send(&hub, req).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.contains(r#""send":false"#), "{body}");
-
-        // With sending off, the editor saves only.
-        let (status, ..) = send(
-            &hub,
-            post(&hub, "/settings", &[("csrf", &hub.csrf)], ORIGIN, true),
-        )
-        .await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        let (_, _, page) = send(&hub, get(&hub, "/memory/fact/edit", true)).await;
-        assert!(!page.contains("data-send-on-save"));
     }
 
     #[tokio::test]
@@ -2643,5 +2678,144 @@ mod tests {
         // First run is still open for a key that can sign.
         let mut laptop = Authenticator::new(62, Kind::Es256, ORIGIN);
         let _ = first_passkey(&hub, &mut laptop).await;
+    }
+
+    /// The background sync delegation the hub holds, as `/delegation/status` tells the
+    /// signed-in owner.
+    async fn sync_status(hub: &Hub, browser: &Browser) -> serde_json::Value {
+        let (status, _, body) = page_as(hub, "/delegation/status", browser).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    /// Decision 0108: after the first passkey is added, the one sign-in tap also signs a
+    /// full-scope, never-expiring delegation, so background sync is on with no other tap.
+    /// Pause is remembered: signing in again doesn't undo it, and Resume is one tap.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one journey: enrol, sign in, pause, sign in, resume
+    async fn one_sign_in_tap_turns_background_sync_on_for_good() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(71, Kind::Es256, ORIGIN);
+
+        // Enrolment asks the page to run the sign-in tap at once.
+        let anon = Browser::default();
+        let (flow, opts) = enrol_start(&hub, &anon, serde_json::json!({ "name": "Laptop" })).await;
+        let (status, cookie, body) = enrol_finish(&hub, &anon, &flow, &opts, &mut laptop).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let enrolled: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(enrolled["verify"], true, "{enrolled}");
+        let first = with_csrf(&hub, cookie.unwrap()).await;
+        assert_eq!(sync_status(&hub, &first).await["active"], false);
+
+        // The sign-in tap: its challenge is the delegation's, and it signs the browser in.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/signin/start",
+            &serde_json::json!({ "next": "/" }),
+            &anon,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (flow, opts) = options(&body);
+        assert_eq!(opts["publicKey"]["userVerification"], "required");
+        assert_eq!(
+            opts["publicKey"]["allowCredentials"][0]["id"],
+            laptop.id(),
+            "{opts}"
+        );
+        let credential = laptop.assert(&opts);
+        let (status, cookie, body) = call_json(
+            &hub,
+            "/auth/signin/finish",
+            &serde_json::json!({ "flow": flow, "credential": credential }),
+            &anon,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let owner = with_csrf(&hub, cookie.unwrap()).await;
+        let on = sync_status(&hub, &owner).await;
+        assert_eq!(on["active"], true, "{on}");
+        assert_eq!(on["never_expires"], true, "{on}");
+        let store = crate::delegation::DelegationStore::open(&hub.state);
+        let later = crate::clients::now() + 5 * 365 * 86_400;
+        assert_eq!(
+            store.scope(later),
+            Some(mixtape_core::release::DelegationScope::Full)
+        );
+        let mode = fs::metadata(hub.state.join("delegation.json"))
+            .unwrap()
+            .permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        let (_, _, home) = page_as(&hub, "/", &owner).await;
+        assert!(!home.contains(">Turn on sync</button>"), "{home}");
+
+        // A wrong tap signs nothing in and turns nothing on.
+        let mut stranger = Authenticator::new(72, Kind::Es256, ORIGIN);
+        let (_, _, body) = call_json(
+            &hub,
+            "/auth/signin/start",
+            &serde_json::json!({ "next": "/" }),
+            &anon,
+        )
+        .await;
+        let (flow, opts) = options(&body);
+        let (status, cookie, _) = call_json(
+            &hub,
+            "/auth/signin/finish",
+            &serde_json::json!({ "flow": flow, "credential": stranger.assert(&opts) }),
+            &anon,
+        )
+        .await;
+        assert!(status.is_client_error() && cookie.is_none(), "{status}");
+
+        // Pause: signing in again keeps it paused.
+        let (status, location, _) = form_as(
+            &hub,
+            "/settings/sync/pause",
+            &[("csrf", &owner.csrf)],
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location, "/settings#sync");
+        let paused = sync_status(&hub, &owner).await;
+        assert_eq!(
+            (&paused["active"], &paused["paused"]),
+            (&serde_json::json!(false), &serde_json::json!(true))
+        );
+        let again = sign_in_with(&hub, &mut laptop).await;
+        let again = with_csrf(&hub, again.cookie).await;
+        assert_eq!(sync_status(&hub, &again).await["paused"], true);
+        let (_, _, home) = page_as(&hub, "/", &again).await;
+        assert!(home.contains(r#"data-sync-notice="paused""#), "{home}");
+
+        // Resume: one tap.
+        let (status, _, body) =
+            call_json(&hub, "/delegation/start", &serde_json::json!({}), &again).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let tap = laptop.assert(&serde_json::json!({ "publicKey": start }));
+        let credential = serde_json::json!({
+            "credential_id": tap["rawId"],
+            "authenticator_data": tap["response"]["authenticatorData"],
+            "client_data_json": tap["response"]["clientDataJSON"],
+            "signature": tap["response"]["signature"],
+        });
+        let (status, _, body) = call_json(
+            &hub,
+            "/delegation/finish",
+            &serde_json::json!({ "pending": start["pending"], "credential": credential }),
+            &again,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let resumed = sync_status(&hub, &again).await;
+        assert_eq!(
+            (&resumed["active"], &resumed["paused"]),
+            (&serde_json::json!(true), &serde_json::json!(false))
+        );
     }
 }

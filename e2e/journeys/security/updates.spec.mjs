@@ -24,10 +24,17 @@ import {
 } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "updates" } });
+// About what the owner's passkey signs: start with sync paused (decision 0108), so every
+// update here is the owner's Send update.
+test.use({ sync: false });
 test.describe.configure({ mode: "serial" });
 
 let good; // a machine that follows the owner's updates throughout
-const sent = {}; // each signed update as the hub served it, by number
+const sent = {}; // each signed update as the hub served it, by its place k in this file
+/** The first update this file sends (background sync sent the ones before at enrolment). */
+let first = 1;
+/** The number of this file's k-th update. */
+const u = (k) => first + k - 1;
 
 /** Mixtape's own bookkeeping: git's files in its copies, the pass lock, and the quiet-problem cache. */
 const mixtapeOwn = (rel) =>
@@ -65,16 +72,17 @@ function forged(world, manifest, privateKey, credentialId) {
   };
 }
 
-test("the owner sends update 1 and a paired machine applies it", async ({ owner, world }) => {
-  expect(await sendNow(owner)).toBe(1);
-  await shot(owner, "update 1 sent from Settings");
+test("the owner sends an update and a paired machine applies it", async ({ owner, world }) => {
+  first = await sendNow(owner);
+  expect(first).toBeGreaterThan(0);
+  await shot(owner, "update sent from Settings");
   good = await pairedMachine(world, "good", await pairCodeFromUi(owner));
   await shot(owner, "pairing command shown once");
   sent[1] = await servedRelease(world, good);
-  expect(sent[1].number).toBe(1);
+  expect(sent[1].number).toBe(u(1));
   const r = await mixtaped(good, "run");
   expect(r.code, r.out).toBe(0);
-  expect(r.out).toContain("Update 1 is applied.");
+  expect(r.out).toContain(`Update ${u(1)} is applied.`);
   expect(harnessFiles(good).length, "a real run writes harness files").toBeGreaterThan(0);
 });
 
@@ -88,17 +96,17 @@ test("compromised hub: edited update bytes are refused", async ({ owner, world }
       manifest.sources[0].remote = "/tmp/attacker.git";
       return { ...real, manifest: Buffer.from(JSON.stringify(manifest)).toString("base64url") };
     },
-    /refused update 1: its signature was refused/,
+    new RegExp(`refused update ${u(1)}: its signature was refused`),
   );
   expect(out).toMatch(/different challenge/);
   expect(harnessFiles(fresh)).toEqual([]);
 });
 
 test("compromised hub: an update signed by a key the machine never enrolled is refused", async ({ owner, world, auth }) => {
-  const next = { ...decodeRelease(sent[1]).manifest, number: 2 };
+  const next = { ...decodeRelease(sent[1]).manifest, number: u(2) };
   const attacker = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
   const otherId = crypto.randomBytes(16).toString("base64url");
-  await expectRefused(world, good, () => forged(world, next, attacker.privateKey, otherId), /refused update 2: its signature was refused: the assertion was made by a key that isn't an owner key/);
+  await expectRefused(world, good, () => forged(world, next, attacker.privateKey, otherId), new RegExp(`refused update ${u(2)}: its signature was refused: the assertion was made by a key that isn't an owner key`));
 
   // Same, claiming to be the owner's passkey: the signature doesn't verify under it.
   const [cred] = await auth.credentials();
@@ -113,32 +121,34 @@ test("compromised hub: an update signed by a key the machine never enrolled is r
   const restore = interceptRelease(world, () => forged(world, next, ownerKey, ownerId));
   const r = await mixtaped(control, "run").finally(restore);
   expect(r.code, r.out).toBe(0);
-  expect(r.out).toContain("Update 2 is applied.");
+  expect(r.out).toContain(`Update ${u(2)} is applied.`);
 });
 
-test("the owner sends update 2 from an edit; the machine applies it", async ({ owner, world }) => {
+test("the owner sends the next update from an edit; the machine applies it", async ({ owner, world }) => {
   await owner.goto("/memory/user-tz/edit");
   await owner.locator("#editor-text").fill(
     "---\nname: user-tz\ndescription: The owner's time zone\nmetadata:\n  type: user\n  host: all\n---\nPacific now.\n",
   );
   await shot(owner, "editing a memory note");
   await owner.getByRole("button", { name: "Save" }).click();
-  await owner.waitForURL(/sent=1/);
-  await expect(owner.getByRole("status")).toHaveText("Saved");
-  await shot(owner, "saved and sent as update 2");
+  await owner.waitForURL(/saved=/);
+  // Sync is paused: committed on the hub, not sent.
+  await expect(owner.getByRole("status")).toContainText("Saved and committed as");
+  expect(await sendNow(owner)).toBe(u(2));
+  await shot(owner, "saved, then sent with Send update");
   sent[2] = await servedRelease(world, good);
-  expect(sent[2].number).toBe(2);
+  expect(sent[2].number).toBe(u(2));
   const r = await mixtaped(good, "run");
   expect(r.code, r.out).toBe(0);
-  expect(r.out).toContain("Update 2 is applied.");
+  expect(r.out).toContain(`Update ${u(2)} is applied.`);
   expect(git(world, world.knowledge, "log", "-1", "--format=%s")).not.toBe("Seed");
 });
 
-test("compromised hub: replaying update 1 after update 2 is refused", async ({ world }) => {
-  await expectRefused(world, good, () => sent[1], /refused update 1: it is older than update 2, which is already applied \(no rollbacks\)/);
-  await expectRefused(world, good, () => ({ ...sent[1], number: 3 }), /refused update 3: it is labelled 3 but its manifest says 1/);
+test("compromised hub: replaying an older update after a newer one is refused", async ({ world }) => {
+  await expectRefused(world, good, () => sent[1], new RegExp(`refused update ${u(1)}: it is older than update ${u(2)}, which is already applied \\(no rollbacks\\)`));
+  await expectRefused(world, good, () => ({ ...sent[1], number: u(3) }), new RegExp(`refused update ${u(3)}: it is labelled ${u(3)} but its manifest says ${u(1)}`));
   const status = await mixtaped(good, "status");
-  expect(status.out).toContain("Last applied update: 2");
+  expect(status.out).toContain(`Last applied update: ${u(2)}`);
 });
 
 /** The attacker rewrites the remote: the last commit amended with other content, force-pushed. */
@@ -185,7 +195,7 @@ test("compromised git host: the pinned commit gone from the remote is refused", 
   const fresh = await pairedMachine(world, "pruned", await pairCodeFromUi(owner));
   const up = hubTreesDown(world);
   try {
-    await expectRefused(world, fresh, null, /refused update 2: couldn't fetch the knowledge repo from the hub \(.*\) or from its remote/);
+    await expectRefused(world, fresh, null, new RegExp(`refused update ${u(2)}: couldn't fetch the knowledge repo from the hub \\(.*\\) or from its remote`));
   } finally {
     up();
   }
@@ -207,7 +217,7 @@ test("compromised git host: a different commit stored under the pinned id is ref
   const up = hubTreesDown(world);
   let out;
   try {
-    out = await expectRefused(world, fresh, null, /refused update 2: /);
+    out = await expectRefused(world, fresh, null, new RegExp(`refused update ${u(2)}: `));
   } finally {
     up();
   }
@@ -218,7 +228,7 @@ test("compromised git host: a different commit stored under the pinned id is ref
 
 test("the owner sees each refusal on the Machines page", async ({ owner }) => {
   await owner.goto("/machines");
-  await expect(owner.getByText(/refused update 2: couldn't fetch the knowledge repo/).first()).toBeVisible();
-  await expect(owner.getByText(/refused update 1: its signature was refused/).first()).toBeVisible();
+  await expect(owner.getByText(new RegExp(`refused update ${u(2)}: couldn't fetch the knowledge repo`)).first()).toBeVisible();
+  await expect(owner.getByText(new RegExp(`refused update ${u(1)}: its signature was refused`)).first()).toBeVisible();
   await shot(owner, "machines page lists the refusals");
 });

@@ -1,5 +1,5 @@
-//! Background sync's worker: the delegated update that follows a routine save, built,
-//! pushed and stored off the request (decision "Coalesced Live release worker").
+//! Background sync's worker: the delegated update that follows a save, built, pushed and
+//! stored off the request (decisions "Coalesced Live release worker" and 0108).
 //!
 //! A save commits under the git lock, asks the worker for a round ([`Worker::request`])
 //! and answers the page as soon as that round's checks have a verdict: signed, or waiting
@@ -11,22 +11,32 @@
 //!
 //! 1. **Check and sign, under the git lock.** Take the time *after* the lock (an expired or
 //!    revoked delegation can never sign), note which requests the round covers, pin the
-//!    exact commit `C`, check every commit since the last update for provenance and the
-//!    whole range for routine scope (an agent's `mcp` commit, an outside commit, or a hook,
-//!    MCP server, script or build anywhere in it stops the whole batch for the owner's
-//!    tap), then sign and verify the update in memory.
+//!    exact commit `C`, and check what the delegation's scope allows. Under the full scope
+//!    of seamless background sync (decision 0108) that is everything but a change to the
+//!    trusted passkeys (the builds machines run are carried forward unchanged, and a key
+//!    in `mcp.toml` is never pushed). Under a routine-only delegation from before, every
+//!    commit since the last update is checked for provenance and the whole range for
+//!    routine scope (an agent's `mcp` commit, an outside commit, or a hook, MCP server,
+//!    script or build anywhere in it stops the whole batch for the owner's tap). Then
+//!    sign and verify the update in memory, as a machine will.
 //! 2. **Push, outside the lock.** Only `C`, by id (`C:refs/heads/<branch>`, never `HEAD`).
 //! 3. **Store, under the lock again.** With a fresh time: the delegation must still be
 //!    active and still verify the signature, and no other update may have been stored
 //!    since step 1. Only then is the update saved (which wakes machines). A failed push
 //!    stores nothing, and the change stays waiting.
 //!
-//! If saves arrived meanwhile, the worker runs another round. It never reloads the MCP
-//! gateway: a delegated update can't change an MCP server.
+//! If saves arrived meanwhile, the worker runs another round. Once an update is stored the
+//! hub's MCP gateway reloads, so a new or edited MCP server goes live at once.
+//!
+//! Saves ask for a round themselves. Everything else that commits (an agent through
+//! `/gateway/mixtape`, a `git commit` in a terminal) is noticed by [`watch`], which looks
+//! at the repos' refs every 2 seconds, asks for a round when they moved, and retries a
+//! push that failed with a growing pause, so an offline remote is never hammered.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use mixtape_core::release::{Manifest, SignedRelease, SourceId};
+use mixtape_core::release::{DelegationScope, Manifest, SignedRelease, SourceId};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
@@ -101,9 +111,16 @@ impl Worker {
         self.changed.send_replace(());
     }
 
+    /// Whether a round is running, and the outcome of the last one that settled: what the
+    /// transport bar's sync key, Home and Settings show.
+    pub(crate) fn activity(&self) -> (bool, Option<AutoReleaseOutcome>) {
+        let st = self.state();
+        (st.running, st.last.as_ref().and_then(|r| r.outcome.clone()))
+    }
+
     /// Asks for a round covering everything committed so far, starting the loop when it
     /// is idle. Returns the request's number.
-    fn request(&self, s: &AppState, w: &Arc<Writer>) -> u64 {
+    pub(crate) fn request(&self, s: &AppState, w: &Arc<Writer>) -> u64 {
         let (n, start) = {
             let mut st = self.state();
             st.requested += 1;
@@ -189,11 +206,15 @@ async fn run(s: AppState, w: Arc<Writer>) {
                     });
                 match &outcome {
                     AutoReleaseOutcome::Released(n) => {
-                        tracing::warn!("update {n} auto-released via active delegation");
+                        tracing::warn!("update {n} sent by background sync");
                     }
                     other => tracing::warn!("update {number} not sent: {other:?}"),
                 }
                 s.invalidate().await;
+                if matches!(outcome, AutoReleaseOutcome::Released(_)) {
+                    // A new or edited MCP server goes live on the hub's gateway at once.
+                    crate::gateway::reload(&s).await;
+                }
                 w.sync.update(|st| {
                     st.pushing = false;
                     if let Some(r) = st.last.as_mut().filter(|r| r.covered == covered) {
@@ -267,6 +288,110 @@ pub(crate) async fn flush(s: &AppState) -> AutoReleaseOutcome {
         .await
 }
 
+/// Asks for a round without waiting for it, when background sync is on: after a commit
+/// that didn't come through a page's save (an agent's write, an outside commit).
+pub(crate) fn nudge(s: &AppState) {
+    let Some(w) = s.writer.as_ref() else {
+        return;
+    };
+    if w.delegation.is_active(crate::clients::now())
+        && tokio::runtime::Handle::try_current().is_ok()
+    {
+        w.sync.request(s, w);
+    }
+}
+
+/// How often [`watch`] looks at the repos' refs.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// The first pause before a failed push is tried again; it doubles up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_mins(15);
+
+/// When the watcher asks for the next round: the refs it last saw, and the retry pause
+/// after a round that couldn't send.
+#[derive(Debug, Default)]
+pub(crate) struct Watch {
+    seen: Option<u64>,
+    retry: Option<(Instant, Duration)>,
+}
+
+impl Watch {
+    /// Whether to ask for a round now, given the refs' fingerprint `print` (None when it
+    /// couldn't be read), the last settled outcome and whether a round is running. The
+    /// first look only notes the refs: the hub sends what waits at start on its own.
+    pub(crate) fn due(
+        &mut self,
+        print: Option<u64>,
+        last: Option<&AutoReleaseOutcome>,
+        running: bool,
+        now: Instant,
+    ) -> bool {
+        if running {
+            return false;
+        }
+        let moved = match (self.seen, print) {
+            (Some(seen), Some(p)) => seen != p,
+            _ => false,
+        };
+        if print.is_some() {
+            self.seen = print;
+        }
+        let failed = matches!(last, Some(AutoReleaseOutcome::Failed(_)));
+        if !failed {
+            self.retry = None;
+            return moved;
+        }
+        // A failed round: a new commit tries at once; otherwise wait the pause out.
+        let (at, pause) = *self.retry.get_or_insert((now, RETRY_FIRST));
+        if moved {
+            return true;
+        }
+        if now.duration_since(at) >= pause {
+            self.retry = Some((now, (pause * 2).min(RETRY_MAX)));
+            return true;
+        }
+        false
+    }
+}
+
+/// Background sync for commits made outside the hub's pages: every [`WATCH_EVERY`] it
+/// reads the fingerprint of the store repos' refs and asks for a round when they moved,
+/// or when a failed push's pause is over. Asks nothing while sync is paused or off. Also
+/// sends, once, whatever waits when the hub starts.
+pub(crate) fn watch(s: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+    let w = Arc::clone(s.writer.as_ref()?);
+    let s = s.clone();
+    Some(tokio::spawn(async move {
+        let print = || {
+            let sources = Arc::clone(&s.sources);
+            tokio::task::spawn_blocking(move || {
+                let mut roots = vec![sources.knowledge.as_path()];
+                roots.extend(sources.public_skills.as_deref());
+                roots.extend(sources.projects.iter().map(|p| p.root.as_path()));
+                mixtape_fs::read_cache::commit_fingerprint(&roots)
+            })
+        };
+        // The refs are noted before the start's round is asked for, so a commit that lands
+        // between the two is seen as a move.
+        let mut watch = Watch {
+            seen: print().await.ok(),
+            retry: None,
+        };
+        nudge(&s);
+        loop {
+            tokio::time::sleep(WATCH_EVERY).await;
+            let print = print().await.ok();
+            if !w.delegation.is_active(crate::clients::now()) {
+                continue;
+            }
+            let (running, last) = w.sync.activity();
+            if watch.due(print, last.as_ref(), running, Instant::now()) {
+                w.sync.request(&s, &w);
+            }
+        }
+    }))
+}
+
 /// Waits until the worker has nothing left to do.
 #[cfg(test)]
 pub(crate) async fn settle(s: &AppState) {
@@ -304,64 +429,107 @@ fn check_and_sign(writer: &Writer, sources: &mixtape_fs::Sources) -> (u64, Check
 
 fn check(writer: &Writer, sources: &mixtape_fs::Sources, now: u64) -> Checked {
     let settled = Checked::Settled;
-    if !writer.delegation.is_active(now) || !has_owner_release(writer) {
+    let Some(scope) = writer.delegation.scope(now) else {
+        return settled(AutoReleaseOutcome::NotDelegated);
+    };
+    let latest_signed = writer.releases.latest();
+    // Under a full delegation the hub signs Update 1 too (decision 0108); a routine-only
+    // one needs an update the owner's passkey signed first.
+    let previous = match latest_signed.as_ref().map(decode_manifest) {
+        Some(Some(previous)) => Some(previous),
+        Some(None) => {
+            return settled(AutoReleaseOutcome::Failed(
+                "Latest release manifest could not be read.".to_owned(),
+            ));
+        }
+        None if scope == DelegationScope::Full => None,
+        None => return settled(AutoReleaseOutcome::NotDelegated),
+    };
+    if scope == DelegationScope::RoutineOnly && !has_owner_release(writer) {
         return settled(AutoReleaseOutcome::NotDelegated);
     }
-    let Some(latest_signed) = writer.releases.latest() else {
-        return settled(AutoReleaseOutcome::NotDelegated);
-    };
-    let Some(previous) = decode_manifest(&latest_signed) else {
-        return settled(AutoReleaseOutcome::Failed(
-            "Latest release manifest could not be read.".to_owned(),
-        ));
-    };
     let current_keys = writer.signer.owner_keys();
-    if current_keys != previous.owner_keys {
+    if current_keys.is_empty() {
+        return settled(AutoReleaseOutcome::NotDelegated);
+    }
+    // Every scope: machines take a new passkey list only from the owner's own signature.
+    if previous
+        .as_ref()
+        .is_some_and(|p| p.owner_keys != current_keys)
+    {
         return settled(AutoReleaseOutcome::NeedsPasskey(vec![
             "trusted owner passkeys changed (requires a passkey tap)".to_owned(),
         ]));
     }
     let open = |root: &std::path::Path| writer.repo(root);
     let read = release::read_sources(sources, &open);
+    // Nothing with a key in mcp.toml leaves the hub, whoever signs.
     if let Err(e) = super::check_knowledge_keys(&read) {
-        return settled(AutoReleaseOutcome::NeedsPasskey(vec![e]));
+        return settled(match scope {
+            DelegationScope::Full => AutoReleaseOutcome::Failed(e),
+            DelegationScope::RoutineOnly => AutoReleaseOutcome::NeedsPasskey(vec![e]),
+        });
     }
-    let number = latest_signed.number + 1;
+    let previous_number = latest_signed.as_ref().map(|r| r.number);
+    let number = previous_number.map_or(1, |n| n + 1);
     let (mut candidate, _skipped) = match release::build_from(
         &read,
         sources,
         &open,
         number,
         writer.origin(),
-        previous.owner_keys.clone(),
+        current_keys,
         now,
     ) {
         Ok(built) => built,
-        Err(e) => return settled(AutoReleaseOutcome::NeedsPasskey(vec![e])),
+        Err(e) => {
+            return settled(match scope {
+                DelegationScope::Full => AutoReleaseOutcome::Failed(e),
+                DelegationScope::RoutineOnly => AutoReleaseOutcome::NeedsPasskey(vec![e]),
+            });
+        }
     };
-    candidate.delegations_not_before = previous.delegations_not_before;
-    // A new mixtaped build runs new code on every machine: never routine. Background sync
-    // carries the builds the last update named forward and never takes them from `dist`;
-    // machines refuse a delegated update that changes them (`mixtape_client::scope`).
-    candidate.client_builds.clone_from(&previous.client_builds);
-    if candidate.projects != previous.projects {
-        return settled(AutoReleaseOutcome::NeedsPasskey(vec![
-            "registered projects or their remotes changed (requires a passkey tap)".to_owned(),
-        ]));
-    }
-    if candidate.sources.is_empty()
-        || (candidate.sources == previous.sources
-            && candidate.owner_keys == previous.owner_keys
-            && candidate.projects == previous.projects)
-    {
+    // The revocation epoch only moves forward: after Pause and Resume, the first update
+    // the new delegation signs ends the old one on every machine.
+    candidate.delegations_not_before = [
+        writer.delegation.revoked_before(),
+        previous.as_ref().and_then(|p| p.delegations_not_before),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    // A new mixtaped build runs new code on every machine: never background sync's to
+    // send. It carries the builds the last update named forward (none for Update 1) and
+    // never takes them from `dist`; machines refuse a delegated update that changes them
+    // (`mixtape_client::scope`).
+    candidate.client_builds = previous
+        .as_ref()
+        .map_or_else(Default::default, |p| p.client_builds.clone());
+    if candidate.sources.is_empty() {
         return settled(AutoReleaseOutcome::UpToDate);
     }
-    match super::auto_release_reasons(sources, &read, &previous, &candidate) {
-        Ok(reasons) if reasons.is_empty() => {}
-        Ok(reasons) => return settled(AutoReleaseOutcome::NeedsPasskey(reasons)),
-        Err(e) => return settled(AutoReleaseOutcome::Failed(e)),
+    if let Some(previous) = &previous {
+        if candidate.sources == previous.sources
+            && candidate.owner_keys == previous.owner_keys
+            && candidate.projects == previous.projects
+        {
+            return settled(AutoReleaseOutcome::UpToDate);
+        }
+        if scope == DelegationScope::RoutineOnly {
+            if candidate.projects != previous.projects {
+                return settled(AutoReleaseOutcome::NeedsPasskey(vec![
+                    "registered projects or their remotes changed (requires a passkey tap)"
+                        .to_owned(),
+                ]));
+            }
+            match super::auto_release_reasons(sources, &read, previous, &candidate) {
+                Ok(reasons) if reasons.is_empty() => {}
+                Ok(reasons) => return settled(AutoReleaseOutcome::NeedsPasskey(reasons)),
+                Err(e) => return settled(AutoReleaseOutcome::Failed(e)),
+            }
+        }
     }
-    match sign(writer, &candidate, latest_signed.number, now) {
+    match sign(writer, &candidate, previous_number, now) {
         Ok(release) => Checked::Signed(Box::new(Signed {
             number,
             release,
@@ -375,7 +543,7 @@ fn check(writer: &Writer, sources: &mixtape_fs::Sources, now: u64) -> Checked {
 fn sign(
     writer: &Writer,
     candidate: &Manifest,
-    previous: u64,
+    previous: Option<u64>,
     now: u64,
 ) -> Result<SignedRelease, AutoReleaseOutcome> {
     let bytes = serde_json::to_vec(candidate).map_err(|_| {
@@ -394,14 +562,14 @@ fn sign(
 fn verify(
     writer: &Writer,
     signed: &SignedRelease,
-    previous: u64,
+    previous: Option<u64>,
     now: u64,
 ) -> Result<mixtape_verify::VerifiedRelease, AutoReleaseOutcome> {
     mixtape_verify::verify_release_at(
         signed,
         writer.origin(),
         &writer.signer.owner_keys(),
-        Some(previous),
+        previous,
         now,
         writer.delegation.revoked_before(),
     )
@@ -439,8 +607,8 @@ fn push_and_store(writer: &Writer, signed: &Signed) -> AutoReleaseOutcome {
     if !writer.delegation.is_active(now) {
         return AutoReleaseOutcome::NotDelegated;
     }
-    let previous = signed.number - 1;
-    if writer.releases.numbers().last().copied() != Some(previous) {
+    let previous = signed.number.checked_sub(1).filter(|n| *n > 0);
+    if writer.releases.numbers().last().copied() != previous {
         return AutoReleaseOutcome::Failed(
             "Another update was stored while this one was pushed; it goes with the next."
                 .to_owned(),
@@ -465,6 +633,7 @@ pub(crate) mod tests {
     use axum::http::{StatusCode, header};
     use serde_json::Value;
 
+    use super::{RETRY_FIRST, RETRY_MAX, Watch};
     use crate::distribute::tests::{SendHub, assertion, call, git};
     use crate::distribute::{AutoReleaseOutcome, Waiting, decode_b64, settle, waiting};
 
@@ -631,8 +800,10 @@ pub(crate) mod tests {
         assert!(placements.contains("claude-code"), "{placements}");
     }
 
+    /// Under background sync's full scope an agent's commit is just another change: it
+    /// goes out with the owner's save that follows it (decision 0108).
     #[tokio::test]
-    async fn an_agents_commit_in_a_batch_holds_the_whole_batch_for_the_passkey() {
+    async fn an_agents_commit_in_a_batch_goes_out_with_it() {
         let hub = unlocked_hub().await;
         pre_receive(&hub, "sleep 0.6");
         let first = toggle(&hub, false).await;
@@ -650,20 +821,61 @@ pub(crate) mod tests {
             ],
         );
         let second = toggle(&hub, true).await;
-        assert_eq!(second["sent"], false, "{second}");
+        assert_eq!(second["needs_passkey"], false, "{second}");
         settle(&hub.state).await;
-        assert_eq!(
-            hub.writer().releases.numbers(),
-            vec![1, 2],
-            "only the first"
-        );
-        let again = crate::distribute::try_auto_release(&hub.state).await;
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3]);
+        assert_eq!(pinned(&hub), head(&hub), "the agent's commit went too");
+        assert_eq!(remote_main(&hub), head(&hub));
+    }
+
+    /// The watcher asks for a round when the refs move, not on its first look or while a
+    /// round runs, and after a failed push retries on a doubling pause (or at once on a new
+    /// commit).
+    #[test]
+    fn the_watcher_asks_on_new_commits_and_backs_off_after_a_failed_push() {
+        let t0 = Instant::now();
+        let mut w = Watch::default();
         assert!(
-            matches!(&again, AutoReleaseOutcome::NeedsPasskey(r) if r.iter().any(|r| r.contains("MCP or outside commits"))),
-            "{again:?}"
+            !w.due(Some(1), None, false, t0),
+            "the first look only notes"
         );
-        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
-        assert_ne!(remote_main(&hub), head(&hub), "the batch wasn't pushed");
+        assert!(!w.due(Some(1), None, false, t0), "nothing moved");
+        assert!(!w.due(None, None, false, t0), "refs settling");
+        assert!(w.due(Some(2), None, false, t0), "a new commit");
+        assert!(!w.due(Some(3), None, true, t0), "a round is running");
+        assert!(w.due(Some(3), None, false, t0), "seen once the round ends");
+        let released = AutoReleaseOutcome::Released(4);
+        assert!(!w.due(Some(3), Some(&released), false, t0));
+
+        let failed = AutoReleaseOutcome::Failed("Update 5 couldn't be pushed: down".into());
+        assert!(
+            !w.due(Some(3), Some(&failed), false, t0),
+            "the pause starts"
+        );
+        assert!(!w.due(Some(3), Some(&failed), false, t0 + RETRY_FIRST / 2));
+        assert!(
+            w.due(Some(3), Some(&failed), false, t0 + RETRY_FIRST),
+            "retry"
+        );
+        let t1 = t0 + RETRY_FIRST;
+        assert!(
+            !w.due(Some(3), Some(&failed), false, t1 + RETRY_FIRST),
+            "doubled"
+        );
+        assert!(w.due(Some(3), Some(&failed), false, t1 + RETRY_FIRST * 2));
+        assert!(
+            w.due(Some(4), Some(&failed), false, t1 + RETRY_FIRST * 2),
+            "a new commit"
+        );
+        // Never longer than the cap.
+        let mut far = t1 + RETRY_FIRST * 2;
+        for _ in 0..12 {
+            far += RETRY_MAX;
+            assert!(w.due(Some(4), Some(&failed), false, far));
+        }
+        // Sent: the pause is forgotten.
+        assert!(!w.due(Some(4), Some(&released), false, far));
+        assert!(!w.due(Some(4), Some(&failed), false, far), "a fresh pause");
     }
 
     /// The round takes its time under the git lock: revoked while it waited, it can't sign.

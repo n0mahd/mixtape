@@ -840,9 +840,9 @@ pub(crate) struct AutoUpdates {
 
 impl AutoUpdates {
     pub(crate) fn of(s: &AppState, snap: &crate::views::Snapshot, signed_in: bool) -> Self {
-        let Some(w) = s.writer.as_ref().filter(|_| signed_in) else {
+        if s.writer.is_none() || !signed_in {
             return Self::default();
-        };
+        }
         let placements = &snap.catalog.placements;
         let rows = snap
             .catalog
@@ -859,10 +859,7 @@ impl AutoUpdates {
                 (format!("{}/{}", sk.home.key(), sk.name), row)
             })
             .collect();
-        Self {
-            rows,
-            send: w.settings().send_on_save,
-        }
+        Self { rows, send: true }
     }
 
     /// The switch for the row whose key is `home/name`, if it is tracked.
@@ -1052,7 +1049,7 @@ pub(crate) async fn list(
             left_out: unchecked(&locked, last.as_deref()),
             updatable,
             auto_update_all,
-            send_on_save: s.writer.as_ref().is_some_and(|w| w.settings().send_on_save),
+            send_on_save: s.writer.is_some(),
         }
         .render()?,
     )
@@ -1261,7 +1258,7 @@ pub(crate) async fn preview(
                 ..
             }
         );
-    let send_on_save = sends && s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
+    let send_on_save = sends && s.writer.is_some();
     let mut view = UpdatePage {
         page,
         action: here,
@@ -1654,8 +1651,7 @@ pub(crate) async fn batch_preview_page(
             }
         })
         .collect();
-    let send_on_save =
-        touches_knowledge && s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
+    let send_on_save = touches_knowledge && s.writer.is_some();
     Ok(Html(
         UpdatesAllPage {
             page,
@@ -1887,7 +1883,7 @@ pub(crate) async fn add_github_form(
     } else {
         q.scope
     };
-    let send_on_save = s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
+    let send_on_save = s.writer.is_some();
     Ok(Html(
         AddGitHubPage {
             page,
@@ -1997,8 +1993,7 @@ pub(crate) async fn add_github_discover(
     } else {
         form.target.clone()
     };
-    let send_on_save =
-        target_str == "global" && s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
+    let send_on_save = target_str == "global" && s.writer.is_some();
 
     let (home, _, _, _) = match discover::resolve_target(&s, &target_str) {
         Ok(t) => t,

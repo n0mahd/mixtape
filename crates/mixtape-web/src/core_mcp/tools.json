@@ -173,7 +173,7 @@
   },
   {
     "name": "upsert_skill",
-    "description": "Create or update a skill's SKILL.md and optional supporting files in one git commit. Changes commit locally and reach machines only after you tap your passkey on the hub.",
+    "description": "Create or update a skill's SKILL.md and optional supporting files in one git commit. Changes commit on the hub and background sync carries them to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -221,7 +221,7 @@
   },
   {
     "name": "delete_skill",
-    "description": "Safely delete a skill folder and clean up its placement entry in one git commit. Changes reach machines only after a passkey tap on the hub.",
+    "description": "Safely delete a skill folder and clean up its placement entry in one git commit. Background sync carries the change to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -242,7 +242,7 @@
   },
   {
     "name": "set_skill_placement",
-    "description": "Update a skill's exceptions in mixtape/placements.toml (agents_off and/or only_projects) in one git commit. Changes reach machines only after a passkey tap on the hub.",
+    "description": "Update a skill's exceptions in mixtape/placements.toml (agents_off and/or only_projects) in one git commit. Background sync carries the change to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -280,7 +280,7 @@
   },
   {
     "name": "upsert_hook",
-    "description": "Create or update a Global hook (hook.toml, run.sh, and executable carried script) in hooks/<name>/ in one git commit. Refuses secrets. Changes reach machines only after you review and tap your passkey on the hub.",
+    "description": "Create or update a Global hook (hook.toml, run.sh, and executable carried script) in hooks/<name>/ in one git commit. Refuses secrets. Background sync carries the change to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -357,7 +357,7 @@
   },
   {
     "name": "upsert_instruction",
-    "description": "Create or update Global AGENTS.md or a project's AGENTS.md / CLAUDE.md in one git commit. Changes reach machines only after a passkey tap on the hub.",
+    "description": "Create or update Global AGENTS.md or a project's AGENTS.md / CLAUDE.md in one git commit. Background sync carries the change to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -404,7 +404,7 @@
   },
   {
     "name": "set_skill_agents",
-    "description": "Turn a skill on or off for one agent (or every agent) in mixtape/placements.toml, as one git commit. Waits for the owner's passkey tap like every write here.",
+    "description": "Turn a skill on or off for one agent (or every agent) in mixtape/placements.toml, as one git commit. Background sync carries it to the owner's machines, like every write here.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -434,7 +434,7 @@
   },
   {
     "name": "add_skill_from_github",
-    "description": "Add skills from a public GitHub repository (owner/repo, a GitHub URL, or a URL to a folder). Every file is checked against its git SHA and scanned; a flagged skill or one with a runnable script is refused (the owner adds those on the hub's Add from GitHub page). Commits to git on the hub and waits for the owner's passkey tap.",
+    "description": "Add skills from a public GitHub repository (owner/repo, a GitHub URL, or a URL to a folder). Every file is checked against its git SHA and scanned; a flagged skill or one with a runnable script is refused (the owner adds those on the hub's Add from GitHub page). Commits to git on the hub; background sync carries it to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {

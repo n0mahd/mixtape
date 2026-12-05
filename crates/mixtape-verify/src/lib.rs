@@ -486,7 +486,9 @@ pub enum ReleaseRefused {
         "the update must carry either an owner signature or a delegated signature, not both or neither"
     )]
     AmbiguousSignature,
-    #[error("the first update on a machine must be signed by an owner passkey")]
+    #[error(
+        "the first update on a machine must be signed by an owner passkey or a full-scope delegation"
+    )]
     DelegatedFirstRelease,
     #[error("a delegated update cannot change trusted owner passkeys")]
     DelegatedKeyChange,
@@ -598,8 +600,10 @@ fn verify_delegation_inner(
     if parsed.hub != hub && parsed.hub != origin {
         return Err(VerifyError::DelegationInvalid("wrong hub"));
     }
-    if parsed.scope != DelegationScope::RoutineOnly {
-        return Err(VerifyError::DelegationScopeExceeded);
+    // Both scopes are known; each machine enforces what its scope allows
+    // (`mixtape_client::scope`), and no delegation may change the owner keys (below).
+    match parsed.scope {
+        DelegationScope::RoutineOnly | DelegationScope::Full => {}
     }
     // Validate that the delegate public key is a valid 32-byte Ed25519 point.
     let pk_bytes = decode(&parsed.delegate_public_key, "delegate public key")?;
@@ -733,12 +737,15 @@ fn verify_release_inner(
             })
         }
         (None, Some(del)) => {
-            if last_applied.is_none() {
-                return Err(ReleaseRefused::DelegatedFirstRelease);
-            }
             let delegation =
                 verify_delegation_inner(&del.delegation, hub, keys, now, delegations_not_before)
                     .map_err(ReleaseRefused::Signature)?;
+            // A routine-only delegation never carries a machine's first update. A full one
+            // may (decision 0108): the owner's passkey signed it against the very keys
+            // this machine was paired with, for this hub.
+            if last_applied.is_none() && delegation.scope != DelegationScope::Full {
+                return Err(ReleaseRefused::DelegatedFirstRelease);
+            }
             let pk_bytes = decode(&delegation.delegate_public_key, "delegate public key")
                 .map_err(ReleaseRefused::Signature)?;
             let key = Key::parse(KeyAlg::EdDsa, &pk_bytes).map_err(ReleaseRefused::Signature)?;
@@ -764,6 +771,7 @@ fn verify_release_inner(
                 digest,
                 trust: TrustLevel::Delegated {
                     expires_at: delegation.expires_at,
+                    scope: delegation.scope,
                 },
             })
         }
@@ -828,6 +836,7 @@ pub fn already_applied(
                 .map_err(|_| ReleaseRefused::NotApplied)?;
             TrustLevel::Delegated {
                 expires_at: parsed.expires_at,
+                scope: parsed.scope,
             }
         }
         (Some(_), Some(_)) | (None, None) => return Err(ReleaseRefused::AmbiguousSignature),

@@ -95,12 +95,25 @@ export function manualReview(page, on = true) {
   page.__manualReview = on;
 }
 
-/** Enrols the first passkey through the first-run screen. */
+/**
+ * Enrols the first passkey through the first-run screen. The page then checks the new
+ * passkey once (the sign-in tap), which turns background sync on (decision 0108).
+ */
 export async function enrolFirstRun(page, world, name = "Verify laptop") {
   await page.goto(`${world.url}/signin`);
   await page.getByPlaceholder(/Laptop, phone/).fill(name);
   await page.getByRole("button", { name: "Create passkey" }).click();
   await page.waitForURL((u) => !u.pathname.startsWith("/signin"));
+}
+
+/**
+ * Pause sync from Settings, for journeys about the owner-signed Send (the path while
+ * sync is paused) rather than background sync.
+ */
+async function pauseSyncAtStart(page) {
+  await page.goto("/settings#sync");
+  await page.locator("#sync").getByRole("button", { name: "Pause sync" }).click();
+  await page.locator('#sync[data-sync="paused"]').waitFor();
 }
 
 /** Signs in with the passkey the authenticator already holds. */
@@ -112,12 +125,15 @@ export async function signIn(page, world, next = "/") {
 
 /**
  * Test with one world per spec file (serial), and `owner`: a page signed in with a fresh
- * passkey. Use `test.use({ worldOptions: {...} })` to change how the world starts and
- * `test.use({ enrol: false })` to start signed out with no passkey.
+ * passkey, with background sync on (the enrolment's check turns it on). Use
+ * `test.use({ worldOptions: {...} })` to change how the world starts,
+ * `test.use({ enrol: false })` to start signed out with no passkey, and
+ * `test.use({ sync: false })` to start with sync paused (Send is then one tap per update).
  */
 export const test = base.extend({
   worldOptions: [{}, { option: true, scope: "worker" }],
   enrol: [true, { option: true, scope: "worker" }],
+  sync: [true, { option: true, scope: "worker" }],
   world: [
     async ({ worldOptions }, use, workerInfo) => {
       const w = await createWorld(`${workerInfo.project.name}-w${workerInfo.workerIndex}`, worldOptions);
@@ -128,7 +144,7 @@ export const test = base.extend({
   ],
   // One browser context and passkey per worker, so journeys in a file share a session.
   ownerSession: [
-    async ({ browser, world, enrol }, use, workerInfo) => {
+    async ({ browser, world, enrol, sync }, use, workerInfo) => {
       const context = await browser.newContext({
         ...workerInfo.project.use,
         baseURL: world.url,
@@ -139,6 +155,7 @@ export const test = base.extend({
       const problems = watchConsole(page);
       const auth = await addAuthenticator(page);
       if (enrol) await enrolFirstRun(page, world);
+      if (enrol && !sync) await pauseSyncAtStart(page);
       await use({ context, page, auth, problems });
       await context.close();
     },

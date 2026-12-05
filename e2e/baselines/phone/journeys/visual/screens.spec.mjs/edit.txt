@@ -9,4 +9,4 @@ description: Ship the app to production
 ---
 # deploy
 Run the deploy script.
-Saving commits to the knowledge repo and sends it to your machines.
+Saving commits to the knowledge repo and syncs it to your machines.

@@ -22,11 +22,12 @@ pub const FORMAT: u32 = 1;
 /// ([`Manifest::delegations_not_before`]).
 pub const MAX_DELEGATION_TTL: u64 = 366 * 86_400;
 
-/// The lifetimes the owner can choose for background sync (decision "Configurable
-/// background sync key lifetime"). The default is a day.
+/// The lifetimes a background sync delegation can carry (decision "Configurable
+/// background sync key lifetime"). Since decision 0108 (seamless background sync) the hub
+/// issues only never-expiring delegations, ended by Pause sync: the default is
+/// [`Never`](Self::Never). The bounded ones stay for scripts and older delegations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DelegationLifetime {
-    #[default]
     #[serde(rename = "24h")]
     Day,
     #[serde(rename = "1w")]
@@ -35,6 +36,7 @@ pub enum DelegationLifetime {
     ThreeMonths,
     #[serde(rename = "1y")]
     Year,
+    #[default]
     #[serde(rename = "never")]
     Never,
 }
@@ -97,14 +99,22 @@ impl DelegationLifetime {
 /// assertion (`SHA-256(manifest_bytes)`).
 pub const DELEGATION_CHALLENGE_DOMAIN: &[u8] = b"mixtape-delegation-v1\0";
 
-/// What a timed passkey delegation permits.
+/// What a passkey delegation permits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DelegationScope {
     /// Routine background updates only: skills, instructions, memory, placements, and
     /// non-executing commands/subagents. Never hooks, MCP servers, key changes, project
-    /// remote changes, executable scripts, symlinks, or scanner-flagged content.
+    /// remote changes, executable scripts, symlinks, or scanner-flagged content. Kept so
+    /// delegations signed before decision 0108 keep their meaning.
     RoutineOnly,
+    /// Seamless background sync (decision 0108): every content and config change (skills,
+    /// instructions, memory, hooks, MCP servers, scripts, projects, sources), including
+    /// the first update a newly paired machine takes. Never a change to the trusted owner
+    /// passkeys or to the mixtaped builds machines run: those always need the owner's own
+    /// passkey signature over the update.
+    #[serde(rename = "full")]
+    Full,
 }
 
 /// An owner-authorised delegation granting an ephemeral hub Ed25519 key permission to sign
@@ -155,9 +165,12 @@ pub struct DelegatedSignature {
 pub enum TrustLevel {
     /// Signed directly by an enrolled owner passkey.
     Owner,
-    /// Signed by an ephemeral key authorised under an owner-signed routine-only delegation;
-    /// `None` when that delegation never expires.
-    Delegated { expires_at: Option<u64> },
+    /// Signed by an ephemeral key authorised under an owner-signed delegation of `scope`;
+    /// `expires_at` is `None` when that delegation never expires.
+    Delegated {
+        expires_at: Option<u64>,
+        scope: DelegationScope,
+    },
 }
 
 /// Which store repo a source is.
@@ -879,6 +892,19 @@ mod tests {
             never
         );
 
+        // Decision 0108: a full-scope delegation names its scope "full", and a routine-only
+        // one keeps the bytes it always had.
+        let full = Delegation {
+            scope: DelegationScope::Full,
+            ..never.clone()
+        };
+        let full_json = serde_json::to_string(&full).unwrap();
+        assert!(full_json.contains(r#""scope":"full""#), "{full_json}");
+        assert_eq!(
+            serde_json::from_str::<Delegation>(&full_json).unwrap(),
+            full
+        );
+
         // M4: delegations_not_before is omitted when None and round-trips when Some.
         let mut m_rev = manifest(6);
         assert!(
@@ -968,7 +994,7 @@ mod tests {
                 assert!(ttl <= MAX_DELEGATION_TTL, "{l:?}");
             }
         }
-        assert_eq!(DelegationLifetime::default(), DelegationLifetime::Day);
+        assert_eq!(DelegationLifetime::default(), DelegationLifetime::Never);
         assert_eq!(DelegationLifetime::from_key("2y"), None);
         assert_eq!(DelegationLifetime::Never.ttl_secs(), None);
     }

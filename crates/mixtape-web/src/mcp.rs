@@ -661,7 +661,7 @@ async fn show_form(
     let snap = s.snapshot().await?;
     let mut page = s.page(headers, "/mcp", title, &snap, &Scope::Global, false);
     "mcp.toml".clone_into(&mut page.totals);
-    let send_on_save = s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
+    let send_on_save = s.writer.is_some();
     Ok(Html(
         McpFormPage {
             page,
@@ -1150,7 +1150,7 @@ mod tests {
             json["next"].as_str().unwrap().starts_with("/mcp?saved="),
             "{json}"
         );
-        assert_eq!(json["send"], true, "Save sends");
+        assert_eq!(json["send"], false, "a save never asks for a tap");
         let text = mcp_toml(&hub);
         assert!(text.contains("[servers.browser]"), "{text}");
         assert!(

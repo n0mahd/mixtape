@@ -17,10 +17,16 @@ import {
 } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "send" } });
+// Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
+test.use({ sync: false });
 test.describe.configure({ mode: "serial" });
 
 let laptop;
-let first; // update 1 as served, with the owner's genuine assertion
+let first; // the first update the owner sends here, with its genuine assertion
+let base; // updates before this file's first Send (background sync's, at enrolment)
+let servedBase; // the number laptop is served before that
+/** The update number laptop is served now (null when there is none). */
+const servedNumber = async (world) => (await servedRelease(world, laptop))?.number ?? null;
 
 const json = (world, route, body, { cookie, csrf, origin = world.url } = {}) =>
   request(world, {
@@ -42,12 +48,15 @@ async function updatesShown(owner) {
 
 test("closing the passkey prompt sends nothing", async ({ owner, world, auth }) => {
   laptop = await pairedMachine(world, "laptop", await pairCodeFromUi(owner));
+  base = await updatesShown(owner);
+  servedBase = await servedNumber(world);
   await owner.goto("/settings#updates");
   await auth.refuse();
   manualReview(owner);
   try {
-    await owner.getByRole("button", { name: "Send now" }).click();
-    // The first update lists every hook, so the tap is on "Check before sending" (0040).
+    await owner.getByRole("button", { name: "Send update" }).click();
+    // The first owner-signed update lists every hook, so the tap is on "Check before
+    // sending" (0040).
     await owner.waitForURL(/\/send\/review\//);
     await owner.locator("section[data-pending] [data-action='send']").click();
     await expect(owner.locator("section[data-pending] [data-error]")).toBeVisible();
@@ -56,8 +65,8 @@ test("closing the passkey prompt sends nothing", async ({ owner, world, auth }) 
     manualReview(owner, false);
     await auth.refuse(false);
   }
-  expect(await updatesShown(owner)).toBe(0);
-  expect(await servedRelease(world, laptop)).toBeNull();
+  expect(await updatesShown(owner)).toBe(base);
+  expect(await servedNumber(world)).toBe(servedBase);
 });
 
 test("send needs the session, its CSRF token and the hub's origin", async ({ owner, world }) => {
@@ -70,7 +79,7 @@ test("send needs the session, its CSRF token and the hub's origin", async ({ own
       expect(res.status, `${route} ${JSON.stringify({ ...as, cookie: !!as.cookie })}`).toBe(403);
     }
   }
-  expect(await servedRelease(world, laptop)).toBeNull();
+  expect(await servedNumber(world)).toBe(servedBase);
 });
 
 /** A WebAuthn assertion over the hub's `challenge` (base64url), made with `privateKey`. */
@@ -94,7 +103,8 @@ test("a stolen session without the passkey can't sign an update", async ({ owner
   const ownerId = Buffer.from(cred.credentialId, "base64").toString("base64url");
   const attacker = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
   for (const credentialId of [crypto.randomBytes(16).toString("base64url"), ownerId]) {
-    // The first update lists every hook, so it goes through "Check before sending" (0040);
+    // The first owner-signed update lists every hook, so it goes through "Check before
+    // sending" (0040);
     // the stolen session can load that page too, so the attacker does, and then signs.
     let start = await json(world, "/send/start", { next: "/settings" }, as);
     expect(start.status, start.body).toBe(200);
@@ -112,40 +122,42 @@ test("a stolen session without the passkey can't sign an update", async ({ owner
     expect(finish.status, finish.body).toBe(403);
     expect(finish.body).toContain("That signature didn't check out, so nothing was sent.");
   }
-  expect(await updatesShown(owner)).toBe(0);
-  expect(await servedRelease(world, laptop)).toBeNull();
+  expect(await updatesShown(owner)).toBe(base);
+  expect(await servedNumber(world)).toBe(servedBase);
   await shot(owner, "no update after the forged signatures");
 });
 
 test("the owner's passkey sends; its assertion can't be reused for another update", async ({ owner, world, auth }) => {
-  expect(await sendNow(owner)).toBe(1);
-  await shot(owner, "update 1 sent with the passkey");
+  const one = base + 1;
+  expect(await sendNow(owner)).toBe(one);
+  await shot(owner, "update sent with the passkey");
   first = await servedRelease(world, laptop);
-  expect(first.number).toBe(1);
+  expect(first.number).toBe(one);
 
-  // A new change, saved but not sent: the owner closes the passkey prompt.
+  // A new change, saved but not sent (sync is paused).
   await owner.goto("/memory/user-tz/edit");
   await owner.locator("#editor-text").fill("---\nname: user-tz\ndescription: The owner's time zone\nmetadata:\n  type: user\n  host: all\n---\nPacific.\n");
-  await auth.refuse();
+  const taps = (await auth.credentials())[0].signCount;
   await owner.getByRole("button", { name: "Save" }).click();
-  await owner.waitForURL(/notsent=1/);
-  await auth.refuse(false);
-  await expect(owner.getByRole("status")).toContainText("Saved. Not on your machines yet");
+  await owner.waitForURL(/saved=/);
+  // Sync is paused: committed on the hub, not sent.
+  await expect(owner.getByRole("status")).toContainText("Saved and committed as");
+  expect((await auth.credentials())[0].signCount, "a save asks for no tap").toBe(taps);
   await shot(owner, "saved, not sent");
 
-  // Attacker with the session: starts update 2 and finishes it with update 1's genuine
-  // owner assertion, which was made for a different challenge.
+  // Attacker with the session: starts the next update and finishes it with the last one's
+  // genuine owner assertion, which was made for a different challenge.
   const { cookie, csrf } = await ownerSecrets(owner);
   const start = await json(world, "/send/start", { next: "/" }, { cookie: cookie.value, csrf });
   expect(start.status, start.body).toBe(200);
   const finish = await json(world, "/send/finish", { credential: first.signature, next: "/" }, { cookie: cookie.value, csrf });
   expect(finish.status).toBe(403);
-  expect((await servedRelease(world, laptop)).number).toBe(1);
-  expect(await updatesShown(owner)).toBe(1);
+  expect(await servedNumber(world)).toBe(one);
+  expect(await updatesShown(owner)).toBe(one);
 
   // The owner's own tap sends it.
-  expect(await sendNow(owner)).toBe(2);
-  expect((await servedRelease(world, laptop)).number).toBe(2);
+  expect(await sendNow(owner)).toBe(one + 1);
+  expect(await servedNumber(world)).toBe(one + 1);
   const run = await mixtaped(laptop, "run");
-  expect(run.out).toContain("Update 2 is applied.");
+  expect(run.out).toContain(`Update ${one + 1} is applied.`);
 });

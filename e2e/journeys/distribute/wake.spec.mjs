@@ -14,7 +14,7 @@ import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { BIN, machine, sandboxEnv } from "../../lib/world.mjs";
 import { openEditor, saveText } from "../../lib/catalog.mjs";
-import { copy, installHarnesses, mixtaped, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { copy, installHarnesses, mixtaped, pairMachine, pauseSync, resumeSync, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { skillMd } from "../../lib/library.mjs";
 import { clientRow, ledgerOf, noSideScroll, served, taps } from "../../lib/day.mjs";
 
@@ -77,7 +77,12 @@ function pdfTools(m) {
  * five seconds of the save, with nothing but the listener running there. Returns the
  * update's number.
  */
-async function saveAndConverge(owner, line) {
+/**
+ * Saves pdf-tools with `line` and waits for the listening machine to have it. Background
+ * sync sends the save; while sync is `paused`, the owner's Send update does (one tap), and
+ * the time is measured from that.
+ */
+async function saveAndConverge(owner, line, { paused = false } = {}) {
   // The listener starts at most one pass every 5 seconds; give the last one its gap so the
   // time measured is the wake's, not the cooldown's.
   const gap = 5200 - (Date.now() - lastPass);
@@ -86,7 +91,12 @@ async function saveAndConverge(owner, line) {
   await owner.goto("/skills/private/pdf-tools");
   await openEditor(owner, "pdf-tools");
   await saveText(owner, skillMd("pdf-tools", "Read and merge PDF files", line));
-  await expect(owner).toHaveURL(/\/skills\/private\/pdf-tools\?.*sent=1/);
+  if (paused) {
+    await expect(owner).not.toHaveURL(/sent=1/);
+    await sendNow(owner);
+  } else {
+    await expect(owner).toHaveURL(/\/skills\/private\/pdf-tools\?.*sent=1/);
+  }
   const saved = Date.now();
   await expect
     .poll(() => pdfTools(roamer), { timeout: CONVERGE_MS, intervals: [50] })
@@ -96,7 +106,7 @@ async function saveAndConverge(owner, line) {
   test.info().annotations.push({ type: "converged", description: `${took} ms after Save` });
   expect(took).toBeLessThanOrEqual(CONVERGE_MS);
   const n = before + 1;
-  expect(await updateCount(owner)).toBe(n);
+  await expect.poll(() => updateCount(owner)).toBe(n);
   await expect.poll(() => lastApplied(roamer), { timeout: CONVERGE_MS }).toBe(n);
   return n;
 }
@@ -105,38 +115,38 @@ test.afterAll(async () => {
   await wake?.stop();
 });
 
-test("a Save reaches a listening machine within five seconds, by passkey and by background sync", async ({ owner, world, auth }) => {
+test("a Save reaches a listening machine within five seconds, by background sync and by passkey", async ({ owner, world, auth }) => {
   roamer = machine(world, "roamer");
   installHarnesses(roamer, ["claude"]);
   await pairMachine(owner, world, roamer);
   await sendNow(owner);
+  const one = await updateCount(owner);
   const first = await mixtaped(roamer, ["run"]);
   expect(first.code, first.out).toBe(0);
-  expect(first.out).toContain("Update 1 is applied.");
+  expect(first.out).toContain(`Update ${one} is applied.`);
 
   wake = startWake(roamer);
   await expect.poll(() => wake.out(), { timeout: 10000 }).toContain(`Listening to ${world.url} for new updates.`);
-  // It hears update 1 on connect, which this machine already has: no pass.
+  // It hears the newest update on connect, which this machine already has: no pass.
   await new Promise((r) => setTimeout(r, 1500));
   expect(wake.out()).not.toContain("started a pass");
 
-  // 1. A save the passkey signs.
+  // 1. A save background sync signs, with no tap.
   const tapped = await taps(auth);
   const two = await saveAndConverge(owner, "Use qpdf. Woken by the hub.");
-  expect(await taps(auth), "Save asked for one tap").toBe(tapped + 1);
-  expect((await served(world, roamer)).by).toBe("passkey");
+  expect(two).toBe(one + 1);
+  expect(await taps(auth), "no tap").toBe(tapped);
+  expect((await served(world, roamer)).by).toBe("delegation");
   expect(roamer.link(".claude/skills/pdf-tools")).toBe(copy(roamer, "knowledge/skills/pdf-tools"));
 
-  // 2. A routine save background sync signs, with no tap.
-  await owner.goto("/");
-  const band = owner.locator("section[data-sync]");
-  await band.getByRole("button", { name: "Go live" }).click();
-  await expect(band).toHaveAttribute("data-sync", "live");
-  const unlocked = await taps(auth);
-  const three = await saveAndConverge(owner, "Use qpdf. Woken again, with no tap.");
+  // 2. With sync paused, the owner's Send update signs it: one tap.
+  await pauseSync(owner);
+  const paused = await taps(auth);
+  const three = await saveAndConverge(owner, "Use qpdf. Woken again, by the passkey.", { paused: true });
   expect(three).toBe(two + 1);
-  expect(await taps(auth), "no tap").toBe(unlocked);
-  expect((await served(world, roamer)).by).toBe("delegation");
+  expect(await taps(auth), "Send update took one tap").toBe(paused + 1);
+  expect((await served(world, roamer)).by).toBe("passkey");
+  await resumeSync(owner);
 
   test.info().attach("mixtaped wake output", { body: wake.out() });
   expect(wake.out().match(/started a pass/g)).toHaveLength(2);

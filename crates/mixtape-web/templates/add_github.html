@@ -55,7 +55,7 @@
         {% endfor %}
       </ul>
       <div class="add-foot">
-        <span class="editor-note">Adds to {% for t in targets %}{% if t.0 == target %}<strong>{{ t.1 }}</strong>{% endif %}{% endfor %} and tracks each skill for updates. Flagged skills start unticked: read what was found before you add one.{% if send_on_save %} Sending them to your machines asks for a passkey tap unless sync is Live and nothing added is flagged.{% endif %}</span>
+        <span class="editor-note">Adds to {% for t in targets %}{% if t.0 == target %}<strong>{{ t.1 }}</strong>{% endif %}{% endfor %} and tracks each skill for updates. Flagged skills start unticked: read what was found before you add one.{% if send_on_save %} Background sync sends them to your machines.{% endif %}</span>
         <button class="button-ink" type="submit">Add selected</button>
       </div>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>

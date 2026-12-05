@@ -139,8 +139,8 @@ Front page → V Machines. CLI tokens: Settings (top right) → III CLI tokens.
   installed once git is there), and after a real reboot: lingering keeps Ubuntu syncing
   with nobody logged in, while Arch (no lingering) applies nothing until mix logs in ·
   `e2e/vm/journeys/day-in-the-life-vms.spec.mjs`: two VMs taking routine updates through
-  their own timers, one offline past the delegation's expiry on its own clock refusing the
-  delegated update and caught up by a passkey-signed hook change, and stock Ubuntu's
+  their own timers, one offline a day on its own clock taking the delegated note and hook
+  change when it is back (the delegation never expires, decision 0108), and stock Ubuntu's
   AppArmor stopping the hub's bubblewrap check.
 
 ## Evidence

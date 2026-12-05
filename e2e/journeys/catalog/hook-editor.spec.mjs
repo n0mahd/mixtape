@@ -61,12 +61,12 @@ test("New hook: Preview checks it, a key is refused, Create commits and sends", 
   await expect(manifest).toContainText('harnesses = ["claude-code"]');
   await shot(owner, "preview clean");
 
-  // A new hook goes through Check before sending (autoReview confirms it).
+  // A new hook syncs like any save (decision 0108): no check page, no tap.
   await press(owner, owner.getByRole("button", { name: "Create" }), /\/hooks\?.*sent=1/);
   const commit = lastCommit(world, world.knowledge);
   expect(commit.subject).toBe("Create hook no-force-push in Mixtape");
   expect(commit.files.sort()).toEqual(["hooks/no-force-push/hook.toml", "hooks/no-force-push/run.sh"]);
-  expect(remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
+  await expect.poll(() => remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
   const row = section(owner, "In Mixtape").locator("details.row", { hasText: "no-force-push" });
   await expect(row).toHaveCount(1);
   await row.locator(":scope > summary").click();

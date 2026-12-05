@@ -36,8 +36,8 @@
         {% endfor %}
       </ul>
       <div class="rail-foot">
-        {% if let Some(live) = page.live %}
-        <a class="live-pill" href="/settings#background-sync" data-live="{% if live %}live{% else %}locked{% endif %}" aria-label="Sync mode: {% if live %}Live{% else %}Locked{% endif %}" title="{% if live %}Live: routine changes sync on their own{% else %}Locked: every change waits for a passkey tap{% endif %}"><span class="led {% if live %}live{% else %}locked{% endif %}" aria-hidden="true"></span><span class="label">{% if live %}Live{% else %}Locked{% endif %}</span></a>
+        {% if let Some(sy) = page.sync %}
+        <a class="live-pill" href="/settings#sync" data-sync="{{ sy.key() }}" aria-label="Sync: {{ sy.word() }}" title="{{ sy.title() }}"><span class="led {{ sy.led() }}" aria-hidden="true"></span><span class="label">{{ sy.word() }}</span></a>
         {% endif %}
         {% if page.can_sign_in %}
         {% if page.signed_in %}

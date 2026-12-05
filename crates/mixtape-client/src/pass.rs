@@ -329,7 +329,8 @@ fn waits_for_the_clock(checked: &release::Checked, clock: Clock) -> bool {
         && matches!(
             checked.release.trust_level(),
             TrustLevel::Delegated {
-                expires_at: Some(_)
+                expires_at: Some(_),
+                ..
             }
         )
         && (clock.synchronized)() == Some(false)
@@ -352,8 +353,8 @@ fn run_checked(
     let applied_before = !checked.newer
         && state.last_digest.as_deref() == Some(checked.release.digest_hex().as_str());
     if checked.newer
-        && matches!(checked.release.trust_level(), TrustLevel::Delegated { .. })
-        && let Err(reason) = crate::scope::check_manifest(checked.release.manifest(), state)
+        && let TrustLevel::Delegated { scope, .. } = checked.release.trust_level()
+        && let Err(reason) = crate::scope::check_manifest(checked.release.manifest(), state, scope)
     {
         out.problem(
             ProblemKind::DelegationRefused,
@@ -399,12 +400,21 @@ fn run_checked(
     if ok && !dry_run {
         next.last_applied = Some(n);
         next.last_digest = Some(checked.release.digest_hex());
-        if checked.newer && checked.release.trust_level() == TrustLevel::Owner {
+        if checked.newer {
+            let owner = checked.release.trust_level() == TrustLevel::Owner;
             let manifest = checked.release.into_manifest();
-            next.owner_keys = manifest.owner_keys;
+            // A delegated update can't change the keys or the builds (`crate::scope`
+            // refused it otherwise), so only the owner's signature moves them. Projects and
+            // sources follow every applied update: a full-scope delegation may change them.
+            if owner {
+                next.owner_keys = manifest.owner_keys;
+                next.last_client_builds = manifest.client_builds;
+            }
             next.last_projects = manifest.projects;
             next.last_sources = manifest.sources;
-            next.last_client_builds = manifest.client_builds;
+            // The revocation epoch only ever moves forward, whoever signed the update that
+            // carries it: after Pause and Resume, the first update the new delegation signs
+            // ends the old one on this machine.
             if let Some(cutoff) = manifest.delegations_not_before {
                 next.delegations_not_before = Some(
                     next.delegations_not_before

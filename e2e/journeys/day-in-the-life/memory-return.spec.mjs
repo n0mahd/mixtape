@@ -14,7 +14,7 @@ import { execFileSync } from "node:child_process";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
 import { lastCommit } from "../../lib/catalog.mjs";
-import { copy, installHarnesses, mixtaped, pairMachine, put, sendNow } from "../../lib/distribute.mjs";
+import { copy, installHarnesses, mixtaped, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { flash, press, remoteHead } from "../../lib/library.mjs";
 import { noSideScroll, taps } from "../../lib/day.mjs";
 
@@ -51,6 +51,10 @@ async function expand(row) {
   await expect(row).toHaveAttribute("open", "");
 }
 
+/** The first update both machines take, and update `k` of this day counted from it. */
+let first = 1;
+const u = (k) => first + k - 1;
+
 test("laptop's mixtaped sends its notes once; a note with a key stays there", async ({ owner, world }) => {
   workstation = machine(world, "workstation");
   laptop = machine(world, "laptop");
@@ -58,7 +62,8 @@ test("laptop's mixtaped sends its notes once; a note with a key stays there", as
   await pairMachine(owner, world, workstation);
   await pairMachine(owner, world, laptop);
   await sendNow(owner);
-  for (const m of [workstation, laptop]) expect(await run(m)).toContain("Update 1 is applied.");
+  first = await updateCount(owner);
+  for (const m of [workstation, laptop]) expect(await run(m)).toContain(`Update ${u(1)} is applied.`);
 
   // The owner's checkout of shop on laptop, where Claude Code writes its notes.
   fs.mkdirSync(path.join(laptop.home, "Projects"), { recursive: true });
@@ -134,18 +139,18 @@ test("Home's To review leads to Memory, where each note shows with a preview", a
   await shot(owner, "memory: from your machines, staging open");
 });
 
-test("Bring in commits the note and sends it with a tap; Decline drops the other", async ({ owner, world, auth }) => {
+test("Bring in commits the note and syncs it with no tap; Decline drops the other", async ({ owner, world, auth }) => {
   await owner.goto("/memory");
   const staging = proposalRow(owner, "staging.md");
   await expand(staging);
   const tapped = await taps(auth);
   await press(owner, staging.getByRole("button", { name: "Import staging.md from laptop" }), /\/memory\?.*sent=1/);
-  expect(await taps(auth), "one tap sends it").toBe(tapped + 1);
+  expect(await taps(auth), "background sync sends it with no tap").toBe(tapped);
   const commit = lastCommit(world, world.knowledge);
   expect(commit.subject).toBe("Bring Claude Code's note staging.md on shop in from laptop");
   expect(commit.files).toEqual(["memory/projects/shop/staging.md"]);
   expect(fs.readFileSync(path.join(world.knowledge, "memory/projects/shop/staging.md"), "utf8")).toBe(STAGING);
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15_000 }).toBe(commit.sha);
   await expect(proposalRow(owner, "staging.md")).toHaveCount(0);
   await shot(owner, "memory: staging brought in");
 
@@ -169,10 +174,10 @@ test("Bring in commits the note and sends it with a tap; Decline drops the other
 });
 
 test("the next update carries the note to workstation, and laptop sends nothing again", async () => {
-  expect(await run(workstation)).toContain("Update 2 is applied.");
+  expect(await run(workstation)).toContain(`Update ${u(2)} is applied.`);
   expect(fs.readFileSync(copy(workstation, "knowledge/memory/projects/shop/staging.md"), "utf8")).toBe(STAGING);
   const out = await run(laptop);
-  expect(out).toContain("Update 2 is applied.");
+  expect(out).toContain(`Update ${u(2)} is applied.`);
   expect(out, "the declined note isn't offered again").not.toContain("Sent the proposal");
 
   // Edited on laptop, it is a new proposal.

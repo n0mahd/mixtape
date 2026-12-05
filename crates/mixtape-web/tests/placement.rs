@@ -357,13 +357,11 @@ async fn the_page_script_gets_json_and_plain_forms_get_a_redirect() {
         "{body}"
     );
     assert_eq!(done["ok"], true, "{body}");
-    assert_eq!(done["send"], true, "{body}");
-    assert_eq!(done["needs_passkey"], true, "{body}");
+    // A save never asks for the passkey (decision 0108); with sync off here it is saved.
+    assert_eq!(done["send"], false, "{body}");
+    assert_eq!(done["needs_passkey"], false, "{body}");
     assert_eq!(done["sent"], false, "{body}");
-    assert_eq!(
-        done["message"], "Saved · tap your passkey to send",
-        "{body}"
-    );
+    assert_eq!(done["message"], "Saved", "{body}");
     // Without script: a redirect to the list with the row open and the flash.
     let (status, location, _) = send(
         &hub,

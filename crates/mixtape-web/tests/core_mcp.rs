@@ -516,7 +516,9 @@ async fn write_tools_commit_with_mcp_trailer_enforce_secrets_and_never_sign_rele
     assert_eq!(res["committed"], true);
     assert_eq!(res["sent_to_machines"], false);
     assert!(res["next_step"].as_str().unwrap().contains(ORIGIN));
-    assert!(res["next_step"].as_str().unwrap().contains("passkey"));
+    // Sync isn't on in this hub: the answer says where the owner resumes it.
+    assert_eq!(res["syncing"], false);
+    assert!(res["next_step"].as_str().unwrap().contains("resumes sync"));
     assert_eq!(commits(&hub.knowledge), before + 1);
     let msg = git(&hub.knowledge, &["log", "-1", "--format=%B"]);
     assert!(msg.contains("Mixtape-Change: mcp"), "{msg}");

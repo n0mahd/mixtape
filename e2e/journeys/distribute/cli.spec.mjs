@@ -35,7 +35,7 @@ test("a CLI token from Settings drives mixtaped machines and pair-code", async (
   let list = await mixtaped(ws, ["machines", "list"]);
   expect(list.code, list.out).toBe(0);
   expect(list.out).toContain("verify-hub  [hub]");
-  expect(list.out).toMatch(/laptop {2}\(1 paired\)\n {2}unknown {2}id=\S+ {2}no update yet/);
+  expect(list.out).toMatch(/laptop {2}\(1 paired\)\n {2}unknown {2}id=\S+ {2}hasn't applied an update/);
 
   const track = await mixtaped(ws, ["machines", "track", "nas"]);
   expect(track.out).toContain("Added nas to the hub's machine list.");

@@ -201,19 +201,16 @@ test("Settings adds a passkey and removes others, never the last", async ({ owne
 
 test("the settings switches save and change what Save does", async ({ owner }) => {
   await owner.goto("/settings");
-  const send = owner.getByRole("checkbox", { name: /Send on save/ });
+  // Send on save is gone (decision 0108): every save syncs in the background.
+  await expect(owner.getByRole("checkbox", { name: /Send on save/ })).toHaveCount(0);
   const push = owner.getByRole("checkbox", { name: /Push project repos/ });
-  await expect(send).toBeChecked();
   await expect(push).not.toBeChecked();
 
-  await owner.locator("label.switch", { hasText: "Send on save" }).click();
   await owner.locator("label.switch", { hasText: "Push project repos" }).click();
-  await expect(send).not.toBeChecked();
   await expect(push).toBeChecked();
   await owner.locator("#updates").getByRole("button", { name: "Save", exact: true }).click();
   await expect(owner.locator(".flash")).toHaveText("Settings saved.");
   await owner.reload();
-  await expect(send).not.toBeChecked();
   await expect(push).toBeChecked();
   await shot(owner, "settings saved");
 
@@ -221,16 +218,13 @@ test("the settings switches save and change what Save does", async ({ owner }) =
   await owner.goto("/skills/shop/stock/edit");
   await expect(owner.locator(".editor-note")).toHaveText("Saving commits to shop's main branch and pushes it, which may deploy it.");
   await owner.goto("/skills/private/deploy/edit");
-  await expect(owner.locator(".editor-note")).toHaveText("Saving commits to the knowledge repo.");
-  await expect(owner.locator("form.editor")).not.toHaveAttribute("data-send-on-save", /.*/);
-  await shot(owner, "editor without sending");
+  await expect(owner.locator(".editor-note")).toHaveText("Saving commits to the knowledge repo and syncs it to your machines.");
+  await shot(owner, "editor notes");
 
   await owner.goto("/settings");
-  await owner.locator("label.switch", { hasText: "Send on save" }).click();
   await owner.locator("label.switch", { hasText: "Push project repos" }).click();
   await owner.locator("#updates").getByRole("button", { name: "Save", exact: true }).click();
   await expect(owner.locator(".flash")).toHaveText("Settings saved.");
-  await expect(send).toBeChecked();
   await expect(push).not.toBeChecked();
 });
 

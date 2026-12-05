@@ -10,13 +10,13 @@
 //! MCP server call (`core_mcp::read` and `core_mcp::write`, `skill_ops`, `skills_place`,
 //! `memory_ops`, `import`, `proposal_review`, `updates`, `mcp`), with
 //! [`Actor::Cli`], and answers. What a CLI token may do, and what it may never do:
-//! - It commits to git (`Mixtape-Change: cli`) and, when Live sync (timed delegation) is on
-//!   and the change is routine, lets the hub send it as a delegated update, exactly like a
-//!   save in the pages. It can lock Live sync.
-//! - It can never sign with a passkey, unlock Live sync, enrol or remove a passkey, or get
-//!   a hook, an MCP server, a script or a new mixtaped build to machines without a tap:
-//!   such a change is committed and answered with `needs_passkey: true` and the hub's
-//!   address, where the owner sends it.
+//! - It commits to git (`Mixtape-Change: cli`) and, while background sync is on, the hub
+//!   sends it as a delegated update, exactly like a save in the pages (decision 0108). It
+//!   can pause background sync.
+//! - It can never sign with a passkey, resume background sync, enrol or remove a passkey,
+//!   or get a new passkey list or a new mixtaped build to machines: those need the owner's
+//!   tap on the hub, and a change waiting for one is answered with `needs_passkey: true`
+//!   and the hub's address.
 //! - It can set or remove an MCP key in the keystore (write-only): a key's value is never
 //!   answered, logged or listed, only its name.
 
@@ -30,10 +30,8 @@ use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use mixtape_core::catalog::edit::RepoKind;
 use mixtape_core::catalog::{ClaudeAgentsMd, SkillHome};
 use mixtape_core::kernel::{HarnessKind, Slug};
-use mixtape_core::release::DelegationLifetime;
 use mixtape_keystore::Secret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -94,6 +92,7 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/api/admin/sync", get(sync_status))
         .route("/api/admin/sync/lock", post(sync_lock))
+        .route("/api/admin/sync/pause", post(sync_lock))
 }
 
 // ---------------------------------------------------------------- access and answers
@@ -203,10 +202,9 @@ pub(crate) struct Saved {
 }
 
 /// The answer to a change the CLI made: committed, and sent by background sync when it is
-/// on and the change is routine (as a save in the pages is), or waiting for a tap.
+/// on (any change but a new passkey list), or waiting for the owner to resume it.
 async fn saved(s: &AppState, w: &Writer, outcome: &Outcome, files: Vec<String>) -> Response {
     let hub_url = w.origin().to_owned();
-    let needs_tap = format!("Saved to hub. Open {hub_url}/settings to send with your passkey.");
     let mut out = Saved {
         committed: false,
         commit_sha: None,
@@ -218,32 +216,36 @@ async fn saved(s: &AppState, w: &Writer, outcome: &Outcome, files: Vec<String>) 
         hub_url: hub_url.clone(),
         message: "Nothing changed.".to_owned(),
     };
-    let Outcome::Committed { kinds, sha, .. } = outcome else {
+    let Outcome::Committed { sha, .. } = outcome else {
         return Json(out).into_response();
     };
     out.committed = true;
     out.commit_sha = Some(sha.clone());
-    if !kinds.contains(&RepoKind::Knowledge) {
-        "Saved to hub.".clone_into(&mut out.message);
-        return Json(out).into_response();
-    }
-    out.needs_passkey = true;
-    out.message.clone_from(&needs_tap);
-    if w.settings().send_on_save {
-        match crate::distribute::try_auto_release(s).await {
-            AutoReleaseOutcome::Released(n) => {
-                out.sent = true;
-                out.update = Some(n);
-                out.needs_passkey = false;
-                out.message = format!("Saved to hub and sent to your machines as update {n}.");
-            }
-            AutoReleaseOutcome::UpToDate => {
-                out.needs_passkey = false;
-                "Saved to hub; your machines already have it.".clone_into(&mut out.message);
-            }
-            AutoReleaseOutcome::NeedsPasskey(reasons) => out.reasons = reasons,
-            AutoReleaseOutcome::Failed(e) => out.reasons = vec![e],
-            AutoReleaseOutcome::NotDelegated => {}
+    match crate::distribute::try_auto_release(s).await {
+        AutoReleaseOutcome::Released(n) => {
+            out.sent = true;
+            out.update = Some(n);
+            out.message = format!("Saved to hub and sent to your machines as update {n}.");
+        }
+        AutoReleaseOutcome::UpToDate => {
+            "Saved to hub; your machines already have it.".clone_into(&mut out.message);
+        }
+        AutoReleaseOutcome::NeedsPasskey(reasons) => {
+            out.needs_passkey = true;
+            out.reasons = reasons;
+            out.message = format!(
+                "Saved to hub. Your passkeys changed, so the next update needs your passkey: open {hub_url}/settings#updates."
+            );
+        }
+        AutoReleaseOutcome::Failed(e) => {
+            out.message = format!("Saved to hub. Background sync sends it once it can: {e}");
+            out.reasons = vec![e];
+        }
+        AutoReleaseOutcome::NotDelegated => {
+            out.needs_passkey = true;
+            out.message = format!(
+                "Saved to hub. Background sync is paused: resume it with your passkey at {hub_url}/settings#sync."
+            );
         }
     }
     Json(out).into_response()
@@ -1072,12 +1074,9 @@ async fn proposal_decline(State(s): State<AppState>, _: Cli, Path(id): Path<Stri
 /// Settings as the CLI reads and writes them.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SettingsJson {
-    pub send_on_save: bool,
     pub push_after_save: bool,
     /// `[updates] auto-update-all` in `mixtape/placements.toml`.
     pub auto_update_all: bool,
-    /// `24h`, `1w`, `3m`, `1y` or `never`: how long the next Live sync unlock lasts.
-    pub delegation_ttl: String,
 }
 
 fn settings_json(s: &AppState, w: &Writer) -> SettingsJson {
@@ -1085,10 +1084,8 @@ fn settings_json(s: &AppState, w: &Writer) -> SettingsJson {
     let auto = mixtape_fs::library::read_placements(&s.sources.knowledge)
         .is_ok_and(|(p, _)| p.updates.auto_update_all);
     SettingsJson {
-        send_on_save: now.send_on_save,
         push_after_save: now.push_after_save,
         auto_update_all: auto,
-        delegation_ttl: now.delegation_ttl.key().to_owned(),
     }
 }
 
@@ -1100,13 +1097,15 @@ async fn settings_get(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response
 #[serde(deny_unknown_fields)]
 struct SettingsPatch {
     #[serde(default)]
-    send_on_save: Option<bool>,
-    #[serde(default)]
     push_after_save: Option<bool>,
     #[serde(default)]
     auto_update_all: Option<bool>,
-    #[serde(default)]
-    delegation_ttl: Option<String>,
+    /// Gone with decision 0108 (every save syncs; background sync has no expiry). Still
+    /// accepted from older CLIs, and ignored.
+    #[serde(default, rename = "send_on_save")]
+    _send_on_save: Option<bool>,
+    #[serde(default, rename = "delegation_ttl")]
+    _delegation_ttl: Option<String>,
 }
 
 async fn settings_patch(
@@ -1114,23 +1113,9 @@ async fn settings_patch(
     Cli { w, auth }: Cli,
     Json(p): Json<SettingsPatch>,
 ) -> Response {
-    let ttl = match p.delegation_ttl.as_deref().map(str::trim) {
-        None => None,
-        Some(key) => match DelegationLifetime::from_key(key) {
-            Some(l) => Some(l),
-            None => {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "Live sync lasts 24h, 1w, 3m, 1y or never.",
-                );
-            }
-        },
-    };
     let now = w.settings();
     let next = Settings {
-        send_on_save: p.send_on_save.unwrap_or(now.send_on_save),
         push_after_save: p.push_after_save.unwrap_or(now.push_after_save),
-        delegation_ttl: ttl.unwrap_or(now.delegation_ttl),
     };
     if next != now
         && let Err(e) = w.save_settings(next)
@@ -1164,33 +1149,40 @@ async fn settings_patch(
 
 async fn sync_status(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
     let status = s.delegation_status();
+    let state = crate::delegation::SyncState::of(&w, crate::clients::now());
     let waiting = crate::distribute::waiting(&s).await.and_then(|w| w.text());
     Json(json!({
         "live": status.active,
+        "active": status.active,
+        "paused": status.paused,
+        "state": state.key(),
         "expires_at": status.expires_at,
         "never_expires": status.never_expires,
         "latest_update": w.releases.numbers().last().copied(),
         "waiting": waiting,
         "hub_url": w.origin(),
-        "unlock": format!("Live sync is unlocked only with your passkey: open {}/settings.", w.origin()),
+        "unlock": format!("Background sync is turned on only with your passkey: open {}/settings#sync.", w.origin()),
     }))
     .into_response()
 }
 
+/// `POST /api/admin/sync/pause` (and `/lock`, its old name): Pause sync, as Settings does.
 async fn sync_lock(Cli { w, auth }: Cli) -> Response {
-    if let Err(e) = w.delegation.revoke() {
+    if let Err(e) = w.delegation.pause() {
         tracing::error!("{e}");
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Live sync was locked in memory, but the revocation couldn't be saved to disk.",
+            "Background sync stopped, but the pause couldn't be saved to disk.",
         );
     }
-    tracing::warn!(
-        "timed background sync delegation revoked with CLI token {}",
-        auth.id
-    );
-    Json(json!({ "live": false, "message": "Live sync locked. Unlocking it again needs your passkey on the hub." }))
-        .into_response()
+    tracing::warn!("background sync paused with CLI token {}", auth.id);
+    Json(json!({
+        "live": false,
+        "active": false,
+        "paused": true,
+        "message": "Background sync paused. Resuming it needs your passkey on the hub."
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
@@ -1336,16 +1328,16 @@ mod tests {
         let global = api(&hub, &t, "GET", "/api/admin/instructions/global", None).await;
         assert_eq!(global["content"], "# Global\nBe brief.\n");
 
-        let patched = api(
-            &hub,
-            &t,
-            "PATCH",
-            "/api/admin/settings",
-            Some(json!({ "send_on_save": false, "delegation_ttl": "1w" })),
-        )
-        .await;
-        assert_eq!(patched["send_on_save"], false);
-        assert_eq!(patched["delegation_ttl"], "1w");
+        let old = json!({ "push_after_save": true, "send_on_save": false, "delegation_ttl": "1w" });
+        let patched = api(&hub, &t, "PATCH", "/api/admin/settings", Some(old)).await;
+        // Send on save and the delegation lifetime are gone since decision 0108.
+        assert_eq!(
+            (
+                patched["push_after_save"].as_bool(),
+                patched.get("send_on_save")
+            ),
+            (Some(true), None)
+        );
         let (status, _) = call(
             &hub.app,
             req(
@@ -1416,10 +1408,10 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
-    /// The owner unlocks Live sync with a passkey; the token then sends routine saves on
-    /// its own, never hooks, can lock but never unlock.
+    /// The owner turns background sync on with a passkey; the token's saves, hooks
+    /// included, then sync on their own. The token can pause it but never resume it.
     #[tokio::test]
-    async fn a_cli_token_sends_routine_saves_under_live_sync_but_never_unlocks_it() {
+    async fn a_cli_token_syncs_saves_in_the_background_but_never_resumes_it() {
         let hub = SendHub::new();
         let (_, t) = token(&hub);
         std::fs::write(hub.knowledge.join("AGENTS.md"), "# Seeded by the test\n").unwrap();
@@ -1428,7 +1420,7 @@ mod tests {
         hub.send_all().await;
         assert_eq!(hub.writer().releases.numbers(), vec![1]);
 
-        // Locked: a save is committed and waits for the passkey.
+        // Not on yet: a save is committed and waits for the owner to turn sync on.
         let saved = api(
             &hub,
             &t,
@@ -1442,12 +1434,13 @@ mod tests {
             (&json!(true), &json!(false), &json!(true)),
             "{saved}"
         );
-        assert_eq!(
-            saved["message"],
-            "Saved to hub. Open https://hub.test/settings to send with your passkey."
+        let message = saved["message"].as_str().unwrap();
+        assert!(
+            message.contains("https://hub.test/settings#sync"),
+            "{message}"
         );
 
-        // The token can't start Live sync: there is no such route for it, and the
+        // The token can't start background sync: there is no such route for it, and the
         // owner's ceremony needs the signed-in session.
         for path in ["/api/admin/sync/unlock", "/api/admin/sync/start"] {
             let (status, _) = call(&hub.app, req("POST", path, Some(&t), None)).await;
@@ -1487,7 +1480,7 @@ mod tests {
         assert_eq!(saved["sent"], true, "{saved}");
         assert_eq!(saved["update"], after_unlock + 1);
 
-        // A hook always waits for the passkey, Live sync or not.
+        // A hook with its script syncs too (decision 0108).
         let hook = json!({
             "event": "pre-tool-use",
             "script_filename": "guard.sh",
@@ -1496,20 +1489,22 @@ mod tests {
         let saved = api(&hub, &t, "PUT", "/api/admin/hooks/global/guard", Some(hook)).await;
         assert_eq!(
             (&saved["committed"], &saved["sent"], &saved["needs_passkey"]),
-            (&json!(true), &json!(false), &json!(true)),
+            (&json!(true), &json!(true), &json!(false)),
             "{saved}"
         );
-        assert_eq!(
-            *hub.writer().releases.numbers().last().unwrap(),
-            after_unlock + 1,
-            "no update for the hook"
-        );
+        assert_eq!(saved["update"], after_unlock + 2, "{saved}");
 
         let status = api(&hub, &t, "GET", "/api/admin/sync", None).await;
         assert_eq!(status["live"], true);
-        api(&hub, &t, "POST", "/api/admin/sync/lock", None).await;
+        assert_eq!(status["never_expires"], true, "{status}");
+        api(&hub, &t, "POST", "/api/admin/sync/pause", None).await;
         let status = api(&hub, &t, "GET", "/api/admin/sync", None).await;
         assert_eq!(status["live"], false);
+        assert_eq!(status["paused"], true, "{status}");
+        assert_eq!(status["state"], "paused", "{status}");
         assert!(!hub.writer().delegation.is_active(crate::clients::now()));
+        // The old name still pauses.
+        api(&hub, &t, "POST", "/api/admin/sync/lock", None).await;
+        assert!(hub.writer().delegation.is_paused());
     }
 }

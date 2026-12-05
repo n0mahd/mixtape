@@ -23,60 +23,61 @@ const appliedOn = (m) => JSON.parse(m.read(".local/state/mixtape-client/state.js
 test("a machine paired during background sync takes the owner's update, then the newest, in one run with no tap", async ({ owner, world, auth }) => {
   const first = machine(world, "first");
   await pairMachine(owner, world, first);
+  // The world's new mixtaped build waits for the owner: Send update is the one tap, and
+  // that update is the newest the owner's passkey signed.
   let before = await taps(auth);
   await sendNow(owner);
-  expect(await taps(auth), "update 1 takes one tap").toBe(before + 1);
-  expect((await mixtaped(first, ["run"])).out).toContain("Update 1 is applied.");
+  expect(await taps(auth), "the owner's update takes one tap").toBe(before + 1);
+  const owned = await updateCount(owner);
+  const next = owned + 1;
+  expect((await mixtaped(first, ["run"])).out).toContain(`Update ${owned} is applied.`);
 
-  // One tap unlocks background sync; a routine save then becomes update 2, which only the
+  // Background sync is on: a routine save becomes the next update, which only the
   // delegation signs.
-  await owner.goto("/");
-  const band = owner.locator("section[data-sync]");
-  await band.getByRole("button", { name: "Go live" }).click();
-  await expect(band).toHaveAttribute("data-sync", "live");
   before = await taps(auth);
   await owner.goto("/memory/user-tz");
   await openEditor(owner, "user-tz");
   await saveText(owner, NOTE);
   await expect(owner).toHaveURL(/sent=1/);
-  expect(await updateCount(owner)).toBe(2);
-  expect((await served(world, first)).by, "update 2 is the delegation's").toBe("delegation");
+  await expect.poll(() => updateCount(owner), { timeout: 15_000 }).toBe(next);
+  expect((await served(world, first)).by, "the newest is the delegation's").toBe("delegation");
 
-  // A brand-new machine: the hub hands it update 1 first, and one run ends on update 2.
+  // A brand-new machine: the hub hands it the owner's update first, and one run ends on
+  // the newest.
   const fresh = machine(world, "fresh");
   await pairMachine(owner, world, fresh);
   const start = await served(world, fresh);
-  expect([start.number, start.by], "a new machine starts from the owner's update").toEqual([1, "passkey"]);
+  expect([start.number, start.by], "a new machine starts from the owner's update").toEqual([owned, "passkey"]);
   const r = await mixtaped(fresh, ["run"]);
   test.info().attach("mixtaped run on fresh", { body: r.out });
   expect(r.code, r.out).toBe(0);
-  expect(r.out).toContain("Update 1 is applied.");
-  expect(r.out).toContain("Update 2 is applied.");
+  expect(r.out).toContain(`Update ${owned} is applied.`);
+  expect(r.out).toContain(`Update ${next} is applied.`);
   expect(r.out).not.toContain("refused");
-  expect(appliedOn(fresh)).toBe(2);
+  expect(appliedOn(fresh)).toBe(next);
   expect(fs.readFileSync(copy(fresh, "knowledge/memory/user-tz.md"), "utf8")).toBe(NOTE);
   expect(await taps(auth), "no passkey tap for any of it").toBe(before);
 
-  // The machine already on update 1 takes update 2 straight away.
+  // The machine already on the owner's update takes the newest straight away.
   const r1 = await mixtaped(first, ["run"]);
   expect(r1.code, r1.out).toBe(0);
-  expect(r1.out).toContain("Update 2 is applied.");
-  expect(r1.out).not.toContain("Update 1 is applied.");
+  expect(r1.out).toContain(`Update ${next} is applied.`);
+  expect(r1.out).not.toContain(`Update ${owned} is applied.`);
 
   await owner.goto("/machines");
   for (const name of ["first", "fresh"])
-    await expect(clientRow(owner, name).locator(".row-desc.ok")).toHaveText(/^Update 2, up to date · seen just now$/);
+    await expect(clientRow(owner, name).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${next}, up to date · seen just now$`));
   await noSideScroll(owner);
   await shot(owner, "machines: a machine paired during background sync is up to date");
 
   // Paired again with the same hub, it keeps what it applied and has nothing to do.
   await pairMachine(owner, world, fresh);
-  expect(appliedOn(fresh)).toBe(2);
+  expect(appliedOn(fresh)).toBe(next);
   const again = await mixtaped(fresh, ["run"]);
   expect(again.code, again.out).toBe(0);
   expect(again.out).not.toContain("is applied.");
   await owner.goto("/machines");
   await expect(clientRow(owner, "fresh")).toHaveCount(1);
-  await expect(clientRow(owner, "fresh").locator(".row-desc.ok")).toHaveText(/^Update 2, up to date/);
+  await expect(clientRow(owner, "fresh").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${next}, up to date`));
   expect(await taps(auth)).toBe(before);
 });
