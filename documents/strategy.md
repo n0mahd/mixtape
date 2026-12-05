@@ -134,6 +134,16 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - The docs describe the code. `crates/mixtape-core/tests/architecture_map.rs` checks the
   crate tables and every repo path the docs name; the rest is convention.
 
+- No secret is compressed beside text another site can make the page reflect (BREACH):
+  the CSRF token in a page is masked afresh in every answer (`auth::mask_csrf`), only
+  requests the browser marks `Sec-Fetch-Site: same-origin` or `none` (or a client without
+  the header and without the session cookie) get compressed answers, and the gateway, the
+  wake stream, tree packs, pairing, tokens, the setup link and a page showing a new secret
+  are never compressed (`crates/mixtape-web/src/compress.rs`, `NoCompress`). Built-in
+  files are versioned by content and cached for good; dynamic pages stay `no-store`.
+  Enforced by the tests in `compress.rs`, `crates/mixtape-web/tests/wire.rs` and
+  `e2e/journeys/security/headers.spec.mjs`.
+
 ## Direction
 Build order: (1) read-only hub, (2) editing, (3) client service and local
 app, replacing `~/Knowledge/bin/sync` and `link-agents`, (4) MCP list, gateway and
@@ -247,9 +257,13 @@ Then the standing items:
   before; `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` turns the check off for a machine that keeps time
   some way the kernel doesn't report.
 - Switches change at once and save in the background (`static/optimistic.js`, decision
-  "Optimistic background updates and live skill placement toggles"). After each round it
-  re-fetches the whole page to redraw the named regions, and the status pill shows a
-  generic message rather than each save's own words. A cancelled passkey tap keeps the
+  "Optimistic background updates and live skill placement toggles"). The status pill shows
+  a generic message rather than each save's own words. A round's last save carries the
+  touched parts of the page in its answer (decision "Immutable static assets, BREACH-gated
+  compression, SVG sprites, lazy drawers, and POST fragment settles"); only pages
+  `crates/mixtape-web/src/fragments.rs` doesn't draw still read the whole page again, and
+  the hub draws the whole page to cut those parts out, so the saving is on the wire and in
+  the browser, not on the hub. A cancelled passkey tap keeps the
   saved commit and offers Send rather than undoing it. Background sync's push runs after
   the save answers (decision "Coalesced Live release worker, batched git reads, and cached
   delta tree packs"), so a save answers `sent` before its push lands, and a failed push

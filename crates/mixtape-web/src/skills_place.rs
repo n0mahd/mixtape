@@ -10,7 +10,7 @@
 //! folder as a wanted agent and has no setting of its own) gets a disabled switch with the
 //! reason. Every change goes through [`crate::change`], one commit in the knowledge repo.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use askama::Template;
 use axum::extract::{Form, Path, State};
@@ -26,7 +26,7 @@ use serde::Deserialize;
 use crate::change::{self, Actor, ChangeError, Outcome};
 use crate::edit::wants_json;
 use crate::views::{self, Page, Snapshot, join_names, short};
-use crate::{AppError, AppState, icons, skill_ops};
+use crate::{AppError, AppState, skill_ops};
 
 // ---------------------------------------------------------------- changing
 
@@ -367,7 +367,7 @@ fn place_for(
             Switch {
                 id: k.id(),
                 name: short(k),
-                icon: icons::icon(k),
+                icon: crate::assets::agent_mark(k),
                 on,
                 locked,
                 note,
@@ -464,6 +464,9 @@ impl SkillPlace {
 /// The switches for every skill in the store, for the Skills list.
 pub struct ListPlace {
     rows: HashMap<String, SkillPlace>,
+    /// Rows (`<home>/<name>`) whose drawers are drawn now even while closed: the ones a
+    /// page script is about to show again (`crate::fragments`).
+    eager: HashSet<String>,
 }
 
 impl ListPlace {
@@ -477,6 +480,26 @@ impl ListPlace {
     #[must_use]
     pub fn is_open(&self, href: Option<&str>) -> bool {
         self.row(href).is_some_and(|p| p.focus)
+    }
+
+    /// Whether a row's drawer waits until it is opened (decision "Immutable static assets,
+    /// BREACH-gated compression, SVG sprites, lazy drawers, and POST fragment settles"): a
+    /// closed row of a skill in Mixtape carries only its summary and a link to the skill's
+    /// page, and the page script fetches the drawer when it opens. The row named by
+    /// `?open=` is drawn whole, as is any row asked for eagerly.
+    #[must_use]
+    pub fn lazy(&self, r: &views::SkillRow) -> bool {
+        r.href.is_some()
+            && !r.home.is_empty()
+            && !self.is_open(r.href.as_deref())
+            && !self.eager.contains(&r.key())
+    }
+
+    /// Draws these rows' drawers now (keys `<home>/<name>`).
+    #[must_use]
+    pub fn with_eager(mut self, keys: impl IntoIterator<Item = String>) -> Self {
+        self.eager.extend(keys);
+        self
     }
 }
 
@@ -515,7 +538,42 @@ pub(crate) fn list(
             (place.action.clone(), place)
         })
         .collect();
-    ListPlace { rows }
+    ListPlace {
+        rows,
+        eager: HashSet::new(),
+    }
+}
+
+/// The list's switches for one skill alone, for its drawer opened later.
+pub(crate) fn list_one(
+    s: &AppState,
+    snap: &Snapshot,
+    skill: &Skill,
+    scope: &Scope,
+    page: &Page,
+) -> ListPlace {
+    let problem = placements_problem(snap);
+    let projects = registered(s);
+    let ctx = Ctx {
+        back: Back::List,
+        scope,
+        page,
+        send: send_on_save(s),
+        projects: &projects,
+        problem: problem.as_deref(),
+    };
+    let mut solver = Solver::new(snap);
+    let place = place_for(
+        &mut solver,
+        skill,
+        snap.catalog.placements.of(&skill.home, &skill.name),
+        &ctx,
+    );
+    let key = format!("{}/{}", skill.home.key(), skill.name);
+    ListPlace {
+        rows: HashMap::from([(place.action.clone(), place)]),
+        eager: HashSet::from([key]),
+    }
 }
 
 /// The switches on a skill's own page.

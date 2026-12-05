@@ -1,5 +1,5 @@
 {% let place_row = place.row(r.href.as_deref()) %}
-<li class="{% if v.select && page.signed_in && !r.home.is_empty() %}pick {% endif %}{% if let Some(p) = place_row %}{% if !p.switches.is_empty() %}has-switch{% endif %}{% endif %}">
+<li data-row="{{ r.key() }}" class="{% if v.select && page.signed_in && !r.home.is_empty() %}pick {% endif %}{% if let Some(p) = place_row %}{% if !p.switches.is_empty() %}has-switch{% endif %}{% endif %}">
   {% if v.select && page.signed_in && !r.home.is_empty() %}<input class="pick-box" type="checkbox" form="bulk" name="s" value="{{ r.key() }}" id="pick-{{ r.home }}-{{ r.name }}"><label class="sr" for="pick-{{ r.home }}-{{ r.name }}">Choose {{ r.name }}</label>{% endif %}
   <details class="row"{% if place.is_open(r.href.as_deref()) %} open{% endif %}>
     <summary>
@@ -11,36 +11,8 @@
       <span class="row-switch-slot" aria-hidden="true"></span>
       <span class="chev" aria-hidden="true"></span>
     </summary>
-    <div class="drawer">
-      {% if !r.description.is_empty() %}<p class="drawer-desc">{{ r.description }}</p>{% endif %}
-      {% if !r.risk.is_empty() %}<ul class="risk-lines">{% for l in r.risk.items %}<li><span class="risk-place">{{ l.place }}</span><span class="risk-label">{{ l.label }}</span><span class="risk-why">{{ l.reason }}</span></li>{% endfor %}</ul>{% endif %}
-      {% if !r.other_reasons().is_empty() %}<ul class="reasons">{% for why in r.other_reasons() %}<li>{{ why }}</li>{% endfor %}</ul>{% endif %}
-      {% if let Some(p) = place_row %}
-      {% include "skill_place.html" %}
-      {% else %}
-      <ul class="agent-states">
-        {% for a in r.agents %}<li class="agent-state {{ a.class }}"><span class="agent-state-mark" role="img" aria-label="{{ a.name }}: {{ a.state }}" title="{{ a.name }}: {{ a.state }}">{{ a.icon|safe }}{{ a.badge()|safe }}</span></li>{% endfor %}
-      </ul>
-      {% endif %}
-      {% if let Some(au) = auto.row(r.key().as_str()) %}
-      <form class="inherit-line" method="post" action="/skills/updates/auto"{% if auto.send %} data-send-on-save{% endif %} id="auto-{{ r.key() }}" data-optimistic data-refresh="auto-{{ r.key() }}">
-        <input type="hidden" name="csrf" value="{{ page.csrf }}">
-        <input type="hidden" name="scope" value="{{ au.scope }}">
-        <input type="hidden" name="name" value="{{ r.name }}">
-        <input type="hidden" name="next" value="/skills?scope={{ page.scope }}&amp;open={{ r.key() }}">
-        <button type="submit" class="toggle" name="mode" value="{% if au.on %}off{% else %}on{% endif %}" data-flip role="switch" aria-checked="{{ au.on }}" aria-label="Auto-update {{ r.name }}: {{ au.state() }}"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto-update</span><span class="toggle-state">{{ au.state() }}</span></button>
-        {% if au.overridden %}<button type="submit" class="link-cap link-button" name="mode" value="default">Use the default</button>{% endif %}
-        <span class="warn-note" data-error hidden role="alert"></span>
-      </form>
-      <p class="toggle-why">When on, clean updates from <span class="mono">{{ r.source.as_deref().unwrap_or("GitHub") }}</span> come in on their own. It stops and asks if you edit the skill or an update adds a script.</p>
-      {% endif %}
-      <div class="drawer-foot"{% if let Some(p) = place_row %} id="foot-{{ p.dom }}"{% endif %}>
-        <span class="mono muted">{% if !r.path.is_empty() %}{{ crate::views::breakable(r.path)|safe }}{% if r.files == 1 %} · 1 more file{% else if r.files > 1 %} · {{ r.files }} more files{% endif %}{% endif %}{% if r.also_global %} · also global{% endif %}{% if let Some(p) = place_row %}{% if let Some(b) = p.badge %} · used in {{ b|lower }}{% endif %}{% endif %}</span>
-        <span class="drawer-links">
-          {% if let Some(href) = r.href %}<a class="link-cap" href="{{ href }}">Read the skill</a>{% endif %}
-          {% if page.signed_in && !r.home.is_empty() && r.home != "public" %}<a class="link-cap warn" href="/skills/confirm?action=delete&amp;s={{ r.home }}%2F{{ r.name }}&amp;back={{ v.back_enc }}">Delete…</a>{% endif %}
-        </span>
-      </div>
+    <div class="drawer" id="drawer-{{ r.home }}--{{ r.name }}"{% if place.lazy(r) %} data-drawer-src="{{ r.href.as_deref().unwrap_or_default() }}/drawer?{{ v.drawer_query }}"{% endif %}>
+      {% if place.lazy(r) %}<p class="drawer-later"><a class="link-cap" href="{{ r.href.as_deref().unwrap_or_default() }}">Open {{ r.name }}</a></p>{% else %}{% include "skill_drawer.html" %}{% endif %}
     </div>
   </details>
   {% if let Some(p) = place_row %}{% if !p.switches.is_empty() %}

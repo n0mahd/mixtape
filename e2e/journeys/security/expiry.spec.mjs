@@ -8,7 +8,7 @@
 
 import { swapAuthenticator } from "../../lib/catalog.mjs";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
-import { advanceClock, form, ownerSecrets, request, restartHubWithClock } from "../../lib/security.mjs";
+import { advanceClock, form, ownerSecrets, request, restartHubWithClock, unmaskCsrf } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { tag: "expiry" } });
 test.describe.configure({ mode: "serial" });
@@ -44,7 +44,8 @@ test("a session survives a restart within 12 hours and is refused after", async 
   await restartHubWithClock(world, { keepClock: true });
   await owner.goto("/settings");
   await expect(owner).toHaveURL(/\/settings/);
-  await expect(owner.locator('meta[name="mixtape-csrf"]')).toHaveAttribute("content", secrets.csrf);
+  const shown = await owner.locator('meta[name="mixtape-csrf"]').getAttribute("content");
+  expect(unmaskCsrf(shown), "the same session's token").toBe(unmaskCsrf(secrets.csrf));
   await shot(owner, "still signed in after 11 h 50 and a restart");
   const before = await saveSettings(world, secrets, "1");
   expect(before.status).toBe(303);

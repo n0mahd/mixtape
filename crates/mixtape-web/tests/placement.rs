@@ -145,7 +145,9 @@ async fn hub_with(agents: &[&str], extra: usize) -> Hub {
     let (_, _, page) = send(&hub, get(&hub, "/skills", true)).await;
     let marker = r#"name="mixtape-csrf" content=""#;
     let at = page.find(marker).unwrap() + marker.len();
-    page[at..at + 64].clone_into(&mut hub.csrf);
+    // Masked afresh for each answer, so read to the closing quote.
+    let end = at + page[at..].find('"').unwrap();
+    page[at..end].clone_into(&mut hub.csrf);
     hub
 }
 
@@ -656,7 +658,13 @@ async fn a_large_store_renders_quickly() {
     let (status, _, page) = send(&hub, get(&hub, "/skills", true)).await;
     let took = started.elapsed();
     assert_eq!(status, StatusCode::OK);
-    assert!(page.matches(r#"role="switch""#).count() >= 120 * 9);
+    // Each closed row carries its own switch; its drawer (nine agents' switches) waits
+    // until it is opened.
+    assert!(page.matches(r#"role="switch""#).count() >= 120);
+    assert!(page.matches("data-drawer-src=").count() >= 120);
+    let (status, _, drawer) = send(&hub, get(&hub, "/skills/private/skill-7/drawer", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(drawer.matches(r#"role="switch""#).count() >= 8, "{drawer}");
     // Generous for an unoptimised test build; a release build renders this far faster.
     assert!(took < Duration::from_millis(500), "{took:?}");
 }
@@ -841,7 +849,9 @@ async fn an_invalid_placements_file_turns_the_switches_off_from_the_snapshot() {
     );
     assert!(switch(&page, "Codex uses pdf-tools").contains(" disabled"));
     let (_, _, list) = send(&hub, get(&hub, "/skills", true)).await;
-    assert!(list.contains("Switches are off until mixtape/placements.toml is fixed"));
+    assert!(switch(&list, "Every agent uses pdf-tools").contains(" disabled"));
+    let (_, _, drawer) = send(&hub, get(&hub, "/skills/private/pdf-tools/drawer", true)).await;
+    assert!(drawer.contains("Switches are off until mixtape/placements.toml is fixed"));
 }
 
 /// With no page in between, one switch click must still change only that one skill, as
@@ -888,4 +898,124 @@ async fn one_switch_click_changes_only_that_skill() {
         .trim(),
         "3"
     );
+}
+
+#[tokio::test]
+async fn a_switchs_answer_carries_the_parts_of_the_page_it_changed() {
+    let hub = hub(&[".claude", ".codex"]).await;
+    let ids = "place-private--pdf-tools row-switch-private--pdf-tools marks-private--pdf-tools";
+    let mut req = json(post(
+        &hub,
+        "/skills/private/pdf-tools/agents",
+        &[
+            ("csrf", &hub.csrf),
+            ("agent", "codex"),
+            ("on", "0"),
+            ("back", "list"),
+            ("scope", "global"),
+        ],
+    ));
+    let h = req.headers_mut();
+    h.insert("x-mixtape-page", "/skills".parse().unwrap());
+    h.insert("x-mixtape-fragments", ids.parse().unwrap());
+    h.insert("x-mixtape-open", "private/pdf-tools".parse().unwrap());
+    let (status, _, body) = send(&hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let fragments = done["fragments"].as_object().expect("fragments");
+    // The drawer was asked for whole, so its switches are there, drawn after the change.
+    let place = fragments["place-private--pdf-tools"].as_str().unwrap();
+    assert!(
+        place.starts_with(r#"<div class="place" id="place-private--pdf-tools">"#),
+        "{place}"
+    );
+    assert!(place.ends_with("</div>"), "{place}");
+    assert!(switch(place, "Codex uses pdf-tools").contains(r#"aria-checked="false""#));
+    assert!(switch(place, "Claude uses pdf-tools").contains(r#"aria-checked="true""#));
+    let row = fragments["row-switch-private--pdf-tools"].as_str().unwrap();
+    assert!(
+        row.starts_with("<form") && row.ends_with("</form>"),
+        "{row}"
+    );
+    assert!(switch(row, "Every agent uses pdf-tools").contains(r#"aria-checked="false""#));
+    assert!(
+        fragments["marks-private--pdf-tools"]
+            .as_str()
+            .unwrap()
+            .starts_with("<span")
+    );
+
+    // Only pages on this hub are drawn; anything else answers without fragments.
+    let mut req = json(post(
+        &hub,
+        "/skills/private/pdf-tools/agents",
+        &[
+            ("csrf", &hub.csrf),
+            ("agent", "codex"),
+            ("on", "1"),
+            ("back", "list"),
+            ("scope", "global"),
+        ],
+    ));
+    req.headers_mut().insert(
+        "x-mixtape-page",
+        "https://elsewhere.test/skills".parse().unwrap(),
+    );
+    req.headers_mut()
+        .insert("x-mixtape-fragments", ids.parse().unwrap());
+    let (status, _, body) = send(&hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("fragments"), "{body}");
+}
+
+#[tokio::test]
+async fn a_closed_row_waits_for_its_drawer_and_the_drawer_comes_alone() {
+    let hub = hub(&[".claude", ".codex"]).await;
+    let (_, _, page) = send(&hub, get(&hub, "/skills", true)).await;
+    let row = fragment(&page, r#"data-row="private/pdf-tools""#);
+    assert!(
+        row.contains(r#"data-drawer-src="/skills/private/pdf-tools/drawer?""#),
+        "{row}"
+    );
+    assert!(
+        row.contains(r#"href="/skills/private/pdf-tools">Open pdf-tools</a>"#),
+        "{row}"
+    );
+    assert!(
+        !row.contains("Claude uses pdf-tools"),
+        "no drawer switches while closed"
+    );
+    assert!(
+        row.contains("Every agent uses pdf-tools"),
+        "the row's own switch stays"
+    );
+    // `?open=` still draws that row's drawer on the page.
+    let (_, _, page) = send(&hub, get(&hub, "/skills?open=private/pdf-tools", true)).await;
+    let row = fragment(&page, r#"data-row="private/pdf-tools""#);
+    assert!(!row.contains("data-drawer-src"), "{row}");
+    assert!(row.contains("Claude uses pdf-tools"), "{row}");
+    // The drawer alone, as the list draws it for an open row.
+    let (status, _, drawer) = send(
+        &hub,
+        get(&hub, "/skills/private/pdf-tools/drawer?scope=shop", true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        drawer.starts_with(r#"<div class="drawer" id="drawer-private--pdf-tools">"#),
+        "{drawer}"
+    );
+    assert!(switch(&drawer, "Claude uses pdf-tools").contains("<button"));
+    assert!(drawer.contains(r#"name="scope" value="shop""#), "{drawer}");
+    assert!(!drawer.contains("<html"), "{drawer}");
+    let (status, ..) = send(&hub, get(&hub, "/skills/private/nothing/drawer", true)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The `<li>` holding `marker`.
+fn fragment<'a>(page: &'a str, marker: &str) -> &'a str {
+    let at = page.find(marker).unwrap_or_else(|| panic!("no {marker}"));
+    let start = page[..at].rfind("<li").unwrap();
+    let end = at + page[at..].find("\n</li>").unwrap();
+    &page[start..end]
 }

@@ -31,8 +31,11 @@ when this page and the code disagree about which crates exist or which paths it 
 | Deleting memory notes and hooks | `crates/mixtape-web/src/memory_ops.rs`, `crates/mixtape-web/src/import.rs` (`delete_hook`) |
 | Editing, adding, renaming a skill's files | `crates/mixtape-fs/src/skill_files.rs`, `crates/mixtape-web/src/skill_files.rs` |
 | The look: design system, theme switch, folding, (i) popovers | `documents/design.md`, `crates/mixtape-web/static/mixtape.css`, `crates/mixtape-web/static/mixtape.js`, `crates/mixtape-web/templates/base.html` |
-| Switches that change at once and save in the background | `crates/mixtape-web/static/optimistic.js` (the `data-optimistic` forms, the queue, the status pill), `crates/mixtape-web/src/change.rs` (`Done`, the JSON answer) |
-| Installing the hub as an app (PWA) | `crates/mixtape-web/static/manifest.webmanifest`, `crates/mixtape-web/static/sw.js` (served at `/sw.js` by `service_worker` in `crates/mixtape-web/src/lib.rs`; caches nothing), the install code in `crates/mixtape-web/static/mixtape.js` |
+| Switches that change at once and save in the background | `crates/mixtape-web/static/optimistic.js` (the `data-optimistic` forms, the queue, the status pill), `crates/mixtape-web/src/change.rs` (`Done`, the JSON answer), `crates/mixtape-web/src/fragments.rs` (the parts of the page a save's answer carries) |
+| Built-in files, their versioned URLs and the icon sprite | `crates/mixtape-web/src/assets.rs` (`/static/<version>/<name>`, pre-compressed, cached for good; `url()` for templates; the `icons.svg` sprite built from `crates/mixtape-web/src/icons.rs`) |
+| Compression of pages and its BREACH walls | `crates/mixtape-web/src/compress.rs` (the gate, the never list, `NoCompress`), `mask_csrf` and `csrf_matches` in `crates/mixtape-web/src/auth.rs` |
+| A skill row's drawer, fetched when opened | `skill_drawer` in `crates/mixtape-web/src/lib.rs` (`/skills/{home}/{name}/drawer`), `crates/mixtape-web/templates/skill_drawer.html`, `ListPlace::lazy` in `crates/mixtape-web/src/skills_place.rs`, the loader in `crates/mixtape-web/static/mixtape.js` |
+| Installing the hub as an app (PWA) | `crates/mixtape-web/static/manifest.webmanifest`, `crates/mixtape-web/static/sw.js` (served at `/sw.js` by `service_worker` in `crates/mixtape-web/src/assets.rs`; caches nothing), the install code in `crates/mixtape-web/static/mixtape.js` |
 | Home: Get started, tiles, To review | `crates/mixtape-web/src/home.rs` (Get started), `crates/mixtape-web/src/views.rs` (`overview`), `crates/mixtape-web/templates/overview.html` |
 | What a machine reports: Machines faults vs Home's To review | `crates/mixtape-core/src/distribution.rs` (`Report`, `ProblemKind`, `PROTOCOL_VERSION`), `crates/mixtape-web/src/views.rs` (`reported_lines`, then `classify_client_message` for older builds; `paired`, `machine_notes`; decision 0089), `crates/mixtape-web/src/clients.rs` (each machine's build and protocol), `crates/mixtape-web/templates/machines_list.html` |
 | How mixtaped reaches the hub, and says when it can't | `crates/mixtape-client/src/http.rs` (`net_error_kind`, `Unreachable`), `crates/mixtape-client/src/pass.rs` (`said`, the contact state in `State`), `crates/mixtape-client/src/main.rs` (clearing a reported outage) |
@@ -338,7 +341,10 @@ Planned: `ScopedPath`.
   hub's own user that sends the header itself gets a 403 (`mixtape-tailscale`, decision
   "The login header counts only on tailscaled's connections"). Writing: a passkey session
   as well (decision 0016).
-- Strict CSP with no inline script, CSRF tokens, `SameSite=Strict` cookies.
+- Strict CSP with no inline script, CSRF tokens (masked afresh in every page),
+  `SameSite=Strict` cookies. Pages and JSON are compressed only for the hub's own pages
+  (`Sec-Fetch-Site`), never where a one-time secret or a stream is (`compress.rs`); built-in
+  files are served from versioned URLs, pre-compressed and cached for good (`assets.rs`).
 - Markdown is sanitised; askama auto-escapes everything else.
 - Pairing: the Machines page (or `mixtape-hub pair-code`) issues a one-time code such as
   `K7QF-9XMR2D` and shows `curl <hub>/install | sh -s -- <code>`; the hub takes at most

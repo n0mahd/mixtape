@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <section class="banner">
-  <img class="banner-emblem" src="/static/emblem.svg" alt="" width="112" height="73">
+  <img class="banner-emblem" src="{{ crate::assets::url("emblem.svg")|safe }}" alt="" width="112" height="73">
   <div class="banner-text">
     <h1 class="wordmark">MIXTAPE</h1>
     <p class="lede">Skills, instructions, memory, hooks and MCP servers, kept once and carried to every agent.</p>

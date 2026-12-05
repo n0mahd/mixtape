@@ -30,7 +30,9 @@ const HERDR: &str = r#"<svg class="agent-icon" viewBox="100 134 414 382" aria-hi
 /// One mark for "every agent has it".
 pub const ALL_AGENTS: &str = r#"<svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg>"#;
 
-/// The mark for a harness, as trusted inline markup.
+/// The mark for a harness, as trusted inline markup. Local Mixtape draws its few marks
+/// this way; the hub's pages draw them from the sprite (`crate::assets::agent_mark`).
+#[allow(dead_code)]
 #[must_use]
 pub const fn icon(kind: HarnessKind) -> &'static str {
     match kind {
@@ -49,6 +51,119 @@ pub const fn icon(kind: HarnessKind) -> &'static str {
         HarnessKind::T3 => T3,
         HarnessKind::Herdr => HERDR,
     }
+}
+
+/// Every mark the sprite holds, with its id there (`agent-<id>`).
+const MARKS: &[(&str, &str)] = &[
+    ("claude", CLAUDE),
+    ("codex", CODEX),
+    ("opencode", OPENCODE),
+    ("pi", PI),
+    ("antigravity", ANTIGRAVITY),
+    ("amp", AMP),
+    ("muse", MUSE),
+    ("grok", GROK),
+    ("cursor", CURSOR),
+    ("gemini", GEMINI),
+    ("copilot", COPILOT),
+    ("kiro", KIRO),
+    ("t3", T3),
+    ("herdr", HERDR),
+    ("all", ALL_AGENTS),
+];
+
+/// A mark's id in the sprite.
+#[must_use]
+pub const fn sprite_id(kind: HarnessKind) -> &'static str {
+    match kind {
+        HarnessKind::ClaudeCode => "claude",
+        HarnessKind::Codex => "codex",
+        HarnessKind::OpenCode => "opencode",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Antigravity => "antigravity",
+        HarnessKind::Amp => "amp",
+        HarnessKind::Muse => "muse",
+        HarnessKind::Grok => "grok",
+        HarnessKind::Cursor => "cursor",
+        HarnessKind::Gemini => "gemini",
+        HarnessKind::Copilot => "copilot",
+        HarnessKind::Kiro => "kiro",
+        HarnessKind::T3 => "t3",
+        HarnessKind::Herdr => "herdr",
+    }
+}
+
+/// A mark split into its `viewBox`, the drawing attributes on its root (beyond class,
+/// viewBox and the accessibility ones), and what is inside it.
+fn split(svg: &str) -> (&str, String, &str) {
+    let open_end = svg.find('>').unwrap_or(0);
+    let root = &svg[..open_end];
+    let inner = svg
+        .get(open_end + 1..svg.len().saturating_sub("</svg>".len()))
+        .unwrap_or("");
+    let mut view_box = "0 0 24 24";
+    let mut extra = String::new();
+    let mut rest = root.trim_start_matches("<svg");
+    while let Some(eq) = rest.find("=\"") {
+        let name = rest[..eq].trim();
+        let after = &rest[eq + 2..];
+        let end = after.find('"').unwrap_or(after.len());
+        let value = &after[..end];
+        match name {
+            "viewBox" => view_box = value,
+            "class" | "aria-hidden" | "focusable" => {}
+            _ => {
+                extra.push(' ');
+                extra.push_str(name);
+                extra.push_str("=\"");
+                extra.push_str(value);
+                extra.push('"');
+            }
+        }
+        rest = after.get(end + 1..).unwrap_or("");
+    }
+    (view_box, extra, inner)
+}
+
+/// One file of `<symbol>`s, one per mark, for pages that show many marks: each mark is
+/// drawn once and pointed at with `<use>` (see [`sprite_use`]), drawing exactly as the
+/// inline mark does.
+#[must_use]
+pub fn sprite() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
+    for (id, svg) in MARKS {
+        let (view_box, extra, inner) = split(svg);
+        let _ = write!(out, r#"<symbol id="agent-{id}" viewBox="{view_box}">"#);
+        if extra.is_empty() {
+            out.push_str(inner);
+        } else {
+            let _ = write!(out, "<g{extra}>{inner}</g>");
+        }
+        out.push_str("</symbol>");
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+/// The mark with id `id` drawn from the sprite at `href`. The outer `<svg>` keeps the
+/// mark's size and proportions (its viewBox moved to the origin, so the symbol's own
+/// viewBox lines up with it), its class and its accessibility attributes.
+#[must_use]
+pub fn sprite_use(href: &str, id: &str) -> String {
+    let svg = MARKS
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map_or(ALL_AGENTS, |(_, s)| s);
+    let (view_box, ..) = split(svg);
+    let size: Vec<&str> = view_box.split_whitespace().skip(2).collect();
+    let (w, h) = match size.as_slice() {
+        [w, h] => (*w, *h),
+        _ => ("24", "24"),
+    };
+    format!(
+        r#"<svg class="agent-icon" viewBox="0 0 {w} {h}" aria-hidden="true" focusable="false"><use href="{href}#agent-{id}"/></svg>"#
+    )
 }
 
 /// Section marks for the collapsed rail and the phone bar (lucide, ISC).

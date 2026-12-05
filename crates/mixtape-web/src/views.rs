@@ -330,7 +330,7 @@ fn marks(have: &[HarnessKind], present: &[HarnessKind]) -> (Vec<AgentMark>, bool
     if all {
         return (
             vec![AgentMark {
-                icon: icons::ALL_AGENTS,
+                icon: crate::assets::all_agents_mark(),
                 label: "Every agent has it".to_owned(),
             }],
             true,
@@ -339,7 +339,7 @@ fn marks(have: &[HarnessKind], present: &[HarnessKind]) -> (Vec<AgentMark>, bool
     let marks = have
         .iter()
         .map(|&k| AgentMark {
-            icon: icons::icon(k),
+            icon: crate::assets::agent_mark(k),
             label: format!("{} has it", short(k)),
         })
         .collect();
@@ -755,6 +755,8 @@ pub struct SkillsList {
     pub attention_href: String,
     pub select_href: String,
     pub new_href: String,
+    /// The query a closed row's drawer is fetched with when opened (scope, attention).
+    pub drawer_query: String,
 }
 
 fn agent_states(have: &[HarnessKind], present: &[HarnessKind]) -> Vec<AgentState> {
@@ -768,7 +770,7 @@ fn agent_states(have: &[HarnessKind], present: &[HarnessKind]) -> Vec<AgentState
                 ("doesn't have it".to_owned(), "warn")
             };
             AgentState {
-                icon: icons::icon(k),
+                icon: crate::assets::agent_mark(k),
                 name: short(k),
                 state,
                 class,
@@ -980,6 +982,7 @@ pub fn skills(snap: &Snapshot, scope: &Scope, q: &str) -> SkillsList {
         attention_href: String::new(),
         select_href: String::new(),
         new_href: String::new(),
+        drawer_query: String::new(),
     }
 }
 
@@ -1031,6 +1034,14 @@ pub fn skills_library(
             format!("/skills?{}", query.join("&"))
         }
     };
+    list.drawer_query = [
+        scope.project().map(|p| format!("scope={p}")),
+        attention.then(|| "attention=1".to_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("&");
     list.back = href(attention, false, "");
     list.back_enc = crate::library::pct(&list.back);
     list.attention_href = href(!attention, select, q);
@@ -1330,7 +1341,7 @@ fn own_rows(present: &[HarnessKind], facts: &InstructionFacts) -> Vec<OwnRow> {
                 .values()
                 .any(|f| matches!(f, HomeFile::ImportsGlobal { .. }));
             Some(OwnRow {
-                icon: icons::icon(k),
+                icon: crate::assets::agent_mark(k),
                 agent: short(k),
                 shown: home.shown.clone(),
                 note: if imports {
@@ -1437,7 +1448,7 @@ fn states(
                 None => ("not set up here".to_owned(), "muted"),
             };
             AgentState {
-                icon: icons::icon(k),
+                icon: crate::assets::agent_mark(k),
                 name: short(k),
                 state,
                 class,
@@ -1689,7 +1700,7 @@ pub fn memory(
         kinds,
         hosts,
         kept_by: pages.iter().find_map(|m| m.kept_by).map(|k| AgentMark {
-            icon: icons::icon(k),
+            icon: crate::assets::agent_mark(k),
             label: format!("{}'s notes", short(k)),
         }),
         project: scope.project().map(ToString::to_string),
@@ -1857,7 +1868,7 @@ pub fn hooks(snap: &Snapshot, paired: &[String]) -> Hooks {
         .iter()
         .flat_map(|h| {
             h.hooks.iter().map(move |f| FoundHookRow {
-                icon: icons::icon(h.kind),
+                icon: crate::assets::agent_mark(h.kind),
                 harness: short(h.kind),
                 event: f.event.clone(),
                 matcher: f.matcher.clone().unwrap_or_else(|| "every tool".to_owned()),
@@ -2128,7 +2139,7 @@ fn hub_machine(
             None => ("No global file".to_owned(), ""),
         };
         lines.push(HarnessLine {
-            icon: icons::icon(k),
+            icon: crate::assets::agent_mark(k),
             name: short(k),
             skills: plural(from.len(), "skill from Mixtape", "skills from Mixtape"),
             skills_outside: extra_count(outside.len(), "outside"),
@@ -2404,7 +2415,7 @@ fn report_line(h: &mixtape_core::distribution::HarnessReport, applied: bool) -> 
         ),
     };
     HarnessLine {
-        icon: icons::icon(h.kind),
+        icon: crate::assets::agent_mark(h.kind),
         name: short(h.kind),
         skills: match h.skills_from_mixtape {
             1 => "1 skill from Mixtape".to_owned(),

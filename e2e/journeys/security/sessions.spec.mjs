@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { test, expect, shot, signIn } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
-import { form, ownerSecrets, pairCodeFromUi, pairedMachine, request } from "../../lib/security.mjs";
+import { form, ownerSecrets, pairCodeFromUi, pairedMachine, request, unmaskCsrf } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "sessions" } });
 test.describe.configure({ mode: "serial" });
@@ -217,6 +217,6 @@ test("signing out ends the session: the old cookie replayed is refused", async (
   expect(set).not.toMatch(/Domain=/i);
   const fresh = await ownerSecrets(owner);
   expect(fresh.cookie.value).not.toBe(cookie.value);
-  expect(fresh.csrf).not.toBe(csrf);
+  expect(unmaskCsrf(fresh.csrf)).not.toBe(unmaskCsrf(csrf));
   await shot(owner, "signed in again with a new session");
 });

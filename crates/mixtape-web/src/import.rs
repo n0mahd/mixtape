@@ -27,7 +27,7 @@ use serde::Deserialize;
 
 use crate::change::{self, Apply, ChangeError, Outcome, RepoChange};
 use crate::views::{self, AgentMark, Page, Snapshot};
-use crate::{AppError, AppState, icons};
+use crate::{AppError, AppState};
 
 const GONE: &str =
     "That isn't outside Mixtape any more, or it changed. Reload the page; nothing changed.";
@@ -224,7 +224,7 @@ pub(crate) fn skills_outside(snap: &Snapshot, scope: &Scope, q: &str) -> SkillsO
             .filter(|b| wanted(&b.name))
             .map(|b| BuiltInRow {
                 marks: vec![AgentMark {
-                    icon: icons::icon(b.agent),
+                    icon: crate::assets::agent_mark(b.agent),
                     label: views::short(b.agent).to_owned(),
                 }],
                 all: false,
@@ -418,7 +418,7 @@ pub(crate) fn hooks_outside(snap: &Snapshot, machine: &Result<String, String>) -
             let flag = hook_blocked(h, machine);
             HookRow {
                 key: h.key.clone(),
-                icon: icons::icon(h.kind),
+                icon: crate::assets::agent_mark(h.kind),
                 harness: views::short(h.kind),
                 command: views::mask_secrets(&h.command),
                 event: format!(

@@ -25,5 +25,5 @@
   {% endmatch %}
   <p class="marginalia warn-note" data-error hidden role="alert"></p>
 </section>
-<script src="/static/passkey.js" defer></script>
+<script src="{{ crate::assets::url("passkey.js")|safe }}" defer></script>
 {% endblock %}

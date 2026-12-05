@@ -83,8 +83,11 @@ test("a save to a traversal path writes nothing", async ({ owner, world }) => {
 });
 
 test("links to hidden files or out of the repo are not followed, and are flagged", async ({ owner, world }) => {
-  await owner.goto("/skills");
+  // Each row's description is in its drawer, drawn with the page when the row is open.
+  await owner.goto("/skills?open=private/kept");
+  await expect(owner.locator('li[data-row="private/kept"]')).toHaveCount(1);
   await expect(owner.locator("main")).toContainText("A skill kept in docs");
+  for (const name of ["outside", "dotenv"]) await expect(owner.locator(`li[data-row="private/${name}"]`)).toHaveCount(0);
   await expect(owner.locator("main")).not.toContainText("Outside the repo");
   await expect(owner.locator("main")).not.toContainText("dotenv");
   await shot(owner, "skills list without the linked-out skills");

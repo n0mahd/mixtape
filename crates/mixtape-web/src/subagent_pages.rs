@@ -27,7 +27,7 @@ use crate::import::{Compare, FileLine, TextPair};
 use crate::mcp::{authorised, field};
 use crate::subagent_ops::{self, Planned};
 use crate::views::Page;
-use crate::{AppError, AppState, ListQuery, icons, markdown, skill_ops};
+use crate::{AppError, AppState, ListQuery, markdown, skill_ops};
 
 /// Where the list lives.
 const LIST: &str = "/subagents";
@@ -93,7 +93,7 @@ fn outside_row(o: &OutsideAgent) -> OutsideRow {
         name: o.name.clone(),
         shown: o.shown.clone(),
         agent: o.kind.display_name(),
-        icon: icons::icon(o.kind),
+        icon: crate::assets::agent_mark(o.kind),
         state,
         note,
     }

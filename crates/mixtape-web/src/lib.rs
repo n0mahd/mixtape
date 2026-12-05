@@ -6,9 +6,11 @@
 //! ([`mixtape_tailscale::Serve`]). Changes also need a passkey session ([`edit`]).
 
 mod admin_api;
+mod assets;
 mod auth;
 mod change;
 pub mod clients;
+mod compress;
 mod core_mcp;
 pub mod delegation;
 mod distribute;
@@ -16,6 +18,7 @@ mod edit;
 pub mod events;
 #[cfg(test)]
 mod fork_budget;
+mod fragments;
 mod gateway;
 mod home;
 mod hook_ops;
@@ -493,6 +496,7 @@ fn catalog_routes() -> Router<AppState> {
         )
         .route("/skills/tidy", get(tidy::page).post(tidy::run))
         .route("/skills/{home}/{name}", get(skill_detail))
+        .route("/skills/{home}/{name}/drawer", get(skill_drawer))
         .route(
             "/skills/{home}/{name}/agents",
             post(skills_place::post_agents),
@@ -635,6 +639,7 @@ fn distribute_routes() -> Router<AppState> {
 /// Builds the hub's router.
 pub fn router(state: AppState, access: Access) -> Router {
     let access = Arc::new(access);
+    assets::warm();
     Router::new()
         .route("/", get(overview))
         .merge(catalog_routes())
@@ -696,10 +701,14 @@ pub fn router(state: AppState, access: Access) -> Router {
             "/instructions/{scope}/{file}/edit",
             get(edit::edit_instructions).post(edit::save_instructions),
         )
-        .route("/static/{*path}", get(static_file))
-        .route("/sw.js", get(service_worker))
+        .route("/static/{*path}", get(assets::serve))
+        .route("/sw.js", get(assets::service_worker))
         .fallback(not_found)
         .with_state(state)
+        // Compression sits inside the gate, which strips `Accept-Encoding` from requests
+        // that may not get a compressed answer (`compress`).
+        .layer(compress::layer())
+        .layer(middleware::from_fn(compress::gate))
         .layer(middleware::from_fn_with_state(access, require_login))
         .layer(middleware::from_fn(security_headers))
 }
@@ -742,7 +751,8 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font
 img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 async fn security_headers(req: Request, next: Next) -> Response {
-    let is_static = req.uri().path().starts_with("/static/");
+    // Built-in files set their own caching (`assets`); everything else is never stored.
+    let is_static = req.uri().path().starts_with("/static/") || req.uri().path() == "/sw.js";
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert(
@@ -1158,6 +1168,7 @@ async fn skills(
     State(s): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<ListQuery>,
+    open: Option<axum::Extension<fragments::Open>>,
 ) -> PageResult {
     let snap = s.snapshot().await?;
     let scope = views::resolve_scope(&snap, &q.scope);
@@ -1172,7 +1183,8 @@ async fn skills(
     page.totals = format!("{} skills", v.total);
     q.apply(&mut page, &s);
     let outside = import::skills_outside(&snap, &scope, &q.q);
-    let place = skills_place::list(&s, &snap, &scope, &page, &q.open);
+    let place = skills_place::list(&s, &snap, &scope, &page, &q.open)
+        .with_eager(open.map_or_else(Vec::new, |o| o.0.0));
     let subagents = subagent_pages::count(&s);
     let auto = updates::AutoUpdates::of(&s, &snap, page.signed_in);
     let add_github_href = scope.project().map_or_else(
@@ -1188,6 +1200,61 @@ async fn skills(
             subagents,
             auto,
             add_github_href,
+        }
+        .render()?,
+    ))
+}
+
+/// One row's drawer on the Skills list (`skill_drawer_fragment.html`), drawn when the
+/// owner opens a row whose drawer waited (`skills_place::ListPlace::lazy`).
+#[derive(Template)]
+#[template(path = "skill_drawer_fragment.html")]
+struct SkillDrawer {
+    page: Page,
+    v: views::SkillsList,
+    r: views::SkillRow,
+    place: skills_place::ListPlace,
+    auto: updates::AutoUpdates,
+}
+
+/// `GET /skills/{home}/{name}/drawer?scope=&attention=`: the drawer of one row of the
+/// Skills list, exactly as the list draws it for an open row.
+async fn skill_drawer(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((home, name)): Path<(String, String)>,
+    Query(q): Query<ListQuery>,
+) -> PageResult {
+    let snap = s.snapshot().await?;
+    let skill = snap
+        .catalog
+        .skills
+        .iter()
+        .find(|k| k.home.key() == home && k.name.as_str() == name)
+        .ok_or(AppError::NotFound)?;
+    let scope = views::resolve_scope(&snap, &q.scope);
+    let key = format!("{home}/{name}");
+    // The list narrowed to this name, so only its rows are built.
+    let mut v = views::skills_library(&snap, &scope, &name, q.attention.is_some(), false);
+    let r = v
+        .sections
+        .iter_mut()
+        .flat_map(|sec| {
+            let groups = sec.groups.iter_mut().flat_map(|g| g.rows.drain(..));
+            sec.rows.drain(..).chain(groups).collect::<Vec<_>>()
+        })
+        .find(|r| r.key() == key)
+        .ok_or(AppError::NotFound)?;
+    let page = s.page(&headers, "/skills", "Skills", &snap, &scope, true);
+    let place = skills_place::list_one(&s, &snap, skill, &scope, &page);
+    let auto = updates::AutoUpdates::of(&s, &snap, page.signed_in);
+    Ok(Html(
+        SkillDrawer {
+            page,
+            v,
+            r,
+            place,
+            auto,
         }
         .render()?,
     ))
@@ -1414,126 +1481,4 @@ pub(crate) async fn machines_page(
         .render()?,
     )
     .into_response())
-}
-
-// ---------------------------------------------------------------- static files
-
-const STATIC: &[(&str, &str, &[u8])] = &[
-    (
-        "mixtape.css",
-        "text/css; charset=utf-8",
-        include_bytes!("../static/mixtape.css"),
-    ),
-    (
-        "htmx.min.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../static/htmx.min.js"),
-    ),
-    (
-        "mixtape.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../static/mixtape.js"),
-    ),
-    (
-        "passkey.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../static/passkey.js"),
-    ),
-    (
-        "optimistic.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../static/optimistic.js"),
-    ),
-    (
-        "optimistic.css",
-        "text/css; charset=utf-8",
-        include_bytes!("../static/optimistic.css"),
-    ),
-    (
-        "mark.svg",
-        "image/svg+xml",
-        include_bytes!("../static/mark.svg"),
-    ),
-    (
-        "emblem.svg",
-        "image/svg+xml",
-        include_bytes!("../static/emblem.svg"),
-    ),
-    (
-        "logo.png",
-        "image/png",
-        include_bytes!("../static/logo.png"),
-    ),
-    (
-        "favicon.png",
-        "image/png",
-        include_bytes!("../static/favicon.png"),
-    ),
-    (
-        "icon-192.png",
-        "image/png",
-        include_bytes!("../static/icon-192.png"),
-    ),
-    (
-        "icon-512.png",
-        "image/png",
-        include_bytes!("../static/icon-512.png"),
-    ),
-    (
-        "manifest.webmanifest",
-        "application/manifest+json",
-        include_bytes!("../static/manifest.webmanifest"),
-    ),
-    (
-        "fonts/inter.woff2",
-        "font/woff2",
-        include_bytes!("../static/fonts/inter.woff2"),
-    ),
-    (
-        "fonts/alfa-slab-one.woff2",
-        "font/woff2",
-        include_bytes!("../static/fonts/alfa-slab-one.woff2"),
-    ),
-    (
-        "fonts/ibm-plex-mono-400.woff2",
-        "font/woff2",
-        include_bytes!("../static/fonts/ibm-plex-mono-400.woff2"),
-    ),
-    (
-        "fonts/ibm-plex-mono-500.woff2",
-        "font/woff2",
-        include_bytes!("../static/fonts/ibm-plex-mono-500.woff2"),
-    ),
-];
-
-/// The service worker, at the root so its scope is the whole hub (decision "Tactile Studio
-/// visual refresh, crisp labels, info popovers, and PWA install"). It has no fetch handler
-/// and caches nothing: it exists only so the hub installs as an app.
-async fn service_worker() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_bytes!("../static/sw.js").as_slice(),
-    )
-        .into_response()
-}
-
-async fn static_file(Path(path): Path<String>) -> Result<Response, AppError> {
-    let (_, mime, bytes) = STATIC
-        .iter()
-        .find(|(p, ..)| *p == path)
-        .ok_or(AppError::NotFound)?;
-    // Fonts never change; everything else revalidates so a redeploy shows at once.
-    let cache = if path.starts_with("fonts/") {
-        "public, max-age=31536000, immutable"
-    } else {
-        "no-cache"
-    };
-    Ok((
-        [
-            (header::CONTENT_TYPE, *mime),
-            (header::CACHE_CONTROL, cache),
-        ],
-        *bytes,
-    )
-        .into_response())
 }

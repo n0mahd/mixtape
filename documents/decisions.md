@@ -2842,3 +2842,58 @@ and 20 by counting a `git` shim's processes.
   `crates/mixtape-web/src/distribute.rs`; `crates/mixtape-git/tests/objects.rs` (a handle
   with a session reads exactly what one without does, `remote_info`, one status for many
   paths, delta packs onto a copy).
+
+## 00XX · 2026-12-05 · Immutable static assets, BREACH-gated compression, SVG sprites, lazy drawers, and POST fragment settles
+The hub's pages were sent uncompressed, its built-in files revalidated on every page, each
+agent mark was inlined once per row, every skill row on the Skills list carried its whole
+drawer, and each round of quick switches ended with a second whole-page `GET`. This
+decision makes the wire and the browser do far less without changing what any page shows
+or does.
+- **Built-in files are versioned by content** (`crates/mixtape-web/src/assets.rs`). Each
+  file under `static/` is read once at start, hashed (8 hex of SHA-256) and, for text
+  kinds, compressed once with Brotli (quality 11) and gzip (kept only when smaller).
+  `/static/<version>/<name>` answers `Cache-Control: public, max-age=31536000, immutable`
+  with `Vary: Accept-Encoding`; templates name files only through `assets::url()`.
+  `mixtape.css`'s version covers the fonts it loads by relative URL, so they live under its
+  version too. The plain `/static/<name>` and `/sw.js` still answer, with an `ETag` and
+  `no-cache`, so an old tab or an installed app revalidates with a `304`.
+- **One icon sprite.** The agent marks (`crates/mixtape-web/src/icons.rs`) are gathered
+  into `<symbol>`s of a versioned `icons.svg`; rows draw them with `<use href>`. The symbol
+  keeps the mark's own `viewBox` and the outer `<svg>` its size, so marks draw exactly as
+  before. Local Mixtape still inlines its marks (it shares `icons.rs` through `#[path]`).
+- **Compression, gated against BREACH** (`crates/mixtape-web/src/compress.rs`): Brotli or
+  gzip at a quick level for HTML, JSON, text, SVG, CSS and JS of a known length of 1 KiB
+  or more. Three walls: (1) the CSRF token is masked afresh in every answer
+  (`base64url(pad || pad XOR token)` with a 32-byte random pad; `auth::csrf_matches`
+  unmasks it and compares in constant time, and the raw token still works); (2) the gate
+  strips `Accept-Encoding` unless `Sec-Fetch-Site` is `same-origin` or `none`, or the
+  header is absent and no session cookie is sent (`cross-site` and `same-site` never get a
+  compressed answer); (3) the gateway, `/api/events`, tree packs, the install script and
+  builds, pairing, gateway tokens, the setup link, the token and pairing pages, and any
+  answer marked `NoCompress` (a page showing a new token) are never compressed. Dynamic
+  pages stay `no-store`. tower-http's `compression-br` and `compression-gzip` and the
+  `brotli` and `flate2` crates pass `cargo deny` with no new exceptions.
+- **A closed skill row waits for its drawer.** On the Skills list a closed row of a skill
+  in Mixtape carries its summary, its row switch and a link to the skill's page; its
+  drawer is `GET /skills/{home}/{name}/drawer` (the same scope and attention filter),
+  fetched by `static/mixtape.js` when the row opens by click, Enter or Space, once. The
+  row named by `?open=` and the rows the page script has open are drawn whole. Without
+  JavaScript the link reaches every control on the skill's page.
+- **A save's answer carries what it changed** (`crates/mixtape-web/src/fragments.rs`). The
+  last save of a round sends `X-Mixtape-Page` (checked by `auth::safe_next`),
+  `X-Mixtape-Fragments` (plain ids) and `X-Mixtape-Open` (rows with drawers drawn); the hub
+  draws that page through the same handlers and session, with notices left for the next
+  real page, and puts only those elements in `Done.fragments`. The script places them only
+  if nothing touched them since the save left, and reads the page again for anything else
+  (pages other than the Skills list, its updates and a skill's own page). "All on" indexes
+  a section's switches in one pass (300 switches flip in well under a frame); switch thumbs
+  move with `transform`; `beforeunload` is attached only while saves are in flight.
+- **Known edges.** The hub still draws the whole page to cut the fragments out, so the
+  saving is in bytes and browser work, not hub time. A closed row's description and paths
+  are no longer in the page, so the browser's find-in-page doesn't reach them until the row
+  is opened; the list's own filter still matches descriptions.
+- Tests: `crates/mixtape-web/tests/wire.rs`, the tests in `assets.rs`, `compress.rs`,
+  `fragments.rs` and `auth.rs`, `a_switchs_answer_carries_the_parts_of_the_page_it_changed`
+  and `a_closed_row_waits_for_its_drawer_and_the_drawer_comes_alone` in
+  `crates/mixtape-web/tests/placement.rs`, `e2e/journeys/security/headers.spec.mjs` and
+  `e2e/journeys/day-in-the-life/optimistic-ui.spec.mjs`.

@@ -84,10 +84,21 @@ test("a machine pairs, takes update 1 with a tap, and one more tap unlocks backg
   expect(await taps(auth), "unlocking takes one tap").toBe(before + 1);
 });
 
+/** Every GET of `pathname` the page makes from now on (not counting navigations). */
+function pageReads(page, pathname) {
+  const reads = [];
+  page.on("request", (r) => {
+    const u = new URL(r.url());
+    if (r.method() === "GET" && u.pathname === pathname && !r.isNavigationRequest()) reads.push(u.pathname + u.search);
+  });
+  return reads;
+}
+
 test("quick agent switches flip at once, never reload or ask for a tap, and the machine converges", async ({ owner, world, auth }) => {
   const start = { taps: await taps(auth), updates: await updateCount(owner), head: lastCommit(world, world.knowledge).sha };
   await owner.goto("/skills/private/pdf-tools");
   await owner.evaluate(() => { window.__noReload = true; });
+  const reads = pageReads(owner, "/skills/private/pdf-tools");
   for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "pdf-tools")).toHaveAttribute("aria-checked", "true");
 
   // Off for all three, then Claude and Codex back on: five clicks with no wait between.
@@ -107,6 +118,8 @@ test("quick agent switches flip at once, never reload or ask for a tap, and the 
   await shot(owner, "synced, with no tap");
 
   expect(await owner.evaluate(() => window.__noReload), "the page never reloaded").toBe(true);
+  // The saves' own answers carried the parts of the page to draw again.
+  expect(reads, "no second read of the page").toEqual([]);
   expect(await taps(auth), "no passkey tap").toBe(start.taps);
   await expect(sw(owner, "Claude", "pdf-tools")).toHaveAttribute("aria-checked", "true");
   await expect(sw(owner, "Codex", "pdf-tools")).toHaveAttribute("aria-checked", "true");
@@ -182,6 +195,68 @@ test("a skill with a script is saved at once but still asks for the passkey to s
   await savedStatus(owner).getByRole("button", { name: "Send" }).click();
   await expect(savedStatus(owner)).toContainText("Sent to your machines");
   expect(await taps(auth)).toBe(waiting + 1);
+});
+
+test("on the Skills list a closed drawer loads when opened, and quick toggles settle without reading the page again", async ({ owner, world, auth }) => {
+  const start = { taps: await taps(auth), head: lastCommit(world, world.knowledge).sha };
+  await owner.goto("/skills");
+  await owner.evaluate(() => { window.__noReload = true; });
+  const reads = pageReads(owner, "/skills");
+  // A closed row carries only its summary, its switch and a link to the skill's page.
+  const pdf = owner.locator('li[data-row="private/pdf-tools"]');
+  await expect(pdf.locator(".drawer")).toHaveAttribute("data-drawer-src", /^\/skills\/private\/pdf-tools\/drawer/);
+  await expect(pdf.locator(".drawer-later a")).toHaveAttribute("href", "/skills/private/pdf-tools");
+  await expect(pdf.getByRole("switch", { name: "Claude uses pdf-tools" })).toHaveCount(0);
+
+  // Opened by a click: the drawer loads once, with every switch.
+  await pdf.locator("details.row > summary").click();
+  await expect(pdf.getByRole("switch", { name: "Claude uses pdf-tools" })).toBeVisible();
+  await expect(pdf.locator(".drawer")).not.toHaveAttribute("data-drawer-src", /./);
+  // Opened from the keyboard: Enter on another row's summary, focus staying on it.
+  const deploy = owner.locator('li[data-row="private/deploy"]');
+  await deploy.locator("details.row > summary").focus();
+  await owner.keyboard.press("Enter");
+  await expect(deploy.getByRole("switch", { name: "Codex uses deploy" })).toBeVisible();
+  await expect(deploy.locator("details.row > summary")).toBeFocused();
+  // Space closes and opens it again; the drawer isn't fetched twice.
+  const drawers = pageReads(owner, "/skills/private/deploy/drawer");
+  await owner.keyboard.press(" ");
+  await owner.keyboard.press(" ");
+  await expect(deploy.locator("details.row")).toHaveAttribute("open", "");
+  expect(drawers).toEqual([]);
+  await shot(owner, "two drawers opened, by click and keyboard");
+
+  // Quick clicks: the row switch three times, then two agent switches in the drawer.
+  const row = pdf.getByRole("switch", { name: "Every agent uses pdf-tools" });
+  const was = await checked(row);
+  for (let i = 0; i < 3; i++) await row.click();
+  await sw(owner, "Pi", "pdf-tools").click();
+  await sw(owner, "Pi", "pdf-tools").click();
+  await settled(owner);
+  await expect(savedStatus(owner)).not.toContainText("tap your passkey");
+  expect(reads, "no second read of /skills").toEqual([]);
+  expect(await owner.evaluate(() => window.__noReload), "the page never reloaded").toBe(true);
+  expect(await taps(auth), "no passkey tap").toBe(start.taps);
+  // The drawers drawn again stayed open and whole.
+  await expect(pdf.locator("details.row")).toHaveAttribute("open", "");
+  await expect(deploy.getByRole("switch", { name: "Codex uses deploy" })).toBeVisible();
+
+  // What the page shows is what the hub saved: the same after a reload.
+  const want = was === "true" ? "false" : "true";
+  await expect(row).toHaveAttribute("aria-checked", want);
+  const shown = {};
+  for (const agent of ["Claude", "Codex", "Pi"]) shown[agent] = await checked(sw(owner, agent, "pdf-tools"));
+  expect(Object.values(shown)).toEqual([want, want, want]);
+  expect(git(world, world.knowledge, "log", "--format=%s", `${start.head}..HEAD`).split("\n")).toHaveLength(5);
+  await owner.goto("/skills?open=private/pdf-tools");
+  await expect(owner.locator('li[data-row="private/pdf-tools"] .drawer')).not.toHaveAttribute("data-drawer-src", /./);
+  for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "pdf-tools")).toHaveAttribute("aria-checked", shown[agent]);
+  await expect(owner.getByRole("switch", { name: "Every agent uses pdf-tools" })).toHaveAttribute("aria-checked", want);
+  // Put it back on for every agent, for the rest of the day.
+  if (want === "false") {
+    await owner.getByRole("switch", { name: "Every agent uses pdf-tools" }).click();
+    await settled(owner);
+  }
 });
 
 test("a refused change goes back and says why", async ({ owner, world }) => {

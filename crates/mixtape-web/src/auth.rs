@@ -376,6 +376,67 @@ pub fn same_secret(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// The secret's bytes: a session token is 64 hex characters, so 32 bytes; anything else
+/// is taken as its own bytes.
+fn secret_bytes(secret: &str) -> Vec<u8> {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let b = secret.as_bytes();
+    if b.len().is_multiple_of(2)
+        && let Some(out) = b
+            .chunks(2)
+            .map(|p| Some(hex(p[0])? << 4 | hex(p[1])?))
+            .collect::<Option<Vec<u8>>>()
+    {
+        return out;
+    }
+    b.to_vec()
+}
+
+/// The session's CSRF token as a page carries it: masked afresh for every answer with a
+/// random pad, `base64url(pad || pad XOR token)`, so no two answers hold the same bytes
+/// and a compressed page leaks nothing about the token (BREACH; see `crate::compress`).
+#[must_use]
+pub fn mask_csrf(secret: &str) -> String {
+    use base64::Engine as _;
+    let raw = secret_bytes(secret);
+    let mut out = vec![0u8; raw.len() * 2];
+    if getrandom::fill(&mut out[..raw.len()]).is_err() {
+        // Without randomness, the plain token: still correct, only not masked.
+        return secret.to_owned();
+    }
+    for i in 0..raw.len() {
+        out[raw.len() + i] = out[i] ^ raw[i];
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out)
+}
+
+/// Whether `presented` is the session's CSRF token: masked (as pages carry it) or plain.
+/// Compared without stopping at the first difference.
+#[must_use]
+pub fn csrf_matches(secret: &str, presented: &str) -> bool {
+    use base64::Engine as _;
+    if presented.is_empty() || secret.is_empty() {
+        return false;
+    }
+    let raw = secret_bytes(secret);
+    if let Ok(masked) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(presented)
+        && masked.len() == raw.len() * 2
+    {
+        let (pad, xored) = masked.split_at(raw.len());
+        let diff = pad
+            .iter()
+            .zip(xored)
+            .zip(&raw)
+            .fold(0u8, |acc, ((p, x), r)| acc | (p ^ x ^ r));
+        return diff == 0;
+    }
+    same_secret(secret, presented)
+}
+
 /// A safe place to go after signing in: a path on this hub, else `/`.
 ///
 /// Only plain URL characters are allowed, and the path must still be local once any
@@ -506,6 +567,26 @@ mod tests {
         ] {
             assert_eq!(safe_next(bad), "/");
         }
+    }
+
+    #[test]
+    fn a_masked_csrf_token_differs_each_time_and_still_matches() {
+        let secret = token();
+        let a = mask_csrf(&secret);
+        let b = mask_csrf(&secret);
+        assert_ne!(a, b);
+        assert!(!a.contains(&secret) && !b.contains(&secret));
+        assert!(csrf_matches(&secret, &a) && csrf_matches(&secret, &b));
+        // The plain token still counts (the CLI and the crate's tests send it).
+        assert!(csrf_matches(&secret, &secret));
+        let other = token();
+        assert!(!csrf_matches(&other, &a));
+        assert!(!csrf_matches(&secret, ""));
+        assert!(!csrf_matches(&secret, "AAAA"));
+        // One flipped character of a masked token is refused.
+        let mut flipped = a.into_bytes();
+        flipped[50] = if flipped[50] == b'A' { b'B' } else { b'A' };
+        assert!(!csrf_matches(&secret, &String::from_utf8(flipped).unwrap()));
     }
 
     #[test]

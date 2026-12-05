@@ -28,7 +28,7 @@ use mixtape_fs::mcp::{OutsideServer, ServerInput};
 use crate::change::{ChangeError, RepoChange, respond};
 use crate::review::{escaped, quoted};
 use crate::views::Page;
-use crate::{AppError, AppState, ListQuery, icons};
+use crate::{AppError, AppState, ListQuery};
 
 /// The agents Mixtape writes MCP servers for (decision 0055).
 pub(crate) const MCP_AGENTS: [HarnessKind; 5] = [
@@ -74,7 +74,7 @@ pub(crate) fn agent(kind: HarnessKind) -> Agent {
     Agent {
         id: kind.id(),
         name: kind.display_name(),
-        icon: icons::icon(kind),
+        icon: crate::assets::agent_mark(kind),
     }
 }
 
@@ -469,7 +469,7 @@ pub(crate) fn view(
         k_local: K_LOCAL,
         hub_reach: crate::review::mcp::HUB_REACH,
         key: KEY,
-        all_agents: icons::ALL_AGENTS,
+        all_agents: crate::assets::all_agents_mark(),
     }
 }
 

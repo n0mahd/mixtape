@@ -141,11 +141,16 @@ async fn hostile_content_cannot_script_the_page() {
         !list[summary_start..summary_end].contains("onerror=alert(1)"),
         "description belongs in the drawer, not the collapsed row"
     );
+    // The drawer, drawn eagerly when its row is open, shows the description escaped.
+    let (_, _, open) = get(&app, "/skills?open=private/evil", Some(OWNER)).await;
     assert!(
-        list.contains("&#60;img src=x onerror=alert(1)&#62;"),
+        open.contains("&#60;img src=x onerror=alert(1)&#62;"),
         "description must be escaped: {}",
-        &list[list.find("drawer-desc").unwrap_or(0)..][..200]
+        &open[open.find("drawer-desc").unwrap_or(0)..][..200]
     );
+    let (_, _, drawer) = get(&app, "/skills/private/evil/drawer", Some(OWNER)).await;
+    assert!(drawer.contains("&#60;img src=x onerror=alert(1)&#62;"));
+    assert!(!drawer.contains("<img src=x"));
 }
 
 #[tokio::test]
@@ -301,6 +306,11 @@ async fn machines_lists_cursor_gemini_copilot_and_kiro_with_their_marks() {
     write(&home.join(".kiro/settings/cli.json"), "{}\n");
     let (status, _, body) = get(&app, "/machines", Some(OWNER)).await;
     assert_eq!(status, StatusCode::OK);
+    let at = body
+        .find("/icons.svg#")
+        .expect("marks come from the sprite");
+    let start = body[..at].rfind('"').unwrap() + 1;
+    let (_, _, sprite) = get(&app, &body[start..at + "/icons.svg".len()], Some(OWNER)).await;
     for (name, mark) in [
         ("Cursor", "M11.503.131"),
         ("Gemini", "M11.04 19.32"),
@@ -311,7 +321,15 @@ async fn machines_lists_cursor_gemini_copilot_and_kiro_with_their_marks() {
             body.contains(&format!("agent-name\">{name}<")),
             "{name} row missing"
         );
-        assert!(body.contains(mark), "{name}'s mark missing");
+        let id = name.to_ascii_lowercase();
+        assert!(
+            body.contains(&format!("icons.svg#agent-{id}\"")),
+            "{name}'s mark missing"
+        );
+        assert!(
+            sprite.contains(mark),
+            "{name}'s drawing missing from the sprite"
+        );
     }
     let (_, _, hooks) = get(&app, "/hooks", Some(OWNER)).await;
     let hooks = hooks.replace("<wbr>", "");
