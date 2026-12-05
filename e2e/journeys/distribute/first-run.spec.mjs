@@ -52,7 +52,7 @@ test("Get started leads a new hub through its steps and is gone once it is set u
   await pairMachine(owner, world, machine(world, "laptop"));
   await owner.goto("/");
   await expect(start, "gone once the hub is set up").toHaveCount(0);
-  await expect(owner.locator(".banner")).toBeVisible();
+  await expect(owner.locator("nav.rail")).toBeVisible();
   await expect(owner.locator(".tiles .tile")).toHaveCount(5);
   await shot(owner, "home once set up");
 });

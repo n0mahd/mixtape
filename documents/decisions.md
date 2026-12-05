@@ -2959,3 +2959,31 @@ fewer crates, with no capability, security wall or earlier speedup given up.
   `pages_are_compressed_only_for_the_hubs_own_pages` in
   `crates/mixtape-web/tests/wire.rs`, `e2e/journeys/security/headers.spec.mjs`, and
   `crates/mixtape-keystore/tests/` with and without the `store` feature.
+
+
+## 0105 · 2026-12-05 · Top transport nav bar, tactile hardware keys, and slab page headers
+The working hub UI retires the 168px dark left rail and the black Home hero banner in favour of
+a full-width top transport navigation bar, unified beveled hardware keycap buttons, and
+`Alfa Slab One` page masthead headers:
+- **Top transport nav bar** (`crates/mixtape-web/templates/base.html`,
+  `crates/mixtape-client/templates/ui/base.html`, `crates/mixtape-web/static/mixtape.css`):
+  replaces the collapsible left sidebar with a sticky brushed faceplate bar (`#E8E6E0` light /
+  `#19191E` dark) carrying the cassette mark, `MIXTAPE` slab wordmark, beveled section keys with
+  glowing stripe lamps, a divider before Machines, the Live / Locked LED key, Settings / Sign out
+  (or Sign in), and a recessed 3-way System / Light / Dark switch. Content gets the full viewport
+  width, and the redundant "Install app" rail button is removed (Install stays in Settings).
+- **Home opens straight into work** (`crates/mixtape-web/templates/overview.html`): the black
+  brand banner repeated the wordmark and the five sections directly below it; removing it gives
+  immediate vertical room to Get started, the five tiles, and To review (keeping a screen-reader
+  `h1` landmark).
+- **Unified tactile hardware buttons** (`mixtape.css`): `.button-plain`, `.tool`, `.mini`,
+  `.edit-button`, `.icon-button`, and top transport keys share one beveled keycap treatment
+  (vertical light-to-warm-grey or dark-anodized gradient, crisp top highlight, 2px bottom edge,
+  and recessed pressed state); `.button-ink` and `.tool-primary` wear the matching dark/cream
+  primary keycap variant.
+- **Slab page headers** (`mixtape.css`): page masthead `h1` headings use `Alfa Slab One`
+  (`24px`, uppercase, `0.03em` tracking) while prose markdown headings remain sentence-case Inter.
+- **PWA Window Controls Overlay** (`crates/mixtape-web/static/manifest.webmanifest`, `mixtape.css`):
+  adds `display_override: ["window-controls-overlay", "standalone"]`, light/dark `theme-color`
+  meta tags, and WCO inset rules so installed desktop windows draw one unified top bar rather
+  than stacking browser chrome above the app bar.

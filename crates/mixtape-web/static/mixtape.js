@@ -1,7 +1,6 @@
 // Mixtape page behaviour. Loaded from /static so the CSP needs no inline script.
 (function () {
   var root = document.documentElement;
-  var KEY = "mixtape.rail";
   var THEME_KEY = "mixtape.theme";
 
   function stored(key) {
@@ -22,8 +21,7 @@
     });
   }
 
-  // Apply the remembered rail and theme state before first paint (this file loads in <head>).
-  if (stored(KEY) === "collapsed") root.setAttribute("data-rail", "collapsed");
+  // Apply the remembered theme state before first paint (this file loads in <head>).
   applyTheme(currentTheme());
 
   function setFold(section, folded) {
@@ -85,14 +83,6 @@
         store(THEME_KEY, mode);
         applyTheme(mode);
       }
-      return;
-    }
-    var toggle = event.target.closest("[data-rail-toggle]");
-    if (toggle) {
-      var collapsed = root.getAttribute("data-rail") === "collapsed";
-      if (collapsed) root.removeAttribute("data-rail"); else root.setAttribute("data-rail", "collapsed");
-      store(KEY, collapsed ? "open" : "collapsed");
-      toggle.setAttribute("aria-expanded", collapsed ? "true" : "false");
       return;
     }
     var copy = event.target.closest("[data-copy]");
@@ -160,8 +150,6 @@
   });
 
   document.addEventListener("DOMContentLoaded", function () {
-    var toggle = document.querySelector("[data-rail-toggle]");
-    if (toggle) toggle.setAttribute("aria-expanded", root.getAttribute("data-rail") === "collapsed" ? "false" : "true");
     applyTheme(currentTheme());
     restoreFolds(document);
     document.querySelectorAll("[data-select-count]").forEach(function (el) {

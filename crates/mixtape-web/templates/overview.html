@@ -1,12 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<section class="banner">
-  <img class="banner-emblem" src="{{ crate::assets::url("emblem.svg")|safe }}" alt="" width="112" height="73">
-  <div class="banner-text">
-    <h1 class="wordmark">MIXTAPE</h1>
-    <p class="lede">Skills, instructions, memory, hooks and MCP servers, kept once and carried to every agent.</p>
-  </div>
-</section>
+<h1 class="sr">Mixtape</h1>
 
 {% if let Some(g) = start %}
 <section class="section get-started" aria-labelledby="get-started"{% if g.sends() %} data-passkey data-next="/?sent=1" data-back="/"{% endif %}>

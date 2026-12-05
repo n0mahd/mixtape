@@ -72,24 +72,6 @@ for (const scheme of SCHEMES) {
     await snap(owner, `machines-pair-${scheme}.png`, [owner.locator("section.section .code-row pre")]);
   });
 
-  test(`rail collapsed (${scheme})`, async ({ owner }, info) => {
-    test.skip(info.project.name === "phone", "phones get a top bar; the rail toggle is desktop only");
-    await owner.emulateMedia({ colorScheme: scheme });
-    await owner.goto("/skills");
-    const toggle = owner.getByRole("button", { name: "Collapse or expand the menu" });
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-expanded", "false");
-    await settle(owner);
-    await snap(owner, `rail-collapsed-skills-${scheme}.png`);
-    // Remembered per browser: the next page opens collapsed too.
-    await owner.goto("/memory");
-    await expect(owner.locator("html")).toHaveAttribute("data-rail", "collapsed");
-    await settle(owner);
-    await snap(owner, `rail-collapsed-memory-${scheme}.png`);
-    await owner.getByRole("button", { name: "Collapse or expand the menu" }).click();
-    await expect(owner.locator("html")).not.toHaveAttribute("data-rail", "collapsed");
-  });
-
   // `owner` enrols the world's passkey, so the stranger gets the sign-in screen.
   test(`sign-in: passkey (${scheme})`, async ({ owner, browser, world }, info) => {
     const s = await strangerPage(browser, world, info);

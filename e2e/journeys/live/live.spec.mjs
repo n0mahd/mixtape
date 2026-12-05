@@ -45,7 +45,7 @@ test("every screen renders, read-only and signed out", async ({ page }, info) =>
     await expect(page.locator("#main")).toBeVisible();
     if (info.project.name === "desktop") {
       const rail = await page.locator(".rail").evaluate((e) => parseFloat(getComputedStyle(e).width));
-      expect(rail, `${path}: the rail is a side column`).toBeGreaterThanOrEqual(150);
+      expect(rail, `${path}: the top transport bar spans the page`).toBeGreaterThanOrEqual(600);
     }
     await shot(page, `live ${path}`);
     if (path === "/skills" || path === "/memory") {

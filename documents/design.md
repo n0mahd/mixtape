@@ -5,10 +5,16 @@ cassette: one flat emblem drawn in parallel outline strokes, a heavy slab wordma
 coloured stripes, one for each thing Mixtape carries. The retro look stays in the logo, the
 Home banner and the landing page. The working app is quiet, crisp and easy to scan.
 
-Refinement (2026-12-04): **Tactile Studio**. The working app keeps its layout but feels like a
-piece of studio hardware in both themes: an anodized dark chassis or warm paper with a
-micro-grain, beveled sheets, recessed wells, keys that press, and a Live / Locked LED. All of it
-is CSS gradients and shadows: no images, no `data:` URLs, no inline styles.
+Refinement (2026-12-04): **Tactile Studio**. The working app feels like a piece of studio
+hardware in both themes: an anodized dark chassis or warm paper with a micro-grain, beveled
+sheets, recessed wells, tactile hardware keys that press, and a Live / Locked LED. All of it is
+CSS gradients and shadows: no images, no `data:` URLs, no inline styles.
+
+Refinement (2026-12-05): **Top transport bar, hardware keys, and slab headers**. The dark side
+rail and the Home black billboard banner are retired in favour of a full-width top transport nav
+bar (brushed warm faceplate in light mode, dark studio plate in dark mode) with beveled hardware
+keys carrying glowing stripe lamps, a unified tactile keycap style across every button, and
+uppercase `Alfa Slab One` page headers.
 
 ## The five stripes
 
@@ -41,7 +47,10 @@ never the only way something is told apart, and never text colour.
 | sheet-shadow | bevel + `0 2px 8px` ink 6% | bevel + `0 6px 18px` black 48% | raised sheets |
 | well | `#EAE5DA` | `#09080C` | recessed: switch tracks, segmented controls, tabs, count pills |
 | well-shadow | `inset 0 1.5px 3px` ink 10% | `inset 0 1.5px 4px` black 70% | the well's inner shade and lower lip |
-| rail | `#121114` | `#0A0A0C` | left navigation |
+| nav-plate | `#E8E6E0` | `#19191E` | top transport navigation bar |
+| nav-bezel | `#BDBAB2` | `#2F2E37` | top transport bar bottom bezel and key divider |
+| key-bg | `#F8F7F4 → #E5E3DC` | `#2A2A32 → #1F1F26` | beveled tactile hardware keys and buttons |
+| key-border | `#B5B2AA` | `#383742` | hardware key border |
 | ink | `#17171A` | `#EDEAE4` | primary text |
 | muted | `#5C5866` | `#A29DAA` | secondary text |
 | hair | `#E4E0D7` | `#2B2930` | 1px borders and dividers |
@@ -55,10 +64,11 @@ never the only way something is told apart, and never text colour.
 | diff-add, diff-del, diff-hunk | `#8FDCEB`, `#FF9C94`, `#A29DAA` | same | diff line text on `code-bg` (dark in both themes) |
 | diff-add-bg, diff-del-bg | cyan 18%, red 22% | same | added and removed line fills in a diff |
 
-Type: Inter (`--ui`, self-hosted variable) for everything in the working UI, IBM Plex Mono
-(`--mono`) for paths, counts and code. Alfa Slab One (`--display`) only for the wordmark
-`MIXTAPE`, which is always set in capitals, and the Home banner. Italics only to stress a word
-inside a sentence. No all-caps outside the wordmark and the landing page's tagline.
+Type: Inter (`--ui`, self-hosted variable) for working UI copy and controls, IBM Plex Mono
+(`--mono`) for paths, counts and code. Alfa Slab One (`--display`) for the `MIXTAPE` wordmark
+and page masthead `h1` titles (uppercase, `24px`, `0.03em` tracking; prose markdown headings
+stay sentence-case Inter). Italics only to stress a word inside a sentence. No all-caps outside
+the wordmark, page masthead headers and the landing page's tagline.
 
 Logo: `assets/logo/` holds `mixtape-emblem.svg` (full emblem: cassette in a cyan and yellow
 double outline), `mixtape-mark.svg` (the cassette alone, for the rail) and `mixtape-icon.svg`
@@ -70,22 +80,25 @@ app's icons (`/static/manifest.webmanifest`, theme `#121114`).
 ## Working principles
 Treat reading and attention as currency: show only what is needed to scan at a glance and tuck
 extra text behind an intentional expand or click.
-- Rail 168px, collapsible to 52px (remembered per browser), with the mark, the `MIXTAPE`
-  wordmark, sentence-case labels with their stripe dash, and the System / Light / Dark switch.
-  Phones get a top bar.
-- Home opens with one dark brand banner (tape ground, faint scanlines, emblem, wordmark, one
-  line of what Mixtape does) in both themes. No other page has a banner, glow or scanlines
-  (the cassette trim is a 3px edge, not a banner).
-  Below it: on a new hub only, a Get started sheet (four numbered steps, done ones ticked
-  and muted, one solid button); then five count tiles in stripe order; then To review.
-- Masthead is one clean row: optional back button on sub-pages, 22px `h1`, quiet count, scope
-  picker.
+- Top transport bar (`nav.rail`): full-width sticky faceplate under the 3px stripe trim, with
+  the cassette mark and `MIXTAPE` slab wordmark on the left, beveled hardware keys for the five
+  stripe sections (each wearing its stripe lamp, lit when active) plus a divider and Machines,
+  and right-aligned Live/Locked LED key, Settings / Sign out (or Sign in), and a recessed
+  System / Light / Dark switch. On phones (`<= 720px`) it compacts into an icon-first bar with
+  Settings holding the Appearance switch. In an installed PWA with Window Controls Overlay, the
+  bar blends into the window titlebar (`env(titlebar-area-*)`).
+- Home opens directly with working content (no billboard hero banner): on a new hub only, a Get
+  started sheet (four numbered steps, done ones ticked and muted, one solid button); then five
+  count tiles in stripe order; then sync mode (when signed in) and To review.
+- Masthead is one clean row: optional back button on sub-pages, `24px` uppercase `Alfa Slab One`
+  `h1`, quiet count, scope picker.
 - Sections sit in rounded sheets (`8px` radius, `1px` borders, a bevel and soft depth, subtle
-  header bar) with pill switches, solid primary buttons, bordered secondary ones and segmented
+  header bar) with pill switches, beveled tactile hardware keycap buttons (vertical faceplate
+  gradient, lit top rim, 2px bottom extrusion, depressed inset state on press), and segmented
   controls for grouped filters. Counts on a sheet header sit in a recessed mono pill.
-- Hardware, not clutter: keys have a lit top rim, a 2px bottom edge and press down 1px; a
-  switch's thumb has a grip notch and moves on a 140 ms spring
-  (`cubic-bezier(.2,.8,.2,1)`). `prefers-reduced-motion: reduce` turns motion off.
+- Hardware, not clutter: every key and button shares the same physical keycap feel (`translateY(1px)`
+  into recessed inset shadow on press); a switch's thumb has a grip notch and moves on a 140 ms
+  spring (`cubic-bezier(.2,.8,.2,1)`). `prefers-reduced-motion: reduce` turns motion off.
 - Explanations live behind a round **(i)** button beside a setting's name, not in sentences
   under every row: one popover open at a time, Escape or a click elsewhere closes it, and on a
   phone it docks to the bottom of the screen.

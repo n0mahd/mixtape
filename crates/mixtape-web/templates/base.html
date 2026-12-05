@@ -10,7 +10,8 @@
 <link rel="apple-touch-icon" href="{{ crate::assets::url("logo.png")|safe }}">
 <link rel="manifest" href="/static/manifest.webmanifest">
 <meta name="application-name" content="Mixtape">
-<meta name="theme-color" content="#121114">
+<meta name="theme-color" content="#E8E6E0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#19191E" media="(prefers-color-scheme: dark)">
 {% if page.signed_in %}<meta name="mixtape-csrf" content="{{ page.csrf }}">
 {% endif %}<link rel="stylesheet" href="{{ crate::assets::url("mixtape.css")|safe }}">
 <link rel="stylesheet" href="{{ crate::assets::url("optimistic.css")|safe }}">
@@ -24,39 +25,37 @@
 <a class="skip" href="#main">Skip to content</a>
 <div class="frame">
   <nav class="rail" aria-label="Mixtape sections">
-    <div class="rail-head">
-      <a class="brand{% if page.section == "/" %} active{% endif %}" href="/" aria-label="Mixtape home"{% if page.section == "/" %} aria-current="page"{% endif %}>
-        <img class="brand-mark" src="{{ crate::assets::url("mark.svg")|safe }}" alt="" width="24" height="24">
-        <span class="brand-word">MIXTAPE</span>
-      </a>
-      <button class="rail-toggle" type="button" data-rail-toggle aria-label="Collapse or expand the menu" title="Collapse or expand the menu">
-        <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
-      </button>
-    </div>
-    <ul class="nav">
-      {% for n in page.nav %}
-      <li><a href="{{ n.href }}" title="{{ n.label }}"{% if n.active %} class="active" aria-current="page"{% endif %}><span class="stripe{% if !n.stripe.is_empty() %} stripe-{{ n.stripe }}{% endif %}" aria-hidden="true"></span>{{ n.icon|safe }}<span class="label">{{ n.label }}</span></a></li>
-      {% endfor %}
-    </ul>
-    <div class="rail-foot">
-      {% if let Some(live) = page.live %}
-      <a class="live-pill" href="/settings#background-sync" data-live="{% if live %}live{% else %}locked{% endif %}" aria-label="Sync mode: {% if live %}Live{% else %}Locked{% endif %}" title="{% if live %}Live: routine changes sync on their own{% else %}Locked: every change waits for a passkey tap{% endif %}"><span class="led {% if live %}live{% else %}locked{% endif %}" aria-hidden="true"></span><span class="label">{% if live %}Live{% else %}Locked{% endif %}</span></a>
-      {% endif %}
-      <button type="button" class="foot-button" data-install hidden title="Install Mixtape as an app" aria-label="Install app"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg><span class="label">Install app</span></button>
-      {% if page.can_sign_in %}
-      {% if page.signed_in %}
-      <a class="foot-link{% if page.section == "/settings" %} active{% endif %}" href="/settings" title="Settings and passkeys"{% if page.section == "/settings" %} aria-current="page"{% endif %}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Settings</span></a>
-      <form method="post" action="/auth/signout" class="foot-form"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button type="submit" class="foot-button" title="Sign out"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span class="label">Sign out</span></button></form>
-      {% else %}
-      <a class="foot-link{% if page.section == "/signin" %} active{% endif %}" href="/signin" title="Sign in with a passkey to edit"{% if page.section == "/signin" %} aria-current="page"{% endif %}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Sign in to edit</span></a>
-      {% endif %}
-      {% endif %}
-      <div class="theme-switch" role="group" aria-label="Appearance">
-        <button type="button" data-theme-pick="system" title="System theme" aria-label="System theme" aria-pressed="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="1"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></button>
-        <button type="button" data-theme-pick="light" title="Light theme" aria-label="Light theme" aria-pressed="false"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg></button>
-        <button type="button" data-theme-pick="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg></button>
+    <div class="rail-inner">
+      <div class="rail-head">
+        <a class="brand{% if page.section == "/" %} active{% endif %}" href="/" aria-label="Mixtape home"{% if page.section == "/" %} aria-current="page"{% endif %}>
+          <img class="brand-mark" src="{{ crate::assets::url("mark.svg")|safe }}" alt="" width="24" height="24">
+          <span class="brand-word">MIXTAPE</span>
+        </a>
       </div>
-      <span class="hub-line" title="The hub this page reads from"><span class="dot{% if page.problems > 0 %} warn-dot{% endif %}" aria-hidden="true"></span><span class="label">{{ page.hub }}</span></span>
+      <ul class="nav">
+        {% for n in page.nav %}
+        <li{% if n.stripe.is_empty() %} class="nav-sep"{% endif %}><a href="{{ n.href }}" title="{{ n.label }}"{% if n.active %} class="active" aria-current="page"{% endif %}><span class="stripe{% if !n.stripe.is_empty() %} stripe-{{ n.stripe }}{% endif %}" aria-hidden="true"></span>{{ n.icon|safe }}<span class="label">{{ n.label }}</span></a></li>
+        {% endfor %}
+      </ul>
+      <div class="rail-foot">
+        {% if let Some(live) = page.live %}
+        <a class="live-pill" href="/settings#background-sync" data-live="{% if live %}live{% else %}locked{% endif %}" aria-label="Sync mode: {% if live %}Live{% else %}Locked{% endif %}" title="{% if live %}Live: routine changes sync on their own{% else %}Locked: every change waits for a passkey tap{% endif %}"><span class="led {% if live %}live{% else %}locked{% endif %}" aria-hidden="true"></span><span class="label">{% if live %}Live{% else %}Locked{% endif %}</span></a>
+        {% endif %}
+        {% if page.can_sign_in %}
+        {% if page.signed_in %}
+        <a class="foot-link{% if page.section == "/settings" %} active{% endif %}" href="/settings" title="Settings and passkeys"{% if page.section == "/settings" %} aria-current="page"{% endif %}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Settings</span></a>
+        <form method="post" action="/auth/signout" class="foot-form"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button type="submit" class="foot-button" title="Sign out"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span class="label">Sign out</span></button></form>
+        {% else %}
+        <a class="foot-link{% if page.section == "/signin" %} active{% endif %}" href="/signin" title="Sign in with a passkey to edit"{% if page.section == "/signin" %} aria-current="page"{% endif %}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Sign in to edit</span></a>
+        {% endif %}
+        {% endif %}
+        <div class="theme-switch" role="group" aria-label="Appearance">
+          <button type="button" data-theme-pick="system" title="System theme" aria-label="System theme" aria-pressed="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="1"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></button>
+          <button type="button" data-theme-pick="light" title="Light theme" aria-label="Light theme" aria-pressed="false"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg></button>
+          <button type="button" data-theme-pick="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg></button>
+        </div>
+        <span class="hub-line" title="Hub: {{ page.hub }}"><span class="dot{% if page.problems > 0 %} warn-dot{% endif %}" aria-hidden="true"></span><span class="label">{{ page.hub }}</span></span>
+      </div>
     </div>
   </nav>
   <main id="main"{% if !page.page_stripe().is_empty() %} data-stripe="{{ page.page_stripe() }}"{% endif %}>
