@@ -63,12 +63,31 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<
             file.set_permissions(fs::Permissions::from_mode(m))?;
         }
         file.sync_all()?;
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        sync_parent(path);
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Syncs `path`'s parent directory so a rename or removal survives a power cut.
+fn sync_parent(path: &Path) {
+    if let Some(dir) = path.parent()
+        && let Ok(d) = fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+}
+
+/// Removes `path` if present and syncs its parent directory so the removal survives a
+/// power cut.
+pub fn remove_synced(path: &Path) {
+    if fs::symlink_metadata(path).is_ok() && fs::remove_file(path).is_ok() {
+        sync_parent(path);
+    }
 }
 
 /// A file only this login can read (0600), its folder made if needed.

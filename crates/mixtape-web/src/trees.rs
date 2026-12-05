@@ -112,8 +112,8 @@ fn pinned<T>(
             return None;
         }
         let verified = if signed.delegated.is_some() {
-            let prior = first_owner.filter(|first| *first < n)?;
-            mixtape_verify::verify_stored_release(&signed, hub.origin, keys, Some(prior)).ok()?
+            let prior = first_owner.filter(|first| *first < n);
+            crate::distribute::verify_stored_delegated(&signed, hub.origin, keys, prior).ok()?
         } else {
             mixtape_verify::verify_release(signed, keys, hub).ok()?
         };

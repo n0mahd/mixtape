@@ -17,7 +17,8 @@
 //!
 //! Only text kinds above [`MIN_SIZE`] are compressed, and only with gzip: a Brotli encoder
 //! per answer costs more memory and time than its few percent save on a page this size.
-//! Static files are compressed once at start instead, Brotli included (`crate::assets`).
+//! Static files are minified and compressed at build time instead, Brotli included
+//! (`crate::assets`, `build.rs`).
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, header};

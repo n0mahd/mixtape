@@ -88,6 +88,38 @@ pub(crate) struct UpdateRow {
     pub passkey: String,
 }
 
+/// Verifies an already-stored delegated release against the hub's currently enrolled
+/// `current_keys` (never trusting any removed or external key).
+///
+/// If a passkey was added after the release was signed, `verify_stored_release` returns
+/// `DelegatedKeyChange` because `manifest.owner_keys` holds the earlier key list. When
+/// every key in that list is still among `current_keys` (a non-empty subset), we re-verify
+/// against that subset so adding a backup passkey never breaks tree serving or the MCP
+/// gateway, while removing any key still fails closed.
+pub(crate) fn verify_stored_delegated(
+    signed: &SignedRelease,
+    origin: &str,
+    current_keys: &[OwnerKey],
+    prior: Option<u64>,
+) -> Result<mixtape_verify::VerifiedRelease, mixtape_verify::ReleaseRefused> {
+    match mixtape_verify::verify_stored_release(signed, origin, current_keys, prior) {
+        Err(mixtape_verify::ReleaseRefused::DelegatedKeyChange) => {
+            let manifest = decode_manifest(signed)
+                .ok_or(mixtape_verify::ReleaseRefused::DelegatedKeyChange)?;
+            let subset: Vec<OwnerKey> = manifest
+                .owner_keys
+                .into_iter()
+                .filter(|k| current_keys.contains(k))
+                .collect();
+            if subset.is_empty() {
+                return Err(mixtape_verify::ReleaseRefused::DelegatedKeyChange);
+            }
+            mixtape_verify::verify_stored_release(signed, origin, &subset, prior)
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn decode_manifest(release: &SignedRelease) -> Option<Manifest> {
     serde_json::from_slice(&decode_b64(&release.manifest)?).ok()
 }
@@ -1282,26 +1314,11 @@ pub(crate) async fn unpair(
 
 // ---------------------------------------------------------------- admin CLI API
 
-fn unauthorised_cli(w: &Writer, headers: &HeaderMap) -> Option<Response> {
-    if w.tokens.authenticate(headers).is_some() {
-        None
-    } else {
-        Some((
-            StatusCode::UNAUTHORIZED,
-            "Invalid or missing CLI token. Create one in Settings → CLI tokens, then run `mixtaped login <hub-url>`.\n",
-        )
-            .into_response())
-    }
-}
-
 pub(crate) async fn api_admin_machines(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    cli: crate::admin_api::Cli,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if let Some(res) = unauthorised_cli(w, &headers) {
-        return Ok(res);
-    }
+    let w = cli.w.as_ref();
     let clients = w.clients.list();
     let latest_release = w.releases.numbers().last().copied();
     let mut names: Vec<String> = s
@@ -1348,12 +1365,9 @@ pub(crate) async fn api_admin_machines(
 
 pub(crate) async fn api_admin_pair_code(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    cli: crate::admin_api::Cli,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if let Some(res) = unauthorised_cli(w, &headers) {
-        return Ok(res);
-    }
+    let w = cli.w.as_ref();
     if !crate::has_builds(&s) {
         return Err(AppError::Bad(crate::install::NO_BUILDS.into()));
     }
@@ -1371,13 +1385,10 @@ pub(crate) async fn api_admin_pair_code(
 
 pub(crate) async fn api_admin_add_machine(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    cli: crate::admin_api::Cli,
     Json(req): Json<AddMachineRequest>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if let Some(res) = unauthorised_cli(w, &headers) {
-        return Ok(res);
-    }
+    let w = cli.w.as_ref();
     let trimmed = req.name.trim();
     if trimmed.eq_ignore_ascii_case(&s.hub) {
         return Err(AppError::Bad(format!("{trimmed} is already this hub.")));
@@ -1388,13 +1399,10 @@ pub(crate) async fn api_admin_add_machine(
 
 pub(crate) async fn api_admin_remove_machine(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    cli: crate::admin_api::Cli,
     Path(target): Path<String>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if let Some(res) = unauthorised_cli(w, &headers) {
-        return Ok(res);
-    }
+    let w = cli.w.as_ref();
     let target = target.trim();
     if target.is_empty() {
         return Err(AppError::Bad("Give a machine name or client id.".into()));
@@ -4707,6 +4715,90 @@ pub(crate) mod tests {
             res.status(),
             StatusCode::SEE_OTHER,
             "signed out: sign in first"
+        );
+    }
+
+    /// Regression for HIGH-1: a hub whose only releases are full-delegated (no owner-signed
+    /// release ever existed) still serves pinned tree packs so newly paired machines sync on
+    /// Update 1, and keeps serving them after a backup passkey is added while refusing once
+    /// the signing passkey is removed.
+    #[tokio::test]
+    async fn a_hub_with_only_delegated_updates_serves_pinned_trees() {
+        let hub = SendHub::new();
+        std::fs::create_dir_all(hub.knowledge.join("skills/notes")).unwrap();
+        std::fs::write(
+            hub.knowledge.join("skills/notes/SKILL.md"),
+            "---\nname: notes\ndescription: Takes notes\n---\n# Notes\n",
+        )
+        .unwrap();
+        git(&hub.knowledge, &["add", "-A"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "seed"]);
+        let head = git(&hub.knowledge, &["rev-parse", "HEAD"]);
+
+        // Turn on full-scope background sync without ever signing an owner release.
+        let (status, body) = call(&hub.app, hub.post("/delegation/start", "{}", true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let challenge = super::decode_b64(start["challenge"].as_str().unwrap()).unwrap();
+        let pending = start["pending"].as_str().unwrap();
+        let (status, body) = call(
+            &hub.app,
+            hub.post("/delegation/finish", &assertion(&challenge, pending), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hub.writer().releases.numbers(), vec![1]);
+        assert!(hub.writer().releases.latest_owner().is_none());
+
+        let token = hub
+            .writer()
+            .clients
+            .pair("laptop", "me", None)
+            .unwrap()
+            .token;
+        let path = format!("/api/source/knowledge/{head}");
+        let (status, body) = call(&hub.app, source_req(&path, &token)).await;
+        assert_eq!(status, StatusCode::OK, "Update 1 delegated tree served");
+        assert_ne!(body, "");
+
+        // Adding a backup passkey keeps serving the existing delegated tree.
+        let state_dir = hub.writer().state_dir.clone();
+        write_keys(
+            &state_dir,
+            &[("Laptop", 7, CRED_ID), ("Phone", 9, b"phone-key")],
+        );
+        let reopened = crate::Writer::open(ORIGIN, &state_dir, std::time::Duration::ZERO).unwrap();
+        let keys_with_backup = reopened.signer.owner_keys();
+        let hub_info = mixtape_verify::Hub {
+            origin: ORIGIN,
+            rp_id: "hub.test",
+        };
+        assert!(
+            crate::trees::pinned_tree(
+                &reopened.releases,
+                &keys_with_backup,
+                &hub_info,
+                &SourceId::Knowledge,
+                &head,
+            )
+            .is_some(),
+            "adding a backup passkey keeps serving the delegated release's tree"
+        );
+
+        // Removing the passkey that signed the delegation refuses its tree immediately.
+        write_keys(&state_dir, &[("Phone", 9, b"phone-key")]);
+        let reopened = crate::Writer::open(ORIGIN, &state_dir, std::time::Duration::ZERO).unwrap();
+        let keys_without_signer = reopened.signer.owner_keys();
+        assert!(
+            crate::trees::pinned_tree(
+                &reopened.releases,
+                &keys_without_signer,
+                &hub_info,
+                &SourceId::Knowledge,
+                &head,
+            )
+            .is_none(),
+            "removing the signing passkey stops serving its delegated tree"
         );
     }
 }

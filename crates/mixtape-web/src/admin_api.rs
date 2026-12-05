@@ -99,8 +99,8 @@ pub(crate) fn routes() -> Router<AppState> {
 
 /// The CLI's checked token and the hub's writer. A handler on `/api/admin/*` takes one,
 /// so it can't run, read the store or check its body without an active CLI token.
-struct Cli {
-    w: Arc<Writer>,
+pub(crate) struct Cli {
+    pub(crate) w: Arc<Writer>,
     auth: CliAuth,
 }
 

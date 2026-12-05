@@ -149,7 +149,7 @@
   }
   // GETs url (same origin only) for the slot named key, cancelling that slot's last
   // request; hands the page's HTML to done, or follows a redirect with a full load.
-  function get(key, url, done) {
+  function get(key, url, done, isFragment) {
     if (!window.fetch || !window.AbortController) return;
     var u = sameOrigin(url);
     if (!u) return;
@@ -160,7 +160,13 @@
       .then(function (res) {
         if (res.redirected) {
           var to = sameOrigin(res.url);
-          if (to && to.pathname !== u.pathname) { window.location.assign(to.href); return null; }
+          if (to && to.pathname !== u.pathname) {
+            if (isFragment && to.pathname === "/signin") {
+              to.searchParams.set("next", window.location.pathname + window.location.search);
+            }
+            window.location.assign(to.href);
+            return null;
+          }
         }
         var type = res.headers.get("Content-Type") || "";
         return res.ok && type.indexOf("text/html") === 0 ? res.text() : null;
@@ -237,7 +243,7 @@
       });
       old.replaceWith(fresh);
       settle(fresh);
-    });
+    }, true);
   }
   function pollAll() {
     if (document.hidden) return;
@@ -246,15 +252,17 @@
   window.setInterval(pollAll, 10000);
   document.addEventListener("visibilitychange", pollAll);
 
+  var loadSeq = 0;
   function loadAll(scope) {
     var all = Array.prototype.slice.call((scope || document).querySelectorAll("[data-load]"));
     if (scope && scope.matches && scope.matches("[data-load]")) all.push(scope);
     all.forEach(function (el) {
       var src = el.getAttribute("data-load");
       el.removeAttribute("data-load");
-      get("load:" + src, src, function (html) {
+      loadSeq += 1;
+      get("load:" + loadSeq + ":" + src, src, function (html) {
         if (el.isConnected) el.replaceWith(fragment(html));
-      });
+      }, true);
     });
   }
 

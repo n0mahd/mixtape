@@ -45,6 +45,10 @@ const CEREMONY_TTL: Duration = Duration::from_mins(5);
 /// Maximum concurrent pending delegation ceremonies per session.
 const CEREMONIES_PER_SESSION: usize = 4;
 
+/// Global cap on pending delegation ceremonies (bounds sign-in ceremonies, which each use
+/// a fresh token).
+const MAX_PENDING_CEREMONIES: usize = 32;
+
 /// Public status of the hub's delegation. Never includes any secret key material.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DelegationStatus {
@@ -277,6 +281,12 @@ impl DelegationStore {
     }
 
     fn end(&self, paused: Option<bool>) -> Result<(), String> {
+        // Lock `revoked` before `active` (same order as `finish_ceremony`) so Pause and a
+        // finishing sign-in can never interleave and undo each other.
+        let mut guard = self
+            .revoked
+            .lock()
+            .map_err(|_| "delegation lock poisoned".to_owned())?;
         let active_issued = self
             .active
             .lock()
@@ -286,35 +296,15 @@ impl DelegationStore {
 
         let now = crate::clients::now();
         let min_cutoff = active_issued.map_or(now, |issued| now.max(issued.saturating_add(1)));
-        if let Ok(mut guard) = self.revoked.lock() {
-            let next = guard
-                .revoked_before
-                .map_or(min_cutoff, |prev| prev.max(min_cutoff));
-            let stored = StoredRevocation {
-                revoked_before: Some(next),
-                paused: paused.unwrap_or(guard.paused),
-            };
-            write_private_json(&self.revoked_path, &stored)
-                .map_err(|e| format!("couldn't persist delegation revocation epoch: {e}"))?;
-            *guard = stored;
-        }
-        Ok(())
-    }
-
-    /// Clears a pause once the owner's passkey signed a new delegation (Resume sync).
-    fn unpause(&self) -> Result<(), String> {
-        let Ok(mut guard) = self.revoked.lock() else {
-            return Ok(());
-        };
-        if !guard.paused {
-            return Ok(());
-        }
+        let next = guard
+            .revoked_before
+            .map_or(min_cutoff, |prev| prev.max(min_cutoff));
         let stored = StoredRevocation {
-            revoked_before: guard.revoked_before,
-            paused: false,
+            revoked_before: Some(next),
+            paused: paused.unwrap_or(guard.paused),
         };
         write_private_json(&self.revoked_path, &stored)
-            .map_err(|e| format!("couldn't save that background sync resumed: {e}"))?;
+            .map_err(|e| format!("couldn't persist delegation revocation epoch: {e}"))?;
         *guard = stored;
         Ok(())
     }
@@ -367,6 +357,16 @@ impl DelegationStore {
             {
                 map.remove(oldest);
             }
+            while map.len() >= MAX_PENDING_CEREMONIES {
+                let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, p)| p.expires)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
             map.insert(
                 id.clone(),
                 PendingDelegation {
@@ -416,17 +416,33 @@ impl DelegationStore {
             bytes: pending.delegation_bytes,
             signature: credential,
         };
+        // Hold `revoked` across verification, pause check, unpause and activation (same
+        // lock order as `end()`) so a concurrent Pause can't be undone by a finishing
+        // sign-in.
+        let mut guard = self
+            .revoked
+            .lock()
+            .map_err(|_| Finish::Failed("delegation lock poisoned".to_owned()))?;
         if let Err(e) =
-            mixtape_verify::verify_delegation_at(&signed, origin, keys, now, self.revoked_before())
+            mixtape_verify::verify_delegation_at(&signed, origin, keys, now, guard.revoked_before)
         {
             tracing::warn!("delegation signature refused: {e:?}");
             return Err(Finish::Refused);
         }
         // A sign-in started before the owner paused sync elsewhere doesn't undo the pause.
-        if !resume && self.is_paused() {
+        if !resume && guard.paused {
             return Ok(Activated::StillPaused);
         }
-        self.unpause().map_err(Finish::Failed)?;
+        if guard.paused {
+            let stored = StoredRevocation {
+                revoked_before: guard.revoked_before,
+                paused: false,
+            };
+            write_private_json(&self.revoked_path, &stored).map_err(|e| {
+                Finish::Failed(format!("couldn't save that background sync resumed: {e}"))
+            })?;
+            *guard = stored;
+        }
         self.activate(ActiveDelegation {
             delegation: signed,
             secret_key: pending.secret_key,
@@ -435,6 +451,7 @@ impl DelegationStore {
             scope: pending.scope,
         })
         .map_err(Finish::Failed)?;
+        drop(guard);
         if let Some(at) = pending.expires_at {
             tracing::warn!("background sync turned on (expires at {at})");
         } else {
@@ -532,9 +549,7 @@ pub(crate) enum Finish {
 }
 
 fn remove_file_quiet(path: &Path) {
-    if std::fs::symlink_metadata(path).is_ok() {
-        let _ = std::fs::remove_file(path);
-    }
+    mixtape_fs::atomic::remove_synced(path);
 }
 
 fn load_revoked_from_disk(path: &Path) -> StoredRevocation {

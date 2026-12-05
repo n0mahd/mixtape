@@ -34,7 +34,7 @@ fn verify_delegated(
     release: &SignedRelease,
 ) -> Result<Option<VerifiedRelease>, String> {
     let previous = release.number.checked_sub(1).filter(|n| *n > 0);
-    let verified = mixtape_verify::verify_stored_release(
+    let verified = crate::distribute::verify_stored_delegated(
         release,
         w.origin(),
         &w.signer.owner_keys(),
@@ -107,7 +107,20 @@ pub(crate) fn signed_servers(
                     Err(e) => return refuse_for(number, e),
                 }
             }
-            Err(e) => return refuse_for(latest.number, e),
+            Err(e) => {
+                tracing::warn!(
+                    "update {} delegation no longer checks out ({e}); falling back to latest owner-signed update",
+                    latest.number
+                );
+                let Some(owner_rel) = w.releases.latest_owner() else {
+                    return refuse_for(latest.number, e);
+                };
+                let number = owner_rel.number;
+                match verify_stored(w, owner_rel) {
+                    Ok(v) => v,
+                    Err(owner_err) => return refuse_for(number, owner_err),
+                }
+            }
         }
     } else {
         let number = latest.number;
@@ -732,5 +745,81 @@ mod tests {
         let log =
             std::fs::read_to_string(hub.writer().state_dir.join("gateway-log.jsonl")).unwrap();
         assert!(!log.contains(KEY) && !log.contains("private words"));
+    }
+
+    /// Regression for MEDIUM-1: after a full-delegated update adds an MCP server, adding
+    /// a backup passkey keeps serving it, while removing the signing passkey falls back to
+    /// the latest owner-signed update (or serves nothing if none checks out).
+    #[tokio::test]
+    async fn gateway_keeps_servers_when_backup_passkey_added_and_falls_back_when_removed() {
+        let hub = SendHub::new();
+        // Owner-signed Update 1 has server `base`.
+        write_mcp(
+            &hub,
+            "[servers.base]\nkind = \"remote\"\nurl = \"https://127.0.0.1:9/base\"\ntools = [\"base\"]\n",
+        );
+        commit_all(&hub, "base mcp");
+        hub.send_all().await;
+        assert_eq!(served(&hub), ["base"]);
+
+        // Turn on background sync, then add server `search` via full-delegated Update 2.
+        let (status, body) = call(&hub.app, hub.post("/delegation/start", "{}", true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let challenge =
+            crate::distribute::decode_b64(start["challenge"].as_str().unwrap()).unwrap();
+        let pending = start["pending"].as_str().unwrap();
+        let (status, body) = call(
+            &hub.app,
+            hub.post(
+                "/delegation/finish",
+                &crate::distribute::tests::assertion(&challenge, pending),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        write_mcp(
+            &hub,
+            "[servers.base]\nkind = \"remote\"\nurl = \"https://127.0.0.1:9/base\"\ntools = [\"base\"]\n\n[servers.search]\nkind = \"remote\"\nurl = \"https://127.0.0.1:9/search\"\ntools = [\"search\"]\n",
+        );
+        commit_all(&hub, "add search");
+        let outcome = crate::distribute::worker::flush(&hub.state).await;
+        assert_eq!(outcome, crate::distribute::AutoReleaseOutcome::Released(2));
+        assert_eq!(served(&hub), ["base", "search"]);
+
+        // Adding a backup passkey keeps both servers live (no outage).
+        let state_dir = hub.writer().state_dir.clone();
+        crate::distribute::tests::write_keys(
+            &state_dir,
+            &[
+                ("Laptop", 7, crate::distribute::tests::CRED_ID),
+                ("Phone", 9, b"phone-key"),
+            ],
+        );
+        let reopened = crate::Writer::open(ORIGIN, &state_dir, Duration::ZERO).unwrap();
+        let knowledge = hub.knowledge.clone();
+        let (servers, problems) =
+            tokio::task::spawn_blocking(move || super::signed_servers(&reopened, &knowledge))
+                .await
+                .unwrap();
+        let names: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["base", "search"], "problems: {problems:?}");
+        assert_eq!(problems, Vec::<String>::new());
+
+        // Removing the passkey that signed both Update 1 and Update 2 refuses everything.
+        crate::distribute::tests::write_keys(&state_dir, &[("Phone", 9, b"phone-key")]);
+        let reopened = crate::Writer::open(ORIGIN, &state_dir, Duration::ZERO).unwrap();
+        let knowledge = hub.knowledge.clone();
+        let (servers, problems) =
+            tokio::task::spawn_blocking(move || super::signed_servers(&reopened, &knowledge))
+                .await
+                .unwrap();
+        assert!(
+            servers.is_empty(),
+            "removed signer's servers must not stay live"
+        );
+        assert_ne!(problems, Vec::<String>::new());
     }
 }
