@@ -56,6 +56,14 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `crates/mixtape-verify/tests/` and `crates/mixtape-client/tests/`, and by the type
   system: the hub's store takes only a `VerifiedRelease`, and the apply path only one of
   those or the update already applied.
+- Background sync signs only with the time taken after the git lock, pushes only the
+  exact commit it checked and signed (never `HEAD`), and stores the update only after the
+  push, under the lock again, with the delegation still active and no other update stored
+  since; one agent or outside commit, hook, MCP server, script or build in the range holds
+  the whole batch for the tap. Enforced by the tests in
+  `crates/mixtape-web/src/distribute/worker.rs` and `crates/mixtape-web/src/delegation.rs`.
+- The hub's two hottest paths stay cheap in git processes: a Live toggle at most 18, an
+  owner-signed Send at most 20. Enforced by `crates/mixtape-web/src/fork_budget.rs`.
 - The wake stream (`GET /api/events`) carries only the newest update's number, and
   `mixtaped wake` acts on it only by starting an ordinary pass, at most once every 5
   seconds: a poke carrying nothing to the daemon's 0600 socket when one listens, else a
@@ -242,10 +250,14 @@ Then the standing items:
   "Optimistic background updates and live skill placement toggles"). After each round it
   re-fetches the whole page to redraw the named regions, and the status pill shows a
   generic message rather than each save's own words. A cancelled passkey tap keeps the
-  saved commit and offers Send rather than undoing it. The release still runs inside the
-  request under the git lock, so a slow sign holds the queue; the page doesn't wait on it,
-  but the next save does. Turning a project skill, command or subagent back on still asks
-  for a passkey under background sync, because project repos aren't pinned in the update.
+  saved commit and offers Send rather than undoing it. Background sync's push runs after
+  the save answers (decision "Coalesced Live release worker, batched git reads, and cached
+  delta tree packs"), so a save answers `sent` before its push lands, and a failed push
+  shows only as the change still waiting on Home. A save made while an earlier push runs
+  answers `Saved` with no verdict, even when it isn't routine and will need the tap; Home's
+  Send line shows it. A page-level wake when the update lands would fix both. Turning a
+  project skill, command or subagent back on still asks for a passkey under background
+  sync, because project repos aren't pinned in the update.
 - mixtaped's Linux service runs with `ProtectSystem=strict`: only the home stays writable.
   A `project_roots` or `memory_store` folder outside the home gets a `ReadWritePaths=` line
   when the install script writes the unit (`mixtaped sandbox-paths`); one added to
@@ -379,8 +391,11 @@ Then the standing items:
 - The hook editor edits Global hooks only; a project's hooks (`.agents/hooks`) are edited
   in its repo by hand. Its secret check is the script detector Bring in uses, with the same
   known gaps (listed below).
-- `mixtape_fs::change` checks each touched path with its own `git status`; a bulk change of
-  hundreds of skills would want one batched status call. Fine for tens.
+- Every git process runs with `maintenance.auto=false`, so the hub's repos and machines'
+  copies never repack on their own; nothing runs `git maintenance` or `gc` for them yet.
+  Fine at today's sizes; a weekly `git maintenance run` per repo would bound it.
+- Each update still reads every project's remote (`remote_url`, two git processes per
+  project); a hub with many projects pays for each on every Live save.
 - MCP slice 1 (decision 0055) writes local servers for Claude Code, Codex, OpenCode, Pi and
   Antigravity only; Amp (`amp.mcpServers`), Muse (`mcpServers` in its `settings.json`) and
   Grok Build (`[mcp_servers]` in `.grok/config.toml`) come later. OpenCode's MCP format
@@ -494,8 +509,10 @@ Then the standing items:
 - Machines fetch each pinned tree from the hub (decision 00XX), so a new owner needs no
   remote. Claude Code's notes written on other machines now come back as proposals
   (decision "Hub proposals storage and cross-machine memory return"); notes an agent
-  writes straight into Knowledge's `memory/` on another machine still need its remote. Each tree the hub sends a copy is a full
-  pack, and nothing prunes old ones yet: a copy grows by about one tree per update;
+  writes straight into Knowledge's `memory/` on another machine still need its remote. Each tree the hub sends a copy is still a full
+  pack: the hub sends only what's new for `?have=<tree>` and mixtape-git can unpack that
+  onto a copy (`import_verified_pack_onto`), but mixtaped doesn't ask yet. Nothing prunes
+  old packs: a copy grows by about one tree per update;
   `git gc --prune` in a copy every so many updates would bound it. mixtaped builds from
   before decision 00XX can't read a manifest whose source has no remote, so update those
   machines before sending from a repo without one.

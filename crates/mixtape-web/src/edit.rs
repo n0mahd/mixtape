@@ -98,6 +98,13 @@ pub struct Writer {
     /// A CLI token just created, by session key, waiting to be shown once. Memory only:
     /// it holds the raw token.
     new_tokens: Mutex<std::collections::HashMap<String, NewToken>>,
+    /// Repos opened once, by the folder asked for, so a save doesn't look each up again.
+    repos: Mutex<std::collections::HashMap<PathBuf, mixtape_git::Repo>>,
+    /// Background sync: the delegated update that follows routine saves, coalesced and
+    /// pushed off the request ([`crate::distribute::worker`]).
+    pub(crate) sync: crate::distribute::worker::Worker,
+    /// Verified tree packs machines fetched, kept for the next (`trees`).
+    pub(crate) packs: crate::trees::PackCache,
 }
 
 impl std::fmt::Debug for Writer {
@@ -153,7 +160,26 @@ impl Writer {
             pending: Mutex::new(std::collections::HashMap::new()),
             last_sent: Mutex::new(None),
             new_tokens: Mutex::new(std::collections::HashMap::new()),
+            repos: Mutex::new(std::collections::HashMap::new()),
+            sync: crate::distribute::worker::Worker::default(),
+            packs: crate::trees::PackCache::default(),
         })
+    }
+
+    /// The repo whose top folder is `root`, opened the first time it is asked for. Only a
+    /// repo that opened is kept, so a folder that becomes one later is found then.
+    ///
+    /// # Errors
+    /// `root` isn't the top folder of a repo.
+    pub(crate) fn repo(&self, root: &std::path::Path) -> Result<mixtape_git::Repo, String> {
+        if let Some(repo) = self.repos.lock().ok().and_then(|m| m.get(root).cloned()) {
+            return Ok(repo);
+        }
+        let repo = mixtape_git::Repo::open(root).map_err(|e| e.to_string())?;
+        if let Ok(mut map) = self.repos.lock() {
+            map.insert(root.to_path_buf(), repo.clone());
+        }
+        Ok(repo)
     }
 
     /// The public address, for links printed elsewhere.
@@ -1471,14 +1497,14 @@ async fn finish_save(
             };
             let mut next = format!("{}?saved={}&{push}=1", item.view, &sha[..sha.len().min(10)]);
             let want_send = kind == RepoKind::Knowledge && push_setting_send;
-            if want_send
-                && let crate::distribute::AutoReleaseOutcome::Released(update) =
-                    crate::distribute::try_auto_release(s).await
-            {
-                next.push_str("&sent=1");
-                return Ok(done(next, false, true, Some(update)));
+            if !want_send {
+                return Ok(done(next, false, false, None));
             }
-            Ok(done(next, want_send, false, None))
+            let (needs_tap, sent, update) = crate::change::send_after_save(s, json).await;
+            if sent {
+                next.push_str("&sent=1");
+            }
+            Ok(done(next, needs_tap, sent, update))
         }
         Ok(Saved::Unchanged) => Ok(done(
             format!("{}?unchanged=1", item.view),

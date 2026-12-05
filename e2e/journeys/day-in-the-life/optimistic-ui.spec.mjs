@@ -1,7 +1,8 @@
 // Changes show at once and save in the background (decision "Optimistic background updates
 // and live skill placement toggles"). With background sync unlocked, quick clicks on a
 // skill's agent switches flip at once, never reload the page, never ask for the passkey,
-// and every one lands: the hub commits each in order, sends it, and a paired machine ends
+// and every one lands: the hub commits each in order and sends them (saves made while an
+// earlier update is still pushing go out together in the next), and a paired machine ends
 // up with exactly the switches the owner left. Settings' switches and Key lifetime save as
 // they change. A change the hub refuses goes back and says why. A skill with a script
 // still waits for the passkey: the switch stays as saved and the page asks for the tap.
@@ -99,7 +100,10 @@ test("quick agent switches flip at once, never reload or ask for a tap, and the 
   await expect(owner.locator("html")).toHaveAttribute("data-saving", "");
   await shot(owner, "switches flipped at once, saving in the background");
   await settled(owner);
-  await expect(savedStatus(owner)).toContainText("Synced to your machines");
+  // The last click may have been saved while an earlier update was still pushing: it goes
+  // out with the next update, and either way the page never asks for the passkey.
+  await expect(savedStatus(owner)).toContainText(/Synced to your machines|Saved/);
+  await expect(savedStatus(owner)).not.toContainText("tap your passkey");
   await shot(owner, "synced, with no tap");
 
   expect(await owner.evaluate(() => window.__noReload), "the page never reloaded").toBe(true);
@@ -109,7 +113,7 @@ test("quick agent switches flip at once, never reload or ask for a tap, and the 
   await expect(sw(owner, "Pi", "pdf-tools")).toHaveAttribute("aria-checked", "false");
   await expect(owner.locator(".aside").getByRole("switch", { name: "Every agent uses pdf-tools" })).toHaveAttribute("aria-checked", "false");
 
-  // Every click is a commit, in order, each sent on its own.
+  // Every click is a commit, in order; background sync sends them, the quick ones together.
   const subjects = git(world, world.knowledge, "log", "--format=%s", `${start.head}..HEAD`).split("\n").reverse();
   expect(subjects).toEqual([
     "Turn pdf-tools off for Claude in Mixtape",
@@ -119,9 +123,13 @@ test("quick agent switches flip at once, never reload or ask for a tap, and the 
     "Turn pdf-tools on for Codex in Mixtape",
   ]);
   expect(tomlTable(placements(world), "global.pdf-tools")).toMatch(/^off = \["pi"\]$/m);
-  expect(remoteHead(world, "Knowledge")).toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
+  // The push runs after the answer: wait for it to land.
+  const head = git(world, world.knowledge, "rev-parse", "HEAD");
+  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15_000 }).toBe(head);
+  await expect.poll(async () => (await served(world, workstation)).manifest.sources[0].commit, { timeout: 15_000 }).toBe(head);
   const n = await updateCount(owner);
-  expect(n, "each click became an update").toBe(start.updates + clicks.length);
+  expect(n, "the clicks became updates").toBeGreaterThan(start.updates);
+  expect(n, "never more updates than clicks").toBeLessThanOrEqual(start.updates + clicks.length);
   expect((await served(world, workstation)).by, "the newest update is signed by the delegation").toBe("delegation");
 
   // The machine takes the newest update and ends exactly as the owner left the switches.

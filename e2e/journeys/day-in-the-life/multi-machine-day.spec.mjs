@@ -67,8 +67,10 @@ async function runOn(m, n) {
 /** A routine save: it reaches the hub's remote with no tap and becomes the next update. */
 async function expectAutoSent(owner, world, auth, before) {
   expect(await taps(auth), "no passkey tap").toBe(before.taps);
-  expect(remoteHead(world, "Knowledge"), "the save was pushed").toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
-  expect(await updateCount(owner), "the save became the next update").toBe(before.updates + 1);
+  // Background sync pushes and stores the update just after the save answers.
+  const head = git(world, world.knowledge, "rev-parse", "HEAD");
+  await expect.poll(() => remoteHead(world, "Knowledge"), { message: "the save was pushed", timeout: 15_000 }).toBe(head);
+  await expect.poll(() => updateCount(owner), { message: "the save became the next update", timeout: 15_000 }).toBe(before.updates + 1);
   return before.updates + 1;
 }
 

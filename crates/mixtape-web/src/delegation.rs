@@ -1246,6 +1246,9 @@ mod tests {
             saved["next"].as_str().unwrap().contains("sent=1"),
             "{saved}"
         );
+        // The update is pushed and stored after the answer.
+        crate::distribute::settle(&hub.state).await;
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3]);
 
         // Routine UI save via change.rs (`POST /skills/private/notes/agents`):
         // should auto-release as Update 4!
@@ -1271,6 +1274,8 @@ mod tests {
         assert_eq!(placed["send"], false, "{placed}");
         assert_eq!(placed["sent"], true, "{placed}");
         assert_eq!(placed["update"], 4, "{placed}");
+        crate::distribute::settle(&hub.state).await;
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3, 4]);
     }
 
     /// One agent's switch for a Global skill, as the page script posts it.
@@ -1328,6 +1333,8 @@ mod tests {
             assert_eq!(done["send"], false, "{done}");
             assert_eq!(done["update"], update, "{done}");
             assert_eq!(done["message"], "Synced to your machines", "{done}");
+            // Pushed and stored after the answer.
+            crate::distribute::settle(&hub.state).await;
             assert!(
                 hub.writer()
                     .releases
@@ -1516,6 +1523,55 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    /// Background sync takes its time after the git lock: a delegation that expires while
+    /// a round waits for the lock can't sign, and nothing is stored.
+    #[tokio::test]
+    async fn a_delegation_that_expires_while_a_round_waits_for_the_lock_cannot_sign() {
+        let hub = SendHub::new();
+        seed_owner_v1(&hub).await;
+        let now = crate::clients::now();
+        let seed = fresh_secret_seed().unwrap();
+        let signing = SigningKey::from_bytes(&seed);
+        let del = Delegation {
+            format: FORMAT,
+            hub: ORIGIN.to_owned(),
+            delegate_public_key: mixtape_verify::encode(signing.verifying_key().as_bytes()),
+            issued_at: now,
+            expires_at: Some(now + 1),
+            scope: DelegationScope::RoutineOnly,
+        };
+        let bytes = serde_json::to_vec(&del).unwrap();
+        let digest = mixtape_verify::delegation_challenge(&bytes);
+        let finish: Value = serde_json::from_str(&assertion(&digest, "p")).unwrap();
+        let signature: Signature = serde_json::from_value(finish["credential"].clone()).unwrap();
+        hub.writer()
+            .delegation
+            .install_for_test(
+                SignedDelegation { bytes, signature },
+                *seed,
+                now,
+                Some(now + 1),
+            )
+            .unwrap();
+        assert!(hub.writer().delegation.is_active(now));
+        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Routine\n").unwrap();
+        git(&hub.knowledge, &["add", "AGENTS.md"]);
+        git(
+            &hub.knowledge,
+            &["commit", "-q", "-m", "Edit\n\nMixtape-Change: hub"],
+        );
+        // Held past the expiry while the round waits.
+        let held = crate::distribute::worker::tests::hold_git_lock(
+            &hub,
+            std::time::Duration::from_millis(2100),
+        );
+        let state = hub.state.clone();
+        let round = tokio::spawn(async move { crate::distribute::try_auto_release(&state).await });
+        assert_eq!(round.await.unwrap(), AutoReleaseOutcome::NotDelegated);
+        held.join().unwrap();
+        assert_eq!(hub.writer().releases.numbers(), vec![1]);
     }
 
     #[tokio::test]

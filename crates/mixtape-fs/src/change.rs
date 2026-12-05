@@ -77,12 +77,16 @@ pub fn rewrite_placements(
     Ok(())
 }
 
-/// Opens each repo and checks the rules before anything is written: each repo once, the
-/// branch, and no uncommitted changes in the touched paths.
-fn open_checked(repos: &[RepoChange]) -> Result<Vec<mixtape_git::Repo>, String> {
+/// Opens each repo (with `open`) and checks the rules before anything is written: each
+/// repo once, the branch, and no uncommitted changes in the touched paths (one `git
+/// status` per repo for all of them).
+fn open_checked(
+    repos: &[RepoChange],
+    open: &dyn Fn(&Path) -> Result<mixtape_git::Repo, String>,
+) -> Result<Vec<mixtape_git::Repo>, String> {
     let mut opened: Vec<mixtape_git::Repo> = Vec::with_capacity(repos.len());
     for change in repos {
-        let repo = mixtape_git::Repo::open(&change.root).map_err(|e| e.to_string())?;
+        let repo = open(&change.root)?;
         if opened.iter().any(|r| r.root() == repo.root()) {
             return Err(format!(
                 "{} is listed twice in one change.",
@@ -99,14 +103,13 @@ fn open_checked(repos: &[RepoChange]) -> Result<Vec<mixtape_git::Repo>, String> 
                 ));
             }
         }
-        for rel in &change.paths {
-            let clean = repo.is_clean(rel).map_err(|e| e.to_string())?;
-            if !clean {
-                return Err(format!(
-                    "{} has uncommitted changes made outside Mixtape. Commit or discard them first; nothing changed.",
-                    Path::new(&shown(&change.root)).join(rel).display()
-                ));
-            }
+        let paths: Vec<&Path> = change.paths.iter().map(PathBuf::as_path).collect();
+        let dirty = repo.dirty_paths(&paths).map_err(|e| e.to_string())?;
+        if let Some((rel, _)) = change.paths.iter().zip(dirty).find(|(_, d)| *d) {
+            return Err(format!(
+                "{} has uncommitted changes made outside Mixtape. Commit or discard them first; nothing changed.",
+                Path::new(&shown(&change.root)).join(rel).display()
+            ));
         }
         opened.push(repo);
     }
@@ -179,11 +182,28 @@ pub fn run(
     repos: &[RepoChange],
     apply: Apply,
 ) -> Result<Outcome, String> {
+    run_with(lock, push_after_save, repos, apply, &|root| {
+        mixtape_git::Repo::open(root).map_err(|e| e.to_string())
+    })
+}
+
+/// [`run`] with the caller's way of opening each repo, such as the hub's handles opened
+/// once at start, so a change doesn't look each repo up again.
+///
+/// # Errors
+/// As [`run`].
+pub fn run_with(
+    lock: &Mutex<()>,
+    push_after_save: bool,
+    repos: &[RepoChange],
+    apply: Apply,
+    open: &dyn Fn(&Path) -> Result<mixtape_git::Repo, String>,
+) -> Result<Outcome, String> {
     // A change that panicked was rolled back below, so a poisoned lock is safe to take.
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let opened = open_checked(repos)?;
+    let opened = open_checked(repos, open)?;
     // What every touched path holds now, so a failure puts back exactly these bytes
     // without needing git (whose index may be the reason the commit failed).
     let mut saved: Vec<Vec<(String, crate::library::Saved)>> = Vec::with_capacity(repos.len());

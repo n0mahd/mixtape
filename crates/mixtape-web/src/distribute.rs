@@ -22,6 +22,8 @@ use crate::install::{PAIRING_TTL, install_command};
 use crate::release;
 use crate::{AppError, AppState, auth};
 
+pub(crate) mod worker;
+
 /// How long a built update waits for its signature.
 const PENDING_TTL: std::time::Duration = std::time::Duration::from_mins(10);
 
@@ -424,32 +426,33 @@ pub(crate) const MCP_KEY: &str = "mcp.toml holds what looks like a key or token,
 /// An earlier commit not yet pushed holds a key in `mcp.toml`, though the latest doesn't.
 const MCP_KEY_EARLIER: &str = "An earlier commit that isn't pushed yet has what looks like a key or token in mcp.toml, and a push carries every commit, so Mixtape won't push or send it. Rewrite that commit so it never held the key (for example, squash it into the one that took it out), then send again.";
 
-/// Checks `mcp.toml` in `target` (or HEAD when `None`) and every unpushed commit leading
-/// to it: nothing leaves the hub with a key in it, whoever wrote it (Mixtape or an agent).
-/// Refuses when the history can't be read.
-fn check_mcp_keys_at(knowledge: &std::path::Path, target: Option<&str>) -> Result<(), String> {
-    let unreadable = |e: String| {
-        format!(
-            "Mixtape couldn't read Knowledge's history to check mcp.toml for keys ({e}), so it won't push or send."
-        )
-    };
-    let repo = mixtape_git::Repo::open(knowledge).map_err(|e| unreadable(e.to_string()))?;
-    let tip = match target {
-        Some(c) => c.to_owned(),
-        None => repo.head().map_err(|e| unreadable(e.to_string()))?.0,
-    };
-    let commits = if repo.remote_url().ok().flatten().is_some() {
-        repo.unpushed_touching_to(&tip, mixtape_core::catalog::MCP_FILE)
-            .map_err(|e| unreadable(e.to_string()))?
+/// Why the history couldn't be checked for keys.
+fn keys_unreadable(e: &str) -> String {
+    format!(
+        "Mixtape couldn't read Knowledge's history to check mcp.toml for keys ({e}), so it won't push or send."
+    )
+}
+
+/// Checks `mcp.toml` in `tip` and every commit pushing it would carry (`info` is what was
+/// read of `repo`): nothing leaves the hub with a key in it, whoever wrote it (Mixtape or
+/// an agent). Refuses when the history can't be read.
+fn check_mcp_keys(
+    repo: &mixtape_git::Repo,
+    info: &mixtape_git::RemoteInfo,
+    tip: &str,
+) -> Result<(), String> {
+    let commits = if info.url.is_some() {
+        repo.unpushed_touching_with(info, tip, mixtape_core::catalog::MCP_FILE)
+            .map_err(|e| keys_unreadable(&e.to_string()))?
     } else {
         Vec::new()
     };
-    for commit in std::iter::once(&tip).chain(&commits) {
+    for commit in std::iter::once(tip).chain(commits.iter().map(String::as_str)) {
         let bytes = repo
             .file_at(commit, mixtape_core::catalog::MCP_FILE, u64::MAX)
-            .map_err(|e| unreadable(e.to_string()))?;
+            .map_err(|e| keys_unreadable(&e.to_string()))?;
         if bytes.is_some_and(|b| mixtape_fs::mcp::holds_key(&String::from_utf8_lossy(&b))) {
-            return Err(if *commit == tip {
+            return Err(if commit == tip {
                 MCP_KEY.to_owned()
             } else {
                 MCP_KEY_EARLIER.to_owned()
@@ -457,6 +460,42 @@ fn check_mcp_keys_at(knowledge: &std::path::Path, target: Option<&str>) -> Resul
         }
     }
     Ok(())
+}
+
+/// [`check_mcp_keys`] at Knowledge's HEAD, from the sources read for an update.
+fn check_knowledge_keys(read: &[release::SourceRepo]) -> Result<(), String> {
+    let knowledge = read.iter().find(|r| r.id == SourceId::Knowledge);
+    let (repo, info) = match knowledge.map(|k| (&k.repo, &k.info)) {
+        Some((Ok(repo), Ok(info))) => (repo, info),
+        Some((Err(e), _) | (_, Err(e))) => return Err(keys_unreadable(e)),
+        None => return Err(keys_unreadable("not found")),
+    };
+    let (head, _) = info
+        .head
+        .as_ref()
+        .ok_or_else(|| keys_unreadable("no commits yet"))?;
+    check_mcp_keys(repo, info, head)
+}
+
+/// The handle the review reads each source through: the one already read for this update
+/// (and its object session), or a new one for any other folder.
+fn reader<'a>(
+    sources: &'a mixtape_fs::Sources,
+    read: &'a [release::SourceRepo],
+) -> impl Fn(&std::path::Path) -> Option<mixtape_git::Repo> + 'a {
+    move |root| {
+        let id = if root == sources.knowledge {
+            Some(SourceId::Knowledge)
+        } else if sources.public_skills.as_deref() == Some(root) {
+            Some(SourceId::PublicSkills)
+        } else {
+            None
+        };
+        match id.and_then(|id| read.iter().find(|r| r.id == id)) {
+            Some(r) => r.repo.as_ref().ok().cloned(),
+            None => mixtape_git::Repo::open(root).ok().map(|r| r.with_objects()),
+        }
+    }
 }
 
 /// Builds the next update and reads what it changes from the commits it pins, without
@@ -475,21 +514,27 @@ fn prepare(
         .git
         .lock()
         .map_err(|_| "Another save is stuck.".to_owned())?;
-    check_mcp_keys_at(&sources.knowledge, None)?;
+    let open = |root: &std::path::Path| writer.repo(root);
+    let read = release::read_sources(sources, &open);
+    check_knowledge_keys(&read)?;
     let mut notes = Vec::new();
-    let public_unpushed = sources.public_skills.as_ref().is_some_and(|p| {
-        mixtape_git::Repo::open(p)
-            .ok()
-            .filter(|r| r.remote_url().ok().flatten().is_some())
-            .and_then(|r| r.unpushed().ok().flatten())
-            .unwrap_or(0)
-            > 0
+    let public_unpushed = read.iter().any(|r| {
+        r.id == SourceId::PublicSkills
+            && r.read()
+                .is_some_and(|(_, info)| info.url.is_some() && info.ahead.unwrap_or(0) > 0)
     });
     if public_unpushed {
         notes.push("Public skills reach your machines after you push them.".to_owned());
     }
-    let (mut manifest, skipped) =
-        release::build(sources, number, origin, keys, crate::clients::now())?;
+    let (mut manifest, skipped) = release::build_from(
+        &read,
+        sources,
+        &open,
+        number,
+        origin,
+        keys,
+        crate::clients::now(),
+    )?;
     manifest.delegations_not_before = [
         writer.delegation.revoked_before(),
         previous.and_then(|p| p.delegations_not_before),
@@ -505,7 +550,7 @@ fn prepare(
             .iter()
             .map(|k| format!("{} {}.", k.source, k.reason)),
     );
-    let review = crate::review::review(sources, previous, &manifest);
+    let review = crate::review::review_with(sources, previous, &manifest, &reader(sources, &read));
     Ok((manifest, review, notes))
 }
 
@@ -723,21 +768,26 @@ fn finish_send(
     }
     if let Some(source) = release.manifest().source(&SourceId::Knowledge) {
         let commit = source.commit.as_str();
+        let push_failed =
+            |e: String| format!("Knowledge couldn't be pushed, so nothing was sent: {e}");
+        let repo = writer
+            .repo(knowledge)
+            .map_err(|e| keys_unreadable(&e))?
+            .with_objects();
+        let info = repo
+            .remote_info()
+            .map_err(|e| keys_unreadable(&e.to_string()))?;
         if source.remote.is_some() {
-            let push_failed =
-                |e: String| format!("Knowledge couldn't be pushed, so nothing was sent: {e}");
-            let repo =
-                mixtape_git::Repo::open(knowledge).map_err(|e| push_failed(e.to_string()))?;
             let already_pushed = repo
-                .is_pushed(commit)
+                .is_pushed_with(&info, commit)
                 .map_err(|e| push_failed(e.to_string()))?;
             if already_pushed != Some(true) {
-                check_mcp_keys_at(knowledge, Some(commit))?;
-                repo.push_commit(commit)
+                check_mcp_keys(&repo, &info, commit)?;
+                repo.push_commit_with(&info, commit)
                     .map_err(|e| push_failed(e.to_string()))?;
             }
         } else {
-            check_mcp_keys_at(knowledge, Some(commit))?;
+            check_mcp_keys(&repo, &info, commit)?;
         }
     }
     writer.releases.save(release)
@@ -869,15 +919,14 @@ fn check_commit_provenance(
 /// Evaluates whether the diff between `previous` and `candidate` is strictly routine.
 fn auto_release_reasons(
     sources: &mixtape_fs::Sources,
+    read: &[release::SourceRepo],
     previous: &Manifest,
     candidate: &Manifest,
 ) -> Result<Vec<String>, String> {
     let mut reasons = Vec::new();
+    let open = reader(sources, read);
     // The public skills repo's trees, for a placements change that turns a global skill on.
-    let public_repo = sources
-        .public_skills
-        .as_deref()
-        .and_then(|root| mixtape_git::Repo::open(root).ok());
+    let public_repo = sources.public_skills.as_deref().and_then(&open);
     let public = match (
         previous.source(&SourceId::PublicSkills),
         candidate.source(&SourceId::PublicSkills),
@@ -936,7 +985,7 @@ fn auto_release_reasons(
             ));
             continue;
         };
-        let repo = mixtape_git::Repo::open(root).map_err(|e| e.to_string())?;
+        let repo = open(root).ok_or_else(|| format!("{} isn't a git repo", root.display()))?;
         if !check_commit_provenance(&repo, prev_src, src, &mut reasons) {
             continue;
         }
@@ -952,9 +1001,12 @@ fn auto_release_reasons(
         )?);
     }
 
+    if !reasons.is_empty() {
+        return Ok(reasons);
+    }
     // Belt-and-suspenders: also confirm the hub's full review sees no hooks/MCP/keys/flags.
-    let review = crate::review::review(sources, Some(previous), candidate);
-    if reasons.is_empty() && review.needs_look() {
+    let review = crate::review::review_with(sources, Some(previous), candidate, &open);
+    if review.needs_look() {
         if !review.hooks.is_empty() {
             reasons.push("hooks changed (requires a passkey tap)".to_owned());
         }
@@ -973,168 +1025,24 @@ fn auto_release_reasons(
     Ok(reasons)
 }
 
-/// Pushes the pinned Knowledge commit if configured and checks `mcp.toml` has no key.
-fn push_knowledge_for_release(
-    knowledge: &std::path::Path,
-    verified: &mixtape_verify::VerifiedRelease,
-) -> Result<(), AutoReleaseOutcome> {
-    let Some(source) = verified.manifest().source(&SourceId::Knowledge) else {
-        return Ok(());
-    };
-    let commit = source.commit.as_str();
-    if source.remote.is_some() {
-        let fail = |e: String| {
-            AutoReleaseOutcome::Failed(format!(
-                "Knowledge couldn't be pushed, so nothing was sent: {e}"
-            ))
-        };
-        let repo = mixtape_git::Repo::open(knowledge).map_err(|e| fail(e.to_string()))?;
-        let already = repo.is_pushed(commit).map_err(|e| fail(e.to_string()))?;
-        if already != Some(true) {
-            check_mcp_keys_at(knowledge, Some(commit))
-                .map_err(|e| AutoReleaseOutcome::NeedsPasskey(vec![e]))?;
-            repo.push_commit(commit).map_err(|e| fail(e.to_string()))?;
-        }
-    } else {
-        check_mcp_keys_at(knowledge, Some(commit))
-            .map_err(|e| AutoReleaseOutcome::NeedsPasskey(vec![e]))?;
-    }
-    Ok(())
-}
-
 /// The hub holds at least one update signed with the owner's passkey. Until then nothing
 /// can sync on its own: machines learn the owner's keys from that first signed update.
 pub(crate) fn has_owner_release(writer: &Writer) -> bool {
     writer.releases.latest_owner().is_some()
 }
 
-/// Pure blocking core of [`try_auto_release`]: checks scope, signs with the active
-/// ephemeral Ed25519 key, verifies with [`mixtape_verify::verify_release_at`], pushes
-/// Knowledge if configured, and stores the `VerifiedRelease` under the git lock.
-fn run_auto_release(
-    writer: &Writer,
-    sources: &mixtape_fs::Sources,
-    now: u64,
-) -> AutoReleaseOutcome {
-    if !writer.delegation.is_active(now) {
-        return AutoReleaseOutcome::NotDelegated;
-    }
-    let Ok(_guard) = writer.git.lock() else {
-        return AutoReleaseOutcome::Failed("Another save is stuck.".to_owned());
-    };
-    if !has_owner_release(writer) {
-        return AutoReleaseOutcome::NotDelegated;
-    }
-    let Some(latest_signed) = writer.releases.latest() else {
-        return AutoReleaseOutcome::NotDelegated;
-    };
-    let Some(previous) = decode_manifest(&latest_signed) else {
-        return AutoReleaseOutcome::Failed("Latest release manifest could not be read.".to_owned());
-    };
-    let current_keys = writer.signer.owner_keys();
-    if current_keys != previous.owner_keys {
-        return AutoReleaseOutcome::NeedsPasskey(vec![
-            "trusted owner passkeys changed (requires a passkey tap)".to_owned(),
-        ]);
-    }
-    if let Err(e) = check_mcp_keys_at(&sources.knowledge, None) {
-        return AutoReleaseOutcome::NeedsPasskey(vec![e]);
-    }
-
-    let number = latest_signed.number + 1;
-    let (mut candidate, _skipped) = match release::build(
-        sources,
-        number,
-        writer.origin(),
-        previous.owner_keys.clone(),
-        now,
-    ) {
-        Ok(built) => built,
-        Err(e) => return AutoReleaseOutcome::NeedsPasskey(vec![e]),
-    };
-    candidate.delegations_not_before = previous.delegations_not_before;
-    // A new mixtaped build runs new code on every machine: never routine. Background sync
-    // carries the builds the last update named forward and never takes them from `dist`;
-    // machines refuse a delegated update that changes them (`mixtape_client::scope`).
-    candidate.client_builds.clone_from(&previous.client_builds);
-
-    if candidate.projects != previous.projects {
-        return AutoReleaseOutcome::NeedsPasskey(vec![
-            "registered projects or their remotes changed (requires a passkey tap)".to_owned(),
-        ]);
-    }
-    if candidate.sources.is_empty()
-        || (candidate.sources == previous.sources
-            && candidate.owner_keys == previous.owner_keys
-            && candidate.projects == previous.projects)
-    {
-        return AutoReleaseOutcome::UpToDate;
-    }
-
-    let reasons = match auto_release_reasons(sources, &previous, &candidate) {
-        Ok(r) => r,
-        Err(e) => return AutoReleaseOutcome::Failed(e),
-    };
-    if !reasons.is_empty() {
-        return AutoReleaseOutcome::NeedsPasskey(reasons);
-    }
-
-    let Ok(bytes) = serde_json::to_vec(&candidate) else {
-        return AutoReleaseOutcome::Failed("couldn't serialise candidate manifest".to_owned());
-    };
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    let Some(delegated_sig) = writer.delegation.sign_manifest(&digest, now) else {
-        return AutoReleaseOutcome::NotDelegated;
-    };
-    let signed = SignedRelease::delegated(number, mixtape_verify::encode(&bytes), delegated_sig);
-    let verified = match mixtape_verify::verify_release_at(
-        &signed,
-        writer.origin(),
-        &current_keys,
-        Some(latest_signed.number),
-        now,
-        writer.delegation.revoked_before(),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return AutoReleaseOutcome::Failed(format!(
-                "delegated release failed verification: {e}"
-            ));
-        }
-    };
-
-    if let Err(outcome) = push_knowledge_for_release(&sources.knowledge, &verified) {
-        return outcome;
-    }
-    if let Err(e) = writer.releases.save(&verified) {
-        return AutoReleaseOutcome::Failed(e);
-    }
-    AutoReleaseOutcome::Released(number)
+/// Sends strictly routine saved changes with the active passkey delegation and waits until
+/// the update is stored (or settles without one). Leaves non-routine changes queued for a
+/// passkey tap. A save's own answer uses [`worker::after_save`] instead, which doesn't
+/// wait for the push.
+pub(crate) async fn try_auto_release(s: &AppState) -> AutoReleaseOutcome {
+    worker::flush(s).await
 }
 
-/// Attempts to auto-release strictly routine pending changes using an active
-/// passkey delegation. Leaves non-routine changes cleanly queued for a passkey tap.
-pub(crate) async fn try_auto_release(s: &AppState) -> AutoReleaseOutcome {
-    let Some(w) = s.writer.as_ref().map(Arc::clone) else {
-        return AutoReleaseOutcome::NotDelegated;
-    };
-    let now = crate::clients::now();
-    if !w.delegation.is_active(now) {
-        return AutoReleaseOutcome::NotDelegated;
-    }
-    let sources = Arc::clone(&s.sources);
-    let writer = Arc::clone(&w);
-    let outcome = tokio::task::spawn_blocking(move || run_auto_release(&writer, &sources, now))
-        .await
-        .unwrap_or_else(|_| {
-            AutoReleaseOutcome::Failed("auto-release stopped unexpectedly".to_owned())
-        });
-    if let AutoReleaseOutcome::Released(number) = outcome {
-        s.invalidate().await;
-        tracing::warn!("update {number} auto-released via active delegation");
-        crate::gateway::reload(s).await;
-    }
-    outcome
+/// Waits until background sync has nothing left to do.
+#[cfg(test)]
+pub(crate) async fn settle(s: &AppState) {
+    worker::settle(s).await;
 }
 
 /// The "other things" line for the update just sent, for the notice after sending.
@@ -4296,6 +4204,172 @@ pub(crate) mod tests {
                 .success()
         };
         assert!(!has(k.commit.as_str()) && !has(&older), "no commit at all");
+    }
+
+    /// The pack a machine gets for `path`, as bytes.
+    async fn fetched(hub: &SendHub, path: &str, token: &str) -> (StatusCode, Vec<u8>) {
+        let res = hub
+            .app
+            .clone()
+            .oneshot(source_req(path, token))
+            .await
+            .unwrap();
+        let status = res.status();
+        (
+            status,
+            to_bytes(res.into_body(), 64 << 20).await.unwrap().to_vec(),
+        )
+    }
+
+    /// A machine that holds an earlier update's tree asks for only what's new: honoured for
+    /// a tree a verified update pins for that source, ignored for anything else, and the
+    /// small pack still completes the whole pinned tree on that machine.
+    #[tokio::test]
+    async fn a_machine_holding_an_earlier_tree_gets_only_whats_new() {
+        let (hub, token, _) = hub_without_remotes().await;
+        let first = hub.latest_manifest();
+        let old = first.source(&SourceId::Knowledge).unwrap().clone();
+        let public_tree = first
+            .source(&SourceId::PublicSkills)
+            .unwrap()
+            .tree
+            .as_str()
+            .to_owned();
+        for i in 0..60 {
+            std::fs::write(
+                hub.knowledge.join(format!("skills/alpha/page-{i}.md")),
+                format!("page {i} {}\n", "words ".repeat(50)),
+            )
+            .unwrap();
+        }
+        git(&hub.knowledge, &["add", "-A"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "pages"]);
+        hub.send_all().await;
+        let middle = hub.latest_manifest();
+        let mid = middle.source(&SourceId::Knowledge).unwrap().clone();
+        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Rules\nOne more.\n").unwrap();
+        git(&hub.knowledge, &["commit", "-q", "-am", "one line"]);
+        hub.send_all().await;
+        let latest = hub.latest_manifest();
+        let new = latest.source(&SourceId::Knowledge).unwrap().clone();
+        let path = format!("/api/source/knowledge/{}", new.commit.as_str());
+
+        let (status, full) = fetched(&hub, &path, &token).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, delta) =
+            fetched(&hub, &format!("{path}?have={}", mid.tree.as_str()), &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            delta.len() < 1500,
+            "a one-line change: {} bytes",
+            delta.len()
+        );
+        assert!(
+            delta.len() * 5 < full.len(),
+            "{} vs {}",
+            delta.len(),
+            full.len()
+        );
+
+        // Not pinned for this source, not a tree at all, not an id: the whole tree.
+        // A tree the repo holds (a folder's) that no update pins.
+        let unpinned = git(&hub.knowledge, &["rev-parse", "HEAD:skills"]);
+        for have in [
+            unpinned.as_str(),
+            public_tree.as_str(),
+            new.commit.as_str(),
+            "HEAD",
+            "../x",
+            &"0".repeat(40),
+        ] {
+            let (status, got) = fetched(&hub, &format!("{path}?have={have}"), &token).await;
+            assert_eq!(status, StatusCode::OK, "{have}");
+            assert_eq!(got, full, "{have} is ignored");
+        }
+
+        // The small pack completes the tree on a copy that holds the earlier one.
+        let copy_dir = hub.home.join("machine-copy");
+        let (_, old_pack) = fetched(
+            &hub,
+            &format!("/api/source/knowledge/{}", mid.commit.as_str()),
+            &token,
+        )
+        .await;
+        let (mid_tree, new_tree, small) = (
+            mid.tree.as_str().to_owned(),
+            new.tree.as_str().to_owned(),
+            delta.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let copy = mixtape_git::Repo::init_or_open(&copy_dir).unwrap();
+            let limits = mixtape_git::TreeLimits::DEFAULT;
+            copy.import_verified_pack(&mut &old_pack[..], &mid_tree, 1 << 26, limits)
+                .unwrap();
+            copy.import_verified_pack_onto(&mut &small[..], &new_tree, 1 << 26, limits)
+                .unwrap();
+            assert!(copy.has_tree(&new_tree));
+        })
+        .await
+        .unwrap();
+        // An older pinned tree works too, with a larger difference.
+        let (status, from_old) =
+            fetched(&hub, &format!("{path}?have={}", old.tree.as_str()), &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(from_old.len() > delta.len() && from_old.len() < full.len());
+    }
+
+    /// Machines fetching one update together get the same bytes, made once; a token that is
+    /// unpaired meanwhile gets nothing, kept bytes or not.
+    #[tokio::test]
+    async fn machines_fetching_together_share_one_pack_and_each_token_is_checked() {
+        let (hub, token, _) = hub_without_remotes().await;
+        let pinned = hub.latest_manifest().sources[0].commit.as_str().to_owned();
+        let path = format!("/api/source/knowledge/{pinned}");
+        let mut fetches = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let (app, req) = (hub.app.clone(), source_req(&path, &token));
+            fetches.spawn(async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                (
+                    status,
+                    to_bytes(res.into_body(), 64 << 20).await.unwrap().to_vec(),
+                )
+            });
+        }
+        let got = fetches.join_all().await;
+        let (status, first) = &got[0];
+        assert_eq!(*status, StatusCode::OK);
+        assert_ne!(first.as_slice(), &[] as &[u8]);
+        for (status, bytes) in &got {
+            assert_eq!(*status, StatusCode::OK);
+            assert_eq!(bytes, first, "byte-identical");
+        }
+        let crate::clients::Paired {
+            token: other, id, ..
+        } = hub.writer().clients.pair("laptop", "me", None).unwrap();
+        assert_eq!(
+            fetched(&hub, &path, &other).await,
+            (StatusCode::OK, first.clone())
+        );
+        hub.writer().clients.remove(&id).unwrap();
+        let (status, body) = fetched(&hub, &path, &other).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let (status, _) = fetched(&hub, &format!("{path}?have={pinned}"), &"0".repeat(64)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // A commit no update pins is still a 404 with a kept pack around.
+        let (status, _) = fetched(
+            &hub,
+            &format!("/api/source/knowledge/{}", "1".repeat(40)),
+            &token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -130,25 +130,35 @@ fn already_here(repo: &Repo, source: &Source) -> Result<Option<String>, String> 
 /// tree on its own, the whole tree is asked for again.
 fn from_hub(repo: &Repo, source: &Source, hub: &dyn Hub) -> Result<String, String> {
     let (key, commit) = (source.id.key(), source.commit.as_str());
-    let import = |pack: &mut dyn Read| {
-        repo.import_verified_pack_named(
-            pack,
+    let have = repo.applied_tree().ok().flatten();
+    let mut pack = hub.tree_having(&key, commit, have.as_deref())?;
+    if have.is_some() {
+        if let Ok(name) = repo.import_verified_pack_onto(
+            &mut *pack,
             source.tree.as_str(),
             MAX_PACK_BYTES,
             TreeLimits::DEFAULT,
-        )
-        .map_err(|e| e.to_string())
-    };
-    let have = repo.applied_tree().ok().flatten();
-    let mut pack = hub.tree_having(&key, commit, have.as_deref())?;
-    match import(&mut *pack) {
-        Err(_) if have.is_some() => {
-            drop(pack);
-            let mut whole = hub.tree(&key, commit)?;
-            import(&mut *whole)
+        ) {
+            return Ok(name);
         }
-        imported => imported,
+        drop(pack);
+        let mut whole = hub.tree(&key, commit)?;
+        return repo
+            .import_verified_pack_named(
+                &mut *whole,
+                source.tree.as_str(),
+                MAX_PACK_BYTES,
+                TreeLimits::DEFAULT,
+            )
+            .map_err(|e| e.to_string());
     }
+    repo.import_verified_pack_named(
+        &mut *pack,
+        source.tree.as_str(),
+        MAX_PACK_BYTES,
+        TreeLimits::DEFAULT,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// A copy fetched and checked: its repo, the commit to check out, and the hub pack it got.
