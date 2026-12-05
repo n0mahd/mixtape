@@ -13,6 +13,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use mixtape_keystore::Secret;
 
+use crate::change::Owner;
 use crate::{AppError, AppState};
 
 /// The confirmation action for setting or replacing a key.
@@ -51,23 +52,18 @@ fn back(flash: &str) -> Response {
     Redirect::to(&format!("/mcp?key={flash}#keys")).into_response()
 }
 
-/// The session behind a same-origin request with this form's CSRF token.
-fn session(s: &AppState, headers: &HeaderMap, csrf: &str) -> Option<String> {
-    let w = s.writer.as_ref()?;
-    w.authorised(headers, csrf)
-        .then(|| w.auth.session_key(headers))
-        .flatten()
-}
-
 /// `POST /mcp/keys`: sets or replaces a key.
 pub(crate) async fn set(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(mut form): Form<Vec<(String, String)>>,
+    Owner {
+        w,
+        body: Form(mut form),
+        ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
     let value = take_value(&mut form);
-    let w = crate::edit::writer(&s)?;
-    let Some(session) = session(&s, &headers, field(&form, "csrf")) else {
+    let Some(session) = w.auth.session_key(&headers) else {
         return Ok(crate::edit::forbidden("Sign in again to set a secret.\n"));
     };
     let name = field(&form, "name").trim().to_owned();
@@ -111,10 +107,13 @@ pub(crate) async fn remove(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        w,
+        body: Form(form),
+        ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    let w = crate::edit::writer(&s)?;
-    let Some(session) = session(&s, &headers, field(&form, "csrf")) else {
+    let Some(session) = w.auth.session_key(&headers) else {
         return Ok(crate::edit::forbidden(
             "Sign in again to remove a secret.\n",
         ));

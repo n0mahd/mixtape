@@ -596,7 +596,7 @@ async fn write_tools_commit_with_mcp_trailer_enforce_secrets_and_never_sign_rele
         )
         .await;
     assert!(err, "hook with secret must be refused");
-    assert!(refusal.contains("line 2"), "{refusal}");
+    assert!(refusal.contains("Line 2"), "{refusal}");
     assert!(
         !refusal.contains(fake_secret),
         "secret must never be echoed"

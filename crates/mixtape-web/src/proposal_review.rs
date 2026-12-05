@@ -24,7 +24,7 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::auth::safe_next;
-use crate::change::{self, ChangeError};
+use crate::change::{self, ChangeError, Owner};
 use crate::import::{Plan, Write};
 use crate::proposals::Stored;
 use crate::views::{Notice, Risk};
@@ -517,16 +517,15 @@ pub(crate) async fn decline(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(f): Form<DecideForm>,
+    Owner { body: Form(f), .. }: Owner<Form<DecideForm>>,
 ) -> Response {
-    if let Err(e) = change::authorise(&s, &headers, &f.csrf) {
-        return e.into_response(&headers);
-    }
     match decline_checked(&s, &id) {
         Ok(()) => Redirect::to(&with_done(&back_to(&f.back), "declined")).into_response(),
         Err(e) => e.into_response(&headers),
     }
 }
+
+change::csrf_field!(DecideForm);
 
 #[cfg(test)]
 mod tests {

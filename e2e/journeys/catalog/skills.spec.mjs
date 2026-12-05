@@ -213,7 +213,7 @@ test("a save refuses a file with uncommitted hand edits", async ({ owner, world 
   await openEditor(owner, "pdf-tools");
   await saveRefused(owner, skillMd("pdf-tools", "Read and merge PDF files", "Edited in Mixtape."));
   await expect(owner.getByRole("alert")).toHaveText(
-    "This file has uncommitted changes made outside Mixtape. Commit or discard them first.",
+    /skills\/pdf-tools\/SKILL\.md has uncommitted changes made outside Mixtape\. Commit or discard them first; nothing changed\.$/,
   );
   // The owner's text is still in the editor, so nothing typed is lost.
   await expect(owner.getByLabel("File text")).toHaveValue(/Edited in Mixtape\./);
@@ -238,7 +238,7 @@ test("a save refuses a file that changed since the editor opened", async ({ owne
 
   await saveRefused(owner, skillMd("pdf-tools", "Read and merge PDF files", "Stale copy edited in Mixtape."));
   await expect(owner.getByRole("alert")).toHaveText(
-    "The file changed since you opened it. Your text is below; copy what you need and reload.",
+    "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
   );
   await expect(owner.getByLabel("File text")).toHaveValue(/Stale copy edited in Mixtape\./);
   await shot(owner, "refused: changed meanwhile");

@@ -10,7 +10,7 @@ when this page and the code disagree about which crates exist or which paths it 
 | Task | Read first |
 |---|---|
 | A page or form in the hub | `crates/mixtape-web/src/lib.rs` (routes), then the handler's module and `crates/mixtape-web/templates/` |
-| Saving an edit as a commit | `crates/mixtape-web/src/edit.rs`, `crates/mixtape-fs/src/change.rs`, `crates/mixtape-git/src/lib.rs` |
+| Saving an edit as a commit | `crates/mixtape-web/src/edit.rs` (locates the file, then the one pipeline), `crates/mixtape-fs/src/change.rs`, `crates/mixtape-git/src/lib.rs` |
 | Sign-in, sessions, passkeys | `crates/mixtape-web/src/auth.rs`, `crates/mixtape-signer/src/lib.rs`; who a request is from: `crates/mixtape-tailscale/src/lib.rs` |
 | Sending an update | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/distribute/worker.rs` (background sync's rounds: check and sign under the lock, push, store), `crates/mixtape-web/src/delegation.rs` (routine delegation for the owner's chosen key lifetime), `crates/mixtape-web/src/release.rs`, `crates/mixtape-core/src/release.rs`, `crates/mixtape-fs/src/review.rs` (what an update changes, for the check before sending, routine delegation scope, and Local Mixtape), `crates/mixtape-fs/src/review/turn_on.rs` (when background sync may turn a skill on) |
 | Pairing and installing on a machine | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/clients.rs` (who a paired machine is), `crates/mixtape-web/src/install.rs`, `crates/mixtape-client/src/ssh.rs` (`mixtaped machines add`) |
@@ -23,7 +23,8 @@ when this page and the code disagree about which crates exist or which paths it 
 | How the hub's pages share reads of the store | `crates/mixtape-web/src/snapshot.rs` (slices, generation, watcher), `AppState::snapshot`, `catalog`, `frame` and `machine_facts` in `crates/mixtape-web/src/lib.rs` |
 | The content scanner and its flags | `crates/mixtape-core/src/scan.rs` (the checks and their fast paths; secrets go to `crates/mixtape-core/src/catalog/secret.rs`, its prefilters in `crates/mixtape-core/src/catalog/secret/quick.rs`; the test-only plain versions in `crates/mixtape-core/src/scan/oracle.rs` and `crates/mixtape-core/src/catalog/secret/oracle.rs`), `crates/mixtape-fs/src/catalog.rs` (each item's flags), `crates/mixtape-web/src/views.rs` (`Risk`), `crates/mixtape-fs/src/review.rs` (`flagged_files`), `crates/mixtape-web/templates/risk.html` |
 | Where a skill goes (agents, projects) | `documents/skills.md`, `crates/mixtape-core/src/catalog/placement.rs`, `crates/mixtape-harness/src/placement.rs`, `crates/mixtape-web/src/skills_place.rs` |
-| A change that touches several files | `crates/mixtape-fs/src/change.rs` (the pipeline both front ends call), `crates/mixtape-web/src/change.rs` (the hub's session check and answer), `crates/mixtape-fs/src/library.rs` |
+| A change that touches several files | `crates/mixtape-fs/src/change.rs` (the pipeline every save calls), `crates/mixtape-web/src/change.rs` (the hub's `Owner` extractor, session and CSRF, and the answer), `crates/mixtape-fs/src/library.rs` |
+| Writing a whole file outside a repo (state, config) | `crates/mixtape-fs/src/atomic.rs` (temp file, `create_new`, mode, `sync_all`, rename) |
 | Per-agent skill switches | `crates/mixtape-harness/src/switches.rs`, `crates/mixtape-harness/HARNESSES.md` |
 | Slash commands and subagents | `crates/mixtape-harness/src/commands.rs` (formats), `crates/mixtape-client/src/defs.rs` (mixtaped), `crates/mixtape-core/src/catalog/definition.rs` |
 | Creating, moving, deleting skills | `crates/mixtape-web/src/skill_ops.rs`, `crates/mixtape-web/src/library_pages.rs` |
@@ -45,7 +46,7 @@ when this page and the code disagree about which crates exist or which paths it 
 | Instruction files | `crates/mixtape-harness/src/readers.rs`, `crates/mixtape-harness/src/instructions.rs`, `crates/mixtape-web/src/instructions_manage.rs` |
 | Skill updates & Add from GitHub | `crates/mixtape-fs/src/lock.rs`, `crates/mixtape-web/src/updates.rs`, `crates/mixtape-web/src/updates/batch.rs` (Update all & background auto-update), `crates/mixtape-web/src/updates/discover.rs` (Add from GitHub) |
 | Projects and memory on each machine | `crates/mixtape-client/src/project.rs`, `crates/mixtape-client/src/tree.rs` |
-| The MCP gateway and keys | `crates/mixtape-gateway/src/lib.rs` (one request), `crates/mixtape-gateway/src/stdio.rs` and `crates/mixtape-gateway/src/sandbox.rs` (hub-run servers and their walls), `crates/mixtape-web/src/gateway.rs` (signed servers, tokens, pages), `crates/mixtape-web/src/core_mcp/mod.rs` (built-in Mixtape MCP server at `/gateway/mixtape`), `crates/mixtape-keystore/src/lib.rs` |
+| The MCP gateway and keys | `crates/mixtape-gateway/src/lib.rs` (one request), `crates/mixtape-gateway/src/stdio.rs` and `crates/mixtape-gateway/src/sandbox.rs` (hub-run servers and their walls), `crates/mixtape-web/src/gateway.rs` (signed servers, tokens, pages), `crates/mixtape-web/src/core_mcp/mod.rs` (built-in Mixtape MCP server at `/gateway/mixtape`; its tools are data in `crates/mixtape-web/src/core_mcp/tools.json`), `crates/mixtape-keystore/src/lib.rs` |
 | The hub from the terminal (`mixtaped skills …`, CLI tokens) | `crates/mixtape-web/src/admin_api.rs` (`/api/admin/*`: each route calls the same operation as its page), `crates/mixtape-web/src/change.rs` (`Actor`: who a change is from), `crates/mixtape-web/src/tokens.rs` (`CliAuth`), `crates/mixtape-client/src/cli/mod.rs` (the commands), `crates/mixtape-client/src/cli/io.rs` (hub, files, no-echo prompt) |
 | The built-in `mixtape` skill on machines | `crates/mixtape-client/assets/mixtape-skill/SKILL.md`, `crates/mixtape-client/src/builtin.rs` (written read-only, added to the plan unless the owner has one) |
 | Local Mixtape (`mixtaped ui`) | `documents/local-mixtape.md`, `crates/mixtape-client/src/ui/mod.rs` (server), `crates/mixtape-client/src/ui/gate.rs` (who may reach it), `crates/mixtape-client/templates/ui/` |
@@ -110,10 +111,18 @@ query the store directly instead of going through use cases.
 - Only `mixtape-hub` and `mixtaped` read configuration and the environment. The desktop
   app (`desktop/`) reads mixtaped's files read-only and never its token.
 - New write logic goes in a function that takes no axum or `AppState` types, so it can
-  move behind a port later; the handler only checks the session and CSRF token, calls
+  move behind a port later; the handler takes its session through an extractor, calls
   it and renders. Do not add to the handlers that mix the two.
 - Every state-changing route checks the passkey session and the CSRF token before it
-  reads or changes anything.
+  reads or changes anything: a page's handler takes its body through `change::Owner`
+  (`crates/mixtape-web/src/change.rs`), which refuses a read-only hub, a missing session,
+  a cross-origin request or a wrong token before the handler runs; `/api/admin/*`
+  handlers take `Cli` (`crates/mixtape-web/src/admin_api.rs`), a live CLI token. Only
+  the passkey ceremonies and the editor's save (whose refusal keeps the owner's text)
+  check by hand.
+- A hook is checked in one place, `hook_ops::checked` (`crates/mixtape-web/src/hook_ops.rs`),
+  whichever front end wrote it; an event's id is `HookEvent::id` and its parse.
+- Whole files outside a repo are written only through `mixtape_fs::atomic`.
 
 ## Contexts
 In `mixtape-core` today:

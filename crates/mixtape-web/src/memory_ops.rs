@@ -15,7 +15,7 @@ use mixtape_core::kernel::Scope;
 use mixtape_fs::Sources;
 use serde::{Deserialize, Serialize};
 
-use crate::change::{self, Apply, ChangeError, RepoChange};
+use crate::change::{self, Apply, ChangeError, Owner, Parsed, RepoChange};
 use crate::edit::{wants_json, writer};
 use crate::library::pct;
 use crate::views::Page;
@@ -215,11 +215,8 @@ pub(crate) async fn delete_one(
     State(s): State<AppState>,
     headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
-    Form(f): Form<DeleteOneForm>,
+    Owner { body: Form(f), .. }: Owner<Form<DeleteOneForm>>,
 ) -> Response {
-    if let Err(e) = change::authorise(&s, &headers, &f.csrf) {
-        return e.into_response(&headers);
-    }
     s.invalidate().await;
     let snap = match s.snapshot().await {
         Ok(snap) => snap,
@@ -242,7 +239,7 @@ pub(crate) async fn delete_one(
 /// The bulk delete form's fields. Repeated `f` fields name the memory files, parsed by
 /// hand because serde keeps only one value per field name.
 #[derive(Debug, Default)]
-struct Bulk {
+pub(crate) struct Bulk {
     csrf: String,
     action: String,
     files: Vec<String>,
@@ -250,7 +247,7 @@ struct Bulk {
     confirmed: bool,
 }
 
-impl Bulk {
+impl change::FormText for Bulk {
     fn parse(text: &str) -> Self {
         let mut b = Self::default();
         for (k, v) in form_urlencoded::parse(text.as_bytes()) {
@@ -265,7 +262,9 @@ impl Bulk {
         }
         b
     }
+}
 
+impl Bulk {
     fn confirm_url(&self) -> String {
         let mut q = form_urlencoded::Serializer::new(String::new());
         for f in &self.files {
@@ -283,11 +282,13 @@ struct Next {
 }
 
 /// `POST /memory/bulk`: deletes chosen memory notes after confirmation.
-pub(crate) async fn bulk(State(s): State<AppState>, headers: HeaderMap, body: String) -> Response {
-    let b = Bulk::parse(&body);
-    if let Err(e) = change::authorise(&s, &headers, &b.csrf) {
-        return e.into_response(&headers);
-    }
+pub(crate) async fn bulk(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        body: Parsed(b), ..
+    }: Owner<Parsed<Bulk>>,
+) -> Response {
     if b.action != "delete" {
         return change::form_error(&headers, AppError::Bad("Pick what to do first.".to_owned()));
     }
@@ -371,7 +372,7 @@ pub(crate) async fn confirm(
         let next = format!("/memory/confirm?{query}");
         return Ok(Redirect::to(&format!("/signin?next={}", pct(&next))).into_response());
     }
-    let bulk = Bulk::parse(&query);
+    let bulk = <Bulk as change::FormText>::parse(&query);
     let back = safe_back(&bulk.back);
     let snap = s.snapshot().await?;
     let targets = resolve_targets(&snap.catalog, &bulk.files).map_err(AppError::Bad)?;
@@ -392,6 +393,8 @@ pub(crate) async fn confirm(
     )
     .into_response())
 }
+
+change::csrf_field!(DeleteOneForm, Bulk);
 
 #[cfg(test)]
 mod tests {

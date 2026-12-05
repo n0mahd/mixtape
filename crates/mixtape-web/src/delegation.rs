@@ -32,8 +32,9 @@ use mixtape_core::release::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::change::Owner;
 use crate::distribute::{AutoReleaseOutcome, rp_id};
-use crate::edit::{Writer, csrf_header, wants_json};
+use crate::edit::{forbidden, wants_json, writer};
 use crate::{AppError, AppState, auth};
 
 /// How long a delegation start ceremony waits for its passkey tap (matches `FLOW_TTL`).
@@ -420,34 +421,8 @@ fn load_from_disk(path: &Path, now: u64, revoked_before: Option<u64>) -> Option<
 /// Writes `value` as JSON to `path` (0600) through a fresh temp file (`create_new`),
 /// `sync_all` and a rename, so a reader sees the old file or the new one, never half.
 pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|e| e.to_string())?);
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("delegation");
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
-    let res = (|| -> Result<(), String> {
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-        drop(f);
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    mixtape_fs::atomic::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------- What pages show
@@ -580,18 +555,6 @@ fn until(at: u64, now: u64) -> String {
 
 // ---------------------------------------------------------------- HTTP routes
 
-fn writer(s: &AppState) -> Result<&std::sync::Arc<Writer>, AppError> {
-    s.writer.as_ref().ok_or(AppError::NotFound)
-}
-
-fn forbidden(msg: &'static str) -> Response {
-    (StatusCode::FORBIDDEN, msg).into_response()
-}
-
-fn session_of(w: &Writer, headers: &HeaderMap) -> Option<String> {
-    w.auth.session(headers).map(|s| s.csrf)
-}
-
 #[derive(Default, Deserialize)]
 struct StartRequest {
     /// One of the presets (`24h`, `1w`, `3m`, `1y`, `never`). Left out, the hub's setting.
@@ -628,18 +591,7 @@ struct StartOptions {
 /// preset named here also becomes the setting), stores the 5-minute pending ceremony, and
 /// returns WebAuthn `PublicKeyCredentialRequestOptions` with challenge
 /// `SHA-256(DELEGATION_CHALLENGE_DOMAIN || delegation.bytes)`.
-pub(crate) async fn start(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, csrf_header(&headers)) {
-        return Ok(forbidden("Sign in again to go live.\n"));
-    }
-    let Some(session) = session_of(w, &headers) else {
-        return Ok(forbidden("Sign in again to go live.\n"));
-    };
+pub(crate) async fn start(Owner { w, session, body }: Owner<Bytes>) -> Result<Response, AppError> {
     let req: StartRequest = if body.is_empty() {
         StartRequest::default()
     } else {
@@ -693,7 +645,7 @@ pub(crate) async fn start(
         .collect();
     Ok(Json(StartOptions {
         challenge: mixtape_signer::b64url(&digest),
-        rp_id: rp_id(w),
+        rp_id: rp_id(&w),
         allow,
         user_verification: "required",
         timeout: 120_000,
@@ -722,16 +674,12 @@ struct FinishResponse {
 /// [`crate::distribute::try_auto_release`], and returns `{ active, expires_at, released }`.
 pub(crate) async fn finish(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<FinishRequest>,
+    Owner {
+        w,
+        session,
+        body: Json(req),
+    }: Owner<Json<FinishRequest>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, csrf_header(&headers)) {
-        return Ok(forbidden("Sign in again to go live.\n"));
-    }
-    let Some(session) = session_of(w, &headers) else {
-        return Ok(forbidden("Sign in again to go live.\n"));
-    };
     let Some(pending) = w.delegation.take_ceremony(&req.pending, &session) else {
         return Ok(forbidden("That delegation request expired. Try again.\n"));
     };
@@ -786,27 +734,9 @@ pub(crate) async fn finish(
 /// key in memory. Accepts CSRF via `X-Mixtape-CSRF` header or form `csrf` field; a form
 /// post returns to its local `next` (Settings by default).
 pub(crate) async fn revoke(
-    State(s): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Owner { w, body, .. }: Owner<Bytes>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    let header_csrf = csrf_header(&headers);
-    let form_csrf = if header_csrf.is_empty() {
-        form_urlencoded::parse(&body)
-            .find(|(k, _)| k == "csrf")
-            .map_or_default(|(_, v)| v.into_owned())
-    } else {
-        String::new()
-    };
-    let csrf = if header_csrf.is_empty() {
-        form_csrf.as_str()
-    } else {
-        header_csrf
-    };
-    if !w.authorised(&headers, csrf) {
-        return Ok(forbidden("Sign in again to lock sync.\n"));
-    }
     if let Err(e) = w.delegation.revoke() {
         tracing::error!("{e}");
         return Ok(if wants_json(&headers) {

@@ -43,7 +43,7 @@ use mixtape_harness::readers::{
 };
 use serde::Deserialize;
 
-use crate::change::{self, ChangeError, Outcome, RepoChange};
+use crate::change::{self, ChangeError, Outcome, Owner, RepoChange};
 use crate::views::{self, Page};
 use crate::{AppError, AppState, ListQuery, PageResult};
 
@@ -1039,12 +1039,11 @@ pub(crate) async fn run(
     State(s): State<AppState>,
     headers: HeaderMap,
     UrlPath((scope, file, action)): UrlPath<(String, String, String)>,
-    Form(form): Form<ChangeForm>,
+    // Checked before any file is read or git runs for the plan.
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<ChangeForm>>,
 ) -> Response {
-    // Before any file is read or git runs for the plan.
-    if let Err(e) = authorised(&s, &headers, &form.csrf) {
-        return e.into_response(&headers);
-    }
     let Some(op) = parse(&s.sources, &scope, &file, &action) else {
         return AppError::NotFound.into_response();
     };
@@ -1119,17 +1118,6 @@ pub(crate) async fn run(
     change::respond(&s, &headers, &outcome, &next).await
 }
 
-/// A change's session check, done before the change reads anything.
-/// [`change::commit_change`] checks again under its own rules.
-fn authorised(s: &AppState, headers: &HeaderMap, csrf: &str) -> Result<(), ChangeError> {
-    let w = s.writer.as_ref().ok_or(ChangeError::ReadOnly)?;
-    if w.authorised(headers, csrf) {
-        Ok(())
-    } else {
-        Err(ChangeError::Forbidden)
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeForm {
     csrf: String,
@@ -1140,11 +1128,10 @@ pub(crate) struct ClaudeForm {
 pub(crate) async fn claude_option(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<ClaudeForm>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<ClaudeForm>>,
 ) -> Response {
-    if let Err(e) = authorised(&s, &headers, &form.csrf) {
-        return e.into_response(&headers);
-    }
     let Some(choice) = ClaudeAgentsMd::from_id(&form.value) else {
         return AppError::Bad("Unknown choice.".to_owned()).into_response();
     };
@@ -1224,6 +1211,8 @@ pub fn home_words(access: &Access, agent: &AgentHome) -> String {
         Access::None(_) => format!("no {} yet; mixtaped links it", agent.shown),
     }
 }
+
+crate::change::csrf_field!(ChangeForm, ClaudeForm);
 
 #[cfg(test)]
 mod tests {

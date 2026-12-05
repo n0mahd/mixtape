@@ -20,7 +20,7 @@ use mixtape_core::kernel::{Scope, Slug};
 use mixtape_fs::skill_files::{self as files, FileError, SKILL_MD};
 use serde::Deserialize;
 
-use crate::change::{self, Apply, ChangeError, RepoChange};
+use crate::change::{self, Apply, ChangeError, Owner, RepoChange};
 use crate::edit::{EditForm, note_for, wants_json, writer};
 use crate::library::pct;
 use crate::library_pages::{is_script, parse_home, pct_path};
@@ -236,11 +236,8 @@ pub(crate) async fn save(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((home, name, rel)): Path<(String, String, String)>,
-    Form(f): Form<EditForm>,
+    Owner { body: Form(f), .. }: Owner<Form<EditForm>>,
 ) -> Response {
-    if let Err(e) = change::authorise(&s, &headers, &f.csrf) {
-        return e.into_response(&headers);
-    }
     let at = match find(&s, &home, &name).await {
         Ok(at) => at,
         Err(e) => return change::form_error(&headers, e),
@@ -570,11 +567,8 @@ pub(crate) async fn change_files(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((home, name)): Path<(String, String)>,
-    Form(f): Form<ChangeForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ChangeForm>>,
 ) -> Response {
-    if let Err(e) = change::authorise(&s, &headers, &f.csrf) {
-        return e.into_response(&headers);
-    }
     let Some(op) = Op::parse(&f.op) else {
         return change::form_error(
             &headers,
@@ -686,3 +680,5 @@ async fn refuse(
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
+
+change::csrf_field!(EditForm, ChangeForm);

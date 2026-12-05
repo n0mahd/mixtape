@@ -21,10 +21,10 @@ use mixtape_fs::library;
 use mixtape_fs::subagents::{self, OutsideAgent, State as Standing};
 use serde::Deserialize;
 
-use crate::change::{ChangeError, Outcome, commit_change, respond};
+use crate::change::{ChangeError, Outcome, Owner, commit_change, respond};
 use crate::edit::wants_json;
 use crate::import::{Compare, FileLine, TextPair};
-use crate::mcp::{authorised, field};
+use crate::mcp::field;
 use crate::subagent_ops::{self, Planned};
 use crate::views::Page;
 use crate::{AppError, AppState, ListQuery, markdown, skill_ops};
@@ -315,11 +315,10 @@ async fn commit(
 pub(crate) async fn create(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let raw = field(&form, "name").trim().to_owned();
     let description = field(&form, "description").to_owned();
     let fail = |msg: String| {
@@ -438,11 +437,10 @@ pub(crate) async fn save(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let name = slug(&name)?;
     let (text, base) = (field(&form, "text"), field(&form, "base"));
     let fail = |msg: String| {
@@ -472,11 +470,10 @@ pub(crate) async fn delete(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let name = slug(&name)?;
     let answer = match subagent_ops::plan_delete(&s.sources.knowledge, &name) {
         Ok(plan) => commit(&s, &headers, &form, plan).await,
@@ -500,11 +497,10 @@ fn find(s: &AppState, key: &str) -> Option<OutsideAgent> {
 pub(crate) async fn bring_in(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let gone = "That subagent isn't outside Mixtape any more. Nothing changed.";
     let Some(item) = find(&s, field(&form, "key")) else {
         return Ok(ChangeError::Refused(gone.to_owned()).into_response(&headers));
@@ -526,11 +522,10 @@ pub(crate) async fn bring_in(
 pub(crate) async fn keep(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let Some(item) = find(&s, field(&form, "key")).filter(|o| !o.kept) else {
         let gone = "That subagent isn't outside Mixtape any more. Nothing changed.";
         return Ok(ChangeError::Refused(gone.to_owned()).into_response(&headers));

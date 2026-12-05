@@ -80,11 +80,15 @@ pub enum OpenError {
     Http(String),
 }
 
-fn plain(status: StatusCode, text: &'static str) -> Response {
+/// A plain-text answer.
+#[must_use]
+pub fn plain(status: StatusCode, text: &'static str) -> Response {
     (status, text).into_response()
 }
 
-fn json(status: StatusCode, v: &serde_json::Value) -> Response {
+/// A JSON answer.
+#[must_use]
+pub fn json(status: StatusCode, v: &serde_json::Value) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
@@ -93,7 +97,9 @@ fn json(status: StatusCode, v: &serde_json::Value) -> Response {
         .into_response()
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+/// The token in an `Authorization: Bearer` header.
+#[must_use]
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
         .to_str()

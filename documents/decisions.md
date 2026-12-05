@@ -2897,3 +2897,53 @@ or does.
   and `a_closed_row_waits_for_its_drawer_and_the_drawer_comes_alone` in
   `crates/mixtape-web/tests/placement.rs`, `e2e/journeys/security/headers.spec.mjs` and
   `e2e/journeys/day-in-the-life/optimistic-ui.spec.mjs`.
+
+## 00XX · 2026-12-05 · Unified hook validation, data-driven MCP schema, single commit pipeline, and auth extractors
+- **Context.** The built-in MCP server and the CLI (`upsert_hook`) checked hooks with their
+  own copy of the editor's rules, and the copy had drifted: it accepted a matcher on an
+  event without a tool, any non-host harness (OpenCode, which Mixtape writes no hooks for),
+  and a carried script without a `#!` line or over the editor's 64 KB. The editor's save
+  had its own commit pipeline (lock, branch, clean check, commit, put back) beside
+  `mixtape_fs::change` (debt 3); handlers called the session and CSRF check, or the CLI
+  token check, by hand dozens of times (debt 4); eight state files had their own
+  temp-and-rename writer, several through a fixed `.json.tmp` name opened with
+  `create(true)`, which follows a link and keeps an existing file's mode. The MCP tool
+  list was 400 lines of `json!` macros, the largest Mixtape symbol in the hub's `.text`.
+- **Decision.**
+  - Hooks: `HookEvent` owns its id (`id()`, `FromStr`, `ALL`, `takes_matcher`); the
+    MCP/CLI write builds the editor's `Fields` and goes through `hook_ops::checked`, so
+    every front end refuses the same hooks with the same words. `checked` says whether a
+    refusal was a secret, for the gateway's use log.
+  - The MCP tool list is plain data, `core_mcp/tools.json`, parsed once; a test checks its
+    names against `dispatch_tool`'s arms.
+  - The editor's save locates the file, then runs through `change::commit_change`: the
+    write (`edit::write_if_unchanged`) happens in the apply step, under the lock; a
+    refusal re-renders the editor with the owner's text; the answer is
+    `change::respond_settled`, which waits for background sync's round as the full-page
+    editor did. Refusal wording is the pipeline's (it names the file and ends "nothing
+    changed"), and the flash drops the unused `committed=1`.
+  - `change::Owner<E>` is the session extractor: it reads the body `E` (a `Form`, `Json`,
+    `Bytes` or a self-parsed form), takes the CSRF token from the form's `csrf` field or
+    the `X-Mixtape-CSRF` header, and refuses before the handler runs (404 read-only, 403
+    otherwise, `{error}` JSON for the page script). It carries the writer and the session
+    id that ceremonies and built updates are bound to. `admin_api::Cli` does the same for
+    CLI tokens, before the body is parsed. The per-action "Sign in again to …" wordings
+    became the one "Your session ended. Sign in again; nothing changed."
+  - `mixtape_fs::atomic` (moved from mixtaped's `fsx`) is the one whole-file writer: a
+    fresh hidden temp name, `create_new`, the mode, `sync_all`, rename, temp removed on
+    failure. The hub's state files, the gateway's tokens and log, and mixtaped's files use
+    it.
+  - mixtaped's warm stamps and its running-build hash memo use `read_cache::StatKey` and
+    its `settled_at` (the 2-second racy window), with the time taken before the stamp is
+    read, as the hub's page cache does.
+  - Removed as unused: `Warm::forget_copies`, `skill_files::check_save`,
+    `Repo::unpushed_touching`, `AppState::auto_update_review_items`; and duplicate
+    `plural`, `now`, `bearer` and JSON-answer helpers.
+- **Consequences.** The hook rules, the commit rules, the session check and file writing
+  each have one home. A hook an agent could write before but the editor refuses is now
+  refused for the agent too. `mixtape-keystore` and `mixtape-signer` still write their
+  own files (they don't depend on `mixtape-fs`); the grant check of decision 0038 is still
+  called by hand after `Owner`; the passkey ceremonies check their session by hand.
+- Tests: the `core_mcp::write` and `core_mcp::schema` tests, `crates/mixtape-web/tests/core_mcp.rs`,
+  the `edit::tests` saves, `mixtape-fs`'s `atomic` and `change` tests, `warm::tests` and
+  `self_update::tests` in mixtaped.

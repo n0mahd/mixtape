@@ -48,7 +48,7 @@ use mixtape_fs::library::{MAX_BYTES, MAX_FILES, Tree, TreeFile};
 use mixtape_fs::lock::{self, Baseline, GitHubSource, LockFile, LockKind, TreeItem};
 use serde::Deserialize;
 
-use crate::change::{self, RepoChange};
+use crate::change::{self, Owner, RepoChange};
 use crate::views::Page;
 use crate::{AppError, AppState};
 use github::{GitHub, Problem, RepoTree};
@@ -1068,15 +1068,8 @@ pub(crate) struct CheckForm {
 /// `POST /skills/updates/check`: lists each source repository once.
 pub(crate) async fn check(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    Form(form): Form<CheckForm>,
+    Owner { .. }: Owner<Form<CheckForm>>,
 ) -> Result<Response, AppError> {
-    let w = crate::edit::writer(&s)?;
-    if !w.authorised(&headers, &form.csrf) {
-        return Ok(crate::edit::forbidden(
-            "Your session ended. Sign in again; nothing was checked.\n",
-        ));
-    }
     run_check(&s).await?;
     Ok(Redirect::to("/skills/updates?checked=1").into_response())
 }
@@ -1330,14 +1323,13 @@ pub(crate) async fn apply(
     State(s): State<AppState>,
     headers: HeaderMap,
     UrlPath((home, name)): UrlPath<(String, String)>,
-    Form(fields): Form<Vec<(String, String)>>,
+    // Checked before the handler as well as in the change, so a stranger can't spend
+    // GitHub's limit.
+    Owner {
+        body: Form(fields), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
     let csrf = field(&fields, "csrf").to_owned();
-    let writer = crate::edit::writer(&s)?;
-    // Checked here as well as in the change, so a stranger can't spend GitHub's limit.
-    if !writer.authorised(&headers, &csrf) {
-        return Ok(change::ChangeError::Forbidden.into_response(&headers));
-    }
     let skill = find(&s, &home, &name).await?;
     let (repos, write, outside_global) = match plan_change(&s, &skill, &fields).await {
         Ok(planned) => planned,
@@ -1728,11 +1720,10 @@ pub(crate) struct AutoUpdateForm {
 pub(crate) async fn toggle_auto_update(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<AutoUpdateForm>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<AutoUpdateForm>>,
 ) -> Result<Response, AppError> {
-    if let Err(e) = change::authorise(&s, &headers, &form.csrf) {
-        return Ok(e.into_response(&headers));
-    }
     let next = if form.next.is_empty() {
         "/skills/updates"
     } else {
@@ -1988,11 +1979,10 @@ fn to_discovered_views(
 pub(crate) async fn add_github_discover(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<DiscoverForm>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<DiscoverForm>>,
 ) -> Result<Response, AppError> {
-    if let Err(e) = change::authorise(&s, &headers, &form.csrf) {
-        return Ok(e.into_response(&headers));
-    }
     let snap = s.snapshot().await?;
     let page = s.page(
         &headers,
@@ -2081,12 +2071,11 @@ pub(crate) async fn add_github_discover(
 pub(crate) async fn add_github_install(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(fields): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(fields), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
     let csrf = field(&fields, "csrf").to_owned();
-    if let Err(e) = change::authorise(&s, &headers, &csrf) {
-        return Ok(e.into_response(&headers));
-    }
     let repo = field(&fields, "repo");
     let git_ref = field(&fields, "git_ref");
     let target = field(&fields, "target");
@@ -2132,6 +2121,10 @@ pub(crate) async fn add_github_install(
         Err(e) => Ok(e.into_response(&headers)),
     }
 }
+
+change::csrf_field!(AutoUpdateForm, DiscoverForm);
+
+change::csrf_field!(CheckForm);
 
 #[cfg(test)]
 mod tests {

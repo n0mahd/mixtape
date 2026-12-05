@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
@@ -42,12 +42,6 @@ pub struct Session {
     /// Shown once on the next page, such as "A passkey was added: …".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<String>,
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Sessions are kept under the SHA-256 of their cookie token, so the file on disk can't
@@ -149,7 +143,7 @@ impl Auth {
     #[must_use]
     pub fn open(state_dir: &Path) -> Self {
         let path = state_dir.join("sessions.json");
-        let now = now_secs();
+        let now = crate::clients::now();
         let mut sessions: HashMap<String, Session> = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -165,25 +159,10 @@ impl Auth {
     }
 
     fn save(&self, sessions: &HashMap<String, Session>) {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
         let Some(path) = &self.path else { return };
-        let result = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let bytes = serde_json::to_vec(sessions).map_err(std::io::Error::other)?;
-            let tmp = path.with_extension("json.tmp");
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, path)
-        })();
+        let result = serde_json::to_vec(sessions)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| mixtape_fs::atomic::write_private(path, &bytes));
         if let Err(e) = result {
             tracing::warn!("couldn't save sessions: {e}");
         }
@@ -217,7 +196,7 @@ impl Auth {
     pub fn sign_in(&self, credential: &str, notice: Option<String>) -> String {
         let id = token();
         if let Ok(mut sessions) = self.sessions.lock() {
-            let now = now_secs();
+            let now = crate::clients::now();
             sessions.retain(|_, s| s.expires > now);
             sessions.insert(
                 stored_key(&id),
@@ -274,7 +253,7 @@ impl Auth {
         let sessions = self.sessions.lock().ok()?;
         sessions
             .get(&stored_key(&id))
-            .filter(|s| s.expires > now_secs())
+            .filter(|s| s.expires > crate::clients::now())
             .cloned()
     }
 

@@ -25,7 +25,7 @@ use mixtape_fs::library::{self, Tree};
 use mixtape_fs::outside::{self, NoteState, Origin, OutsideHook, OutsideSkill};
 use serde::Deserialize;
 
-use crate::change::{self, Apply, ChangeError, Outcome, RepoChange};
+use crate::change::{self, Apply, ChangeError, Outcome, Owner, RepoChange};
 use crate::views::{self, AgentMark, Page, Snapshot};
 use crate::{AppError, AppState};
 
@@ -647,12 +647,6 @@ pub(crate) struct ItemForm {
     replace: Option<String>,
 }
 
-/// Session and CSRF first, so a stranger learns nothing about what's outside.
-pub(crate) fn rejected(s: &AppState, headers: &HeaderMap, csrf: &str) -> Option<Response> {
-    let ok = crate::edit::writer(s).is_ok_and(|w| w.authorised(headers, csrf));
-    (!ok).then(|| ChangeError::Forbidden.into_response(headers))
-}
-
 pub(crate) fn refuse(headers: &HeaderMap, msg: impl Into<String>) -> Response {
     ChangeError::Refused(msg.into()).into_response(headers)
 }
@@ -686,11 +680,8 @@ fn with_done(path: &str, done: &str) -> String {
 pub(crate) async fn bring_skill(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -751,11 +742,8 @@ pub(crate) async fn bring_skill(
 pub(crate) async fn take_theirs(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -819,11 +807,8 @@ pub(crate) async fn take_theirs(
 pub(crate) async fn bring_all_skills(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -949,11 +934,8 @@ fn note_writes(
 pub(crate) async fn bring_note(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -1003,11 +985,8 @@ pub(crate) async fn bring_note(
 pub(crate) async fn bring_all_notes(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -1116,11 +1095,8 @@ fn hook_writes(
 pub(crate) async fn bring_hook(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -1157,11 +1133,8 @@ pub(crate) async fn bring_hook(
 pub(crate) async fn bring_all_hooks(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -1272,11 +1245,8 @@ pub(crate) async fn delete_hook(
     State(s): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path((scope, name)): axum::extract::Path<(String, String)>,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -1322,11 +1292,8 @@ pub(crate) fn known_key(snap: &Snapshot, key: &str) -> bool {
 pub(crate) async fn keep(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<ItemForm>,
+    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
 ) -> Response {
-    if let Some(r) = rejected(&s, &headers, &f.csrf) {
-        return r;
-    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -1564,6 +1531,8 @@ pub(crate) async fn compare_copies(
     };
     Ok(Html(ComparePage { page, v }.render()?))
 }
+
+crate::change::csrf_field!(ItemForm);
 
 #[cfg(test)]
 mod tests {

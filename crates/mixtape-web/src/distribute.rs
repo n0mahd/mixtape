@@ -17,7 +17,8 @@ use mixtape_core::release::{Manifest, OwnerKey, Signature, SignedRelease, Source
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::edit::{CsrfForm, Writer, csrf_header};
+use crate::change::Owner;
+use crate::edit::{CsrfForm, Writer, forbidden, writer};
 use crate::install::{PAIRING_TTL, install_command};
 use crate::release;
 use crate::{AppError, AppState, auth};
@@ -57,10 +58,6 @@ impl Pending {
 }
 
 /// The session's CSRF token, which identifies it.
-fn session_of(w: &Writer, headers: &HeaderMap) -> Option<String> {
-    w.auth.session(headers).map(|s| s.csrf)
-}
-
 /// Keeps `p` under a fresh id; returns the id.
 fn keep(w: &Writer, p: Pending) -> String {
     let id = auth::token();
@@ -80,14 +77,6 @@ fn keep(w: &Writer, p: Pending) -> String {
         map.insert(id.clone(), p);
     }
     id
-}
-
-fn writer(s: &AppState) -> Result<&Arc<Writer>, AppError> {
-    s.writer.as_ref().ok_or(AppError::NotFound)
-}
-
-fn forbidden(msg: &'static str) -> Response {
-    (StatusCode::FORBIDDEN, msg).into_response()
 }
 
 // ---------------------------------------------------------------- sending updates
@@ -651,16 +640,12 @@ fn review_href(id: &str) -> String {
 /// of it.
 pub(crate) async fn send_start(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SendStart>,
+    Owner {
+        w,
+        session,
+        body: Json(req),
+    }: Owner<Json<SendStart>>,
 ) -> Result<Response, AppError> {
-    let w = Arc::clone(writer(&s)?);
-    if !w.authorised(&headers, csrf_header(&headers)) {
-        return Ok(forbidden("Sign in again to send changes.\n"));
-    }
-    let Some(session) = session_of(&w, &headers) else {
-        return Ok(forbidden("Sign in again to send changes.\n"));
-    };
     let (id, note) = if req.pending.is_empty() {
         let next = next_or_settings(&req.next);
         let back = next_or_settings(&req.back);
@@ -799,16 +784,12 @@ fn finish_send(
 /// is stored.
 pub(crate) async fn send_finish(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SendFinish>,
+    Owner {
+        w,
+        session,
+        body: Json(req),
+    }: Owner<Json<SendFinish>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, csrf_header(&headers)) {
-        return Ok(forbidden("Sign in again to send changes.\n"));
-    }
-    let Some(session) = session_of(w, &headers) else {
-        return Ok(forbidden("Sign in again to send changes.\n"));
-    };
     // One try per built update: a refused signature uses it up.
     let pending = w
         .pending
@@ -820,7 +801,7 @@ pub(crate) async fn send_finish(
     let Some(p) = pending else {
         return Ok(forbidden("That request expired. Send again.\n"));
     };
-    let rp_id = rp_id(w);
+    let rp_id = rp_id(&w);
     let signed = SignedRelease::owner(p.number, mixtape_signer::b64url(&p.bytes), req.credential);
     let hub = mixtape_verify::Hub {
         origin: w.origin(),
@@ -835,7 +816,7 @@ pub(crate) async fn send_finish(
             ));
         }
     };
-    let writer = Arc::clone(w);
+    let writer = Arc::clone(&w);
     let knowledge = s.sources.knowledge.clone();
     tokio::task::spawn_blocking(move || finish_send(&writer, &knowledge, &release))
         .await
@@ -1071,16 +1052,12 @@ pub(crate) struct ReviewForm {
 /// works as a plain page (the passkey tap itself needs JavaScript).
 pub(crate) async fn review_build(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    Form(f): Form<ReviewForm>,
+    Owner {
+        w,
+        session,
+        body: Form(f),
+    }: Owner<Form<ReviewForm>>,
 ) -> Result<Response, AppError> {
-    let w = Arc::clone(writer(&s)?);
-    if !w.authorised(&headers, &f.csrf) {
-        return Ok(forbidden("Sign in again to send changes.\n"));
-    }
-    let Some(session) = session_of(&w, &headers) else {
-        return Ok(forbidden("Sign in again to send changes.\n"));
-    };
     let next = next_or_settings(&f.next);
     let back = next_or_settings(&f.back);
     match build_pending(&s, &w, session, next, back.clone()).await? {
@@ -1100,7 +1077,7 @@ pub(crate) async fn review_page(
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
-    let Some(session) = session_of(w, &headers) else {
+    let Some(session) = w.session_id(&headers) else {
         return Ok(Redirect::to("/signin?next=/settings").into_response());
     };
     let found = w.pending.lock().ok().and_then(|mut map| {
@@ -1202,7 +1179,7 @@ pub(crate) async fn check_page(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
-    if session_of(w, &headers).is_none() {
+    if w.session_id(&headers).is_none() {
         return Ok(Redirect::to("/signin?next=/send/check").into_response());
     }
     let frame = s.frame().await?;
@@ -1228,17 +1205,15 @@ pub(crate) struct PairForm {
 pub(crate) async fn pair_code(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<PairForm>,
+    Owner {
+        w, body: Form(_), ..
+    }: Owner<Form<PairForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, &f.csrf) {
-        return Ok(forbidden("Sign in again to pair a machine.\n"));
-    }
     if !crate::has_builds(&s) {
         // No command that would only fail: the page says how to add a build.
         return crate::machines_page(&s, &headers, crate::MachinesView::default()).await;
     }
-    let code = issue_pairing_code(w)?;
+    let code = issue_pairing_code(&w)?;
     crate::machines_page(
         &s,
         &headers,
@@ -1271,12 +1246,10 @@ pub(crate) struct MachineNameForm {
 pub(crate) async fn forget_machine_ui(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<MachineNameForm>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<MachineNameForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, &f.csrf) {
-        return Ok(forbidden("Sign in again to remove a machine.\n"));
-    }
     let name = f.name.trim();
     if !name.is_empty() && !name.eq_ignore_ascii_case(&s.hub) {
         if f.confirm != "1" {
@@ -1299,14 +1272,9 @@ pub(crate) async fn forget_machine_ui(
 
 pub(crate) async fn unpair(
     State(s): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Form(f): Form<CsrfForm>,
+    Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, f.csrf()) {
-        return Ok(forbidden("Sign in again to remove a machine.\n"));
-    }
     w.clients.remove(&id).map_err(AppError::Bad)?;
     crate::gateway::forget_unpaired(&s);
     Ok(Redirect::to("/machines").into_response())
@@ -4741,3 +4709,4 @@ pub(crate) mod tests {
         );
     }
 }
+crate::change::csrf_field!(ReviewForm, PairForm, MachineNameForm);

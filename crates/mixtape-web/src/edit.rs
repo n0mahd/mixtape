@@ -20,6 +20,7 @@ use mixtape_signer::{PublicKeyCredential, RegisterPublicKeyCredential, Signer};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Auth, Authority, Flow};
+use crate::change::{Apply, ChangeError, Owner, RepoChange};
 use crate::views::Page;
 use crate::{AppError, AppState};
 
@@ -210,21 +211,8 @@ impl Writer {
 
     pub(crate) fn save_settings(&self, new: Settings) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&new).map_err(|e| e.to_string())?;
-        let tmp = self.settings_path.with_extension("json.tmp");
-        let write = || -> std::io::Result<()> {
-            use std::io::Write as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.settings_path)
-        };
-        write().map_err(|e| e.to_string())?;
+        mixtape_fs::atomic::write_private(&self.settings_path, &bytes)
+            .map_err(|e| e.to_string())?;
         if let Ok(mut s) = self.settings.lock() {
             *s = new;
         }
@@ -245,6 +233,12 @@ impl Writer {
         }
         let csrf = self.auth.session(&h).map_or_else(String::new, |s| s.csrf);
         (cookie, csrf)
+    }
+
+    /// The live session's id: its CSRF secret, which ceremonies and built updates are
+    /// bound to.
+    pub(crate) fn session_id(&self, headers: &HeaderMap) -> Option<String> {
+        self.auth.session(headers).map(|s| s.csrf)
     }
 
     /// The live session, if this is a same-origin request carrying the session's token.
@@ -717,21 +711,12 @@ pub struct CsrfForm {
     csrf: String,
 }
 
-impl CsrfForm {
-    pub(crate) fn csrf(&self) -> &str {
-        &self.csrf
-    }
-}
+crate::change::csrf_field!(CsrfForm);
 
 pub(crate) async fn signout(
-    State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<CsrfForm>,
+    Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, &f.csrf) {
-        return Ok(forbidden("Not signed in.\n"));
-    }
     w.auth.sign_out(&headers);
     let mut res = Redirect::to("/").into_response();
     res.headers_mut()
@@ -741,14 +726,8 @@ pub(crate) async fn signout(
 
 /// Ends every session, this one included: each browser signs in again with a passkey.
 pub(crate) async fn signout_everywhere(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Form(f): Form<CsrfForm>,
+    Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, &f.csrf) {
-        return Ok(forbidden("Sign in again to sign out everywhere.\n"));
-    }
     let ended = w.auth.end_all();
     tracing::warn!("signed out everywhere ({ended} sessions)");
     let mut res = Redirect::to("/signin?next=/settings").into_response();
@@ -994,16 +973,12 @@ pub struct TokenForm {
 }
 
 pub(crate) async fn create_token(
-    State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<TokenForm>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<TokenForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    let Some(session) = w
-        .authorised(&headers, &f.csrf)
-        .then(|| w.auth.session_key(&headers))
-        .flatten()
-    else {
+    let Some(session) = w.auth.session_key(&headers) else {
         return Ok(forbidden("Sign in again to create a CLI token.\n"));
     };
     if f.name.trim().is_empty() {
@@ -1033,15 +1008,9 @@ pub(crate) async fn create_token(
 }
 
 pub(crate) async fn remove_token(
-    State(s): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Form(f): Form<CsrfForm>,
+    Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, &f.csrf) {
-        return Ok(forbidden("Sign in again to revoke a CLI token.\n"));
-    }
     w.tokens.remove(&id).map_err(AppError::Bad)?;
     Ok(Redirect::to("/settings?flash=token_removed#cli-tokens").into_response())
 }
@@ -1057,14 +1026,11 @@ pub struct SettingsForm {
 }
 
 pub(crate) async fn settings_save(
-    State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<SettingsForm>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<SettingsForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, &f.csrf) {
-        return Ok(forbidden("Sign in again to change settings.\n"));
-    }
     if let Err(e) = w.save_settings(Settings {
         push_after_save: f.push_after_save.is_some(),
         send_on_save: f.send_on_save.is_some(),
@@ -1095,14 +1061,11 @@ pub struct LifetimeForm {
 /// `POST /settings/sync-lifetime`: how long the next background sync unlock lasts. Only
 /// the five presets are accepted; the passkey still signs the expiry at unlock.
 pub(crate) async fn sync_lifetime_save(
-    State(s): State<AppState>,
     headers: HeaderMap,
-    Form(f): Form<LifetimeForm>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<LifetimeForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if !w.authorised(&headers, &f.csrf) {
-        return Ok(forbidden("Sign in again to change settings.\n"));
-    }
     let Some(lifetime) = DelegationLifetime::from_key(&f.ttl) else {
         return Ok(crate::change::form_error(
             &headers,
@@ -1132,17 +1095,13 @@ pub struct RemoveKeyForm {
 
 /// Removes a passkey after a fresh tap, and ends every session it opened.
 pub(crate) async fn remove_key(
-    State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(f): Form<RemoveKeyForm>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<RemoveKeyForm>>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    let Some(session) = w
-        .authorised(&headers, &f.csrf)
-        .then(|| w.auth.session_key(&headers))
-        .flatten()
-    else {
+    let Some(session) = w.auth.session_key(&headers) else {
         return Ok(forbidden("Sign in again to remove a passkey.\n"));
     };
     if !w
@@ -1354,27 +1313,6 @@ pub struct EditForm {
     pub(crate) text: String,
 }
 
-/// What happened to a save, for the page it returns to.
-enum Saved {
-    Committed {
-        sha: String,
-        pushed: Option<bool>,
-        kind: RepoKind,
-    },
-    Unchanged,
-}
-
-/// A save's answer to the page's script: where to go, and whether to send first.
-#[derive(Serialize)]
-struct SavedJson {
-    next: String,
-    send: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    sent: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    update: Option<u64>,
-}
-
 pub(crate) fn wants_json(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
@@ -1382,29 +1320,18 @@ pub(crate) fn wants_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.contains("application/json"))
 }
 
-/// The owner's sentence when a save's commit failed, saying whether the file is back to
-/// its committed text (`restored`) or still holds the new, uncommitted text.
-fn commit_failed(git_error: &str, restored: Result<(), String>, shown: &str) -> String {
-    let why = if git_error.contains("tell me who you are") || git_error.contains("empty ident") {
-        "This repo has no git name and email set, so git won't commit. Set user.name and user.email in it, then save again.".to_owned()
-    } else {
-        format!("The commit failed: {git_error}")
-    };
-    match restored {
-        Ok(()) => format!("{why} Nothing changed."),
-        Err(e) => format!(
-            "{why} Mixtape also couldn't put the old text back ({e}), so {shown} now holds your new text without a commit. Your text is below; commit or discard it by hand."
-        ),
-    }
-}
-
+/// Saves the editor's text as one commit through the one commit pipeline
+/// ([`crate::change::commit_change`]): the git lock, `main` for projects, a clean file,
+/// the file put back if the commit fails. The item is located first, so a refusal shows
+/// the editor again with the owner's text; the text is written under the lock only if
+/// the file still holds what the editor loaded (`base`).
 async fn save(
     s: &AppState,
     headers: &HeaderMap,
     item: Item,
     form: EditForm,
 ) -> Result<Response, AppError> {
-    let w = Arc::clone(writer(s)?);
+    let w = writer(s)?;
     if !w.authorised(headers, &form.csrf) {
         tracing::warn!(
             "save refused: origin {:?}, signed in {}",
@@ -1412,7 +1339,7 @@ async fn save(
             w.auth.session(headers).is_some()
         );
         if wants_json(headers) {
-            return Ok(crate::change::ChangeError::Refused(
+            return Ok(ChangeError::Refused(
                 "Your session ended. Sign in again in another tab; your text is still here, not saved."
                     .to_owned(),
             )
@@ -1424,114 +1351,52 @@ async fn save(
     }
     let sources = Arc::clone(&s.sources);
     let target = item.target.clone();
-    let settings = w.settings();
-    let push_setting = settings.push_after_save;
-    let push_setting_send = settings.send_on_save;
-    let label = item.label.clone();
-    let text = form.text.clone();
-    let base = form.base.clone();
-    let writer = Arc::clone(&w);
-    let outcome = tokio::task::spawn_blocking(move || -> Result<Saved, Box<(String, Option<Located>)>> {
-        let located = mixtape_fs::edit::locate(&sources, &target).ok_or_else(|| Box::new(("That item no longer exists.".to_owned(), None)))?;
-        let fail = |msg: String| Box::new((msg, Some(located.clone())));
-        let prepared = mixtape_core::catalog::edit::prepare(&text, located.markdown).map_err(|e| fail(e.to_string()))?;
-        let _guard = writer.git.lock().map_err(|_| fail("Another save is stuck.".to_owned()))?;
-        let repo = mixtape_git::Repo::open(&located.root).map_err(|e| fail(e.to_string()))?;
-        if let Some(branch) = located.kind.required_branch() {
-            let actual = repo.current_branch().map_err(|e| fail(e.to_string()))?;
-            if actual.as_deref() != Some(branch) {
-                return Err(fail(format!(
-                    "{} is on {}, not {branch}. Edits commit to {branch}; switch branch first.",
-                    located.root.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    actual.unwrap_or_else(|| "no branch".to_owned())
-                )));
-            }
+    let located = tokio::task::spawn_blocking(move || mixtape_fs::edit::locate(&sources, &target))
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let Some(located) = located else {
+        s.invalidate().await;
+        let msg = "That item no longer exists.".to_owned();
+        if wants_json(headers) {
+            return Ok(ChangeError::Refused(msg).into_response(headers));
         }
-        let rel = std::path::Path::new(&located.rel);
-        repo.ensure_clean(rel).map_err(|_| fail("This file has uncommitted changes made outside Mixtape. Commit or discard them first.".to_owned()))?;
-        let before = match mixtape_fs::edit::write_if_unchanged(&located, &base, &prepared) {
-            Ok(before) => before,
-            Err(EditError::Changed) => return Err(fail("The file changed since you opened it. Your text is below; copy what you need and reload.".to_owned())),
-            Err(e) => return Err(fail(e.to_string())),
-        };
-        // The branch was checked just above, under the save lock; no need to ask git twice.
-        let sha = match repo.commit_file(rel, &format!("Edit {label} in Mixtape"), None) {
-            Ok(sha) => sha,
-            Err(mixtape_git::GitError::NothingToCommit) => return Ok(Saved::Unchanged),
-            Err(e) => {
-                // Put the old text back so the file matches git again.
-                let restored = mixtape_fs::edit::write_raw(&located, &before).map_err(|e| e.to_string());
-                return Err(fail(commit_failed(&e.to_string(), restored, &located.shown)));
-            }
-        };
-        let pushed = located.kind.may_push(push_setting).then(|| {
-            repo.push().map_err(|e| tracing::warn!("push after save failed: {e}")).is_ok()
-        });
-        Ok(Saved::Committed { sha, pushed, kind: located.kind.clone() })
-    })
-    .await
-    .map_err(|_| AppError::Internal)?;
-    // Whatever happened, the next page should read the store as it now is.
-    s.invalidate().await;
-    finish_save(s, headers, &item, &form, push_setting_send, outcome).await
-}
-
-async fn finish_save(
-    s: &AppState,
-    headers: &HeaderMap,
-    item: &Item,
-    form: &EditForm,
-    push_setting_send: bool,
-    outcome: Result<Saved, Box<(String, Option<Located>)>>,
-) -> Result<Response, AppError> {
-    let json = wants_json(headers);
-    let done = |next: String, send: bool, auto_sent: bool, update: Option<u64>| {
-        if json {
-            Json(SavedJson {
-                next,
-                send,
-                sent: auto_sent,
-                update,
-            })
-            .into_response()
-        } else {
-            Redirect::to(&next).into_response()
-        }
+        return Err(AppError::Bad(msg));
     };
-    match outcome {
-        Ok(Saved::Committed { sha, pushed, kind }) => {
-            let push = match (pushed, &kind) {
-                (Some(true), _) => "pushed",
-                (Some(false), _) => "pushfailed",
-                (None, RepoKind::PublicSkills) => "public",
-                (None, _) => "committed",
-            };
-            let mut next = format!("{}?saved={}&{push}=1", item.view, &sha[..sha.len().min(10)]);
-            let want_send = kind == RepoKind::Knowledge && push_setting_send;
-            if !want_send {
-                return Ok(done(next, false, false, None));
-            }
-            let (needs_tap, sent, update) = crate::change::send_after_save(s, false).await;
-            if sent {
-                next.push_str("&sent=1");
-            }
-            Ok(done(next, needs_tap, sent, update))
+    let refused = async |msg: String| {
+        // The page script shows the reason in place, with the text still in the editor;
+        // answering it with a page would make it post the form again.
+        if wants_json(headers) {
+            return Ok(ChangeError::Refused(msg).into_response(headers));
         }
-        Ok(Saved::Unchanged) => Ok(done(
-            format!("{}?unchanged=1", item.view),
-            false,
-            false,
-            None,
-        )),
-        Err(failed) => match *failed {
-            // The page script shows the reason in place, with the text still in the editor;
-            // answering it with a page would make it post the form again.
-            (msg, _) if json => Ok(crate::change::ChangeError::Refused(msg).into_response(headers)),
-            (msg, Some(located)) => {
-                render_edit(s, headers, item, &located, &form.text, &form.base, msg).await
-            }
-            (msg, None) => Err(AppError::Bad(msg)),
-        },
+        render_edit(s, headers, &item, &located, &form.text, &form.base, msg).await
+    };
+    let prepared = match mixtape_core::catalog::edit::prepare(&form.text, located.markdown) {
+        Ok(p) => p,
+        Err(e) => return refused(e.to_string()).await,
+    };
+    let repos = vec![RepoChange {
+        kind: located.kind.clone(),
+        root: located.root.clone(),
+        paths: vec![PathBuf::from(&located.rel)],
+        message: format!("Edit {} in Mixtape", item.label),
+    }];
+    let (file, base) = (located.clone(), form.base.clone());
+    let apply: Apply = Box::new(move || {
+        match mixtape_fs::edit::write_if_unchanged(&file, &base, &prepared) {
+            Ok(()) => Ok(()),
+            Err(EditError::Changed) => Err(
+                "The file changed since you opened it. Your text is below; copy what you need and reload."
+                    .to_owned(),
+            ),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    match crate::change::commit_change(s, headers, &form.csrf, repos, apply).await {
+        // A full page that follows a save shows the update stored, so it waits for
+        // background sync's round before answering.
+        Ok(outcome) => Ok(crate::change::respond_settled(s, headers, &outcome, &item.view).await),
+        Err(ChangeError::Refused(msg)) => refused(msg).await,
+        Err(e) => Ok(e.into_response(headers)),
     }
 }
 
@@ -1604,6 +1469,8 @@ pub fn hours_minutes(minutes: u64) -> String {
     }
 }
 
+crate::change::csrf_field!(SettingsForm, LifetimeForm, TokenForm, RemoveKeyForm);
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1628,21 +1495,6 @@ mod tests {
 
     const ORIGIN: &str = "https://hub.test";
     const LOGIN: &str = "owner@github";
-
-    #[test]
-    fn a_failed_commit_says_whether_the_old_text_is_back() {
-        let back = super::commit_failed("lock held", Ok(()), "~/k/AGENTS.md");
-        assert!(back.ends_with("Nothing changed."), "{back}");
-        let stuck = super::commit_failed("lock held", Err("disk full".into()), "~/k/AGENTS.md");
-        assert!(
-            stuck.contains("couldn't put the old text back (disk full)")
-                && stuck.contains("~/k/AGENTS.md now holds your new text")
-                && !stuck.contains("Nothing changed"),
-            "{stuck}"
-        );
-        let who = super::commit_failed("Please tell me who you are", Ok(()), "x");
-        assert!(who.contains("no git name and email"), "{who}");
-    }
 
     #[test]
     fn days_are_civil_dates() {
@@ -1859,6 +1711,56 @@ mod tests {
         }
     }
 
+    /// Routes whose handler takes `change::Owner`: a wrong token, another origin or no
+    /// session is refused before the handler runs, and nothing is committed or changed.
+    #[tokio::test]
+    async fn every_owner_route_refuses_before_its_handler_runs() {
+        let hub = hub();
+        let head = || git(&hub.knowledge, &["rev-parse", "HEAD"]);
+        let before = head();
+        let files = |hub: &Hub| {
+            [
+                "settings.json",
+                "tokens.json",
+                "sessions.json",
+                "delegation.json",
+            ]
+            .map(|f| fs::read(hub.state.join(f)).ok())
+        };
+        let state_before = files(&hub);
+        for path in [
+            "/settings",
+            "/settings/sync-lifetime",
+            "/settings/tokens",
+            "/settings/signout-everywhere",
+            "/auth/signout",
+            "/send/review",
+            "/machines/pair",
+            "/machines/forget",
+            "/skills/new",
+            "/skills/bulk",
+            "/skills/tidy",
+            "/memory/bulk",
+            "/import/skill",
+            "/delegation/start",
+            "/delegation/revoke",
+        ] {
+            for (csrf, origin, signed_in) in [
+                ("wrong", ORIGIN, true),
+                (hub.csrf.as_str(), "https://evil.test", true),
+                (hub.csrf.as_str(), ORIGIN, false),
+            ] {
+                let req = post(&hub, path, &[("csrf", csrf)], origin, signed_in);
+                let (status, ..) = send(&hub, req).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path} {origin} {signed_in}");
+            }
+        }
+        assert_eq!(head(), before);
+        assert_eq!(files(&hub), state_before, "no state file changed");
+        let (status, ..) = send(&hub, get(&hub, "/settings", true)).await;
+        assert_eq!(status, StatusCode::OK, "the session is still live");
+    }
+
     #[tokio::test]
     async fn editing_needs_a_session() {
         let hub = hub();
@@ -1982,7 +1884,7 @@ mod tests {
         let sha = git(&hub.knowledge, &["rev-parse", "--short=10", "HEAD"]);
         assert_eq!(
             saved["next"].as_str().unwrap(),
-            format!("/memory/fact?saved={}&committed=1", sha.trim())
+            format!("/memory/fact?saved={}", sha.trim())
         );
         assert_eq!(saved["send"], true);
         let (_, _, view) = send(

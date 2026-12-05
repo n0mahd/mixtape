@@ -29,16 +29,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use mixtape_fs::read_cache::{ReadCache, StatKey};
+
 /// How often a copy is checked in full whatever its stamp says.
 pub const FULL_EVERY: Duration = Duration::from_mins(10);
-
-/// An entry changed this recently (seconds) could still change within the same tick of the
-/// file system's clock without its stamp moving, so a stamp holding one isn't kept.
-const SETTLED: i64 = 2;
 
 /// At most this many entries are stamped in one copy or folder; past it nothing is kept.
 const MAX_STAMPED: usize = 50_000;
@@ -48,8 +45,12 @@ const MAX_STAMPED: usize = 50_000;
 pub struct Warm {
     enabled: bool,
     full_every: Duration,
-    /// Seconds an entry must be older than for a stamp holding it to be kept.
-    settle: i64,
+    /// Keep stamps however new their entries are (tests only). Otherwise a stamp is kept
+    /// only when every entry had settled ([`StatKey::settled_at`]: changed at least
+    /// `RACY_WINDOW` before the stamp was taken), since an entry changed more recently
+    /// could still change within the same tick of the file system's clock without its
+    /// stamp moving.
+    trust_fresh: bool,
     /// Copies taken as checked without running git, all told.
     taken: u64,
     copies: BTreeMap<String, CopyMark>,
@@ -85,7 +86,6 @@ impl Warm {
         Self {
             enabled: true,
             full_every,
-            settle: SETTLED,
             ..Self::default()
         }
     }
@@ -94,7 +94,7 @@ impl Warm {
     /// seconds after every change; `mixtaped daemon` never does this.
     #[must_use]
     pub fn trusting_fresh_stamps(mut self) -> Self {
-        self.settle = -1;
+        self.trust_fresh = true;
         self
     }
 
@@ -108,11 +108,6 @@ impl Warm {
     #[must_use]
     pub fn enabled(&self) -> bool {
         self.enabled
-    }
-
-    /// Forgets every copy's stamp, so the next pass checks each in full.
-    pub fn forget_copies(&mut self) {
-        self.copies.clear();
     }
 
     /// How many copies are remembered as checked.
@@ -152,9 +147,13 @@ impl Warm {
         same
     }
 
-    /// The stamp of the copy at `dir` before a full check, when anything is remembered.
-    pub(crate) fn before_check(&self, dir: &Path) -> Option<CopyStamp> {
-        self.enabled.then(|| CopyStamp::of(dir).ok()).flatten()
+    /// The stamp of the copy at `dir` before a full check, when anything is remembered,
+    /// with the time taken just before it.
+    pub(crate) fn before_check(&self, dir: &Path) -> Option<(i128, CopyStamp)> {
+        let seen_ns = ReadCache::now();
+        self.enabled
+            .then(|| CopyStamp::of(dir).ok().map(|stamp| (seen_ns, stamp)))
+            .flatten()
     }
 
     /// After a full check of the copy `key` at `dir` brought it to `commit`: remembered
@@ -164,17 +163,17 @@ impl Warm {
         &mut self,
         key: &str,
         dir: &Path,
-        before: Option<CopyStamp>,
+        before: Option<(i128, CopyStamp)>,
         (digest, commit, tree): (&str, &str, &str),
     ) {
         self.copies.remove(key);
-        let Some(before) = before else {
+        let Some((seen_ns, before)) = before else {
             return;
         };
         let Ok(after) = CopyStamp::of(dir) else {
             return;
         };
-        if after != before || !after.keepable(unix_now(), self.settle) {
+        if after != before || !after.keepable(seen_ns, self.trust_fresh) {
             return;
         }
         if head_commit(dir).as_deref() != Some(commit)
@@ -209,6 +208,7 @@ impl Warm {
         if !self.enabled {
             return compute();
         }
+        let seen_ns = ReadCache::now();
         let Ok(stamp) = TreeStamp::of(dir) else {
             self.outside.remove(dir);
             return compute();
@@ -219,7 +219,7 @@ impl Warm {
             return digest.clone();
         }
         let digest = compute();
-        if stamp.settled(unix_now(), self.settle) {
+        if self.trust_fresh || stamp.settled_at(seen_ns) {
             self.outside
                 .insert(dir.to_path_buf(), (stamp, digest.clone()));
         } else {
@@ -240,40 +240,6 @@ impl Warm {
     }
 }
 
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
-/// One entry, as `lstat` sees it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Stat {
-    dev: u64,
-    ino: u64,
-    mode: u32,
-    size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-}
-
-impl Stat {
-    fn of(m: &fs::Metadata) -> Self {
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            mode: m.mode(),
-            size: m.size(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
-        }
-    }
-
-    fn newest(&self) -> i64 {
-        self.mtime.0.max(self.ctime.0)
-    }
-}
-
 /// Which `.git` folders a [`walk`] stamps without entering.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Git {
@@ -286,12 +252,12 @@ enum Git {
 }
 
 /// Every entry under a folder, by path inside it, links never followed.
-fn walk(root: &Path, git: Git) -> Result<Vec<(PathBuf, Stat)>, ()> {
+fn walk(root: &Path, git: Git) -> Result<Vec<(PathBuf, StatKey)>, ()> {
     let top = fs::symlink_metadata(root).map_err(|_| ())?;
     if !top.is_dir() {
         return Err(());
     }
-    let mut out = vec![(PathBuf::new(), Stat::of(&top))];
+    let mut out = vec![(PathBuf::new(), StatKey::of(&top))];
     let mut dirs = vec![PathBuf::new()];
     while let Some(rel) = dirs.pop() {
         let mut names: Vec<_> = fs::read_dir(root.join(&rel))
@@ -309,7 +275,7 @@ fn walk(root: &Path, git: Git) -> Result<Vec<(PathBuf, Stat)>, ()> {
                     Git::Any => true,
                 };
             let enter = m.is_dir() && !skipped;
-            out.push((entry.clone(), Stat::of(&m)));
+            out.push((entry.clone(), StatKey::of(&m)));
             if out.len() > MAX_STAMPED {
                 return Err(());
             }
@@ -325,8 +291,8 @@ fn walk(root: &Path, git: Git) -> Result<Vec<(PathBuf, Stat)>, ()> {
 /// `.git` that say what is checked out and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CopyStamp {
-    tree: Vec<(PathBuf, Stat)>,
-    git: Vec<(PathBuf, Stat)>,
+    tree: Vec<(PathBuf, StatKey)>,
+    git: Vec<(PathBuf, StatKey)>,
 }
 
 impl CopyStamp {
@@ -343,7 +309,7 @@ impl CopyStamp {
         // checked out, and there can be many, so they aren't entered.
         let mut git = vec![(
             PathBuf::new(),
-            Stat::of(&fs::symlink_metadata(&git_dir).map_err(|_| ())?),
+            StatKey::of(&fs::symlink_metadata(&git_dir).map_err(|_| ())?),
         )];
         let mut names: Vec<_> = fs::read_dir(&git_dir)
             .map_err(|_| ())?
@@ -358,7 +324,7 @@ impl CopyStamp {
                     git.push((PathBuf::from(&name).join(rel), stat));
                 }
             } else {
-                git.push((PathBuf::from(&name), Stat::of(&m)));
+                git.push((PathBuf::from(&name), StatKey::of(&m)));
             }
         }
         Ok(Self { tree, git })
@@ -367,15 +333,16 @@ impl CopyStamp {
     /// Worth keeping: no file or folder in the working tree can be written (links aside,
     /// whose own mode means nothing, and `.git`, which checkouts leave writable), and
     /// nothing anywhere is too new to trust.
-    fn keepable(&self, now: i64, settle: i64) -> bool {
+    fn keepable(&self, seen_ns: i128, trust_fresh: bool) -> bool {
         let read_only = self.tree.iter().all(|(rel, s)| {
             rel == Path::new(".git") || s.mode & 0o170_000 == 0o120_000 || s.mode & 0o222 == 0
         });
-        let settled = self
-            .tree
-            .iter()
-            .chain(&self.git)
-            .all(|(_, s)| s.newest() < now - settle);
+        let settled = trust_fresh
+            || self
+                .tree
+                .iter()
+                .chain(&self.git)
+                .all(|(_, s)| s.settled_at(seen_ns));
         read_only && settled
     }
 }
@@ -386,7 +353,7 @@ impl CopyStamp {
 pub(crate) struct TreeStamp {
     /// Where the folder really is: another link target is another folder.
     root: PathBuf,
-    entries: Vec<(PathBuf, Stat)>,
+    entries: Vec<(PathBuf, StatKey)>,
 }
 
 impl TreeStamp {
@@ -398,8 +365,8 @@ impl TreeStamp {
         Ok(Self { root, entries })
     }
 
-    fn settled(&self, now: i64, settle: i64) -> bool {
-        self.entries.iter().all(|(_, s)| s.newest() < now - settle)
+    fn settled_at(&self, seen_ns: i128) -> bool {
+        self.entries.iter().all(|(_, s)| s.settled_at(seen_ns))
     }
 }
 
@@ -554,16 +521,19 @@ mod tests {
         fs::write(dir.join("f"), "a").unwrap();
         fs::write(dir.join(".git/HEAD"), "x").unwrap();
         let stamp = CopyStamp::of(&dir).unwrap();
-        let later = unix_now() + 10;
-        assert!(!stamp.keepable(later, SETTLED), "a writable file");
+        let later = ReadCache::now() + 10_000_000_000;
+        assert!(!stamp.keepable(later, false), "a writable file");
         fs::set_permissions(dir.join("f"), fs::Permissions::from_mode(0o444)).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
         let stamp = CopyStamp::of(&dir).unwrap();
-        assert!(stamp.keepable(later, SETTLED));
+        assert!(stamp.keepable(later, false));
         assert!(
-            !stamp.keepable(unix_now(), SETTLED),
+            !stamp.keepable(ReadCache::now(), false),
             "just changed: not settled"
         );
+        // Changed 1.9 s before the stamp was taken: still inside the racy window.
+        let racy = ReadCache::now() + 1_900_000_000;
+        assert!(!stamp.keepable(racy, false));
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 

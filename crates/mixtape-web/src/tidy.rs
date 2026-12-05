@@ -23,6 +23,7 @@ use mixtape_core::kernel::{HarnessKind, Scope};
 use mixtape_fs::library;
 use serde::Deserialize;
 
+use crate::change::Owner;
 use crate::import::{self, Plan, Write, plural};
 use crate::views::{Page, Snapshot};
 use crate::{AppError, AppState, change};
@@ -328,12 +329,11 @@ const STALE: &str =
 pub(crate) async fn run(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(fields): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(fields), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Response {
     let p = picked(fields);
-    if let Some(r) = import::rejected(&s, &headers, &p.csrf) {
-        return r;
-    }
     let snap = match import::fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),

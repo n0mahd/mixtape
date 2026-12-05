@@ -15,6 +15,33 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// Every event, in the order the editor offers them.
+    pub const ALL: [Self; 5] = [
+        Self::SessionStart,
+        Self::UserPrompt,
+        Self::PreToolUse,
+        Self::PostToolUse,
+        Self::Stop,
+    ];
+
+    /// `hook.toml`'s name for the event (`pre-tool-use`); [`str::parse`] reads it back.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::SessionStart => "session-start",
+            Self::UserPrompt => "user-prompt",
+            Self::PreToolUse => "pre-tool-use",
+            Self::PostToolUse => "post-tool-use",
+            Self::Stop => "stop",
+        }
+    }
+
+    /// Whether the event is about a tool, so a matcher means something.
+    #[must_use]
+    pub const fn takes_matcher(self) -> bool {
+        matches!(self, Self::PreToolUse | Self::PostToolUse)
+    }
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -24,6 +51,18 @@ impl HookEvent {
             Self::PostToolUse => "after a tool runs",
             Self::Stop => "agent stops",
         }
+    }
+}
+
+impl std::str::FromStr for HookEvent {
+    type Err = String;
+
+    /// An event from its id in `hook.toml`, exactly as [`HookEvent::id`] writes it.
+    fn from_str(id: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|e| e.id() == id).ok_or_else(|| {
+            let ids: Vec<&str> = Self::ALL.iter().map(|e| e.id()).collect();
+            format!("Unknown hook event {id:?}. Use one of: {}.", ids.join(", "))
+        })
     }
 }
 

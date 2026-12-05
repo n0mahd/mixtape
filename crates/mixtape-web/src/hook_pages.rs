@@ -15,10 +15,10 @@ use mixtape_core::catalog::HookEvent;
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_fs::hook_files::{self, Fields};
 
-use crate::change::{ChangeError, commit_change, respond};
+use crate::change::{ChangeError, Owner, commit_change, respond};
 use crate::edit::wants_json;
 use crate::hook_ops::{self, HookInput};
-use crate::mcp::{AgentChoice, agent, authorised, field};
+use crate::mcp::{AgentChoice, agent, field};
 use crate::views::Page;
 use crate::{AppError, AppState};
 
@@ -84,10 +84,10 @@ const fn event_label(e: HookEvent) -> &'static str {
 }
 
 fn events(checked: Option<HookEvent>) -> Vec<EventChoice> {
-    hook_files::EVENTS
+    HookEvent::ALL
         .into_iter()
         .map(|e| EventChoice {
-            id: mixtape_fs::outside::event_id(e),
+            id: e.id(),
             label: event_label(e),
             checked: Some(e) == checked,
         })
@@ -145,7 +145,7 @@ fn typed(form: &[(String, String)], new: bool, name: &str) -> HookForm {
         "all"
     };
     HookForm {
-        events: events(hook_files::event_from_id(field(form, "event"))),
+        events: events(field(form, "event").parse::<HookEvent>().ok()),
         description: field(form, "description").to_owned(),
         matcher: field(form, "matcher").to_owned(),
         run,
@@ -171,10 +171,11 @@ fn chosen(form: &[(String, String)]) -> Vec<HarnessKind> {
 /// The form as a [`HookInput`], or why it can't be one. A matcher typed for an event that
 /// has no tool is dropped: the field is hidden for those events.
 fn input_of(form: &[(String, String)], run: &str) -> Result<HookInput, String> {
-    let event = hook_files::event_from_id(field(form, "event"))
-        .ok_or_else(|| "Pick when the hook runs.".to_owned())?;
+    let event = field(form, "event")
+        .parse::<HookEvent>()
+        .map_err(|_| "Pick when the hook runs.".to_owned())?;
     let matcher = Some(field(form, "matcher").trim().to_owned())
-        .filter(|m| !m.is_empty() && hook_files::takes_matcher(event));
+        .filter(|m| !m.is_empty() && event.takes_matcher());
     let timeout = match field(form, "timeout").trim() {
         "" => None,
         t => Some(t.parse::<u32>().map_err(|_| {
@@ -336,11 +337,10 @@ async fn refuse(
 pub(crate) async fn create(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let raw_name = field(&form, "name").trim().to_owned();
     let f = typed(&form, true, &raw_name);
     let Ok(name) = Slug::new(&raw_name) else {
@@ -374,11 +374,10 @@ pub(crate) async fn save(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((scope, name)): Path<(String, String)>,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let name = global(&scope, &name)?;
     let knowledge = &s.sources.knowledge;
     let loaded = match hook_files::read(knowledge, &name) {

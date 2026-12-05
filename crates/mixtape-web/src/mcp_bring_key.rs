@@ -21,7 +21,7 @@ use mixtape_core::kernel::{HarnessKind, Scope};
 use mixtape_fs::bring_key::{self, Plan};
 use serde::Deserialize;
 
-use crate::change::{ChangeError, respond};
+use crate::change::{ChangeError, Owner, respond};
 use crate::mcp::{GATEWAY_AGENTS, change_file, current, field};
 use crate::views::Page;
 use crate::{AppError, AppState};
@@ -186,29 +186,12 @@ fn keep_copy(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
 /// Replaces the agent's file with `bytes`, keeping its permissions, only if it still holds
 /// `was`.
 fn rewrite(path: &std::path::Path, was: &[u8], bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
     let now = std::fs::read(path).map_err(|e| e.to_string())?;
     if now != was {
         return Err("it changed meanwhile".to_owned());
     }
-    let mode = std::fs::metadata(path)
-        .map_err(|e| e.to_string())?
-        .permissions();
-    let tmp = path.with_extension("mixtape-tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
-    f.write_all(bytes)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| e.to_string())?;
-    f.set_permissions(mode).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    // No mode given: the new file keeps the agent's file's own permissions.
+    mixtape_fs::atomic::write_atomic(path, bytes, None).map_err(|e| e.to_string())
 }
 
 /// `POST /mcp/bring-in/key`: moves the key in.
@@ -219,11 +202,10 @@ fn rewrite(path: &std::path::Path, was: &[u8], bytes: &[u8]) -> Result<(), Strin
 pub(crate) async fn confirm(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = crate::mcp::authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let refuse = |msg: &str| ChangeError::Refused(msg.to_owned()).into_response(&headers);
     let w = crate::edit::writer(&s)?;
     let Some(session) = w.auth.session_key(&headers) else {

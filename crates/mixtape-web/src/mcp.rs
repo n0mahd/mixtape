@@ -25,7 +25,7 @@ use mixtape_core::catalog::secret::{HIDDEN, mask_command, secret_env};
 use mixtape_core::kernel::{HarnessKind, Scope};
 use mixtape_fs::mcp::{OutsideServer, ServerInput};
 
-use crate::change::{ChangeError, RepoChange, respond};
+use crate::change::{ChangeError, Owner, RepoChange, respond};
 use crate::review::{escaped, quoted};
 use crate::views::Page;
 use crate::{AppError, AppState, ListQuery};
@@ -894,34 +894,13 @@ pub(crate) async fn remove_server_as(
     .await
 }
 
-/// The session and CSRF token are checked before anything in the form is read.
-pub(crate) fn authorised(
-    s: &AppState,
-    headers: &HeaderMap,
-    form: &[(String, String)],
-) -> Option<Response> {
-    let ok = s
-        .writer
-        .as_ref()
-        .is_some_and(|w| w.authorised(headers, field(form, "csrf")));
-    (!ok).then(|| {
-        let e = if s.writer.is_none() {
-            ChangeError::ReadOnly
-        } else {
-            ChangeError::Forbidden
-        };
-        e.into_response(headers)
-    })
-}
-
 pub(crate) async fn save(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let name = field(&form, "name").trim().to_owned();
     let old = field(&form, "old").trim().to_owned();
     let refuse = |msg: String| ChangeError::Refused(msg).into_response(&headers);
@@ -1001,11 +980,10 @@ pub(crate) fn home_relative(value: &str, home: &str) -> String {
 pub(crate) async fn bring_in(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    if let Some(no) = authorised(&s, &headers, &form) {
-        return Ok(no);
-    }
     let refuse = |msg: &str| ChangeError::Refused(msg.to_owned()).into_response(&headers);
     let (agent_id, file, name) = (
         field(&form, "agent"),

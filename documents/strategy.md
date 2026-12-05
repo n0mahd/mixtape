@@ -100,6 +100,14 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   bubblewrap, `crates/mixtape-hub/tests/service_unit.rs`.
 - Project skills belong to their project repo; Mixtape commits edits there (to `main`).
   Enforced by tests in `crates/mixtape-web`.
+- Every front end refuses the same hooks: the hub's editor, the CLI and the built-in MCP
+  server check a hook through `hook_ops::checked` (`hook_files::manifest_text`,
+  `check_script`, the secret check). Enforced by the `core_mcp::write` tests in
+  `crates/mixtape-web/src/core_mcp/write.rs`.
+- Every state-changing route checks the passkey session and CSRF token (or, on
+  `/api/admin/*`, a CLI token) before its handler runs, through the `change::Owner` and
+  `admin_api` `Cli` extractors; the passkey ceremonies and the editor's save check by
+  hand first. Convention for new routes; the extractor makes it the easy path.
 - The `Tailscale-User-Login` header counts only on connections from tailscaled's user id.
   Enforced by `crates/mixtape-web/tests/peer.rs` and `e2e/journeys/security/socket.spec.mjs`.
 - A red line on a Machines card is a fault to fix on that machine, nothing else: notes to
@@ -182,11 +190,14 @@ skills work about to land):
    instructions, hooks, MCP servers, proposals, updates); the rest still take HTTP types.
 2. Eleven source files are over 800 lines; `mixtape-web`'s `views.rs`, `edit.rs` and
    `distribute.rs` are over 1,500 each and hold four or more jobs apiece.
-3. Two commit pipelines (`edit.rs` and `change.rs`) each lock, check the branch, commit
-   and restore on failure. One should remain.
-4. One concept, several homes: eight temp-file-and-rename writers, and the
-   session check (and, for sensitive actions, the grant check of decision 0038) that
-   handlers call by hand instead of through an extractor.
+3. Retired (decision "Unified hook validation, data-driven MCP schema, single commit
+   pipeline, and auth extractors"): the editor's save goes through `mixtape_fs::change`
+   like every other change. Left: `mixtape-keystore` and `mixtape-signer` keep their own
+   temp-file-and-rename writers (they don't depend on `mixtape-fs`), and the grant check
+   of decision 0038 is still called by hand after the session extractor.
+4. Retired (same decision): handlers take `change::Owner` (passkey session and CSRF) or
+   `admin_api`'s `Cli` (CLI token) as extractors; the passkey ceremonies in `edit.rs`
+   and the editor's save, whose refusal keeps the owner's text, still check by hand.
 5. `mixtape-hub`'s tests cover where its state folder is, the keystore commands and its
    systemd unit; configuration, the socket and first run have none, and the passkey
    ceremonies are tested only through the hub's pages.

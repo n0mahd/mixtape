@@ -2040,15 +2040,6 @@ impl Repo {
         }
     }
 
-    /// The commits a push would carry that change `rel`: those HEAD has that its upstream
-    /// doesn't, or every commit when the branch tracks nothing. Newest first.
-    ///
-    /// # Errors
-    /// No commits yet, or git fails.
-    pub fn unpushed_touching(&self, rel: &str) -> Result<Vec<String>, GitError> {
-        self.unpushed_touching_rev("HEAD", rel)
-    }
-
     /// The commits pushing `commit` would carry that change `rel`: those `commit` has that
     /// the current branch's upstream doesn't, or every commit in `commit`'s history when the
     /// branch tracks nothing. Newest first.

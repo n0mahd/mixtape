@@ -23,7 +23,7 @@ use mixtape_harness::switches::can_switch_off;
 use mixtape_harness::{Layout, layouts};
 use serde::Deserialize;
 
-use crate::change::{self, Actor, ChangeError, Outcome};
+use crate::change::{self, Actor, ChangeError, Outcome, Owner};
 use crate::edit::wants_json;
 use crate::views::{self, Page, Snapshot, join_names, short};
 use crate::{AppError, AppState, skill_ops};
@@ -794,11 +794,8 @@ pub(crate) async fn post_agents(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((home, name)): Path<(String, String)>,
-    Form(f): Form<AgentsForm>,
+    Owner { body: Form(f), .. }: Owner<Form<AgentsForm>>,
 ) -> Response {
-    if let Err(e) = change::authorise(&s, &headers, &f.csrf) {
-        return e.into_response(&headers);
-    }
     agents(&s, &headers, &home, &name, f)
         .await
         .unwrap_or_else(|e| change::form_error(&headers, e))
@@ -935,15 +932,10 @@ pub(crate) async fn post_use(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((home, name)): Path<(String, String)>,
-    Form(fields): Form<Vec<(String, String)>>,
+    Owner {
+        body: Form(fields), ..
+    }: Owner<Form<Vec<(String, String)>>>,
 ) -> Response {
-    let csrf = fields
-        .iter()
-        .find(|(k, _)| k == "csrf")
-        .map_or("", |(_, v)| v.as_str());
-    if let Err(e) = change::authorise(&s, &headers, csrf) {
-        return e.into_response(&headers);
-    }
     use_in(&s, &headers, &home, &name, &fields)
         .await
         .unwrap_or_else(|e| change::form_error(&headers, e))
@@ -1009,6 +1001,8 @@ async fn use_in(
     let next = next_href(back, &to_home, &skill.name, &to_scope, &used, true);
     finish(s, headers, result, &next, back_to).await
 }
+
+change::csrf_field!(AgentsForm);
 
 #[cfg(test)]
 mod tests {

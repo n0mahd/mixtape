@@ -25,8 +25,9 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use mixtape_core::catalog::edit::RepoKind;
@@ -97,21 +98,41 @@ pub(crate) fn routes() -> Router<AppState> {
 
 // ---------------------------------------------------------------- access and answers
 
-/// The hub's writer and the CLI token's proof, or the refusal: `403` on a read-only hub,
-/// `401` without an active CLI token.
-fn cli(s: &AppState, headers: &HeaderMap) -> Result<(Arc<Writer>, CliAuth), Refused> {
-    let Some(w) = s.writer.as_ref() else {
-        return Err(Box::new(error(
-            StatusCode::FORBIDDEN,
-            "This hub is read-only, so it has no CLI tokens and changes nothing.",
-        )));
-    };
-    match w.tokens.check(headers) {
-        Some(auth) => Ok((Arc::clone(w), auth)),
-        None => Err(Box::new(error(
-            StatusCode::UNAUTHORIZED,
-            "Invalid or missing CLI token. Create one in Settings → CLI tokens, then run `mixtaped login <hub-url>`.",
-        ))),
+/// The CLI's checked token and the hub's writer. A handler on `/api/admin/*` takes one,
+/// so it can't run, read the store or check its body without an active CLI token.
+struct Cli {
+    w: Arc<Writer>,
+    auth: CliAuth,
+}
+
+impl FromRequestParts<AppState> for Cli {
+    type Rejection = Response;
+
+    /// Refused: `403` on a read-only hub, `401` without an active CLI token.
+    fn from_request_parts(
+        parts: &mut Parts,
+        s: &AppState,
+    ) -> impl Future<Output = Result<Self, Response>> + Send {
+        let checked = match s.writer.as_ref() {
+            None => Err(error(
+                StatusCode::FORBIDDEN,
+                "This hub is read-only, so it has no CLI tokens and changes nothing.",
+            )),
+            Some(w) => w
+                .tokens
+                .check(&parts.headers)
+                .map(|auth| Self {
+                    w: Arc::clone(w),
+                    auth,
+                })
+                .ok_or_else(|| {
+                    error(
+                        StatusCode::UNAUTHORIZED,
+                        "Invalid or missing CLI token. Create one in Settings → CLI tokens, then run `mixtaped login <hub-url>`.",
+                    )
+                }),
+        };
+        std::future::ready(checked)
     }
 }
 
@@ -270,26 +291,16 @@ struct ScopeQuery {
     file: Option<String>,
 }
 
-async fn skills_list(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<ScopeQuery>,
-) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn skills_list(State(s): State<AppState>, _: Cli, Query(q): Query<ScopeQuery>) -> Response {
     read_answer(read::list_skills(&s, json!({ "scope": q.scope })).await)
 }
 
 async fn skill_get(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    _: Cli,
     Path((home, name)): Path<(String, String)>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
     let mut args = json!({ "name": name, "scope": home });
     if let Some(f) = q.file {
         args["file"] = json!(f);
@@ -306,14 +317,10 @@ struct SkillBody {
 
 async fn skill_put(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path((home, name)): Path<(String, String)>,
     Json(body): Json<SkillBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let args = json!({ "name": name, "scope": home, "content": body.content, "files": body.files });
     let result = write::upsert_skill(&s, Actor::Cli(&auth), args).await;
     written(&s, &w, result).await
@@ -321,13 +328,9 @@ async fn skill_put(
 
 async fn skill_delete(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path((home, name)): Path<(String, String)>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let result = write::delete_skill(
         &s,
         Actor::Cli(&auth),
@@ -370,14 +373,10 @@ async fn known_skill(s: &AppState, home: &SkillHome, name: &Slug) -> Result<(), 
 
 async fn skill_agents(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path((home, name)): Path<(String, String)>,
     Json(body): Json<AgentsBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let (home, name) = match (parse_home(&s, &home), slug(&name, "skill")) {
         (Ok(h), Ok(n)) => (h, n),
         (Err(r), _) | (_, Err(r)) => return *r,
@@ -412,14 +411,10 @@ struct ScopeBody {
 
 async fn skill_scope(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path((home, name)): Path<(String, String)>,
     Json(body): Json<ScopeBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let (home, name) = match (parse_home(&s, &home), slug(&name, "skill")) {
         (Ok(h), Ok(n)) => (h, n),
         (Err(r), _) | (_, Err(r)) => return *r,
@@ -481,13 +476,9 @@ struct GithubBody {
 
 async fn skills_github(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Json(body): Json<GithubBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let result = updates::discover::install_named(
         &s,
         Actor::Cli(&auth),
@@ -512,13 +503,9 @@ struct ImportBody {
 
 async fn skills_import(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Json(body): Json<ImportBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Ok(snap) = import::fresh(&s).await else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -580,10 +567,7 @@ fn batch_json(preview: &updates::batch::BatchPreview) -> Value {
     })
 }
 
-async fn updates_check(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn updates_check(State(s): State<AppState>, _: Cli) -> Response {
     if updates::run_check(&s).await.is_err() {
         return error(
             StatusCode::BAD_GATEWAY,
@@ -608,13 +592,9 @@ struct ApplyBody {
 
 async fn updates_apply(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Json(body): Json<ApplyBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Ok(preview) = updates::batch::build_batch_preview(&s).await else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -662,22 +642,16 @@ async fn updates_apply(
 
 // ---------------------------------------------------------------- instructions
 
-async fn instructions_list(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn instructions_list(State(s): State<AppState>, _: Cli) -> Response {
     read_answer(read::list_instructions(&s, json!({})).await)
 }
 
 async fn instruction_get(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    _: Cli,
     Path(scope): Path<String>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
     let mut args = json!({ "scope": scope });
     if let Some(f) = q.file {
         args["file"] = json!(f);
@@ -694,14 +668,10 @@ struct InstructionBody {
 
 async fn instruction_put(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path(scope): Path<String>,
     Json(body): Json<InstructionBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let args = json!({ "scope": scope, "file": body.file, "content": body.content });
     let result = write::upsert_instruction(&s, Actor::Cli(&auth), args).await;
     written(&s, &w, result).await
@@ -715,13 +685,9 @@ struct ClaudeModeBody {
 
 async fn claude_mode(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Json(body): Json<ClaudeModeBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Some(choice) = ClaudeAgentsMd::from_id(body.value.trim()) else {
         return error(StatusCode::BAD_REQUEST, "Unknown choice.");
     };
@@ -737,21 +703,11 @@ async fn claude_mode(
 
 // ---------------------------------------------------------------- memory
 
-async fn memory_list(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn memory_list(State(s): State<AppState>, _: Cli) -> Response {
     read_answer(read::list_memory(&s, json!({})).await)
 }
 
-async fn memory_get(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn memory_get(State(s): State<AppState>, _: Cli, Path(name): Path<String>) -> Response {
     read_answer(read::read_memory(&s, json!({ "name": name })).await)
 }
 
@@ -762,14 +718,10 @@ struct ContentBody {
 
 async fn memory_put(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path(name): Path<String>,
     Json(body): Json<ContentBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let result = write::upsert_memory(
         &s,
         Actor::Cli(&auth),
@@ -781,13 +733,9 @@ async fn memory_put(
 
 async fn memory_delete(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path(name): Path<String>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Ok(snap) = import::fresh(&s).await else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -825,13 +773,9 @@ async fn memory_delete(
 
 async fn memory_import(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Json(body): Json<ImportBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Ok(snap) = import::fresh(&s).await else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -848,34 +792,24 @@ async fn memory_import(
 
 // ---------------------------------------------------------------- hooks
 
-async fn hooks_list(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn hooks_list(State(s): State<AppState>, _: Cli) -> Response {
     read_answer(read::list_hooks(&s, json!({})).await)
 }
 
 async fn hook_get(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    _: Cli,
     Path((scope, name)): Path<(String, String)>,
 ) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
     read_answer(read::read_hook(&s, json!({ "name": name, "scope": scope })).await)
 }
 
 async fn hook_put(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path((scope, name)): Path<(String, String)>,
     Json(mut body): Json<Value>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     if scope != "global" {
         return error(
             StatusCode::BAD_REQUEST,
@@ -892,13 +826,9 @@ async fn hook_put(
 
 async fn hook_delete(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path((scope, name)): Path<(String, String)>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Ok(snap) = import::fresh(&s).await else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -913,13 +843,9 @@ async fn hook_delete(
 
 async fn hooks_import(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Json(body): Json<ImportBody>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Ok(snap) = import::fresh(&s).await else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -935,10 +861,7 @@ async fn hooks_import(
 
 // ---------------------------------------------------------------- MCP servers and keys
 
-async fn mcp_list(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn mcp_list(State(s): State<AppState>, _: Cli) -> Response {
     read_answer(read::list_mcp_servers(&s).await)
 }
 
@@ -976,15 +899,11 @@ fn agents_set(list: &[String]) -> Result<BTreeSet<HarnessKind>, String> {
 
 async fn mcp_put(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path(name): Path<String>,
     Json(body): Json<ServerBody>,
 ) -> Response {
     use mixtape_core::catalog::mcp::HarnessFilter;
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let harnesses = match (agents_set(&body.only), agents_set(&body.except)) {
         (Err(m), _) | (_, Err(m)) => return error(StatusCode::BAD_REQUEST, &m),
         (Ok(only), Ok(except)) => match (only.is_empty(), except.is_empty()) {
@@ -1020,13 +939,9 @@ async fn mcp_put(
 
 async fn mcp_delete(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path(name): Path<String>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let result = crate::mcp::remove_server_as(&s, Actor::Cli(&auth), &name).await;
     changed(
         &s,
@@ -1038,10 +953,7 @@ async fn mcp_delete(
 }
 
 /// The keystore's key names (never a value).
-async fn secrets_list(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn secrets_list(State(s): State<AppState>, _: Cli) -> Response {
     let Some(gw) = &s.gateway else {
         return error(StatusCode::NOT_FOUND, "The MCP gateway is off on this hub.");
     };
@@ -1062,15 +974,11 @@ struct SecretBody {
 
 async fn secret_put(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { auth, .. }: Cli,
     Path(name): Path<String>,
     Json(body): Json<SecretBody>,
 ) -> Response {
     let value = Secret::new(body.value);
-    let (_, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Some(gw) = &s.gateway else {
         return error(StatusCode::NOT_FOUND, "The MCP gateway is off on this hub.");
     };
@@ -1113,13 +1021,9 @@ async fn secret_put(
 
 async fn secret_delete(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { auth, .. }: Cli,
     Path(name): Path<String>,
 ) -> Response {
-    let (_, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let Some(gw) = &s.gateway else {
         return error(StatusCode::NOT_FOUND, "The MCP gateway is off on this hub.");
     };
@@ -1142,35 +1046,21 @@ async fn secret_delete(
 
 // ---------------------------------------------------------------- proposals
 
-async fn proposals_list(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn proposals_list(State(s): State<AppState>, _: Cli) -> Response {
     let list = proposal_review::listed(&s);
     Json(json!({ "count": list.len(), "proposals": list })).into_response()
 }
 
 async fn proposal_approve(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Path(id): Path<String>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let result = proposal_review::approve_as(&s, Actor::Cli(&auth), &id).await;
     changed(&s, &w, result, Vec::new()).await
 }
 
-async fn proposal_decline(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(r) = cli(&s, &headers) {
-        return *r;
-    }
+async fn proposal_decline(State(s): State<AppState>, _: Cli, Path(id): Path<String>) -> Response {
     match proposal_review::decline_checked(&s, &id) {
         Ok(()) => Json(json!({ "id": id, "declined": true })).into_response(),
         Err(e) => change_error(e),
@@ -1202,11 +1092,7 @@ fn settings_json(s: &AppState, w: &Writer) -> SettingsJson {
     }
 }
 
-async fn settings_get(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let (w, _) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
+async fn settings_get(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
     Json(settings_json(&s, &w)).into_response()
 }
 
@@ -1225,13 +1111,9 @@ struct SettingsPatch {
 
 async fn settings_patch(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    Cli { w, auth }: Cli,
     Json(p): Json<SettingsPatch>,
 ) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
     let ttl = match p.delegation_ttl.as_deref().map(str::trim) {
         None => None,
         Some(key) => match DelegationLifetime::from_key(key) {
@@ -1280,11 +1162,7 @@ async fn settings_patch(
     Json(settings_json(&s, &w)).into_response()
 }
 
-async fn sync_status(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let (w, _) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
+async fn sync_status(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
     let status = s.delegation_status();
     let waiting = crate::distribute::waiting(&s).await.and_then(|w| w.text());
     Json(json!({
@@ -1299,11 +1177,7 @@ async fn sync_status(State(s): State<AppState>, headers: HeaderMap) -> Response 
     .into_response()
 }
 
-async fn sync_lock(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let (w, auth) = match cli(&s, &headers) {
-        Ok(x) => x,
-        Err(r) => return *r,
-    };
+async fn sync_lock(Cli { w, auth }: Cli) -> Response {
     if let Err(e) = w.delegation.revoke() {
         tracing::error!("{e}");
         return error(
