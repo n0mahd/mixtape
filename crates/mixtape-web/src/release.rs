@@ -44,15 +44,75 @@ pub fn build(
     owner_keys: Vec<OwnerKey>,
     now: u64,
 ) -> Result<(Manifest, Vec<Skipped>), String> {
-    let mut repos: Vec<(SourceId, PathBuf)> =
-        vec![(SourceId::Knowledge, sources.knowledge.clone())];
-    if let Some(p) = &sources.public_skills {
-        repos.push((SourceId::PublicSkills, p.clone()));
+    let open = |root: &Path| mixtape_git::Repo::open(root).map_err(|e| e.to_string());
+    let read = read_sources(sources, &open);
+    build_from(&read, sources, &open, number, hub, owner_keys, now)
+}
+
+/// A source repo machines use, opened once and read once ([`mixtape_git::Repo::remote_info`]):
+/// what an update pins and pushes, and what checking it reads, all come from here.
+#[derive(Clone, Debug)]
+pub struct SourceRepo {
+    pub id: SourceId,
+    pub repo: Result<mixtape_git::Repo, String>,
+    pub info: Result<mixtape_git::RemoteInfo, String>,
+}
+
+impl SourceRepo {
+    /// The repo and what was read, when both worked.
+    #[must_use]
+    pub fn read(&self) -> Option<(&mixtape_git::Repo, &mixtape_git::RemoteInfo)> {
+        Some((self.repo.as_ref().ok()?, self.info.as_ref().ok()?))
     }
+}
+
+/// Opens Knowledge and public skills with `open` (each with an object session for the
+/// checks that follow) and reads where each branch and its remote are.
+pub fn read_sources(
+    sources: &Sources,
+    open: &dyn Fn(&Path) -> Result<mixtape_git::Repo, String>,
+) -> Vec<SourceRepo> {
+    let mut roots: Vec<(SourceId, &Path)> = vec![(SourceId::Knowledge, &sources.knowledge)];
+    if let Some(p) = &sources.public_skills {
+        roots.push((SourceId::PublicSkills, p));
+    }
+    roots
+        .into_iter()
+        .map(|(id, root)| {
+            let repo = open(root).map(|r| r.with_objects());
+            let info = repo
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|r| r.remote_info().map_err(|e| e.to_string()));
+            SourceRepo { id, repo, info }
+        })
+        .collect()
+}
+
+/// [`build`] from repos already read ([`read_sources`]); project repos are opened with
+/// `open`.
+///
+/// # Errors
+/// As [`build`].
+pub fn build_from(
+    read: &[SourceRepo],
+    sources: &Sources,
+    open: &dyn Fn(&Path) -> Result<mixtape_git::Repo, String>,
+    number: u64,
+    hub: &str,
+    owner_keys: Vec<OwnerKey>,
+    now: u64,
+) -> Result<(Manifest, Vec<Skipped>), String> {
     let mut pinned = Vec::new();
     let mut skipped = Vec::new();
-    for (id, root) in repos {
-        match pin(&root, id == SourceId::Knowledge) {
+    for source in read {
+        let id = source.id.clone();
+        let pinning = source
+            .info
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|info| pin(info, id == SourceId::Knowledge));
+        match pinning {
             Ok((remote, commit, tree)) => {
                 let remote = match remote {
                     None => None,
@@ -78,7 +138,7 @@ pub fn build(
     }
     let mut projects: Vec<ProjectRef> = Vec::new();
     for p in &sources.projects {
-        match project_remote(&p.root) {
+        match project_remote(&p.root, open) {
             Ok(remote) => projects.push(ProjectRef {
                 name: p.name.clone(),
                 remote,
@@ -189,8 +249,11 @@ pub fn builds_to_send(
         .collect()
 }
 
-fn project_remote(root: &Path) -> Result<String, String> {
-    let repo = mixtape_git::Repo::open(root).map_err(|e| e.to_string())?;
+fn project_remote(
+    root: &Path,
+    open: &dyn Fn(&Path) -> Result<mixtape_git::Repo, String>,
+) -> Result<String, String> {
+    let repo = open(root)?;
     let remote = repo
         .remote_url()
         .map_err(|e| e.to_string())?
@@ -210,29 +273,30 @@ pub fn label(id: &SourceId) -> String {
     }
 }
 
+/// The remote (if any), commit and tree an update pins for a repo read as `info`.
 fn pin(
-    root: &Path,
+    info: &mixtape_git::RemoteInfo,
     include_unpushed: bool,
 ) -> Result<(Option<String>, CommitId, TreeHash), String> {
-    let repo = mixtape_git::Repo::open(root).map_err(|e| e.to_string())?;
-    let remote = repo.remote_url().map_err(|e| e.to_string())?;
+    let remote = info.url.clone();
     let (commit, tree) = if remote.is_some() {
         // Kept as the backup and the way memory comes back: pin upstream, or HEAD when
         // the hub will push it after the passkey tap.
-        let upstream = repo
-            .upstream_head()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                "isn't pushed to its remote yet, so machines can't fetch it".to_owned()
-            })?;
-        if include_unpushed && repo.unpushed().ok().flatten().unwrap_or(0) > 0 {
-            repo.head().map_err(|e| e.to_string())?
+        let upstream = info.upstream.clone().ok_or_else(|| {
+            "isn't pushed to its remote yet, so machines can't fetch it".to_owned()
+        })?;
+        if include_unpushed && info.ahead.unwrap_or(0) > 0 {
+            info.head
+                .clone()
+                .ok_or_else(|| "has no commits yet".to_owned())?
         } else {
             upstream
         }
     } else {
         // No remote: machines fetch from the hub only, so what's committed is what goes.
-        repo.head().map_err(|_| "has no commits yet".to_owned())?
+        info.head
+            .clone()
+            .ok_or_else(|| "has no commits yet".to_owned())?
     };
     Ok((
         remote,

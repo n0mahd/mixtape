@@ -12,6 +12,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+mod objects;
+pub use objects::{Object, ObjectSession};
+
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
 const RAW_DIFF: &[&str] = &[
     "--no-optional-locks",
@@ -143,7 +146,7 @@ const CLEARED_ENV: &[&str] = &[
 pub const MAX_PACK_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Bounds on a pinned tree served by the hub or unpacked by mixtaped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TreeLimits {
     /// Maximum number of entries (files and symlinks) in the tree.
     pub max_files: usize,
@@ -220,10 +223,46 @@ pub struct FilesAt {
     pub skipped: Vec<String>,
 }
 
+/// What [`Repo::remote_info`] read: where HEAD is, its upstream and the remote it pushes to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteInfo {
+    /// The current branch; None when HEAD is detached.
+    pub branch: Option<String>,
+    /// HEAD's commit and tree; None before the first commit.
+    pub head: Option<(String, String)>,
+    /// The upstream's commit and tree; None when the branch tracks nothing (or it's gone).
+    pub upstream: Option<(String, String)>,
+    /// Commits HEAD has that its upstream doesn't; None without an upstream.
+    pub ahead: Option<u32>,
+    /// `branch.<branch>.remote` and `branch.<branch>.merge`.
+    pub remote: Option<String>,
+    pub merge: Option<String>,
+    /// The URL of the remote the branch tracks, else `origin`'s ([`Repo::remote_url`]).
+    pub url: Option<String>,
+    /// Whether `core.sshCommand` is set (a push then leaves ssh's options alone).
+    ssh_command: bool,
+}
+
+/// One entry that differs between two trees ([`Repo::diff_tree`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeChange {
+    pub change: Change,
+    /// From the tree's top, with `/` separators.
+    pub path: String,
+    /// Mode and object id before and after; None where the entry doesn't exist.
+    pub old: Option<(String, String)>,
+    pub new: Option<(String, String)>,
+}
+
 /// A git working tree, addressed by its top-level directory.
+///
+/// A handle made with [`Repo::with_objects`] also carries one `git cat-file --batch`
+/// session and caches (a tree's listing, one range's log) shared by its clones, so a review
+/// that reads many objects starts git once rather than once per object.
 #[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
+    objects: Option<std::sync::Arc<objects::Objects>>,
 }
 
 impl Repo {
@@ -235,7 +274,10 @@ impl Repo {
         let root = root
             .canonicalize()
             .map_err(|_| GitError::NotARepo(root.to_path_buf()))?;
-        let repo = Repo { root };
+        let repo = Repo {
+            root,
+            objects: None,
+        };
         let out = repo
             .run(&["rev-parse", "--show-toplevel"], LOCAL_TIMEOUT)
             .map_err(|_| GitError::NotARepo(repo.root.clone()))?;
@@ -252,6 +294,24 @@ impl Repo {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The same repo with one `git cat-file --batch` session (started on first use) and
+    /// caches attached, shared by its clones: blobs, `<commit>:<path>` reads, commit and
+    /// tree lookups go through the session, and each tree's listing and each range's log
+    /// is read once. For work that reads many objects (an update's review). The session
+    /// ends when the last clone drops.
+    #[must_use]
+    pub fn with_objects(&self) -> Repo {
+        Repo {
+            root: self.root.clone(),
+            objects: Some(std::sync::Arc::new(objects::Objects::default())),
+        }
+    }
+
+    /// Reads `name` through the attached session. None when no session is attached.
+    fn object(&self, name: &str, max: u64) -> Option<Result<Object, GitError>> {
+        self.objects.as_ref().map(|o| o.get(self, name, max))
     }
 
     /// Current branch name, `None` when HEAD is detached.
@@ -318,6 +378,65 @@ impl Repo {
             .stdout
             .split(|&b| b == 0)
             .any(|entry| entry.starts_with(b"!! ")))
+    }
+
+    /// For each of `paths` (files or folders), whether it has staged or unstaged changes or
+    /// untracked files under it, from one `git status` for all of them.
+    ///
+    /// # Errors
+    /// `InvalidPath` for an absolute or escaping path; otherwise git failures.
+    pub fn dirty_paths(&self, paths: &[&Path]) -> Result<Vec<bool>, GitError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        for rel in paths {
+            check_rel(rel)?;
+        }
+        // Pathspecs are literal (`command`), so each entry belongs to a path by name.
+        let mut args: Vec<&OsStr> = [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=no",
+            "--",
+        ]
+        .iter()
+        .map(|s| os(s))
+        .collect();
+        args.extend(paths.iter().map(|p| p.as_os_str()));
+        let out = self.git(&args, LOCAL_TIMEOUT)?;
+        let mut dirty = vec![false; paths.len()];
+        let mut fields = out.stdout.split(|&b| b == 0).filter(|f| !f.is_empty());
+        while let Some(entry) = fields.next() {
+            // "XY path"; a rename or copy carries its source as the next field.
+            let (status, path) = (entry.get(..2).unwrap_or_default(), entry.get(3..));
+            let mut named: Vec<&[u8]> = path.into_iter().collect();
+            if status.contains(&b'R') || status.contains(&b'C') {
+                named.extend(fields.next());
+            }
+            for path in named {
+                let mut matched = false;
+                for (i, rel) in paths.iter().enumerate() {
+                    let rel = rel.as_os_str().as_bytes();
+                    let rel = rel.strip_suffix(b"/").unwrap_or(rel);
+                    if path == rel
+                        || (path.len() > rel.len()
+                            && path.starts_with(rel)
+                            && path[rel.len()] == b'/')
+                    {
+                        dirty[i] = true;
+                        matched = true;
+                    }
+                }
+                // A change git reports under a spelling none of the paths has (a
+                // case-insensitive file system, say): every path counts as changed.
+                if !matched {
+                    dirty.fill(true);
+                }
+            }
+        }
+        Ok(dirty)
     }
 
     /// Like [`Repo::is_clean`], but returns `Dirty` when `rel` has changes.
@@ -435,13 +554,13 @@ impl Repo {
             }
         }
         // Only paths that changed: git refuses a pathspec that matches nothing, such as a
-        // file the change could have written but didn't.
-        let mut dirty: Vec<&Path> = Vec::with_capacity(paths.len());
-        for rel in paths {
-            if !self.status_of(rel)?.is_empty() {
-                dirty.push(rel);
-            }
-        }
+        // file the change could have written but didn't. One status for all of them.
+        let changed = self.dirty_paths(paths)?;
+        let dirty: Vec<&Path> = paths
+            .iter()
+            .zip(changed)
+            .filter_map(|(rel, d)| d.then_some(*rel))
+            .collect();
         if dirty.is_empty() {
             return Err(GitError::NothingToCommit);
         }
@@ -555,6 +674,7 @@ impl Repo {
             std::fs::create_dir_all(parent)?;
             let at = Repo {
                 root: parent.to_path_buf(),
+                objects: None,
             };
             at.git(
                 &[
@@ -663,6 +783,7 @@ impl Repo {
             std::fs::create_dir_all(dir)?;
             let at = Repo {
                 root: dir.to_path_buf(),
+                objects: None,
             };
             at.git(&["init", "--quiet"], LOCAL_TIMEOUT)?;
         }
@@ -736,6 +857,7 @@ impl Repo {
         std::fs::rename(&self.root, &aside)?;
         let old = Repo {
             root: aside.clone(),
+            objects: None,
         };
         // What the old tree holds now, so anything written into it later is seen too.
         let listed = listing(&aside);
@@ -1347,6 +1469,16 @@ impl Repo {
     /// Not a full commit id, or it isn't here.
     pub fn tree_of(&self, commit: &str) -> Result<String, GitError> {
         check_oid(commit)?;
+        let name = format!("{commit}^{{tree}}");
+        if let Some(found) = self.object(&name, u64::MAX) {
+            return match found? {
+                Object::Found { oid, kind, .. } if kind == "tree" => Ok(oid),
+                _ => Err(GitError::Command {
+                    args: vec!["rev-parse".to_owned(), name],
+                    stderr: "no such commit here".to_owned(),
+                }),
+            };
+        }
         let out = self.git(
             &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
             LOCAL_TIMEOUT,
@@ -1461,6 +1593,28 @@ impl Repo {
 
     /// Reads several blobs in one `git cat-file --batch` call, checking each against `max`.
     fn batch_blobs(&self, oids: &[&str], max: u64) -> Result<Vec<Vec<u8>>, GitError> {
+        if self.objects.is_some() {
+            return oids
+                .iter()
+                .map(|oid| {
+                    check_oid(oid)?;
+                    match self.object(oid, max) {
+                        Some(Ok(Object::Found {
+                            kind,
+                            data: Some(data),
+                            ..
+                        })) if kind == "blob" => Ok(data),
+                        Some(Err(GitError::TooLarge(_, n))) => {
+                            Err(GitError::TooLarge(PathBuf::from("symlink"), n))
+                        }
+                        Some(Err(e)) => Err(e),
+                        _ => Err(GitError::UnsafeTree(
+                            "missing blob in cat-file --batch".to_owned(),
+                        )),
+                    }
+                })
+                .collect();
+        }
         let mut input = String::new();
         for oid in oids {
             check_oid(oid)?;
@@ -1678,12 +1832,43 @@ impl Repo {
         max_pack: u64,
         limits: TreeLimits,
     ) -> Result<String, GitError> {
+        self.import_staged(pack, expected_tree, max_pack, limits, false)
+    }
+
+    /// Like [`Repo::import_verified_pack_named`], for a pack that may hold only what this
+    /// copy lacks ([`Repo::pack_tree_since`]): the staging repo borrows this copy's objects
+    /// (`objects/info/alternates`, read-only), so the check is still of the complete tree:
+    /// every object `expected_tree` reaches must be in the pack or already here, and the
+    /// whole tree must pass [`Repo::validate_tree`] before the pack moves in. A full pack
+    /// works here too.
+    ///
+    /// # Errors
+    /// As [`Repo::import_verified_pack_named`].
+    pub fn import_verified_pack_onto(
+        &self,
+        pack: &mut dyn Read,
+        expected_tree: &str,
+        max_pack: u64,
+        limits: TreeLimits,
+    ) -> Result<String, GitError> {
+        self.import_staged(pack, expected_tree, max_pack, limits, true)
+    }
+
+    fn import_staged(
+        &self,
+        pack: &mut dyn Read,
+        expected_tree: &str,
+        max_pack: u64,
+        limits: TreeLimits,
+        borrow_objects: bool,
+    ) -> Result<String, GitError> {
         check_oid(expected_tree)?;
         let stage = StageRepo::new(&self.root)?;
-        let name = stage.repo.import_pack(pack, max_pack)?;
-        if !stage.repo.has_tree(expected_tree) {
-            return Err(GitError::WrongTree);
+        if borrow_objects {
+            stage.borrow_objects_of(&self.root)?;
         }
+        let name = stage.repo.import_pack(pack, max_pack)?;
+        // Checks the tree is complete (`WrongTree` if not) before its limits.
         stage.repo.validate_tree(expected_tree, limits)?;
 
         let src_dir = stage.repo.root.join(".git/objects/pack");
@@ -1720,7 +1905,31 @@ impl Repo {
     /// # Errors
     /// Not a full object id, or git can't start.
     pub fn pack_tree(&self, tree: &str, max_bytes: u64) -> Result<TreePack, GitError> {
+        self.pack_tree_since(tree, None, max_bytes)
+    }
+
+    /// Like [`Repo::pack_tree`], leaving out everything `have` (a tree the receiving copy
+    /// already holds) reaches: `git pack-objects --revs` with `^<have>`. Still trees and
+    /// blobs only, no commit. The receiver unpacks it onto its own objects
+    /// ([`Repo::import_verified_pack_onto`]) and checks the complete tree. The caller
+    /// decides `have` may be trusted (the hub honours only a tree an update it stored pins).
+    ///
+    /// # Errors
+    /// Not full object ids, or git can't start.
+    pub fn pack_tree_since(
+        &self,
+        tree: &str,
+        have: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<TreePack, GitError> {
         check_oid(tree)?;
+        if let Some(have) = have {
+            check_oid(have)?;
+        }
+        let input = match have.filter(|h| *h != tree) {
+            Some(have) => format!("{tree}\n^{have}\n"),
+            None => format!("{tree}\n"),
+        };
         let mut child = self
             .command(&["pack-objects", "--stdout", "--revs", "-q"], true)
             .stdin(Stdio::piped())
@@ -1729,7 +1938,7 @@ impl Repo {
             .spawn()?;
         // A tree among `--revs` input stands for itself and everything it holds.
         let fed = match child.stdin.take() {
-            Some(mut stdin) => stdin.write_all(format!("{tree}\n").as_bytes()),
+            Some(mut stdin) => stdin.write_all(input.as_bytes()),
             None => Err(io::Error::other("git pack-objects has no input")),
         };
         let stdout = child.stdout.take();
@@ -1796,7 +2005,33 @@ impl Repo {
         let Some((upstream, _)) = self.upstream_head()? else {
             return Ok(None);
         };
-        let args = ["merge-base", "--is-ancestor", commit, &upstream];
+        self.is_ancestor_of(commit, &upstream)
+    }
+
+    /// [`Repo::is_pushed`] with the upstream already read ([`Repo::remote_info`]): no
+    /// process at all when the upstream is `commit` itself.
+    ///
+    /// # Errors
+    /// Not a full commit id, or git fails.
+    pub fn is_pushed_with(
+        &self,
+        info: &RemoteInfo,
+        commit: &str,
+    ) -> Result<Option<bool>, GitError> {
+        check_oid(commit)?;
+        let ahead_head = info.ahead.unwrap_or(0) > 0
+            && info.head.as_ref().is_some_and(|(head, _)| head == commit);
+        match &info.upstream {
+            None => Ok(None),
+            Some((upstream, _)) if upstream == commit => Ok(Some(true)),
+            // HEAD has commits its upstream lacks, so HEAD itself isn't in it.
+            Some(_) if ahead_head => Ok(Some(false)),
+            Some((upstream, _)) => self.is_ancestor_of(commit, upstream),
+        }
+    }
+
+    fn is_ancestor_of(&self, commit: &str, upstream: &str) -> Result<Option<bool>, GitError> {
+        let args = ["merge-base", "--is-ancestor", commit, upstream];
         let out = self.run(&args, LOCAL_TIMEOUT)?;
         match out.status.code() {
             Some(0) => Ok(Some(true)),
@@ -1825,9 +2060,38 @@ impl Repo {
         self.unpushed_touching_rev(commit, rel)
     }
 
+    /// [`Repo::unpushed_touching_to`] with the upstream already read
+    /// ([`Repo::remote_info`]), so only the history walk starts a process.
+    ///
+    /// # Errors
+    /// Not full commit ids, or git fails.
+    pub fn unpushed_touching_with(
+        &self,
+        info: &RemoteInfo,
+        commit: &str,
+        rel: &str,
+    ) -> Result<Vec<String>, GitError> {
+        check_oid(commit)?;
+        let upstream = info.upstream.as_ref().map(|(c, _)| c.as_str());
+        self.touching_since(upstream, commit, rel)
+    }
+
     fn unpushed_touching_rev(&self, rev: &str, rel: &str) -> Result<Vec<String>, GitError> {
-        let range = match self.upstream_head()? {
-            Some((upstream, _)) => format!("{upstream}..{rev}"),
+        let upstream = self.upstream_head()?.map(|(c, _)| c);
+        self.touching_since(upstream.as_deref(), rev, rel)
+    }
+
+    fn touching_since(
+        &self,
+        upstream: Option<&str>,
+        rev: &str,
+        rel: &str,
+    ) -> Result<Vec<String>, GitError> {
+        let range = match upstream {
+            Some(upstream) => {
+                check_oid(upstream)?;
+                format!("{upstream}..{rev}")
+            }
             None => rev.to_owned(),
         };
         let out = self.git(
@@ -1883,22 +2147,108 @@ impl Repo {
     /// # Errors
     /// If git fails.
     pub fn remote_url(&self) -> Result<Option<String>, GitError> {
-        let branch = self.current_branch()?;
-        let tracked = match &branch {
-            Some(b) => self.config_value(&format!("branch.{b}.remote"))?,
-            None => None,
-        };
-        let remote = tracked.unwrap_or_else(|| "origin".to_owned());
-        self.config_value(&format!("remote.{remote}.url"))
+        Ok(self.remote_info()?.url)
     }
 
-    fn config_value(&self, key: &str) -> Result<Option<String>, GitError> {
-        let out = self.run(&["config", "--get", key], LOCAL_TIMEOUT)?;
-        Ok(out
-            .status
-            .success()
-            .then(|| trimmed(&out.stdout))
-            .filter(|v| !v.is_empty()))
+    /// The branch, HEAD, its upstream, how far HEAD is ahead of it and the remote it
+    /// pushes to, read together: one `git for-each-ref` and one `git config` (plus one
+    /// `git symbolic-ref` when HEAD names no commit or no branch). What sending an update
+    /// asks of a repo, without the half a dozen separate reads it took before.
+    ///
+    /// # Errors
+    /// git fails.
+    pub fn remote_info(&self) -> Result<RemoteInfo, GitError> {
+        struct RefLine {
+            current: bool,
+            name: String,
+            commit: String,
+            tree: String,
+            upstream: String,
+            track: String,
+        }
+        let format = "--format=%(HEAD)%00%(refname)%00%(objectname)%00%(tree)%00%(upstream)%00%(upstream:track,nobracket)";
+        let out = self.git(
+            &["for-each-ref", format, "refs/heads", "refs/remotes"],
+            LOCAL_TIMEOUT,
+        )?;
+        let refs: Vec<RefLine> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split('\0');
+                Some(RefLine {
+                    current: f.next()? == "*",
+                    name: f.next()?.to_owned(),
+                    commit: f.next()?.to_owned(),
+                    tree: f.next()?.to_owned(),
+                    upstream: f.next()?.to_owned(),
+                    track: f.next().unwrap_or_default().to_owned(),
+                })
+            })
+            .collect();
+        let mut info = RemoteInfo::default();
+        let current = refs.iter().find(|r| r.current);
+        if let Some(cur) = current {
+            info.branch = cur.name.strip_prefix("refs/heads/").map(str::to_owned);
+            if check_oid(&cur.commit).is_ok() && check_oid(&cur.tree).is_ok() {
+                info.head = Some((cur.commit.clone(), cur.tree.clone()));
+            }
+            if !cur.upstream.is_empty() {
+                info.upstream = refs
+                    .iter()
+                    .find(|r| r.name == cur.upstream)
+                    .filter(|r| check_oid(&r.commit).is_ok() && check_oid(&r.tree).is_ok())
+                    .map(|r| (r.commit.clone(), r.tree.clone()));
+                if info.upstream.is_some() {
+                    info.ahead = Some(
+                        cur.track
+                            .split(", ")
+                            .find_map(|t| t.strip_prefix("ahead ")?.parse().ok())
+                            .unwrap_or(0),
+                    );
+                }
+            }
+        } else {
+            // Detached, or a branch with no commits yet.
+            info.branch = self.current_branch()?;
+            if let Ok(head) = self.head() {
+                info.head = Some(head);
+            }
+        }
+        let config = self.run(
+            &[
+                "config",
+                "-z",
+                "--get-regexp",
+                r"^(branch\..*\.(remote|merge)|remote\..*\.url|core\.sshcommand)$",
+            ],
+            LOCAL_TIMEOUT,
+        )?;
+        // 1: nothing set at all.
+        if !matches!(config.status.code(), Some(0 | 1)) {
+            return Err(command_error(&["config", "--get-regexp"], &config));
+        }
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        for entry in config.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let text = String::from_utf8_lossy(entry);
+            let (key, value) = text.split_once('\n').unwrap_or((&text, ""));
+            // As `git config --get`: the last value wins.
+            values.insert(key.to_owned(), value.to_owned());
+        }
+        // Section and key names come back in lower case; branch and remote names as written.
+        let get = |section: &str, sub: &str, key: &str| {
+            values
+                .get(&format!("{section}.{sub}.{key}"))
+                .filter(|v| !v.is_empty())
+                .cloned()
+        };
+        if let Some(b) = &info.branch {
+            info.remote = get("branch", b, "remote");
+            info.merge = get("branch", b, "merge");
+        }
+        let remote = info.remote.clone().unwrap_or_else(|| "origin".to_owned());
+        info.url = get("remote", &remote, "url");
+        info.ssh_command = values.contains_key("core.sshcommand");
+        Ok(info)
     }
 
     /// Pushes the current branch to its configured upstream, never prompting.
@@ -1923,14 +2273,27 @@ impl Repo {
         self.push_ref(Some(commit))
     }
 
+    /// Like [`Repo::push_commit`], with what [`Repo::remote_info`] already read: the push
+    /// is the only git started. Pushes exactly `commit`, never HEAD.
+    ///
+    /// # Errors
+    /// As [`Repo::push_commit`].
+    pub fn push_commit_with(&self, info: &RemoteInfo, commit: &str) -> Result<(), GitError> {
+        check_oid(commit)?;
+        self.push_with(info, Some(commit))
+    }
+
     fn push_ref(&self, commit: Option<&str>) -> Result<(), GitError> {
-        let branch = self.current_branch()?;
+        let info = self.remote_info()?;
+        self.push_with(&info, commit)
+    }
+
+    fn push_with(&self, info: &RemoteInfo, commit: Option<&str>) -> Result<(), GitError> {
+        let branch = info.branch.clone();
         let Some(name) = branch.clone() else {
             return Err(GitError::NoUpstream { branch });
         };
-        let remote = self.config(&format!("branch.{name}.remote"))?;
-        let merge = self.config(&format!("branch.{name}.merge"))?;
-        let (Some(remote), Some(merge)) = (remote, merge) else {
+        let (Some(remote), Some(merge)) = (info.remote.clone(), info.merge.clone()) else {
             return Err(GitError::NoUpstream { branch });
         };
         if remote.starts_with('-') || remote == "." || merge.starts_with('-') {
@@ -1947,7 +2310,7 @@ impl Repo {
             remote.as_str(),
             refspec.as_str(),
         ];
-        let batch_ssh = self.config("core.sshCommand")?.is_none()
+        let batch_ssh = !info.ssh_command
             && std::env::var_os("GIT_SSH_COMMAND").is_none()
             && std::env::var_os("GIT_SSH").is_none();
         let out = self.run_with(&args, PUSH_TIMEOUT, true, |cmd| {
@@ -1965,13 +2328,17 @@ impl Repo {
     /// Whether `commit` is a commit this repo has.
     #[must_use]
     pub fn has_commit(&self, commit: &str) -> bool {
-        check_oid(commit).is_ok()
-            && self
-                .run(
-                    &["cat-file", "-e", &format!("{commit}^{{commit}}")],
-                    LOCAL_TIMEOUT,
-                )
-                .is_ok_and(|o| o.status.success())
+        if check_oid(commit).is_err() {
+            return false;
+        }
+        if let Some(found) = self.object(&format!("{commit}^{{commit}}"), u64::MAX) {
+            return matches!(found, Ok(Object::Found { kind, .. }) if kind == "commit");
+        }
+        self.run(
+            &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+            LOCAL_TIMEOUT,
+        )
+        .is_ok_and(|o| o.status.success())
     }
 
     /// What differs between `base` and `head`, file by file (renames show as a delete and
@@ -1998,6 +2365,20 @@ impl Repo {
                 .collect());
         };
         check_oid(base)?;
+        if self.objects.is_some() {
+            if base == head {
+                return Ok(Vec::new());
+            }
+            let (old, new) = (self.tree_of(base)?, self.tree_of(head)?);
+            return Ok(self
+                .diff_tree(&old, &new)?
+                .into_iter()
+                .map(|c| ChangedPath {
+                    change: c.change,
+                    path: c.path,
+                })
+                .collect());
+        }
         let out = self.git(
             &[
                 "diff",
@@ -2044,6 +2425,29 @@ impl Repo {
             .partition(|p| !p.contains('\n') && check_rel(Path::new(p.as_str())).is_ok());
         out.skipped.extend(odd.into_iter().cloned());
         if wanted.is_empty() {
+            return Ok(out);
+        }
+        if self.objects.is_some() {
+            let mut total = 0u64;
+            for path in wanted {
+                match self.object(&format!("{commit}:{path}"), max) {
+                    Some(Ok(Object::Found {
+                        kind,
+                        size,
+                        data: Some(data),
+                        ..
+                    })) if kind == "blob" => {
+                        if total + size <= budget {
+                            total += size;
+                            out.files.push((path.clone(), data));
+                        } else {
+                            out.skipped.push(path.clone());
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    _ => out.skipped.push(path.clone()),
+                }
+            }
             return Ok(out);
         }
         let ask: String = wanted
@@ -2113,6 +2517,9 @@ impl Repo {
     pub fn file_at(&self, commit: &str, rel: &str, max: u64) -> Result<Option<Vec<u8>>, GitError> {
         check_oid(commit)?;
         check_rel(Path::new(rel))?;
+        if self.objects.is_some() && !rel.contains(['\n', '\r']) && rel.trim() == rel {
+            return self.file_at_session(commit, rel, max);
+        }
         let listed = self.git(
             &[
                 os("ls-tree"),
@@ -2147,6 +2554,62 @@ impl Repo {
         Ok(Some(out.stdout))
     }
 
+    /// [`Repo::file_at`] through the attached session. A name that resolves to nothing is
+    /// told apart from a file whose blob can't be read by reading its folder's tree: only
+    /// a path its folder doesn't list is "no file there".
+    fn file_at_session(
+        &self,
+        commit: &str,
+        rel: &str,
+        max: u64,
+    ) -> Result<Option<Vec<u8>>, GitError> {
+        let unreadable = |why: &str| GitError::Command {
+            args: vec!["cat-file".to_owned(), format!("{commit}:{rel}")],
+            stderr: why.to_owned(),
+        };
+        let found = self
+            .object(&format!("{commit}:{rel}"), max)
+            .unwrap_or_else(|| Err(unreadable("no session")));
+        match found {
+            Ok(Object::Found {
+                kind,
+                data: Some(data),
+                ..
+            }) if kind == "blob" => return Ok(Some(data)),
+            Ok(Object::Found { .. }) => return Ok(None),
+            Err(GitError::TooLarge(_, size)) => {
+                return Err(GitError::TooLarge(PathBuf::from(rel), size));
+            }
+            Err(e) => return Err(e),
+            Ok(Object::Missing) => {}
+        }
+        let (dir, name) = match rel.rsplit_once('/') {
+            Some((dir, name)) => (format!("{commit}:{dir}"), name),
+            None => (format!("{commit}^{{tree}}"), rel),
+        };
+        match self
+            .object(&dir, u64::MAX)
+            .unwrap_or_else(|| Err(unreadable("no session")))?
+        {
+            Object::Found {
+                kind,
+                data: Some(tree),
+                oid,
+                ..
+            } if kind == "tree" => {
+                if raw_tree_names(&tree, oid.len() / 2).any(|n| n == name.as_bytes()) {
+                    Err(unreadable("listed in its tree, but its blob can't be read"))
+                } else {
+                    Ok(None)
+                }
+            }
+            // The folder is a file, or isn't there: no file at `rel`, if the commit is.
+            Object::Found { .. } => Ok(None),
+            Object::Missing if self.has_commit(commit) => Ok(None),
+            Object::Missing => Err(unreadable("no such commit here")),
+        }
+    }
+
     /// The tree object id of the commit last checked out by mixtaped
     /// (`refs/mixtape/applied^{tree}`), or `None` if nothing has been applied here yet.
     ///
@@ -2165,7 +2628,168 @@ impl Repo {
     /// # Errors
     /// `InvalidPath`, `UnsafeTree` (malformed or non-UTF-8 entry), or git failures.
     pub fn list_tree(&self, tree_oid: &str) -> Result<Vec<(String, String, String)>, GitError> {
+        Ok(self.listing(tree_oid)?.as_ref().clone())
+    }
+
+    /// [`Repo::list_tree`], read once per tree for a handle with a session attached.
+    fn listing(&self, tree_oid: &str) -> Result<objects::Listing, GitError> {
         check_oid(tree_oid)?;
+        if let Some(objects) = &self.objects
+            && let Some(hit) = objects
+                .trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(tree_oid)
+        {
+            return Ok(std::sync::Arc::clone(hit));
+        }
+        let listed = std::sync::Arc::new(if self.objects.is_some() {
+            let mut entries = Vec::new();
+            self.list_tree_through_session(tree_oid, "", 0, &mut entries)?;
+            entries
+        } else {
+            self.list_tree_uncached(tree_oid)?
+        });
+        if let Some(objects) = &self.objects {
+            objects
+                .trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(tree_oid.to_owned(), std::sync::Arc::clone(&listed));
+        }
+        Ok(listed)
+    }
+
+    /// What differs between trees `old` and `new`, entry by entry, with each side's mode
+    /// and object id: from the two listings ([`Repo::list_tree`], read once per tree with
+    /// a session attached), sorted by path. A path that is a file on one side and a folder
+    /// on the other shows as the file deleted (or added) and the folder's files added (or
+    /// deleted), as `git diff --no-renames` shows it.
+    ///
+    /// # Errors
+    /// Not full object ids, or git fails.
+    pub fn diff_tree(&self, old: &str, new: &str) -> Result<Vec<TreeChange>, GitError> {
+        let (old, new) = (self.listing(old)?, self.listing(new)?);
+        let map = |l: &objects::Listing| -> BTreeMap<String, (String, String)> {
+            l.iter()
+                .map(|(mode, oid, path)| (path.clone(), (mode.clone(), oid.clone())))
+                .collect()
+        };
+        let (old, new) = (map(&old), map(&new));
+        let mut out = Vec::new();
+        for (path, before) in &old {
+            match new.get(path) {
+                None => out.push(TreeChange {
+                    change: Change::Deleted,
+                    path: path.clone(),
+                    old: Some(before.clone()),
+                    new: None,
+                }),
+                Some(after) if after != before => out.push(TreeChange {
+                    change: Change::Modified,
+                    path: path.clone(),
+                    old: Some(before.clone()),
+                    new: Some(after.clone()),
+                }),
+                Some(_) => {}
+            }
+        }
+        for (path, after) in &new {
+            if !old.contains_key(path) {
+                out.push(TreeChange {
+                    change: Change::Added,
+                    path: path.clone(),
+                    old: None,
+                    new: Some(after.clone()),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    /// `git ls-tree -r` read through the attached session: each tree object once, its
+    /// entries in tree order, folders walked in place (and not listed themselves), modes as
+    /// git prints them.
+    fn list_tree_through_session(
+        &self,
+        tree_oid: &str,
+        prefix: &str,
+        depth: usize,
+        out: &mut Vec<(String, String, String)>,
+    ) -> Result<(), GitError> {
+        /// Deeper than any tree a store holds; refused rather than walked.
+        const MAX_DEPTH: usize = 256;
+        /// Larger than any one folder's tree object a store holds.
+        const MAX_TREE_OBJECT: u64 = 64 << 20;
+        if depth > MAX_DEPTH {
+            return Err(GitError::UnsafeTree("tree nested too deeply".to_owned()));
+        }
+        let data = match self.object(tree_oid, MAX_TREE_OBJECT) {
+            Some(Ok(Object::Found {
+                kind,
+                data: Some(data),
+                ..
+            })) if kind == "tree" => data,
+            Some(Err(e)) => return Err(e),
+            _ => {
+                return Err(GitError::Command {
+                    args: vec!["ls-tree".to_owned(), tree_oid.to_owned()],
+                    stderr: "not a tree here".to_owned(),
+                });
+            }
+        };
+        let id_len = tree_oid.len() / 2;
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            let malformed = || GitError::UnsafeTree("malformed tree object".to_owned());
+            let space = rest.iter().position(|&b| b == b' ').ok_or_else(malformed)?;
+            let nul = rest.iter().position(|&b| b == 0).ok_or_else(malformed)?;
+            if nul < space || rest.len() < nul + 1 + id_len {
+                return Err(malformed());
+            }
+            let mode = std::str::from_utf8(&rest[..space])
+                .ok()
+                .and_then(|m| u32::from_str_radix(m, 8).ok())
+                .ok_or_else(malformed)?;
+            let name = std::str::from_utf8(&rest[space + 1..nul])
+                .map_err(|_| GitError::UnsafeTree("non-UTF-8 path in tree".to_owned()))?;
+            let oid = rest[nul + 1..nul + 1 + id_len].iter().fold(
+                String::with_capacity(id_len * 2),
+                |mut s, b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(s, "{b:02x}");
+                    s
+                },
+            );
+            rest = &rest[nul + 1 + id_len..];
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            // As git's `canon_mode`, which `ls-tree` prints.
+            match mode & 0o170_000 {
+                0o040_000 => self.list_tree_through_session(&oid, &path, depth + 1, out)?,
+                0o100_000 => {
+                    let mode = if mode & 0o111 == 0 {
+                        "100644"
+                    } else {
+                        "100755"
+                    };
+                    out.push((mode.to_owned(), oid, path));
+                }
+                0o120_000 => out.push(("120000".to_owned(), oid, path)),
+                _ => out.push(("160000".to_owned(), oid, path)),
+            }
+        }
+        Ok(())
+    }
+
+    fn list_tree_uncached(
+        &self,
+        tree_oid: &str,
+    ) -> Result<Vec<(String, String, String)>, GitError> {
         let out = self.git(&["ls-tree", "-r", "-z", tree_oid], LOCAL_TIMEOUT)?;
         let mut entries = Vec::new();
         for raw in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
@@ -2196,6 +2820,23 @@ impl Repo {
     /// `InvalidPath`, `TooLarge` when the blob exceeds `max_bytes`, or git failures.
     pub fn read_blob(&self, oid: &str, max_bytes: u64) -> Result<Vec<u8>, GitError> {
         check_oid(oid)?;
+        if let Some(found) = self.object(oid, max_bytes) {
+            return match found {
+                Ok(Object::Found {
+                    kind,
+                    data: Some(data),
+                    ..
+                }) if kind == "blob" => Ok(data),
+                Err(GitError::TooLarge(_, size)) => {
+                    Err(GitError::TooLarge(PathBuf::from(oid), size))
+                }
+                Err(e) => Err(e),
+                Ok(_) => Err(GitError::Command {
+                    args: vec!["cat-file".to_owned(), "blob".to_owned(), oid.to_owned()],
+                    stderr: "not a blob here".to_owned(),
+                }),
+            };
+        }
         let size_out = self.git(&["cat-file", "-s", oid], LOCAL_TIMEOUT)?;
         let size: u64 = trimmed(&size_out.stdout)
             .parse()
@@ -2302,31 +2943,16 @@ impl Repo {
         base: &str,
         head: &str,
     ) -> Result<Vec<(String, String, bool)>, GitError> {
-        check_oid(base)?;
-        check_oid(head)?;
-        let format = format!(
-            "--format=%H%x09%(trailers:key={MIXTAPE_TRAILER_KEY},valueonly,separator=%x2C)%x09%s"
-        );
-        let out = self.git(
-            &[
-                "log",
-                "--no-color",
-                "--no-show-signature",
-                &format,
-                &format!("{base}..{head}"),
-            ],
-            LOCAL_TIMEOUT,
-        )?;
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| {
-                let (id, rest) = l.split_once('\t')?;
-                let (trailer, subject) = rest.split_once('\t')?;
-                Some((
-                    id.to_owned(),
-                    subject.to_owned(),
-                    trailer.split(',').any(|v| v.trim() == "hub"),
-                ))
+        let log = self.range_log(base, head)?;
+        Ok(log
+            .commits
+            .iter()
+            .map(|(id, trailers, subject)| {
+                (
+                    id.clone(),
+                    subject.clone(),
+                    trailers.iter().any(|v| v == "hub"),
+                )
             })
             .collect())
     }
@@ -2334,7 +2960,8 @@ impl Repo {
     /// Walks commits reachable from `head` and not from `base`, verifying `base` is an
     /// ancestor of `head` and returning each commit's OID plus every trimmed
     /// `Mixtape-Change` trailer value. Fails closed if `base` is not an ancestor of `head`
-    /// or if more than `max_commits` commits lie between them.
+    /// or if more than `max_commits` commits lie between them. One `git log` (shared with
+    /// [`Repo::commits_between`] over the same range when a session is attached).
     ///
     /// # Errors
     /// Invalid OIDs, non-ancestor `base`, too many commits, or git failure.
@@ -2344,50 +2971,91 @@ impl Repo {
         head: &str,
         max_commits: usize,
     ) -> Result<Vec<(String, Vec<String>)>, GitError> {
-        check_oid(base)?;
-        check_oid(head)?;
-        let anc = self.run(&["merge-base", "--is-ancestor", base, head], LOCAL_TIMEOUT)?;
-        if !anc.status.success() {
+        let log = self.range_log(base, head)?;
+        // `base` is an ancestor of `head` exactly when it is `head` or one of the commits
+        // just outside the range whose children are in it.
+        if base != head && !log.boundary.iter().any(|b| b == base) {
             return Err(GitError::Command {
                 args: vec!["merge-base".to_owned(), "--is-ancestor".to_owned()],
                 stderr: format!("{base} is not an ancestor of {head}"),
             });
         }
-        let max_arg = format!("--max-count={}", max_commits.saturating_add(1));
+        if log.commits.len() > max_commits {
+            return Err(GitError::Command {
+                args: vec!["log".to_owned()],
+                stderr: format!("more than {max_commits} commits between {base} and {head}"),
+            });
+        }
+        Ok(log
+            .commits
+            .iter()
+            .map(|(id, trailers, _)| (id.clone(), trailers.clone()))
+            .collect())
+    }
+
+    /// The commits `head` has that `base` doesn't, newest first, with their
+    /// `Mixtape-Change` trailer values and subjects, and the boundary commits: one
+    /// `git log --boundary`, kept for the handle's session when one is attached.
+    fn range_log(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<std::sync::Arc<objects::RangeLog>, GitError> {
+        check_oid(base)?;
+        check_oid(head)?;
+        let key = (base.to_owned(), head.to_owned());
+        if let Some(objects) = &self.objects
+            && let Some(hit) = objects
+                .logs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+        {
+            return Ok(std::sync::Arc::clone(hit));
+        }
         let format = format!(
-            "--format=%H%x09%(trailers:key={MIXTAPE_TRAILER_KEY},valueonly,separator=%x2C)"
+            "--format=%m%H%x09%(trailers:key={MIXTAPE_TRAILER_KEY},valueonly,separator=%x2C)%x09%s"
         );
         let out = self.git(
             &[
                 "log",
+                "--boundary",
                 "--no-color",
                 "--no-show-signature",
-                &max_arg,
                 &format,
                 &format!("{base}..{head}"),
             ],
             LOCAL_TIMEOUT,
         )?;
-        let mut commits = Vec::new();
+        let mut log = objects::RangeLog::default();
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let Some((id, trailer)) = line.split_once('\t') else {
+            let Some((mark_id, rest)) = line.split_once('\t') else {
                 continue;
             };
+            let (trailer, subject) = rest.split_once('\t').unwrap_or((rest, ""));
+            if let Some(id) = mark_id.strip_prefix('-') {
+                log.boundary.push(id.to_owned());
+                continue;
+            }
+            let id = mark_id.trim_start_matches(['>', '<']);
             let values: Vec<String> = trailer
                 .split(',')
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
                 .collect();
-            commits.push((id.to_owned(), values));
+            log.commits
+                .push((id.to_owned(), values, subject.to_owned()));
         }
-        if commits.len() > max_commits {
-            return Err(GitError::Command {
-                args: vec!["log".to_owned()],
-                stderr: format!("more than {max_commits} commits between {base} and {head}"),
-            });
+        let log = std::sync::Arc::new(log);
+        if let Some(objects) = &self.objects {
+            objects
+                .logs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, std::sync::Arc::clone(&log));
         }
-        Ok(commits)
+        Ok(log)
     }
 
     /// The files `commit` changed compared with its first parent.
@@ -2540,6 +3208,10 @@ impl Repo {
             "core.editor=true",
             "-c",
             "core.fsmonitor=false",
+            // No background `git gc` or maintenance started by a commit while the hub
+            // holds its git lock.
+            "-c",
+            "maintenance.auto=false",
             // Only git's own transports: no `<helper>::` remote, which would start whatever
             // git-remote-<helper> program is installed.
             "-c",
@@ -2678,6 +3350,7 @@ pub enum Recovered {
 fn undo_checkout(git: &Path, before: &Before<'_>) {
     let repo = Repo {
         root: git.parent().unwrap_or(git).to_path_buf(),
+        objects: None,
     };
     match before.head {
         Some(r) if r.starts_with("refs/") => {
@@ -2717,6 +3390,7 @@ fn undo_unfinished(
     let git = dir.join(".git");
     let repo = Repo {
         root: dir.to_path_buf(),
+        objects: None,
     };
     // Whatever was saved in the new tree, against what HEAD holds now.
     if repo.head_exists().unwrap_or(false) {
@@ -3033,12 +3707,34 @@ impl StageRepo {
             std::process::id()
         ));
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let repo = Repo { root: dir.clone() };
+        let repo = Repo {
+            root: dir.clone(),
+            objects: None,
+        };
         if let Err(e) = repo.git(&["init", "--quiet"], LOCAL_TIMEOUT) {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
         Ok(Self { dir, repo })
+    }
+}
+
+impl StageRepo {
+    /// Lets the staging repo read (never write) `copy_root`'s objects through
+    /// `objects/info/alternates`, so a pack holding only what the copy lacks still checks
+    /// as a complete tree. Nothing of the stage's is ever written into the copy's store.
+    fn borrow_objects_of(&self, copy_root: &Path) -> Result<(), GitError> {
+        let objects = copy_root.join(".git/objects").canonicalize()?;
+        let line = objects.as_os_str().as_bytes();
+        if line.contains(&b'\n') {
+            return Err(GitError::InvalidPath(objects));
+        }
+        let info = self.repo.root.join(".git/objects/info");
+        std::fs::create_dir_all(&info)?;
+        let mut text = line.to_vec();
+        text.push(b'\n');
+        std::fs::write(info.join("alternates"), text)?;
+        Ok(())
     }
 }
 
@@ -3224,6 +3920,22 @@ fn check_rel(rel: &Path) -> Result<(), GitError> {
         return Err(GitError::InvalidPath(rel.to_path_buf()));
     }
     Ok(())
+}
+
+/// The entry names of a raw tree object (`<mode> <name>\0<id bytes>` each), whose ids are
+/// `id_len` bytes long. Stops at anything malformed.
+fn raw_tree_names(tree: &[u8], id_len: usize) -> impl Iterator<Item = &[u8]> + '_ {
+    let mut rest = tree;
+    std::iter::from_fn(move || {
+        let space = rest.iter().position(|&b| b == b' ')?;
+        let nul = rest.iter().position(|&b| b == 0)?;
+        if nul < space || rest.len() < nul + 1 + id_len {
+            return None;
+        }
+        let name = &rest[space + 1..nul];
+        rest = &rest[nul + 1 + id_len..];
+        Some(name)
+    })
 }
 
 /// The non-empty NUL-separated fields of `-z` output.

@@ -12,11 +12,11 @@ when this page and the code disagree about which crates exist or which paths it 
 | A page or form in the hub | `crates/mixtape-web/src/lib.rs` (routes), then the handler's module and `crates/mixtape-web/templates/` |
 | Saving an edit as a commit | `crates/mixtape-web/src/edit.rs`, `crates/mixtape-fs/src/change.rs`, `crates/mixtape-git/src/lib.rs` |
 | Sign-in, sessions, passkeys | `crates/mixtape-web/src/auth.rs`, `crates/mixtape-signer/src/lib.rs`; who a request is from: `crates/mixtape-tailscale/src/lib.rs` |
-| Sending an update | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/delegation.rs` (routine delegation for the owner's chosen key lifetime), `crates/mixtape-web/src/release.rs`, `crates/mixtape-core/src/release.rs`, `crates/mixtape-fs/src/review.rs` (what an update changes, for the check before sending, routine delegation scope, and Local Mixtape), `crates/mixtape-fs/src/review/turn_on.rs` (when background sync may turn a skill on) |
+| Sending an update | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/distribute/worker.rs` (background sync's rounds: check and sign under the lock, push, store), `crates/mixtape-web/src/delegation.rs` (routine delegation for the owner's chosen key lifetime), `crates/mixtape-web/src/release.rs`, `crates/mixtape-core/src/release.rs`, `crates/mixtape-fs/src/review.rs` (what an update changes, for the check before sending, routine delegation scope, and Local Mixtape), `crates/mixtape-fs/src/review/turn_on.rs` (when background sync may turn a skill on) |
 | Pairing and installing on a machine | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/clients.rs` (who a paired machine is), `crates/mixtape-web/src/install.rs`, `crates/mixtape-client/src/ssh.rs` (`mixtaped machines add`) |
 | What mixtaped does on a machine | `crates/mixtape-client/src/pass.rs` (one run), `crates/mixtape-client/src/self_update.rs` (swapping in the mixtaped build the owner signed, with rollback), `crates/mixtape-client/src/scope.rs` (delegated routine-only enforcement), `crates/mixtape-client/src/clock.rs` (whether the clock can judge a delegation's expiry), `crates/mixtape-client/src/plan.rs`, `crates/mixtape-client/src/apply.rs` |
 | How a machine hears of a new update at once | `crates/mixtape-web/src/events.rs` (`GET /api/events`: the newest number only), `crates/mixtape-client/src/wake.rs` (`mixtaped wake`, which starts a pass with a fixed command), `deploy/mixtaped-wake.service` |
-| How a machine gets the pinned files | `crates/mixtape-web/src/trees.rs` (hub side), `crates/mixtape-client/src/sources.rs` (machine side), the pack and tree-validation functions in `crates/mixtape-git/src/lib.rs` |
+| How a machine gets the pinned files | `crates/mixtape-web/src/trees.rs` (hub side, with `?have=` delta packs and the cache of verified packs), `crates/mixtape-client/src/sources.rs` (machine side), the pack and tree-validation functions in `crates/mixtape-git/src/lib.rs` |
 | How one agent's config is written | `crates/mixtape-harness/src/lib.rs` and that format's module; golden files in `crates/mixtape-harness/tests/` |
 | MCP servers | `crates/mixtape-core/src/catalog/mcp.rs` (rules), `crates/mixtape-core/src/catalog/secret.rs` (the one key detector), `crates/mixtape-fs/src/mcp.rs` (parsing, editing `mcp.toml`, scanning agents' own configs, `Unpinned`: which repo a path lives in), `crates/mixtape-fs/src/gitconfig.rs` (a checkout's remotes, read from `.git`), `crates/mixtape-harness/src/mcp/` (formats, and `outside.rs` reading agents' own servers), `crates/mixtape-client/src/plan/mcp.rs` (mixtaped), `crates/mixtape-web/src/mcp.rs` (the page), `crates/mixtape-fs/src/review/mcp.rs` (the check before sending) |
 | Reading the store and agent folders | `crates/mixtape-fs/src/catalog.rs`, `crates/mixtape-fs/src/harness.rs` |
@@ -69,7 +69,7 @@ Built:
 | `mixtape-core` | Domain types, wire formats and pure rules. No I/O, no tokio, no axum: `crates/mixtape-core/tests/dependency_allowlist.rs` fails if it gains a dependency outside its allowlist. It defines no ports (traits) and no use cases yet. |
 | `mixtape-harness` | One pure format per harness: desired entries + current bytes → new bytes. No I/O. Golden tests on real configs. |
 | `mixtape-fs` | Reads the store, each harness's folders and each project's agent folders; writes edits atomically; `change`, the one way to commit a change to a store repo or a checkout (lock, branch, clean paths, one commit per repo, everything put back on failure), which the hub and Local Mixtape both call; and `review`, what an update changes from its pinned commits. Writes into a repo go through a cap-std directory handle; the read-only scans of agent folders use plain `std::fs`. |
-| `mixtape-git` | Git through the `git` CLI: commit, push, clone, fetch and checkout of a pinned commit; a pack of one validated tree (hub) and unpacking one into a staged copy before verifying and moving it in (mixtaped). Updating one of mixtaped's copies moves its old tree aside, hands the caller every difference from the commit last checked out (`refs/mixtape/applied`) to keep, and only then checks out a fresh tree; the copy's files and folders are left read-only. |
+| `mixtape-git` | Git through the `git` CLI: commit, push, clone, fetch and checkout of a pinned commit; a pack of one validated tree, or of what it adds to an earlier one (hub), and unpacking one into a staged copy, which may borrow the copy's own objects, before verifying the complete tree and moving it in (mixtaped). Many reads go through one `git cat-file --batch` session (`crates/mixtape-git/src/objects.rs`), and `remote_info` reads a branch, its upstream and remote at once. Updating one of mixtaped's copies moves its old tree aside, hands the caller every difference from the commit last checked out (`refs/mixtape/applied`) to keep, and only then checks out a fresh tree; the copy's files and folders are left read-only. |
 | `mixtape-signer` | WebAuthn passkeys: enrolment, sign-in and signing an update. |
 | `mixtape-verify` | Checks an update's passkey signature and returns a `VerifiedRelease`, the only form the hub stores; mixtaped applies one, or the update it applied before. Pure, like the core. |
 | `mixtape-web` | The hub's UI and API (axum + askama + htmx). It also holds the write logic (saving, sending, pairing, tokens, sessions), which the target design puts behind ports in the core. |
@@ -162,7 +162,9 @@ Elsewhere or planned:
    hub answers only for a commit a stored `VerifiedRelease` pins for that source, after
    checking tree safety limits (file count, total bytes, file/symlink modes only, safe
    paths, no escaping symlinks) under a concurrency cap, with a bounded git pack of that
-   tree alone (no commit objects), streamed from `git pack-objects`. mixtaped unpacks the
+   tree alone (no commit objects), streamed from `git pack-objects` or, for an update
+   machines fetch together, kept once and shared; with `?have=<tree>` naming a tree a
+   verified update pins for that source, only what that tree lacks. mixtaped unpacks the
    pack with `git index-pack --strict` inside an isolated staging repo, verifies the
    complete signed tree hash and tree safety checks before moving the pack into the copy,
    and checks out a fixed parentless commit of it. When the hub fails and the update names
@@ -193,7 +195,10 @@ cross-machine memory return"). A machine never commits.
   (one passkey tap over a domain-separated challenge, for the lifetime the owner picks:
   24 hours by default, up to a year, or no expiry, signed into the delegation; stored at
   `<state>/delegation.json` mode `0600` with an OS-CSPRNG zeroized ephemeral Ed25519 key),
-  the hub may auto-release strictly routine UI updates (skills, instructions, memory,
+  the hub may auto-release, in a background worker that signs under the git lock with the
+  time read after it, pushes exactly the signed commit and stores the update only after that
+  push (decision "Coalesced Live release worker, batched git reads, and cached delta tree
+  packs"), strictly routine UI updates (skills, instructions, memory,
   `placements.toml` changes that only switch things off, or that turn a plain-text global
   skill the machines already have on or change its projects (decision "Optimistic background
   updates and live skill placement toggles"), read-only subagents and plain commands; agent

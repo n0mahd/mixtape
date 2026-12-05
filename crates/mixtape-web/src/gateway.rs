@@ -91,9 +91,10 @@ pub(crate) fn signed_servers(
         return (Vec::new(), Vec::new());
     };
     let commit = source.commit.as_str();
-    let repo = match mixtape_git::Repo::open(knowledge) {
-        Ok(r) => r,
-        Err(e) => return refuse(e.to_string()),
+    // One object session for the reads below: the commit, its tree and mcp.toml.
+    let repo = match w.repo(knowledge) {
+        Ok(r) => r.with_objects(),
+        Err(e) => return refuse(e),
     };
     if !repo.has_commit(commit)
         && let Err(e) = repo.fetch_commit(commit)

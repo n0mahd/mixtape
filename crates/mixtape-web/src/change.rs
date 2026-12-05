@@ -162,7 +162,8 @@ pub(crate) async fn commit_as(
     }
     let writer = Arc::clone(&w);
     let outcome = tokio::task::spawn_blocking(move || {
-        mixtape_fs::change::run(&writer.git, push, &repos, apply).map_err(ChangeError::Refused)
+        mixtape_fs::change::run_with(&writer.git, push, &repos, apply, &|root| writer.repo(root))
+            .map_err(ChangeError::Refused)
     })
     .await
     .unwrap_or_else(|_| {
@@ -190,7 +191,8 @@ pub(crate) async fn commit_auto_update(
     }
     let writer = Arc::clone(&w);
     let outcome = tokio::task::spawn_blocking(move || {
-        mixtape_fs::change::run(&writer.git, false, &repos, apply).map_err(ChangeError::Refused)
+        mixtape_fs::change::run_with(&writer.git, false, &repos, apply, &|root| writer.repo(root))
+            .map_err(ChangeError::Refused)
     })
     .await
     .unwrap_or_else(|_| {
@@ -235,7 +237,8 @@ pub(crate) struct Done {
     pub send: bool,
     /// The same as `send`, by its name for the background script.
     pub needs_passkey: bool,
-    /// Background sync sent it to the machines already.
+    /// Background sync is sending it to the machines (its update is signed; the push
+    /// and the machines follow).
     pub sent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<u64>,
@@ -301,9 +304,38 @@ fn with_flash(next: &str, outcome: &Outcome) -> String {
     format!("{path}{sep}{params}{fragment}")
 }
 
+/// What a Knowledge save tells the page about sending it: `(needs_passkey, sent, update)`.
+/// The page script (`json`) gets background sync's verdict as soon as its checks have one,
+/// and the push runs after the answer ([`crate::distribute::worker`]). A plain form post
+/// leads to a new page, which should show the update stored, so it waits for the round.
+pub(crate) async fn send_after_save(s: &AppState, json: bool) -> (bool, bool, Option<u64>) {
+    use crate::distribute::AutoReleaseOutcome;
+    use crate::distribute::worker::{AfterSave, after_save};
+    if json {
+        return match after_save(s).await {
+            AfterSave::Sending(n) => (false, true, Some(n)),
+            AfterSave::Queued => (false, false, None),
+            AfterSave::NeedsPasskey => (true, false, None),
+        };
+    }
+    match crate::distribute::try_auto_release(s).await {
+        AutoReleaseOutcome::Released(n) => (false, true, Some(n)),
+        AutoReleaseOutcome::UpToDate => match s
+            .writer
+            .as_ref()
+            .and_then(|w| w.releases.numbers().last().copied())
+        {
+            Some(n) => (false, true, Some(n)),
+            None => (true, false, None),
+        },
+        _ => (true, false, None),
+    }
+}
+
 /// The answer to a change: JSON [`Done`] for the page script (`send`/`needs_passkey` when
 /// it should ask for the passkey tap that sends it, `sent` and `update` when an active
-/// timed delegation auto-released a routine change), or a redirect without script.
+/// timed delegation signed a routine change and is sending it), or a redirect without
+/// script.
 pub(crate) async fn respond(
     s: &AppState,
     headers: &HeaderMap,
@@ -315,16 +347,13 @@ pub(crate) async fn respond(
         matches!(outcome, Outcome::Committed { kinds, .. } if kinds.contains(&RepoKind::Knowledge));
     let want_send = knowledge && s.writer.as_ref().is_some_and(|w| w.settings().send_on_save);
     let (send, auto_sent, update) = if want_send {
-        match crate::distribute::try_auto_release(s).await {
-            crate::distribute::AutoReleaseOutcome::Released(n) => {
-                next = append_sent_param(&next);
-                (false, true, Some(n))
-            }
-            _ => (true, false, None),
-        }
+        send_after_save(s, wants_json(headers)).await
     } else {
         (false, false, None)
     };
+    if auto_sent {
+        next = append_sent_param(&next);
+    }
     if wants_json(headers) {
         Json(Done::of(next, send, auto_sent, update)).into_response()
     } else {

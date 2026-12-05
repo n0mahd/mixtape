@@ -511,6 +511,21 @@ fn root_of(sources: &Sources, id: &SourceId) -> Option<PathBuf> {
 /// commit is unknown here is read as if sent for the first time, so its hooks all show.
 #[must_use]
 pub fn review(sources: &Sources, previous: Option<&Manifest>, next: &Manifest) -> Review {
+    review_with(sources, previous, next, &|root| {
+        Repo::open(root).ok().map(|r| r.with_objects())
+    })
+}
+
+/// [`review`] reading each source through the handle `open` gives for its folder, such as
+/// one the caller already opened with an object session ([`Repo::with_objects`]) for the
+/// same update, so the review reads what that handle has read already without git.
+#[must_use]
+pub fn review_with(
+    sources: &Sources,
+    previous: Option<&Manifest>,
+    next: &Manifest,
+    open: &dyn Fn(&std::path::Path) -> Option<Repo>,
+) -> Review {
     let mut out = Review::default();
     match previous {
         Some(p) => (out.keys, out.builds) = (key_changes(p, next), build_changes(p, next)),
@@ -521,8 +536,15 @@ pub fn review(sources: &Sources, previous: Option<&Manifest>, next: &Manifest) -
         let Some(root) = root_of(sources, &src.id) else {
             continue;
         };
+        // Pinned where it was: nothing in it changed, and nothing new came from outside.
+        if previous
+            .and_then(|p| p.source(&src.id))
+            .is_some_and(|p| p.commit == src.commit)
+        {
+            continue;
+        }
         // What can't be read can't be shown, so it needs the owner's look.
-        let Ok(repo) = Repo::open(&root) else {
+        let Some(repo) = open(&root) else {
             out.hooks.push(unreadable(&src.id));
             continue;
         };
@@ -586,20 +608,13 @@ pub fn review(sources: &Sources, previous: Option<&Manifest>, next: &Manifest) -
                 out.hooks.push(h);
             }
         }
-        // A skill that declares hooks runs what's in its folder: any change there shows.
-        let skills: BTreeSet<&String> = acted
-            .iter()
-            .filter_map(|(a, _)| match a {
-                Acted::Skill(n) => Some(n),
-                _ => None,
-            })
-            .collect();
-        for name in skills {
-            let dir = skill_dir(&src.id, name);
-            if let Some(h) = skill_change(&repo, base.as_deref(), head, &dir, name) {
-                out.hooks.push(h);
-            }
-        }
+        out.hooks.extend(skills_with_hooks(
+            &repo,
+            &src.id,
+            base.as_deref(),
+            head,
+            &acted,
+        ));
         // The other things count only against an earlier update.
         let Some(base) = base else { continue };
         out.changed
@@ -614,6 +629,27 @@ pub fn review(sources: &Sources, previous: Option<&Manifest>, next: &Manifest) -
     }
     out.others.outside = outside_known;
     out
+}
+
+/// A skill that declares hooks runs what's in its folder: any change there shows.
+fn skills_with_hooks(
+    repo: &Repo,
+    id: &SourceId,
+    base: Option<&str>,
+    head: &str,
+    acted: &[(Acted, String)],
+) -> Vec<HookChange> {
+    let skills: BTreeSet<&String> = acted
+        .iter()
+        .filter_map(|(a, _)| match a {
+            Acted::Skill(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    skills
+        .into_iter()
+        .filter_map(|name| skill_change(repo, base, head, &skill_dir(id, name), name))
+        .collect()
 }
 
 /// Whether a commit without the `Mixtape-Change` trailer is still the hub's own: older ones

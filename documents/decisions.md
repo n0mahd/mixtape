@@ -2629,3 +2629,63 @@ client.
   `desktop/src/status.rs` (the token never serialized; LED, headline and tray labels;
   faults versus notes), `desktop/src/agents.rs`, `desktop/src/process.rs` (no shell, time
   limit, redaction), `desktop/src/setup.rs` and `desktop/src/services.rs`.
+
+## 00XX · 2026-12-05 · Coalesced Live release worker, batched git reads, and cached delta tree packs
+A Live sync save no longer waits for Knowledge's push, and the hub starts far fewer git
+processes for it. A Live placement toggle went from 65 git processes to 15, an owner-signed
+Send from 58 to 15; `crates/mixtape-web/src/fork_budget.rs` keeps them at or under 18
+and 20 by counting a `git` shim's processes.
+- **Background sync runs in a worker** (`crates/mixtape-web/src/distribute/worker.rs`). A
+  routine save commits under the git lock as before, asks the worker for a round and
+  answers once that round's checks have a verdict: signed (`sent`, with its number), or
+  waiting for the passkey. The push runs after the answer. A save made while an earlier
+  update is still pushing answers at once without a verdict (`Saved`) and goes out with the
+  next round, so quick saves coalesce: five toggles during one push make two updates, not
+  five. A plain form post, which leads to a new page, still waits for the whole round so
+  that page shows the update stored. The CLI, the auto-update loop and turning Live sync on
+  wait for the whole round too (`try_auto_release`).
+- **The order of a round is the security argument.** (1) Under the git lock: take the time
+  *after* the lock (a delegation that expired or was revoked while the round waited can
+  never sign), note which requests the round covers, pin the exact commit `C`, check every
+  commit since the last update for provenance and the whole range for routine scope (one
+  `mcp` or outside commit, or a hook, MCP server, script or build anywhere, stops the whole
+  batch for the owner's tap), then sign and verify the update in memory. (2) Outside the
+  lock: push exactly `C` by id (`C:refs/heads/<branch>`, never `HEAD`). (3) Under the lock
+  again, with a fresh time: the delegation must still be active and still verify the
+  signature, and no other update may have been stored since step 1; only then is it saved,
+  which wakes the machines. A failed push stores nothing and the change keeps waiting. A
+  delegated update never reloads the MCP gateway (it can't change an MCP server); an agent's
+  `mcp` commit is never pushed or sent without a tap, as before.
+- **One read of each repo per update.** `Repo::remote_info` reads the branch, HEAD, its
+  upstream, how far ahead and the remote's URL in two processes, once per repo per update,
+  replacing about a dozen. `Repo::with_objects` attaches one `git cat-file --batch` session
+  (`ObjectSession`: the same hardened command line and environment as every git process,
+  `maintenance.auto=false` added to all of them, each answer bounded by a watchdog, stopped
+  on drop) and caches for one update's tree listings and range log; the checks and the
+  review read blobs, files at a commit and whole trees through it. The hub keeps each repo
+  handle it opened (`Writer::repo`), `mixtape_fs::change::run_with` takes it, and one `git
+  status` checks every path a change touches.
+- **Delta tree packs.** `GET /api/source/{key}/{commit}` takes `?have=<tree>`: honoured only
+  for a full object id that a stored, verified update pins as that same source's tree
+  (anything else is ignored and the whole tree is sent), it sends a pack without what that
+  tree holds (`Repo::pack_tree_since`). The machine token is checked on every request
+  before anything else. A bounded cache (32 packs, 64 MiB, one entry at most 16 MiB) keeps
+  verified packs and safety verdicts by source, tree, `have` and limits; machines fetching
+  the same update together share the one pack the first request made. mixtaped doesn't ask
+  for deltas yet: `Repo::import_verified_pack_onto` (the staging repo borrows the copy's
+  objects through `objects/info/alternates`, then checks the complete signed tree and its
+  limits as before) is ready for it.
+- **Known edge.** A save that isn't routine, made while an earlier push is still running,
+  answers `Saved` without asking for the tap; Home's Send line shows it waiting. A save the
+  checks signed answers `sent` before its push lands; if the push then fails, nothing is
+  stored and Home shows the change waiting. Both are in the debt register.
+- Tests: `crates/mixtape-web/src/fork_budget.rs`; the round's order and coalescing in
+  `crates/mixtape-web/src/distribute/worker.rs` (a slow remote answers in under 250 ms and
+  lands after, a refused push stores nothing, quick saves go out together, an agent's
+  commit holds the batch, a revocation while waiting for the lock can't sign) and
+  `a_delegation_that_expires_while_a_round_waits_for_the_lock_cannot_sign` in
+  `crates/mixtape-web/src/delegation.rs`; `a_machine_holding_an_earlier_tree_gets_only_whats_new`
+  and `machines_fetching_together_share_one_pack_and_each_token_is_checked` in
+  `crates/mixtape-web/src/distribute.rs`; `crates/mixtape-git/tests/objects.rs` (a handle
+  with a session reads exactly what one without does, `remote_info`, one status for many
+  paths, delta packs onto a copy).
