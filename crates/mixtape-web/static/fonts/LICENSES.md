@@ -1,15 +1,37 @@
 # Font licences
 
 All three families are under the SIL Open Font License 1.1 (https://openfontlicense.org).
-Files come from Fontsource 5.2.6 (latin subset).
+Files come from Fontsource 5.2.6 (latin subset), cut down further with fonttools to what
+the pages draw, each checked to render pixel for pixel as the Fontsource file did at the
+sizes and weights in use:
+
+- `inter.woff2`: the weight axis starts at 400 (nothing uses less; the top master stays,
+  so weights 400 to 900 draw exactly as before), and the off-by-default `frac`, `numr`,
+  `dnom` and `pnum` features go (`tnum` stays: the site uses tabular figures).
+- `alfa-slab-one.woff2`: only the letters of the wordmark `MIXTAPE`, with their kerning
+  and hinting, plus the reference letters FreeType's auto-hinter measures the font by
+  (`THEZOCQSLU`, `fijkdbh`, `xzroesc`, `pqgjy`): without them browsers on Linux place
+  the wordmark a fraction of a pixel lower. `crates/mixtape-web/tests/wordmark.rs` keeps
+  every wordmark that word.
+- `ibm-plex-mono-*.woff2`: hinting kept; only the off-by-default fraction features go.
+
+None keeps glyph names. The recipe, with fonttools 4 (`pip install fonttools[woff]`):
+
+```
+fonttools varLib.instancer inter.woff2 wght=400:900 -o inter-400-900.ttf
+pyftsubset inter-400-900.ttf --unicodes='*' --layout-features=calt,ccmp,locl,kern,mark,mkmk,tnum --no-glyph-names --hinting --flavor=woff2 --output-file=inter.woff2
+pyftsubset alfa-slab-one.woff2 --text=MIXTAPETHEZOCQSLUfijkdbhxzroescpqgjy --layout-features=kern --no-glyph-names --hinting --flavor=woff2 --output-file=alfa-slab-one.woff2
+pyftsubset ibm-plex-mono-400.woff2 --unicodes='*' --layout-features=ccmp,mark --no-glyph-names --hinting --flavor=woff2 --output-file=ibm-plex-mono-400.woff2
+```
 
 | File | Family | Copyright |
 |---|---|---|
-| `inter.woff2` | Inter (variable, wght 100–900) | The Inter Project Authors |
-| `alfa-slab-one.woff2` | Alfa Slab One | JM Solé |
+| `inter.woff2` | Inter (variable, wght 400–900) | The Inter Project Authors |
+| `alfa-slab-one.woff2` | Alfa Slab One (`MIXTAPE` and hinting reference letters) | JM Solé |
 | `ibm-plex-mono-*.woff2` | IBM Plex Mono | IBM Corp. |
 
-`../htmx.min.js` is htmx 2.0.4 (Zero-Clause BSD).
+The desktop app (`desktop/`), Local Mixtape and the site (`site/public/fonts/`) use these
+same files.
 
 ## Agent marks
 

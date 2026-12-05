@@ -11,8 +11,8 @@ use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
-use tauri_plugin_opener::OpenerExt;
 
+use crate::browser;
 use crate::pairing::{self, PairInput};
 use crate::process::{self, RunOutput};
 use crate::setup::{self, HubSetup};
@@ -177,12 +177,12 @@ async fn cli_status(shared: State<'_, Handles>) -> Result<RunOutput, String> {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
-fn open_hub(app: AppHandle, shared: State<'_, Handles>) -> Result<(), String> {
+fn open_hub(shared: State<'_, Handles>) -> Result<(), String> {
     let url = shared
         .snapshot()
         .hub_url()
         .ok_or("This machine isn't paired with a hub yet.")?;
-    open_in_browser(&app, &url)
+    browser::open(&url)
 }
 
 #[tauri::command]
@@ -228,20 +228,10 @@ async fn hub_setup_checks(shared: State<'_, Handles>) -> Result<HubSetup, String
 }
 
 #[tauri::command]
-async fn open_hub_first_run(app: AppHandle, shared: State<'_, Handles>) -> Result<(), String> {
+async fn open_hub_first_run(shared: State<'_, Handles>) -> Result<(), String> {
     let s = Arc::clone(&shared);
     let link = blocking(move || setup::first_run_link(&s.home)).await??;
-    open_in_browser(&app, &link)
-}
-
-/// Opens a hub address in the system browser, where passkeys work; never in this window.
-fn open_in_browser(app: &AppHandle, url: &str) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err("Only https addresses open from here.".to_owned());
-    }
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| format!("Couldn't open the browser: {e}"))
+    browser::open(&link)
 }
 
 /// Tells the window and the tray that something changed.
@@ -312,7 +302,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         ],
     )?;
     TrayIconBuilder::with_id("main")
-        .icon(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+        .icon(Image::from_bytes(include_bytes!(
+            "../../crates/mixtape-web/static/favicon.png"
+        ))?)
         .tooltip("Mixtape")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -320,7 +312,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "hub" => {
                 let url = app.state::<Handles>().snapshot().hub_url();
                 if let Some(url) = url {
-                    let _ = open_in_browser(app, &url);
+                    let _ = browser::open(&url);
                 }
             }
             "local" => {
@@ -364,7 +356,6 @@ pub fn run() {
         syncing: AtomicBool::new(false),
     });
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .manage(shared)
         .invoke_handler(tauri::generate_handler![
             get_status,

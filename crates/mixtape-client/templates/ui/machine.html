@@ -84,7 +84,7 @@
 
 <section class="section" id="next">
   <div class="section-head"><span class="num" aria-hidden="true">IV</span><h2>Next update</h2></div>
-  <div hx-get="{{ page.base }}next" hx-trigger="load" hx-swap="outerHTML">
+  <div data-load="{{ page.base }}next">
     <p class="empty">{{ applied }} Asking the hub what comes next…</p>
   </div>
 </section>

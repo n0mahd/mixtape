@@ -392,7 +392,6 @@
       })[0];
       if (again) again.focus({ preventScroll: true });
     }
-    if (window.htmx && window.htmx.process) window.htmx.process(node);
   }
 
   // Reads the touched parts of the page again from the hub, when the saves' answers

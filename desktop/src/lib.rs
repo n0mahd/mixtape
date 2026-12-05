@@ -6,6 +6,7 @@
 
 pub mod agents;
 pub mod app;
+pub mod browser;
 pub mod pairing;
 pub mod process;
 pub mod services;

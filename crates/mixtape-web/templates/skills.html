@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<form class="toolbar" method="get" action="/skills" role="search"
-      hx-get="/skills" hx-trigger="input delay:200ms from:input[name=q], submit"
-      hx-target="#results" hx-select="#results" hx-swap="outerHTML" hx-push-url="true">
+<form class="toolbar" method="get" action="/skills" role="search" data-live="#results">
   <input type="hidden" name="scope" value="{{ page.scope }}">
   {% if v.attention %}<input type="hidden" name="attention" value="1">{% endif %}
   {% if v.select %}<input type="hidden" name="select" value="1">{% endif %}

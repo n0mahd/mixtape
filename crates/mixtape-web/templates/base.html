@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true}'>
 <title>{% if page.section == "/" %}Mixtape{% else %}{{ page.title }} · Mixtape{% endif %}</title>
 <link rel="icon" href="{{ crate::assets::url("favicon.png")|safe }}" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="{{ crate::assets::url("logo.png")|safe }}">
@@ -15,7 +14,6 @@
 {% endif %}<link rel="stylesheet" href="{{ crate::assets::url("mixtape.css")|safe }}">
 <link rel="stylesheet" href="{{ crate::assets::url("optimistic.css")|safe }}">
 <script src="{{ crate::assets::url("mixtape.js")|safe }}"></script>
-<script src="{{ crate::assets::url("htmx.min.js")|safe }}" defer></script>
 {% if page.signed_in %}<script src="{{ crate::assets::url("passkey.js")|safe }}" defer></script>
 <script src="{{ crate::assets::url("optimistic.js")|safe }}" defer></script>
 {% endif %}

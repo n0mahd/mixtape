@@ -1,6 +1,6 @@
 {#- The machine ledgers, on the Machines page and alone from /machines/list, which the
     page polls so a newly paired machine shows up without a reload. -#}
-<div id="machine-list" class="machine-list" hx-get="/machines/list" hx-trigger="every 10s, visibilitychange from:document" hx-swap="outerHTML" data-poll>
+<div id="machine-list" class="machine-list" data-poll="/machines/list">
   {% for m in machines %}
   <section class="ledger{% if !m.hub && m.clients.is_empty() %} unpaired{% endif %}">
     <div class="ledger-head">
