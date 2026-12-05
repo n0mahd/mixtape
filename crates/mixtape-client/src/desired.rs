@@ -789,7 +789,13 @@ mod tests {
 
     #[test]
     fn the_committed_bytes_pass_and_nothing_else_does() {
-        for odd_name in [false, true] {
+        // APFS rejects non-UTF-8 filenames at the VFS layer (EILSEQ).
+        let cases: &[bool] = if cfg!(target_os = "macos") {
+            &[false]
+        } else {
+            &[false, true]
+        };
+        for &odd_name in cases {
             let (_tmp, dir) = checkout(odd_name);
             let committed = Committed::of(&dir);
             let pinned = committed.0.as_ref().unwrap();

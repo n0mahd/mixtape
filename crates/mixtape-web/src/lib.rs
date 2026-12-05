@@ -1245,7 +1245,9 @@ async fn skill_drawer(
         })
         .find(|r| r.key() == key)
         .ok_or(AppError::NotFound)?;
-    let page = s.page(&headers, "/skills", "Skills", &snap, &scope, true);
+    let mut drawer_headers = headers;
+    drawer_headers.insert(crate::fragments::INTERNAL, HeaderValue::from_static("1"));
+    let page = s.page(&drawer_headers, "/skills", "Skills", &snap, &scope, true);
     let place = skills_place::list_one(&s, &snap, skill, &scope, &page);
     let auto = updates::AutoUpdates::of(&s, &snap, page.signed_in);
     Ok(Html(

@@ -134,6 +134,16 @@ impl Worker {
 
 /// The round loop: rounds until every request is covered, then stops.
 async fn run(s: AppState, w: Arc<Writer>) {
+    struct RunGuard(Arc<Writer>);
+    impl Drop for RunGuard {
+        fn drop(&mut self) {
+            self.0.sync.update(|st| {
+                st.running = false;
+                st.pushing = false;
+            });
+        }
+    }
+    let _guard = RunGuard(Arc::clone(&w));
     loop {
         let (writer, sources) = (Arc::clone(&w), Arc::clone(&s.sources));
         let checked = tokio::task::spawn_blocking(move || check_and_sign(&writer, &sources))

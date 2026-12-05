@@ -3014,11 +3014,12 @@ impl Repo {
             return Ok(std::sync::Arc::clone(hit));
         }
         let format = format!(
-            "--format=%m%H%x09%(trailers:key={MIXTAPE_TRAILER_KEY},valueonly,separator=%x2C)%x09%s"
+            "--format=%m%H%x1f%(trailers:key={MIXTAPE_TRAILER_KEY},valueonly,unfold,separator=%x1e)%x1f%s"
         );
         let out = self.git(
             &[
                 "log",
+                "-z",
                 "--boundary",
                 "--no-color",
                 "--no-show-signature",
@@ -3028,22 +3029,31 @@ impl Repo {
             LOCAL_TIMEOUT,
         )?;
         let mut log = objects::RangeLog::default();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let Some((mark_id, rest)) = line.split_once('\t') else {
+        for record in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let record = String::from_utf8_lossy(record);
+            let mut parts = record.split('\x1f');
+            let (Some(mark_id), Some(trailer), Some(subject), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                // Malformed record: mark as an untrusted commit with no trailers.
+                log.commits.push((String::new(), Vec::new(), String::new()));
                 continue;
             };
-            let (trailer, subject) = rest.split_once('\t').unwrap_or((rest, ""));
             if let Some(id) = mark_id.strip_prefix('-') {
                 log.boundary.push(id.to_owned());
                 continue;
             }
             let id = mark_id.trim_start_matches(['>', '<']);
-            let values: Vec<String> = trailer
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let values: Vec<String> = if trailer.contains('\t') {
+                Vec::new()
+            } else {
+                trailer
+                    .split('\x1e')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            };
             log.commits
                 .push((id.to_owned(), values, subject.to_owned()));
         }

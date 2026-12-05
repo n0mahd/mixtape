@@ -1511,7 +1511,7 @@ async fn finish_save(
             if !want_send {
                 return Ok(done(next, false, false, None));
             }
-            let (needs_tap, sent, update) = crate::change::send_after_save(s, json).await;
+            let (needs_tap, sent, update) = crate::change::send_after_save(s, false).await;
             if sent {
                 next.push_str("&sent=1");
             }
