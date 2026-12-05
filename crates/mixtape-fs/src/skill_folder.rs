@@ -13,6 +13,7 @@ use mixtape_core::distribution::HarnessView;
 
 use crate::Sources;
 use crate::library::{self, LibraryError};
+use crate::read_cache::ReadCache;
 
 /// The repo a skill's home is in, and the folder's path inside it.
 #[must_use]
@@ -139,6 +140,18 @@ pub fn same_named(
     catalog: &Catalog,
     harnesses: &[HarnessView],
 ) -> BTreeMap<String, Vec<Copy>> {
+    same_named_with(sources, catalog, harnesses, None)
+}
+
+/// [`same_named`], fingerprinting folders through the hub's page memo
+/// ([`ReadCache::exact_digest`]), which gives the same fingerprints.
+#[must_use]
+pub fn same_named_with(
+    sources: &Sources,
+    catalog: &Catalog,
+    harnesses: &[HarnessView],
+    cache: Option<&ReadCache>,
+) -> BTreeMap<String, Vec<Copy>> {
     use mixtape_core::distribution::InstalledSkill;
     // name -> (shown, folder, in store)
     let mut places: BTreeMap<String, Vec<(String, PathBuf, bool)>> = BTreeMap::new();
@@ -180,7 +193,10 @@ pub fn same_named(
                 .into_iter()
                 .map(|(shown, folder, in_store)| Copy {
                     shown,
-                    digest: digest_of(&folder),
+                    digest: match cache {
+                        Some(c) => c.exact_digest(&folder),
+                        None => digest_of(&folder),
+                    },
                     in_store,
                 })
                 .collect();

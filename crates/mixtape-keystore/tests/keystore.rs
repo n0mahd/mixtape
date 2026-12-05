@@ -74,10 +74,16 @@ fn the_folder_and_every_file_are_private() {
     assert_eq!(mode(&ks.dir().join("identity.txt")), 0o600);
     assert_eq!(mode(&ks.dir().join("search.age")), 0o600);
 
-    // A folder someone opened up is closed again when the hub opens it.
+    // A folder or identity someone opened up is closed again when the hub opens it.
     std::fs::set_permissions(ks.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        ks.dir().join("identity.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
     let ks = Keystore::open(tmp.path()).unwrap();
     assert_eq!(mode(ks.dir()), 0o700);
+    assert_eq!(mode(&ks.dir().join("identity.txt")), 0o600);
 }
 
 #[test]

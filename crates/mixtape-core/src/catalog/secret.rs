@@ -11,6 +11,14 @@
 //! name too. It errs on the side of "secret": a false alarm costs the owner a rename, a
 //! miss puts a key in git.
 
+use std::borrow::Cow;
+
+#[cfg(test)]
+pub(crate) mod oracle;
+pub(crate) mod quick;
+
+use quick::{Needles, contains_squashed};
+
 /// What the owner reads when a value is refused.
 pub const REFUSAL: &str = "This looks like a key or token, so it can't go in mcp.toml. Set it as a key on the MCP page and name it as {secret:<name>} in a hub or remote server.";
 
@@ -262,10 +270,9 @@ fn long_hex(token: &str) -> bool {
 
 /// A JSON web token: three base64url parts, the first a JSON header.
 fn jwt(token: &str) -> bool {
-    let parts: Vec<&str> = token.split('.').collect();
-    parts.len() == 3
-        && token.starts_with("eyJ")
-        && parts.iter().all(|p| {
+    token.starts_with("eyJ")
+        && token.split('.').count() == 3
+        && token.split('.').all(|p| {
             p.len() >= 4
                 && p.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -770,14 +777,16 @@ fn private_key_block(line: &str, next: Option<&str>) -> bool {
 
 /// The lines of `text` with their numbers, a string continued on the next line
 /// (`("abc"` then `"def")`) joined to its first line, and strings joined by `+` read as one.
-fn logical_lines(text: &str) -> Vec<(usize, String)> {
-    let mut out: Vec<(usize, String)> = Vec::new();
+/// A line nothing is joined to is borrowed, not copied.
+fn logical_lines(text: &str) -> Vec<(usize, Cow<'_, str>)> {
+    let mut out: Vec<(usize, Cow<'_, str>)> = Vec::new();
     let mut open = false;
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim_end_matches('\r');
         let t = line.trim_start();
         let continues = open && t.starts_with(['"', '\'']);
         if continues && let Some((_, last)) = out.last_mut() {
+            let last = last.to_mut();
             let q = t.chars().next().unwrap_or('"');
             if last.ends_with(q) {
                 last.pop();
@@ -786,39 +795,52 @@ fn logical_lines(text: &str) -> Vec<(usize, String)> {
                 last.push_str(t);
             }
         } else {
-            out.push((i + 1, line.to_owned()));
+            out.push((i + 1, Cow::Borrowed(line)));
         }
         open = out.last().is_some_and(|(_, l)| {
             let l = l.trim_end();
             l.ends_with(['"', '\'']) && l.contains('(') && !l.contains(')')
         });
     }
+    // Every joint holds a `+`; a line without one has none to take out.
     for (_, l) in &mut out {
-        for joint in ["\" + \"", "' + '", "\"+\"", "'+'"] {
-            *l = l.replace(joint, "");
+        if l.contains('+') {
+            for joint in ["\" + \"", "' + '", "\"+\"", "'+'"] {
+                if l.contains(joint) {
+                    *l = Cow::Owned(l.replace(joint, ""));
+                }
+            }
         }
     }
     out
 }
 
 fn secret_in_line(line: &str, shell: bool) -> bool {
+    const HOOK: Needles<1> = Needles::new(["hook"]);
+    const SCHEME: Needles<3> = Needles::new(["bearer ", "basic ", "authorization:"]);
     let t = line.trim_start();
     let comment = (t.starts_with('#') && !t.starts_with("#!"))
         || t.starts_with("//")
         || t.starts_with("/*")
         || t.starts_with("* ")
         || t.starts_with("-- ");
-    // A key's own shape counts anywhere, comments and prose included.
-    let shaped =
-        webhook_url(line) || bot_token(line) || token_words(line).any(|w| known_token(w) || jwt(w));
+    // A key's own shape counts anywhere, comments and prose included. Each check below
+    // runs only when the line holds what it looks for (`hook`, `bearer `, `-u`, …); the
+    // answer is the same as running them all (`super::tests::the_fast_paths_change_no_answer`
+    // in `crate::scan` checks it against `oracle`).
+    let shaped = (HOOK.in_text(line) && webhook_url(line))
+        || bot_token(line)
+        // A key-shaped word is 14 characters at least (a JWT's three parts of 4, or a
+        // prefix and 12 more).
+        || token_words(line).any(|w| w.len() >= 14 && (known_token(w) || jwt(w)));
     if shaped || comment {
         return shaped;
     }
     password_in_url(line)
         || expansion_default(line, shell)
-        || scheme_literal(line)
-        || command_credential(line)
-        || auth_tuple(line, shell)
+        || (SCHEME.in_text(line) && scheme_literal(line))
+        || ((line.contains("-u") || line.contains("-p")) && command_credential(line))
+        || (line.contains('(') && contains_squashed(line, "auth=(") && auth_tuple(line, shell))
         || assigned_literal(line, shell)
 }
 
@@ -847,29 +869,31 @@ fn webhook_url(line: &str) -> bool {
 }
 
 /// The words of a line a token is made of, without the names of variables (`$npm_x`).
+/// Word characters are all ASCII, so the line is read as bytes: any byte of a wider
+/// character ends a word, as the character would.
 fn token_words(line: &str) -> impl Iterator<Item = &str> {
     let b = line.as_bytes();
-    let mut words = Vec::new();
     let mut start = None;
-    for (i, c) in line
-        .char_indices()
-        .chain(std::iter::once((line.len(), ' ')))
-    {
-        let part = c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-        match (part, start) {
-            (true, None) => start = Some(i),
-            (false, Some(s)) => {
-                let variable =
-                    s > 0 && (b[s - 1] == b'$' || (b[s - 1] == b'{' && s > 1 && b[s - 2] == b'$'));
-                if !variable {
-                    words.push(&line[s..i]);
+    b.iter()
+        .copied()
+        .chain(std::iter::once(b' '))
+        .enumerate()
+        .filter_map(move |(i, c)| {
+            let part = c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
+            match (part, start) {
+                (true, None) => {
+                    start = Some(i);
+                    None
                 }
-                start = None;
+                (false, Some(s)) => {
+                    start = None;
+                    let variable = s > 0
+                        && (b[s - 1] == b'$' || (b[s - 1] == b'{' && s > 1 && b[s - 2] == b'$'));
+                    (!variable).then(|| &line[s..i])
+                }
+                _ => None,
             }
-            _ => {}
-        }
-    }
-    words.into_iter()
+        })
 }
 
 /// A word starting with a known key prefix and a random-looking rest (a digit run, an
@@ -1058,6 +1082,29 @@ const ID_LIKE: [&str; 13] = [
     "GUID", "ETAG", "COMMIT",
 ];
 
+/// A cheap test that [`secret_key_name`] could hold for `name`: a strong name has a word
+/// from [`STRONG_WORDS`] or [`STRONG_ENDINGS`], and every one of those holds one of these.
+/// A word is part of the name, so the name holds it too (in any case).
+fn may_name_a_secret(name: &str) -> bool {
+    const PARTS: Needles<14> = Needles::new([
+        "key",
+        "token",
+        "secret",
+        "pass",
+        "pw",
+        "pin",
+        "cred",
+        "bearer",
+        "authorization",
+        "sig",
+        "webhook",
+        "headers",
+        "pat",
+        "otp",
+    ]);
+    PARTS.in_text(name)
+}
+
 /// Whether `name` says its value is a credential, for an assignment in a script: a strong
 /// name ([`hint`]), but not one that only describes a key ([`DESCRIBES`]), a lookup key
 /// ([`LOOKUP`]), nor one of the short words that alone usually mean something else: `key`
@@ -1212,6 +1259,10 @@ fn literal_value(value: &str, quote: Option<char>, shell: bool, name: &[String])
 /// in a header written in a string (`"X-Api-Key: v"`), or as a fallback default
 /// (`os.getenv("PW", "…")`, `process.env.X || "…"`).
 fn assigned_literal(line: &str, shell: bool) -> bool {
+    // Every assignment below has an `=` or a `:`.
+    if !line.contains(['=', ':']) {
+        return false;
+    }
     let b = line.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
     let first_word = line.trim_start().trim_start_matches("- ");
@@ -1226,7 +1277,7 @@ fn assigned_literal(line: &str, shell: bool) -> bool {
             i += 1;
         }
         let name = &line[start..i];
-        if !secret_key_name(name) {
+        if !may_name_a_secret(name) || !secret_key_name(name) {
             continue;
         }
         let words = words(name);

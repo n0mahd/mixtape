@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use mixtape_keystore::Keystore;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use mixtape_core::catalog::mcp_gateway::EnvValue;
@@ -41,6 +41,10 @@ pub struct HubCommand {
 const HANDSHAKE_VERSION: &str = "2025-11-25";
 const CALL_TIMEOUT: Duration = Duration::from_mins(5);
 const MAX_LINE: usize = 16 * 1024 * 1024;
+/// Calls one child may have waiting for answers; past it a call is answered "busy" at once.
+const MAX_PENDING: usize = 1024;
+/// How often calls whose caller gave up waiting are dropped from a child's table.
+const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 struct Call {
     msg: Value,
@@ -513,6 +517,120 @@ async fn supervise(
     }
 }
 
+/// A child's stdout, line by line, holding at most `max` bytes of any one line: a longer
+/// line is read past and dropped as it streams, so a child that never ends a line can't
+/// make the hub hold it. Cancel safe, as `select!` needs: what has been read is kept in
+/// `self` between polls.
+struct Lines<R> {
+    reader: R,
+    line: Vec<u8>,
+    /// The line being read is over `max` and is being skipped to its end.
+    skipping: bool,
+    max: usize,
+}
+
+/// One line read: its bytes, or that it was too long and dropped.
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    Text(Vec<u8>),
+    TooLong,
+}
+
+impl<R: AsyncBufRead + Unpin> Lines<R> {
+    const fn new(reader: R, max: usize) -> Self {
+        Self {
+            reader,
+            line: Vec::new(),
+            skipping: false,
+            max,
+        }
+    }
+
+    /// The next line, without its newline; None at the end of the stream.
+    async fn next(&mut self) -> std::io::Result<Option<Line>> {
+        loop {
+            let chunk = self.reader.fill_buf().await?;
+            if chunk.is_empty() {
+                // The end: a last line without a newline still counts.
+                if self.line.is_empty() && !self.skipping {
+                    return Ok(None);
+                }
+                return Ok(Some(self.finish()));
+            }
+            let (part, used, ends) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(i) => (&chunk[..i], i + 1, true),
+                None => (chunk, chunk.len(), false),
+            };
+            if !self.skipping {
+                if self.line.len() + part.len() > self.max {
+                    self.skipping = true;
+                    self.line = Vec::new();
+                } else {
+                    self.line.extend_from_slice(part);
+                }
+            }
+            self.reader.consume(used);
+            if ends {
+                return Ok(Some(self.finish()));
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Line {
+        if std::mem::take(&mut self.skipping) {
+            return Line::TooLong;
+        }
+        let line = std::mem::take(&mut self.line);
+        // Don't keep a big buffer's memory for the short lines that follow.
+        if line.capacity() <= 64 * 1024 {
+            self.line = Vec::with_capacity(line.capacity());
+        }
+        Line::Text(line)
+    }
+}
+
+/// The calls sent to one child and not yet answered, by the id the hub gave them, with the
+/// caller's own id. Bounded: a caller that gave up waiting (its receiver dropped) frees its
+/// place at the next sweep, and past `max` live calls a new one is refused.
+struct Pending {
+    calls: HashMap<u64, (Value, oneshot::Sender<Value>)>,
+    max: usize,
+}
+
+impl Pending {
+    fn new(max: usize) -> Self {
+        Self {
+            calls: HashMap::new(),
+            max,
+        }
+    }
+
+    /// Drops the calls whose caller stopped waiting.
+    fn sweep(&mut self) {
+        self.calls.retain(|_, (_, reply)| !reply.is_closed());
+    }
+
+    /// Whether one more call may wait, after dropping abandoned ones when full.
+    fn has_room(&mut self) -> bool {
+        if self.calls.len() >= self.max {
+            self.sweep();
+        }
+        self.calls.len() < self.max
+    }
+
+    fn insert(&mut self, ours: u64, theirs: Value, reply: oneshot::Sender<Value>) {
+        self.calls.insert(ours, (theirs, reply));
+    }
+
+    fn take(&mut self, ours: u64) -> Option<(Value, oneshot::Sender<Value>)> {
+        self.calls.remove(&ours)
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = (Value, oneshot::Sender<Value>)> + '_ {
+        self.calls.drain().map(|(_, call)| call)
+    }
+}
+
 fn unavailable(msg: &Value) -> Value {
     crate::rpc::error(
         msg.get("id"),
@@ -537,7 +655,10 @@ async fn run_child(
 ) -> Result<(), String> {
     let mut child = cmd.spawn().map_err(|e| format!("can't start: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
+    let mut lines = Lines::new(
+        BufReader::new(child.stdout.take().ok_or("no stdout")?),
+        MAX_LINE,
+    );
     tracing::info!("hub server {name} started");
 
     let hello = serde_json::json!({
@@ -553,22 +674,23 @@ async fn run_child(
         .map_err(|e| e.to_string())?;
 
     let mut next_id: u64 = 1;
-    let mut pending: HashMap<u64, (Value, oneshot::Sender<Value>)> = HashMap::new();
+    let mut pending = Pending::new(MAX_PENDING);
+    let mut sweep = tokio::time::interval(SWEEP_EVERY);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = lines.next() => {
                 let Some(line) = line.map_err(|e| e.to_string())? else {
-                    for (_, (id, reply)) in pending.drain() {
+                    for (id, reply) in pending.drain() {
                         let _ = reply.send(unavailable(&serde_json::json!({ "id": id })));
                     }
                     let _ = child.wait().await;
                     return Ok(());
                 };
-                if line.len() > MAX_LINE {
-                    continue;
-                }
-                // Lines that aren't JSON-RPC (a stray banner) are ignored.
-                let Ok(mut msg) = serde_json::from_str::<Value>(&line) else { continue };
+                // A line over MAX_LINE was dropped as it came; lines that aren't JSON-RPC
+                // (a stray banner) are ignored.
+                let Line::Text(line) = line else { continue };
+                let Ok(mut msg) = serde_json::from_slice::<Value>(&line) else { continue };
                 let has_method = msg.get("method").is_some();
                 let id = msg.get("id").cloned();
                 match (has_method, id) {
@@ -583,7 +705,7 @@ async fn run_child(
                         init.send_replace(Some(Arc::new(result)));
                     }
                     (false, Some(Value::Number(n))) => {
-                        if let Some((their_id, reply)) = n.as_u64().and_then(|k| pending.remove(&k)) {
+                        if let Some((their_id, reply)) = n.as_u64().and_then(|k| pending.take(k)) {
                             msg["id"] = their_id;
                             let _ = reply.send(msg);
                         }
@@ -591,15 +713,121 @@ async fn run_child(
                     _ => {}
                 }
             }
+            _ = sweep.tick() => {
+                // Callers that gave up waiting (Handle::request's timeout) leave their
+                // entry here until the child answers, which it may never do.
+                pending.sweep();
+            }
             call = calls.recv(), if init.borrow().is_some() => {
                 let Some(Call { mut msg, reply }) = call else { return Ok(()) };
+                if !pending.has_room() {
+                    let _ = reply.send(crate::rpc::error(
+                        msg.get("id"),
+                        crate::rpc::INTERNAL,
+                        "The server on the hub is busy with other calls; try again shortly.",
+                    ));
+                    continue;
+                }
                 let their_id = msg.get("id").cloned().unwrap_or(Value::Null);
                 let ours = next_id;
                 next_id += 1;
                 msg["id"] = Value::from(ours);
-                pending.insert(ours, (their_id, reply));
+                pending.insert(ours, their_id, reply);
                 write_line(&mut stdin, &msg).await.map_err(|e| e.to_string())?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lines_tests {
+    use super::{Line, Lines};
+
+    async fn all(input: &[u8], max: usize) -> Vec<Line> {
+        // A small buffer, so lines cross many reads.
+        let mut lines = Lines::new(tokio::io::BufReader::with_capacity(7, input), max);
+        let mut out = Vec::new();
+        while let Some(line) = lines.next().await.unwrap() {
+            out.push(line);
+        }
+        out
+    }
+
+    fn text(s: &str) -> Line {
+        Line::Text(s.as_bytes().to_vec())
+    }
+
+    #[tokio::test]
+    async fn lines_over_the_limit_are_dropped_and_the_next_one_still_reads() {
+        let long = "x".repeat(100);
+        let input = format!("short\n{long}\n{{\"id\":1}}\n\nlast");
+        assert_eq!(
+            all(input.as_bytes(), 32).await,
+            [
+                text("short"),
+                Line::TooLong,
+                text("{\"id\":1}"),
+                text(""),
+                text("last")
+            ]
+        );
+        // Exactly the limit is kept; one over isn't.
+        assert_eq!(
+            all(b"abcd\nabcde\n", 4).await,
+            [text("abcd"), Line::TooLong]
+        );
+        // A long last line without a newline is dropped too.
+        assert_eq!(all(long.as_bytes(), 32).await, [Line::TooLong]);
+        assert_eq!(all(b"", 32).await, []);
+    }
+
+    /// The hub never holds more than the limit of a line, however long it runs.
+    #[tokio::test]
+    async fn an_endless_line_never_grows_the_buffer_past_the_limit() {
+        let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..256 {
+                tx.write_all(&chunk).await.unwrap();
+            }
+            tx.write_all(b"\n{}\n").await.unwrap();
+        });
+        let mut lines = Lines::new(tokio::io::BufReader::new(rx), 1024);
+        assert_eq!(lines.next().await.unwrap(), Some(Line::TooLong));
+        assert!(lines.line.capacity() <= 1024);
+        assert_eq!(lines.next().await.unwrap(), Some(text("{}")));
+        writer.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    use super::Pending;
+
+    #[test]
+    fn calls_whose_caller_gave_up_are_dropped_and_the_table_is_bounded() {
+        let mut p = Pending::new(2);
+        let (a, a_rx) = oneshot::channel();
+        let (b, b_rx) = oneshot::channel();
+        p.insert(1, json!("a"), a);
+        p.insert(2, json!("b"), b);
+        // Full while both callers wait.
+        assert!(!p.has_room());
+        // The first caller times out: its place frees.
+        drop(a_rx);
+        assert!(p.has_room());
+        assert!(p.take(1).is_none(), "the abandoned call is gone");
+        let (c, _c_rx) = oneshot::channel();
+        p.insert(3, json!("c"), c);
+        assert!(!p.has_room());
+        // A periodic sweep drops abandoned calls too, without a new call arriving.
+        drop(b_rx);
+        p.sweep();
+        assert!(p.take(2).is_none());
+        assert_eq!(p.take(3).map(|(theirs, _)| theirs), Some(json!("c")));
     }
 }

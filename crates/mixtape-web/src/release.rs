@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
 use mixtape_core::kernel::TreeHash;
 use mixtape_core::release::{
@@ -13,6 +12,7 @@ use mixtape_core::release::{
     Source, SourceId, without_credentials,
 };
 use mixtape_fs::Sources;
+use mixtape_fs::read_cache::{PathKey, ReadCache};
 use mixtape_verify::VerifiedRelease;
 
 /// A repo left out of an update, and why.
@@ -108,45 +108,60 @@ pub fn build(
 /// The mixtaped builds in the hub's `dist` folder (`mixtaped-<target>`), by target with
 /// their SHA-256: what an update the owner's passkey signs names for machines to run
 /// (decision "Signed self-updating mixtaped"). Only owner-signed updates take them from here;
-/// a delegated one carries the last signed update's forward. Each file is hashed again
-/// only when its size or modification time changes.
+/// a delegated one carries the last signed update's forward. Every file is hashed afresh:
+/// what an update names is never taken from a memo (pages use [`client_builds_shown`]).
 #[must_use]
 pub fn client_builds(dist: &Path) -> BTreeMap<String, ClientBuild> {
-    type Seen = HashMap<PathBuf, (u64, SystemTime, String)>;
+    builds(dist, |path, _| sha256_file(path).ok())
+}
+
+/// [`client_builds`] for a page (the "new builds are ready" line): a file is hashed again
+/// only when its stat ([`PathKey`]: device, inode, size, mode, times, and a link's target)
+/// changes, and one changed within the racy window of its last hash is always hashed again,
+/// so a build replaced in the same clock tick is never missed.
+#[must_use]
+pub fn client_builds_shown(dist: &Path) -> BTreeMap<String, ClientBuild> {
+    type Seen = HashMap<PathBuf, (PathKey, i128, String)>;
     static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
     let seen = SEEN.get_or_init(Mutex::default);
+    builds(dist, |path, key| {
+        let known = seen.lock().ok().and_then(|map| {
+            map.get(path)
+                .filter(|(k, at, _)| k == key && key.settled_at(*at))
+                .map(|(_, _, sha)| sha.clone())
+        });
+        if known.is_some() {
+            return known;
+        }
+        let at = ReadCache::now();
+        let sha = sha256_file(path).ok()?;
+        if let Ok(mut map) = seen.lock() {
+            map.insert(path.to_path_buf(), (key.clone(), at, sha.clone()));
+        }
+        Some(sha)
+    })
+}
+
+fn builds(
+    dist: &Path,
+    sha: impl Fn(&Path, &PathKey) -> Option<String>,
+) -> BTreeMap<String, ClientBuild> {
     let mut out = BTreeMap::new();
     for target in CLIENT_TARGETS {
         let path = dist.join(format!("mixtaped-{target}"));
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
-        if !meta.is_file() {
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        let known = seen.lock().ok().and_then(|map| {
-            map.get(&path)
-                .filter(|(len, at, _)| *len == meta.len() && *at == modified)
-                .map(|(_, _, sha)| sha.clone())
-        });
-        let sha = if let Some(sha) = known {
-            sha
-        } else {
-            let Ok(sha) = sha256_file(&path) else {
-                continue;
-            };
-            if let Ok(mut map) = seen.lock() {
-                map.insert(path, (meta.len(), modified, sha.clone()));
-            }
-            sha
+        let Some(key) = PathKey::read(&path) else {
+            continue;
+        };
+        let Some(sha256) = sha(&path, &key) else {
+            continue;
         };
         out.insert(
             target.to_owned(),
             ClientBuild {
-                sha256: sha,
+                sha256,
                 version: None,
             },
         );
@@ -291,6 +306,15 @@ impl Store {
 
     fn path(&self, number: u64) -> PathBuf {
         self.dir.join(format!("{number:08}.json"))
+    }
+
+    /// The folder's stat, which changes whenever an update is stored or removed: what a
+    /// page's memo of anything read from the releases is keyed by. None when the folder
+    /// changed within the racy window, so nothing is kept from a read that might miss it.
+    #[must_use]
+    pub fn stat_key(&self) -> Option<PathKey> {
+        let key = PathKey::read(&self.dir)?;
+        key.settled_at(ReadCache::now()).then_some(key)
     }
 
     /// Release numbers present, ascending.

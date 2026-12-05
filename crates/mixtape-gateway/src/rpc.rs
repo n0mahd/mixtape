@@ -14,6 +14,9 @@ pub struct Message {
     /// The message as parsed, written out again: what is checked is exactly what goes on
     /// (a key given twice in the body counts once, as it was read).
     pub canonical: Vec<u8>,
+    /// The same message as a value: `canonical` is this written out, so nothing need
+    /// parse the body again.
+    pub parsed: Value,
 }
 
 impl Message {
@@ -50,6 +53,7 @@ pub fn read(body: &[u8]) -> Result<Message, &'static str> {
         method,
         tool,
         canonical: serde_json::to_vec(&v).map_err(|_| "The body isn't JSON.")?,
+        parsed: v,
     })
 }
 

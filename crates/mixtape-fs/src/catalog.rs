@@ -1,5 +1,7 @@
 use std::io::{self, Read as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
@@ -15,6 +17,7 @@ use mixtape_harness::commands::quote_plain_values;
 use serde::de::DeserializeOwned;
 
 use crate::paths::Sources;
+use crate::read_cache::{PathKey, ReadCache, StatKey};
 
 /// Files bigger than this are skipped with a problem instead of read.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -52,10 +55,25 @@ pub fn parse_skill_frontmatter(text: &str) -> Result<SkillFrontmatter, String> {
 /// [`Problem`] next to the items that did load.
 #[must_use]
 pub fn load_catalog(sources: &Sources) -> Catalog {
+    load_catalog_with(sources, None)
+}
+
+/// [`load_catalog`], with the content scanner's answers taken from `cache` where it
+/// already holds them (the same answers: it is keyed by the bytes). For the hub's page
+/// snapshot only; anything that is sent or signed calls [`load_catalog`].
+///
+/// Files are read one after another, in the same order and against the same budgets, and
+/// the scanner then runs on what was read on several threads; the result is the same as
+/// scanning each file as it is read.
+#[must_use]
+pub fn load_catalog_with(sources: &Sources, cache: Option<&ReadCache>) -> Catalog {
     let mut r = Reader {
         sources,
         catalog: Catalog::default(),
         bytes: 0,
+        cache,
+        jobs: Vec::new(),
+        ranges: Ranges::default(),
     };
 
     if let Some(knowledge) = r.open_root(&sources.knowledge) {
@@ -118,17 +136,146 @@ pub fn load_catalog(sources: &Sources) -> Catalog {
         r.load_hooks(&dir, &project.root, ".agents/hooks", &scope);
     }
 
+    r.flag_all();
     r.catalog.sort();
     r.catalog
+}
+
+/// One piece of a catalog item's flags, worked out after every file is read.
+enum Job {
+    /// Scan this text; the flags name `file` when there is one.
+    Text {
+        text: String,
+        format: Format,
+        file: Option<String>,
+    },
+    /// Scan a file's bytes (if UTF-8), and remember in the cache which bytes it held.
+    File {
+        path: PathBuf,
+        key: PathKey,
+        seen_ns: i128,
+        bytes: Vec<u8>,
+        format: Format,
+        file: String,
+    },
+    /// Flags already known.
+    Ready(Vec<Flag>),
+}
+
+impl Job {
+    fn run(&self, cache: Option<&ReadCache>) -> Vec<Flag> {
+        let tag = |flags: Vec<Flag>, file: Option<&str>| match file {
+            Some(f) => flags.into_iter().map(|x| x.in_file(f)).collect(),
+            None => flags,
+        };
+        match self {
+            Self::Text { text, format, file } => {
+                let flags = cache.map_or_else(|| scan(text, *format), |c| c.scan(text, *format));
+                tag(flags, file.as_deref())
+            }
+            Self::File {
+                path,
+                key,
+                seen_ns,
+                bytes,
+                format,
+                file,
+            } => {
+                let flags = match cache {
+                    Some(c) => c.scan_file(path, key.clone(), *seen_ns, bytes, *format),
+                    None => {
+                        std::str::from_utf8(bytes).map_or_else(|_| Vec::new(), |t| scan(t, *format))
+                    }
+                };
+                tag(flags, Some(file))
+            }
+            Self::Ready(flags) => flags.clone(),
+        }
+    }
+}
+
+/// Which jobs make each item's flags, item by item in the order they were added.
+#[derive(Default)]
+struct Ranges {
+    instructions: Vec<Range<usize>>,
+    skills: Vec<Range<usize>>,
+    memory: Vec<Range<usize>>,
+    hooks: Vec<Range<usize>>,
+}
+
+/// Runs every job, on up to eight threads, each result in its job's place.
+fn run_jobs(jobs: &[Job], cache: Option<&ReadCache>) -> Vec<Vec<Flag>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(8)
+        .min(jobs.len() / 4 + 1);
+    if workers <= 1 {
+        return jobs.iter().map(|j| j.run(cache)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, Vec<Flag>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        mine.push((i, job.run(cache)));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, f)| f).collect()
 }
 
 struct Reader<'a> {
     sources: &'a Sources,
     catalog: Catalog,
     bytes: u64,
+    cache: Option<&'a ReadCache>,
+    /// Scanning still to do, item by item (`ranges`).
+    jobs: Vec<Job>,
+    ranges: Ranges,
 }
 
 impl Reader<'_> {
+    /// Scans everything read, then gives each item its flags.
+    fn flag_all(&mut self) {
+        let results = run_jobs(&self.jobs, self.cache);
+        let flags = |r: &Range<usize>| results[r.clone()].concat();
+        let c = &mut self.catalog;
+        for (item, r) in c.instructions.iter_mut().zip(&self.ranges.instructions) {
+            item.flags = flags(r);
+        }
+        for (item, r) in c.skills.iter_mut().zip(&self.ranges.skills) {
+            item.flags = flags(r);
+        }
+        for (item, r) in c.memory.iter_mut().zip(&self.ranges.memory) {
+            item.flags = flags(r);
+        }
+        for (item, r) in c.hooks.iter_mut().zip(&self.ranges.hooks) {
+            item.flags = flags(r);
+        }
+        self.jobs.clear();
+    }
+
+    /// Adds a text to scan for the item being read.
+    fn scan_later(&mut self, text: &str, format: Format, file: Option<&str>) {
+        self.jobs.push(Job::Text {
+            text: text.to_owned(),
+            format,
+            file: file.map(str::to_owned),
+        });
+    }
+
     fn problem(&mut self, path: &Path, message: impl Into<String>) {
         self.catalog.problems.push(Problem {
             path: self.sources.display(path),
@@ -255,11 +402,14 @@ impl Reader<'_> {
     fn load_instruction(&mut self, dir: &Dir, root: &Path, file: &str, scope: &Scope) {
         let shown = root.join(file);
         if let Some(text) = self.read_text(dir, &shown, file) {
+            let start = self.jobs.len();
+            self.scan_later(&text, Format::Markdown, None);
+            self.ranges.instructions.push(start..self.jobs.len());
             self.catalog.instructions.push(InstructionFile {
                 scope: scope.clone(),
                 file_name: file.to_owned(),
                 path: self.sources.display(&shown),
-                flags: scan(&text, Format::Markdown),
+                flags: Vec::new(),
                 body: Untrusted::new(Markdown(text)),
             });
         }
@@ -350,8 +500,10 @@ impl Reader<'_> {
             if let Some(why) = &skipped {
                 self.problem(&shown, why.clone());
             }
-            let mut flags = scan(&text, Format::Markdown);
-            flags.extend(self.scan_other_files(&folder, &files));
+            let start = self.jobs.len();
+            self.scan_later(&text, Format::Markdown, None);
+            self.scan_other_files(&folder, &shown, &files);
+            self.ranges.skills.push(start..self.jobs.len());
             self.catalog.skills.push(Skill {
                 name: slug,
                 home: home.clone(),
@@ -362,16 +514,16 @@ impl Reader<'_> {
                 executables,
                 skipped,
                 body: Untrusted::new(Markdown(body)),
-                flags,
+                flags: Vec::new(),
             });
         }
     }
 
     /// Flags in a skill's other files. Text files are scanned within the budgets; a text
     /// file past them is flagged as not scanned; files that aren't UTF-8 text (images,
-    /// archives) are skipped.
-    fn scan_other_files(&mut self, folder: &Dir, files: &[String]) -> Vec<Flag> {
-        let mut flags = Vec::new();
+    /// archives) are skipped. With a cache, a file whose stat shows it unchanged since it
+    /// was last read isn't read again: it counts against the budgets as if it were.
+    fn scan_other_files(&mut self, folder: &Dir, shown: &Path, files: &[String]) {
         let mut used = 0u64;
         for file in files {
             let Ok(meta) = folder.metadata(file) else {
@@ -386,11 +538,36 @@ impl Reader<'_> {
                 || self.bytes + size > MAX_SNAPSHOT_BYTES
             {
                 if looks_like_text(folder, file) {
-                    flags.push(
+                    self.jobs.push(Job::Ready(vec![
                         not_scanned("Too large to check, or past what Mixtape reads for one skill")
                             .in_file(file),
-                    );
+                    ]));
                 }
+                continue;
+            }
+            let format = Format::of(file);
+            let path = shown.join(file);
+            let seen_ns = ReadCache::now();
+            // Only a plain file (not a link) is remembered by its stat.
+            let key = self.cache.and_then(|_| {
+                folder
+                    .symlink_metadata(file)
+                    .ok()
+                    .filter(cap_std::fs::Metadata::is_file)
+                    .map(|l| PathKey {
+                        lstat: StatKey::of_cap(&l),
+                        link: None,
+                    })
+            });
+            if let (Some(cache), Some(key)) = (self.cache, &key)
+                && key.lstat.size == size
+                && let Some(flags) = cache.scan_unread(&path, key, format)
+            {
+                used += size;
+                self.bytes += size;
+                self.jobs.push(Job::Ready(
+                    flags.into_iter().map(|f| f.in_file(file)).collect(),
+                ));
                 continue;
             }
             let mut bytes = Vec::new();
@@ -402,15 +579,26 @@ impl Reader<'_> {
             };
             used += n as u64;
             self.bytes += n as u64;
-            if let Ok(text) = String::from_utf8(bytes) {
-                flags.extend(
-                    scan(&text, Format::of(file))
-                        .into_iter()
-                        .map(|f| f.in_file(file)),
-                );
+            match key {
+                Some(key) if self.cache.is_some() => self.jobs.push(Job::File {
+                    path,
+                    key,
+                    seen_ns,
+                    bytes,
+                    format,
+                    file: file.clone(),
+                }),
+                _ => {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        self.jobs.push(Job::Text {
+                            text,
+                            format,
+                            file: Some(file.clone()),
+                        });
+                    }
+                }
             }
         }
-        flags
     }
 
     fn load_memory(
@@ -464,7 +652,9 @@ impl Reader<'_> {
             page.scope = scope.clone();
             page.kept_by = kept_by;
             page.file = in_repo;
-            page.flags = scan(&text, Format::Markdown);
+            let start = self.jobs.len();
+            self.scan_later(&text, Format::Markdown, None);
+            self.ranges.memory.push(start..self.jobs.len());
             self.catalog.memory.push(page);
         }
     }
@@ -555,20 +745,19 @@ impl Reader<'_> {
             } else {
                 None
             };
-            let mut flags: Vec<Flag> = scan(&text, Format::Code)
-                .into_iter()
-                .map(|f| f.in_file("hook.toml"))
-                .collect();
+            let start = self.jobs.len();
+            self.scan_later(&text, Format::Code, Some("hook.toml"));
             if script_present {
                 let script = join(rel, &format!("{name}/{}", manifest.run));
                 if let Some(body) = self.read_text(dir, &shown.join(&manifest.run), &script) {
-                    flags.extend(
-                        scan(&body, Format::Code)
-                            .into_iter()
-                            .map(|f| f.in_file(&manifest.run)),
-                    );
+                    self.jobs.push(Job::Text {
+                        text: body,
+                        format: Format::Code,
+                        file: Some(manifest.run.clone()),
+                    });
                 }
             }
+            self.ranges.hooks.push(start..self.jobs.len());
             self.catalog.hooks.push(HookDef {
                 name: slug,
                 scope: scope.clone(),
@@ -576,7 +765,7 @@ impl Reader<'_> {
                 path: self.sources.display(&manifest_path),
                 script_present,
                 script_line,
-                flags,
+                flags: Vec::new(),
             });
         }
     }

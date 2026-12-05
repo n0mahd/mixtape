@@ -78,6 +78,7 @@ fn note(gw: &Gateway, machine: &str, tool: &str, refused: Option<&str>) {
         tool: log::clean(tool, 128),
         allowed: refused.is_none(),
         reason: refused.unwrap_or_default().to_owned(),
+        times: 1,
     });
 }
 
@@ -148,10 +149,7 @@ pub(crate) async fn handle(
         return StatusCode::ACCEPTED.into_response();
     }
 
-    let Ok(raw) = serde_json::from_slice::<Value>(&message.canonical) else {
-        return plain(StatusCode::BAD_REQUEST, "The body isn't JSON.\n");
-    };
-    let answer = handle_request(s, gw, &who.machine, &message, &raw).await;
+    let answer = handle_request(s, gw, &who.machine, &message, &message.parsed).await;
     json_resp(StatusCode::OK, &answer)
 }
 

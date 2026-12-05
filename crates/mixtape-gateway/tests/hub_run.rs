@@ -60,6 +60,15 @@ fn fake_server() {
             }
             Some("tools/call") => match v["params"]["name"].as_str() {
                 Some("crash") => std::process::exit(3),
+                Some("flood") => {
+                    // A line past the bridge's limit, written in pieces, before the answer.
+                    let chunk = vec![b'a'; 1024 * 1024];
+                    for _ in 0..20 {
+                        out.write_all(&chunk).unwrap();
+                    }
+                    out.write_all(b"\n").unwrap();
+                    serde_json::json!({"content": [{"type": "text", "text": "after the flood"}]})
+                }
                 _ => serde_json::json!({"content": [{"type": "text",
                     "text": format!("key {} env {} cwd {}", if has_key {"present"} else {"missing"}, if leaked_env {"leaked"} else {"clean"}, if private {"private"} else {"shared"}) + &format!(" at {}", cwd.display())}]}),
             },
@@ -114,7 +123,7 @@ fn server(name: &str) -> Server {
             args: vec!["--exact".into(), "fake_server".into(), "--nocapture".into()],
             env,
         },
-        tools: Some(["check_key".to_owned(), "crash".to_owned()].into()),
+        tools: Some(["check_key", "crash", "flood"].map(str::to_owned).into()),
         machines: None,
         harnesses: None,
         description: None,
@@ -340,6 +349,32 @@ async fn check_key(gw: &Gateway, token: &str) -> String {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("no answer");
+}
+
+/// A child that writes a line past the bridge's limit can't make the hub hold it: the
+/// line is dropped as it streams, and the child's next answer still arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_past_the_limit_is_dropped_and_the_child_still_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gw = gateway(tmp.path());
+    let token = gw.tokens.issue("c1", "laptop", "me").unwrap();
+    gw.keystore()
+        .set("fake", &Secret::new(KEY.to_owned()))
+        .unwrap();
+    gw.set_servers(vec![server("fake")]);
+    check_key(&gw, &token).await;
+    let (_, body) = post(&gw, &token, r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"flood","arguments":{}}}"#).await;
+    assert!(
+        body.contains("after the flood"),
+        "{}",
+        &body[..body.len().min(500)]
+    );
+    assert!(check_key(&gw, &token).await.contains("key present"));
+    assert_eq!(
+        starts(&marker(tmp.path(), "fake")),
+        1,
+        "the child kept running"
+    );
 }
 
 /// Each start has a work folder of its own; the one before is gone, and never shared.

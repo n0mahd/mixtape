@@ -215,6 +215,7 @@ impl Gateway {
             tool: log::clean(tool, 128),
             allowed: refused.is_none(),
             reason: refused.unwrap_or_default().to_owned(),
+            times: 1,
         });
     }
 
@@ -360,7 +361,12 @@ impl Gateway {
     ) -> Response {
         let mut up = upstream_headers(headers);
         if let Some(key_name) = r.key {
-            let key = match self.keystore.get(key_name) {
+            // Reading a key opens two files and decrypts one: off the async workers.
+            let (keystore, name) = (self.keystore.clone(), key_name.to_owned());
+            let read = tokio::task::spawn_blocking(move || keystore.get(&name))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string()).into()));
+            let key = match read {
                 Ok(Some(k)) => k,
                 Ok(None) => {
                     return plain(
@@ -491,13 +497,13 @@ impl Gateway {
             Some("server/discover") => rpc::error(id, rpc::METHOD_NOT_FOUND, "Use initialize."),
             Some("ping") => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}}),
             _ => {
-                let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&message.canonical)
-                else {
-                    return plain(StatusCode::BAD_REQUEST, "The body isn't JSON.\n");
-                };
-                let mut answer = handle.request(msg).await.unwrap_or_else(|| {
-                    rpc::error(id, rpc::INTERNAL, "The server didn't answer in time.")
-                });
+                let mut answer =
+                    handle
+                        .request(message.parsed.clone())
+                        .await
+                        .unwrap_or_else(|| {
+                            rpc::error(id, rpc::INTERNAL, "The server didn't answer in time.")
+                        });
                 if filter {
                     rpc::filter_tools(&mut answer, &|t| s.allows_tool(t));
                 }

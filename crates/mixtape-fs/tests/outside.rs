@@ -234,6 +234,48 @@ fn everything_outside_is_classified() {
 }
 
 #[test]
+fn the_page_cache_and_the_machines_count_agree_with_a_full_scan() {
+    use mixtape_fs::read_cache::ReadCache;
+    use mixtape_fs::skill_folder::{same_named, same_named_with};
+    let h = home();
+    let catalog = mixtape_fs::load_catalog(&h.sources);
+    let harnesses = mixtape_fs::scan_harnesses(&h.sources);
+    let plain = outside::scan(&h.sources, &catalog, &harnesses, &h.rules);
+    let cache = ReadCache::new();
+    for _ in 0..2 {
+        let cached = outside::scan_with(&h.sources, &catalog, &harnesses, &h.rules, Some(&cache));
+        assert_eq!(format!("{cached:?}"), format!("{plain:?}"));
+        assert_eq!(
+            same_named_with(&h.sources, &catalog, &harnesses, Some(&cache)),
+            same_named(&h.sources, &catalog, &harnesses)
+        );
+    }
+    // A clash that changes is seen through the cache.
+    write(
+        &h.sources.knowledge.join("skills/same/SKILL.md"),
+        "---\ndescription: x\n---\nnow different\n",
+    );
+    let plain = outside::scan(&h.sources, &catalog, &harnesses, &h.rules);
+    let cached = outside::scan_with(&h.sources, &catalog, &harnesses, &h.rules, Some(&cache));
+    assert_eq!(format!("{cached:?}"), format!("{plain:?}"));
+    assert!(
+        !plain
+            .skills
+            .iter()
+            .find(|s| s.name == "same")
+            .unwrap()
+            .clash
+            .clone()
+            .unwrap()
+            .same
+    );
+    assert_eq!(
+        outside::skills_outside_count(&h.sources, &h.rules),
+        plain.skills.iter().filter(|s| !s.kept).count()
+    );
+}
+
+#[test]
 fn a_memory_folder_already_linked_is_not_outside() {
     let h = home();
     let notes =

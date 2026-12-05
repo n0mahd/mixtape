@@ -990,11 +990,10 @@ mod tests {
     }
 
     fn snap_with(kinds: &[HarnessKind]) -> Snapshot {
-        use mixtape_core::catalog::Catalog;
         use mixtape_core::distribution::HarnessView;
         Snapshot {
             delivered: false,
-            catalog: Catalog::default(),
+            catalog: std::sync::Arc::default(),
             harnesses: kinds
                 .iter()
                 .map(|&kind| HarnessView {

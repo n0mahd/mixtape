@@ -20,7 +20,7 @@ use crate::markdown;
 /// Everything read for one request.
 #[derive(Debug)]
 pub struct Snapshot {
-    pub catalog: Catalog,
+    pub catalog: std::sync::Arc<Catalog>,
     pub harnesses: Vec<HarnessView>,
     pub projects: Vec<ProjectView>,
     /// Sources, copies and conflicts of skills, worked out once per read.
@@ -201,7 +201,7 @@ impl Page {
         hub: &str,
         others: &[String],
         clients: &[crate::clients::Client],
-        snap: &Snapshot,
+        (projects, problems): (&[ProjectView], usize),
         scope: &Scope,
         scoped: bool,
     ) -> Self {
@@ -242,7 +242,7 @@ impl Page {
             checked: key == "global",
             disabled: false,
         }];
-        scope_choices.extend(snap.projects.iter().map(|p| Choice {
+        scope_choices.extend(projects.iter().map(|p| Choice {
             value: p.project.to_string(),
             label: p.project.to_string(),
             checked: p.project.as_str() == key,
@@ -285,7 +285,7 @@ impl Page {
             totals: String::new(),
             hub: hub.to_owned(),
             nav,
-            problems: snap.catalog.problems.len(),
+            problems,
             scope: key,
             scopes: scope_choices,
             show_scope: scoped,
@@ -2083,12 +2083,18 @@ pub struct PairedClient {
 }
 
 /// The hub itself, from a live look at its own harness folders.
-fn hub_machine(snap: &Snapshot, hub: &str, applied: bool) -> Machine {
+fn hub_machine(
+    harnesses: &[HarnessView],
+    outside_total: usize,
+    hub: &str,
+    applied: bool,
+) -> Machine {
     let mut lines = Vec::new();
     let mut absent = Vec::new();
-    let outside_total = snap.outside.skills.iter().filter(|s| !s.kept).count();
     for k in HarnessKind::agents() {
-        let Some(h) = harness(snap, k) else { continue };
+        let Some(h) = harnesses.iter().find(|h| h.kind == k) else {
+            continue;
+        };
         if !h.present {
             absent.push(short(k));
             continue;
@@ -2172,7 +2178,7 @@ fn hub_machine(snap: &Snapshot, hub: &str, applied: bool) -> Machine {
 
 #[must_use]
 pub fn machines(
-    snap: &Snapshot,
+    (harnesses, outside_skills): (&[HarnessView], usize),
     hub: &str,
     others: &[String],
     clients: &[crate::clients::Client],
@@ -2182,7 +2188,7 @@ pub fn machines(
         .iter()
         .filter(|c| c.machine.eq_ignore_ascii_case(hub))
         .any(|c| c.report.as_ref().and_then(|r| r.release).is_some());
-    let mut out = vec![hub_machine(snap, hub, hub_applied)];
+    let mut out = vec![hub_machine(harnesses, outside_skills, hub, hub_applied)];
     // Other machines: the tracked names plus any machine a client paired from.
     let mut names: Vec<String> = others
         .iter()
@@ -2676,7 +2682,7 @@ mod tests {
     fn empty_snapshot() -> super::Snapshot {
         super::Snapshot {
             delivered: false,
-            catalog: mixtape_core::catalog::Catalog::default(),
+            catalog: std::sync::Arc::default(),
             harnesses: Vec::new(),
             projects: Vec::new(),
             library: crate::library::Index::default(),
@@ -2725,7 +2731,13 @@ mod tests {
 
         let laptop = reporting("laptop", NOT_FAULTS);
         let snap = empty_snapshot();
-        let shown = machines(&snap, "hub", &[], std::slice::from_ref(&laptop), Some(4));
+        let shown = machines(
+            (&snap.harnesses, 0),
+            "hub",
+            &[],
+            std::slice::from_ref(&laptop),
+            Some(4),
+        );
         let card = shown.iter().find(|m| m.name == "laptop").unwrap();
         assert!(
             card.clients[0].problems.is_empty(),
@@ -2735,7 +2747,13 @@ mod tests {
         assert_eq!(card.clients[0].class, "ok", "and the card isn't red");
 
         let broken = reporting("box", FAULTS);
-        let shown = machines(&snap, "hub", &[], std::slice::from_ref(&broken), Some(4));
+        let shown = machines(
+            (&snap.harnesses, 0),
+            "hub",
+            &[],
+            std::slice::from_ref(&broken),
+            Some(4),
+        );
         let card = shown.iter().find(|m| m.name == "box").unwrap();
         let texts: Vec<&str> = card.clients[0]
             .problems
@@ -2847,7 +2865,13 @@ mod tests {
         assert_eq!(lines[1].message, ClientMessage::NotAFault);
 
         let snap = empty_snapshot();
-        let shown = machines(&snap, "hub", &[], std::slice::from_ref(&laptop), Some(4));
+        let shown = machines(
+            (&snap.harnesses, 0),
+            "hub",
+            &[],
+            std::slice::from_ref(&laptop),
+            Some(4),
+        );
         let card = shown.iter().find(|m| m.name == "laptop").unwrap();
         let red: Vec<&str> = card.clients[0]
             .problems

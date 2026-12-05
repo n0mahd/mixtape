@@ -347,7 +347,11 @@ pub(crate) fn log_rows(s: &AppState, n: usize) -> Vec<LogRow> {
                     e.tool
                 },
                 allowed: e.allowed,
-                reason: e.reason,
+                reason: if e.times > 1 {
+                    format!("{} (×{})", e.reason, e.times)
+                } else {
+                    e.reason
+                },
             })
             .collect()
     })
