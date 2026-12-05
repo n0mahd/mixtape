@@ -2898,6 +2898,7 @@ or does.
   `crates/mixtape-web/tests/placement.rs`, `e2e/journeys/security/headers.spec.mjs` and
   `e2e/journeys/day-in-the-life/optimistic-ui.spec.mjs`.
 
+<<<<<<< HEAD
 ## 0104 · 2026-12-05 · Release profile, RSS limits, dependency diet, and gzip-only dynamic compression
 The hub and mixtaped get smaller on disk and in memory, and mixtaped builds about a third
 fewer crates, with no capability, security wall or earlier speedup given up.
@@ -2987,3 +2988,69 @@ a full-width top transport navigation bar, unified beveled hardware keycap butto
   adds `display_override: ["window-controls-overlay", "standalone"]`, light/dark `theme-color`
   meta tags, and WCO inset rules so installed desktop windows draw one unified top bar rather
   than stacking browser chrome above the app bar.
+
+
+## 0106 · 2026-12-05 · Zero-htmx frontend, subsetted fonts, build-time compressed assets, and lean desktop bundle
+The hub shipped a 51 KB framework for three behaviours (a live filter, a polled list and a
+part loaded after the page), compressed its static files with Brotli at quality 11 on every
+start, served fonts with weights and features no page draws, and the desktop app kept its
+own copies of the hub's fonts, mark and icons and an opener plugin that pulled in a second
+D-Bus stack. This decision removes all of that without changing what any page shows or does.
+- **No htmx.** `static/htmx.min.js` and its `htmx-config` meta are gone. Three attributes
+  replace the 24 `hx-*` ones, run by about a hundred lines in `static/mixtape.js`:
+  `form[data-live="#results"]` (the Skills and Memory filters: 200 ms after typing in `q`,
+  on any other field's change, or on submit, it GETs the form's address and swaps in that
+  element, pushes the address, and Back reloads), `[data-poll="/machines/list"]` (every
+  10 s and when the tab comes back, never while hidden, left alone when unchanged, open
+  rows kept open) and `[data-load]` (Local Mixtape's Next update and On the hub). Every
+  request is a GET whose `URL.origin` is the page's own, a newer one aborts the one before
+  (`AbortController`), only a `text/html` answer is used, it is parsed in a `<template>` and
+  its `<script>` elements are dropped before anything is inserted, and a redirect to
+  another page (an expired sign-in) loads that page. Folds, bulk counts and drawers are
+  settled after each swap as before. Without script every filter is the plain GET it
+  always was.
+- **Fonts cut to what is drawn**, each checked to render pixel for pixel as before
+  (FreeType at every size and weight in use, and the desktop window against the old build):
+  Inter's axis starts at 400 (keeping its top master, since clamping to 400–700 shifted
+  weights 500–700 by rounding) and loses `frac`, `numr`, `dnom` and `pnum`; Alfa Slab One
+  keeps uppercase `A–Z`, digits `0–9`, common punctuation, and the lowercase reference
+  letters FreeType's auto-hinter measures a font by (`fijkdbh`, `xzroesc`, `pqgjy`) with
+  its hinting (covering both the `MIXTAPE` wordmark and uppercase slab page masthead
+  headers from decision 0105, 19,052 → 8,352 bytes); IBM Plex Mono loses only glyph names
+  and fraction features. All fonts together: 97,108 → 68,556 bytes, and the site uses the
+  same files (its 750 headline weight and tabular figures included).
+  `font-feature-settings: "cv11", "ss01"` went: Inter's file has neither feature. The
+  recipe is in `crates/mixtape-web/static/fonts/LICENSES.md`;
+  `crates/mixtape-web/tests/wordmark.rs` checks the wordmarks stay `MIXTAPE`.
+- **Static files are minified and compressed at build time.** `crates/mixtape-web/build.rs`
+  minifies CSS (comments, needless whitespace, a block's last `;`) and JS (blank lines,
+  whole-line `//` comments, indentation; line breaks kept, so semicolon insertion reads the
+  same script) with `build/minify.rs`, then writes Brotli (quality 11) and gzip forms;
+  `assets.rs` embeds only those, unpacking the gzip form once for the rare client that
+  takes neither. Together with decision 0104's gzip-only dynamic compression, `brotli`
+  leaves `[dependencies]` completely (staying only in `[build-dependencies]` and
+  `[dev-dependencies]`), dropping the runtime Brotli encoder from `mixtape-hub` as well as
+  its start-up work and memory. The icon sprite is drawn at start and gzipped only. Dead
+  rules went from `mixtape.css` (`.chip-state`, `.chips.stacked`, `.place-badge`,
+  `.place-step-form`, `.sync-note`). Local Mixtape embeds the same minified stylesheet and
+  script (`crates/mixtape-client/build.rs`, sharing the minifier by `#[path]`) and no
+  longer carries htmx, `emblem.svg` or `logo.png`: 251,728 → 147,219 bytes.
+- **The desktop app carries no copies.** `desktop/tauri.conf.json` lists the window's own
+  files and the hub's mark and fonts (Tauri serves a file list flat, so `app.css` loads
+  `inter.woff2` beside itself); the tray and bundle icons are the hub's `favicon.png` and
+  `icon-512.png`. Tauri is built with `default-features = false` and only `wry`,
+  `compression`, `dbus` (needed: without it the window can't read the desktop's dark
+  setting and opens light), `tray-icon`, `image-png`, `x11` and `common-controls-v6`.
+  `tauri-plugin-opener` is gone (33 crates, among them `zbus` and `async-io`):
+  `desktop/src/browser.rs` checks an address (`https://` with a plain host, or
+  `http://127.0.0.1`, no userinfo, whitespace, quotes or control characters) and hands it
+  as one argument to `xdg-open` or `open`, reaping the child on a thread. Release profile
+  `opt-level = "z"`. Release binary on Linux x86_64: 5,351,064 → 3,914,496 bytes.
+- **Known edges.** A new weight under 400, an off-by-default numeric feature, or a slab
+  heading character outside uppercase ASCII/digits/common punctuation needs the fonts cut
+  again. The Windows opener (`rundll32 url.dll,FileProtocolHandler`) is untested.
+- Tests: `crates/mixtape-web/tests/minify.rs` (table cases, and the real files lose only
+  comments and whitespace), `crates/mixtape-web/tests/wordmark.rs`, the tests in
+  `crates/mixtape-web/src/assets.rs`, `crates/mixtape-web/tests/wire.rs`,
+  `desktop/src/browser.rs`, `e2e/journeys/security/live-swap.spec.mjs` and
+  `e2e/journeys/security/headers.spec.mjs`.

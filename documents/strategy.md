@@ -149,8 +149,11 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   wake stream, tree packs, pairing, tokens, the setup link and a page showing a new secret
   are never compressed (`crates/mixtape-web/src/compress.rs`, `NoCompress`). Built-in
   files are versioned by content and cached for good; dynamic pages stay `no-store`.
-  Enforced by the tests in `compress.rs`, `crates/mixtape-web/tests/wire.rs` and
-  `e2e/journeys/security/headers.spec.mjs`.
+  The page's own live parts (`data-live`, `data-poll`, `data-load` in
+  `crates/mixtape-web/static/mixtape.js`) fetch only same-origin GETs and never run script
+  from what they swap in, and every such form still works as a plain GET without script.
+  Enforced by the tests in `compress.rs`, `crates/mixtape-web/tests/wire.rs`,
+  `e2e/journeys/security/headers.spec.mjs` and `e2e/journeys/security/live-swap.spec.mjs`.
 
 ## Direction
 Build order: (1) read-only hub, (2) editing, (3) client service and local
@@ -264,6 +267,11 @@ Then the standing items:
   ones. Where nothing answers (macOS, containers without systemd) the clock is trusted as
   before; `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` turns the check off for a machine that keeps time
   some way the kernel doesn't report.
+- The fonts are cut down by hand with fonttools (`crates/mixtape-web/static/fonts/LICENSES.md`
+  holds the recipe): a new weight under 400, a new numeric feature or a wordmark that
+  isn't `MIXTAPE` needs them cut again. `crates/mixtape-web/tests/wordmark.rs` catches the
+  last; the others show only as a fallback rendering. The icon sprite is drawn at start
+  and only gzipped, since the Brotli encoder now runs only at build time in this crate.
 - Switches change at once and save in the background (`static/optimistic.js`, decision
   "Optimistic background updates and live skill placement toggles"). The status pill shows
   a generic message rather than each save's own words. A round's last save carries the
@@ -581,7 +589,9 @@ Then the standing items:
   `last-update.json` by mixtaped's words, since that file keeps problems as plain text. A
   `mixtaped status --json` carrying typed problems would make mixtaped the only reader.
   Its stylesheet repeats the hub's tokens from `crates/mixtape-web/static/mixtape.css`
-  (one window doesn't need the hub's 80 KB), so a token change is made in both. It isn't
+  (one window doesn't need the hub's 80 KB), so a token change is made in both; its fonts
+  and mark are the hub's own files. Opening the browser by hand (`desktop/src/browser.rs`)
+  has no Windows build to test it on. It isn't
   in CI, `cargo deny` or the release workflow yet, and pairing from the window doesn't
   install the background services (the dashboard says so; the install script does).
 

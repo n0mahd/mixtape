@@ -4,7 +4,17 @@
   "version": "0.1.0",
   "identifier": "dev.mixtapeai.desktop",
   "build": {
-    "frontendDist": "ui"
+    "frontendDist": [
+      "ui/index.html",
+      "ui/app.css",
+      "ui/app.js",
+      "ui/theme.js",
+      "../crates/mixtape-web/static/mark.svg",
+      "../crates/mixtape-web/static/fonts/inter.woff2",
+      "../crates/mixtape-web/static/fonts/alfa-slab-one.woff2",
+      "../crates/mixtape-web/static/fonts/ibm-plex-mono-400.woff2",
+      "../crates/mixtape-web/static/fonts/ibm-plex-mono-500.woff2"
+    ]
   },
   "app": {
     "withGlobalTauri": true,
@@ -38,6 +48,6 @@
   },
   "bundle": {
     "active": false,
-    "icon": ["icons/32x32.png", "icons/icon.png"]
+    "icon": ["icons/32x32.png", "../crates/mixtape-web/static/icon-512.png"]
   }
 }

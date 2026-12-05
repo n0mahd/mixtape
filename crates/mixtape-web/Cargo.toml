@@ -1,6 +1,6 @@
 [package]
 name = "mixtape-web"
-description = "The Mixtape hub's web UI: axum, askama and htmx."
+description = "The Mixtape hub's web UI: axum and askama."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -36,13 +36,19 @@ uuid.workspace = true
 tokio = { workspace = true, features = ["process", "time", "io-util"] }
 http-body = "1"
 # Compression: pages and JSON through tower-http, gzip only, behind a BREACH gate
-# (src/compress.rs); static files Brotli- and gzip-compressed once at start (src/assets.rs).
+# (src/compress.rs). Static files are Brotli- and gzip-compressed at build time (build.rs);
+# flate2 gzips the icon sprite and unpacks a static file for the rare client that takes
+# neither Brotli nor gzip.
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
-brotli = { version = "9", default-features = false, features = ["std"] }
 flate2 = "1"
 # Draws a page in-process for a save's fragments (src/fragments.rs).
 tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
+
+[build-dependencies]
+# Minify, then compress the static text files once, at build time (build.rs).
+brotli = { version = "9", default-features = false, features = ["std"] }
+flate2 = "1"
 
 [features]
 # Lets this crate's HTTP tests start a signed-in session (`Writer::test_session`).
@@ -53,6 +59,8 @@ mixtape-web = { path = ".", features = ["testing"] }
 tempfile.workspace = true
 p256.workspace = true
 tower.workspace = true
+# Decodes the build-time Brotli files in tests.
+brotli = { version = "9", default-features = false, features = ["std"] }
 mixtape-client = { path = "../mixtape-client" }
 # Paused time, so the wake stream's 25-second keepalive is tested without waiting.
 tokio = { workspace = true, features = ["test-util"] }

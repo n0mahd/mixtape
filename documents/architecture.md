@@ -32,7 +32,8 @@ when this page and the code disagree about which crates exist or which paths it 
 | Editing, adding, renaming a skill's files | `crates/mixtape-fs/src/skill_files.rs`, `crates/mixtape-web/src/skill_files.rs` |
 | The look: design system, theme switch, folding, (i) popovers | `documents/design.md`, `crates/mixtape-web/static/mixtape.css`, `crates/mixtape-web/static/mixtape.js`, `crates/mixtape-web/templates/base.html` |
 | Switches that change at once and save in the background | `crates/mixtape-web/static/optimistic.js` (the `data-optimistic` forms, the queue, the status pill), `crates/mixtape-web/src/change.rs` (`Done`, the JSON answer), `crates/mixtape-web/src/fragments.rs` (the parts of the page a save's answer carries) |
-| Built-in files, their versioned URLs and the icon sprite | `crates/mixtape-web/src/assets.rs` (`/static/<version>/<name>`, pre-compressed, cached for good; `url()` for templates; the `icons.svg` sprite built from `crates/mixtape-web/src/icons.rs`) |
+| Built-in files, their versioned URLs and the icon sprite | `crates/mixtape-web/src/assets.rs` (`/static/<version>/<name>`, cached for good; `url()` for templates; the `icons.svg` sprite built from `crates/mixtape-web/src/icons.rs`), `crates/mixtape-web/build.rs` (minifies the text files with `crates/mixtape-web/build/minify.rs` and compresses them with Brotli and gzip at build time; `crates/mixtape-client/build.rs` minifies Local Mixtape's copy), `crates/mixtape-web/static/fonts/LICENSES.md` (how the fonts are cut down) |
+| Parts of a page that refresh themselves (filters, polled lists, parts loaded after the page) | the `data-live`, `data-poll` and `data-load` helper in `crates/mixtape-web/static/mixtape.js`; `e2e/journeys/security/live-swap.spec.mjs` |
 | Compression of pages and its BREACH walls | `crates/mixtape-web/src/compress.rs` (the gate, the never list, `NoCompress`), `mask_csrf` and `csrf_matches` in `crates/mixtape-web/src/auth.rs` |
 | A skill row's drawer, fetched when opened | `skill_drawer` in `crates/mixtape-web/src/lib.rs` (`/skills/{home}/{name}/drawer`), `crates/mixtape-web/templates/skill_drawer.html`, `ListPlace::lazy` in `crates/mixtape-web/src/skills_place.rs`, the loader in `crates/mixtape-web/static/mixtape.js` |
 | Installing the hub as an app (PWA) | `crates/mixtape-web/static/manifest.webmanifest`, `crates/mixtape-web/static/sw.js` (served at `/sw.js` by `service_worker` in `crates/mixtape-web/src/assets.rs`; caches nothing), the install code in `crates/mixtape-web/static/mixtape.js` |
@@ -76,8 +77,8 @@ Built:
 | `mixtape-git` | Git through the `git` CLI: commit, push, clone, fetch and checkout of a pinned commit; a pack of one validated tree, or of what it adds to an earlier one (hub), and unpacking one into a staged copy, which may borrow the copy's own objects, before verifying the complete tree and moving it in (mixtaped). Many reads go through one `git cat-file --batch` session (`crates/mixtape-git/src/objects.rs`), and `remote_info` reads a branch, its upstream and remote at once. Updating one of mixtaped's copies moves its old tree aside, hands the caller every difference from the commit last checked out (`refs/mixtape/applied`) to keep, and only then checks out a fresh tree; the copy's files and folders are left read-only. |
 | `mixtape-signer` | WebAuthn passkeys: enrolment, sign-in and signing an update. |
 | `mixtape-verify` | Checks an update's passkey signature and returns a `VerifiedRelease`, the only form the hub stores; mixtaped applies one, or the update it applied before. Pure, like the core. |
-| `mixtape-web` | The hub's UI and API (axum + askama + htmx). It also holds the write logic (saving, sending, pairing, tokens, sessions), which the target design puts behind ports in the core. |
-| `mixtape-client` | `mixtaped`: fetch, verify, plan, apply, report; `mixtaped wake`, which starts a pass when the hub stores a newer update; `mixtaped daemon`, which runs the same passes from one process and remembers checked copies in memory; the `mixtaped machines` workstation commands; and Local Mixtape, the page `mixtaped ui` serves on `127.0.0.1` (axum + askama + htmx, built with the hub's stylesheet, scripts and marks from `crates/mixtape-web/`). |
+| `mixtape-web` | The hub's UI and API (axum + askama, with a small script of its own and no front-end framework). It also holds the write logic (saving, sending, pairing, tokens, sessions), which the target design puts behind ports in the core. |
+| `mixtape-client` | `mixtaped`: fetch, verify, plan, apply, report; `mixtaped wake`, which starts a pass when the hub stores a newer update; `mixtaped daemon`, which runs the same passes from one process and remembers checked copies in memory; the `mixtaped machines` workstation commands; and Local Mixtape, the page `mixtaped ui` serves on `127.0.0.1` (axum + askama, built with the hub's stylesheet, script and marks from `crates/mixtape-web/`). |
 | `mixtape-tailscale` | Who a request is from: the login `tailscale serve` sets, believed only on a connection whose user id, as the kernel reports it (`SO_PEERCRED`), is tailscaled's. It doesn't call Tailscale's WhoIs: over a Unix socket the peer's address is only another header. |
 | `mixtape-hub` | The hub binary: configuration, the Unix socket, first run. |
 | `mixtape-keystore` | MCP keys on the hub: one age file per key (X25519, to the hub's own identity), read only into `Secret<T>`; export and restore of an encrypted backup. No serde, no web types. The key files are the default `store` feature; `Secret<T>` alone builds without it, which is how `mixtape-fs` takes it, so mixtaped builds no `age`, scrypt or ML-KEM (`cargo tree -i age -p mixtape-client` finds nothing). |
@@ -344,8 +345,9 @@ Planned: `ScopedPath`.
 - Strict CSP with no inline script, CSRF tokens (masked afresh in every page),
   `SameSite=Strict` cookies. Pages and JSON are gzip-compressed only for the hub's own
   pages (`Sec-Fetch-Site`), never where a one-time secret or a stream is (`compress.rs`);
-  built-in files are served from versioned URLs, pre-compressed (Brotli and gzip) and cached
-  for good (`assets.rs`).
+  built-in files are served from versioned URLs, compressed at build time (Brotli and gzip)
+  and cached for good (`assets.rs`, `build.rs`). The page's live parts fetch only
+  same-origin GETs and drop any script in what they swap in (`static/mixtape.js`).
 - Markdown is sanitised; askama auto-escapes everything else.
 - Pairing: the Machines page (or `mixtape-hub pair-code`) issues a one-time code such as
   `K7QF-9XMR2D` and shows `curl <hub>/install | sh -s -- <code>`; the hub takes at most
@@ -417,7 +419,15 @@ Built (Linux; macOS compiles from the same code but is not yet packaged):
 - The hub, Local Mixtape and every passkey open in the system browser, never in the
   window (WebKitGTK handles passkeys badly). The window's CSP allows only its own files and
   Tauri's IPC; its capability (`desktop/capabilities/default.json`) grants only the app's
-  own commands and listening for events: no shell, file system or opener permission.
+  own commands and listening for events: no shell, file system or opener permission. The
+  Rust side opens a checked `https://` or `http://127.0.0.1` address with the system's own
+  opener (`desktop/src/browser.rs`: `xdg-open` or `open`, one argument, no shell, the child
+  reaped on its own thread); there is no opener plugin.
+- It carries no copy of the hub's files: `desktop/tauri.conf.json` lists the window's own
+  `desktop/ui/` files and the hub's mark and fonts from `crates/mixtape-web/static/`, which
+  Tauri serves flat beside them, and the tray and bundle icons are the hub's `favicon.png`
+  and `icon-512.png`. Tauri is built without its default features beyond the window, tray,
+  PNG icons, compression and D-Bus (which reads the desktop's dark or light setting).
 
 Planned: CI and release builds for it, a macOS app bundle, starting at login, and one
 instance at a time.

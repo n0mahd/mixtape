@@ -55,7 +55,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
-# Static files are Brotli-compressed once at start; unoptimised that takes seconds.
+# Static files are Brotli-compressed at build time (build.rs) and decoded in tests.
 [profile.dev.package.brotli]
 opt-level = 3
 [profile.dev.package.flate2]
@@ -111,7 +111,7 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.rustls]
 opt-level = 3
-# Static files are Brotli-compressed once at start (src/assets.rs).
+# Static files are Brotli-compressed at build time (build.rs); no runtime brotli encoder.
 [profile.release.package.brotli]
 opt-level = 3
 [profile.release.package.brotli-decompressor]

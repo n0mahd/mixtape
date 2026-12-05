@@ -7,8 +7,10 @@ last piece (decision "Local Mixtape is `mixtaped ui`").
 ## What it is
 `mixtaped ui`: the mixtaped every machine already has serves a small web UI for this login and
 opens it in the system browser. Same look as the hub (its stylesheet, fonts, scripts and
-agent marks are built into mixtaped from `crates/mixtape-web/`), server-rendered with askama
-and htmx, the hub's strict CSP. The code is `crates/mixtape-client/src/ui/`.
+agent marks are built into mixtaped from `crates/mixtape-web/`, the stylesheet and script
+minified by `crates/mixtape-client/build.rs`), server-rendered with askama and the hub's
+small script (its `data-load` parts fetch the slow sections after the page), under the
+hub's strict CSP. The code is `crates/mixtape-client/src/ui/`.
 
 - **This machine**: each agent and what it gets from Mixtape; what was found here outside
   Mixtape; what was edited here in Mixtape's own files; the last update and what it changed;

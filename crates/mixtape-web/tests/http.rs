@@ -114,12 +114,12 @@ async fn hostile_content_cannot_script_the_page() {
     let (_tmp, app) = app();
     let (_, _, body) = get(&app, "/skills/private/evil", Some(OWNER)).await;
     assert!(body.contains("<h1>Evil</h1>"));
-    // The only script tags are our own two files.
+    // The only script tag is our own file (signed out of a passkey session: mixtape.js).
     let scripts: Vec<&str> = body
         .match_indices("<script")
         .map(|(i, _)| &body[i..i + 40])
         .collect();
-    assert_eq!(scripts.len(), 2, "{scripts:?}");
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
     assert!(
         scripts
             .iter()

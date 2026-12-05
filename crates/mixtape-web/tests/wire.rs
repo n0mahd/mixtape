@@ -99,7 +99,6 @@ async fn pages_link_versioned_files_cached_for_good() {
         "mixtape.css",
         "optimistic.css",
         "mixtape.js",
-        "htmx.min.js",
         "mark.svg",
         "icons.svg",
     ] {
@@ -134,7 +133,14 @@ async fn pages_link_versioned_files_cached_for_good() {
             .and_then(|e| e.to_str());
         let text = matches!(ext, Some("css" | "js" | "svg"));
         if text && body.len() > 1024 {
-            assert_eq!(header_of(&h, header::CONTENT_ENCODING), "br", "{url}");
+            // The icon sprite is drawn at start and only gzipped; the rest is Brotli from
+            // build time.
+            let want = if url.ends_with("/icons.svg") {
+                "gzip"
+            } else {
+                "br"
+            };
+            assert_eq!(header_of(&h, header::CONTENT_ENCODING), want, "{url}");
             assert_eq!(header_of(&h, header::VARY), "Accept-Encoding", "{url}");
         }
     }

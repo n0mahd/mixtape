@@ -1,6 +1,7 @@
-//! The hub's stylesheet, scripts, fonts and images, built into mixtaped from
+//! The hub's stylesheet, script, fonts and images, built into mixtaped from
 //! `crates/mixtape-web/static/` so Local Mixtape looks exactly like the hub: one copy, two
-//! builds.
+//! builds. The stylesheet and script are the minified forms `build.rs` makes; only the
+//! files Local Mixtape's pages load are built in.
 
 use axum::extract::Path;
 use axum::http::header;
@@ -12,25 +13,25 @@ macro_rules! hub {
     };
 }
 
+/// A file `build.rs` minified from the hub's.
+macro_rules! small {
+    ($file:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $file))
+    };
+}
+
 const FILES: &[(&str, &str, &[u8])] = &[
     (
         "mixtape.css",
         "text/css; charset=utf-8",
-        hub!("mixtape.css"),
+        small!("mixtape.css"),
     ),
     (
         "mixtape.js",
         "text/javascript; charset=utf-8",
-        hub!("mixtape.js"),
-    ),
-    (
-        "htmx.min.js",
-        "text/javascript; charset=utf-8",
-        hub!("htmx.min.js"),
+        small!("mixtape.js"),
     ),
     ("mark.svg", "image/svg+xml", hub!("mark.svg")),
-    ("emblem.svg", "image/svg+xml", hub!("emblem.svg")),
-    ("logo.png", "image/png", hub!("logo.png")),
     ("favicon.png", "image/png", hub!("favicon.png")),
     ("fonts/inter.woff2", "font/woff2", hub!("fonts/inter.woff2")),
     (

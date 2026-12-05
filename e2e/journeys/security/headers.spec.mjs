@@ -68,8 +68,12 @@ test("pages render in the browser with no CSP violation", async ({ owner }) => {
     expect(res.status(), p).toBe(200);
   }
   await owner.goto("/");
-  const htmx = JSON.parse(await owner.locator('meta[name="htmx-config"]').getAttribute("content"));
-  expect(htmx).toMatchObject({ allowEval: false, allowScriptTags: false, selfRequestsOnly: true });
+  // No framework: the page's own scripts are the only ones (decision "Zero-htmx frontend,
+  // subsetted fonts, build-time compressed assets, and lean desktop bundle").
+  await expect(owner.locator('meta[name="htmx-config"]')).toHaveCount(0);
+  const scripts = await owner.evaluate(() => [...document.scripts].map((s) => new URL(s.src).pathname.split("/").pop()));
+  expect(scripts.sort()).toEqual(["mixtape.js", "optimistic.js", "passkey.js"]);
+  expect(await owner.evaluate(() => typeof window.htmx)).toBe("undefined");
   await shot(owner, "front page under the strict CSP");
 });
 
@@ -90,7 +94,13 @@ test("the installable app's service worker caches nothing: every page still come
   expect(after.controlled, "the worker controls the page").toBe(true);
   expect(after.caches, "nothing in CacheStorage").toEqual([]);
   const manifest = await owner.evaluate(async () => (await fetch("/static/manifest.webmanifest")).json());
-  expect(manifest).toMatchObject({ start_url: "/", scope: "/", display: "standalone", theme_color: "#121114" });
+  expect(manifest).toMatchObject({
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    display_override: ["window-controls-overlay", "standalone"],
+    theme_color: "#E8E6E0",
+  });
 });
 
 test("another site can't frame the hub", async ({ owner, world }) => {
@@ -118,7 +128,7 @@ test("built-in files: versioned addresses are cached for good, plain ones revali
   const session = { cookie: `__Host-mixtape=${cookie.value}` };
   const page = (await request(world, { path: "/skills/private/deploy", headers: session })).body;
   const urls = [...new Set([...page.matchAll(/"(\/static\/[0-9a-f]{8}\/[^"#]+)/g)].map((m) => m[1]))];
-  for (const name of ["mixtape.css", "optimistic.css", "mixtape.js", "htmx.min.js", "passkey.js", "optimistic.js", "mark.svg", "icons.svg"]) {
+  for (const name of ["mixtape.css", "optimistic.css", "mixtape.js", "passkey.js", "optimistic.js", "mark.svg", "icons.svg"]) {
     expect(urls.some((u) => u.endsWith(`/${name}`)), `${name} in ${urls}`).toBe(true);
   }
   for (const u of urls) {

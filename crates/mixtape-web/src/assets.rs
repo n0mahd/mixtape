@@ -6,14 +6,17 @@
 //! `/static/<name>` stays for links outside the pages (the app manifest's icons, the
 //! install script's icon, an old page), revalidated each time with an `ETag` and answered
 //! `304 Not Modified` when unchanged. Text files (CSS, scripts, SVG, the manifest) are
-//! compressed once at start with Brotli and gzip; nothing in them is secret, so they are
-//! compressed for any request that accepts it (unlike pages: see `crate::compress`).
+//! minified and compressed with Brotli and gzip at build time (`build.rs`), and only those
+//! two forms are built in: a client that takes neither gets the gzip form unpacked, once.
+//! The icon sprite is drawn at start and gzipped then. Nothing in these files is secret,
+//! so they are compressed for any request that accepts it (unlike pages: see
+//! `crate::compress`).
 //!
 //! `mixtape.css` loads its fonts by relative address (`fonts/inter.woff2`), so its
 //! version covers the fonts too, and a font is served for good under that version.
 
-use std::io::Write as _;
-use std::sync::LazyLock;
+use std::io::{Read as _, Write as _};
+use std::sync::{LazyLock, OnceLock};
 
 use axum::extract::Path;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -28,108 +31,77 @@ use crate::icons;
 /// A year: the longest `max-age` browsers honour.
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
-const FILES: &[(&str, &str, &[u8])] = &[
-    (
-        "mixtape.css",
-        "text/css; charset=utf-8",
-        include_bytes!("../static/mixtape.css"),
-    ),
-    (
-        "htmx.min.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../static/htmx.min.js"),
-    ),
-    (
-        "mixtape.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../static/mixtape.js"),
-    ),
-    (
-        "passkey.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../static/passkey.js"),
-    ),
-    (
-        "optimistic.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../static/optimistic.js"),
-    ),
-    (
-        "optimistic.css",
-        "text/css; charset=utf-8",
-        include_bytes!("../static/optimistic.css"),
-    ),
-    (
-        "mark.svg",
-        "image/svg+xml",
-        include_bytes!("../static/mark.svg"),
-    ),
-    (
-        "emblem.svg",
-        "image/svg+xml",
-        include_bytes!("../static/emblem.svg"),
-    ),
-    (
-        "logo.png",
-        "image/png",
-        include_bytes!("../static/logo.png"),
-    ),
-    (
-        "favicon.png",
-        "image/png",
-        include_bytes!("../static/favicon.png"),
-    ),
-    (
-        "icon-192.png",
-        "image/png",
-        include_bytes!("../static/icon-192.png"),
-    ),
-    (
-        "icon-512.png",
-        "image/png",
-        include_bytes!("../static/icon-512.png"),
-    ),
-    (
-        "manifest.webmanifest",
-        "application/manifest+json",
-        include_bytes!("../static/manifest.webmanifest"),
-    ),
-    (
-        "fonts/inter.woff2",
-        "font/woff2",
-        include_bytes!("../static/fonts/inter.woff2"),
-    ),
-    (
-        "fonts/alfa-slab-one.woff2",
-        "font/woff2",
-        include_bytes!("../static/fonts/alfa-slab-one.woff2"),
-    ),
-    (
-        "fonts/ibm-plex-mono-400.woff2",
-        "font/woff2",
-        include_bytes!("../static/fonts/ibm-plex-mono-400.woff2"),
-    ),
-    (
-        "fonts/ibm-plex-mono-500.woff2",
-        "font/woff2",
-        include_bytes!("../static/fonts/ibm-plex-mono-500.woff2"),
-    ),
+/// A text file's Brotli and gzip forms, made by `build.rs` from `static/<name>`.
+macro_rules! text {
+    ($name:literal, $mime:literal) => {
+        (
+            $name,
+            $mime,
+            Body::Packed {
+                br: include_bytes!(concat!(env!("OUT_DIR"), "/static/", $name, ".br")),
+                gz: include_bytes!(concat!(env!("OUT_DIR"), "/static/", $name, ".gz")),
+            },
+        )
+    };
+}
+
+/// A file served as it is.
+macro_rules! raw {
+    ($name:literal, $mime:literal) => {
+        (
+            $name,
+            $mime,
+            Body::Raw(include_bytes!(concat!("../static/", $name))),
+        )
+    };
+}
+
+/// What is built in for one file.
+#[derive(Clone, Copy)]
+enum Body {
+    Raw(&'static [u8]),
+    Packed {
+        br: &'static [u8],
+        gz: &'static [u8],
+    },
+}
+
+const FILES: &[(&str, &str, Body)] = &[
+    text!("mixtape.css", "text/css; charset=utf-8"),
+    text!("mixtape.js", "text/javascript; charset=utf-8"),
+    text!("passkey.js", "text/javascript; charset=utf-8"),
+    text!("optimistic.js", "text/javascript; charset=utf-8"),
+    text!("optimistic.css", "text/css; charset=utf-8"),
+    text!("mark.svg", "image/svg+xml"),
+    text!("emblem.svg", "image/svg+xml"),
+    raw!("logo.png", "image/png"),
+    raw!("favicon.png", "image/png"),
+    raw!("icon-192.png", "image/png"),
+    raw!("icon-512.png", "image/png"),
+    text!("manifest.webmanifest", "application/manifest+json"),
+    raw!("fonts/inter.woff2", "font/woff2"),
+    raw!("fonts/alfa-slab-one.woff2", "font/woff2"),
+    raw!("fonts/ibm-plex-mono-400.woff2", "font/woff2"),
+    raw!("fonts/ibm-plex-mono-500.woff2", "font/woff2"),
 ];
 
 /// The service worker, served at `/sw.js` (see [`service_worker`]).
-const SERVICE_WORKER: &[u8] = include_bytes!("../static/sw.js");
+const SERVICE_WORKER: (&str, &str, Body) = text!("sw.js", "text/javascript; charset=utf-8");
 
 /// One file, ready to serve.
 struct Asset {
     name: String,
     mime: &'static str,
-    bytes: Vec<u8>,
+    /// The file as it is, when it is built in that way.
+    raw: Option<Vec<u8>>,
+    br: Option<&'static [u8]>,
+    gz: Option<std::borrow::Cow<'static, [u8]>>,
+    /// The gzip form unpacked, for a client that takes no encoding; made when first asked.
+    plain: OnceLock<Vec<u8>>,
     /// 8 hex characters of SHA-256 (for `mixtape.css`, of it and the fonts it loads).
     version: String,
     /// `/static/<version>/<name>`.
     url: String,
-    br: Option<Vec<u8>>,
-    gz: Option<Vec<u8>>,
 }
 
 fn hex8(digest: &[u8]) -> String {
@@ -143,47 +115,68 @@ fn hex8(digest: &[u8]) -> String {
         })
 }
 
-fn compressible(mime: &str) -> bool {
-    mime.starts_with("text/") || mime == "image/svg+xml" || mime == "application/manifest+json"
-}
-
-fn brotli(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(bytes.len() / 3);
-    let params = brotli::enc::BrotliEncoderParams {
-        quality: 11,
-        lgwin: 22,
-        ..Default::default()
-    };
-    brotli::BrotliCompress(&mut &*bytes, &mut out, &params).ok()?;
-    Some(out)
-}
-
 fn gzip(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     enc.write_all(bytes).ok()?;
     enc.finish().ok()
 }
 
+fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Built in by build.rs and checked by the tests, so this can't fail in practice.
+    let _ = flate2::read::GzDecoder::new(bytes).read_to_end(&mut out);
+    out
+}
+
 impl Asset {
-    fn new(name: &str, mime: &'static str, bytes: Vec<u8>, version: String) -> Self {
-        // Keep an encoding only when it is smaller.
-        let (br, gz) = if compressible(mime) {
-            (
-                brotli(&bytes).filter(|c| c.len() < bytes.len()),
-                gzip(&bytes).filter(|c| c.len() < bytes.len()),
-            )
-        } else {
-            (None, None)
+    fn new(name: &str, mime: &'static str, body: Body, version: String) -> Self {
+        let (raw, br, gz) = match body {
+            Body::Raw(bytes) => (Some(bytes.to_vec()), None, None),
+            Body::Packed { br, gz } => (None, Some(br), Some(std::borrow::Cow::Borrowed(gz))),
         };
         Self {
             url: format!("/static/{version}/{name}"),
             name: name.to_owned(),
             mime,
-            bytes,
-            version,
+            raw,
             br,
             gz,
+            plain: OnceLock::new(),
+            version,
         }
+    }
+
+    /// A file drawn at start: kept as it is, with its gzip form when that is smaller.
+    fn drawn(name: &str, mime: &'static str, bytes: Vec<u8>) -> Self {
+        let version = hex8(&Sha256::digest(&bytes));
+        let gz = gzip(&bytes).filter(|g| g.len() < bytes.len());
+        Self {
+            url: format!("/static/{version}/{name}"),
+            name: name.to_owned(),
+            mime,
+            raw: Some(bytes),
+            br: None,
+            gz: gz.map(std::borrow::Cow::Owned),
+            plain: OnceLock::new(),
+            version,
+        }
+    }
+
+    /// The file itself, uncompressed.
+    fn bytes(&self) -> &[u8] {
+        match (&self.raw, &self.gz) {
+            (Some(raw), _) => raw,
+            (None, Some(gz)) => self.plain.get_or_init(|| gunzip(gz)),
+            (None, None) => &[],
+        }
+    }
+}
+
+/// The bytes a version is taken from: the file, or for a built-in text file its Brotli
+/// form, which changes exactly when the minified file does.
+fn identity(body: Body) -> &'static [u8] {
+    match body {
+        Body::Raw(bytes) | Body::Packed { br: bytes, .. } => bytes,
     }
 }
 
@@ -196,31 +189,28 @@ static ASSETS: LazyLock<Assets> = LazyLock::new(|| {
     let fonts: Vec<&[u8]> = FILES
         .iter()
         .filter(|(n, ..)| n.starts_with("fonts/"))
-        .map(|(_, _, b)| *b)
+        .map(|&(_, _, b)| identity(b))
         .collect();
     let mut files: Vec<Asset> = FILES
         .iter()
-        .map(|&(name, mime, bytes)| {
+        .map(|&(name, mime, body)| {
             let mut h = Sha256::new();
-            h.update(bytes);
+            h.update(identity(body));
             if name == "mixtape.css" {
                 for f in &fonts {
                     h.update(f);
                 }
             }
-            Asset::new(name, mime, bytes.to_vec(), hex8(&h.finalize()))
+            Asset::new(name, mime, body, hex8(&h.finalize()))
         })
         .collect();
-    let sprite = icons::sprite().into_bytes();
-    let version = hex8(&Sha256::digest(&sprite));
-    files.push(Asset::new("icons.svg", "image/svg+xml", sprite, version));
-    let sw_version = hex8(&Sha256::digest(SERVICE_WORKER));
-    let sw = Asset::new(
-        "sw.js",
-        "text/javascript; charset=utf-8",
-        SERVICE_WORKER.to_vec(),
-        sw_version,
-    );
+    files.push(Asset::drawn(
+        "icons.svg",
+        "image/svg+xml",
+        icons::sprite().into_bytes(),
+    ));
+    let (name, mime, body) = SERVICE_WORKER;
+    let sw = Asset::new(name, mime, body, hex8(&Sha256::digest(identity(body))));
     Assets { files, sw }
 });
 
@@ -307,10 +297,10 @@ fn pick<'a>(headers: &HeaderMap, a: &'a Asset) -> (Option<&'static str>, &'a [u8
                 coding.eq_ignore_ascii_case(want) && !refused
             })
     };
-    match (&a.br, &a.gz) {
+    match (a.br, &a.gz) {
         (Some(br), _) if accepts("br") => (Some("br"), br),
         (_, Some(gz)) if accepts("gzip") => (Some("gzip"), gz),
-        _ => (None, &a.bytes),
+        _ => (None, a.bytes()),
     }
 }
 
@@ -382,7 +372,6 @@ mod tests {
             "mixtape.css",
             "optimistic.css",
             "mixtape.js",
-            "htmx.min.js",
             "passkey.js",
             "optimistic.js",
             "icons.svg",
@@ -396,17 +385,25 @@ mod tests {
         }
         assert!(find("mixtape.css").unwrap().br.is_some());
         assert!(find("fonts/inter.woff2").unwrap().br.is_none());
+        assert!(find("htmx.min.js").is_none(), "no htmx");
     }
 
     #[test]
-    fn compressed_forms_decode_to_the_file() {
-        let a = find("mixtape.js").unwrap();
-        let mut out = Vec::new();
-        brotli::BrotliDecompress(&mut a.br.as_deref().unwrap(), &mut out).unwrap();
-        assert_eq!(out, a.bytes);
-        let mut d = flate2::read::GzDecoder::new(a.gz.as_deref().unwrap());
-        let mut out = Vec::new();
-        std::io::Read::read_to_end(&mut d, &mut out).unwrap();
-        assert_eq!(out, a.bytes);
+    fn compressed_forms_decode_to_the_same_minified_file() {
+        for a in ASSETS.files.iter().chain([&ASSETS.sw]) {
+            let Some(br) = a.br else { continue };
+            let mut out = Vec::new();
+            brotli::BrotliDecompress(&mut &*br, &mut out).unwrap();
+            assert_eq!(out, a.bytes(), "{}", a.name);
+            assert!(!out.is_empty(), "{}", a.name);
+        }
+        // Minified at build time: no comment lines or indentation left in the scripts.
+        let js = String::from_utf8(find("mixtape.js").unwrap().bytes().to_vec()).unwrap();
+        assert!(
+            js.lines()
+                .all(|l| !l.starts_with("//") && !l.starts_with(' '))
+        );
+        let css = String::from_utf8(find("mixtape.css").unwrap().bytes().to_vec()).unwrap();
+        assert!(!css.contains("/*") && css.contains("@font-face{font-family:\"Inter\""));
     }
 }

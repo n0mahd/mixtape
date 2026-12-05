@@ -2340,7 +2340,7 @@ pub(crate) mod tests {
         let (status, page) = call(&hub.app, hub.get("/machines")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains(
-            r#"<div id="machine-list" class="machine-list" hx-get="/machines/list" hx-trigger="every 10s, visibilitychange from:document" hx-swap="outerHTML" data-poll>"#
+            r#"<div id="machine-list" class="machine-list" data-poll="/machines/list">"#
         ));
         assert_eq!(
             page.matches("action=\"/machines/pair\"").count(),

@@ -28,7 +28,7 @@
 - List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), an
   "Outside Mixtape" section for skills agents have that Mixtape doesn't, row drawer with the
   file path, file count, per-agent states and "Read the skill".
-- Filter box (htmx, matches name and description; "No skill here matches.").
+- Filter box (`data-live`, matches name and description; "No skill here matches.").
 - **Showing** scope picker: Global or a project; a project adds "This project" first and
   nav links carry `?scope=`. Unknown project names fall back to Global.
 - Machine picker: the hub is selected; other machines are listed disabled "(not paired)".

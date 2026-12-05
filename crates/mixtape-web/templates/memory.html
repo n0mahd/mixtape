@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<form class="toolbar" method="get" action="/memory" role="search"
-      hx-get="/memory" hx-trigger="input delay:200ms from:input[name=q], change, submit"
-      hx-target="#results" hx-select="#results" hx-swap="outerHTML" hx-push-url="true">
+<form class="toolbar" method="get" action="/memory" role="search" data-live="#results">
   <input type="hidden" name="scope" value="{{ page.scope }}">
   {% if v.select %}<input type="hidden" name="select" value="1">{% endif %}
   <label class="sr" for="memory-search">Filter memory</label>

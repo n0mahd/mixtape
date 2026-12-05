@@ -114,47 +114,153 @@
     button.textContent = form.getAttribute("data-busy");
   });
 
-  // Lists marked data-poll refresh themselves (hx-trigger "every 10s"). They don't poll
-  // while the tab is hidden, aren't swapped when nothing changed (so focus and selection
-  // stay), and rows left open stay open. The htmx config forbids eval, so this lives here
-  // rather than in an hx-trigger filter.
-  var lastPoll = {};
-  var openRows = null;
-  document.addEventListener("htmx:beforeRequest", function (event) {
-    var el = event.detail.elt;
-    if (el.hasAttribute("data-poll") && document.visibilityState !== "visible") event.preventDefault();
-  });
-  document.addEventListener("htmx:beforeSwap", function (event) {
-    var target = event.detail.target;
-    if (!target.hasAttribute || !target.hasAttribute("data-poll") || !event.detail.shouldSwap) return;
-    var html = event.detail.serverResponse;
-    if (lastPoll[target.id] === html) { event.detail.shouldSwap = false; return; }
-    lastPoll[target.id] = html;
-    openRows = [];
-    target.querySelectorAll("details[open][data-key]").forEach(function (d) { openRows.push(d.getAttribute("data-key")); });
-  });
-  document.addEventListener("htmx:load", function (event) {
-    var el = event.detail.elt;
-    if (!openRows || !el.hasAttribute || !el.hasAttribute("data-poll")) return;
-    el.querySelectorAll("details[data-key]").forEach(function (d) {
-      if (openRows.indexOf(d.getAttribute("data-key")) !== -1) d.open = true;
-    });
-    openRows = null;
-  });
-
-  document.addEventListener("htmx:afterSwap", function (event) {
-    restoreFolds(event.detail.target || document);
+  // Parts of a page that refresh themselves, without a framework (decision "Zero-htmx
+  // frontend, subsetted fonts, build-time compressed assets, and lean desktop bundle"):
+  // - form[data-live="#id"]: a filter. Typing in its q box (after 200 ms), changing any
+  //   other field or submitting it fetches the form's GET address and swaps in the
+  //   element with that id from the answer; the address goes into the history, and Back
+  //   reloads. Without this script the form is a plain GET and the page reloads.
+  // - [data-poll="/path"]: a list fetched again every 10 s, and at once when the tab comes
+  //   back. No poll while the tab is hidden; nothing is swapped when the answer is
+  //   unchanged (focus and selection stay), and rows left open stay open.
+  // - [data-load="/path"]: a slow part fetched once after the page loads.
+  // Only GETs to this page's own origin; a newer request cancels the one before it; the
+  // answer is parsed in a <template> and its scripts are dropped, so nothing it carries
+  // runs. A redirect (an expired sign-in) loads the page it leads to.
+  var live = { timer: 0, pending: {}, pushed: false, last: {} };
+  function sameOrigin(href) {
+    try {
+      var u = new URL(href, window.location.href);
+      return u.origin === window.location.origin ? u : null;
+    } catch (e) { return null; }
+  }
+  function fragment(html) {
+    var t = document.createElement("template");
+    t.innerHTML = html;
+    t.content.querySelectorAll("script").forEach(function (s) { s.remove(); });
+    return t.content;
+  }
+  function settle(scope) {
+    restoreFolds(scope);
     document.querySelectorAll("[data-select-count]").forEach(function (el) {
       syncBulk(el.getAttribute("data-select-count"));
     });
+    loadAll(scope);
+  }
+  // GETs url (same origin only) for the slot named key, cancelling that slot's last
+  // request; hands the page's HTML to done, or follows a redirect with a full load.
+  function get(key, url, done) {
+    if (!window.fetch || !window.AbortController) return;
+    var u = sameOrigin(url);
+    if (!u) return;
+    if (live.pending[key]) live.pending[key].abort();
+    var ctl = new AbortController();
+    live.pending[key] = ctl;
+    fetch(u.href, { method: "GET", credentials: "same-origin", redirect: "follow", signal: ctl.signal, headers: { "Accept": "text/html" } })
+      .then(function (res) {
+        if (res.redirected) {
+          var to = sameOrigin(res.url);
+          if (to && to.pathname !== u.pathname) { window.location.assign(to.href); return null; }
+        }
+        var type = res.headers.get("Content-Type") || "";
+        return res.ok && type.indexOf("text/html") === 0 ? res.text() : null;
+      })
+      .then(function (html) {
+        if (live.pending[key] === ctl) delete live.pending[key];
+        if (html !== null && html !== undefined) done(html);
+      }, function () {
+        if (live.pending[key] === ctl) delete live.pending[key];
+      });
+  }
+  function liveUrl(form) {
+    var u = sameOrigin(form.getAttribute("action") || window.location.href);
+    if (!u) return null;
+    u.search = new URLSearchParams(new FormData(form)).toString();
+    return u;
+  }
+  function runLive(form) {
+    var sel = form.getAttribute("data-live");
+    var u = liveUrl(form);
+    if (!sel || sel.charAt(0) !== "#" || !u) return;
+    get("live:" + sel, u.href, function (html) {
+      var old = document.querySelector(sel);
+      var fresh = fragment(html).querySelector(sel);
+      if (!old || !fresh) return;
+      old.replaceWith(fresh);
+      if (!live.pushed) {
+        history.replaceState({ mixtapeLive: true }, "", window.location.href);
+        live.pushed = true;
+      }
+      if (u.href !== window.location.href) history.pushState({ mixtapeLive: true }, "", u.href);
+      settle(fresh);
+    });
+  }
+  function liveForm(el) {
+    return el && el.closest ? el.closest("form[data-live]") : null;
+  }
+  document.addEventListener("input", function (event) {
+    var form = liveForm(event.target);
+    if (!form || event.target.name !== "q") return;
+    window.clearTimeout(live.timer);
+    live.timer = window.setTimeout(function () { runLive(form); }, 200);
   });
+  document.addEventListener("change", function (event) {
+    var form = liveForm(event.target);
+    if (form && event.target.name !== "q") runLive(form);
+  });
+  document.addEventListener("submit", function (event) {
+    var form = event.target;
+    if (!form.matches || !form.matches("form[data-live]") || !window.fetch || !window.AbortController) return;
+    event.preventDefault();
+    window.clearTimeout(live.timer);
+    runLive(form);
+  });
+  // Back and Forward over a filtered list load that page afresh.
+  window.addEventListener("popstate", function (event) {
+    if (event.state && event.state.mixtapeLive) window.location.reload();
+  });
+
+  function poll(el) {
+    var src = el.getAttribute("data-poll");
+    if (!src || !el.id) return;
+    var id = el.id;
+    get("poll:" + id, src, function (html) {
+      var old = document.getElementById(id);
+      if (!old || live.last[id] === html) return;
+      var fresh = fragment(html).firstElementChild;
+      if (!fresh || fresh.id !== id) return;
+      live.last[id] = html;
+      var open = [];
+      old.querySelectorAll("details[open][data-key]").forEach(function (d) { open.push(d.getAttribute("data-key")); });
+      fresh.querySelectorAll("details[data-key]").forEach(function (d) {
+        if (open.indexOf(d.getAttribute("data-key")) !== -1) d.open = true;
+      });
+      old.replaceWith(fresh);
+      settle(fresh);
+    });
+  }
+  function pollAll() {
+    if (document.hidden) return;
+    document.querySelectorAll("[data-poll]").forEach(poll);
+  }
+  window.setInterval(pollAll, 10000);
+  document.addEventListener("visibilitychange", pollAll);
+
+  function loadAll(scope) {
+    var all = Array.prototype.slice.call((scope || document).querySelectorAll("[data-load]"));
+    if (scope && scope.matches && scope.matches("[data-load]")) all.push(scope);
+    all.forEach(function (el) {
+      var src = el.getAttribute("data-load");
+      el.removeAttribute("data-load");
+      get("load:" + src, src, function (html) {
+        if (el.isConnected) el.replaceWith(fragment(html));
+      });
+    });
+  }
 
   document.addEventListener("DOMContentLoaded", function () {
     applyTheme(currentTheme());
-    restoreFolds(document);
-    document.querySelectorAll("[data-select-count]").forEach(function (el) {
-      syncBulk(el.getAttribute("data-select-count"));
-    });
+    settle(document);
   });
 })();
 
@@ -276,7 +382,6 @@
         var fresh = t.content.firstElementChild;
         if (!fresh || fresh.id !== drawer.id) return;
         drawer.replaceWith(fresh);
-        if (window.htmx && window.htmx.process) window.htmx.process(fresh);
       }, function () { drawer.removeAttribute("aria-busy"); });
   }
   // toggle doesn't bubble: listen while it goes down.
