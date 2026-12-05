@@ -10,8 +10,11 @@ import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { RUN_DIR, git, hubCli, machine } from "../../lib/world.mjs";
 import { SCREENS, mixtapedAsync, bigStore, pairCodeFrom } from "../../lib/screens.mjs";
+import { agentsOnHub } from "../../lib/library.mjs";
 
-test.use({ worldOptions: { purpose: "perf", seedWith: bigStore({ skills: 300, notes: 300, projects: 5 }) } });
+// Three agents on the hub, as an owner has: every skill row gets its switches and drawer.
+const seed = bigStore({ skills: 300, notes: 300, projects: 5 });
+test.use({ worldOptions: { purpose: "perf", seedWith: (world) => { seed(world); agentsOnHub(world, ".claude", ".codex", ".pi/agent"); } } });
 
 const BASELINE = path.join(import.meta.dirname, "../../perf-baseline.json");
 const FLOOR = { fcp: 1000, load: 1000, save: 2000, send: 3000, mixtaped_run: 3000 };
@@ -46,12 +49,17 @@ test("a big store stays quick to read, save, send and apply", async ({ owner, wo
   await owner.goto("/skills");
   await expect(owner.locator(".row-name", { hasText: "bulk-skill-299" })).toHaveCount(1);
   await shot(owner, "skills with the bulk rows");
+  // What the Skills list costs the wire and the browser.
+  numbers.skills_page = await owner.evaluate(() => {
+    const n = performance.getEntriesByType("navigation")[0];
+    return { sent: n.encodedBodySize, html: n.decodedBodySize, nodes: document.getElementsByTagName("*").length };
+  });
 
   // Save alone: switch off "send when I save" first, so Send is timed on its own.
   await owner.goto("/settings");
   const sendOnSave = owner.getByRole("checkbox", { name: /Send on save/ });
   if (await sendOnSave.isChecked()) await sendOnSave.uncheck({ force: true });
-  await owner.locator("form.setting-row", { has: sendOnSave }).getByRole("button", { name: "Save" }).click();
+  await owner.locator("form.setting-row", { has: sendOnSave }).getByRole("button", { name: "Save", exact: true }).click();
   await expect(sendOnSave).not.toBeChecked();
 
   const before = git(world, world.knowledge, "rev-parse", "HEAD");
@@ -59,7 +67,7 @@ test("a big store stays quick to read, save, send and apply", async ({ owner, wo
   const text = owner.getByLabel("File text");
   await text.fill((await text.inputValue()) + "\nTimed save.\n");
   let t0 = Date.now();
-  await owner.getByRole("button", { name: "Save" }).click();
+  await owner.getByRole("button", { name: "Save", exact: true }).click();
   await owner.waitForURL((u) => !u.pathname.endsWith("/edit"));
   numbers.save = Date.now() - t0;
   await shot(owner, "saved");
@@ -85,6 +93,27 @@ test("a big store stays quick to read, save, send and apply", async ({ owner, wo
   fs.writeFileSync(info.outputPath("mixtaped-run.txt"), ran.out);
   const skills = fs.readdirSync(path.join(m.home, ".claude/skills")).filter((n) => n.startsWith("bulk-skill-"));
   expect(skills.length, "mixtaped placed every bulk skill").toBe(300);
+
+  // "All off" on the biggest section or group: every switch in it flips inside one frame.
+  await owner.goto("/skills");
+  numbers.all_off = await owner.evaluate(() => {
+    let best = null;
+    let most = 0;
+    let button = null;
+    document.querySelectorAll("form.switches[data-optimistic-scope]").forEach((f) => {
+      const scope = document.getElementById(f.getAttribute("data-optimistic-scope"));
+      const n = scope ? scope.querySelectorAll('[role="switch"]').length : 0;
+      if (n > most) { most = n; best = scope; button = f.querySelector('button[value="off"]'); }
+    });
+    const t = performance.now();
+    button.click();
+    const ms = performance.now() - t;
+    return { ms: Math.round(ms * 10) / 10, switches: most, on: best.querySelectorAll('[role="switch"][aria-checked="true"]').length };
+  });
+  await expect(owner.locator("html")).not.toHaveAttribute("data-saving", "", { timeout: 60000 });
+  expect(numbers.all_off.switches, "the bulk section's switches").toBeGreaterThanOrEqual(300);
+  expect(numbers.all_off.on, "every switch flipped at once").toBe(0);
+  expect.soft(numbers.all_off.ms, `All off flipped ${numbers.all_off.switches} switches in ${numbers.all_off.ms} ms`).toBeLessThan(16);
 
   merge(path.join(RUN_DIR, "perf.json"), project, numbers);
   await info.attach("perf", { body: JSON.stringify(numbers, null, 2), contentType: "application/json" });

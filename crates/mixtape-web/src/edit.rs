@@ -253,7 +253,7 @@ impl Writer {
             && self
                 .auth
                 .session(headers)
-                .is_some_and(|s| auth::same_secret(&s.csrf, csrf))
+                .is_some_and(|s| auth::csrf_matches(&s.csrf, csrf))
     }
 }
 
@@ -263,8 +263,13 @@ pub(crate) fn decorate(page: &mut Page, state: &AppState, headers: &HeaderMap) {
         page.can_sign_in = true;
         if let Some(s) = w.auth.session(headers) {
             page.signed_in = true;
-            page.csrf = s.csrf;
-            page.notice = w.auth.take_notice(headers).unwrap_or_default();
+            // Masked afresh for this answer (`auth::mask_csrf`).
+            page.csrf = auth::mask_csrf(&s.csrf);
+            // The hub drawing a page for a save's fragments leaves the notice for the
+            // owner's next real page.
+            if headers.get(crate::fragments::INTERNAL).is_none() {
+                page.notice = w.auth.take_notice(headers).unwrap_or_default();
+            }
             if !w.signer.owner_keys().is_empty() {
                 page.live = Some(w.delegation.is_active(crate::clients::now()));
             }
@@ -948,7 +953,9 @@ async fn render_settings(
     let waiting = crate::distribute::waiting(s).await.and_then(|w| w.text());
     let builds_waiting = crate::distribute::builds_waiting(s).await;
     let sync = crate::delegation::SyncView::of(s, page.signed_in);
-    Ok(Html(
+    // A page showing a just-created token is never compressed (`crate::compress`).
+    let secret_shown = new_token.is_some();
+    let mut res = Html(
         SettingsPage {
             page,
             keys,
@@ -968,7 +975,11 @@ async fn render_settings(
         }
         .render()?,
     )
-    .into_response())
+    .into_response();
+    if secret_shown {
+        res.extensions_mut().insert(crate::compress::NoCompress);
+    }
+    Ok(res)
 }
 
 #[derive(Deserialize)]
@@ -2303,7 +2314,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "signed in");
         let marker = r#"<meta name="mixtape-csrf" content=""#;
         let at = page.find(marker).unwrap() + marker.len();
-        b.csrf = page[at..at + 64].to_owned();
+        // Masked for each answer (`auth::mask_csrf`), so read to the closing quote.
+        let end = at + page[at..].find('"').unwrap();
+        b.csrf = page[at..end].to_owned();
         b
     }
 

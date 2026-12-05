@@ -244,6 +244,10 @@ pub(crate) struct Done {
     pub update: Option<u64>,
     /// One line for the page's status pill.
     pub message: String,
+    /// The parts of the page the script named (`X-Mixtape-Fragments`), drawn after the
+    /// change, by element id ([`crate::fragments`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fragments: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl Done {
@@ -266,6 +270,7 @@ impl Done {
             sent,
             update,
             message,
+            fragments: None,
         }
     }
 }
@@ -355,7 +360,9 @@ pub(crate) async fn respond(
         next = append_sent_param(&next);
     }
     if wants_json(headers) {
-        Json(Done::of(next, send, auto_sent, update)).into_response()
+        let mut done = Done::of(next, send, auto_sent, update);
+        done.fragments = crate::fragments::render(s, headers).await;
+        Json(done).into_response()
     } else {
         Redirect::to(&next).into_response()
     }

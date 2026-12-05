@@ -266,3 +266,36 @@
   });
   document.addEventListener("DOMContentLoaded", note);
 })();
+
+// Drawers that wait until opened (decision "Immutable static assets, BREACH-gated
+// compression, SVG sprites, lazy drawers, and POST fragment settles"). A closed skill row on
+// the Skills list carries only its summary and a link to the skill's page; opening it (a
+// click, Enter or Space on the summary) fetches the drawer once and puts it in place.
+// Without this script the link reaches every switch on the skill's own page.
+(function () {
+  if (!window.fetch) return;
+  function load(drawer) {
+    var src = drawer.getAttribute("data-drawer-src");
+    if (!src || drawer.hasAttribute("aria-busy")) return;
+    drawer.setAttribute("aria-busy", "true");
+    fetch(src, { credentials: "same-origin", headers: { "Accept": "text/html" } })
+      .then(function (res) { return res.ok ? res.text() : null; })
+      .then(function (html) {
+        drawer.removeAttribute("aria-busy");
+        if (!html || !drawer.isConnected || !drawer.hasAttribute("data-drawer-src")) return;
+        var t = document.createElement("template");
+        t.innerHTML = html.trim();
+        var fresh = t.content.firstElementChild;
+        if (!fresh || fresh.id !== drawer.id) return;
+        drawer.replaceWith(fresh);
+        if (window.htmx && window.htmx.process) window.htmx.process(fresh);
+      }, function () { drawer.removeAttribute("aria-busy"); });
+  }
+  // toggle doesn't bubble: listen while it goes down.
+  document.addEventListener("toggle", function (event) {
+    var details = event.target;
+    if (!details.open || !details.matches || !details.matches("details.row")) return;
+    var drawer = details.querySelector(":scope > .drawer[data-drawer-src]");
+    if (drawer) load(drawer);
+  }, true);
+})();

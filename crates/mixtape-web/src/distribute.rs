@@ -2374,9 +2374,22 @@ pub(crate) mod tests {
         ] {
             assert!(!list.contains(absent), "{absent} in {list}");
         }
-        // The same ledgers as the page, from the one partial.
+        // The same ledgers as the page, from the one partial (the CSRF token is masked
+        // afresh in each answer, so it is left out of the comparison).
+        let unmasked = |html: &str| {
+            let mut out = String::new();
+            let mut rest = html;
+            while let Some(at) = rest.find("name=\"csrf\" value=\"") {
+                let at = at + "name=\"csrf\" value=\"".len();
+                out.push_str(&rest[..at]);
+                rest = &rest[at..];
+                rest = &rest[rest.find('"').unwrap()..];
+            }
+            out.push_str(rest);
+            out
+        };
         let start = page.find("<div id=\"machine-list\"").unwrap();
-        assert!(page[start..].starts_with(list.trim()));
+        assert!(unmasked(&page[start..]).starts_with(&unmasked(list.trim())));
     }
 
     #[tokio::test]

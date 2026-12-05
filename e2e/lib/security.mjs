@@ -42,6 +42,17 @@ export function request(world, { method = "GET", path: p = "/", headers = {}, bo
 
 export const form = (fields) => new URLSearchParams(fields).toString();
 
+/**
+ * The session's own CSRF token behind a page's masked one (`base64url(pad || pad XOR
+ * token)`, a fresh pad in every answer; decision "Immutable static assets, BREACH-gated
+ * compression, SVG sprites, lazy drawers, and POST fragment settles"), as hex.
+ */
+export function unmaskCsrf(masked) {
+  const b = Buffer.from(masked, "base64url");
+  const n = b.length / 2;
+  return Buffer.from(b.subarray(n).map((x, i) => x ^ b[i])).toString("hex");
+}
+
 /** The owner's session cookie and CSRF token, read from the signed-in browser. */
 export async function ownerSecrets(page) {
   const cookies = await page.context().cookies();

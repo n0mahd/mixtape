@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
-import { mixtaped, filesContaining, ownerSecrets, pairCodeFromUi, pairedMachine, request, sendNow } from "../../lib/security.mjs";
+import { mixtaped, filesContaining, ownerSecrets, pairCodeFromUi, pairedMachine, request, sendNow, unmaskCsrf } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "secrets" } });
 test.describe.configure({ mode: "serial" });
@@ -59,7 +59,9 @@ test("no secret is written where it shouldn't be", async ({ owner, world, auth }
   }
   // Decision 0034: sessions survive restarts in sessions.json, keyed by the cookie's hash.
   // The server must compare the CSRF token, so it is kept there in the clear, and only there.
-  expect(filesContaining(world.root, [csrf]).map((h) => h.file), "CSRF token").toEqual([
+  // Pages carry it masked afresh each time; the token behind the mask is what is kept.
+  expect(filesContaining(world.root, [csrf]), "a page's masked CSRF token").toEqual([]);
+  expect(filesContaining(world.root, [unmaskCsrf(csrf)]).map((h) => h.file), "CSRF token").toEqual([
     "home/.local/state/mixtape-hub/sessions.json",
   ]);
   expect(fs.statSync(path.join(world.root, "home/.local/state/mixtape-hub/sessions.json")).mode & 0o777).toBe(0o600);

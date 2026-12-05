@@ -164,9 +164,14 @@ test("Cursor, Gemini CLI, Copilot CLI and Kiro get their files, keep hand edits 
   await expect(ledger.locator("details.row", { hasText: "Copilot" })).toContainText("Global AGENTS.md linked");
   await expect(ledger.locator("details.row", { hasText: "Copilot" })).toContainText("1 hook");
   await expect(ledger.locator("details.row", { hasText: "Kiro" })).toContainText("Global AGENTS.md linked");
+  // Each mark is drawn from the hub's icon sprite, which holds the brand's drawing.
   const html = await ledger.innerHTML();
-  for (const pathStart of ["M11.503.131", "M11.04 19.32", "M23.922 16.997", "M4.594 6.677"]) {
-    expect(html).toContain(pathStart);
+  const sprite = html.match(/href="(\/static\/[0-9a-f]{8}\/icons\.svg)#/);
+  expect(sprite, "marks come from the sprite").toBeTruthy();
+  const drawings = await (await owner.request.get(sprite[1])).text();
+  for (const [id, pathStart] of [["cursor", "M11.503.131"], ["gemini", "M11.04 19.32"], ["copilot", "M23.922 16.997"], ["kiro", "M4.594 6.677"]]) {
+    expect(html).toContain(`icons.svg#agent-${id}"`);
+    expect(drawings).toContain(pathStart);
   }
   await shot(owner, "machines with new agents");
 

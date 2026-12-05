@@ -14,15 +14,23 @@
 //   [data-optimistic-group=<id>]     the switch forms of one skill; [data-optimistic-all]
 //                                    marks its "every agent" switches
 //   [data-optimistic-scope=<id>]     "All on"/"All off" for every skill inside element <id>
-//   [data-refresh="<id> …"]          elements read again from the hub once all is saved
+//   [data-refresh="<id> …"]          elements drawn again once all is saved: the save's own
+//                                    answer carries them (decision "Immutable static
+//                                    assets, BREACH-gated compression, SVG sprites, lazy
+//                                    drawers, and POST fragment settles"); only when it
+//                                    can't is the page read again
 //   [data-follow]                    the change moves the item: go to the hub's next page
-// While anything is on its way, <html> carries data-saving.
+// While anything is on its way, <html> carries data-saving and leaving the page asks first.
 (function () {
   if (window.mixtapeOptimistic || !window.fetch || !window.URLSearchParams || !window.DOMParser) return;
   window.mixtapeOptimistic = true;
 
   var queues = {};
   var touched = {};
+  // How often each element was touched, the touches a request asked to be drawn after,
+  // and the fragments that came back still current (`ready`).
+  var version = {};
+  var ready = {};
   function fresh() { return { sent: false, passkey: false, saved: false, failed: false, kept: {} }; }
   var round = fresh();
   var pillEl = null;
@@ -111,30 +119,42 @@
     });
   }
 
-  function groupForms(name, within) {
-    return Array.prototype.filter.call((within || document).querySelectorAll("form[data-optimistic-group]"), function (f) {
-      return f.getAttribute("data-optimistic-group") === name;
+  // Every skill's switch forms inside `within`, by skill, in one pass over the page (a
+  // section's "All on" touches hundreds of skills; looking each up again would be N²).
+  function groups(within) {
+    var byName = {};
+    (within || document).querySelectorAll("form[data-optimistic-group]").forEach(function (f) {
+      var name = f.getAttribute("data-optimistic-group");
+      (byName[name] || (byName[name] = [])).push(f);
     });
+    return byName;
+  }
+  function groupForms(name) {
+    return groups(document)[name] || [];
   }
 
-  // A skill's "every agent" switches show whether each agent switch is on.
-  function settle(name, undo) {
-    var forms = groupForms(name);
+  // A skill's "every agent" switches show whether each agent switch is on. When its drawer
+  // isn't drawn yet (it loads when opened) there are no agent switches to read, and
+  // `fallback` (what was asked for) stands in, for the ones that can change.
+  function settleForms(forms, undo, fallback) {
     var agents = forms.filter(function (f) { return !f.hasAttribute("data-optimistic-all"); }).map(switchOf).filter(Boolean);
-    if (!agents.length) return;
-    var all = agents.every(isOn);
+    if (!agents.length && fallback === undefined) return;
+    var all = agents.length ? agents.every(isOn) : fallback;
     forms.forEach(function (f) {
-      if (f.hasAttribute("data-optimistic-all")) setSwitch(switchOf(f), all, undo);
+      if (!f.hasAttribute("data-optimistic-all")) return;
+      var sw = switchOf(f);
+      if (agents.length || (sw && !sw.disabled)) setSwitch(sw, all, undo);
     });
   }
+  function settle(name, undo) { settleForms(groupForms(name), undo); }
 
-  // Every agent switch of skill `name` on or off; switches that can't change stay.
-  function setAgents(name, on, undo, within) {
-    groupForms(name, within).forEach(function (f) {
+  // Every agent switch of one skill (its forms) on or off; switches that can't change stay.
+  function setAgentsIn(forms, on, undo) {
+    forms.forEach(function (f) {
       var sw = switchOf(f);
       if (sw && !sw.disabled && !f.hasAttribute("data-optimistic-all")) setSwitch(sw, on, undo);
     });
-    settle(name, undo);
+    settleForms(forms, undo, on);
   }
 
   // ------------------------------------------------------------ the queue
@@ -146,13 +166,26 @@
   function enqueue(form, data, undo) {
     var key = form.getAttribute("action") || location.pathname;
     var q = queues[key] || (queues[key] = { busy: false, items: [] });
-    (form.getAttribute("data-refresh") || "").split(/\s+/).forEach(function (id) { if (id) touched[id] = true; });
+    (form.getAttribute("data-refresh") || "").split(/\s+/).forEach(function (id) {
+      if (!id) return;
+      touched[id] = true;
+      version[id] = (version[id] || 0) + 1;
+      delete ready[id];
+    });
     q.items.push({ form: form, data: data, undo: undo, key: key });
     form.setAttribute("aria-busy", "true");
     // Until every save, refresh and passkey prompt of this round is over.
     document.documentElement.setAttribute("data-saving", "");
+    guard(true);
     say("saving", "Saving…");
     pump(q);
+  }
+
+  // Nothing else on its way: a page drawn after this save shows everything saved.
+  function alone(q) {
+    return !q.items.length && Object.keys(queues).every(function (k) {
+      return queues[k] === q || (!queues[k].busy && !queues[k].items.length);
+    });
   }
 
   function pump(q) {
@@ -160,6 +193,7 @@
     var item = q.items.shift();
     if (!item) return idle();
     q.busy = true;
+    if (alone(q)) ask(item);
     post(item).then(function (done) {
       q.busy = false;
       if (!q.items.some(function (i) { return i.form === item.form; })) item.form.removeAttribute("aria-busy");
@@ -175,11 +209,31 @@
     });
   }
 
+  // Asks the save's answer to carry every element this round touched, drawn after it,
+  // with any skill drawers drawn here kept whole.
+  function ask(item) {
+    var ids = Object.keys(touched).filter(function (id) { return document.getElementById(id); });
+    if (!ids.length) return;
+    item.asked = {};
+    ids.forEach(function (id) { item.asked[id] = version[id]; });
+    var open = [];
+    document.querySelectorAll("li[data-row] > details > .drawer:not([data-drawer-src])").forEach(function (d) {
+      open.push(d.parentNode.parentNode.getAttribute("data-row"));
+    });
+    item.headers = {
+      "X-Mixtape-Page": location.pathname + location.search,
+      "X-Mixtape-Fragments": ids.join(" "),
+      "X-Mixtape-Open": open.join(" ")
+    };
+  }
+
   function post(item) {
+    var headers = { "Accept": "application/json" };
+    if (item.headers) Object.keys(item.headers).forEach(function (k) { headers[k] = item.headers[k]; });
     return fetch(item.key, {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Accept": "application/json" },
+      headers: headers,
       body: new URLSearchParams(item.data)
     }).then(function (res) {
       var json = (res.headers.get("content-type") || "").indexOf("application/json") !== -1;
@@ -236,6 +290,12 @@
 
   function saved(item, j) {
     note(item.form, "");
+    // Fragments drawn after this save count only if nothing touched them since it left.
+    if (j.fragments && item.asked) {
+      Object.keys(j.fragments).forEach(function (id) {
+        if (item.asked[id] !== undefined && item.asked[id] === version[id]) ready[id] = j.fragments[id];
+      });
+    }
     round.saved = true;
     if (j.sent) round.sent = true;
     if (j.needs_passkey || j.send) round.passkey = true;
@@ -249,9 +309,22 @@
     // Nothing to read again on a page that is going away (a moved skill's old page is gone).
     if (busy() || leaving) return;
     var r = round;
-    var ids = Object.keys(touched).filter(function (id) { return !r.kept[id]; });
+    // Only what this page shows (a list row's switch isn't on the skill's own page).
+    var ids = Object.keys(touched).filter(function (id) { return !r.kept[id] && document.getElementById(id); });
+    var drawn = ready;
     touched = {};
+    ready = {};
     round = fresh();
+    // What the saves' answers carried goes in now; the rest is read from the page again.
+    var rest = ids.filter(function (id) {
+      if (drawn[id] === undefined) return true;
+      var t = document.createElement("template");
+      t.innerHTML = drawn[id];
+      var el = t.content.firstElementChild;
+      if (el && el.id === id) place(id, el);
+      return false;
+    });
+    ids = rest;
     var sending = null;
     // After a refusal the pill keeps the reason; anything saved waits for Send.
     if (r.failed) sending = null;
@@ -261,6 +334,7 @@
     Promise.all([refresh(ids), sending]).then(function () {
       if (busy()) return;
       document.documentElement.removeAttribute("data-saving");
+      guard(false);
       waiters.splice(0).forEach(function (run) { run(); });
     });
   }
@@ -281,8 +355,48 @@
     });
   }
 
-  // Reads the touched parts of the page again from the hub, so counts, badges and the
-  // switches agree with what was saved. Open drawers and focus stay where they were.
+  // Each <details> inside `root`, by the skill row it sits in and its place in that row,
+  // so open ones stay open even where a row's drawer is drawn and another's waits.
+  function detailsByPlace(root) {
+    var map = {};
+    var n = {};
+    [root].concat(Array.prototype.slice.call(root.querySelectorAll("details"))).forEach(function (d) {
+      if (d.tagName !== "DETAILS") return;
+      var row = d.closest("li[data-row]");
+      var k = row ? row.getAttribute("data-row") : "";
+      n[k] = n[k] || 0;
+      map[k + "#" + n[k]] = d;
+      n[k] += 1;
+    });
+    return map;
+  }
+
+  // Puts `fresh` (drawn by the hub) where element `id` is. Open drawers and focus stay
+  // where they were.
+  function place(id, fresh) {
+    var old = document.getElementById(id);
+    if (!old) return;
+    var oldDetails = detailsByPlace(old);
+    var freshDetails = detailsByPlace(fresh);
+    Object.keys(oldDetails).forEach(function (k) {
+      if (freshDetails[k]) freshDetails[k].open = oldDetails[k].open;
+    });
+    var active = document.activeElement;
+    var label = active && old.contains(active) ? active.getAttribute("aria-label") : null;
+    var node = document.importNode(fresh, true);
+    node.querySelectorAll("[autofocus]").forEach(function (el) { el.removeAttribute("autofocus"); });
+    old.replaceWith(node);
+    if (label) {
+      var again = Array.prototype.filter.call(node.querySelectorAll("[aria-label]"), function (el) {
+        return el.getAttribute("aria-label") === label;
+      })[0];
+      if (again) again.focus({ preventScroll: true });
+    }
+    if (window.htmx && window.htmx.process) window.htmx.process(node);
+  }
+
+  // Reads the touched parts of the page again from the hub, when the saves' answers
+  // didn't carry them, so counts, badges and the switches agree with what was saved.
   function refresh(ids) {
     if (!ids.length) return null;
     return fetch(location.href, { credentials: "same-origin", headers: { "Accept": "text/html" } })
@@ -292,26 +406,8 @@
         if (busy()) { ids.forEach(function (id) { touched[id] = true; }); return; }
         var doc = new DOMParser().parseFromString(html, "text/html");
         ids.forEach(function (id) {
-          var old = document.getElementById(id);
           var fresh = doc.getElementById(id);
-          if (!old || !fresh) return;
-          var oldDetails = [old].concat(Array.prototype.slice.call(old.querySelectorAll("details")));
-          var freshDetails = [fresh].concat(Array.prototype.slice.call(fresh.querySelectorAll("details")));
-          oldDetails.forEach(function (d, i) {
-            if (d.tagName === "DETAILS" && freshDetails[i] && freshDetails[i].tagName === "DETAILS") freshDetails[i].open = d.open;
-          });
-          var active = document.activeElement;
-          var label = active && old.contains(active) ? active.getAttribute("aria-label") : null;
-          var node = document.importNode(fresh, true);
-          node.querySelectorAll("[autofocus]").forEach(function (el) { el.removeAttribute("autofocus"); });
-          old.replaceWith(node);
-          if (label) {
-            var again = Array.prototype.filter.call(node.querySelectorAll("[aria-label]"), function (el) {
-              return el.getAttribute("aria-label") === label;
-            })[0];
-            if (again) again.focus({ preventScroll: true });
-          }
-          if (window.htmx && window.htmx.process) window.htmx.process(node);
+          if (fresh) place(id, fresh);
         });
       })
       .catch(function () {});
@@ -348,13 +444,12 @@
     if (sw) {
       var on = !isOn(sw);
       setSwitch(sw, on, undo);
-      if (group && form.hasAttribute("data-optimistic-all")) setAgents(group, on, undo);
+      if (group && form.hasAttribute("data-optimistic-all")) setAgentsIn(groupForms(group), on, undo);
       else if (group) settle(group, undo);
     } else if (scope && submitter && (submitter.value === "on" || submitter.value === "off")) {
       var box = document.getElementById(scope);
-      var names = {};
-      if (box) box.querySelectorAll("form[data-optimistic-group]").forEach(function (f) { names[f.getAttribute("data-optimistic-group")] = true; });
-      Object.keys(names).forEach(function (n) { setAgents(n, submitter.value === "on", undo, box); });
+      var byName = box ? groups(box) : {};
+      Object.keys(byName).forEach(function (n) { setAgentsIn(byName[n], submitter.value === "on", undo); });
     }
     // "Use in…" closes once applied; a choice that moves the skill goes to its new page.
     var use = form.closest("details.use-in");
@@ -395,10 +490,19 @@
     if (!event.defaultPrevented) leaving = true;
   });
 
-  // Leaving while a change is still on its way would lose it: the browser asks first.
-  window.addEventListener("beforeunload", function (event) {
+  // Leaving while a change is still on its way would lose it: the browser asks first. The
+  // handler is there only while something is on its way, so the page stays eligible for
+  // the back/forward cache the rest of the time.
+  function unloading(event) {
     if (leaving || !busy()) return;
     event.preventDefault();
     event.returnValue = "";
-  });
+  }
+  var guarded = false;
+  function guard(on) {
+    if (on === guarded) return;
+    guarded = on;
+    if (on) window.addEventListener("beforeunload", unloading);
+    else window.removeEventListener("beforeunload", unloading);
+  }
 })();

@@ -29,8 +29,9 @@ test("the list shows every global skill, and the filter narrows it", async ({ ow
   expect((await rowNames(owner, "global").allInnerTexts()).sort()).toEqual(["deploy", "pdf-tools", "review"]);
   await shot(owner, "skills list");
 
-  // A row opens inline to show where the skill lives and a link to read it.
-  const deploy = owner.locator("details.row", { hasText: "Ship the app to production" });
+  // A row opens inline (its drawer fetched as it opens) to show where the skill lives and a
+  // link to read it.
+  const deploy = owner.locator('li[data-row="private/deploy"] > details.row');
   await deploy.locator(":scope > summary").click();
   await expect(deploy.locator(".drawer")).toContainText("~/Knowledge/skills/deploy/SKILL.md · 1 more file");
   await expect(deploy.getByRole("link", { name: "Read the skill" })).toHaveAttribute("href", "/skills/private/deploy");
@@ -72,7 +73,7 @@ test("Showing picks a project's skills; the machine picker lists unpaired machin
   await expect(owner.getByRole("link", { name: "Instructions" }).first()).toHaveAttribute("href", "/instructions?scope=shop");
   await shot(owner, "skills for shop");
 
-  const stock = owner.locator("details.row", { hasText: "Count stock" });
+  const stock = owner.locator('li[data-row="shop/stock"] > details.row');
   await stock.locator(":scope > summary").click();
   await expect(stock.locator(".drawer")).toContainText("~/Projects/shop/.agents/skills/stock/SKILL.md");
 
@@ -87,7 +88,7 @@ test("Showing picks a project's skills; the machine picker lists unpaired machin
 
 test("each kind of skill has its own page", async ({ owner }) => {
   await owner.goto("/skills");
-  await owner.locator("details.row", { hasText: "Ship the app" }).locator(":scope > summary").click();
+  await owner.locator('li[data-row="private/deploy"] > details.row > summary').click();
   await owner.getByRole("link", { name: "Read the skill" }).first().click();
   await expect(owner).toHaveURL(/\/skills\/private\/deploy$/);
   await expect(title(owner)).toHaveText("deploy");

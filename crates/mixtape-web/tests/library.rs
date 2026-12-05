@@ -851,7 +851,8 @@ async fn the_list_groups_marks_conflicts_and_filters_what_needs_attention() {
     );
     let scoped = get(&hub, "/skills?scope=shop").await;
     assert!(scoped.body.contains("From acme/shop-tools"));
-    let attention = get(&hub, "/skills?attention=1").await;
+    // A drawer is drawn with its page when its row is open (closed rows fetch it).
+    let attention = get(&hub, "/skills?attention=1&open=private/keep").await;
     assert!(
         attention
             .body
@@ -921,7 +922,7 @@ async fn once_applied_only_what_the_owner_asked_for_and_is_missing_is_flagged() 
     assert!(list.body.contains("No agent has it"), "{}", list.body);
     // pdf is off for Codex, so Codex lacking it is what the owner asked for.
     assert!(!list.body.contains("Not in Codex"), "{}", list.body);
-    let attention = get(&hub, "/skills?attention=1").await;
+    let attention = get(&hub, "/skills?attention=1&open=private/pdf").await;
     assert!(attention.body.contains("private/a"), "{}", attention.body);
     // pdf needs a look only for the script in its notes (the content scanner), never
     // for Codex lacking it.

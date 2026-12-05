@@ -35,6 +35,13 @@ serde_json.workspace = true
 uuid.workspace = true
 tokio = { workspace = true, features = ["process", "time", "io-util"] }
 http-body = "1"
+# Compression: pages and JSON through tower-http behind a BREACH gate (src/compress.rs);
+# static files compressed once at start (src/assets.rs).
+tower-http = { version = "0.6", default-features = false, features = ["compression-br", "compression-gzip"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
+flate2 = "1"
+# Draws a page in-process for a save's fragments (src/fragments.rs).
+tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 
 [features]

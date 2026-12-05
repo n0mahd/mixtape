@@ -19,47 +19,9 @@ IGlobal3
 All on
 All off
 review
-Review code for correctness
-No agent set up on this machine reads skill folders.
-Use in…
-Use review
-One project only
-Which project
-shop
-Globally
-Only these projects
-shop
-Apply
-~/Skills/review/SKILL.md
-Read the skill
+Open review
 deploy
-Ship the app to production
-No agent set up on this machine reads skill folders.
-Use in…
-Use deploy
-One project only
-Which project
-shop
-Globally
-Only these projects
-shop
-Apply
-~/Knowledge/skills/deploy/SKILL.md · 1 more file
-Read the skill
-Delete…
+Open deploy
 pdf-tools
-Read and merge PDF files
-No agent set up on this machine reads skill folders.
-Use in…
-Use pdf-tools
-One project only
-Which project
-shop
-Globally
-Only these projects
-shop
-Apply
-~/Knowledge/skills/pdf-tools/SKILL.md
-Read the skill
-Delete…
+Open pdf-tools
 Checking asks GitHub once per source, without signing in.

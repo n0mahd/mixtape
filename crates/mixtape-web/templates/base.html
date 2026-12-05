@@ -6,18 +6,18 @@
 <meta name="color-scheme" content="light dark">
 <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true}'>
 <title>{% if page.section == "/" %}Mixtape{% else %}{{ page.title }} · Mixtape{% endif %}</title>
-<link rel="icon" href="/static/favicon.png" type="image/png" sizes="64x64">
-<link rel="apple-touch-icon" href="/static/logo.png">
+<link rel="icon" href="{{ crate::assets::url("favicon.png")|safe }}" type="image/png" sizes="64x64">
+<link rel="apple-touch-icon" href="{{ crate::assets::url("logo.png")|safe }}">
 <link rel="manifest" href="/static/manifest.webmanifest">
 <meta name="application-name" content="Mixtape">
 <meta name="theme-color" content="#121114">
 {% if page.signed_in %}<meta name="mixtape-csrf" content="{{ page.csrf }}">
-{% endif %}<link rel="stylesheet" href="/static/mixtape.css">
-<link rel="stylesheet" href="/static/optimistic.css">
-<script src="/static/mixtape.js"></script>
-<script src="/static/htmx.min.js" defer></script>
-{% if page.signed_in %}<script src="/static/passkey.js" defer></script>
-<script src="/static/optimistic.js" defer></script>
+{% endif %}<link rel="stylesheet" href="{{ crate::assets::url("mixtape.css")|safe }}">
+<link rel="stylesheet" href="{{ crate::assets::url("optimistic.css")|safe }}">
+<script src="{{ crate::assets::url("mixtape.js")|safe }}"></script>
+<script src="{{ crate::assets::url("htmx.min.js")|safe }}" defer></script>
+{% if page.signed_in %}<script src="{{ crate::assets::url("passkey.js")|safe }}" defer></script>
+<script src="{{ crate::assets::url("optimistic.js")|safe }}" defer></script>
 {% endif %}
 </head>
 <body>
@@ -26,7 +26,7 @@
   <nav class="rail" aria-label="Mixtape sections">
     <div class="rail-head">
       <a class="brand{% if page.section == "/" %} active{% endif %}" href="/" aria-label="Mixtape home"{% if page.section == "/" %} aria-current="page"{% endif %}>
-        <img class="brand-mark" src="/static/mark.svg" alt="" width="24" height="24">
+        <img class="brand-mark" src="{{ crate::assets::url("mark.svg")|safe }}" alt="" width="24" height="24">
         <span class="brand-word">MIXTAPE</span>
       </a>
       <button class="rail-toggle" type="button" data-rail-toggle aria-label="Collapse or expand the menu" title="Collapse or expand the menu">

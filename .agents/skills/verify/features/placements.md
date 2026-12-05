@@ -7,6 +7,7 @@
 ## Routes
 - `GET /skills`
 - `GET /skills/{home}/{name}`
+- `GET /skills/{home}/{name}/drawer`
 - `POST /skills/{home}/{name}/agents`
 - `POST /skills/{home}/{name}/use`
 - `POST /send/start`
@@ -24,6 +25,10 @@
   `[[skills.config]] enabled = false` (home and project skills, keyed by path), OpenCode
   `permission.skill.<name> = "deny"` (comments kept), Pi `-skills/<name>/SKILL.md`. The
   owner's entries stay.
+- A closed row on the Skills list carries only its summary, its row switch and a link to
+  the skill's page; its drawer (agent switches, Use in…, auto-update) loads when the row is
+  opened by click, Enter or Space (`GET /skills/{home}/{name}/drawer`). `?open=<key>` still
+  draws that row's drawer on the page, and without script the link reaches every switch.
 - "Use in…": this project only (moves the folder), globally, only these projects
   (`only-projects`: a global skill linked into the listed projects' checkouts, not home).
   A project skill limited to some projects is one change (both repos).
@@ -46,6 +51,10 @@ second project, notes):
 - a per-agent switch in a Skills row's drawer toggles in place and keeps the row open
 - Use in… only these projects records them; Globally takes it back
 - Use in… one project only moves the skill's folder into that project
+
+`e2e/journeys/day-in-the-life/optimistic-ui.spec.mjs`:
+- a closed row's drawer loads when opened by click and by keyboard, its switches work
+- rapid toggles settle from the saves' own answers: no second read of `/skills`
 
 `e2e/journeys/distribute/placements.spec.mjs` and `e2e/journeys/harnesses/harnesses.spec.mjs`:
 - switches in placements.toml reach each agent's own setting; the owner's entries stay
