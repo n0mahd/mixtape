@@ -2629,3 +2629,81 @@ client.
   `desktop/src/status.rs` (the token never serialized; LED, headline and tray labels;
   faults versus notes), `desktop/src/agents.rs`, `desktop/src/process.rs` (no shell, time
   limit, redaction), `desktop/src/setup.rs` and `desktop/src/services.rs`.
+
+## 0100 · 2026-12-05 · Fast mixtaped idle passes and warm apply daemon
+An idle pass (the update already applied, nothing changed) was most of mixtaped's cost: a
+dozen and a half git runs to re-check copies that hadn't moved, three more per hook file,
+re-reading big folders of the owner's own skills, a fresh TLS connection per request.
+This makes idle passes cheap without trusting anything a pass didn't check, and adds an
+opt-in long-lived `mixtaped daemon` so the expensive checks can be remembered between
+passes. Nothing about what a pass verifies, keeps or writes changes.
+- **One-shot passes (`mixtaped run`, the timer) get faster too.** Hooks, commands,
+  subagents and `mcp.toml` are held to the pinned bytes by one `git ls-tree` of the
+  commit's tree and git's own blob hash computed in mixtaped (`blob <length>\0<bytes>`,
+  SHA-1 or SHA-256 by the repo's id length), instead of three git runs per file; the
+  signed tree hash pins those blob ids, so it is the same byte-for-byte check (a tree with
+  a name that isn't UTF-8 falls back to reading each blob). Copies that need fetching are
+  fetched several at once (at most four) and still checked out one by one, only once all
+  are in hand, so a refused source changes nothing. Requests to the hub's JSON API share
+  one client and its connections; tree packs and builds keep their own no-redirect ones. A
+  copy that already holds a checked-out tree tells the hub (`?have=<tree>`); a hub that
+  ignores it sends the whole tree as before, and anything that can't be checked against
+  the pinned tree on its own is asked for again whole. Claude Code's notes are looked for
+  in the checkouts the pass already found. The clock's "synchronized" answer is asked for
+  as soon as a new delegated update is heard, while it and its build are checked, and a
+  "yes" is remembered for five minutes. The running build's SHA-256 is remembered in memory
+  for as long as its file's device, inode, size and times stay the same. A delegated update
+  this machine already applied (same digest, not newer) isn't scope-checked again: it was
+  when it was applied.
+- **`mixtaped daemon`, opted into.** One process runs a pass at once, every minute, and
+  when poked; each pass is the ordinary one and plans afresh, so a link removed or a config
+  edited by hand is put right on the next pass. It keeps in memory only (never a file, which
+  could be forged, and an idle pass still writes nothing, decision 0042): each copy's stamp
+  (device, inode, mode, size, modification and change time to the nanosecond of every file
+  and folder, and of `.git`'s `HEAD`, index, `config`, `packed-refs`, `info/`, `refs/` and
+  top-level entries), taken before and after a full git check and kept only when both
+  agree, every file and folder is read-only and nothing is newer than two seconds (a change
+  within one tick of the file system's clock could leave a stamp as it was). The next pass
+  of the same applied update takes such a copy as checked, running no git for it, when its
+  stamp is identical and `HEAD` and `refs/mixtape/applied`, read straight from `.git`
+  (bounded, never through a link), still name that commit. Any difference at all (an edit,
+  a chmod, a new, removed or linked file, a branch or `HEAD` change, an index change such
+  as assume-unchanged, a newer update) is the full check again, keeping first whatever
+  changed. Every ten minutes the full check runs whatever the stamps say. Outside skill
+  folders' digests are remembered by a stamp of every entry, so a big folder is read once.
+  Proposals the hub answers "not now" (a server error, 429) wait their own turn, 1, 5, 15,
+  then 60 minutes, while the others go; waits clear when the hub comes back, and a manual
+  `mixtaped run` tries everything. The clock's answer is refreshed in the background.
+- **The socket carries nothing.** `$XDG_RUNTIME_DIR/mixtape/apply.sock` (else
+  `~/.local/state/mixtape-client/run/apply.sock`), 0600 in a 0700 folder; a connection is a
+  poke and is closed unread, and pokes start a pass at most every five seconds.
+  `mixtaped wake` pokes it when the hub has a newer update and, when nothing listens there,
+  starts a pass as before (`systemctl --user start`, `launchctl kickstart`, or `run`); it
+  still writes nothing. A second daemon for the same login is refused.
+- **Self-update hands off.** When a pass swaps in a new build (which runs that pass itself,
+  `--after-self-update`, with rollback as before), or another run did, the daemon stops
+  with 0 and the service manager (`Restart=always`, launchd `KeepAlive`) starts the new
+  build.
+- **Opt-in, not installed.** `deploy/mixtaped-daemon.service` (the `ProtectSystem=strict`
+  sandbox of `mixtaped.service`, plus `RuntimeDirectory=mixtape` for the socket) and
+  `deploy/mixtaped-daemon.plist` replace the minute timer for a login that chooses it; the
+  install script, `mixtaped.service`, `mixtaped.timer` and `mixtaped-wake.service` are
+  unchanged, so installs and the VM journeys behave as before. `mixtaped status` names a
+  folder outside the home that either unit can't write to.
+- **What this can't see.** The stamp trusts the kernel's change time: a file changed with
+  the clock stepped back to the very same nanosecond, size and inode would look unchanged
+  until the next full check (at most ten minutes). Blob ids are SHA-1 for SHA-1 repos, as
+  git's own are; a forged file colliding with a pinned blob would need a chosen-prefix
+  collision the owner signed. `?have=` saves nothing until the hub's staging can use a
+  partial pack (mixtape-git's staging repo is isolated, so such a pack is refused and the
+  whole tree fetched again).
+- Tests: `crates/mixtape-client/tests/warm.rs` (an idle warm pass runs no git for its copies,
+  checked with a logging `git` on PATH; a fallback for every kind of change above; newer
+  updates and the ten-minute check; one-shot runs remember nothing),
+  `crates/mixtape-client/src/warm.rs` (stamps, direct ref reads, outside digests),
+  `crates/mixtape-client/src/desired.rs` (blob ids and the batched check),
+  `crates/mixtape-client/src/daemon.rs` (0600 socket, a poke carries nothing, flood
+  cooldown, ticks without a socket), `crates/mixtape-client/src/wake.rs` (poke, else the
+  command), `crates/mixtape-client/src/outbox.rs` and `crates/mixtape-client/tests/bring.rs`
+  (backoff against a stand-in hub), `crates/mixtape-client/src/clock.rs` and
+  `crates/mixtape-client/src/self_update.rs`.

@@ -39,8 +39,12 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   interrupted update left aside, whether or not the hub can be reached.
   Enforced by `crates/mixtape-client/tests/copies.rs`, `kept_before_update.rs`,
   `nothing_lost.rs` and `crates/mixtape-git/tests/git.rs`.
-- A pass with nothing to do writes nothing (decision 0042). Enforced by
-  `crates/mixtape-client/tests/run.rs` and `nothing_lost.rs`.
+- A pass with nothing to do writes nothing (decision 0042). What makes idle passes fast is
+  kept in memory only, never in a file (decision "Fast mixtaped idle passes and warm apply
+  daemon"): a copy is taken as checked without git only when its whole stamp and its
+  `HEAD` and applied ref are exactly as a full check left them, and any difference is the
+  full check, keeping first. Enforced by `crates/mixtape-client/tests/run.rs`,
+  `nothing_lost.rs` and `warm.rs`.
 - An update is applied only if the owner's passkey signed it — or an active, unexpired
   (or explicitly never-expiring) and unrevoked owner-signed delegation signed it and mixtaped independently verified that every
   changed path stays within routine scope (`crates/mixtape-client/src/scope.rs`; for
@@ -53,10 +57,12 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   system: the hub's store takes only a `VerifiedRelease`, and the apply path only one of
   those or the update already applied.
 - The wake stream (`GET /api/events`) carries only the newest update's number, and
-  `mixtaped wake` acts on it only by starting an ordinary pass with a fixed command, at
-  most once every 5 seconds; it writes nothing itself. Enforced by `events::tests` in
-  `crates/mixtape-web/src/events.rs` and `wake::tests` in
-  `crates/mixtape-client/src/wake.rs`.
+  `mixtaped wake` acts on it only by starting an ordinary pass, at most once every 5
+  seconds: a poke carrying nothing to the daemon's 0600 socket when one listens, else a
+  fixed command; it writes nothing itself. Enforced by `events::tests` in
+  `crates/mixtape-web/src/events.rs`, `wake::tests` in
+  `crates/mixtape-client/src/wake.rs` and `daemon::tests` in
+  `crates/mixtape-client/src/daemon.rs`.
 - Secrets never enter git or the client's rendered files except where a harness needs a
   token to reach the hub's MCP gateway. MCP keys live only in the hub's keystore as
   `Secret<T>`; enforced by the tests in `crates/mixtape-keystore/tests/` and
@@ -164,6 +170,13 @@ Then the standing items:
   changes (`pass::Said`, kept in `problems-said.json`); every report to the hub still
   carries them all. A problem whose wording changes each run (one naming a count) still
   prints each time, and `~/Library/Logs/mixtaped.log` on a Mac is still never rotated.
+- `mixtaped daemon` (decision "Fast mixtaped idle passes and warm apply daemon") runs the
+  same passes from one long-lived process and remembers checked copies between them, but
+  only a login that installs `deploy/mixtaped-daemon.service` (or the plist) by hand gets
+  it: the install script still sets up the minute timer, whose one-shot passes remember
+  nothing. Its idle pass still runs three git commands (opening the knowledge copy and
+  listing its tree for the hook check), and `?have=` costs a second fetch until
+  mixtape-git's staging can take a partial pack.
 - Reading trusts the `Tailscale-User-Login` header from `tailscale serve` (decision 0012),
   but only on connections from tailscaled's user id (`serve_uid`, root by default); writes
   need a passkey (0016). A process running as the hub's user can still reach the socket,

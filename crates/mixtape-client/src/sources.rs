@@ -20,6 +20,7 @@ use mixtape_verify::{ApplicableRelease, TrustLevel};
 
 use crate::display;
 use crate::keep::Keeper;
+use crate::warm::Warm;
 
 /// The folder name of a source's local copy.
 #[must_use]
@@ -40,14 +41,31 @@ fn feeds_home(id: &SourceId) -> bool {
     matches!(id, SourceId::Knowledge | SourceId::PublicSkills)
 }
 
-/// Where a run gets a pinned tree its copy lacks: the hub that sent the update.
-pub trait Hub {
+/// Where a run gets a pinned tree its copy lacks: the hub that sent the update. Shared by
+/// the threads that fetch several copies at once.
+pub trait Hub: Sync {
     /// A git pack holding the tree `commit` pins for the source named `key`, as the hub
     /// streams it.
     ///
     /// # Errors
     /// The hub is unreachable or refused, in words.
     fn tree(&self, key: &str, commit: &str) -> Result<Box<dyn Read>, String>;
+
+    /// [`Hub::tree`] for a copy that already holds the tree `have`, so the hub may send only
+    /// what it lacks. What comes is checked against the pinned tree all the same, and asked
+    /// for again whole when it can't be used. By default, the whole tree.
+    ///
+    /// # Errors
+    /// The hub is unreachable or refused, in words.
+    fn tree_having(
+        &self,
+        key: &str,
+        commit: &str,
+        have: Option<&str>,
+    ) -> Result<Box<dyn Read>, String> {
+        let _ = have;
+        self.tree(key, commit)
+    }
 }
 
 /// No hub to fetch trees from: every tree comes from its remote.
@@ -106,15 +124,62 @@ fn already_here(repo: &Repo, source: &Source) -> Result<Option<String>, String> 
 /// Reads the hub's pack of the pinned tree into an isolated staging repo, verifies its
 /// signed tree hash and tree safety checks, and only then moves the verified pack into
 /// `repo`. A wrong, oversized or unsafe pack never touches `repo`.
+///
+/// A copy that already holds a tree it checked out tells the hub (`?have=`), so a hub that
+/// can send only the difference may; if what comes can't be checked against the pinned
+/// tree on its own, the whole tree is asked for again.
 fn from_hub(repo: &Repo, source: &Source, hub: &dyn Hub) -> Result<String, String> {
-    let mut pack = hub.tree(&source.id.key(), source.commit.as_str())?;
-    repo.import_verified_pack_named(
-        &mut pack,
-        source.tree.as_str(),
-        MAX_PACK_BYTES,
-        TreeLimits::DEFAULT,
-    )
-    .map_err(|e| e.to_string())
+    let (key, commit) = (source.id.key(), source.commit.as_str());
+    let import = |pack: &mut dyn Read| {
+        repo.import_verified_pack_named(
+            pack,
+            source.tree.as_str(),
+            MAX_PACK_BYTES,
+            TreeLimits::DEFAULT,
+        )
+        .map_err(|e| e.to_string())
+    };
+    let have = repo.applied_tree().ok().flatten();
+    let mut pack = hub.tree_having(&key, commit, have.as_deref())?;
+    match import(&mut *pack) {
+        Err(_) if have.is_some() => {
+            drop(pack);
+            let mut whole = hub.tree(&key, commit)?;
+            import(&mut *whole)
+        }
+        imported => imported,
+    }
+}
+
+/// A copy fetched and checked: its repo, the commit to check out, and the hub pack it got.
+type Fetched = Result<(Repo, String, Option<String>), String>;
+
+/// At most this many copies are fetched at once.
+const PARALLEL: usize = 4;
+
+/// [`fetch_and_check`] for each of `todo`, several at once, in `todo`'s order. Each copy is
+/// its own repo; nothing is checked out here.
+fn fetch_all(todo: &[(&Source, PathBuf)], hub: &dyn Hub) -> Vec<Fetched> {
+    if todo.len() < 2 {
+        return todo
+            .iter()
+            .map(|(source, dir)| fetch_and_check(source, dir, hub))
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let mut out = Vec::with_capacity(todo.len());
+        for chunk in todo.chunks(PARALLEL) {
+            let fetching: Vec<_> = chunk
+                .iter()
+                .map(|(source, dir)| scope.spawn(move || fetch_and_check(source, dir, hub)))
+                .collect();
+            out.extend(fetching.into_iter().map(|f| {
+                f.join()
+                    .unwrap_or_else(|_| Err("fetching it stopped part way".to_owned()))
+            }));
+        }
+        out
+    })
 }
 
 /// Makes sure the copy holds the pinned tree, fetching it only when it doesn't: from the
@@ -400,28 +465,74 @@ pub fn sync(
     hub: &dyn Hub,
     keeper: &Keeper,
 ) -> Copies {
+    sync_with(release, sources_dir, hub, keeper, &mut Warm::cold(), false)
+}
+
+/// [`sync`] for a pass that remembers between passes ([`Warm`], `mixtaped daemon`).
+///
+/// `applied_before`: this very update (the digest of the last one applied, not newer) was
+/// applied here before, so its delegated scope was checked then and isn't again. For such
+/// an update, a copy `warm` remembers as checked in full, whose stamp hasn't changed in any
+/// way since, is used as it is without running git ([`Warm`] says what counts); every
+/// other copy is fetched, checked and checked out as [`sync`] does, and remembered when it
+/// stood still throughout. The copies that need fetching are fetched several at once; they
+/// are checked out one by one, only once every one is in hand.
+#[must_use]
+pub fn sync_with(
+    release: &ApplicableRelease,
+    sources_dir: &Path,
+    hub: &dyn Hub,
+    keeper: &Keeper,
+    warm: &mut Warm,
+    applied_before: bool,
+) -> Copies {
     let manifest = release.manifest();
+    let digest = release.digest_hex();
     let mut copies = Copies::default();
-    let mut ready = Vec::new();
+    let mut todo = Vec::new();
     for source in &manifest.sources {
         let dir = sources_dir.join(key(&source.id));
-        match fetch_and_check(source, &dir, hub) {
-            Ok((repo, commit, pack)) => ready.push((source, repo, commit, dir, pack)),
-            Err(e) if feeds_home(&source.id) => {
-                for (_, repo, _, _, pack) in &ready {
-                    if let Some(p) = pack {
-                        let _ = repo.drop_pack(p);
-                    }
-                }
-                copies.refused = Some(e);
-                return copies;
-            }
-            Err(e) => copies.problems.push(e),
+        if applied_before
+            && warm.copy_unchanged(&key(&source.id), &dir, &digest, source.tree.as_str())
+        {
+            copies.dirs.insert(source.id.clone(), dir);
+        } else {
+            todo.push((source, dir));
         }
     }
+    let mut ready = Vec::new();
+    let mut refused = None;
+    for ((source, dir), fetched) in todo.iter().zip(fetch_all(&todo, hub)) {
+        match fetched {
+            Ok((repo, commit, pack)) => ready.push((*source, repo, commit, dir.clone(), pack)),
+            Err(e) if feeds_home(&source.id) => {
+                refused.get_or_insert(e);
+            }
+            // Said only when no earlier copy refused the update, as when fetched one by one.
+            Err(e) if refused.is_none() => copies.problems.push(e),
+            Err(_) => {}
+        }
+    }
+    let drop_packs = |ready: &[(&Source, Repo, String, PathBuf, Option<String>)]| {
+        for (_, repo, _, _, pack) in ready {
+            if let Some(p) = pack {
+                let _ = repo.drop_pack(p);
+            }
+        }
+    };
+    if let Some(e) = refused {
+        drop_packs(&ready);
+        for (source, _) in &todo {
+            warm.forget_copy(&key(&source.id));
+        }
+        copies.dirs.clear();
+        copies.refused = Some(e);
+        return copies;
+    }
     // Cryptographic routine-only scope enforcement BEFORE touching any working tree,
-    // sealing any copy, or updating refs/mixtape/applied.
-    if matches!(release.trust_level(), TrustLevel::Delegated { .. }) {
+    // sealing any copy, or updating refs/mixtape/applied. An update applied here before
+    // passed it then, against the same trees.
+    if !applied_before && matches!(release.trust_level(), TrustLevel::Delegated { .. }) {
         let public_copy = ready
             .iter()
             .find(|(s, ..)| s.id == SourceId::PublicSkills)
@@ -430,26 +541,30 @@ pub fn sync(
         let public = crate::scope::public_trees(manifest, public_copy.zip(applied.as_deref()));
         for (source, repo, _, _, _) in &ready {
             if let Err(reason) = crate::scope::check_source_tree(repo, source, public) {
-                for (_, r, _, _, pack) in &ready {
-                    if let Some(p) = pack {
-                        let _ = r.drop_pack(p);
-                    }
-                }
+                drop_packs(&ready);
+                copies.dirs.clear();
                 copies.refused = Some(reason);
                 return copies;
             }
         }
     }
     for (source, repo, commit, dir, _) in ready {
+        let k = key(&source.id);
+        let before = warm.before_check(&dir);
         match check_out(source, &repo, &commit, &dir, keeper, &mut copies.kept) {
             Ok(()) => {
+                warm.checked(&k, &dir, before, (&digest, &commit, source.tree.as_str()));
                 copies.dirs.insert(source.id.clone(), dir);
             }
             Err(e) if feeds_home(&source.id) => {
+                warm.forget_copy(&k);
                 copies.refused = Some(e);
                 return copies;
             }
-            Err(e) => copies.problems.push(e),
+            Err(e) => {
+                warm.forget_copy(&k);
+                copies.problems.push(e);
+            }
         }
     }
     copies

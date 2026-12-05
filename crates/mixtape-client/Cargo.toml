@@ -23,6 +23,7 @@ base64.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.11"
 sha2.workspace = true
 tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
