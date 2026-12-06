@@ -2493,6 +2493,8 @@ name = "mixtape-fs"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "crc32fast",
+ "flate2",
  "mixtape-core",
  "mixtape-git",
  "mixtape-harness",
