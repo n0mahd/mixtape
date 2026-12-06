@@ -72,7 +72,7 @@ pub fn sync(
             for f in m.files.values() {
                 if !seen.contains(&f.blob) && !fresh.contains(&f.blob) {
                     fresh.push(f.blob);
-                    add += f.size;
+                    add = add.saturating_add(f.size);
                 }
             }
             these.push(m);
@@ -80,7 +80,7 @@ pub fn sync(
         if used.saturating_add(add) > max_bytes {
             continue;
         }
-        used += add;
+        used = used.saturating_add(add);
         seen.extend(fresh);
         for m in these {
             manifests.insert((m.site.clone(), m.version), m);
@@ -96,6 +96,12 @@ pub fn sync(
                 continue;
             }
             let bytes = src.blob(&f.blob, MAX_BLOB)?;
+            if bytes.len() as u64 != f.size {
+                return Err(format!(
+                    "the hub sent {} for {}--v{}, not the size its manifest says",
+                    f.path, m.site, m.version
+                ));
+            }
             mirror
                 .put_blob(&f.blob, &bytes)
                 .map_err(|e| format!("blob {}: {e}", f.blob))?;
@@ -141,4 +147,79 @@ pub fn said(done: &Applied, home: &Path, root: &Path) -> Vec<String> {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use mixtape_core::artifacts::wire::{ArtifactIndex, ArtifactSummary};
+    use mixtape_core::artifacts::{BlobId, FileEntry, FilePath, Publisher, SiteConfig, Visibility};
+    use sha2::{Digest as _, Sha256};
+
+    use super::*;
+
+    /// A hub whose manifest says one size and whose blob is another (its hash still right).
+    struct Lying(Vec<u8>);
+
+    impl ArtifactSource for Lying {
+        fn index(&self, _: Option<&str>) -> Result<Index, String> {
+            Ok(Index::Fresh {
+                etag: Some("\"1\"".into()),
+                index: ArtifactIndex {
+                    artifacts: vec![ArtifactSummary {
+                        slug: "site".into(),
+                        title: "Site".into(),
+                        visibility: Visibility::Private,
+                        live: VersionNo::new(1),
+                        preview: None,
+                        latest: 1,
+                        updated_at: 1,
+                        shares: 0,
+                        deleted: false,
+                    }],
+                    usage_bytes: 0,
+                    quota_bytes: 0,
+                },
+            })
+        }
+
+        fn manifest(&self, slug: &SiteSlug, v: VersionNo) -> Result<VersionManifest, String> {
+            let path = FilePath::new("index.html").unwrap();
+            let entry = FileEntry {
+                path: path.clone(),
+                blob: BlobId(Sha256::digest(&self.0).into()),
+                size: 2,
+                mime: "text/html".into(),
+            };
+            Ok(VersionManifest {
+                site: slug.clone(),
+                version: v,
+                files: BTreeMap::from([(path, entry)]),
+                config: SiteConfig::default(),
+                message: String::new(),
+                by: Publisher::Owner,
+                at: 0,
+                total_bytes: 2,
+                new_bytes: 2,
+            })
+        }
+
+        fn blob(&self, _: &BlobId, _: u64) -> Result<Vec<u8>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_blob_not_the_size_its_manifest_says_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("artifacts");
+        let e = sync(
+            &root,
+            &Lying(b"<h1>more than two</h1>".to_vec()),
+            1 << 20,
+            &tmp.path().join("keep"),
+        )
+        .unwrap_err();
+        assert!(e.contains("not the size its manifest says"), "{e}");
+        assert!(Mirror::etag_at(&root).is_none(), "the tag isn't moved");
+    }
 }

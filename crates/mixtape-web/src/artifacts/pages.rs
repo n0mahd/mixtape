@@ -692,6 +692,9 @@ async fn render_detail(
     let public_urls = public_urls(&a, &all_domains);
     let more_versions = a.latest.saturating_sub(VERSIONS_SHOWN);
     let secret_shown = new_link.is_some();
+    // The frame and Open go straight to the granted address, so the sandbox's own files
+    // load (see `gate`).
+    let grant = share::make_preview_grant(&st.grant_key(), &shown_ref, now());
     let html = DetailPage {
         page,
         slug: slug.to_string(),
@@ -702,8 +705,8 @@ async fn render_detail(
         tab,
         tabs,
         shown,
-        frame_src: format!("/a/{shown_ref}/"),
-        open_href: format!("/a/{shown_ref}/"),
+        frame_src: format!("/a/~{grant}/{shown_ref}/"),
+        open_href: format!("/a/~{grant}/{shown_ref}/"),
         export_href: format!("{base}/export.zip?v={shown}"),
         versions,
         more_versions,
@@ -1018,6 +1021,29 @@ async fn export(
 
 // ---------------------------------------------------------------- uploads
 
+/// The owner's session and CSRF header, checked from the headers alone, so a request
+/// without them is refused before an upload's body (up to 101 MiB) is read. [`Owner`]
+/// checks again once it has the body.
+struct SignedIn;
+
+impl axum::extract::FromRequestParts<AppState> for SignedIn {
+    type Rejection = Response;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        s: &AppState,
+    ) -> impl std::future::Future<Output = Result<Self, Response>> + Send {
+        let checked = match s.writer.as_ref() {
+            None => Err(change::ChangeError::ReadOnly.into_response(&parts.headers)),
+            Some(w) if w.authorised(&parts.headers, crate::edit::csrf_header(&parts.headers)) => {
+                Ok(Self)
+            }
+            Some(_) => Err(change::ChangeError::Forbidden.into_response(&parts.headers)),
+        };
+        std::future::ready(checked)
+    }
+}
+
 async fn upload_start(
     State(s): State<AppState>,
     Owner {
@@ -1036,6 +1062,7 @@ async fn upload_start(
 async fn upload_blob(
     State(s): State<AppState>,
     Path(sha): Path<String>,
+    _: SignedIn,
     Owner { body, .. }: Owner<Bytes>,
 ) -> Response {
     let Some(st) = active(&s) else {
@@ -1087,6 +1114,7 @@ pub(crate) struct ZipQuery {
 async fn upload_zip(
     State(s): State<AppState>,
     Query(q): Query<ZipQuery>,
+    _: SignedIn,
     Owner { body, .. }: Owner<Bytes>,
 ) -> Response {
     let Some(st) = active(&s) else {
@@ -1124,40 +1152,67 @@ async fn upload_zip(
 
 // ---------------------------------------------------------------- the preview under /a/
 
-/// `/a/<slug>[--v<n>]/…`: the owner's preview, sandboxed in its own opaque origin by the
-/// headers [`gate`] sets; never anything the hub's own pages could be confused with.
+/// `/a/[~<grant>/]<slug>[--v<n>]/…`: the owner's preview, sandboxed in its own opaque
+/// origin by the headers [`gate`] sets; never anything the hub's own pages could be
+/// confused with. A navigation from the hub is sent on to the address with a grant for the
+/// site, under which the sandbox's own files load ([`gate::hub_request`]).
 async fn preview(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Response {
     let Some(st) = active(&s) else {
         return AppError::NotFound.into_response();
     };
-    if !gate::check(&headers) {
+    let rest = uri.path().strip_prefix("/a/").unwrap_or_default();
+    let (grant, rest) = match rest.strip_prefix('~') {
+        Some(g) => {
+            let (g, r) = g.split_once('/').unwrap_or((g, ""));
+            (Some(g), r)
+        }
+        None => (None, rest),
+    };
+    let (seg, tail) = rest
+        .split_once('/')
+        .map_or((rest, None), |(a, b)| (a, Some(b)));
+    let key = st.grant_key();
+    let at = now();
+    let granted = grant.is_some_and(|g| share::check_preview_grant(&key, seg, g, at));
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let admit = gate::hub_request(&headers, granted, host);
+    if admit == gate::HubAdmit::Refuse {
         return serve::plain(
             Surface::Hub,
             StatusCode::FORBIDDEN,
             "Open this from the hub's own pages.\n",
         );
     }
-    let rest = uri.path().strip_prefix("/a/").unwrap_or_default();
-    let (seg, tail) = rest
-        .split_once('/')
-        .map_or((rest, None), |(a, b)| (a, Some(b)));
-    let Ok(r) = SiteRef::parse(seg) else {
+    let Ok(site_ref) = SiteRef::parse(seg) else {
         return serve::plain(Surface::Hub, StatusCode::NOT_FOUND, "Not found.\n");
     };
-    let Some(tail) = tail else {
-        let to = match uri.query() {
-            Some(q) => format!("/a/{seg}/?{q}"),
-            None => format!("/a/{seg}/"),
-        };
-        let mut res = StatusCode::PERMANENT_REDIRECT.into_response();
+    let prefix = match grant {
+        Some(g) => format!("/a/~{g}/{seg}"),
+        None => format!("/a/{seg}"),
+    };
+    let query = uri.query().map_or_else(String::new, |q| format!("?{q}"));
+    if admit == gate::HubAdmit::Grant {
+        let fresh = share::make_preview_grant(&key, seg, at);
+        let to = format!("/a/~{fresh}/{seg}/{}{query}", tail.unwrap_or_default());
+        let mut res = serve::plain(Surface::Hub, StatusCode::FOUND, "");
         if let Ok(v) = HeaderValue::from_str(&to) {
+            res.headers_mut().insert(header::LOCATION, v);
+        }
+        return res;
+    }
+    let Some(tail) = tail else {
+        let mut res = serve::plain(Surface::Hub, StatusCode::PERMANENT_REDIRECT, "");
+        if let Ok(v) = HeaderValue::from_str(&format!("{prefix}/{query}")) {
             res.headers_mut().insert(header::LOCATION, v);
         }
         return res;
     };
     let rt = Arc::clone(&s.artifact_rt);
     let st2 = Arc::clone(&st);
-    let r2 = r.clone();
+    let r2 = site_ref.clone();
     let found = blocking(move || {
         let Some(a) = st2.get(r2.slug())? else {
             return Ok(None);
@@ -1178,11 +1233,15 @@ async fn preview(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Res
     };
     let site = Site {
         manifest,
-        prefix: format!("/a/{seg}"),
+        prefix,
         surface: Surface::Hub,
-        immutable: r.version().is_some(),
+        immutable: site_ref.version().is_some(),
     };
-    serve::respond(st, site, &format!("/{tail}"), uri.query(), &headers).await
+    let mut res = serve::respond(st, site, &format!("/{tail}"), uri.query(), &headers).await;
+    if admit == gate::HubAdmit::ServeToSandbox {
+        gate::open_to_sandbox(&headers, res.headers_mut());
+    }
+    res
 }
 
 // ---------------------------------------------------------------- domains
@@ -1352,7 +1411,8 @@ async fn domain_add(
     if let Some(r) = needs_listener(&s, &headers) {
         return Ok(r);
     }
-    match domains::add(st, Publisher::Owner, &f.name, &f.target).await {
+    let own = domains::own_hosts(&s);
+    match domains::add(st, Publisher::Owner, (&f.name, &f.target), &own).await {
         Ok(Ok(d)) => Ok(done(
             &headers,
             &format!("/artifacts/domains?d={}&flash=added", d.name.display()),

@@ -160,18 +160,48 @@ fn main() -> ExitCode {
     }
 }
 
-/// `mixtaped artifacts …` (but `nudge`, the built-in hook, which `main` runs first): with
-/// the CLI token when this login has one (the owner), else with this machine's own token,
-/// which the hub treats as an agent's.
+/// `mixtaped artifacts …` (but `nudge`, the built-in hook, which `main` runs first), with
+/// the token [`artifacts_token`] picks.
 fn artifacts(paths: &Paths, rest: &[&str]) -> Result<ExitCode, String> {
-    let (hub, token) = if let Ok(cli) = CliConfig::load(&paths.cli) {
-        (cli.hub, cli.token)
-    } else {
+    use std::io::IsTerminal as _;
+    let as_owner = rest.contains(&"--as-owner");
+    let rest: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|a| *a != "--as-owner")
+        .collect();
+    let machine = if paths.config.exists() {
         let c = Config::load(&paths.config)?;
-        (c.hub, c.token)
+        Some((c.hub, c.token))
+    } else {
+        None
     };
+    let cli = || CliConfig::load(&paths.cli).map(|c| (c.hub, c.token));
+    let (hub, token) = artifacts_token(machine, cli, as_owner, std::io::stdin().is_terminal())?;
     let mut io = mixtape_client::cli::Live { hub, token };
-    mixtape_client::cli::run(&mut io, "artifacts", rest)
+    mixtape_client::cli::run(&mut io, "artifacts", &rest)
+}
+
+/// The hub and token `mixtaped artifacts` uses. On a paired machine, where agents run, it
+/// is the machine's own token, which the hub treats as an agent's, unless the owner asks
+/// for theirs with `--as-owner` from a terminal: an agent in a shell with no terminal can't
+/// take the owner's powers by adding a flag. A login that isn't a paired machine (a
+/// workstation that ran `mixtaped login`) uses its CLI token.
+fn artifacts_token(
+    machine: Option<(String, String)>,
+    cli: impl FnOnce() -> Result<(String, String), String>,
+    as_owner: bool,
+    terminal: bool,
+) -> Result<(String, String), String> {
+    match machine {
+        Some(_) if as_owner && !terminal => Err(
+            "--as-owner needs a terminal: on a paired machine, `mixtaped artifacts` acts as this machine (an agent) unless the owner runs it by hand"
+                .to_owned(),
+        ),
+        Some(_) if as_owner => cli(),
+        Some(m) => Ok(m),
+        None => cli(),
+    }
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -930,6 +960,36 @@ fn machines_remove(paths: &Paths, target: &str) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifacts_act_as_the_machine_unless_the_owner_asks_at_a_terminal() {
+        let m = || Some(("hub".to_owned(), "machine-token".to_owned()));
+        let cli = || Ok(("hub".to_owned(), "cli-token".to_owned()));
+        let token = |r: Result<(String, String), String>| r.map(|(_, t)| t);
+        // A paired machine: the machine's token, whatever the terminal.
+        for terminal in [false, true] {
+            assert_eq!(
+                token(artifacts_token(m(), cli, false, terminal)).unwrap(),
+                "machine-token"
+            );
+        }
+        // --as-owner from a terminal takes the CLI token; without one, it is refused.
+        assert_eq!(
+            token(artifacts_token(m(), cli, true, true)).unwrap(),
+            "cli-token"
+        );
+        let e = artifacts_token(m(), cli, true, false).unwrap_err();
+        assert!(e.contains("--as-owner needs a terminal"), "{e}");
+        // --as-owner without a login says how to make one.
+        let none = || Err("no cli.toml".to_owned());
+        assert!(artifacts_token(m(), none, true, true).is_err());
+        // A workstation that only logged in: the CLI token.
+        assert_eq!(
+            token(artifacts_token(None, cli, false, false)).unwrap(),
+            "cli-token"
+        );
+        assert!(artifacts_token(None, none, false, false).is_err());
+    }
 
     fn key(name: &str) -> OwnerKey {
         serde_json::from_value(serde_json::json!({

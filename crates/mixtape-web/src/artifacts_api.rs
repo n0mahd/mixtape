@@ -875,7 +875,8 @@ async fn domain_add(
     if let Some(r) = needs_listener(&s, "Domains") {
         return r;
     }
-    match domains::add(st, Publisher::Cli, &r.name, &r.target).await {
+    let own = domains::own_hosts(&s);
+    match domains::add(st, Publisher::Cli, (&r.name, &r.target), &own).await {
         Ok(Ok(d)) => Json(domain_view(&d)).into_response(),
         Ok(Err(e)) => json_error(e),
         Err(crate::AppError::Bad(m)) => error(StatusCode::BAD_REQUEST, &m),

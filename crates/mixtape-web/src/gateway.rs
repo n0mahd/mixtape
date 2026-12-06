@@ -255,14 +255,32 @@ pub(crate) async fn reload(s: &AppState) {
 pub(crate) const BUILTIN_BODY: usize = 12 << 20;
 
 /// `/gateway/mixtape`: the built-in Core Mixtape MCP server, with a body limit of its own
-/// ([`BUILTIN_BODY`]); every other server keeps the default.
+/// ([`BUILTIN_BODY`]); every other server keeps the default. The token is checked before
+/// the body is read: a request without a known one never makes the hub hold its body, and
+/// gets the same refusal with none.
 pub(crate) async fn serve_builtin(
     State(s): State<AppState>,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
+    req: axum::extract::Request,
 ) -> Response {
-    crate::core_mcp::handle(&s, method, headers, body).await
+    let (parts, body) = req.into_parts();
+    let known = s.gateway.as_ref().is_some_and(|gw| {
+        mixtape_gateway::bearer(&parts.headers).is_some_and(|t| gw.tokens.authenticate(t).is_some())
+    });
+    let body = if known {
+        match axum::body::to_bytes(body, BUILTIN_BODY).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "That request is too large.\n",
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        Bytes::new()
+    };
+    crate::core_mcp::handle(&s, parts.method, parts.headers, body).await
 }
 
 /// `/gateway/<server>`: Streamable HTTP for agents, with their machine's gateway token.

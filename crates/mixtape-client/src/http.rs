@@ -674,7 +674,7 @@ pub fn admin_call(
             .map_or_else(|| text.trim().to_owned(), str::to_owned);
         return Err(match status {
             StatusCode::UNAUTHORIZED => format!(
-                "the hub refused the CLI token ({said}). Create one in Settings → CLI tokens and run `mixtaped login <hub-url>`"
+                "the hub refused the token ({said}). For the CLI token, create one in Settings → CLI tokens and run `mixtaped login <hub-url>`; for this machine's, pair it again"
             ),
             _ if said.is_empty() => format!("the hub answered {status}"),
             _ => said,

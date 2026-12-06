@@ -1543,3 +1543,7 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .art-steps h3 { font-size: 1rem; margin: 14px 0 6px; }
 .art-snippet { margin: 6px 0; }
 .art-snippet pre { white-space: pre; overflow-x: auto; }
+/* A domain's name and its status wrap onto two lines on a phone rather than cut off. */
+.art-domain > .section-head { flex-wrap: wrap; gap: 6px 8px; }
+.art-domain > .section-head > h2 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.art-domain > .section-head .count { white-space: normal; text-align: left; }

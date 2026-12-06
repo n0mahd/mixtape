@@ -199,13 +199,18 @@ async fn turn_on(hub: &Hub) {
 
 /// Publishes through the three upload endpoints, as the page script does.
 async fn publish(hub: &Hub, slug: &str, files: &[(&str, &[u8])]) -> Res {
+    publish_with(hub, slug, files, None).await
+}
+
+/// [`publish`], with the site's config file's text.
+async fn publish_with(hub: &Hub, slug: &str, files: &[(&str, &[u8])], config: Option<&str>) -> Res {
     let wire: Vec<_> = files
         .iter()
         .map(|(p, b)| {
             serde_json::json!({ "path": p, "sha256": hex(&Sha256::digest(b)), "size": b.len() })
         })
         .collect();
-    let start = serde_json::json!({ "slug": slug, "title": slug, "files": wire });
+    let start = serde_json::json!({ "slug": slug, "title": slug, "files": wire, "config": config });
     let r = send(
         &hub.app,
         owner_call(
@@ -401,9 +406,10 @@ async fn the_preview_is_sandboxed_cached_and_gated() {
     assert_eq!(r.header("x-robots-tag"), "noindex, nofollow");
     assert_eq!(r.header("x-frame-options"), "SAMEORIGIN");
     assert_eq!(r.header("set-cookie"), "");
-    assert!(
-        r.header("cache-control").contains("no-cache"),
-        "live is revalidated"
+    assert_eq!(
+        r.header("cache-control"),
+        "private, no-store",
+        "never kept: a rollback or a revoke stops it at once"
     );
     let etag = r.header("etag");
     assert_eq!(etag, format!("\"{}\"", hex(&Sha256::digest(SITE[0].1))));
@@ -417,7 +423,7 @@ async fn the_preview_is_sandboxed_cached_and_gated() {
 
     let v1 = send(&hub.app, get(&hub, "/a/site--v1/app.js")).await;
     assert_eq!(v1.status, StatusCode::OK);
-    assert!(v1.header("cache-control").contains("immutable"));
+    assert_eq!(v1.header("cache-control"), "private, no-store");
     assert!(v1.header("content-type").starts_with("text/javascript"));
 
     let slashless = send(&hub.app, get(&hub, "/a/site")).await;
@@ -482,6 +488,201 @@ async fn the_hubs_own_csp_is_unchanged_but_the_artifact_page_may_frame_itself() 
         let r = send(&hub.app, get(&hub, &format!("/artifacts/site?tab={tab}"))).await;
         assert_eq!(r.status, StatusCode::OK, "{tab}");
     }
+}
+
+/// A preview request as a browser sends it.
+fn browser_get(
+    hub: &Hub,
+    path: &str,
+    site: &'static str,
+    dest: &'static str,
+    origin: Option<&'static str>,
+) -> Request<Body> {
+    let mut r = get(hub, path);
+    let h = r.headers_mut();
+    h.insert(header::HOST, "hub.test".parse().unwrap());
+    h.insert("sec-fetch-site", site.parse().unwrap());
+    h.insert("sec-fetch-dest", dest.parse().unwrap());
+    if let Some(o) = origin {
+        h.insert(header::ORIGIN, o.parse().unwrap());
+    }
+    r
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one walk through the gate, request by request
+async fn a_previews_own_files_load_under_its_grant_and_nothing_else_reaches_them() {
+    let hub = hub();
+    turn_on(&hub).await;
+    published(&hub, "site", SITE).await;
+    published(&hub, "other", &[("index.html", b"other")]).await;
+
+    // The artifact's page frames the granted address, and Open goes there too.
+    let page = send(&hub.app, get(&hub, "/artifacts/site")).await.text();
+    let at = page.find("src=\"/a/~").expect("the frame is granted") + "src=\"/a/~".len();
+    let grant = page[at..].split('/').next().unwrap().to_owned();
+    assert_eq!(grant.len(), 54, "{grant}");
+    assert!(page.contains(&format!("href=\"/a/~{grant}/site/\"")));
+
+    // A hub page's <script src="/a/site/app.js">: refused, with or without a grant
+    // for another site.
+    let r = send(
+        &hub.app,
+        browser_get(&hub, "/a/site/app.js", "same-origin", "script", None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(!r.text().contains("console.log"));
+    for dest in ["style", "image", "empty"] {
+        let r = send(
+            &hub.app,
+            browser_get(&hub, "/a/site/app.js", "same-origin", dest, None),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{dest}");
+    }
+    let foreign = send(
+        &hub.app,
+        browser_get(
+            &hub,
+            &format!("/a/~{grant}/other/"),
+            "cross-site",
+            "iframe",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        foreign.status,
+        StatusCode::FORBIDDEN,
+        "a grant names one site"
+    );
+
+    // A navigation from the hub (or the address bar) is sent on to a granted address.
+    for site in ["same-origin", "none"] {
+        let r = send(
+            &hub.app,
+            browser_get(&hub, "/a/site/notes.md?raw", site, "document", None),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FOUND, "{site}");
+        let to = r.header("location");
+        assert!(
+            to.starts_with("/a/~") && to.ends_with("/site/notes.md?raw"),
+            "{to}"
+        );
+        assert_eq!(r.header("cache-control"), "private, no-store");
+    }
+
+    // The sandbox's own requests come cross-site from `null`: served under the grant,
+    // open to that origin, never with credentials.
+    let r = send(
+        &hub.app,
+        browser_get(
+            &hub,
+            &format!("/a/~{grant}/site/app.js"),
+            "cross-site",
+            "script",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.text(), "console.log('hi')");
+    assert_eq!(r.header("cross-origin-resource-policy"), "cross-origin");
+    assert_eq!(r.header("content-security-policy"), PREVIEW_CSP);
+    let r = send(
+        &hub.app,
+        browser_get(
+            &hub,
+            &format!("/a/~{grant}/site/notes.md?raw"),
+            "cross-site",
+            "empty",
+            Some("null"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("access-control-allow-origin"), "null");
+    assert_eq!(r.header("access-control-allow-credentials"), "");
+    assert_eq!(r.header("cross-origin-resource-policy"), "cross-origin");
+    // A real web origin is refused even with the grant.
+    let r = send(
+        &hub.app,
+        browser_get(
+            &hub,
+            &format!("/a/~{grant}/site/app.js"),
+            "cross-site",
+            "empty",
+            Some("https://evil.example"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.header("access-control-allow-origin"), "");
+    // A grant that was tampered with is no grant.
+    let bad = format!("{}A", &grant[..53]);
+    let r = send(
+        &hub.app,
+        browser_get(
+            &hub,
+            &format!("/a/~{bad}/site/app.js"),
+            "cross-site",
+            "script",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn hub_and_share_answers_never_redirect_away_or_get_cached() {
+    let hub = hub();
+    turn_on(&hub).await;
+    let config = r#"{"redirects":[{"from":"/away","to":"https://elsewhere.example/"},{"from":"/old","to":"/app.js"}],"headers":[{"source":"/app.js","headers":{"Cache-Control":"public, max-age=31536000"}}]}"#;
+    let r = publish_with(&hub, "site", SITE, Some(config)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let away = send(&hub.app, get(&hub, "/a/site/away")).await;
+    assert_eq!(away.status, StatusCode::NOT_FOUND);
+    assert_eq!(away.header("location"), "");
+    let old = send(&hub.app, get(&hub, "/a/site/old")).await;
+    assert_eq!(
+        old.header("location"),
+        "/a/site/app.js",
+        "inside the site is fine"
+    );
+    let r = send(&hub.app, get(&hub, "/a/site/app.js")).await;
+    assert_eq!(r.header("cache-control"), "private, no-store");
+
+    let token = make_link(&hub, "site", &[("label", "x")]).await;
+    let r = send(
+        &hub.public,
+        public_get("share.test", &format!("/s/{token}/away")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.header("location"), "");
+    let r = send(
+        &hub.public,
+        public_get("share.test", &format!("/s/{token}/app.js")),
+    )
+    .await;
+    assert_eq!(r.header("cache-control"), "private, no-store");
+
+    // On its own domain a public site keeps its own redirects and caching.
+    hub.store
+        .set_visibility(
+            &Publisher::Owner,
+            &SiteSlug::new("site").unwrap(),
+            mixtape_core::artifacts::Visibility::Public,
+        )
+        .unwrap();
+    activate(&hub, "docs.test", DomainTarget::AllPublic);
+    let r = send(&hub.public, public_get("docs.test", "/site/away")).await;
+    assert_eq!(r.header("location"), "https://elsewhere.example/");
+    let r = send(&hub.public, public_get("docs.test", "/site/app.js")).await;
+    assert_eq!(r.header("cache-control"), "public, max-age=31536000");
 }
 
 // ---------------------------------------------------------------- the public listener
@@ -637,6 +838,119 @@ async fn public_artifacts_serve_on_their_domains_and_shared_ones_never_do() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
+/// Publishes one file to `slug` as an agent on a paired machine, through the store.
+fn agent_publishes(hub: &Hub, slug: &str, body: &[u8]) -> mixtape_core::artifacts::Target {
+    use mixtape_core::artifacts::wire::{PublishFinish, PublishStart, WireFile};
+    let agent = Publisher::Agent {
+        machine: "box".into(),
+    };
+    let mut r = body;
+    let id = hub.store.put_blob(&agent, None, 1 << 20, &mut r).unwrap();
+    let started = hub
+        .store
+        .start(
+            &agent,
+            PublishStart {
+                slug: slug.into(),
+                title: None,
+                description: None,
+                files: vec![WireFile {
+                    path: "index.html".into(),
+                    sha256: id,
+                    size: body.len() as u64,
+                }],
+                config: None,
+                message: None,
+                target: mixtape_core::artifacts::Target::Live,
+            },
+        )
+        .unwrap();
+    hub.store
+        .finish(
+            &agent,
+            PublishFinish {
+                draft: started.draft,
+            },
+        )
+        .unwrap()
+        .target
+}
+
+#[tokio::test]
+async fn a_numbered_public_address_serves_only_versions_the_owner_made_live() {
+    let hub = hub();
+    turn_on(&hub).await;
+    published(&hub, "site", &[("index.html", b"v1 reviewed")]).await;
+    hub.store
+        .set_visibility(
+            &Publisher::Owner,
+            &SiteSlug::new("site").unwrap(),
+            mixtape_core::artifacts::Visibility::Public,
+        )
+        .unwrap();
+    activate(&hub, "*.sites.test", DomainTarget::AllPublic);
+    let ask = |d: &str| {
+        public_get(
+            "127.0.0.1:8787",
+            &format!("/.well-known/mixtape-artifacts/ask?domain={d}"),
+        )
+    };
+    let v2 = || public_get("site--v2.sites.test", "/");
+
+    // An agent's v2 waits in preview: not at its number, and no certificate for it.
+    assert_eq!(
+        agent_publishes(&hub, "site", b"v2 unreviewed"),
+        mixtape_core::artifacts::Target::Preview
+    );
+    let r = send(&hub.public, v2()).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(!r.text().contains("unreviewed"));
+    assert_eq!(
+        send(&hub.public, ask("site--v2.sites.test")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&hub.public, public_get("site.sites.test", "/"))
+            .await
+            .text(),
+        "v1 reviewed"
+    );
+
+    // Promoted by the owner: served.
+    let r = send(
+        &hub.app,
+        form(&hub, "/artifacts/site/promote", &[("version", "2")]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+    let r = send(&hub.public, v2()).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.text(), "v2 unreviewed");
+    assert_eq!(
+        send(&hub.public, ask("site--v2.sites.test")).await.status,
+        StatusCode::OK
+    );
+
+    // Rolled back to v1: v2 stops at once, at its number too.
+    let r = send(
+        &hub.app,
+        form(&hub, "/artifacts/site/promote", &[("version", "1")]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+    assert_eq!(send(&hub.public, v2()).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        send(&hub.public, ask("site--v2.sites.test")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&hub.public, public_get("site--v1.sites.test", "/"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
 #[tokio::test]
 async fn caddy_asks_before_it_gets_a_certificate() {
     let hub = hub();
@@ -731,6 +1045,19 @@ async fn share_links_work_until_revoked_and_expire() {
     assert_eq!(r.header("referrer-policy"), "no-referrer");
     assert_eq!(r.header("x-robots-tag"), "noindex, nofollow");
     assert_eq!(r.header("set-cookie"), "");
+    // The page's own files load into its opaque origin: no `same-origin` policy, and
+    // `null` may read them.
+    assert_eq!(r.header("cross-origin-resource-policy"), "cross-origin");
+    let mut sub = public_get("share.test", &format!("/s/{token}/"));
+    sub.headers_mut()
+        .insert(header::ORIGIN, "null".parse().unwrap());
+    sub.headers_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    let r = send(&hub.public, sub).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("cross-origin-resource-policy"), "cross-origin");
+    assert_eq!(r.header("access-control-allow-origin"), "null");
+    assert_eq!(r.header("access-control-allow-credentials"), "");
     let r = send(
         &hub.public,
         public_get("share.test", &format!("/s/{token}")),
@@ -964,6 +1291,117 @@ async fn uploads_need_the_owner() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+/// A body that notes whether anything read it.
+struct Watched(Arc<std::sync::atomic::AtomicBool>);
+
+impl http_body::Body for Watched {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(
+            axum::body::Bytes::from_static(b"x"),
+        ))))
+    }
+}
+
+#[tokio::test]
+async fn an_upload_without_the_owners_session_is_refused_before_its_body_is_read() {
+    let hub = hub();
+    turn_on(&hub).await;
+    for path in [
+        format!("/artifacts/upload/blob/{}", "ab".repeat(32)),
+        "/artifacts/upload/zip?slug=x".to_owned(),
+    ] {
+        for csrf in [false, true] {
+            let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut req = Request::builder()
+                .method(if path.contains("blob") { "PUT" } else { "POST" })
+                .uri(&path)
+                .header("tailscale-user-login", LOGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/octet-stream");
+            if csrf {
+                // A CSRF header with no session cookie is no session.
+                req = req.header("x-mixtape-csrf", &hub.csrf);
+            }
+            let req = req.body(Body::new(Watched(Arc::clone(&read)))).unwrap();
+            let r = send(&hub.app, req).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+            assert!(
+                !read.load(std::sync::atomic::Ordering::SeqCst),
+                "{path}: the body was read"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_built_in_mcp_server_refuses_an_unknown_token_before_reading_the_body() {
+    let hub = hub();
+    turn_on(&hub).await;
+    for auth in [None, Some("Bearer not-a-token")] {
+        let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut req = Request::post("/gateway/mixtape")
+            .header("tailscale-user-login", LOGIN)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(a) = auth {
+            req = req.header(header::AUTHORIZATION, a);
+        }
+        let req = req.body(Body::new(Watched(Arc::clone(&read)))).unwrap();
+        let r = send(&hub.app, req).await;
+        assert!(
+            matches!(r.status, StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND),
+            "{auth:?}: {}",
+            r.status
+        );
+        assert!(!read.load(std::sync::atomic::Ordering::SeqCst), "{auth:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_hub_and_share_hosts_are_never_a_custom_domain() {
+    let hub = hub();
+    turn_on(&hub).await;
+    for name in [
+        "hub.test",
+        "x.hub.test",
+        "*.hub.test",
+        "share.test",
+        "*.share.test",
+    ] {
+        let mut req = form(
+            &hub,
+            "/artifacts/domains",
+            &[("name", name), ("target", "all")],
+        );
+        req.headers_mut()
+            .insert(header::ACCEPT, "application/json".parse().unwrap());
+        let r = send(&hub.app, req).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}: {}", r.text());
+        assert!(
+            r.text().contains("own address or the share host"),
+            "{}",
+            r.text()
+        );
+    }
+    assert_eq!(hub.store.domains().unwrap(), Vec::new());
+    let r = send(
+        &hub.app,
+        form(
+            &hub,
+            "/artifacts/domains",
+            &[("name", "docs.test"), ("target", "all")],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
 }
 
 #[tokio::test]

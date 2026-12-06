@@ -125,7 +125,9 @@ async fn handle(State(s): State<AppState>, req: Request) -> Response {
 }
 
 /// An artifact anyone may see, and the version a request names (its live one by
-/// default).
+/// default). A numbered version is served only while it is one the owner made live on
+/// the public artifact ([`Artifact::serves_publicly`]): never an agent's preview, never
+/// one rolled back.
 async fn public_site(
     s: &AppState,
     store: &Arc<dyn ArtifactStore>,
@@ -138,7 +140,7 @@ async fn public_site(
         return None;
     }
     let v = match r.version() {
-        Some(v) if v.get() <= a.latest => v,
+        Some(v) if a.serves_publicly(v) => v,
         Some(_) => return None,
         None => a.live?,
     };
@@ -329,7 +331,7 @@ async fn shared(
     let Some(v) = link.version.or(a.live) else {
         return not_found();
     };
-    serve_version(
+    let mut res = serve_version(
         s,
         store,
         &slug,
@@ -341,7 +343,11 @@ async fn shared(
         query,
         headers,
     )
-    .await
+    .await;
+    // The token in the path is the capability: the shared page's own files load into its
+    // opaque origin.
+    super::gate::open_to_sandbox(headers, res.headers_mut());
+    res
 }
 
 /// `POST /s/<token>/__unlock`: a password for a signed grant, never a cookie.

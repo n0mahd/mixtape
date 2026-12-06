@@ -89,6 +89,9 @@ pub const USAGE: &str = "\
   mixtaped artifacts domains [list] | add <name> [--target T] | check <name>
                      | attach <name> --target T | remove <name>
   mixtaped artifacts delete <slug> | restore <slug>
+  mixtaped artifacts … --as-owner                  on a paired machine, `artifacts` acts as the
+                                                  machine (an agent); --as-owner uses your CLI
+                                                  token instead, from a terminal only
   mixtaped settings artifacts on|off               turn Artifacts on or off on the hub";
 
 /// Flags that take a value.
