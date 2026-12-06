@@ -67,7 +67,7 @@ pub fn roots(browser: Browser, os: Os) -> &'static [&'static str] {
         (B::Edge, Os::MacOs) => &["Library/Application Support/Microsoft Edge"],
         (B::Arc, Os::MacOs) => &["Library/Application Support/Arc/User Data"],
         (B::Dia, Os::MacOs) => &["Library/Application Support/Dia/User Data"],
-        (B::Arc | B::Dia, Os::Linux) => &[],
+        (B::Arc | B::Dia, Os::Linux) | (B::Safari, _) => &[],
         (B::Ardia, Os::Linux) => &[".local/share/ardia-gpui/Chromium", ".config/Ardia"],
         (B::Ardia, Os::MacOs) => &["Library/Application Support/Ardia"],
     }
@@ -100,7 +100,7 @@ pub const fn keyring(browser: Browser) -> Option<Keyring> {
         B::Arc => Some(k("Arc Safe Storage", "Arc", None)),
         B::Dia => Some(k("Dia Safe Storage", "Dia", None)),
         B::Ardia => Some(k("Ardia Safe Storage", "Ardia", None)),
-        B::Firefox | B::Zen | B::LibreWolf | B::Floorp => None,
+        B::Firefox | B::Zen | B::LibreWolf | B::Floorp | B::Safari => None,
     }
 }
 
@@ -270,6 +270,7 @@ pub fn profiles_of(home: &Path, browser: Browser, os: Os) -> Vec<Profile> {
                     }
                 }
             }
+            BrowserFamily::Safari => {}
         }
     }
     out
@@ -423,7 +424,9 @@ mod tests {
                 b.family() == BrowserFamily::Chromium,
                 "{b:?}"
             );
-            assert!(!roots(b, Os::MacOs).is_empty(), "{b:?} has a macOS home");
+            if b.family() != BrowserFamily::Safari {
+                assert!(!roots(b, Os::MacOs).is_empty(), "{b:?} has a macOS home");
+            }
         }
         assert_eq!(
             keyring(Browser::Chrome).unwrap().service,

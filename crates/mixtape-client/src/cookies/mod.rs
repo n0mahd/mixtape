@@ -112,6 +112,7 @@ pub fn read_profile(profile: &Profile, keys: &mut chromium::Keys) -> Result<Harv
     match profile.browser.family() {
         BrowserFamily::Firefox => firefox::read(&profile.db),
         BrowserFamily::Chromium => chromium::read(&profile.db, keys),
+        BrowserFamily::Safari => Err("Safari syncs from the Mixtape Safari Web Extension".into()),
     }
 }
 

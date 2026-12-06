@@ -25,7 +25,7 @@ pub const MAX_DOMAINS: usize = 2000;
 /// The largest request body `/api/cookies/sync` reads.
 pub const MAX_BODY: usize = 4 << 20;
 
-/// The two kinds of cookie store a browser keeps.
+/// The kinds of cookie store a browser keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BrowserFamily {
@@ -33,9 +33,11 @@ pub enum BrowserFamily {
     Firefox,
     /// `Cookies`, values encrypted with the OS keyring's key; injected through CDP.
     Chromium,
+    /// iOS/macOS Safari, pushed site-by-site from the Mixtape Safari Web Extension.
+    Safari,
 }
 
-/// A browser mixtaped can read cookies from or inject them into.
+/// A browser mixtaped or the Safari extension can read cookies from or inject them into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Browser {
@@ -50,11 +52,12 @@ pub enum Browser {
     Arc,
     Dia,
     Ardia,
+    Safari,
 }
 
 impl Browser {
     /// Every browser, in the order pages list them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Chrome,
         Self::Chromium,
         Self::Brave,
@@ -66,6 +69,7 @@ impl Browser {
         Self::Zen,
         Self::LibreWolf,
         Self::Floorp,
+        Self::Safari,
     ];
 
     /// Which cookie store it keeps.
@@ -80,10 +84,11 @@ impl Browser {
             | Self::Arc
             | Self::Dia
             | Self::Ardia => BrowserFamily::Chromium,
+            Self::Safari => BrowserFamily::Safari,
         }
     }
 
-    /// Its name as people write it: "Chrome", "`LibreWolf`".
+    /// Its name as people write it: "Chrome", "`LibreWolf`", "Safari".
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -98,10 +103,11 @@ impl Browser {
             Self::Arc => "Arc",
             Self::Dia => "Dia",
             Self::Ardia => "Ardia",
+            Self::Safari => "Safari",
         }
     }
 
-    /// Its id on the wire and in forms: "chrome", "librewolf".
+    /// Its id on the wire and in forms: "chrome", "librewolf", "safari".
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
@@ -116,6 +122,7 @@ impl Browser {
             Self::Arc => "arc",
             Self::Dia => "dia",
             Self::Ardia => "ardia",
+            Self::Safari => "safari",
         }
     }
 

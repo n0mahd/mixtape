@@ -177,6 +177,7 @@ fn record_seen(
     cx: &Ctx<'_>,
     client: &str,
     seen: &[mixtape_core::cookies::SeenDomain],
+    partial: bool,
 ) -> BTreeSet<String> {
     // What the source has, counts only.
     let mut seen_now = BTreeSet::new();
@@ -195,7 +196,7 @@ fn record_seen(
         e.last = cx.now;
         seen_now.insert(d);
     }
-    if !seen_now.is_empty() {
+    if !partial && !seen_now.is_empty() {
         for (d, s) in &mut idx.seen {
             if !seen_now.contains(d) {
                 s.by.remove(client);
@@ -298,7 +299,7 @@ pub(crate) fn push(
     m.last_push = Some(cx.now);
     persist = true;
 
-    let seen_now = record_seen(idx, cx, client, &req.seen);
+    let seen_now = record_seen(idx, cx, client, &req.seen, req.partial);
 
     // What it pushed, by domain, one per key (the last one sent wins).
     let mut out = Pushed::default();
@@ -338,8 +339,8 @@ pub(crate) fn push(
     if changed {
         idx.generation = generation;
     }
-    // A domain this source sent before that its browser no longer has.
-    if !seen_now.is_empty() {
+    // A domain this source sent before that its browser no longer has (full snapshots only).
+    if !req.partial && !seen_now.is_empty() {
         let gone: Vec<String> = idx
             .domains
             .iter()
@@ -726,6 +727,7 @@ mod tests {
             since,
             seen,
             cookies: Some(cookies),
+            partial: false,
             sink: None,
         }
     }
@@ -1082,5 +1084,28 @@ mod tests {
         // Removing again is a no-op.
         let ((), changed) = remove(&mut t.idx, &c, "linear.app").unwrap();
         assert!(!changed);
+    }
+
+    #[test]
+    fn partial_push_keeps_other_domains_from_same_source() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "phone", Role::Source, Some(Browser::Safari)).unwrap();
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+        keep(&mut t.idx, &c, "linear.app", None).unwrap();
+
+        let mut r1 = request(vec![cookie("github.com", "a", "va")], BOTH, 0);
+        r1.partial = true;
+        assert_eq!(sync(&mut t, "phone", &mut r1).accepted, 1);
+
+        let mut r2 = request(vec![cookie("linear.app", "b", "vb")], BOTH, 0);
+        r2.partial = true;
+        assert_eq!(sync(&mut t, "phone", &mut r2).accepted, 1);
+
+        // Both domains remain sealed in the vault and present in seen.
+        assert!(t.idx.domains.contains_key("github.com"));
+        assert!(t.idx.domains.contains_key("linear.app"));
+        assert!(t.idx.seen["github.com"].by.contains_key("phone"));
+        assert!(t.idx.seen["linear.app"].by.contains_key("phone"));
     }
 }

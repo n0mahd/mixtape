@@ -84,6 +84,10 @@ pub(crate) struct SyncRequest {
     pub seen: Vec<SeenDomain>,
     #[serde(default)]
     pub cookies: Option<Vec<InCookie>>,
+    /// True for a single-site push (such as the Safari Web Extension): merges `seen` and
+    /// `cookies` for the pushed domain without removing other domains this source sent before.
+    #[serde(default)]
+    pub partial: bool,
     #[serde(default)]
     pub sink: Option<SinkStatus>,
 }
