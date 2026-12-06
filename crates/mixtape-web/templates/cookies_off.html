@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section cookies-off" aria-labelledby="cookies-off">
+  <div class="section-head"><h2 id="cookies-off">Cookies are off<span class="info-wrap"><button type="button" class="info-btn" aria-label="About cookie sync" aria-expanded="false" aria-controls="info-cookies-off">i</button><span class="info-pop" role="tooltip" id="info-cookies-off">Cookie sync copies the sign-in cookies of sites you keep from one machine's browser to your agent machines' browsers, so agents can use sites you're signed in to. Values are encrypted on the hub and never shown. Each machine must also agree on its own before anything is read or injected.</span></span></h2></div>
+  {% if page.signed_in %}
+  <form method="post" action="/settings/cookies" class="setting-row" data-confirm="cookies_on">
+    <input type="hidden" name="csrf" value="{{ page.csrf }}">
+    <input type="hidden" name="grant" value="">
+    <input type="hidden" name="on" value="1">
+    <input type="hidden" name="next" value="/cookies">
+    <span class="row-main"><span class="row-name plain">Nothing syncs until you turn it on</span><span class="row-desc">Then choose which sites to keep. Until you do, nothing leaves any machine.</span></span>
+    <button class="button-ink" type="submit">Turn on…</button>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  {% else %}
+  <p class="empty"><a href="/signin?next=/cookies">Sign in</a> to turn cookie sync on.</p>
+  {% endif %}
+</section>
+{% endblock %}

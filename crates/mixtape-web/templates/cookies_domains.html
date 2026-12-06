@@ -1,0 +1,47 @@
+<section class="section" id="cookie-domains" aria-labelledby="cookie-domains-head">
+  <div class="section-head"><h2 id="cookie-domains-head">Domains</h2><span class="count">{{ v.rows.len() }}</span></div>
+  {% if v.rows.is_empty() %}
+  <p class="empty">{% if v.q.is_empty() && show == "all" %}No domains yet. Make a machine a source, and the sites its browser is signed in to appear here for you to keep.{% else %}No domains match.{% endif %}</p>
+  {% else %}
+  <ul class="rows">
+    {% for r in v.rows %}
+    <li data-row="{{ r.id }}"><details class="row" data-key="{{ r.id }}">
+      <summary>
+        <span class="row-main"><span class="row-name mono">{{ r.domain }}</span><span class="row-desc">{% if !r.source.is_empty() %}from {{ r.source }}{% endif %}{% if !r.sinks.is_empty() %} → {{ r.sinks }}{% endif %}{% if !r.synced.is_empty() %} · synced {{ r.synced }}{% endif %}</span></span>
+        {% if r.new %}<span class="badge">New</span>{% endif %}
+        <span class="count" title="Cookies">{{ r.count }}</span>
+        <span class="chip status status-{{ r.status.slug() }}"><span class="chip-name">{{ r.status.label() }}</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer" id="{{ r.id }}" data-drawer-src="/cookies/d/{{ r.domain }}/drawer"><p class="drawer-later">Opening shows each cookie's name, flags and expiry, never its value.</p></div>
+      {% if page.signed_in %}
+      <div class="drawer cookie-actions">
+        <div class="drawer-foot">
+          {% if r.status != mixtape_core::cookies::Status::Kept %}
+          <form method="post" action="/cookies/keep" data-optimistic data-refresh="cookie-domains">
+            <input type="hidden" name="csrf" value="{{ page.csrf }}">
+            <input type="hidden" name="domain" value="{{ r.domain }}">
+            <button class="button-ink button-small" type="submit" aria-label="Keep {{ r.domain }}">Keep</button>
+            <p class="marginalia warn-note" data-error hidden role="alert"></p>
+          </form>
+          {% endif %}
+          {% if r.status != mixtape_core::cookies::Status::Revoked %}
+          <details class="confirm-remove">
+            <summary class="button-plain button-small warn-btn" aria-label="Revoke {{ r.domain }}">Revoke</summary>
+            <form method="post" action="/cookies/revoke" class="confirm-box" data-optimistic data-refresh="cookie-domains">
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="domain" value="{{ r.domain }}">
+              <span class="confirm-text">Removes it from Mixtape and your agent machines' browsers. The session stays valid at <strong class="mono">{{ r.domain }}</strong> until you sign out there.</span>
+              <button class="button-ink button-small danger" type="submit">Revoke</button>
+              <p class="marginalia warn-note" data-error hidden role="alert"></p>
+            </form>
+          </details>
+          {% endif %}
+        </div>
+      </div>
+      {% endif %}
+    </details></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>

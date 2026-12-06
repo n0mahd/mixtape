@@ -1,0 +1,576 @@
+//! Cookie sync over HTTP against a real hub state folder (decision 0110): values reach
+//! only a consenting sink and nothing else (pages, the CLI's JSON, `index.json`, vault
+//! file names), every route checks its own credential, the policy refuses the hub's own
+//! host and session, and the sync answer is never compressed or stored.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use mixtape_fs::Sources;
+use mixtape_web::{AppState, Writer};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+mod serve;
+
+const ORIGIN: &str = "https://hub.example.ts.net";
+const HUB_HOST: &str = "hub.example.ts.net";
+const LOGIN: &str = "owner@github";
+/// The value that may reach a consenting sink, and nothing else.
+const KEPT: &str = "canary-kept-value-not-real-5d1e";
+/// Values that must never be taken at all.
+const NOT_KEPT: &str = "canary-unkept-value-not-real-a9b3";
+const HUB_SESSION: &str = "canary-hub-session-not-real-77c0";
+const HUB_HOST_VALUE: &str = "canary-hub-host-not-real-0e42";
+
+struct Hub {
+    _tmp: tempfile::TempDir,
+    state: PathBuf,
+    app: axum::Router,
+    cookie: String,
+    csrf: String,
+    /// Client tokens: the source laptop and the sink agent box.
+    laptop: (String, String),
+    agent: (String, String),
+    cli: String,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+}
+
+fn hub(cookies_on: bool) -> Hub {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let knowledge = home.join("Knowledge");
+    fs::create_dir_all(&knowledge).unwrap();
+    git(&knowledge, &["init", "-q", "-b", "main"]);
+    git(&knowledge, &["config", "user.name", "Test"]);
+    git(&knowledge, &["config", "user.email", "test@example.com"]);
+    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
+    git(&knowledge, &["add", "-A"]);
+    git(&knowledge, &["commit", "-q", "-m", "start"]);
+    let state = home.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        state.join("settings.json"),
+        json!({ "cookies": cookies_on }).to_string(),
+    )
+    .unwrap();
+    let sources = Sources {
+        home: home.clone(),
+        knowledge,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
+    let (cookie, csrf) = writer.test_session();
+    let laptop = writer.clients.pair("laptop", "me", None).unwrap();
+    let agent = writer.clients.pair("agent-box", "me", None).unwrap();
+    let (_, cli) = writer.tokens.create("workstation").unwrap();
+    let app = serve::hub(
+        AppState::new(sources, "hub", Vec::new(), Some(writer)),
+        LOGIN,
+    );
+    Hub {
+        _tmp: tmp,
+        state,
+        app,
+        cookie,
+        csrf,
+        laptop: (laptop.id, laptop.token),
+        agent: (agent.id, agent.token),
+        cli,
+    }
+}
+
+async fn send(hub: &Hub, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+    let res = hub.app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = to_bytes(res.into_body(), 1 << 24).await.unwrap();
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+async fn page(hub: &Hub, path: &str) -> (StatusCode, String) {
+    let req = Request::get(path)
+        .header("tailscale-user-login", LOGIN)
+        .header(header::COOKIE, &hub.cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(hub, req).await;
+    (status, body)
+}
+
+/// A form post as the signed-in owner, from the hub's own origin.
+async fn owner_post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> (StatusCode, String) {
+    let mut all = vec![("csrf", hub.csrf.as_str())];
+    all.extend_from_slice(fields);
+    let body: String = all
+        .iter()
+        .map(|(k, v)| format!("{k}={}", urlencode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let req = Request::post(path)
+        .header("tailscale-user-login", LOGIN)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &hub.cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    let (status, _, body) = send(hub, req).await;
+    (status, body)
+}
+
+fn machine_req(path: &str, token: &str, body: &Value) -> Request<Body> {
+    Request::post(path)
+        .header("tailscale-user-login", LOGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn sync(hub: &Hub, token: &str, body: &Value) -> (StatusCode, HeaderMap, String) {
+    send(hub, machine_req("/api/cookies/sync", token, body)).await
+}
+
+fn cookie(domain: &str, name: &str, value: &str) -> Value {
+    json!({
+        "domain": domain, "name": name, "path": "/", "host_only": false,
+        "secure": true, "http_only": true, "same_site": "lax",
+        "expires": 4_000_000_000_i64, "value": value,
+    })
+}
+
+fn push_body() -> Value {
+    json!({
+        "protocol": 1,
+        "consent": { "source": true, "sink": false },
+        "browsers": ["chrome", "firefox", "netscape"],
+        "since": 0,
+        "seen": [
+            { "domain": "github.com", "cookies": 2 },
+            { "domain": "gitlab.com", "cookies": 1 },
+            { "domain": HUB_HOST, "cookies": 1 },
+        ],
+        "cookies": [
+            cookie("github.com", "user_session", KEPT),
+            cookie("github.com", "__Host-mixtape", HUB_SESSION),
+            cookie("gitlab.com", "_gitlab_session", NOT_KEPT),
+            cookie(HUB_HOST, "anything", HUB_HOST_VALUE),
+        ],
+    })
+}
+
+fn pull_body(since: u64, consent_sink: bool) -> Value {
+    json!({
+        "protocol": 1,
+        "consent": { "source": false, "sink": consent_sink },
+        "since": since,
+        "sink": { "browser": "chrome", "open": true, "injected_at": 1_765_000_000 },
+    })
+}
+
+/// Roles set and github.com kept, through the owner's own forms.
+async fn arrange(hub: &Hub) {
+    for (id, role) in [(&hub.laptop.0, "source"), (&hub.agent.0, "sink")] {
+        let (status, body) = owner_post(
+            hub,
+            &format!("/cookies/machines/{id}/role"),
+            &[("role", role)],
+        )
+        .await;
+        assert!(status.is_redirection(), "{status} {body}");
+    }
+    let (status, body) = owner_post(hub, "/cookies/keep", &[("domain", "github.com")]).await;
+    assert!(status.is_redirection(), "{status} {body}");
+}
+
+/// Every file under `dir`, recursively: (path, bytes).
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files(&p));
+        } else {
+            out.push((p.clone(), fs::read(&p).unwrap()));
+        }
+    }
+    out
+}
+
+fn contains(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+fn mode(p: &Path) -> u32 {
+    fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn values_reach_only_a_consenting_sink() {
+    let hub = hub(true);
+    arrange(&hub).await;
+
+    let (status, headers, body) = sync(&hub, &hub.laptop.1, &push_body()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let a: Value = serde_json::from_str(&body).unwrap();
+    // Kept: one. Refused: the hub's session name, an unkept domain, the hub's own host.
+    assert_eq!(
+        (a["accepted"].as_u64(), a["dropped"].as_u64()),
+        (Some(1), Some(3))
+    );
+    assert_eq!(a["role"], "source");
+    assert_eq!(
+        a["delete"],
+        json!(["all"]),
+        "a source that isn't a sink holds nothing"
+    );
+    assert_eq!(a["policy"]["hard_block_hosts"], json!([HUB_HOST]));
+    assert_eq!(a["policy"]["hard_block_names"], json!(["__Host-mixtape"]));
+    assert!(!body.contains(KEPT), "a source never gets cookies back");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+    // The sink gets the kept value, and only that one.
+    let (status, _, body) = sync(&hub, &hub.agent.1, &pull_body(0, true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let a: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(a["full"], true);
+    assert_eq!(a["domains"], json!(["github.com"]));
+    assert_eq!(a["cookies"][0]["value"], KEPT);
+    assert_eq!(a["cookies"][0]["name"], "user_session");
+    for never in [NOT_KEPT, HUB_SESSION, HUB_HOST_VALUE] {
+        assert!(!body.contains(never), "{never} reached the sink");
+    }
+    // Without its own consent, the same sink gets nothing and is told to remove all.
+    let (_, _, body) = sync(&hub, &hub.agent.1, &pull_body(0, false)).await;
+    assert!(!body.contains(KEPT));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["delete"],
+        json!(["all"])
+    );
+
+    // Nothing in the state folder holds a value, and no file name says which site.
+    let cookies_dir = hub.state.join("cookies");
+    assert_eq!(mode(&cookies_dir), 0o700);
+    assert_eq!(mode(&cookies_dir.join("vault")), 0o700);
+    assert_eq!(mode(&cookies_dir.join("index.json")), 0o600);
+    for (path, bytes) in files(&hub.state) {
+        for v in [KEPT, NOT_KEPT, HUB_SESSION, HUB_HOST_VALUE] {
+            assert!(
+                !contains(&bytes, v),
+                "{} holds a cookie value",
+                path.display()
+            );
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!name.contains("github"), "{name}");
+    }
+    let vault: Vec<_> = fs::read_dir(cookies_dir.join("vault"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(vault.len(), 1);
+    assert_eq!(mode(&vault[0].path()), 0o600);
+
+    // Pages, the drawer, Home and the CLI's JSON show metadata, never a value.
+    let (status, list) = page(&hub, "/cookies").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        list.contains("github.com") && list.contains("gitlab.com"),
+        "{list}"
+    );
+    assert!(
+        list.contains("Removes it from Mixtape and your agent machines&#39; browsers")
+            || list.contains("Removes it from Mixtape and your agent machines' browsers")
+    );
+    assert!(list.contains("The session stays valid at"));
+    let (status, drawer) = page(&hub, "/cookies/d/github.com/drawer").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        drawer.contains("user_session") && drawer.contains("HttpOnly"),
+        "{drawer}"
+    );
+    let (_, home) = page(&hub, "/").await;
+    assert!(home.contains("1 new domain seen on laptop"), "{home}");
+    let req = Request::get("/api/admin/cookies")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", hub.cli))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, admin) = send(&hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{admin}");
+    assert!(admin.contains("user_session"));
+    for text in [&list, &drawer, &home, &admin] {
+        for v in [KEPT, NOT_KEPT, HUB_SESSION, HUB_HOST_VALUE] {
+            assert!(!text.contains(v));
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_route_checks_its_own_credential() {
+    let hub = hub(true);
+    arrange(&hub).await;
+    // Machines' routes: a client token, not a CLI token, not nothing.
+    for token in ["", hub.cli.as_str(), "0".repeat(64).as_str()] {
+        let (status, ..) = sync(&hub, token, &push_body()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token}");
+    }
+    let req = Request::get("/api/cookies/policy")
+        .header("tailscale-user-login", LOGIN)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&hub, req).await.0, StatusCode::UNAUTHORIZED);
+    // The CLI's routes: a CLI token, not a client token.
+    let req = Request::get("/api/admin/cookies")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", hub.laptop.1))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&hub, req).await.0, StatusCode::UNAUTHORIZED);
+    // A CLI token can't keep, turn on or revoke everything: there are no such routes.
+    for path in [
+        "/api/admin/cookies/keep",
+        "/api/admin/cookies/on",
+        "/api/admin/cookies/revoke-all",
+    ] {
+        let req = machine_req(path, &hub.cli, &json!({ "domain": "gitlab.com" }));
+        let (status, ..) = send(&hub, req).await;
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+            "{path}: {status}"
+        );
+    }
+    // The owner's forms: a session from this origin, with its CSRF token.
+    let body = format!("csrf={}&domain=gitlab.com", urlencode(&hub.csrf));
+    for (cookie, origin) in [
+        (None, ORIGIN),
+        (Some(hub.cookie.as_str()), "https://evil.example"),
+    ] {
+        let mut req = Request::post("/cookies/keep")
+            .header("tailscale-user-login", LOGIN)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        let (status, ..) = send(&hub, req.body(Body::from(body.clone())).unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+    }
+    // Revoke all and turning on need a fresh tap's grant; a made-up one is refused.
+    sync(&hub, &hub.laptop.1, &push_body()).await;
+    let (status, _) = owner_post(&hub, "/cookies/revoke-all", &[("grant", "nope")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        fs::read_dir(hub.state.join("cookies/vault"))
+            .unwrap()
+            .count(),
+        1,
+        "nothing was revoked"
+    );
+    // The hub's own host can't be kept.
+    let (status, body) = owner_post(&hub, "/cookies/keep", &[("domain", HUB_HOST)]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn turning_on_needs_a_tap_and_off_wipes_everything() {
+    let off = hub(false);
+    let (status, body) = page(&off, "/cookies").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Cookies are off") && body.contains("data-confirm=\"cookies_on\""));
+    assert!(
+        !body.contains("href=\"/cookies\" title=\"Cookies\""),
+        "no nav item while off"
+    );
+    let (status, _) = owner_post(&off, "/settings/cookies", &[("on", "1")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no grant, no turning on");
+    let (status, _) = owner_post(&off, "/settings/cookies", &[("on", "1"), ("grant", "x")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Off, a sink is still answered: remove everything.
+    let (status, _, body) = sync(&off, &off.agent.1, &pull_body(5, true)).await;
+    assert_eq!(status, StatusCode::OK);
+    let a: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (a["enabled"].clone(), a["delete"].clone()),
+        (json!(false), json!(["all"]))
+    );
+
+    let hub = hub(true);
+    arrange(&hub).await;
+    sync(&hub, &hub.laptop.1, &push_body()).await;
+    let (_, nav) = page(&hub, "/cookies").await;
+    // Cookies sits after the divider, before Machines, without a stripe.
+    let cookies_at = nav
+        .find("<li class=\"nav-sep\"><a href=\"/cookies\"")
+        .unwrap();
+    let machines_at = nav.find("<li><a href=\"/machines\"").unwrap();
+    assert!(cookies_at < machines_at);
+    assert!(nav[cookies_at..machines_at].contains("<span class=\"stripe\" aria-hidden=\"true\">"));
+    let (_, home) = page(&hub, "/").await;
+    assert!(
+        home.contains("tile unstriped") && home.contains("1 domain kept, 0 revoked"),
+        "{home}"
+    );
+    // Off: no tap, the vault emptied, every role off, every sink told.
+    let (status, _) = owner_post(&hub, "/settings/cookies", &[("on", "0")]).await;
+    assert!(status.is_redirection());
+    assert_eq!(
+        fs::read_dir(hub.state.join("cookies/vault"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let (_, _, body) = sync(&hub, &hub.agent.1, &pull_body(1, true)).await;
+    let a: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(a["enabled"], false);
+    assert_eq!(a["delete"], json!(["all"]));
+    assert!(!body.contains(KEPT));
+    let (_, body) = page(&hub, "/cookies").await;
+    assert!(body.contains("Cookies are off"));
+}
+
+#[tokio::test]
+async fn revoking_reaches_sinks_and_the_cli_can_only_take_away() {
+    let hub = hub(true);
+    arrange(&hub).await;
+    sync(&hub, &hub.laptop.1, &push_body()).await;
+    let (_, _, body) = sync(&hub, &hub.agent.1, &pull_body(0, true)).await;
+    let since = serde_json::from_str::<Value>(&body).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    // Nothing new: nothing sent.
+    let (_, _, body) = sync(&hub, &hub.agent.1, &pull_body(since, true)).await;
+    let a: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (a["full"].clone(), a["cookies"].clone()),
+        (json!(false), json!([]))
+    );
+    // The CLI revokes one cookie: the sink hears of it.
+    let req = machine_req(
+        "/api/admin/cookies/revoke",
+        &hub.cli,
+        &json!({ "domain": "github.com", "name": "user_session" }),
+    );
+    let (status, _, body) = send(&hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, body) = sync(&hub, &hub.agent.1, &pull_body(since, true)).await;
+    let a: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        a["delete"],
+        json!([{ "domain": "github.com" }, { "cookie": { "domain": "github.com", "name": "user_session", "path": "/" } }])
+    );
+    assert!(!body.contains(KEPT));
+    assert_eq!(
+        fs::read_dir(hub.state.join("cookies/vault"))
+            .unwrap()
+            .count(),
+        0
+    );
+    // The CLI turns cookie sync off.
+    let req = machine_req("/api/admin/cookies/off", &hub.cli, &json!({}));
+    assert_eq!(send(&hub, req).await.0, StatusCode::OK);
+    let (_, body) = page(&hub, "/cookies").await;
+    assert!(body.contains("Cookies are off"));
+}
+
+#[tokio::test]
+async fn the_sync_answer_is_never_compressed_and_the_policy_is_cached_by_version() {
+    let hub = hub(true);
+    arrange(&hub).await;
+    // Enough cookies that compression would kick in.
+    let mut body = push_body();
+    let many: Vec<Value> = (0..40)
+        .map(|i| cookie("github.com", &format!("c{i}"), KEPT))
+        .collect();
+    body["cookies"] = json!(many);
+    sync(&hub, &hub.laptop.1, &body).await;
+    let (status, headers, text) = sync(&hub, &hub.agent.1, &pull_body(0, true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.len() > 2048);
+    assert!(
+        headers.get(header::CONTENT_ENCODING).is_none(),
+        "{headers:?}"
+    );
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(text.contains(KEPT));
+
+    let ask = |v: Option<u64>| {
+        let path = v.map_or_else(
+            || "/api/cookies/policy".to_owned(),
+            |v| format!("/api/cookies/policy?v={v}"),
+        );
+        Request::get(path)
+            .header("tailscale-user-login", LOGIN)
+            .header(header::AUTHORIZATION, format!("Bearer {}", hub.laptop.1))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, text) = send(&hub, ask(None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let p: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(p["role"], "source");
+    assert_eq!(p["enabled"], true);
+    assert_eq!(p["policy"]["rules"][0]["pattern"], "github.com");
+    let v = p["policy"]["version"].as_u64().unwrap();
+    assert_eq!(send(&hub, ask(Some(v))).await.0, StatusCode::NOT_MODIFIED);
+    owner_post(&hub, "/cookies/policy", &[("mode", "blocklist")]).await;
+    assert_eq!(send(&hub, ask(Some(v))).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn oversized_and_malformed_pushes_are_refused_without_echo() {
+    let hub = hub(true);
+    arrange(&hub).await;
+    let big = "x".repeat(mixtape_core::cookies::MAX_BODY + 1);
+    let req = Request::post("/api/cookies/sync")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", hub.laptop.1))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(big))
+        .unwrap();
+    assert_eq!(send(&hub, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    let bad = json!({ "protocol": 1, "cookies": [{ "value": KEPT }] });
+    let (status, _, text) = sync(&hub, &hub.laptop.1, &bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!text.contains(KEPT));
+    let mut too_many = push_body();
+    too_many["cookies"] = json!(
+        (0..=mixtape_core::cookies::MAX_COOKIES_PER_PUSH)
+            .map(|i| cookie("github.com", &format!("c{i}"), "v"))
+            .collect::<Vec<_>>()
+    );
+    let (status, _, text) = sync(&hub, &hub.laptop.1, &too_many).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    let wrong = json!({ "protocol": 9 });
+    assert_eq!(
+        sync(&hub, &hub.laptop.1, &wrong).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}

@@ -16,6 +16,8 @@ pub const MAX_VALUE: usize = 16 * 1024;
 pub const MAX_NAME: usize = 64;
 
 const IDENTITY: &str = "identity.txt";
+/// The most of the identity file read: it is a few hundred bytes.
+const IDENTITY_CAP: usize = 4 * MAX_VALUE;
 const SUFFIX: &str = ".age";
 /// The first line of a backup bundle's plaintext.
 const BUNDLE_MAGIC: &[u8] = b"mixtape-keystore-bundle 1\n";
@@ -45,6 +47,10 @@ pub enum KeystoreError {
     NotABundle,
     #[error("a passphrase can't be empty")]
     EmptyPassphrase,
+    #[error("a vault entry's name is 32 lowercase hexadecimal characters")]
+    BadEntryName,
+    #[error("a vault entry is at most {0} bytes")]
+    TooLarge(usize),
 }
 
 /// Who a backup is encrypted to.
@@ -92,7 +98,7 @@ static TEMP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// (`create_new`, so never through a link or into another writer's temp), synced, renamed
 /// over `path`, and the folder is synced so the rename survives a power cut. A failed
 /// write removes its temp file.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -124,12 +130,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Reads a whole file into memory that is zeroed when dropped, without reallocating
-/// (which would leave a copy behind).
-fn read_private(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
+/// Reads a whole file, at most `cap` bytes of it, into memory that is zeroed when dropped,
+/// without reallocating (which would leave a copy behind).
+pub(crate) fn read_private(path: &Path, cap: usize) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let f = std::fs::File::open(path)?;
     let len = usize::try_from(f.metadata()?.len()).unwrap_or(usize::MAX);
-    let mut buf = Zeroizing::new(Vec::with_capacity(len.min(4 * MAX_VALUE) + 1));
+    let mut buf = Zeroizing::new(Vec::with_capacity(len.min(cap) + 1));
     f.take(u64::try_from(buf.capacity()).unwrap_or(u64::MAX))
         .read_to_end(&mut buf)?;
     Ok(buf)
@@ -137,7 +143,10 @@ fn read_private(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
 
 /// Decrypts an age file into memory that is zeroed when dropped. The plaintext is never
 /// longer than the ciphertext, so the buffer is sized once.
-fn decrypt(ciphertext: &[u8], identity: &dyn age::Identity) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn decrypt(
+    ciphertext: &[u8],
+    identity: &dyn age::Identity,
+) -> Option<Zeroizing<Vec<u8>>> {
     let decryptor = age::Decryptor::new_buffered(ciphertext).ok()?;
     let mut reader = decryptor.decrypt(std::iter::once(identity)).ok()?;
     let mut out = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
@@ -145,7 +154,10 @@ fn decrypt(ciphertext: &[u8], identity: &dyn age::Identity) -> Option<Zeroizing<
     Some(out)
 }
 
-fn encrypt(plaintext: &[u8], recipient: &dyn age::Recipient) -> Result<Vec<u8>, KeystoreError> {
+pub(crate) fn encrypt(
+    plaintext: &[u8],
+    recipient: &dyn age::Recipient,
+) -> Result<Vec<u8>, KeystoreError> {
     let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient))
         .map_err(|_| KeystoreError::BadRecipient)?;
     let mut out = Vec::with_capacity(plaintext.len() + 256);
@@ -200,9 +212,9 @@ impl Keystore {
 
     /// The hub's identity, made on first use. Made with `create_new`, so two processes
     /// (the hub and `mixtape-hub keystore`) starting at once agree on one.
-    fn identity(&self) -> Result<age::x25519::Identity, KeystoreError> {
+    pub(crate) fn identity(&self) -> Result<age::x25519::Identity, KeystoreError> {
         let path = self.dir.join(IDENTITY);
-        match read_private(&path) {
+        match read_private(&path, IDENTITY_CAP) {
             Ok(bytes) => parse_identity(&bytes).ok_or(KeystoreError::BadIdentity),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let identity = age::x25519::Identity::generate();
@@ -224,7 +236,8 @@ impl Keystore {
                     }
                     // Another process made it first: use theirs.
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        parse_identity(&read_private(&path)?).ok_or(KeystoreError::BadIdentity)
+                        parse_identity(&read_private(&path, IDENTITY_CAP)?)
+                            .ok_or(KeystoreError::BadIdentity)
                     }
                     Err(e) => Err(e.into()),
                 }

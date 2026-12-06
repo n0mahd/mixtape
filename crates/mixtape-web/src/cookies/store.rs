@@ -1,0 +1,937 @@
+//! Cookie sync's operations on the index and the vault, with no axum types. Each runs on
+//! a copy of the index inside [`super::CookieHub::run`], which writes `index.json` when
+//! the operation says it changed and keeps the copy only then. Every change a sink must
+//! hear of raises `generation`; every policy or role change raises `policy.version` too.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mixtape_core::cookies::{
+    self as core, Browser, CookieKey, CookieMeta, Mode, Role, Rule, Status, Tombstone, Verdict,
+};
+use mixtape_keystore::{KeystoreError, Secret, Vault};
+
+use super::wire::{OutCookie, SyncAnswer, SyncRequest};
+use super::{DomainEntry, HARD_BLOCK_NAMES, Index, Seen, Stone, entry_name, seal};
+
+/// Tombstones are kept this long…
+const STONE_AGE: i64 = 30 * 86_400;
+/// …and at most this many.
+const STONE_COUNT: usize = 1000;
+/// The most domains the seen inventory remembers.
+const SEEN_MAX: usize = 10_000;
+
+/// What an operation needs besides the index.
+#[derive(Debug)]
+pub(crate) struct Ctx<'a> {
+    pub vault: &'a Vault,
+    pub hard: Vec<&'a str>,
+    pub now: i64,
+}
+
+/// Why an operation was refused or failed. Never carries a value.
+#[derive(Debug)]
+pub(crate) enum StoreError {
+    /// The request was wrong; the sentence says how.
+    Bad(String),
+    /// Something on the hub failed.
+    Failed(&'static str),
+}
+
+impl StoreError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Bad(m) => m,
+            Self::Failed(m) => m,
+        }
+    }
+}
+
+impl From<KeystoreError> for StoreError {
+    fn from(e: KeystoreError) -> Self {
+        // A vault error names at most an entry's hash, never what it holds.
+        tracing::warn!("cookie vault: {e}");
+        Self::Failed("the cookie vault couldn't be read or written")
+    }
+}
+
+type Done<T> = Result<(T, bool), StoreError>;
+
+/// What a push did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pushed {
+    pub accepted: usize,
+    pub dropped: usize,
+}
+
+fn domain_of(raw: &str) -> Result<String, StoreError> {
+    core::normalize_domain(raw).map_err(|e| StoreError::Bad(e.to_string()))
+}
+
+fn bump(idx: &mut Index) -> u64 {
+    idx.generation += 1;
+    idx.generation
+}
+
+fn bump_policy(idx: &mut Index) {
+    idx.policy.version += 1;
+}
+
+fn stone(idx: &mut Index, cx: &Ctx<'_>, what: Tombstone) {
+    let generation = idx.generation;
+    idx.tombstones.push(Stone {
+        generation,
+        at: cx.now,
+        what,
+    });
+}
+
+/// Lets go of tombstones older than 30 days or beyond the newest 1,000; a sink behind the
+/// newest one let go gets a full answer.
+fn prune(idx: &mut Index, now: i64) {
+    let cut = idx.tombstones.len().saturating_sub(STONE_COUNT);
+    let mut floor = idx.floor;
+    let mut kept = Vec::with_capacity(idx.tombstones.len());
+    for (i, s) in idx.tombstones.drain(..).enumerate() {
+        if i < cut || now - s.at > STONE_AGE {
+            floor = floor.max(s.generation);
+        } else {
+            kept.push(s);
+        }
+    }
+    idx.tombstones = kept;
+    idx.floor = floor;
+}
+
+/// Removes a domain's bundle and entry, and tells sinks.
+fn purge(idx: &mut Index, cx: &Ctx<'_>, domain: &str) -> Result<(), StoreError> {
+    cx.vault.remove(&entry_name(domain))?;
+    idx.domains.remove(domain);
+    stone(idx, cx, Tombstone::Domain(domain.to_owned()));
+    Ok(())
+}
+
+/// Removes every domain `drop` picks.
+fn purge_where(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    drop: impl Fn(&str, &DomainEntry) -> bool,
+) -> Result<usize, StoreError> {
+    let gone: Vec<String> = idx
+        .domains
+        .iter()
+        .filter(|(d, e)| drop(d, e))
+        .map(|(d, _)| d.clone())
+        .collect();
+    for d in &gone {
+        purge(idx, cx, d)?;
+    }
+    Ok(gone.len())
+}
+
+fn set_rule(idx: &mut Index, pattern: &str, verdict: Verdict) {
+    idx.policy.rules.retain(|r| {
+        core::normalize_domain(r.pattern.trim_start_matches("*.")).as_deref() != Ok(pattern)
+    });
+    idx.policy.rules.push(Rule {
+        pattern: pattern.to_owned(),
+        verdict,
+    });
+    idx.policy.rules.sort_by(|a, b| a.pattern.cmp(&b.pattern));
+}
+
+fn reviewed(idx: &mut Index, pattern: &str) {
+    for (d, s) in &mut idx.seen {
+        if core::rule_matches(pattern, d) {
+            s.reviewed = true;
+        }
+    }
+}
+
+fn hard_blocked(cx: &Ctx<'_>, domain: &str) -> bool {
+    cx.hard.iter().any(|h| core::rule_matches(h, domain))
+}
+
+/// Records which domains `client` has cookies for (counts only), and forgets it for the
+/// ones it no longer lists. Answers the domains it listed.
+fn record_seen(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    client: &str,
+    seen: &[mixtape_core::cookies::SeenDomain],
+) -> BTreeSet<String> {
+    // What the source has, counts only.
+    let mut seen_now = BTreeSet::new();
+    for s in seen {
+        let Ok(d) = core::normalize_domain(&s.domain) else {
+            continue;
+        };
+        if hard_blocked(cx, &d) {
+            continue;
+        }
+        let e = idx.seen.entry(d.clone()).or_insert_with(|| Seen {
+            first: cx.now,
+            ..Seen::default()
+        });
+        e.by.insert(client.to_owned(), s.cookies);
+        e.last = cx.now;
+        seen_now.insert(d);
+    }
+    if !seen_now.is_empty() {
+        for (d, s) in &mut idx.seen {
+            if !seen_now.contains(d) {
+                s.by.remove(client);
+            }
+        }
+    }
+
+    seen_now
+}
+
+/// Seals one domain's pushed cookies, unless the vault already holds exactly them.
+/// Answers whether anything changed.
+fn seal_domain(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    client: &str,
+    domain: String,
+    cookies: BTreeMap<CookieKey, (CookieMeta, Secret<String>)>,
+    generation: u64,
+) -> Result<bool, StoreError> {
+    let mut metas = Vec::with_capacity(cookies.len());
+    let mut items = Vec::with_capacity(cookies.len());
+    for (key, (meta, value)) in cookies {
+        metas.push(meta);
+        items.push((key, value));
+    }
+    let sealed = seal::encode(&domain, &items);
+    let name = entry_name(&domain);
+    let same_bundle = cx
+        .vault
+        .get(&name)?
+        .is_some_and(|old| seal::same(&old, &sealed));
+    let same_meta = idx.domains.get(&domain).is_some_and(|e| e.cookies == metas);
+    if same_bundle && same_meta {
+        return Ok(false);
+    }
+    if !same_bundle {
+        cx.vault.put(&name, &sealed)?;
+    }
+    idx.domains.insert(
+        domain,
+        DomainEntry {
+            cookies: metas,
+            source: client.to_owned(),
+            updated: cx.now,
+            generation,
+        },
+    );
+    Ok(true)
+}
+
+/// A source's sync: records what it said about itself and its browser, takes what it
+/// pushed when the owner's role and its own consent both allow capture, and seals each
+/// domain that changed. Cookies the policy refuses (the hub's own host and session among
+/// them), expired ones and malformed ones are dropped without a word.
+pub(crate) fn push(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    client: &str,
+    req: &mut SyncRequest,
+) -> Done<Pushed> {
+    let browsers = req.browsers();
+    let m = idx.machines.entry(client.to_owned()).or_default();
+    let mut persist = m.consent != req.consent || m.browsers != browsers;
+    m.consent = req.consent;
+    m.browsers = browsers;
+    if req.sink.is_some() {
+        m.sink = req.sink;
+    }
+    let capture = m.role.sources() && req.consent.source;
+    let Some(cookies) = req.cookies.take() else {
+        return Ok((Pushed::default(), persist));
+    };
+    if !capture {
+        return Ok((
+            Pushed {
+                accepted: 0,
+                dropped: cookies.len(),
+            },
+            persist,
+        ));
+    }
+    if cookies.len() > core::MAX_COOKIES_PER_PUSH || req.seen.len() > core::MAX_DOMAINS {
+        return Err(StoreError::Bad(format!(
+            "A push carries at most {} cookies over {} domains.",
+            core::MAX_COOKIES_PER_PUSH,
+            core::MAX_DOMAINS
+        )));
+    }
+    m.last_push = Some(cx.now);
+    persist = true;
+
+    let seen_now = record_seen(idx, cx, client, &req.seen);
+
+    // What it pushed, by domain, one per key (the last one sent wins).
+    let mut out = Pushed::default();
+    let mut groups: BTreeMap<String, BTreeMap<CookieKey, (CookieMeta, Secret<String>)>> =
+        BTreeMap::new();
+    for c in cookies {
+        let ok = c.meta.validate(seal::value_len(&c.value)).is_ok()
+            && seal::value_ok(&c.value)
+            && !core::expired(&c.meta, cx.now)
+            && idx.policy.decides(&c.meta.key, &cx.hard, HARD_BLOCK_NAMES) == Verdict::Keep;
+        if !ok {
+            out.dropped += 1;
+            continue;
+        }
+        let mut meta = c.meta;
+        meta.bound_hint =
+            meta.bound_hint || core::may_be_device_bound(&meta.key.domain, &meta.key.name);
+        groups
+            .entry(meta.key.domain.clone())
+            .or_default()
+            .insert(meta.key.clone(), (meta, c.value));
+    }
+    if groups.len() > core::MAX_DOMAINS {
+        return Err(StoreError::Bad(format!(
+            "A push carries at most {} domains.",
+            core::MAX_DOMAINS
+        )));
+    }
+
+    let generation = idx.generation + 1;
+    let mut changed = false;
+    let pushed: BTreeSet<String> = groups.keys().cloned().collect();
+    for (domain, cookies) in groups {
+        out.accepted += cookies.len();
+        changed |= seal_domain(idx, cx, client, domain, cookies, generation)?;
+    }
+    if changed {
+        idx.generation = generation;
+    }
+    // A domain this source sent before that its browser no longer has.
+    if !seen_now.is_empty() {
+        let gone: Vec<String> = idx
+            .domains
+            .iter()
+            .filter(|(d, e)| e.source == client && !pushed.contains(*d) && !seen_now.contains(*d))
+            .map(|(d, _)| d.clone())
+            .collect();
+        if !gone.is_empty() {
+            if !changed {
+                bump(idx);
+            }
+            for d in &gone {
+                purge(idx, cx, d)?;
+            }
+        }
+    }
+    tidy_seen(idx);
+    prune(idx, cx.now);
+    Ok((out, persist))
+}
+
+/// Forgets seen domains no source has any more and Mixtape holds nothing of, and keeps
+/// the inventory bounded.
+fn tidy_seen(idx: &mut Index) {
+    let Index {
+        seen,
+        domains,
+        policy,
+        ..
+    } = idx;
+    seen.retain(|d, s| {
+        !s.by.is_empty() || domains.contains_key(d) || policy.rules.iter().any(|r| r.pattern == *d)
+    });
+    while seen.len() > SEEN_MAX {
+        let oldest = seen
+            .iter()
+            .filter(|(d, _)| !domains.contains_key(*d))
+            .min_by_key(|(_, s)| s.last)
+            .map(|(d, _)| d.clone());
+        match oldest {
+            Some(d) => {
+                seen.remove(&d);
+            }
+            None => break,
+        }
+    }
+}
+
+/// What a sink gets: everything (`full`) when it is new, behind the tombstones or ahead
+/// of this hub, else what changed since `since`. A machine the owner hasn't made a sink,
+/// or that hasn't consented, or a hub with cookie sync off, gets only "remove everything
+/// you injected".
+pub(crate) fn answer(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    client: &str,
+    req: &SyncRequest,
+    policy: mixtape_core::cookies::PolicyAnswer,
+    pushed: Pushed,
+) -> Result<SyncAnswer, StoreError> {
+    let generation = idx.generation;
+    let m = idx.machines.entry(client.to_owned()).or_default();
+    m.last_sync = Some(cx.now);
+    let mut a = SyncAnswer {
+        protocol: core::PROTOCOL,
+        enabled: policy.enabled,
+        role: policy.role,
+        browser: policy.browser,
+        policy,
+        accepted: pushed.accepted,
+        dropped: pushed.dropped,
+        generation,
+        full: false,
+        domains: Vec::new(),
+        cookies: Vec::new(),
+        delete: Vec::new(),
+    };
+    if !(a.enabled && m.role.sinks() && req.consent.sink) {
+        a.delete.push(Tombstone::All);
+        return Ok(a);
+    }
+    m.applied = req.since;
+    let since = req.since;
+    a.full = since == 0 || since < idx.floor || since > generation;
+    let names: Vec<String> = idx
+        .domains
+        .iter()
+        .filter(|(_, e)| e.source != client && (a.full || e.generation > since))
+        .map(|(d, _)| d.clone())
+        .collect();
+    if !a.full {
+        a.delete = idx
+            .tombstones
+            .iter()
+            .filter(|s| s.generation > since)
+            .map(|s| s.what.clone())
+            .collect();
+    }
+    for domain in names {
+        let Some(entry) = idx.domains.get(&domain) else {
+            continue;
+        };
+        let Some(bundle) = cx.vault.get(&entry_name(&domain))? else {
+            continue;
+        };
+        let Some(items) = seal::decode(&domain, &bundle) else {
+            tracing::warn!("a cookie bundle couldn't be read; it is skipped");
+            continue;
+        };
+        for (key, value) in items {
+            let Some(meta) = entry.cookies.iter().find(|m| m.key == key) else {
+                continue;
+            };
+            let keep = !core::expired(meta, cx.now)
+                && idx.policy.decides(&key, &cx.hard, HARD_BLOCK_NAMES) == Verdict::Keep;
+            if keep {
+                a.cookies.push(OutCookie {
+                    meta: meta.clone(),
+                    value,
+                });
+            }
+        }
+        a.domains.push(domain);
+    }
+    Ok(a)
+}
+
+/// Keeps a domain (a rule that syncs it and its subdomains) or, with `cookie`, lets one
+/// revoked cookie sync again (keeping its domain too if it wasn't).
+pub(crate) fn keep(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    domain: &str,
+    cookie: Option<(String, String)>,
+) -> Done<()> {
+    let domain = domain_of(domain)?;
+    if hard_blocked(cx, &domain) {
+        return Err(StoreError::Bad(
+            "That is this hub's own address: its cookies never sync.".to_owned(),
+        ));
+    }
+    if let Some((name, path)) = cookie {
+        idx.policy
+            .revoked
+            .retain(|k| !(k.domain == domain && k.name == name && k.path == path));
+        if idx.policy.domain_status(&domain, &cx.hard) != Status::Kept {
+            set_rule(idx, &domain, Verdict::Keep);
+        }
+    } else {
+        set_rule(idx, &domain, Verdict::Keep);
+    }
+    reviewed(idx, &domain);
+    bump_policy(idx);
+    bump(idx);
+    Ok(((), true))
+}
+
+/// Revokes a domain (a rule that stops it and its subdomains, and their bundles removed
+/// now) or one cookie. Sinks remove them at their next sync. The session stays valid at
+/// the site until the owner signs out there.
+pub(crate) fn revoke(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    domain: &str,
+    cookie: Option<(String, String)>,
+) -> Done<()> {
+    let domain = domain_of(domain)?;
+    bump(idx);
+    bump_policy(idx);
+    if let Some((name, path)) = cookie {
+        let key = CookieKey {
+            domain: domain.clone(),
+            name,
+            path,
+        };
+        if !idx.policy.revoked.contains(&key) {
+            idx.policy.revoked.push(key.clone());
+            idx.policy.revoked.sort();
+        }
+        if idx.domains.contains_key(&domain) {
+            let name = entry_name(&domain);
+            let rest: Vec<(CookieKey, Secret<String>)> = match cx.vault.get(&name)? {
+                Some(bundle) => seal::decode(&domain, &bundle)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(k, _)| *k != key)
+                    .collect(),
+                None => Vec::new(),
+            };
+            if rest.is_empty() {
+                purge(idx, cx, &domain)?;
+            } else {
+                cx.vault.put(&name, &seal::encode(&domain, &rest))?;
+                let generation = idx.generation;
+                if let Some(e) = idx.domains.get_mut(&domain) {
+                    e.cookies.retain(|m| m.key != key);
+                    e.generation = generation;
+                    e.updated = cx.now;
+                }
+            }
+        }
+        stone(idx, cx, Tombstone::Cookie(key));
+    } else {
+        set_rule(idx, &domain, Verdict::Revoke);
+        purge_where(idx, cx, |d, _| core::rule_matches(&domain, d))?;
+        reviewed(idx, &domain);
+    }
+    prune(idx, cx.now);
+    Ok(((), true))
+}
+
+/// Revokes everything: the vault emptied, every keeping rule turned into a revoking one,
+/// the policy back to an allowlist, and every sink told to remove all it injected.
+pub(crate) fn revoke_all(idx: &mut Index, cx: &Ctx<'_>) -> Done<usize> {
+    bump(idx);
+    bump_policy(idx);
+    cx.vault.clear()?;
+    let n = idx.domains.len();
+    idx.domains.clear();
+    stone(idx, cx, Tombstone::All);
+    idx.policy.mode = Mode::Allowlist;
+    for r in &mut idx.policy.rules {
+        r.verdict = Verdict::Revoke;
+    }
+    for s in idx.seen.values_mut() {
+        s.reviewed = true;
+    }
+    prune(idx, cx.now);
+    Ok((n, true))
+}
+
+/// What the owner lets one machine do, and which browser it reads. A machine that stops
+/// being a source has what it sent removed.
+pub(crate) fn set_role(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    client: &str,
+    role: Role,
+    browser: Option<Browser>,
+) -> Done<()> {
+    let m = idx.machines.entry(client.to_owned()).or_default();
+    m.role = role;
+    m.browser = browser;
+    bump(idx);
+    bump_policy(idx);
+    if !role.sources() {
+        purge_where(idx, cx, |_, e| e.source == client)?;
+    }
+    prune(idx, cx.now);
+    Ok(((), true))
+}
+
+/// Allowlist or blocklist. Moving to an allowlist removes what it no longer keeps.
+pub(crate) fn set_mode(idx: &mut Index, cx: &Ctx<'_>, mode: Mode) -> Done<()> {
+    idx.policy.mode = mode;
+    bump(idx);
+    bump_policy(idx);
+    if mode == Mode::Allowlist {
+        let policy = idx.policy.clone();
+        let hard = cx.hard.clone();
+        purge_where(idx, cx, |d, _| {
+            policy.domain_status(d, &hard) != Status::Kept
+        })?;
+    }
+    prune(idx, cx.now);
+    Ok(((), true))
+}
+
+/// Cookie sync turned off: the vault emptied, every machine's role off, and every sink
+/// told to remove all it injected. The policy's rules stay for when it comes back on.
+pub(crate) fn off(idx: &mut Index, cx: &Ctx<'_>) -> Done<()> {
+    bump(idx);
+    bump_policy(idx);
+    cx.vault.clear()?;
+    idx.domains.clear();
+    stone(idx, cx, Tombstone::All);
+    for m in idx.machines.values_mut() {
+        m.role = Role::Off;
+    }
+    prune(idx, cx.now);
+    Ok(((), true))
+}
+
+/// Cookie sync turned on: machines asking `?v=` hear of it.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "every operation has the shape `CookieHub::run` takes"
+)]
+pub(crate) fn on(idx: &mut Index, _cx: &Ctx<'_>) -> Done<()> {
+    bump(idx);
+    bump_policy(idx);
+    Ok(((), true))
+}
+
+#[cfg(test)]
+#[allow(clippy::many_single_char_names)]
+mod tests {
+    use super::*;
+    use crate::cookies::wire::InCookie;
+    use mixtape_core::cookies::{Consent, SameSite, SeenDomain};
+
+    const CANARY: &str = "canary-value-not-real-91c2";
+
+    struct T {
+        _tmp: tempfile::TempDir,
+        vault: Vault,
+        idx: Index,
+    }
+
+    fn setup() -> T {
+        let tmp = tempfile::tempdir().unwrap();
+        let ks = mixtape_keystore::Keystore::open(tmp.path()).unwrap();
+        let vault = ks.vault(&tmp.path().join("vault"), 1 << 20).unwrap();
+        T {
+            _tmp: tmp,
+            vault,
+            idx: Index::default(),
+        }
+    }
+
+    fn cx(vault: &Vault) -> Ctx<'_> {
+        Ctx {
+            vault,
+            hard: vec!["hub.example.ts.net"],
+            now: 1_000_000,
+        }
+    }
+
+    fn cookie(domain: &str, name: &str, value: &str) -> InCookie {
+        InCookie {
+            meta: CookieMeta {
+                key: CookieKey {
+                    domain: domain.into(),
+                    name: name.into(),
+                    path: "/".into(),
+                },
+                host_only: false,
+                secure: true,
+                http_only: true,
+                same_site: SameSite::Lax,
+                expires: Some(2_000_000),
+                bound_hint: false,
+            },
+            value: Secret::new(value.to_owned()),
+        }
+    }
+
+    fn request(cookies: Vec<InCookie>, consent: Consent, since: u64) -> SyncRequest {
+        let mut seen: Vec<SeenDomain> = cookies
+            .iter()
+            .map(|c| SeenDomain {
+                domain: c.meta.key.domain.clone(),
+                cookies: 1,
+            })
+            .collect();
+        seen.dedup();
+        SyncRequest {
+            protocol: 1,
+            consent,
+            browsers: vec!["chrome".into()],
+            since,
+            seen,
+            cookies: Some(cookies),
+            sink: None,
+        }
+    }
+
+    const BOTH: Consent = Consent {
+        source: true,
+        sink: true,
+    };
+
+    fn sync(t: &mut T, client: &str, req: &mut SyncRequest) -> SyncAnswer {
+        let cx = Ctx {
+            vault: &t.vault,
+            hard: vec!["hub.example.ts.net"],
+            now: 1_000_000,
+        };
+        let (pushed, _) = push(&mut t.idx, &cx, client, req).unwrap();
+        let m = t.idx.machines.get(client).cloned().unwrap_or_default();
+        let policy = mixtape_core::cookies::PolicyAnswer {
+            protocol: 1,
+            enabled: true,
+            role: m.role,
+            browser: m.browser,
+            policy: t.idx.policy.clone(),
+            hard_block_hosts: vec![],
+            hard_block_names: vec![],
+        };
+        answer(&mut t.idx, &cx, client, req, policy, pushed).unwrap()
+    }
+
+    fn values(a: &SyncAnswer) -> Vec<String> {
+        a.cookies.iter().map(|c| c.value.expose().clone()).collect()
+    }
+
+    #[test]
+    fn two_keys_start_capture_and_the_policy_filters() {
+        let mut t = setup();
+        // No role: nothing is taken, even with consent.
+        let mut r = request(vec![cookie("github.com", "s", CANARY)], BOTH, 0);
+        let a = sync(&mut t, "src", &mut r);
+        assert_eq!((a.accepted, a.dropped), (0, 1));
+        assert!(t.idx.domains.is_empty());
+        // Role, no local consent: still nothing.
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        let mut r = request(
+            vec![cookie("github.com", "s", CANARY)],
+            Consent {
+                source: false,
+                sink: false,
+            },
+            0,
+        );
+        assert_eq!(sync(&mut t, "src", &mut r).accepted, 0);
+        // Both keys, but an empty allowlist keeps nothing; the domain is seen.
+        let mut r = request(vec![cookie("github.com", "s", CANARY)], BOTH, 0);
+        let a = sync(&mut t, "src", &mut r);
+        assert_eq!((a.accepted, a.dropped), (0, 1));
+        assert!(t.idx.seen.contains_key("github.com"));
+        // Kept: sealed.
+        let c = cx(&t.vault);
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+        let mut r = request(vec![cookie("github.com", "s", CANARY)], BOTH, 0);
+        assert_eq!(sync(&mut t, "src", &mut r).accepted, 1);
+        assert!(t.idx.domains.contains_key("github.com"));
+        assert!(!serde_json::to_string(&t.idx).unwrap().contains(CANARY));
+    }
+
+    #[test]
+    fn the_hub_itself_never_syncs() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Both, None).unwrap();
+        set_mode(&mut t.idx, &c, Mode::Blocklist).unwrap();
+        assert!(keep(&mut t.idx, &c, "hub.example.ts.net", None).is_err());
+        let mut r = request(
+            vec![
+                cookie("hub.example.ts.net", "a", CANARY),
+                cookie("x.hub.example.ts.net", "a", CANARY),
+                cookie("github.com", crate::auth::COOKIE, CANARY),
+                cookie("github.com", "ok", CANARY),
+            ],
+            BOTH,
+            0,
+        );
+        let a = sync(&mut t, "src", &mut r);
+        assert_eq!((a.accepted, a.dropped), (1, 3));
+        assert_eq!(t.idx.domains.len(), 1);
+        assert_eq!(t.idx.domains["github.com"].cookies.len(), 1);
+        assert!(!t.idx.seen.contains_key("hub.example.ts.net"));
+    }
+
+    #[test]
+    fn sinks_get_changes_then_tombstones() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        set_role(&mut t.idx, &c, "dst", Role::Sink, None).unwrap();
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+        keep(&mut t.idx, &c, "gitlab.com", None).unwrap();
+        let mut r = request(
+            vec![
+                cookie("github.com", "s", CANARY),
+                cookie("gitlab.com", "t", "v2"),
+            ],
+            BOTH,
+            0,
+        );
+        sync(&mut t, "src", &mut r);
+        // A new sink gets everything.
+        let mut ask = request(vec![], BOTH, 0);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert!(a.full);
+        assert_eq!(a.domains, ["github.com", "gitlab.com"]);
+        assert_eq!(values(&a), [CANARY, "v2"]);
+        let g = a.generation;
+        // Nothing changed: nothing sent.
+        let mut ask = request(vec![], BOTH, g);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert!(!a.full && a.cookies.is_empty() && a.delete.is_empty());
+        // The same push again changes nothing.
+        let before = t.idx.generation;
+        let mut r = request(
+            vec![
+                cookie("github.com", "s", CANARY),
+                cookie("gitlab.com", "t", "v2"),
+            ],
+            BOTH,
+            0,
+        );
+        sync(&mut t, "src", &mut r);
+        assert_eq!(t.idx.generation, before);
+        // Revoking a domain removes its bundle and tells the sink.
+        let c = cx(&t.vault);
+        revoke(&mut t.idx, &c, "github.com", None).unwrap();
+        assert!(t.vault.get(&entry_name("github.com")).unwrap().is_none());
+        let mut ask = request(vec![], BOTH, g);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert_eq!(a.delete, [Tombstone::Domain("github.com".into())]);
+        // A source never gets its own cookies back, and a non-sink is told to remove all.
+        let mut ask = request(vec![], BOTH, 0);
+        ask.cookies = None;
+        let a = sync(&mut t, "src", &mut ask);
+        assert!(a.cookies.is_empty());
+        assert_eq!(a.delete, [Tombstone::All]);
+        // A sink without local consent is told to remove all too.
+        let mut ask = request(vec![], Consent::default(), g);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert!(a.cookies.is_empty());
+        assert_eq!(a.delete, [Tombstone::All]);
+    }
+
+    #[test]
+    fn revoking_one_cookie_rewrites_the_bundle() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        set_role(&mut t.idx, &c, "dst", Role::Sink, None).unwrap();
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+        let mut r = request(
+            vec![
+                cookie("github.com", "a", "va"),
+                cookie("github.com", "b", "vb"),
+            ],
+            BOTH,
+            0,
+        );
+        sync(&mut t, "src", &mut r);
+        let g = t.idx.generation;
+        let c = cx(&t.vault);
+        revoke(&mut t.idx, &c, "github.com", Some(("a".into(), "/".into()))).unwrap();
+        assert_eq!(t.idx.domains["github.com"].cookies.len(), 1);
+        let mut ask = request(vec![], BOTH, g);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert_eq!(values(&a), ["vb"]);
+        assert!(matches!(&a.delete[..], [Tombstone::Cookie(k)] if k.name == "a"));
+        // A later push of the revoked cookie is dropped.
+        let mut r = request(
+            vec![
+                cookie("github.com", "a", "va"),
+                cookie("github.com", "b", "vb"),
+            ],
+            BOTH,
+            0,
+        );
+        assert_eq!(sync(&mut t, "src", &mut r).dropped, 1);
+        // Keeping it again lets it back.
+        let c = cx(&t.vault);
+        keep(&mut t.idx, &c, "github.com", Some(("a".into(), "/".into()))).unwrap();
+        let mut r = request(
+            vec![
+                cookie("github.com", "a", "va"),
+                cookie("github.com", "b", "vb"),
+            ],
+            BOTH,
+            0,
+        );
+        assert_eq!(sync(&mut t, "src", &mut r).accepted, 2);
+    }
+
+    #[test]
+    fn off_and_revoke_all_empty_the_vault() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Both, None).unwrap();
+        set_mode(&mut t.idx, &c, Mode::Blocklist).unwrap();
+        let mut r = request(vec![cookie("github.com", "a", "va")], BOTH, 0);
+        sync(&mut t, "src", &mut r);
+        assert_eq!(std::fs::read_dir(t.vault.dir()).unwrap().count(), 1);
+        let c = cx(&t.vault);
+        revoke_all(&mut t.idx, &c).unwrap();
+        assert_eq!(std::fs::read_dir(t.vault.dir()).unwrap().count(), 0);
+        assert_eq!(t.idx.policy.mode, Mode::Allowlist);
+        assert_eq!(t.idx.tombstones.last().unwrap().what, Tombstone::All);
+        let c = cx(&t.vault);
+        off(&mut t.idx, &c).unwrap();
+        assert_eq!(t.idx.machines["src"].role, Role::Off);
+    }
+
+    #[test]
+    fn a_domain_the_source_lost_is_removed() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        set_mode(&mut t.idx, &c, Mode::Blocklist).unwrap();
+        let mut r = request(
+            vec![
+                cookie("github.com", "a", "va"),
+                cookie("gitlab.com", "b", "vb"),
+            ],
+            BOTH,
+            0,
+        );
+        sync(&mut t, "src", &mut r);
+        let mut r = request(vec![cookie("github.com", "a", "va")], BOTH, 0);
+        sync(&mut t, "src", &mut r);
+        assert!(!t.idx.domains.contains_key("gitlab.com"));
+        assert!(t.vault.get(&entry_name("gitlab.com")).unwrap().is_none());
+    }
+
+    #[test]
+    fn old_tombstones_raise_the_floor() {
+        let mut idx = Index::default();
+        for g in 1..=1005 {
+            idx.tombstones.push(Stone {
+                generation: g,
+                at: 0,
+                what: Tombstone::All,
+            });
+        }
+        prune(&mut idx, 10);
+        assert_eq!(idx.tombstones.len(), STONE_COUNT);
+        assert_eq!(idx.floor, 5);
+        prune(&mut idx, STONE_AGE + 1);
+        assert_eq!(idx.tombstones.len(), 0);
+        assert_eq!(idx.floor, 1005);
+    }
+}

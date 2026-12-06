@@ -47,6 +47,20 @@
     </form>
   </section>
   {% endif %}
+  {% if let Some(on) = cookies %}
+  <section class="section" id="cookies">
+    <div class="section-head"><h2>Cookies</h2><span class="count">{% if on %}On{% else %}Off{% endif %}</span></div>
+    <form method="post" action="/settings/cookies" class="setting-row"{% if !on %} data-confirm="cookies_on"{% endif %}>
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="on" value="{% if on %}0{% else %}1{% endif %}">
+      <input type="hidden" name="next" value="/settings#cookies">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ on }}" aria-describedby="info-cookies"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Sync browser sign-ins</span><span class="toggle-state">{% if on %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About cookie sync" aria-expanded="false" aria-controls="info-cookies">i</button><span class="info-pop" role="tooltip" id="info-cookies">Copies the sign-in cookies of sites you keep from a source machine's browser to your agent machines' browsers, encrypted on the hub. Each machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.</span></span></span>
+      {% if on %}<a class="button-plain button-small" href="/cookies">Open Cookies</a>{% endif %}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
+  {% endif %}
   <section class="section" id="updates" data-passkey data-next="/settings?flash=sent#updates" data-back="/settings#updates">
     <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}II{% else %}I{% endif %}</span><h2>Updates</h2><span class="count">{{ updates.len() }}</span></div>
     <form method="post" action="/settings" class="setting-row" data-optimistic="autosave">

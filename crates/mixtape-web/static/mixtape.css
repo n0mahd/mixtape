@@ -1273,6 +1273,33 @@ form.row.static { margin: 0; }
 .segmented button { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 0; border-radius: var(--rad-xs); background: transparent; color: var(--ink-soft); font: inherit; font-size: 14px; cursor: pointer; }
 .segmented button[aria-pressed="true"] { background: var(--track-on); color: var(--ink); font-weight: 600; box-shadow: inset 0 1px 0 var(--bevel), 0 1px 2px rgba(0, 0, 0, 0.15); }
 
+/* ------------------------------------------------------------ cookies */
+
+/* Cookies wears no stripe (design.md: five stripes, five things Mixtape carries). */
+.tile.unstriped { padding-top: 18px; }
+.segmented.two { grid-template-columns: repeat(2, auto); }
+.segmented.four { grid-template-columns: repeat(4, auto); }
+.cookie-machine { flex-wrap: wrap; gap: 8px 12px; }
+.cookie-machine .select { min-width: 0; max-width: 12em; }
+.consent { color: var(--muted); }
+.consent-mark { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
+.chip.locked { color: var(--muted); }
+.chip.locked .chip-icon { color: var(--muted); }
+.chip.status .chip-name { font-family: var(--ui); font-size: 12px; }
+.chip.status-kept { border-color: var(--accent); }
+.chip.status-kept .chip-name { color: var(--accent); }
+.chip.status-not, .chip.status-revoked { border-style: dashed; }
+.chip.status-not .chip-name, .chip.status-revoked .chip-name { color: var(--muted); }
+.cookie-table td { vertical-align: middle; }
+.cookie-table .chips { gap: 4px; }
+.cookie-table form { display: flex; justify-content: flex-end; }
+.cookie-actions { border-left-color: var(--hair); }
+@media (max-width: 720px) {
+  .segmented.four { width: 100%; grid-template-columns: repeat(4, 1fr); }
+  .segmented.four button { justify-content: center; padding: 0 6px; }
+  .cookie-machine .select { max-width: none; width: 100%; }
+}
+
 /* ------------------------------------------------------------ MCP servers */
 
 .mcp-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 14px; }

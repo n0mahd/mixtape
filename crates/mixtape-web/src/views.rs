@@ -112,6 +112,8 @@ pub struct NavItem {
     pub label: &'static str,
     pub href: String,
     pub active: bool,
+    /// The divider before it: the first section without a stripe.
+    pub sep: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +231,7 @@ impl Page {
                 label,
                 href: carry(href, scoped_page),
                 active: href == section,
+                sep: href == "/machines",
             })
             .collect();
         let title = title.into();
@@ -368,6 +371,37 @@ impl AgentState {
 }
 
 impl Page {
+    /// Adds Cookies after the divider, before Machines, while cookie sync is on. It wears
+    /// no stripe: the five stripes are the five things Mixtape carries (`design.md`).
+    pub fn with_cookies(&mut self, enabled: bool) {
+        if !enabled || self.nav.iter().any(|n| n.href == "/cookies") {
+            return;
+        }
+        let at = self
+            .nav
+            .iter()
+            .position(|n| n.href == "/machines")
+            .unwrap_or(self.nav.len());
+        for n in &mut self.nav {
+            n.sep = false;
+        }
+        let active = self.section == "/cookies";
+        self.nav.insert(
+            at,
+            NavItem {
+                stripe: "",
+                icon: icons::section("Cookies"),
+                label: "Cookies",
+                href: "/cookies".to_owned(),
+                active,
+                sep: true,
+            },
+        );
+        if active && self.title != "Cookies" {
+            self.back_href = Some("/cookies".to_owned());
+        }
+    }
+
     /// The stripe of the section this page belongs to, sub-pages included: an open row
     /// wears it as its left edge.
     #[must_use]
@@ -2251,7 +2285,7 @@ pub fn machines(
     out
 }
 
-fn ago(secs: u64) -> String {
+pub(crate) fn ago(secs: u64) -> String {
     let now = crate::clients::now();
     match now.saturating_sub(secs) {
         s if s < 90 => "just now".to_owned(),

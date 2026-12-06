@@ -55,6 +55,7 @@ fn never(path: &str) -> bool {
         "/api/events",
         "/install",
         "/api/pair",
+        "/api/cookies/sync",
         "/api/gateway/token",
         "/api/admin/pair-code",
         "/settings/tokens",

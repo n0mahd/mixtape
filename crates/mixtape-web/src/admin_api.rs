@@ -1129,6 +1129,7 @@ async fn settings_patch(
     let now = w.settings();
     let next = Settings {
         push_after_save: p.push_after_save.unwrap_or(now.push_after_save),
+        ..now.clone()
     };
     if next != now
         && let Err(e) = w.save_settings(next)

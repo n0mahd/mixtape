@@ -10,6 +10,9 @@
 //! or to an age recipient the owner gives, so the keys can be restored on another
 //! machine with [`Keystore::restore`].
 //!
+//! [`Keystore::vault`] opens a [`Vault`]: opaque blobs (cookie sync's sealed bundles,
+//! decision 0110) encrypted to the same identity, in their own folder, never in a backup.
+//!
 //! [`Secret`] needs none of that: it is always here, so a crate that only carries keys
 //! (`mixtape-fs`'s bring-in, and through it mixtaped) takes this crate with
 //! `default-features = false` and builds no `age`, scrypt or ML-KEM. The keystore itself
@@ -18,9 +21,13 @@
 mod secret;
 #[cfg(feature = "store")]
 mod store;
+#[cfg(feature = "store")]
+mod vault;
 
 pub use crate::secret::Secret;
 #[cfg(feature = "store")]
 pub use crate::store::{
     BackupTo, Keystore, KeystoreError, MAX_NAME, MAX_VALUE, RestoreWith, valid_name,
 };
+#[cfg(feature = "store")]
+pub use crate::vault::Vault;

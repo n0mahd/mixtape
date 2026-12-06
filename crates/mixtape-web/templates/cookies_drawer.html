@@ -1,0 +1,30 @@
+<div class="drawer" id="{{ d.id }}">
+  {% if d.locked %}<p class="drawer-note">This is the hub's own address. Its cookies never sync.</p>{% endif %}
+  {% if d.rows.is_empty() %}
+  <p class="drawer-note">{% if !d.seen_line.is_empty() %}{{ d.seen_line }}.{% if d.status != mixtape_core::cookies::Status::Kept %} Keep it to sync them.{% endif %}{% else %}Nothing is synced for this domain.{% endif %}</p>
+  {% else %}
+  <div class="table-wrap">
+    <table class="ledger-table cookie-table">
+      <caption class="sr">Cookies synced for {{ d.domain }}: names, flags and expiry, never values</caption>
+      <thead><tr><th scope="col">Name</th><th scope="col">Flags</th><th scope="col">Expires</th>{% if page.signed_in %}<th scope="col"><span class="sr">Action</span></th>{% endif %}</tr></thead>
+      <tbody>
+        {% for c in d.rows %}
+        <tr>
+          <td class="mono">{{ c.name }}{% if c.path != "/" %} <span class="muted">{{ c.path }}</span>{% endif %}</td>
+          <td><span class="chips">{% for ch in c.chips %}<span class="chip"><span class="chip-name">{{ ch }}</span></span>{% endfor %}</span></td>
+          <td{% if c.expired %} class="muted"{% endif %}>{{ c.expiry }}</td>
+          {% if page.signed_in %}<td><form method="post" action="/cookies/revoke" data-optimistic data-refresh="cookie-domains"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="domain" value="{{ d.domain }}"><input type="hidden" name="name" value="{{ c.name }}"><input type="hidden" name="path" value="{{ c.path }}"><button class="button-plain button-small warn-btn" type="submit" aria-label="Revoke {{ c.name }} on {{ d.domain }}" title="Removes it from Mixtape and your agent machines' browsers. The session stays valid at {{ d.domain }} until you sign out there.">Revoke</button><p class="marginalia warn-note" data-error hidden role="alert"></p></form></td>{% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if !d.revoked.is_empty() %}
+  <ul class="rows">
+    {% for (name, path) in d.revoked %}
+    <li><div class="row static"><span class="row-main"><span class="row-name mono">{{ name }}{% if path != "/" %} <span class="muted">{{ path }}</span>{% endif %}</span><span class="row-desc">Revoked</span></span>{% if page.signed_in %}<form method="post" action="/cookies/keep" data-optimistic data-refresh="cookie-domains"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="domain" value="{{ d.domain }}"><input type="hidden" name="name" value="{{ name }}"><input type="hidden" name="path" value="{{ path }}"><button class="button-plain button-small" type="submit" aria-label="Keep {{ name }} on {{ d.domain }}">Keep</button><p class="marginalia warn-note" data-error hidden role="alert"></p></form>{% endif %}</div></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>

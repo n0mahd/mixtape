@@ -1,0 +1,865 @@
+//! `/cookies` and its forms, and Settings' Cookies switch. Pages show metadata only:
+//! domains, cookie names and flags, never a value.
+//!
+//! Turning cookie sync on and "Revoke all" each need a fresh passkey tap (grants
+//! [`CONFIRM_COOKIES_ON`] and [`CONFIRM_COOKIES_REVOKE_ALL`]); turning it off never does,
+//! so stopping is always one click.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use askama::Template;
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use mixtape_core::cookies::{Browser, CookieMeta, Mode, Role, Status};
+use serde::Deserialize;
+
+use super::{CookieHub, Index, entry_name, store};
+use crate::change::{Done, Owner, csrf_field, form_error};
+use crate::edit::{Writer, forbidden, wants_json};
+use crate::views::{Choice, Page};
+use crate::{AppError, AppState};
+
+/// The tap that turns cookie sync on.
+pub(crate) const CONFIRM_COOKIES_ON: &str = "cookies_on";
+/// The tap that revokes every synced cookie.
+pub(crate) const CONFIRM_COOKIES_REVOKE_ALL: &str = "cookies_revoke_all";
+
+/// Whether the owner turned cookie sync on.
+pub(crate) fn enabled(s: &AppState) -> bool {
+    s.cookies.is_some() && s.writer.as_ref().is_some_and(|w| w.settings().cookies)
+}
+
+/// "in 13 days", "in 3 h", "Session" or "Expired".
+fn expiry(meta: &CookieMeta, now: i64) -> (String, bool) {
+    match meta.expires {
+        None => ("Session".to_owned(), false),
+        Some(e) if e <= now => ("Expired".to_owned(), true),
+        Some(e) => {
+            let s = e - now;
+            let text = match s {
+                s if s < 90 * 60 => format!("in {} min", (s / 60).max(1)),
+                s if s < 36 * 3600 => format!("in {} h", s / 3600),
+                s => format!("in {} days", s / 86_400),
+            };
+            (text, false)
+        }
+    }
+}
+
+fn ago(at: Option<i64>) -> String {
+    at.map_or_else(String::new, |t| {
+        crate::views::ago(u64::try_from(t).unwrap_or_default())
+    })
+}
+
+/// One paired client on the Machines sheet.
+#[derive(Debug, Clone)]
+pub(crate) struct MachineRow {
+    pub id: String,
+    pub name: String,
+    pub consent_source: bool,
+    pub consent_sink: bool,
+    pub role: &'static str,
+    pub browsers: Vec<Choice>,
+    /// "Injected 4 min ago · Chrome", "Browser not open", or "".
+    pub sink_line: String,
+}
+
+impl MachineRow {
+    /// The segmented control's keys: value, label, pressed.
+    pub(crate) fn roles(&self) -> Vec<(&'static str, &'static str, bool)> {
+        [
+            ("off", "Off"),
+            ("source", "Source"),
+            ("sink", "Sink"),
+            ("both", "Both"),
+        ]
+        .into_iter()
+        .map(|(v, l)| (v, l, v == self.role))
+        .collect()
+    }
+}
+
+/// One domain in the list.
+#[derive(Debug, Clone)]
+pub(crate) struct DomainRow {
+    pub domain: String,
+    /// The drawer's id: `cd-` and the domain's hash.
+    pub id: String,
+    pub count: usize,
+    pub source: String,
+    pub sinks: String,
+    pub synced: String,
+    pub status: Status,
+    pub new: bool,
+}
+
+/// The `/cookies` page.
+#[derive(Debug)]
+pub(crate) struct CookiesView {
+    pub domains_kept: usize,
+    pub cookies_kept: usize,
+    pub revoked: usize,
+    pub machines: Vec<MachineRow>,
+    pub blocklist: bool,
+    pub hub_host: String,
+    pub rows: Vec<DomainRow>,
+    pub q: String,
+    pub shows: Vec<Choice>,
+}
+
+fn machine_name(clients: &[crate::clients::Client], id: &str) -> String {
+    clients
+        .iter()
+        .find(|c| c.id == id)
+        .map_or_else(|| "a removed machine".to_owned(), |c| c.machine.clone())
+}
+
+fn sink_line(m: &super::MachineState) -> String {
+    let Some(sink) = m.sink else {
+        return String::new();
+    };
+    if !sink.open {
+        return "Browser not open".to_owned();
+    }
+    match sink.injected_at {
+        Some(t) => format!("Injected {} · {}", ago(Some(t)), sink.browser.name()),
+        None => format!("Waiting to inject · {}", sink.browser.name()),
+    }
+}
+
+/// The Machines sheet: one row per paired client.
+fn machine_rows(idx: &Index, clients: &[crate::clients::Client]) -> Vec<MachineRow> {
+    clients
+        .iter()
+        .map(|c| {
+            let m = idx.machines.get(&c.id).cloned().unwrap_or_default();
+            let mut browsers = vec![Choice {
+                value: String::new(),
+                label: "Any browser".to_owned(),
+                checked: m.browser.is_none(),
+                disabled: false,
+            }];
+            let mut list = m.browsers.clone();
+            if let Some(b) = m.browser
+                && !list.contains(&b)
+            {
+                list.push(b);
+            }
+            browsers.extend(list.into_iter().map(|b| Choice {
+                value: b.slug().to_owned(),
+                label: b.name().to_owned(),
+                checked: m.browser == Some(b),
+                disabled: false,
+            }));
+            let same_name = clients.iter().filter(|o| o.machine == c.machine).count() > 1;
+            MachineRow {
+                id: c.id.clone(),
+                name: if same_name {
+                    format!("{} · {}", c.machine, c.user)
+                } else {
+                    c.machine.clone()
+                },
+                consent_source: m.consent.source,
+                consent_sink: m.consent.sink,
+                role: m.role.slug(),
+                browsers,
+                sink_line: if m.role.sinks() {
+                    sink_line(&m)
+                } else {
+                    String::new()
+                },
+            }
+        })
+        .collect()
+}
+
+/// The All / Kept / Not synced / Revoked filter (and New, when Home's link asked for it).
+fn show_choices(show: &str) -> Vec<Choice> {
+    let shows = [
+        ("all", "All"),
+        ("kept", "Kept"),
+        ("not", "Not synced"),
+        ("revoked", "Revoked"),
+    ];
+    let show = if show == "new" || shows.iter().any(|(v, _)| *v == show) {
+        show
+    } else {
+        "all"
+    };
+    let mut shows: Vec<Choice> = shows
+        .into_iter()
+        .map(|(v, l)| Choice {
+            value: v.to_owned(),
+            label: l.to_owned(),
+            checked: v == show,
+            disabled: false,
+        })
+        .collect();
+    if show == "new" {
+        shows.push(Choice {
+            value: "new".to_owned(),
+            label: "New".to_owned(),
+            checked: true,
+            disabled: false,
+        });
+    }
+    shows
+}
+
+/// Builds the page's view from the index and the paired clients.
+pub(crate) fn view(
+    idx: &Index,
+    hub_host: &str,
+    clients: &[crate::clients::Client],
+    q: &str,
+    show: &str,
+) -> CookiesView {
+    let hard = [hub_host];
+    let mut names: BTreeSet<&str> = idx.domains.keys().map(String::as_str).collect();
+    names.extend(idx.seen.keys().map(String::as_str));
+    names.extend(
+        idx.policy
+            .rules
+            .iter()
+            .map(|r| r.pattern.as_str())
+            .filter(|p| !p.starts_with('*')),
+    );
+    let sinks: Vec<String> = idx
+        .machines
+        .iter()
+        .filter(|(id, m)| m.role.sinks() && clients.iter().any(|c| c.id == **id))
+        .map(|(id, _)| machine_name(clients, id))
+        .collect();
+    let q = q.trim().to_ascii_lowercase();
+    let mut rows = Vec::new();
+    let (mut domains_kept, mut cookies_kept, mut revoked) = (0, 0, 0);
+    for d in names {
+        let status = idx.policy.domain_status(d, &hard);
+        let entry = idx.domains.get(d);
+        let seen = idx.seen.get(d);
+        match status {
+            Status::Kept => {
+                domains_kept += 1;
+                cookies_kept += entry.map_or(0, |e| e.cookies.len());
+            }
+            Status::Revoked => revoked += 1,
+            Status::NotSynced => {}
+        }
+        let new =
+            status == Status::NotSynced && seen.is_some_and(|s| !s.reviewed && !s.by.is_empty());
+        let shown = match show {
+            "kept" => status == Status::Kept,
+            "not" => status == Status::NotSynced,
+            "revoked" => status == Status::Revoked,
+            "new" => new,
+            _ => true,
+        };
+        let matches = q.is_empty()
+            || d.contains(&q)
+            || entry.is_some_and(|e| {
+                e.cookies
+                    .iter()
+                    .any(|c| c.key.name.to_ascii_lowercase().contains(&q))
+            });
+        if !shown || !matches {
+            continue;
+        }
+        let seen_count = seen.map_or(0, |s| s.by.values().copied().max().unwrap_or(0));
+        let source = match (entry, seen) {
+            (Some(e), _) => machine_name(clients, &e.source),
+            (None, Some(s)) => {
+                s.by.keys()
+                    .map(|id| machine_name(clients, id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+            _ => String::new(),
+        };
+        rows.push(DomainRow {
+            domain: d.to_owned(),
+            id: format!("cd-{}", entry_name(d)),
+            count: entry.map_or(usize::try_from(seen_count).unwrap_or(0), |e| {
+                e.cookies.len()
+            }),
+            source,
+            sinks: if status == Status::Kept {
+                sinks.join(", ")
+            } else {
+                String::new()
+            },
+            synced: ago(entry.map(|e| e.updated)),
+            status,
+            new,
+        });
+    }
+    let machines = machine_rows(idx, clients);
+    let shows = show_choices(show);
+    CookiesView {
+        domains_kept,
+        cookies_kept,
+        revoked,
+        machines,
+        blocklist: idx.policy.mode == Mode::Blocklist,
+        hub_host: hub_host.to_owned(),
+        rows,
+        q,
+        shows,
+    }
+}
+
+/// Home's tile line and To review's "new domains" lines.
+#[derive(Debug, Clone)]
+pub(crate) struct HomeFacts {
+    pub cookies: usize,
+    pub detail: String,
+    /// "3 new domains seen on laptop", one per machine.
+    pub new: Vec<String>,
+}
+
+/// What Home shows of cookie sync, when it is on.
+pub(crate) async fn home(s: &AppState) -> Option<HomeFacts> {
+    if !enabled(s) {
+        return None;
+    }
+    let hub = s.cookies.as_ref()?;
+    let w = s.writer.as_ref()?;
+    let idx = hub.read().await;
+    let clients = w.clients.list();
+    let v = view(&idx, hub.hub_host(), &clients, "", "all");
+    let mut per: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for r in v.rows.iter().filter(|r| r.new) {
+        if let Some(s) = idx.seen.get(&r.domain) {
+            for id in s.by.keys() {
+                *per.entry(machine_name(&clients, id)).or_default() += 1;
+            }
+        }
+    }
+    let new = per
+        .into_iter()
+        .map(|(m, n)| {
+            let what = if n == 1 { "domain" } else { "domains" };
+            format!("{n} new {what} seen on {m}")
+        })
+        .collect();
+    Some(HomeFacts {
+        cookies: v.cookies_kept,
+        detail: format!(
+            "{} {} kept, {} revoked",
+            v.domains_kept,
+            if v.domains_kept == 1 {
+                "domain"
+            } else {
+                "domains"
+            },
+            v.revoked
+        ),
+        new,
+    })
+}
+
+// ---------------------------------------------------------------- pages
+
+#[derive(Template)]
+#[template(path = "cookies_off.html")]
+struct OffPage {
+    page: Page,
+}
+
+#[derive(Template)]
+#[template(path = "cookies.html")]
+struct CookiesPage {
+    page: Page,
+    v: CookiesView,
+    show: String,
+}
+
+#[derive(Template)]
+#[template(path = "cookies_drawer.html")]
+struct DrawerPage {
+    page: Page,
+    d: Drawer,
+}
+
+/// One domain's drawer.
+#[derive(Debug)]
+pub(crate) struct Drawer {
+    pub id: String,
+    pub domain: String,
+    pub status: Status,
+    pub rows: Vec<CookieRow>,
+    /// "12 cookies seen on laptop" for a domain with nothing sealed.
+    pub seen_line: String,
+    pub locked: bool,
+    /// Single cookies the owner revoked here: (name, path).
+    pub revoked: Vec<(String, String)>,
+}
+
+/// One cookie's metadata row.
+#[derive(Debug)]
+pub(crate) struct CookieRow {
+    pub name: String,
+    pub path: String,
+    pub chips: Vec<String>,
+    pub expiry: String,
+    pub expired: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct CookiesQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    show: String,
+}
+
+/// `GET /cookies`.
+pub(crate) async fn page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CookiesQuery>,
+) -> Result<Response, AppError> {
+    let w = crate::edit::writer(&s)?;
+    let frame = s.frame().await?;
+    let mut page = s.page_frame(&headers, "/cookies", "Cookies", &frame);
+    let Some(hub) = s.cookies.as_ref().filter(|_| w.settings().cookies) else {
+        return Ok(Html(OffPage { page }.render()?).into_response());
+    };
+    let idx = hub.read().await;
+    let v = view(&idx, hub.hub_host(), &w.clients.list(), &q.q, &q.show);
+    let domains = v.domains_kept;
+    page.totals = format!(
+        "{domains} {} · {} {}",
+        if domains == 1 { "domain" } else { "domains" },
+        v.cookies_kept,
+        if v.cookies_kept == 1 {
+            "cookie"
+        } else {
+            "cookies"
+        }
+    );
+    let show = v
+        .shows
+        .iter()
+        .find(|c| c.checked)
+        .map_or_else(|| "all".to_owned(), |c| c.value.clone());
+    Ok(Html(CookiesPage { page, v, show }.render()?).into_response())
+}
+
+/// `GET /cookies/d/{domain}/drawer`: one domain's cookies, metadata only.
+pub(crate) async fn drawer(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(domain): Path<String>,
+) -> Result<Response, AppError> {
+    let w = crate::edit::writer(&s)?;
+    let hub = s
+        .cookies
+        .as_ref()
+        .filter(|_| w.settings().cookies)
+        .ok_or(AppError::NotFound)?;
+    let domain =
+        mixtape_core::cookies::normalize_domain(&domain).map_err(|_| AppError::NotFound)?;
+    let idx = hub.read().await;
+    let mut h = headers;
+    h.insert(crate::fragments::INTERNAL, HeaderValue::from_static("1"));
+    let frame = s.frame().await?;
+    let page = s.page_frame(&h, "/cookies", "Cookies", &frame);
+    let now = super::now();
+    let hard = [hub.hub_host()];
+    let entry = idx.domains.get(&domain);
+    let rows = entry.map_or_else(Vec::new, |e| {
+        e.cookies
+            .iter()
+            .map(|c| {
+                let mut chips = Vec::new();
+                if c.http_only {
+                    chips.push("HttpOnly".to_owned());
+                }
+                if c.secure {
+                    chips.push("Secure".to_owned());
+                }
+                if !c.same_site.label().is_empty() {
+                    chips.push(format!("SameSite={}", c.same_site.label()));
+                }
+                if c.bound_hint {
+                    chips.push("Bound".to_owned());
+                }
+                let (expiry, expired) = expiry(c, now);
+                CookieRow {
+                    name: c.key.name.clone(),
+                    path: c.key.path.clone(),
+                    chips,
+                    expiry,
+                    expired,
+                }
+            })
+            .collect()
+    });
+    let clients = w.clients.list();
+    let seen_line = match (entry, idx.seen.get(&domain)) {
+        (None, Some(seen)) if !seen.by.is_empty() => seen
+            .by
+            .iter()
+            .map(|(id, n)| {
+                let what = if *n == 1 { "cookie" } else { "cookies" };
+                format!("{n} {what} seen on {}", machine_name(&clients, id))
+            })
+            .collect::<Vec<_>>()
+            .join(" · "),
+        _ => String::new(),
+    };
+    let revoked = idx
+        .policy
+        .revoked
+        .iter()
+        .filter(|k| k.domain == domain)
+        .map(|k| (k.name.clone(), k.path.clone()))
+        .collect();
+    let d = Drawer {
+        revoked,
+        id: format!("cd-{}", entry_name(&domain)),
+        status: idx.policy.domain_status(&domain, &hard),
+        locked: mixtape_core::cookies::rule_matches(hub.hub_host(), &domain),
+        domain,
+        rows,
+        seen_line,
+    };
+    Ok(Html(DrawerPage { page, d }.render()?).into_response())
+}
+
+// ---------------------------------------------------------------- forms
+
+/// Where a cookie form goes after: back to `/cookies`, keeping a filter.
+fn next_of(next: &str) -> String {
+    let n = crate::auth::safe_next(next);
+    if n.starts_with("/cookies") || n.starts_with("/settings") {
+        n
+    } else {
+        "/cookies".to_owned()
+    }
+}
+
+fn done(headers: &HeaderMap, next: &str) -> Response {
+    if wants_json(headers) {
+        return axum::Json(Done::saved(next.to_owned())).into_response();
+    }
+    Redirect::to(next).into_response()
+}
+
+fn hub_of(s: &AppState) -> Result<&Arc<CookieHub>, AppError> {
+    s.cookies.as_ref().ok_or(AppError::NotFound)
+}
+
+fn need_on(w: &Writer) -> Result<(), AppError> {
+    if w.settings().cookies {
+        Ok(())
+    } else {
+        Err(AppError::Bad(
+            "Cookie sync is off. Turn it on in Settings first.".to_owned(),
+        ))
+    }
+}
+
+fn failed(headers: &HeaderMap, e: &store::StoreError) -> Response {
+    form_error(headers, AppError::Bad(e.message().to_owned()))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ToggleForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    on: String,
+    #[serde(default)]
+    grant: String,
+    #[serde(default)]
+    next: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DomainForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    next: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RevokeAllForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    grant: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModeForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    mode: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RoleForm {
+    #[serde(default)]
+    csrf: String,
+    /// The segmented key pressed, if one was.
+    #[serde(default)]
+    role: String,
+    /// The role shown when the browser picker changed instead.
+    #[serde(default)]
+    current: String,
+    #[serde(default)]
+    browser: String,
+}
+
+csrf_field!(ToggleForm, DomainForm, RevokeAllForm, ModeForm, RoleForm);
+
+/// `POST /settings/cookies`: `on=1` with a fresh tap's grant turns cookie sync on;
+/// `on=0` turns it off at once (vault emptied, machines told to remove what they
+/// injected), with no tap.
+pub(crate) async fn toggle(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<ToggleForm>>,
+) -> Result<Response, AppError> {
+    let hub = Arc::clone(hub_of(&s)?);
+    let next = if f.next.is_empty() {
+        "/settings#cookies".to_owned()
+    } else {
+        next_of(&f.next)
+    };
+    let turn_on = f.on == "1";
+    if turn_on {
+        let Some(session) = w.auth.session_key(&headers) else {
+            return Ok(forbidden("Sign in again to turn on cookie sync.\n"));
+        };
+        if !w.auth.use_grant(&f.grant, &session, CONFIRM_COOKIES_ON) {
+            return Ok(form_error(
+                &headers,
+                AppError::Bad("Confirm with your passkey to turn on cookie sync.".to_owned()),
+            ));
+        }
+    }
+    let mut settings = w.settings();
+    if settings.cookies == turn_on {
+        return Ok(done(&headers, &next));
+    }
+    settings.cookies = turn_on;
+    if turn_on {
+        if let Err(e) = w.save_settings(settings) {
+            return Ok(form_error(&headers, AppError::Bad(e)));
+        }
+        if let Err(e) = hub.run(store::on).await {
+            return Ok(failed(&headers, &e));
+        }
+        tracing::warn!("cookie sync turned on");
+    } else {
+        // Off first in the settings, so no machine is answered with cookies after this.
+        if let Err(e) = w.save_settings(settings) {
+            return Ok(form_error(&headers, AppError::Bad(e)));
+        }
+        if let Err(e) = hub.run(store::off).await {
+            return Ok(failed(&headers, &e));
+        }
+        tracing::warn!("cookie sync turned off; the vault was emptied");
+    }
+    Ok(done(&headers, &next))
+}
+
+fn cookie_of(f: &DomainForm) -> Option<(String, String)> {
+    (!f.name.is_empty()).then(|| {
+        let path = if f.path.is_empty() { "/" } else { &f.path };
+        (f.name.clone(), path.to_owned())
+    })
+}
+
+/// `POST /cookies/keep`.
+pub(crate) async fn keep(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<DomainForm>>,
+) -> Result<Response, AppError> {
+    let hub = Arc::clone(hub_of(&s)?);
+    if let Err(e) = need_on(&w) {
+        return Ok(form_error(&headers, e));
+    }
+    let cookie = cookie_of(&f);
+    let domain = f.domain.clone();
+    match hub
+        .run(move |idx, cx| store::keep(idx, cx, &domain, cookie))
+        .await
+    {
+        Ok(()) => Ok(done(&headers, &next_of(&f.next))),
+        Err(e) => Ok(failed(&headers, &e)),
+    }
+}
+
+/// `POST /cookies/revoke`.
+pub(crate) async fn revoke(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner { body: Form(f), .. }: Owner<Form<DomainForm>>,
+) -> Result<Response, AppError> {
+    let hub = Arc::clone(hub_of(&s)?);
+    let cookie = cookie_of(&f);
+    let domain = f.domain.clone();
+    match hub
+        .run(move |idx, cx| store::revoke(idx, cx, &domain, cookie))
+        .await
+    {
+        Ok(()) => Ok(done(&headers, &next_of(&f.next))),
+        Err(e) => Ok(failed(&headers, &e)),
+    }
+}
+
+/// `POST /cookies/revoke-all`, after a fresh tap.
+pub(crate) async fn revoke_all(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<RevokeAllForm>>,
+) -> Result<Response, AppError> {
+    let hub = Arc::clone(hub_of(&s)?);
+    let Some(session) = w.auth.session_key(&headers) else {
+        return Ok(forbidden("Sign in again to revoke every cookie.\n"));
+    };
+    if !w
+        .auth
+        .use_grant(&f.grant, &session, CONFIRM_COOKIES_REVOKE_ALL)
+    {
+        return Ok(form_error(
+            &headers,
+            AppError::Bad("Confirm with your passkey to revoke every cookie.".to_owned()),
+        ));
+    }
+    match hub.run(store::revoke_all).await {
+        Ok(n) => {
+            tracing::warn!("every synced cookie revoked ({n} domains)");
+            Ok(done(&headers, "/cookies"))
+        }
+        Err(e) => Ok(failed(&headers, &e)),
+    }
+}
+
+/// `POST /cookies/policy`: `mode=allowlist|blocklist`.
+pub(crate) async fn policy(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<ModeForm>>,
+) -> Result<Response, AppError> {
+    let hub = Arc::clone(hub_of(&s)?);
+    if let Err(e) = need_on(&w) {
+        return Ok(form_error(&headers, e));
+    }
+    let mode = match f.mode.as_str() {
+        "allowlist" => Mode::Allowlist,
+        "blocklist" => Mode::Blocklist,
+        _ => {
+            return Ok(form_error(
+                &headers,
+                AppError::Bad("Choose Allowlist or Blocklist.".to_owned()),
+            ));
+        }
+    };
+    match hub.run(move |idx, cx| store::set_mode(idx, cx, mode)).await {
+        Ok(()) => Ok(done(&headers, "/cookies#policy")),
+        Err(e) => Ok(failed(&headers, &e)),
+    }
+}
+
+/// `POST /cookies/machines/{id}/role`: `role=off|source|sink|both` (or `current` when
+/// only the browser changed) and `browser`.
+pub(crate) async fn role(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<RoleForm>>,
+) -> Result<Response, AppError> {
+    let hub = Arc::clone(hub_of(&s)?);
+    if let Err(e) = need_on(&w) {
+        return Ok(form_error(&headers, e));
+    }
+    if !w.clients.knows(&id) {
+        return Ok(form_error(&headers, AppError::NotFound));
+    }
+    let asked = if f.role.is_empty() {
+        &f.current
+    } else {
+        &f.role
+    };
+    let Some(role) = Role::from_slug(asked) else {
+        return Ok(form_error(
+            &headers,
+            AppError::Bad("Choose Off, Source, Sink or Both.".to_owned()),
+        ));
+    };
+    let browser = match f.browser.as_str() {
+        "" => None,
+        b => match Browser::from_slug(b) {
+            Some(b) => Some(b),
+            None => {
+                return Ok(form_error(
+                    &headers,
+                    AppError::Bad("That browser isn't one Mixtape reads.".to_owned()),
+                ));
+            }
+        },
+    };
+    match hub
+        .run(move |idx, cx| store::set_role(idx, cx, &id, role, browser))
+        .await
+    {
+        Ok(()) => Ok(done(&headers, "/cookies#machines")),
+        Err(e) => Ok(failed(&headers, &e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mixtape_core::cookies::{CookieKey, SameSite};
+
+    #[test]
+    fn expiry_reads_like_people_write_it() {
+        let mut m = CookieMeta {
+            key: CookieKey {
+                domain: "a.com".into(),
+                name: "n".into(),
+                path: "/".into(),
+            },
+            host_only: false,
+            secure: true,
+            http_only: false,
+            same_site: SameSite::Lax,
+            expires: None,
+            bound_hint: false,
+        };
+        assert_eq!(expiry(&m, 0), ("Session".to_owned(), false));
+        m.expires = Some(13 * 86_400 + 10);
+        assert_eq!(expiry(&m, 0).0, "in 13 days");
+        m.expires = Some(3 * 3600);
+        assert_eq!(expiry(&m, 0).0, "in 3 h");
+        m.expires = Some(5);
+        assert_eq!(expiry(&m, 10), ("Expired".to_owned(), true));
+    }
+}

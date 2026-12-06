@@ -1,0 +1,169 @@
+//! The CLI's cookie routes, with a CLI token (`admin_api::Cli`):
+//! - `GET /api/admin/cookies`: metadata only (domains, statuses, counts, machines' roles).
+//! - `POST /api/admin/cookies/revoke`: `{domain, name?, path?}`.
+//! - `POST /api/admin/cookies/off`: cookie sync off, the vault emptied.
+//!
+//! A CLI token can stop cookie sync and take things away, never start it or widen it:
+//! there is no keep, turn-on or revoke-all here. Those need the owner's passkey on the
+//! hub's page.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{CookieHub, pages, store};
+use crate::AppState;
+use crate::admin_api::Cli;
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+fn hub_of(s: &AppState) -> Result<Arc<CookieHub>, Box<Response>> {
+    s.cookies.clone().ok_or_else(|| {
+        Box::new(error(
+            StatusCode::NOT_FOUND,
+            "This hub has no cookie store.",
+        ))
+    })
+}
+
+fn store_error(e: &store::StoreError) -> Response {
+    match e {
+        store::StoreError::Bad(m) => error(StatusCode::BAD_REQUEST, m),
+        store::StoreError::Failed(m) => error(StatusCode::INTERNAL_SERVER_ERROR, m),
+    }
+}
+
+#[derive(Serialize)]
+struct DomainJson {
+    domain: String,
+    status: mixtape_core::cookies::Status,
+    cookies: usize,
+    names: Vec<String>,
+    source: String,
+    new: bool,
+}
+
+#[derive(Serialize)]
+struct MachineJson {
+    id: String,
+    name: String,
+    role: &'static str,
+    consent_source: bool,
+    consent_sink: bool,
+}
+
+/// `GET /api/admin/cookies`.
+pub(crate) async fn list(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
+    let hub = match hub_of(&s) {
+        Ok(h) => h,
+        Err(r) => return *r,
+    };
+    let idx = hub.read().await;
+    let v = pages::view(&idx, hub.hub_host(), &w.clients.list(), "", "all");
+    let domains: Vec<DomainJson> = v
+        .rows
+        .iter()
+        .map(|r| DomainJson {
+            domain: r.domain.clone(),
+            status: r.status,
+            cookies: r.count,
+            names: idx.domains.get(&r.domain).map_or_else(Vec::new, |e| {
+                e.cookies.iter().map(|c| c.key.name.clone()).collect()
+            }),
+            source: r.source.clone(),
+            new: r.new,
+        })
+        .collect();
+    let machines: Vec<MachineJson> = v
+        .machines
+        .iter()
+        .map(|m| MachineJson {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            role: m.role,
+            consent_source: m.consent_source,
+            consent_sink: m.consent_sink,
+        })
+        .collect();
+    Json(json!({
+        "enabled": w.settings().cookies,
+        "mode": idx.policy.mode,
+        "policy_version": idx.policy.version,
+        "domains_kept": v.domains_kept,
+        "cookies_kept": v.cookies_kept,
+        "revoked": v.revoked,
+        "hub_host": hub.hub_host(),
+        "machines": machines,
+        "domains": domains,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RevokeBody {
+    domain: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// `POST /api/admin/cookies/revoke`.
+pub(crate) async fn revoke(
+    State(s): State<AppState>,
+    _cli: Cli,
+    Json(b): Json<RevokeBody>,
+) -> Response {
+    let hub = match hub_of(&s) {
+        Ok(h) => h,
+        Err(r) => return *r,
+    };
+    let cookie = b.name.filter(|n| !n.is_empty()).map(|n| {
+        (
+            n,
+            b.path
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "/".to_owned()),
+        )
+    });
+    let domain = b.domain;
+    match hub
+        .run(move |idx, cx| store::revoke(idx, cx, &domain, cookie))
+        .await
+    {
+        Ok(()) => Json(json!({ "revoked": true })).into_response(),
+        Err(e) => store_error(&e),
+    }
+}
+
+/// `POST /api/admin/cookies/off`.
+pub(crate) async fn off(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
+    let hub = match hub_of(&s) {
+        Ok(h) => h,
+        Err(r) => return *r,
+    };
+    let mut settings = w.settings();
+    settings.cookies = false;
+    if let Err(e) = w.save_settings(settings) {
+        tracing::warn!("settings not saved: {e}");
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Settings couldn't be saved.",
+        );
+    }
+    match hub.run(store::off).await {
+        Ok(()) => {
+            tracing::warn!("cookie sync turned off from the CLI; the vault was emptied");
+            Json(json!({ "enabled": false })).into_response()
+        }
+        Err(e) => store_error(&e),
+    }
+}

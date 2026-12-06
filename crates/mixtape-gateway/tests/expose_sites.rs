@@ -25,6 +25,26 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         2,
         "new_passphrase",
     ),
+    // Cookie sync (decision 0110). Encrypting a sealed bundle into the vault.
+    ("crates/mixtape-keystore/src/vault.rs", 1, "put"),
+    // Sealing a domain's cookies: a value's bytes, and a bundle's plaintext.
+    ("crates/mixtape-web/src/cookies/seal.rs", 2, "value, plain"),
+    // A kept cookie's value written into a sink's answer.
+    (
+        "crates/mixtape-web/src/cookies/wire.rs",
+        1,
+        "OutCookie::serialize",
+    ),
+    // Decrypting a Chromium cookie's value read from its store.
+    (
+        "crates/mixtape-client/src/cookies/chromium.rs",
+        2,
+        "decrypt",
+    ),
+    // A cookie's value written into the hub's request (source push).
+    ("crates/mixtape-client/src/cookies/wire.rs", 1, "serialize"),
+    // A cookie's value handed to the browser over CDP (sink inject).
+    ("crates/mixtape-client/src/cookies/cdp.rs", 1, "set_cookie"),
 ];
 
 fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {

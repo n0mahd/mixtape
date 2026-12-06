@@ -11,6 +11,7 @@ mod auth;
 mod change;
 pub mod clients;
 mod compress;
+mod cookies;
 mod core_mcp;
 pub mod delegation;
 mod distribute;
@@ -120,6 +121,8 @@ pub struct AppState {
     updates: Arc<updates::Updates>,
     /// Bounds concurrent `/api/source/{key}/{commit}` pack streams.
     tree_packs: Arc<tokio::sync::Semaphore>,
+    /// Cookie sync's index and vault (decision 0110), when the hub can write.
+    cookies: Option<Arc<cookies::CookieHub>>,
 }
 
 impl AppState {
@@ -142,7 +145,14 @@ impl AppState {
                     Arc::new(gw)
                 })
         });
+        let cookies = writer.as_ref().and_then(|w| {
+            cookies::CookieHub::open(&w.state_dir, &w.origin)
+                .map_err(|e| tracing::warn!("cookie sync is off: {e}"))
+                .ok()
+                .map(Arc::new)
+        });
         Self {
+            cookies,
             gateway,
             updates,
             sources,
@@ -443,6 +453,7 @@ impl AppState {
             scope,
             scoped,
         );
+        page.with_cookies(cookies::pages::enabled(self));
         edit::decorate(&mut page, self, headers);
         page
     }
@@ -470,9 +481,33 @@ impl AppState {
             &Scope::Global,
             false,
         );
+        page.with_cookies(cookies::pages::enabled(self));
         edit::decorate(&mut page, self, headers);
         page
     }
+}
+
+/// Cookie sync's pages and forms, the machines' routes and the CLI's (decision 0110).
+fn cookie_routes() -> Router<AppState> {
+    Router::new()
+        .route("/cookies", get(cookies::pages::page))
+        .route("/cookies/d/{domain}/drawer", get(cookies::pages::drawer))
+        .route("/settings/cookies", post(cookies::pages::toggle))
+        .route("/cookies/keep", post(cookies::pages::keep))
+        .route("/cookies/revoke", post(cookies::pages::revoke))
+        .route("/cookies/revoke-all", post(cookies::pages::revoke_all))
+        .route("/cookies/policy", post(cookies::pages::policy))
+        .route("/cookies/machines/{id}/role", post(cookies::pages::role))
+        .route("/api/cookies/policy", get(cookies::api::policy))
+        .route(
+            "/api/cookies/sync",
+            post(cookies::api::sync).layer(axum::extract::DefaultBodyLimit::max(
+                mixtape_core::cookies::MAX_BODY,
+            )),
+        )
+        .route("/api/admin/cookies", get(cookies::admin::list))
+        .route("/api/admin/cookies/revoke", post(cookies::admin::revoke))
+        .route("/api/admin/cookies/off", post(cookies::admin::off))
 }
 
 /// The skills, instructions and import pages (decision 0027).
@@ -693,6 +728,7 @@ pub fn router(state: AppState, access: Access) -> Router {
         .route("/settings/tokens/{id}/remove", post(edit::remove_token))
         .merge(distribute_routes())
         .merge(admin_api::routes())
+        .merge(cookie_routes())
         .route(
             "/skills/{home}/{name}/edit",
             get(edit::edit_skill).post(edit::save_skill),
@@ -1162,6 +1198,24 @@ async fn overview(
             href: "/settings#updates".to_owned(),
             action: "Send",
         });
+    }
+    // Cookie sync's tile (no stripe: it isn't one of the five things Mixtape carries) and
+    // the domains sources saw that wait for a decision.
+    if let Some(c) = cookies::pages::home(&s).await {
+        v.tiles.push(views::Tile {
+            stripe: "",
+            label: "Cookies",
+            count: c.cookies,
+            detail: c.detail,
+            href: "/cookies",
+        });
+        for text in c.new {
+            v.notices.push(views::Notice {
+                text,
+                href: "/cookies?show=new".to_owned(),
+                action: "Review",
+            });
+        }
     }
     let held = s.updates.review_items().await;
     Ok(Html(

@@ -32,6 +32,9 @@ pub struct Settings {
     /// skills repo never is.
     #[serde(default)]
     pub push_after_save: bool,
+    /// Cookie sync (decision 0110). Turning it on takes a passkey tap; off, never.
+    #[serde(default)]
+    pub cookies: bool,
 }
 
 /// Everything writes need. Absent when the hub has no public address configured, in
@@ -471,6 +474,9 @@ pub(crate) async fn confirm_start(
     };
     let known = req.action == CONFIRM_ENROL
         || req.action == CONFIRM_CREATE_TOKEN
+        || (s.cookies.is_some()
+            && (req.action == crate::cookies::pages::CONFIRM_COOKIES_ON
+                || req.action == crate::cookies::pages::CONFIRM_COOKIES_REVOKE_ALL))
         || w.signer
             .keys()
             .iter()
@@ -819,6 +825,8 @@ struct SettingsPage {
     new_token: Option<NewToken>,
     token_error: String,
     push_after_save: bool,
+    /// Cookie sync's switch: None on a hub without a cookie store.
+    cookies: Option<bool>,
     /// "3 changes aren't on your machines yet", when some are waiting.
     waiting: Option<String>,
     /// Offer Send (one passkey tap over the update): sync is paused or off, or an update
@@ -1037,6 +1045,7 @@ async fn render_settings(
             new_token,
             token_error,
             push_after_save: settings.push_after_save,
+            cookies: s.cookies.is_some().then_some(settings.cookies),
             waiting,
             offers_send,
             needs_tap,
@@ -1130,6 +1139,7 @@ pub(crate) async fn settings_save(
 ) -> Result<Response, AppError> {
     if let Err(e) = w.save_settings(Settings {
         push_after_save: f.push_after_save.is_some(),
+        ..w.settings()
     }) {
         return Ok(crate::change::form_error(&headers, AppError::Bad(e)));
     }
@@ -2914,5 +2924,90 @@ mod tests {
             (&resumed["active"], &resumed["paused"]),
             (&serde_json::json!(true), &serde_json::json!(false))
         );
+    }
+
+    /// Cookie sync turns on only with a fresh tap for exactly that, and the tap is spent;
+    /// Revoke all needs its own.
+    #[tokio::test]
+    async fn cookie_sync_needs_its_own_fresh_tap() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(43, Kind::Es256, ORIGIN);
+        let owner = first_passkey(&hub, &mut laptop).await;
+        let on = |grant: &str| {
+            [
+                ("csrf", owner.csrf.clone()),
+                ("on", "1".to_owned()),
+                ("grant", grant.to_owned()),
+            ]
+        };
+        let post = |fields: [(&'static str, String); 3]| {
+            let hub = &hub;
+            let owner = &owner;
+            async move {
+                let f: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                form_as(hub, "/settings/cookies", &f, owner).await
+            }
+        };
+        let is_on = || {
+            fs::read(hub.state.join("settings.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v["cookies"] == true)
+        };
+
+        let (status, ..) = post(on("")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no tap, no cookie sync");
+        // A tap for another action doesn't turn it on.
+        let other = confirm(&hub, &owner, &mut laptop, "create_token")
+            .await
+            .unwrap();
+        let (status, ..) = post(on(&other)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let revoke = confirm(&hub, &owner, &mut laptop, "cookies_revoke_all")
+            .await
+            .unwrap();
+        let (status, ..) = post(on(&revoke)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!is_on());
+
+        let grant = confirm(&hub, &owner, &mut laptop, "cookies_on")
+            .await
+            .unwrap();
+        let (status, location, body) = post(on(&grant)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location, "/settings#cookies");
+        assert!(is_on());
+        let (_, _, page) = page_as(&hub, "/", &owner).await;
+        assert!(
+            page.contains("href=\"/cookies\""),
+            "Cookies in the nav once on"
+        );
+
+        // Off needs no tap; on again can't reuse the spent grant.
+        let off = [("csrf", owner.csrf.as_str()), ("on", "0")];
+        let (status, ..) = form_as(&hub, "/settings/cookies", &off, &owner).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(!is_on());
+        let (status, ..) = post(on(&grant)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a grant is used once");
+
+        // Revoke all: a cookies_on tap is refused, its own tap works.
+        let grant = confirm(&hub, &owner, &mut laptop, "cookies_on")
+            .await
+            .unwrap();
+        let _ = post(on(&grant)).await;
+        let wrong = confirm(&hub, &owner, &mut laptop, "cookies_on")
+            .await
+            .unwrap();
+        let fields = [("csrf", owner.csrf.as_str()), ("grant", wrong.as_str())];
+        let (status, ..) = form_as(&hub, "/cookies/revoke-all", &fields, &owner).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let right = confirm(&hub, &owner, &mut laptop, "cookies_revoke_all")
+            .await
+            .unwrap();
+        let fields = [("csrf", owner.csrf.as_str()), ("grant", right.as_str())];
+        let (status, location, body) = form_as(&hub, "/cookies/revoke-all", &fields, &owner).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location, "/cookies");
     }
 }

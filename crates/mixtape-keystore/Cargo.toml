@@ -27,5 +27,9 @@ tempfile.workspace = true
 name = "keystore"
 required-features = ["store"]
 
+[[test]]
+name = "vault"
+required-features = ["store"]
+
 [lints]
 workspace = true
