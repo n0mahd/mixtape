@@ -1,9 +1,10 @@
 //! `/cookies` and its forms, and Settings' Cookies switch. Pages show metadata only:
 //! domains, cookie names and flags, never a value.
 //!
-//! Turning cookie sync on and "Revoke all" each need a fresh passkey tap (grants
-//! [`CONFIRM_COOKIES_ON`] and [`CONFIRM_COOKIES_REVOKE_ALL`]); turning it off never does,
-//! so stopping is always one click.
+//! Turning cookie sync on, widening the policy to a blocklist (every site but those
+//! revoked) and "Revoke all" each need a fresh passkey tap (grants [`CONFIRM_COOKIES_ON`],
+//! [`CONFIRM_COOKIES_BLOCKLIST`] and [`CONFIRM_COOKIES_REVOKE_ALL`]); turning it off or
+//! narrowing back to an allowlist never does, so stopping is always one click.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -23,6 +24,8 @@ use crate::{AppError, AppState};
 
 /// The tap that turns cookie sync on.
 pub(crate) const CONFIRM_COOKIES_ON: &str = "cookies_on";
+/// The tap that widens the policy to a blocklist: every site syncs but those revoked.
+pub(crate) const CONFIRM_COOKIES_BLOCKLIST: &str = "cookies_blocklist";
 /// The tap that revokes every synced cookie.
 pub(crate) const CONFIRM_COOKIES_REVOKE_ALL: &str = "cookies_revoke_all";
 
@@ -607,6 +610,9 @@ pub(crate) struct ModeForm {
     csrf: String,
     #[serde(default)]
     mode: String,
+    /// A fresh tap's grant, needed to widen an allowlist to a blocklist.
+    #[serde(default)]
+    grant: String,
 }
 
 #[derive(Deserialize)]
@@ -757,7 +763,8 @@ pub(crate) async fn revoke_all(
     }
 }
 
-/// `POST /cookies/policy`: `mode=allowlist|blocklist`.
+/// `POST /cookies/policy`: `mode=allowlist|blocklist`. Narrowing to an allowlist is
+/// instant; widening an allowlist to a blocklist takes a fresh tap's grant.
 pub(crate) async fn policy(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -779,6 +786,20 @@ pub(crate) async fn policy(
             ));
         }
     };
+    if mode == Mode::Blocklist && hub.read().await.policy.mode != Mode::Blocklist {
+        let Some(session) = w.auth.session_key(&headers) else {
+            return Ok(forbidden("Sign in again to sync every site.\n"));
+        };
+        if !w
+            .auth
+            .use_grant(&f.grant, &session, CONFIRM_COOKIES_BLOCKLIST)
+        {
+            return Ok(forbidden(
+                "Confirm with your passkey to sync every site (Blocklist).\n",
+            ));
+        }
+        tracing::warn!("cookie policy widened to a blocklist");
+    }
     match hub.run(move |idx, cx| store::set_mode(idx, cx, mode)).await {
         Ok(()) => Ok(done(&headers, "/cookies#policy")),
         Err(e) => Ok(failed(&headers, &e)),

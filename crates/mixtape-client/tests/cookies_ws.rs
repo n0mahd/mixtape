@@ -414,3 +414,92 @@ fn a_websocket_anywhere_but_this_ports_loopback_is_refused() {
     drop(l);
     assert!(matches!(cdp::version(port), Err(CdpError::Unreachable(_))));
 }
+
+/// A stand-in browser that answers `/json/version` and the upgrade, then never answers a
+/// call: `flood` sends it unrelated events without end, else it drips a frame one byte
+/// at a time, each just inside the client's read timeout.
+fn stalling_browser(flood: bool) -> (u16, Arc<Mutex<usize>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let sent = Arc::new(Mutex::new(0usize));
+    let count = Arc::clone(&sent);
+    std::thread::spawn(move || {
+        let mut kept_open = Vec::new();
+        for conn in l.incoming() {
+            let Ok(mut s) = conn else { return };
+            let (path, headers) = read_head(&mut s);
+            if path == "/json/version" {
+                let body = json!({ "Browser": "Chrome/131.0",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/abc-123") })
+                .to_string();
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                kept_open.push(s);
+                continue;
+            }
+            upgrade(&mut s, &headers, false);
+            let _ = read_frame(&mut s);
+            let count = Arc::clone(&count);
+            std::thread::spawn(move || {
+                if flood {
+                    let event = br#"{"method":"Target.targetInfoChanged","params":{}}"#;
+                    let mut f = vec![0x81, u8::try_from(event.len()).unwrap()];
+                    f.extend_from_slice(event);
+                    while s.write_all(&f).is_ok() {
+                        *count.lock().unwrap() += 1;
+                    }
+                } else {
+                    // A frame's header, then its payload a byte every 4 s: each read
+                    // waits under the 5 s timeout, so only an overall deadline ends it.
+                    let _ = s.write_all(&[0x81, 100]);
+                    for _ in 0..100 {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        if s.write_all(b" ").is_err() {
+                            return;
+                        }
+                        *count.lock().unwrap() += 1;
+                    }
+                }
+            });
+        }
+    });
+    (port, sent)
+}
+
+#[test]
+fn a_flood_of_unrelated_events_ends_a_call_promptly() {
+    let (port, sent) = stalling_browser(true);
+    let mut cdp = Cdp::connect(port).unwrap();
+    let started = std::time::Instant::now();
+    let err = cdp
+        .set_cookies(&[&incoming("example.com", "a", true, "flood-value-not-real")])
+        .unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&err, CdpError::Protocol(m) if m.contains("256")),
+        "{err:?}"
+    );
+    assert!(*sent.lock().unwrap() > cdp::MAX_SKIPPED);
+}
+
+#[test]
+fn a_dripping_answer_is_given_up_at_the_deadline() {
+    let (port, _) = stalling_browser(false);
+    let mut cdp = Cdp::connect(port).unwrap();
+    let started = std::time::Instant::now();
+    let err = cdp
+        .set_cookies(&[&incoming("example.com", "a", true, "drip-value-not-real")])
+        .unwrap_err();
+    let took = started.elapsed().as_secs_f64();
+    let deadline = mixtape_client::cookies::ws::DEADLINE.as_secs_f64();
+    assert!(matches!(err, CdpError::Unreachable(_)), "{err:?}");
+    assert!(took >= deadline - 1.0 && took < deadline + 3.0, "{took}");
+}

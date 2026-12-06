@@ -27,10 +27,13 @@
 
   <section class="section" id="policy" aria-labelledby="cookie-policy">
     <div class="section-head"><h2 id="cookie-policy">Policy</h2></div>
-    {% if page.signed_in %}<form class="setting-row" method="post" action="/cookies/policy" data-optimistic data-refresh="policy cookie-domains">
-      <input type="hidden" name="csrf" value="{{ page.csrf }}">{% else %}<div class="setting-row">{% endif %}
+    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/cookies/policy" data-optimistic data-refresh="policy cookie-domains">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">{% else %}<form class="setting-row" method="post" action="/cookies/policy" data-confirm="cookies_blocklist">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="mode" value="blocklist">
+      <input type="hidden" name="grant" value="">{% endif %}
       <span class="row-main"><span class="row-name">Sites that sync<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Allowlist and Blocklist" aria-expanded="false" aria-controls="info-cookie-mode">i</button><span class="info-pop" role="tooltip" id="info-cookie-mode">Allowlist: only the sites you keep sync, so nothing does until you keep one. Blocklist: every site syncs except those you revoke.</span></span></span></span>
-      <span class="segmented two" role="group" aria-label="Which sites sync"><button type="submit" name="mode" value="allowlist" aria-pressed="{{ !v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Allowlist</button><button type="submit" name="mode" value="blocklist" aria-pressed="{{ v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Blocklist</button></span>
+      {% if page.signed_in && !v.blocklist %}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="button" aria-pressed="true">Allowlist</button><button type="submit" aria-pressed="false" title="Syncs every site: confirm with your passkey">Blocklist</button></span>{% else %}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="submit" name="mode" value="allowlist" aria-pressed="{{ !v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Allowlist</button><button type="submit" name="mode" value="blocklist" aria-pressed="{{ v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Blocklist</button></span>{% endif %}
       {% if page.signed_in %}<p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>{% else %}</div>{% endif %}
     {% if !v.hub_host.is_empty() %}

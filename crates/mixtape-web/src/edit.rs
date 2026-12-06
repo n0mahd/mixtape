@@ -211,6 +211,22 @@ impl Writer {
         (cookie, csrf)
     }
 
+    /// A fresh tap's grant for `action`, for the session `cookie` (as [`Self::test_session`]
+    /// gave it), as `/auth/confirm/finish` would answer it. Only with the `testing`
+    /// feature, which the hub binary never enables.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_grant(&self, cookie: &str, action: &str) -> String {
+        let mut h = HeaderMap::new();
+        if let Ok(v) = cookie.parse() {
+            h.insert(axum::http::header::COOKIE, v);
+        }
+        self.auth
+            .session_key(&h)
+            .map_or_else(String::new, |s| self.auth.grant(&s, action))
+    }
+
     /// The live session's id: its CSRF secret, which ceremonies and built updates are
     /// bound to.
     pub(crate) fn session_id(&self, headers: &HeaderMap) -> Option<String> {
@@ -476,6 +492,7 @@ pub(crate) async fn confirm_start(
         || req.action == CONFIRM_CREATE_TOKEN
         || (s.cookies.is_some()
             && (req.action == crate::cookies::pages::CONFIRM_COOKIES_ON
+                || req.action == crate::cookies::pages::CONFIRM_COOKIES_BLOCKLIST
                 || req.action == crate::cookies::pages::CONFIRM_COOKIES_REVOKE_ALL))
         || w.signer
             .keys()
@@ -3012,5 +3029,29 @@ mod tests {
         let (status, location, body) = form_as(&hub, "/cookies/revoke-all", &fields, &owner).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
         assert_eq!(location, "/cookies");
+
+        // Widening to a blocklist: another action's tap is refused, its own tap works.
+        let blocklist = |grant: &str| {
+            [
+                ("csrf", owner.csrf.clone()),
+                ("mode", "blocklist".to_owned()),
+                ("grant", grant.to_owned()),
+            ]
+        };
+        let wrong = confirm(&hub, &owner, &mut laptop, "cookies_on")
+            .await
+            .unwrap();
+        let f = blocklist(&wrong);
+        let f: Vec<(&str, &str)> = f.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (status, ..) = form_as(&hub, "/cookies/policy", &f, &owner).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let right = confirm(&hub, &owner, &mut laptop, "cookies_blocklist")
+            .await
+            .unwrap();
+        let f = blocklist(&right);
+        let f: Vec<(&str, &str)> = f.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (status, location, body) = form_as(&hub, "/cookies/policy", &f, &owner).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location, "/cookies#policy");
     }
 }

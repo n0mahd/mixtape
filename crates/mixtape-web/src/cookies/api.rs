@@ -102,7 +102,7 @@ pub(crate) async fn sync(State(s): State<AppState>, headers: HeaderMap, body: By
                 (super::store::Pushed::default(), false)
             };
             let policy = hub2.policy_answer(idx, &id, enabled);
-            let answer = super::store::answer(idx, cx, &id, &req, policy, pushed)?;
+            let answer = super::store::answer(idx, cx, &id, &req, policy, pushed);
             Ok((answer.to_json(), persist))
         })
         .await;

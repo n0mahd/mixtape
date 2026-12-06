@@ -2,12 +2,13 @@
 //! `DevTools` endpoint on the loopback address: the opening handshake (its
 //! `Sec-WebSocket-Accept` checked), masked text frames out, and frames in with
 //! continuation frames joined, pings answered and close honoured. A frame or message over
-//! [`MAX_MESSAGE`] is refused. Buffers that may hold a cookie's value are zeroed when
-//! dropped.
+//! [`MAX_MESSAGE`] is refused. The handshake, and each call given a deadline
+//! ([`Ws::set_deadline`]), ends by [`DEADLINE`] however slowly the server drips bytes.
+//! Buffers that may hold a cookie's value are zeroed when dropped.
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use sha1::{Digest as _, Sha1};
@@ -17,6 +18,8 @@ use zeroize::Zeroizing;
 pub const MAX_MESSAGE: usize = 16 << 20;
 /// How long a read or write may wait.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the handshake, or one `DevTools` call, may take in all.
+pub const DEADLINE: Duration = Duration::from_secs(10);
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE: usize = 16 * 1024;
 
@@ -65,6 +68,7 @@ fn bad(why: &'static str) -> io::Error {
 pub struct Ws {
     stream: TcpStream,
     closed: bool,
+    deadline: Option<Instant>,
 }
 
 impl Ws {
@@ -74,7 +78,14 @@ impl Ws {
     /// # Errors
     /// The connection or handshake failed, or the server's accept key is wrong.
     pub fn connect(addr: SocketAddr, host: &str, path: &str) -> io::Result<Self> {
-        let mut stream = TcpStream::connect_timeout(&addr, TIMEOUT)?;
+        Self::handshake(TcpStream::connect_timeout(&addr, TIMEOUT)?, host, path)
+    }
+
+    /// Asks for `path` as a WebSocket on a connection already made (and checked).
+    ///
+    /// # Errors
+    /// The handshake failed, or the server's accept key is wrong.
+    pub fn handshake(mut stream: TcpStream, host: &str, path: &str) -> io::Result<Self> {
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         stream.set_nodelay(true)?;
@@ -84,6 +95,12 @@ impl Ws {
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
         stream.write_all(request.as_bytes())?;
+        // Closed until the handshake is done, so dropping it early sends no close frame.
+        let mut ws = Self {
+            stream,
+            closed: true,
+            deadline: Some(Instant::now() + DEADLINE),
+        };
         // Byte by byte up to the blank line, so no frame bytes are read with it.
         let mut head = Vec::with_capacity(512);
         let mut byte = [0u8; 1];
@@ -91,8 +108,11 @@ impl Ws {
             if head.len() >= MAX_HANDSHAKE {
                 return Err(bad("the handshake answer is too long"));
             }
-            if stream.read(&mut byte)? == 0 {
-                return Err(bad("the server closed during the handshake"));
+            match ws.fill(&mut byte) {
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(bad("the server closed during the handshake"));
+                }
+                r => r?,
             }
             head.push(byte[0]);
         }
@@ -111,10 +131,43 @@ impl Ws {
         if !accepted {
             return Err(bad("the server's Sec-WebSocket-Accept is wrong"));
         }
-        Ok(Self {
-            stream,
-            closed: false,
-        })
+        ws.closed = false;
+        ws.deadline = None;
+        Ok(ws)
+    }
+
+    /// Bounds every read from now on: none may end after `deadline`, however slowly the
+    /// server drips its bytes. None lifts it.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// Fills `buf`, each read waiting at most [`TIMEOUT`] and never past the deadline.
+    fn fill(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let mut at = 0;
+        while at < buf.len() {
+            let wait = match self.deadline {
+                Some(d) => {
+                    let left = d.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the browser took too long to answer",
+                        ));
+                    }
+                    left.min(TIMEOUT)
+                }
+                None => TIMEOUT,
+            };
+            self.stream.set_read_timeout(Some(wait))?;
+            match self.stream.read(&mut buf[at..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => at += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn mask() -> [u8; 4] {
@@ -145,7 +198,7 @@ impl Ws {
     /// One frame: (FIN, opcode, payload).
     fn read_frame(&mut self) -> io::Result<(bool, u8, Zeroizing<Vec<u8>>)> {
         let mut h = [0u8; 2];
-        self.stream.read_exact(&mut h)?;
+        self.fill(&mut h)?;
         let fin = h[0] & 0x80 != 0;
         if h[0] & 0x70 != 0 {
             return Err(bad("a frame sets reserved bits"));
@@ -155,12 +208,12 @@ impl Ws {
         let len = match h[1] & 0x7f {
             126 => {
                 let mut b = [0u8; 2];
-                self.stream.read_exact(&mut b)?;
+                self.fill(&mut b)?;
                 u64::from(u16::from_be_bytes(b))
             }
             127 => {
                 let mut b = [0u8; 8];
-                self.stream.read_exact(&mut b)?;
+                self.fill(&mut b)?;
                 u64::from_be_bytes(b)
             }
             n => u64::from(n),
@@ -170,11 +223,11 @@ impl Ws {
         }
         let mut mask = [0u8; 4];
         if masked {
-            self.stream.read_exact(&mut mask)?;
+            self.fill(&mut mask)?;
         }
         let len = usize::try_from(len).map_err(|_| bad("a frame is too big"))?;
         let mut payload = Zeroizing::new(vec![0u8; len]);
-        self.stream.read_exact(&mut payload)?;
+        self.fill(&mut payload)?;
         if masked {
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i % 4];

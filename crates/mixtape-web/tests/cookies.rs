@@ -38,6 +38,8 @@ struct Hub {
     laptop: (String, String),
     agent: (String, String),
     cli: String,
+    /// Fresh taps' grants for this session: (`cookies_blocklist`, `cookies_on`).
+    grants: (String, String),
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -76,6 +78,10 @@ fn hub(cookies_on: bool) -> Hub {
     };
     let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
     let (cookie, csrf) = writer.test_session();
+    let grants = (
+        writer.test_grant(&cookie, "cookies_blocklist"),
+        writer.test_grant(&cookie, "cookies_on"),
+    );
     let laptop = writer.clients.pair("laptop", "me", None).unwrap();
     let agent = writer.clients.pair("agent-box", "me", None).unwrap();
     let (_, cli) = writer.tokens.create("workstation").unwrap();
@@ -92,6 +98,7 @@ fn hub(cookies_on: bool) -> Hub {
         laptop: (laptop.id, laptop.token),
         agent: (agent.id, agent.token),
         cli,
+        grants,
     }
 }
 
@@ -540,8 +547,77 @@ async fn the_sync_answer_is_never_compressed_and_the_policy_is_cached_by_version
     assert_eq!(p["policy"]["rules"][0]["pattern"], "github.com");
     let v = p["policy"]["version"].as_u64().unwrap();
     assert_eq!(send(&hub, ask(Some(v))).await.0, StatusCode::NOT_MODIFIED);
-    owner_post(&hub, "/cookies/policy", &[("mode", "blocklist")]).await;
+    let (status, _) = owner_post(
+        &hub,
+        "/cookies/policy",
+        &[("mode", "blocklist"), ("grant", &hub.grants.0)],
+    )
+    .await;
+    assert!(status.is_redirection());
     assert_eq!(send(&hub, ask(Some(v))).await.0, StatusCode::OK);
+}
+
+/// Widening the policy to a blocklist (every site in the browser) takes a fresh tap's
+/// grant for exactly that, once; narrowing back to an allowlist takes none.
+#[tokio::test]
+async fn widening_to_a_blocklist_needs_a_tap_and_narrowing_doesnt() {
+    let hub = hub(true);
+    let mode = |hub: &Hub| {
+        let idx: Value = serde_json::from_slice(
+            &fs::read(hub.state.join("cookies/index.json")).unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        idx["policy"]["mode"]
+            .as_str()
+            .unwrap_or("allowlist")
+            .to_owned()
+    };
+    let (status, body) = owner_post(&hub, "/cookies/policy", &[("mode", "blocklist")]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no grant: {body}");
+    let (status, _) = owner_post(
+        &hub,
+        "/cookies/policy",
+        &[("mode", "blocklist"), ("grant", "made-up")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a made-up grant");
+    let (status, _) = owner_post(
+        &hub,
+        "/cookies/policy",
+        &[("mode", "blocklist"), ("grant", &hub.grants.1)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "another action's grant");
+    assert_eq!(mode(&hub), "allowlist");
+
+    let (status, body) = owner_post(
+        &hub,
+        "/cookies/policy",
+        &[("mode", "blocklist"), ("grant", &hub.grants.0)],
+    )
+    .await;
+    assert!(status.is_redirection(), "{status} {body}");
+    assert_eq!(mode(&hub), "blocklist");
+
+    // Narrowing needs no tap; widening again can't reuse the spent grant.
+    let (status, _) = owner_post(&hub, "/cookies/policy", &[("mode", "allowlist")]).await;
+    assert!(status.is_redirection());
+    assert_eq!(mode(&hub), "allowlist");
+    let (status, _) = owner_post(
+        &hub,
+        "/cookies/policy",
+        &[("mode", "blocklist"), ("grant", &hub.grants.0)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a grant is used once");
+    assert_eq!(mode(&hub), "allowlist");
+
+    // The page asks for the tap on Blocklist only.
+    let (_, page) = page(&hub, "/cookies").await;
+    assert!(
+        page.contains("data-confirm=\"cookies_blocklist\""),
+        "{page}"
+    );
 }
 
 #[tokio::test]

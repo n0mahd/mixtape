@@ -338,3 +338,59 @@ fn firefox_cookies_are_read_with_their_attributes() {
         "0 without Secure or a raw value is no attribute"
     );
 }
+
+/// A SQLite varint.
+fn varint(mut v: u64) -> Vec<u8> {
+    let mut groups = vec![u8::try_from(v & 0x7f).unwrap()];
+    v >>= 7;
+    while v > 0 {
+        groups.push(0x80 | u8::try_from(v & 0x7f).unwrap());
+        v >>= 7;
+    }
+    groups.reverse();
+    groups
+}
+
+/// A one-page (1024-byte) database whose `sqlite_schema` leaf holds one cell claiming
+/// ~250 MiB: its first 103 bytes on the page, the rest said to start on page `next`.
+fn claims_a_huge_cell(next: u32) -> Vec<u8> {
+    let total: u64 = 103 + 1020 * 257_000;
+    assert!(total > 249 << 20);
+    let mut main = vec![0u8; 1024];
+    main[..16].copy_from_slice(b"SQLite format 3\0");
+    main[16..18].copy_from_slice(&1024u16.to_be_bytes());
+    main[18] = 1;
+    main[19] = 1;
+    main[21] = 64;
+    main[22] = 32;
+    main[23] = 32;
+    for at in [24, 28, 56, 92] {
+        main[at..at + 4].copy_from_slice(&1u32.to_be_bytes());
+    }
+    let at: u16 = 120;
+    main[100] = 0x0D;
+    main[103..105].copy_from_slice(&1u16.to_be_bytes());
+    main[105..107].copy_from_slice(&at.to_be_bytes());
+    main[108..110].copy_from_slice(&at.to_be_bytes());
+    let mut cell = varint(total);
+    cell.extend(varint(1));
+    cell.extend(std::iter::repeat_n(0u8, 103));
+    cell.extend_from_slice(&next.to_be_bytes());
+    let at = usize::from(at);
+    main[at..at + cell.len()].copy_from_slice(&cell);
+    main
+}
+
+#[test]
+fn a_tiny_database_claiming_a_huge_cell_is_refused_without_reserving_it() {
+    let db = Db::from_bytes(claims_a_huge_cell(2).into(), Vec::new().into()).unwrap();
+    assert_eq!(
+        db.table("moz_cookies"),
+        Err(SqlError::Corrupt("an overflow page is missing"))
+    );
+    let db = Db::from_bytes(claims_a_huge_cell(1).into(), Vec::new().into()).unwrap();
+    assert_eq!(
+        db.table("moz_cookies"),
+        Err(SqlError::Corrupt("an overflow chain breaks or loops"))
+    );
+}

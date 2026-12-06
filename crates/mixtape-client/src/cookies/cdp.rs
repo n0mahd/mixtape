@@ -4,10 +4,15 @@
 //! nothing else. Cookies are set with `Storage.setCookies` on the browser target, and
 //! removed with `Network.deleteCookies` in a page's session (falling back to setting them
 //! expired).
+//!
+//! Any local user can listen on a free loopback port, so every connection is checked to
+//! reach a socket this user owns ([`super::owner`]) before anything is sent on it; and a
+//! call gives up after [`ws::DEADLINE`] or [`MAX_SKIPPED`] unrelated messages, so a
+//! listener that floods or drips can't hold the sync up.
 
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mixtape_core::cookies::{CookieKey, CookieMeta, SameSite};
 use mixtape_keystore::Secret;
@@ -17,15 +22,16 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::wire::InCookie;
-use super::ws::Ws;
+use super::ws::{self, Ws};
 
 /// How long `/json/version` may take.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HTTP: u64 = 64 * 1024;
 /// Cookies per `Storage.setCookies` call.
 const BATCH: usize = 200;
-/// How many messages a call reads past (events) before giving up on its answer.
-const MAX_SKIPPED: usize = 10_000;
+/// How many messages a call reads past (events) before giving up on its answer. Nothing
+/// here enables a `DevTools` domain, so a browser sends few.
+pub const MAX_SKIPPED: usize = 256;
 
 /// Why the browser couldn't be reached or refused a call. Never carries a value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +65,38 @@ pub struct Version {
 
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
+
+/// A connection to `127.0.0.1:<port>`, once it is known to reach a socket this user owns.
+///
+/// # Errors
+/// Nothing answers, or another user (or no one this can tell) listens there.
+fn connect_checked(port: u16, timeout: Duration) -> Result<TcpStream, CdpError> {
+    let stream = TcpStream::connect_timeout(&loopback(port), timeout)
+        .map_err(|e| CdpError::Unreachable(e.kind().to_string()))?;
+    let client = stream
+        .local_addr()
+        .map_err(|e| CdpError::Unreachable(e.kind().to_string()))?
+        .port();
+    super::owner::check(port, client).map_err(CdpError::Refused)?;
+    Ok(stream)
+}
+
+/// A stream whose every read waits at most until a deadline, however slowly it drips.
+struct ByDeadline<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl std::io::Read for ByDeadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left.min(HTTP_TIMEOUT)))?;
+        self.stream.read(buf)
+    }
 }
 
 /// Joins a chunked body's chunks.
@@ -140,8 +178,7 @@ fn read_answer(stream: &mut impl std::io::Read) -> Result<(String, Vec<u8>), Cdp
 /// # Errors
 /// Nothing answers, or the answer isn't a browser's on this port.
 pub fn version(port: u16) -> Result<Version, CdpError> {
-    let mut stream = TcpStream::connect_timeout(&loopback(port), HTTP_TIMEOUT)
-        .map_err(|e| CdpError::Unreachable(e.kind().to_string()))?;
+    let mut stream = connect_checked(port, HTTP_TIMEOUT)?;
     let io = |e: std::io::Error| CdpError::Unreachable(e.kind().to_string());
     stream.set_read_timeout(Some(HTTP_TIMEOUT)).map_err(io)?;
     stream.set_write_timeout(Some(HTTP_TIMEOUT)).map_err(io)?;
@@ -150,7 +187,10 @@ pub fn version(port: u16) -> Result<Version, CdpError> {
         "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     )
     .map_err(io)?;
-    let (head, body) = read_answer(&mut stream)?;
+    let (head, body) = read_answer(&mut ByDeadline {
+        stream: &mut stream,
+        deadline: Instant::now() + ws::DEADLINE,
+    })?;
     if head.split_whitespace().nth(1) != Some("200") {
         return Err(CdpError::Refused("/json/version didn't answer 200".into()));
     }
@@ -259,7 +299,8 @@ impl Cdp {
     /// Nothing answers, or the endpoint isn't this port's browser.
     pub fn connect(port: u16) -> Result<Self, CdpError> {
         let v = version(port)?;
-        let ws = Ws::connect(loopback(port), &format!("127.0.0.1:{port}"), &v.path)
+        let stream = connect_checked(port, ws::TIMEOUT)?;
+        let ws = Ws::handshake(stream, &format!("127.0.0.1:{port}"), &v.path)
             .map_err(|e| CdpError::Unreachable(e.to_string()))?;
         Ok(Self {
             ws,
@@ -268,11 +309,19 @@ impl Cdp {
         })
     }
 
-    /// Sends one call's bytes and reads past events to its answer's `result`.
+    /// Sends one call's bytes and reads past events to its answer's `result`, within
+    /// [`ws::DEADLINE`] and [`MAX_SKIPPED`] other messages.
     fn round_trip(&mut self, id: u64, message: &[u8]) -> Result<Value, CdpError> {
+        self.ws.set_deadline(Some(Instant::now() + ws::DEADLINE));
+        let answer = self.answer(id, message);
+        self.ws.set_deadline(None);
+        answer
+    }
+
+    fn answer(&mut self, id: u64, message: &[u8]) -> Result<Value, CdpError> {
         let io = |e: std::io::Error| CdpError::Unreachable(e.to_string());
         self.ws.send_text(message).map_err(io)?;
-        for _ in 0..MAX_SKIPPED {
+        for _ in 0..=MAX_SKIPPED {
             let raw = self.ws.recv().map_err(io)?;
             let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
                 continue;
@@ -292,7 +341,9 @@ impl Cdp {
             }
             return Ok(v.get("result").cloned().unwrap_or(Value::Null));
         }
-        Err(CdpError::Protocol("no answer".into()))
+        Err(CdpError::Protocol(format!(
+            "no answer among {MAX_SKIPPED} other messages"
+        )))
     }
 
     fn call<P: Serialize>(

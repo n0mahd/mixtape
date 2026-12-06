@@ -13,7 +13,8 @@
 //!
 //! - `sqlite`: a read-only SQLite + WAL reader. `discover`: browsers and profiles.
 //! - `firefox`, `chromium` (+ `keyring`): reading each family's store.
-//! - `wire`: the sync JSON. `ws` + `cdp`: `DevTools` over a WebSocket on 127.0.0.1.
+//! - `wire`: the sync JSON. `ws` + `cdp`: `DevTools` over a WebSocket on 127.0.0.1;
+//!   `owner`: that the port's listener is this user's before anything is sent to it.
 //! - `sink_state`: what a sink injected. `doctor`, `cli`: `mixtaped cookies …`.
 //!
 //! [`tick`] is one sync: `mixtaped daemon` runs one every [`TICK`] on its own thread
@@ -27,6 +28,7 @@ pub mod discover;
 pub mod doctor;
 pub mod firefox;
 pub mod keyring;
+pub mod owner;
 pub mod sink_state;
 pub mod sqlite;
 pub mod wire;
@@ -201,11 +203,36 @@ struct Prepared {
     domains: usize,
 }
 
-fn hard_lists(p: &PolicyAnswer) -> (Vec<&str>, Vec<&str>) {
-    (
-        p.hard_block_hosts.iter().map(String::as_str).collect(),
-        p.hard_block_names.iter().map(String::as_str).collect(),
-    )
+/// The hub's own session cookie: never captured or injected, whatever the hub says.
+pub const HUB_COOKIE: &str = "__Host-mixtape";
+
+/// The hub's host, from its origin (`https://hub.example.ts.net:7443`).
+fn hub_host(hub: &str) -> Option<String> {
+    let url = reqwest::Url::parse(hub).ok()?;
+    let host = url
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// The hard blocks: the hub's, and always this machine's own idea of them (the hub's host
+/// and session cookie), so a hub that leaves its own out still never gets them.
+fn hard_lists(p: &PolicyAnswer, hub: &str) -> (Vec<String>, Vec<String>) {
+    let mut hosts = p.hard_block_hosts.clone();
+    hosts.extend(hub_host(hub));
+    let mut names = p.hard_block_names.clone();
+    names.push(HUB_COOKIE.to_owned());
+    hosts.sort();
+    hosts.dedup();
+    names.sort();
+    names.dedup();
+    (hosts, names)
+}
+
+fn strs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
 }
 
 fn hard_blocked_host(domain: &str, hosts: &[&str]) -> bool {
@@ -218,6 +245,7 @@ fn hard_blocked_host(domain: &str, hosts: &[&str]) -> bool {
 /// changed since the last push (the stores and the policy both stood still).
 fn prepare(
     home: &std::path::Path,
+    hub: &str,
     local: &CookiesConfig,
     engine: &mut Engine,
     policy: &PolicyAnswer,
@@ -243,7 +271,8 @@ fn prepare(
                 .or_insert(c);
         }
     }
-    let (hosts, names) = hard_lists(policy);
+    let (hosts, names) = hard_lists(policy, hub);
+    let (hosts, names) = (strs(&hosts), strs(&names));
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();
     let mut kept: BTreeMap<String, Vec<Cookie>> = BTreeMap::new();
     for (_, c) in all {
@@ -388,7 +417,7 @@ pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
             .is_some_and(|p| p.enabled && p.role.sources());
     let mut prepared = None;
     if capture && let Some(policy) = engine.policy.clone() {
-        match prepare(&paths.home, local, engine, &policy, now) {
+        match prepare(&paths.home, &config.hub, local, engine, &policy, now) {
             Ok(p) => prepared = p,
             Err(e) => t.problems.push(format!("cookies weren't read: {e}")),
         }
@@ -439,7 +468,7 @@ pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
     }
     engine.policy = Some(answer.policy.clone());
     if local.sink {
-        apply(local, &answer, &mut sink, &state_path, now, &mut t);
+        apply(config, &answer, &mut sink, &state_path, now, &mut t);
     }
     t
 }
@@ -455,7 +484,7 @@ struct Plan<'a> {
 
 /// Works out an answer in the protocol's order: with `full` everything injected goes;
 /// then each tombstone; then each listed domain's cookies replace what was injected there.
-fn plan<'a>(answer: &'a SyncAnswer, sink: &SinkState) -> Plan<'a> {
+fn plan<'a>(answer: &'a SyncAnswer, sink: &SinkState, hub: &str) -> Plan<'a> {
     let mut injected: BTreeSet<(CookieKey, bool)> = sink
         .injected
         .iter()
@@ -481,7 +510,8 @@ fn plan<'a>(answer: &'a SyncAnswer, sink: &SinkState) -> Plan<'a> {
             Tombstone::Cookie(c) => take(&mut injected, &|k| k == c),
         }
     }
-    let (hosts, names) = hard_lists(&answer.policy);
+    let (hosts, names) = hard_lists(&answer.policy, hub);
+    let hosts = strs(&hosts);
     let mut set: Vec<&InCookie> = Vec::new();
     for d in &answer.domains {
         let incoming: Vec<&InCookie> = answer
@@ -521,14 +551,15 @@ fn plan<'a>(answer: &'a SyncAnswer, sink: &SinkState) -> Plan<'a> {
 /// Applies an answer as a sink: through CDP when there is anything to change, and keeps
 /// the new generation only once the browser took it.
 fn apply(
-    local: &CookiesConfig,
+    config: &Config,
     answer: &SyncAnswer,
     sink: &mut SinkState,
     state_path: &std::path::Path,
     now: i64,
     t: &mut Ticked,
 ) {
-    let p = plan(answer, sink);
+    let local = &config.cookies;
+    let p = plan(answer, sink, &config.hub);
     if p.delete.is_empty() && p.set.is_empty() {
         if sink.applied_gen != p.generation {
             sink.applied_gen = p.generation;
@@ -672,6 +703,8 @@ mod tests {
     use super::*;
     use mixtape_core::cookies::{Policy, Role, SameSite};
 
+    const HUB: &str = "https://hub.example.ts.net:7443";
+
     #[allow(clippy::needless_pass_by_value, reason = "built inline by each case")]
     fn answer(json: serde_json::Value) -> SyncAnswer {
         SyncAnswer::from_json(json.to_string().as_bytes()).unwrap()
@@ -727,7 +760,7 @@ mod tests {
                         c("d.com", "__Host-mixtape")],
             "delete": [{ "domain": "b.com" }, { "cookie": { "domain": "c.com", "name": "w", "path": "/" } }],
         }));
-        let p = plan(&a, &sink);
+        let p = plan(&a, &sink, HUB);
         let names = |v: &[(CookieKey, bool)]| -> Vec<String> {
             v.iter()
                 .map(|(k, _)| format!("{}/{}", k.domain, k.name))
@@ -758,7 +791,7 @@ mod tests {
             "policy": policy(), "generation": 9, "full": true,
             "domains": ["c.com"], "cookies": [c("c.com", "w")], "delete": [],
         }));
-        let p = plan(&a, &sink);
+        let p = plan(&a, &sink, HUB);
         assert_eq!(names(&p.delete), ["a.com/x", "a.com/y", "b.com/z"]);
         assert_eq!(p.set.len(), 1);
 
@@ -767,10 +800,63 @@ mod tests {
             "protocol": 1, "enabled": false, "role": "off", "browser": null,
             "policy": policy(), "generation": 12, "delete": ["all"],
         }));
-        let p = plan(&a, &sink);
+        let p = plan(&a, &sink, HUB);
         assert_eq!(p.delete.len(), 4);
         assert!(p.injected.is_empty());
         assert_eq!(p.generation, 0);
+    }
+
+    #[test]
+    fn the_hubs_own_host_and_session_cookie_are_blocked_even_when_the_hub_leaves_them_out() {
+        let mut bare: PolicyAnswer = serde_json::from_value(policy()).unwrap();
+        bare.hard_block_hosts.clear();
+        bare.hard_block_names.clear();
+        let (hosts, names) = hard_lists(&bare, HUB);
+        assert_eq!(hosts, ["hub.example.ts.net"]);
+        assert_eq!(names, [HUB_COOKIE]);
+        let (hosts, _) = hard_lists(&bare, "http://[fd7a::1]:7443");
+        assert_eq!(hosts, ["fd7a::1"]);
+
+        // A source refuses them before anything is serialized.
+        let (hosts, names) = hard_lists(&bare, HUB);
+        let (hosts, names) = (strs(&hosts), strs(&names));
+        let key = |domain: &str, name: &str| CookieKey {
+            domain: domain.into(),
+            name: name.into(),
+            path: "/".into(),
+        };
+        let mut open = bare.policy.clone();
+        open.mode = mixtape_core::cookies::Mode::Blocklist;
+        for k in [
+            key("hub.example.ts.net", "sid"),
+            key("api.hub.example.ts.net", "sid"),
+            key("github.com", HUB_COOKIE),
+        ] {
+            assert_eq!(open.decides(&k, &hosts, &names), Verdict::Revoke, "{k:?}");
+        }
+        assert_eq!(
+            open.decides(&key("github.com", "sid"), &hosts, &names),
+            Verdict::Keep
+        );
+
+        // A sink never injects them.
+        let mut a = serde_json::json!({
+            "protocol": 1, "enabled": true, "role": "sink", "browser": null,
+            "policy": policy(), "generation": 3, "full": false,
+            "domains": ["hub.example.ts.net", "d.com"],
+            "cookies": [c("hub.example.ts.net", "s"), c("d.com", "__Host-mixtape"), c("d.com", "n")],
+            "delete": [],
+        });
+        a["policy"]["hard_block_hosts"] = serde_json::json!([]);
+        a["policy"]["hard_block_names"] = serde_json::json!([]);
+        let a = answer(a);
+        let p = plan(&a, &SinkState::default(), HUB);
+        let set: Vec<String> = p
+            .set
+            .iter()
+            .map(|c| format!("{}/{}", c.meta.key.domain, c.meta.key.name))
+            .collect();
+        assert_eq!(set, ["d.com/n"]);
     }
 
     #[test]

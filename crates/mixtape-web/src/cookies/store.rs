@@ -187,6 +187,19 @@ fn record_seen(
     seen_now
 }
 
+/// A domain's sealed bundle, or None when there is none or its file can't be read or
+/// decrypted: one damaged file never stops the other domains syncing, and the next push
+/// of that domain writes it afresh. The warning names the file (a hash), never the domain.
+fn bundle(cx: &Ctx<'_>, name: &str) -> Option<Secret<Vec<u8>>> {
+    cx.vault.get(name).unwrap_or_else(|_| {
+        tracing::warn!(
+            file = name,
+            "a cookie bundle couldn't be read; it is skipped"
+        );
+        None
+    })
+}
+
 /// Seals one domain's pushed cookies, unless the vault already holds exactly them.
 /// Answers whether anything changed.
 fn seal_domain(
@@ -205,10 +218,7 @@ fn seal_domain(
     }
     let sealed = seal::encode(&domain, &items);
     let name = entry_name(&domain);
-    let same_bundle = cx
-        .vault
-        .get(&name)?
-        .is_some_and(|old| seal::same(&old, &sealed));
+    let same_bundle = bundle(cx, &name).is_some_and(|old| seal::same(&old, &sealed));
     let same_meta = idx.domains.get(&domain).is_some_and(|e| e.cookies == metas);
     if same_bundle && same_meta {
         return Ok(false);
@@ -369,7 +379,7 @@ pub(crate) fn answer(
     req: &SyncRequest,
     policy: mixtape_core::cookies::PolicyAnswer,
     pushed: Pushed,
-) -> Result<SyncAnswer, StoreError> {
+) -> SyncAnswer {
     let generation = idx.generation;
     let m = idx.machines.entry(client.to_owned()).or_default();
     m.last_sync = Some(cx.now);
@@ -389,7 +399,7 @@ pub(crate) fn answer(
     };
     if !(a.enabled && m.role.sinks() && req.consent.sink) {
         a.delete.push(Tombstone::All);
-        return Ok(a);
+        return a;
     }
     m.applied = req.since;
     let since = req.since;
@@ -412,7 +422,7 @@ pub(crate) fn answer(
         let Some(entry) = idx.domains.get(&domain) else {
             continue;
         };
-        let Some(bundle) = cx.vault.get(&entry_name(&domain))? else {
+        let Some(bundle) = bundle(cx, &entry_name(&domain)) else {
             continue;
         };
         let Some(items) = seal::decode(&domain, &bundle) else {
@@ -434,7 +444,7 @@ pub(crate) fn answer(
         }
         a.domains.push(domain);
     }
-    Ok(a)
+    a
 }
 
 /// Keeps a domain (a rule that syncs it and its subdomains) or, with `cookie`, lets one
@@ -491,7 +501,7 @@ pub(crate) fn revoke(
         }
         if idx.domains.contains_key(&domain) {
             let name = entry_name(&domain);
-            let rest: Vec<(CookieKey, Secret<String>)> = match cx.vault.get(&name)? {
+            let rest: Vec<(CookieKey, Secret<String>)> = match bundle(cx, &name) {
                 Some(bundle) => seal::decode(&domain, &bundle)
                     .unwrap_or_default()
                     .into_iter()
@@ -699,7 +709,7 @@ mod tests {
             hard_block_hosts: vec![],
             hard_block_names: vec![],
         };
-        answer(&mut t.idx, &cx, client, req, policy, pushed).unwrap()
+        answer(&mut t.idx, &cx, client, req, policy, pushed)
     }
 
     fn values(a: &SyncAnswer) -> Vec<String> {
@@ -738,6 +748,66 @@ mod tests {
         assert_eq!(sync(&mut t, "src", &mut r).accepted, 1);
         assert!(t.idx.domains.contains_key("github.com"));
         assert!(!serde_json::to_string(&t.idx).unwrap().contains(CANARY));
+    }
+
+    #[test]
+    fn one_damaged_bundle_skips_its_domain_only_and_a_fresh_push_mends_it() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        set_role(&mut t.idx, &c, "dst", Role::Sink, None).unwrap();
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+        keep(&mut t.idx, &c, "gitlab.com", None).unwrap();
+        let both = || {
+            request(
+                vec![
+                    cookie("github.com", "s", CANARY),
+                    cookie("gitlab.com", "t", "v2"),
+                ],
+                BOTH,
+                0,
+            )
+        };
+        sync(&mut t, "src", &mut both());
+        // github.com's file damaged on disk.
+        let file = t
+            .vault
+            .dir()
+            .join(format!("{}.age", entry_name("github.com")));
+        assert!(file.is_file());
+        std::fs::write(&file, b"age-encryption.org/v1\nnot a real bundle").unwrap();
+
+        // A sink still gets every other domain.
+        let mut ask = request(vec![], BOTH, 0);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert_eq!(a.domains, ["gitlab.com"]);
+        assert_eq!(values(&a), ["v2"]);
+
+        // The same push again writes it afresh, and it syncs again.
+        sync(&mut t, "src", &mut both());
+        let mut ask = request(vec![], BOTH, 0);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert_eq!(a.domains, ["github.com", "gitlab.com"]);
+        assert_eq!(values(&a), [CANARY, "v2"]);
+
+        // Revoking one cookie of a damaged domain still works: it is purged.
+        std::fs::write(&file, b"damaged again").unwrap();
+        let c = cx(&t.vault);
+        revoke(
+            &mut t.idx,
+            &c,
+            "github.com",
+            Some(("other".to_owned(), "/".to_owned())),
+        )
+        .unwrap();
+        assert!(!t.idx.domains.contains_key("github.com"));
+        assert!(!file.exists());
+        let mut ask = request(vec![], BOTH, 0);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert_eq!(a.domains, ["gitlab.com"]);
     }
 
     #[test]

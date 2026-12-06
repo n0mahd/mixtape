@@ -475,21 +475,31 @@ impl Db {
             let k = m + ((total - m) % (u - 4));
             if k <= x { k } else { m }
         };
-        let mut payload = Zeroizing::new(Vec::with_capacity(total));
-        payload.extend_from_slice(page.get(start..start + local).ok_or_else(|| bad.clone())?);
+        let head = page.get(start..start + local).ok_or_else(|| bad.clone())?;
+        // The overflow chain is walked whole before anything is allocated, so a cell that
+        // claims more than the file holds fails without reserving what it claims; and the
+        // payload is allocated once, never reallocated with a value's bytes left behind.
+        let mut chain: Vec<&[u8]> = Vec::new();
         if local < total {
             let mut next = be32(page, start + local).ok_or_else(|| bad.clone())?;
-            while payload.len() < total {
+            let mut have = local;
+            while have < total {
                 if next == 0 || !visited.insert(next) {
                     return Err(SqlError::Corrupt("an overflow chain breaks or loops"));
                 }
                 let p = self
                     .page(next)
                     .ok_or(SqlError::Corrupt("an overflow page is missing"))?;
-                let take = (total - payload.len()).min(u - 4);
-                payload.extend_from_slice(p.get(4..4 + take).ok_or_else(|| bad.clone())?);
+                let take = (total - have).min(u - 4);
+                chain.push(p.get(4..4 + take).ok_or_else(|| bad.clone())?);
+                have += take;
                 next = be32(p, 0).ok_or_else(|| bad.clone())?;
             }
+        }
+        let mut payload = Zeroizing::new(Vec::with_capacity(total));
+        payload.extend_from_slice(head);
+        for part in chain {
+            payload.extend_from_slice(part);
         }
         #[allow(
             clippy::cast_possible_wrap,
