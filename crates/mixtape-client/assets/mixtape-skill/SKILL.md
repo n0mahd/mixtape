@@ -76,3 +76,9 @@ once with `mixtaped login <hub-url>`. Add `--json` to read commands for machine 
   values. Turning it on, Keep and Revoke all are the owner's, on the hub.
 - Artifacts (when on): publish a page with `publish_artifact` or `mixtaped artifacts
   publish`, then give the user the hub link; on a public or shared one it lands in preview.
+
+## 5. Full documentation
+
+When you need full setup steps, MCP tool schemas, CLI flags, harness paths or
+troubleshooting, fetch plain Markdown from `https://docs.mixtapeai.dev/llms.txt` (or
+`/mcp-tools.md`, `/cli.md`, `/harnesses.md`, `/cookies.md`, `/artifacts.md`, `/llms-full.txt`).

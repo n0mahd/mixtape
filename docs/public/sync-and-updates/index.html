@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Background Sync &amp; Updates — Mixtape Docs</title>
+<meta name="description" content="How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mixtaped.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/sync-and-updates/">
+<link rel="alternate" type="text/markdown" title="Background Sync &amp; Updates (Markdown)" href="https://docs.mixtapeai.dev/sync-and-updates.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/sync-and-updates/">
+<meta property="og:title" content="Background Sync &amp; Updates — Mixtape Docs">
+<meta property="og:description" content="How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mixtaped.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/" aria-current="page"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow eyebrow-all">Using Mixtape</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/sync-and-updates.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/sync-and-updates.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Background Sync &amp; Updates</h1>
+        <p class="page-lede">How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mixtaped.</p>
+      </header>
+      <div class="prose">
+        <p>Every edit in Mixtape travels through a verifiable pipeline: <strong>commit → sign → fetch pinned trees → plan → atomic apply → report</strong>.</p>
+<h2 id="how-a-change-travels">How a change travels<a class="heading-anchor" href="#how-a-change-travels" aria-label="Link to How a change travels">#</a></h2>
+<ol><li><strong>Commit:</strong> saving in the hub UI, running a <code>mixtaped</code> CLI command, calling a tool on the built-in <code>mixtape</code> MCP server, or committing directly to your knowledge repo creates a standard git commit.</li><li><strong>Scan:</strong> the content scanner checks files for risky instructions or credential shapes and flags them (never blocking a save).</li><li><strong>Sign &amp; publish:</strong> when background sync is on, the hub's background worker builds update <code>N</code>, pins your knowledge repo (and pushed public skills repo) by exact commit and tree hash, signs the manifest with its passkey-authorised delegation key, pushes the exact signed commit to your git remote (if configured), stores the verified update, and reloads the MCP gateway.</li><li><strong>Instant wake:</strong> the hub notifies connected machines of the new update number <code>N</code> over <code>GET /api/events</code> (server-sent events). <code>mixtaped wake</code> triggers a pass within a second or two; the 1-minute timer stays active as a fallback.</li><li><strong>Verify &amp; fetch:</strong> <code>mixtaped</code> verifies the cryptographic signature, checks that <code>N</code> is strictly greater than its last applied update, fetches only missing objects as a delta tree pack from <code>GET /api/source/{key}/{commit}</code> (falling back to the git remote if configured and the hub cannot answer), unpacks into a staged repo with <code>git index-pack --strict</code>, and verifies the exact signed tree hash and tree safety limits.</li><li><strong>Plan &amp; apply:</strong> before replacing anything, <code>mixtaped</code> preserves any local edits in <code>~/.local/state/mixtape-client/replaced/</code>, checks out read-only copies under <code>~/.local/share/mixtape/sources/</code>, computes a pure plan, writes only Mixtape-managed config entries atomically, and reports its status back to the hub.</li></ol>
+<h2 id="background-sync-one-passkey-tap">Background sync (one passkey tap)<a class="heading-anchor" href="#background-sync-one-passkey-tap" aria-label="Link to Background sync (one passkey tap)">#</a></h2>
+<p>When you sign in to the hub with your passkey (or complete first-run setup), that single tap also signs a full-scope delegation (<code>&lt;state_dir&gt;/delegation.json</code>, mode <code>0600</code>) that lets the hub sync changes to your machines automatically:</p>
+<ul><li><strong>Top transport bar indicator:</strong> shows <strong>Synced</strong> (emerald), <strong>Syncing…</strong> (amber, breathing), or <strong>Paused</strong> (muted amber). Clicking it opens <strong>Settings → Background sync</strong>.</li><li><strong>What syncs automatically:</strong> UI saves, CLI commands, built-in MCP server writes, outside commits detected by the hub's 2-second ref watcher, and clean GitHub skill auto-updates.</li><li><p><strong>What always waits for your own passkey tap:</strong></p>
+<ul><li>Changing the list of trusted owner passkeys (<code>owner_keys</code>)</li><li>Publishing a new <code>mixtaped</code> client binary digest (<code>client_builds</code>)</li><li>Any update while background sync is paused</li><li>Flagged, edited, or executable GitHub skill auto-updates (held in <strong>Home → To review</strong>)</li></ul></li><li><strong>Failed git push:</strong> if pushing to your git remote fails, Home displays a calm <strong>Not synced yet</strong> notice (never asking for a passkey) and retries on a doubling backoff from 30 seconds up to 15 minutes.</li></ul>
+<h3 id="pausing-and-resuming-sync">Pausing and resuming sync<a class="heading-anchor" href="#pausing-and-resuming-sync" aria-label="Link to Pausing and resuming sync">#</a></h3>
+<ul><li><strong>Pause sync:</strong> click <strong>Pause sync</strong> under <strong>Settings → Background sync</strong> or run <code>mixtaped sync pause</code> from any workstation with a CLI token. Pausing immediately destroys the delegation key, advances the revocation epoch carried by the next update, and stays paused across future browser sign-ins until you explicitly resume it.</li><li><strong>Resume sync:</strong> click <strong>Resume sync</strong> in <strong>Settings → Background sync</strong> and tap your passkey once. A CLI token can pause sync, but can never resume it or sign updates.</li></ul>
+<h2 id="signed-self-updating-mixtaped">Signed self-updating <code>mixtaped</code><a class="heading-anchor" href="#signed-self-updating-mixtaped" aria-label="Link to Signed self-updating mixtaped">#</a></h2>
+<p>When you place newer <code>mixtaped</code> builds in <code>&lt;state_dir&gt;/dist/</code> on the hub and send an owner-signed update (<strong>Settings → Updates → Send update</strong>):</p>
+<ol><li>The signed manifest records the SHA-256 digest of each platform's build (<code>client_builds</code>). Background sync carries those digests forward untouched and machines refuse any delegated update that attempts to change them.</li><li>On its next pass, <code>mixtaped</code> downloads the matching binary, verifies its SHA-256 digest before making it executable, installs it under <code>~/.local/lib/mixtape/versions/</code>, swaps <code>~/.local/bin/mixtaped</code>, and runs the new build's first pass.</li><li>If the new build fails its first pass, <code>mixtaped</code> automatically rolls back to the previous version.</li></ol>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>Self-update applies to machines where <code>~/.local/bin/mixtaped</code> was installed by Mixtape's installer. Machines installed from a system package or build folder are upgraded manually.</p></aside>
+<h2 id="working-offline">Working offline<a class="heading-anchor" href="#working-offline" aria-label="Link to Working offline">#</a></h2>
+<p>Every paired machine keeps read-only local copies of its synced trees under <code>~/.local/share/mixtape/sources/</code>. If the hub is unreachable or your laptop is offline:</p>
+<ul><li>All installed agents keep using their linked skills, instructions, hooks, and local MCP servers without interruption.</li><li><code>mixtaped</code> makes no changes and prints nothing once an outage has been reported.</li><li>Proposals made via Local Mixtape wait in <code>~/.local/state/mixtape-client/outbox/</code> and flush automatically when connectivity returns.</li></ul>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/mcp/"><span class="pager-dir">← Previous</span><span class="pager-title">MCP servers</span></a>
+          <a class="pager-card next" href="/agents/"><span class="pager-dir">Next →</span><span class="pager-title">For AI agents</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#how-a-change-travels">How a change travels</a></li><li><a class="toc-link depth-2" href="#background-sync-one-passkey-tap">Background sync (one passkey tap)</a></li><li><a class="toc-link depth-3" href="#pausing-and-resuming-sync">Pausing and resuming sync</a></li><li><a class="toc-link depth-2" href="#signed-self-updating-mixtaped">Signed self-updating mixtaped</a></li><li><a class="toc-link depth-2" href="#working-offline">Working offline</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

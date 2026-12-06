@@ -163,7 +163,10 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `Cargo.toml`). Convention; `readelf -S` on a release hub still shows
   `.gcc_except_table`.
 - The docs describe the code. `crates/mixtape-core/tests/architecture_map.rs` checks the
-  crate tables and every repo path the docs name; the rest is convention.
+  crate tables and every repo path the living docs name; `node docs/build.mjs --check`
+  checks internal links, MCP tool and CLI noun coverage, and that `docs/public/` matches
+  `docs/content/` and `docs/assets/` (enforced in `.github/workflows/ci.yml`); the rest is
+  convention.
 
 - No secret is compressed beside text another site can make the page reflect (BREACH):
   the CSRF token in a page is masked afresh in every answer (`auth::mask_csrf`), only
@@ -676,5 +679,8 @@ Then the standing items:
 
 ## Keeping this true
 Change this page and `documents/architecture.md` in the same commit as the code that
-moves a crate, a boundary or an invariant. `cargo test -p mixtape-core` runs the map test,
-and CI (`.github/workflows/ci.yml`) runs it on every push.
+moves a crate, a boundary or an invariant, and update `docs/content/` (rebuilding with
+`node docs/build.mjs`) and `crates/mixtape-client/assets/mixtape-skill/SKILL.md` in the
+same commit as any user- or agent-facing change.
+`cargo test -p mixtape-core` runs the map test, `node docs/build.mjs --check` verifies
+the public docs, and CI (`.github/workflows/ci.yml`) runs both on every push.

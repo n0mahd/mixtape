@@ -20,3 +20,17 @@ merge, so two branches never claim the same one.
 - UI changes: prototype first, matching the approved design direction (a quiet working
   interface, with the cassette emblem and slab wordmark kept for the brand and Home; see
   `documents/design.md`).
+- User & agent documentation (`docs/`, published at `https://docs.mixtapeai.dev/`) and the
+  built-in `mixtape` agent skill (`crates/mixtape-client/assets/mixtape-skill/SKILL.md`):
+  always keep both maintained and up to date in the same commit as any change that affects
+  setup/install steps, hub UI workflows, background sync, security/trust rules,
+  configuration options (`hub.toml`, `client.toml`, `mcp.toml`, `hook.toml`), supported
+  harnesses, `mixtaped`/`mixtape-hub` CLI commands, or built-in MCP server tools. Edit
+  the source Markdown in `docs/content/`, rebuild `docs/public/` with `node docs/build.mjs`,
+  verify with `node docs/build.mjs --check` (which checks internal links, MCP tool
+  coverage, CLI noun coverage, and that `docs/public/` is fresh; CI enforces it on every
+  push), and keep `SKILL.md` concise (`<= 90` lines, checked by `cargo test -p mixtape-client`).
+  After any docs layout, CSS, or script change (or before publishing), also run
+  `node docs/verify.mjs` (Playwright layout, overflow, drawer/search checks across phone,
+  tablet, and desktop) and visually inspect the screenshots in `target/docs-verify/`.
+  Deploy docs from `docs/` with `npx wrangler deploy`.

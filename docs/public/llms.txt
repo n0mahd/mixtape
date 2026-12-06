@@ -1,0 +1,37 @@
+# Mixtape
+
+> Self-hosted git hub for your AI agents' skills, instructions, memory, hooks, and MCP servers. Passkey-signed updates, written to each agent's own files.
+
+Mixtape runs a private web hub (`mixtape-hub`) over Tailscale and a lightweight client (`mixtaped`) on each Linux or macOS machine. Every edit is a git commit; agents can read and update the setup through the built-in `mixtape` MCP server or the `mixtaped` CLI.
+
+- Full documentation in one file: https://docs.mixtapeai.dev/llms-full.txt
+- Landing page: https://mixtapeai.dev/
+- Source repository: https://github.com/n0mahd/mixtape
+
+## Start here
+
+- [Mixtape Documentation](https://docs.mixtapeai.dev/index.md): One self-hosted git hub for your AI agents' skills, instructions, memory, hooks, and MCP servers — written into each agent's own files on every machine.
+- [Quick Start](https://docs.mixtapeai.dev/quick-start.md): Set up a Mixtape hub on Linux, enrol your passkey, pair your first machine, and verify your first synced update.
+- [Installing the Hub](https://docs.mixtapeai.dev/install-hub.md): Full guide to installing, configuring, backing up, and removing mixtape-hub on Linux.
+- [Adding a Machine](https://docs.mixtapeai.dev/add-a-machine.md): Pair Linux and macOS machines with your hub, configure client.toml and local overrides, run Local Mixtape, and uninstall cleanly.
+
+## Using Mixtape
+
+- [Skills, Subagents & Commands](https://docs.mixtapeai.dev/skills.md): Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, subagents, and slash commands.
+- [Instruction Files](https://docs.mixtapeai.dev/instructions.md): Maintain one global AGENTS.md and per-project instruction files linked to each agent's native path without overwriting hand edits.
+- [Memory & Proposals](https://docs.mixtapeai.dev/memory.md): Store git-backed memory notes in your knowledge repo and bring notes written on other machines back through reviewed proposals.
+- [Hooks](https://docs.mixtapeai.dev/hooks.md): Define event-driven agent hooks once, carry their executable scripts safely across machines, and keep every front end under the same validation rules.
+- [MCP Servers & Keystore](https://docs.mixtapeai.dev/mcp.md): Configure local stdio, sandboxed hub-run, and remote MCP servers in mcp.toml while keeping every API key encrypted in the hub keystore.
+- [Background Sync & Updates](https://docs.mixtapeai.dev/sync-and-updates.md): How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mixtaped.
+
+## For AI agents
+
+- [Using Mixtape as an AI Agent](https://docs.mixtapeai.dev/agents.md): Operating rules and workflows for AI agents reading or modifying a user's shared Mixtape setup via MCP, CLI, or Markdown docs.
+- [Built-in MCP Server Reference](https://docs.mixtapeai.dev/mcp-tools.md): Complete input schemas and behaviour for every tool on Mixtape's built-in MCP server (/gateway/mixtape).
+
+## Reference
+
+- [CLI Reference](https://docs.mixtapeai.dev/cli.md): Complete command reference for mixtaped (local sync, Local Mixtape, and remote hub management) and mixtape-hub.
+- [Supported Agents & File Paths](https://docs.mixtapeai.dev/harnesses.md): Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.
+- [Security & Trust Model](https://docs.mixtapeai.dev/security.md): How Mixtape protects your agents, passkeys, git repos, MCP secrets, and client machines — and what its boundaries are.
+- [Troubleshooting](https://docs.mixtapeai.dev/troubleshooting.md): Practical fixes for hub installation, pairing errors, passkey issues, sync delays, saving refusals, and MCP sandbox problems.

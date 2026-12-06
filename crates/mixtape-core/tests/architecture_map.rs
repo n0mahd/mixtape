@@ -20,6 +20,7 @@ const LIVING_DOCS: &[&str] = &[
 const ROOTS: &[&str] = &[
     "crates/",
     "deploy/",
+    "docs/",
     "documents/",
     ".github/",
     "site/",

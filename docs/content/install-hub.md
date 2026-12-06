@@ -1,0 +1,196 @@
+---
+title: Installing the Hub
+nav_title: Install the hub
+description: Full guide to installing, configuring, backing up, and removing mixtape-hub on Linux.
+section: Start here
+order: 3
+---
+
+The hub (`mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface over Tailscale, signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Linux machine that stays on.
+
+## Requirements
+
+- **Linux with systemd user services.** The hub does not run on macOS or Windows, and containers or WSL without a systemd user session are not supported.
+- **Tailscale** signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page). Passkeys require HTTPS.
+- **`git`** with `user.name` and `user.email` configured (`git config --global user.name …` and `user.email`), because every save creates a commit.
+- **`curl`, `tar`, and `sha256sum`** for prebuilt releases (or Rust via [rustup](https://rustup.rs) matching `rust-toolchain.toml` if building from source).
+- **`bubblewrap` (`bwrap`)** if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap, the hub starts no hub-run MCP servers.
+
+## The knowledge repo layout
+
+Your setup lives in one plain git repository (default `~/Knowledge`). You can edit files through the hub UI, the `mixtaped` CLI, the built-in MCP server, or directly in your editor:
+
+| Path | Purpose |
+|---|---|
+| `AGENTS.md` | Global instructions linked to every supported agent |
+| `skills/<name>/SKILL.md` | Global skills, one folder each, with any supporting files |
+| `memory/**/*.md` | Memory notes your agents read and write |
+| `hooks/<name>/` | Global hooks: `hook.toml`, `run.sh`, and carried scripts |
+| `agents/<name>.md` | Subagent definitions |
+| `commands/<name>.md` | Slash command definitions |
+| `mcp.toml` | Managed MCP server definitions (`local`, `hub`, `remote`) |
+| `mixtape/placements.toml` | Managed by Mixtape: per-agent switches, project limits, and skill auto-update settings |
+
+Any of these paths can be absent. If `~/Knowledge` does not exist, the install script initializes a starter repository on branch `main` with one commit.
+
+## Installing from a prebuilt release
+
+Run on the hub machine with its Tailscale address and chosen port:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh \
+  | sh -s -- https://hub.example.ts.net:7443
+```
+
+Before downloading anything, the script checks for `git`, a signed-in Tailscale daemon, and systemd user services, lists what it will create, and asks `Continue? [Y/n]` when attached to a terminal.
+
+Running the script again later is safe: it preserves `~/.config/mixtape/hub.toml` and `~/Knowledge`, updates `mixtape-hub` and all four `mixtaped` builds in `dist/`, and restarts the service.
+
+## Installing from a git clone
+
+From a clone of `https://github.com/n0mahd/mixtape`:
+
+```sh
+deploy/install.sh https://hub.example.ts.net:7443
+```
+
+- By default, `deploy/install.sh` builds from source so a newer checkout never downgrades the hub or writes config keys an older binary rejects.
+- Pass `--download` to install the latest GitHub release binaries without compiling.
+- Pass `--build` to always compile from source.
+- Run without a URL and the script suggests your machine's Tailscale address.
+
+## Manual installation from source
+
+### 1. Build and install the binary
+
+```sh
+cargo build --release -p mixtape-hub
+install -Dm755 target/release/mixtape-hub ~/.local/bin/mixtape-hub
+```
+
+### 2. Write `~/.config/mixtape/hub.toml`
+
+Copy `deploy/hub.example.toml` to `~/.config/mixtape/hub.toml`:
+
+```toml
+allowed_logins = ["you@github"]                  # tailscale whois $(tailscale ip -4)
+knowledge = "~/Knowledge"
+public_url = "https://hub.example.ts.net:7443"   # passkeys are bound to this origin
+
+# Optional settings:
+# public_skills = "~/Skills"                     # second, shareable skills repo
+# projects_dir = "~/Projects"                    # git repos here with agent files count as projects
+# machines = ["laptop", "build-box"]             # tracked machine names shown before pairing
+# socket = "/run/user/1000/mixtape/hub.sock"     # default: $XDG_RUNTIME_DIR/mixtape/hub.sock
+# hub_name = "my-hub"                            # default: system hostname
+# state_dir = "~/.local/state/mixtape-hub"       # passkeys, updates, keystore, dist/ builds
+# first_run_minutes = 30                         # browser passkey bootstrap window (0 disables)
+# serve_uid = 0                                  # tailscaled UID (0 = root, or your own UID)
+```
+
+> [!IMPORTANT]
+> Passkeys are cryptographically bound to `public_url`. Pick the hostname and port once; omitting `public_url` puts the hub in read-only mode.
+
+### 3. Enable the systemd user service
+
+```sh
+install -Dm644 deploy/mixtape-hub.service ~/.config/systemd/user/mixtape-hub.service
+systemctl --user daemon-reload
+systemctl --user enable --now mixtape-hub
+loginctl enable-linger "$USER"
+```
+
+Copy the unit file rather than symlinking it so moving or removing your source checkout does not stop the service.
+
+### 4. Expose the socket via Tailscale Serve
+
+```sh
+tailscale serve --bg --https=7443 "unix:$XDG_RUNTIME_DIR/mixtape/hub.sock"
+```
+
+If Tailscale reports insufficient permissions, run with `sudo`.
+
+## Providing `mixtaped` builds to hand out
+
+Machines download `mixtaped` directly from your hub during pairing and self-updates. The hub serves builds placed in `~/.local/state/mixtape-hub/dist/` (or `<state_dir>/dist/`):
+
+- `mixtaped-linux-x86_64`
+- `mixtaped-linux-aarch64`
+- `mixtaped-macos-x86_64`
+- `mixtaped-macos-aarch64`
+
+When installing via `deploy/get.sh` or `deploy/install.sh --download`, all four builds are downloaded and checksum-verified automatically.
+
+To cross-build static Linux builds from source using [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+
+```sh
+cargo install cargo-zigbuild
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+for arch in x86_64 aarch64; do
+  cargo zigbuild --release -p mixtape-client --target "$arch-unknown-linux-musl"
+  install -Dm755 "target/$arch-unknown-linux-musl/release/mixtaped" \
+    "$HOME/.local/state/mixtape-hub/dist/mixtaped-linux-$arch"
+done
+```
+
+macOS builds link Apple's Security framework and must be built on macOS (`x86_64` or `aarch64`) and copied to `<state_dir>/dist/` on the hub:
+
+```sh
+cargo build --release -p mixtape-client
+scp target/release/mixtaped <hub>:.local/state/mixtape-hub/dist/mixtaped-macos-aarch64
+```
+
+When you drop newer builds into `dist/`, an owner-signed update carries their SHA-256 digests so paired machines self-update safely with automatic rollback. See [Background Sync & Updates](/sync-and-updates/#signed-self-updating-mixtaped).
+
+## Passkeys and recovery
+
+- During the first `first_run_minutes` (default 30) while no passkey exists, an allowed Tailscale login can enrol the first passkey in the browser.
+- After that window — or if you ever lose your passkeys — run on the hub machine:
+
+```sh
+mixtape-hub setup
+```
+
+This prints a single-use link and QR code valid for 15 minutes. Add a second passkey under **Settings → Passkeys** as a backup.
+
+## Keystore backup and restore
+
+MCP server API keys live encrypted in `~/.local/state/mixtape-hub/keystore/` and never enter git. Back them up off the hub:
+
+```sh
+# Encrypt with a passphrase (prompted twice)
+mixtape-hub keystore export ~/mixtape-keys.age
+
+# Or encrypt to your own age public key
+mixtape-hub keystore export ~/mixtape-keys.age --to age1...
+```
+
+Restore on a new or rebuilt hub:
+
+```sh
+mixtape-hub keystore restore ~/mixtape-keys.age
+# Or with an age identity file:
+mixtape-hub keystore restore ~/mixtape-keys.age --identity key.txt
+```
+
+## Installing the hub as a desktop web app (PWA)
+
+Open your hub URL in Chrome, Chromium, Brave, or Edge and click **Install Mixtape** (the install icon in the address bar or browser menu). This creates a dedicated window with the Mixtape cassette icon and blends the top transport bar into the window titlebar where supported.
+
+## Checking hub status
+
+```sh
+systemctl --user status mixtape-hub
+journalctl --user -u mixtape-hub -n 30
+```
+
+## Removing the hub
+
+```sh
+systemctl --user disable --now mixtape-hub
+tailscale serve --https=7443 off
+rm -f ~/.config/systemd/user/mixtape-hub.service ~/.local/bin/mixtape-hub ~/.config/mixtape/hub.toml
+rm -rf ~/.local/state/mixtape-hub
+```
+
+Your knowledge repo (`~/Knowledge`) and its full git history remain untouched. Paired machines continue working offline from their last applied local copies until you remove `mixtaped` from them.

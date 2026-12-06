@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adding a Machine — Mixtape Docs</title>
+<meta name="description" content="Pair Linux and macOS machines with your hub, configure client.toml and local overrides, run Local Mixtape, and uninstall cleanly.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/add-a-machine/">
+<link rel="alternate" type="text/markdown" title="Adding a Machine (Markdown)" href="https://docs.mixtapeai.dev/add-a-machine.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/add-a-machine/">
+<meta property="og:title" content="Adding a Machine — Mixtape Docs">
+<meta property="og:description" content="Pair Linux and macOS machines with your hub, configure client.toml and local overrides, run Local Mixtape, and uninstall cleanly.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/" aria-current="page"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow eyebrow-all">Start here</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/add-a-machine.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/add-a-machine.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Adding a Machine</h1>
+        <p class="page-lede">Pair Linux and macOS machines with your hub, configure client.toml and local overrides, run Local Mixtape, and uninstall cleanly.</p>
+      </header>
+      <div class="prose">
+        <p>Every machine and user account whose agents Mixtape should manage runs <code>mixtaped</code> — including the hub's own machine if you use agents there. <code>mixtaped</code> always runs as your normal user account, never as root.</p>
+<h2 id="prerequisites">Prerequisites<a class="heading-anchor" href="#prerequisites" aria-label="Link to Prerequisites">#</a></h2>
+<ul><li><strong>OS &amp; CPU:</strong> Linux (<code>x86_64</code> or <code>aarch64</code>) with systemd user services, or macOS (Apple silicon or Intel).</li><li><strong>Tailscale:</strong> on your tailnet and signed in as a login in the hub's <code>allowed_logins</code> (tagged Tailscale devices have no user login and receive <code>403</code>).</li><li><strong><code>git</code></strong> installed. Machines fetch pinned file trees directly from the hub, so they do not need git credentials for your knowledge repo unless you share memory via git directly.</li><li><strong>Matching build on the hub:</strong> <code>&lt;state_dir&gt;/dist/mixtaped-&lt;os&gt;-&lt;cpu&gt;</code> present on the hub (done automatically by <code>deploy/get.sh</code>).</li></ul>
+<h2 id="three-ways-to-pair-a-machine">Three ways to pair a machine<a class="heading-anchor" href="#three-ways-to-pair-a-machine" aria-label="Link to Three ways to pair a machine">#</a></h2>
+<h3 id="1-directly-on-the-machine-hub-ui">1. Directly on the machine (hub UI)<a class="heading-anchor" href="#1-directly-on-the-machine-hub-ui" aria-label="Link to 1. Directly on the machine (hub UI)">#</a></h3>
+<p>Sign in to the hub, open <strong>Machines</strong>, press <strong>Add a machine</strong>, and run the command it prints on the target machine:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D</code></pre></div>
+<p>Codes work once and expire after 15 minutes (letter case and dashes do not matter).</p>
+<h3 id="2-over-ssh-from-another-computer">2. Over SSH from another computer<a class="heading-anchor" href="#2-over-ssh-from-another-computer" aria-label="Link to 2. Over SSH from another computer">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D'</code></pre></div>
+<p>Keep the single quotes so the pipeline executes on the remote machine.</p>
+<h3 id="3-one-command-remote-install-with-mixtaped-machines-add">3. One-command remote install with <code>mixtaped machines add</code><a class="heading-anchor" href="#3-one-command-remote-install-with-mixtaped-machines-add" aria-label="Link to 3. One-command remote install with mixtaped machines add">#</a></h3>
+<p>On a workstation where you have saved a CLI token (<code>mixtaped login &lt;hub-url&gt;</code>), run:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped machines add you@laptop</code></pre></div>
+<p>This requests a fresh pairing code from the hub, installs and pairs over your workstation's own <code>ssh</code> keys (the hub itself holds no SSH access), and confirms the machine appears on the hub.</p>
+<h2 id="what-the-installer-does">What the installer does<a class="heading-anchor" href="#what-the-installer-does" aria-label="Link to What the installer does">#</a></h2>
+<ol><li>Detects OS/CPU and checks that systemd user services (Linux) or <code>launchd</code> (macOS) are available.</li><li>Downloads <code>mixtaped</code> from your hub, verifies its SHA-256 checksum, and installs it to <code>~/.local/bin/mixtaped</code>.</li><li>Pairs the login with the one-time code, receiving a per-machine token and the hub's trusted passkey public keys.</li><li>Prints a dry-run plan (<code>mixtaped run --dry-run</code>) and asks once before applying when run interactively.</li><li>Runs the first pass (<code>mixtaped run --summary</code>) and prints what was linked for each detected agent.</li><li>Enables the minute fallback timer (<code>mixtaped.timer</code> on Linux, <code>~/Library/LaunchAgents/mixtaped.plist</code> on macOS) and <code>mixtaped wake</code> (<code>mixtaped-wake.service</code> / <code>mixtaped-wake.plist</code>) for instant updates over server-sent events.</li></ol>
+<h2 id="background-services-timer-wake-and-daemon">Background services: timer, wake, and daemon<a class="heading-anchor" href="#background-services-timer-wake-and-daemon" aria-label="Link to Background services: timer, wake, and daemon">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Mode</th><th>Services</th><th>Behaviour</th></tr></thead><tbody><tr><td><strong>Default (timer + wake)</strong></td><td><code>mixtaped.timer</code> + <code>mixtaped-wake.service</code> (or launchd plists on macOS)</td><td><code>mixtaped wake</code> listens on <code>GET /api/events</code> and triggers a pass immediately on a new update; the 1-minute timer acts as a fallback.</td></tr><tr><td><strong>Warm daemon (opt-in)</strong></td><td><code>deploy/mixtaped-daemon.service</code> (Linux) or <code>deploy/mixtaped-daemon.plist</code> (macOS)</td><td>Runs <code>mixtaped daemon</code> as one long-lived process, keeping checked-copy stamps in memory so idle passes stay cheap. <code>mixtaped wake</code> pokes its <code>0600</code> local socket directly.</td></tr></tbody></table></div>
+<h2 id="client-configuration-clienttoml">Client configuration (<code>client.toml</code>)<a class="heading-anchor" href="#client-configuration-clienttoml" aria-label="Link to Client configuration (client.toml)">#</a></h2>
+<p><code>mixtaped</code> stores pairing and local paths in <code>~/.config/mixtape/client.toml</code>:</p>
+<div class="code-block"><div class="code-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-toml">hub = &quot;https://hub.example.ts.net:7443&quot;
+client_id = &quot;...&quot;
+token = &quot;...&quot;
+machine = &quot;laptop&quot;
+project_roots = [&quot;~/Projects&quot;]            # folders whose direct children are project checkouts
+# adopt = [&quot;~/Knowledge&quot;]                 # take over symlinks an older dotfiles script made
+# memory_store = &quot;~/Knowledge&quot;            # optional local checkout for Claude Code memory links</code></pre></div>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>On Linux, <code>mixtaped.service</code> runs with <code>ProtectSystem=strict</code> so only <code>$HOME</code> is writable. If you add a <code>project_roots</code> or <code>memory_store</code> folder outside <code>$HOME</code>, run <code>mixtaped sandbox-paths</code> to see the required <code>ReadWritePaths=</code> lines or re-run the installer.</p></aside>
+<h3 id="machine-only-overrides-overridestoml">Machine-only overrides (<code>overrides.toml</code>)<a class="heading-anchor" href="#machine-only-overrides-overridestoml" aria-label="Link to Machine-only overrides (overrides.toml)">#</a></h3>
+<p>To turn a specific skill or hook off on one machine without changing other machines, use <strong>Local Mixtape</strong> (<code>mixtaped ui</code>) or edit <code>~/.config/mixtape/overrides.toml</code>. Overrides can only turn items off on that machine, never introduce unsigned content, and are reported to the hub's Machines page.</p>
+<h2 id="local-mixtape-mixtaped-ui">Local Mixtape (<code>mixtaped ui</code>)<a class="heading-anchor" href="#local-mixtape-mixtaped-ui" aria-label="Link to Local Mixtape (mixtaped ui)">#</a></h2>
+<p>Every paired machine includes a local web interface served on <code>127.0.0.1</code> behind a per-start random secret path:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped ui</code></pre></div>
+<p>Local Mixtape lets you:</p>
+<ul><li>Inspect every agent detected on this machine and what Mixtape linked into it.</li><li>View the last update applied and preview a pending update's dry run without changing files.</li><li>Toggle machine-only overrides (<code>overrides.toml</code>).</li><li>Send local skills, hooks, memory notes, or local edits back to the hub as <strong>Proposals</strong> (queued in <code>~/.local/state/mixtape-client/outbox/</code> when offline).</li></ul>
+<p>It shuts down automatically after an hour of inactivity. Pass <code>--print</code> to print its address instead of opening a browser.</p>
+<h2 id="desktop-tray-app">Desktop tray app<a class="heading-anchor" href="#desktop-tray-app" aria-label="Link to Desktop tray app">#</a></h2>
+<p>The optional Tauri v2 desktop app (<code>desktop/</code>) provides a menu-bar / system-tray status indicator (<strong>Synced</strong>, <strong>Syncing</strong>, <strong>Waiting</strong>, <strong>Attention</strong>, <strong>Not paired</strong>) and a first-run pairing window. It runs the real <code>mixtaped</code> binary for every action and opens the hub and Local Mixtape in your system browser so passkeys work cleanly. It currently builds from source on Linux and is not yet packaged as a standalone installer.</p>
+<h2 id="checking-machine-status">Checking machine status<a class="heading-anchor" href="#checking-machine-status" aria-label="Link to Checking machine status">#</a></h2>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped status
+mixtaped run --dry-run</code></pre></div>
+<p>On macOS, if <code>~/.local/bin</code> is not in your <code>PATH</code>, invoke <code>~/.local/bin/mixtaped</code>.</p>
+<h2 id="removing-a-machine">Removing a machine<a class="heading-anchor" href="#removing-a-machine" aria-label="Link to Removing a machine">#</a></h2>
+<ol><li>In the hub, open <strong>Machines</strong> and press <strong>Remove</strong> or <strong>Unpair</strong> next to the account. Its machine token and open wake stream stop working immediately.</li><li>On Linux:</li></ol>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">systemctl --user disable --now mixtaped.timer mixtaped-wake.service
+rm -f ~/.config/systemd/user/mixtaped.{service,timer} \
+      ~/.config/systemd/user/mixtaped-wake.service \
+      ~/.local/bin/mixtaped \
+      ~/.config/mixtape/client.toml \
+      ~/.config/mixtape/cli.toml
+rm -rf ~/.local/state/mixtape-client</code></pre></div>
+<p>On macOS, unload the launchd agents first:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">launchctl bootout &quot;gui/$(id -u)/dev.mixtapeai.mixtaped&quot;
+launchctl bootout &quot;gui/$(id -u)/dev.mixtapeai.mixtaped-wake&quot;
+rm -f ~/Library/LaunchAgents/mixtaped.plist \
+      ~/Library/LaunchAgents/mixtaped-wake.plist \
+      ~/.local/bin/mixtaped \
+      ~/.config/mixtape/client.toml \
+      ~/.config/mixtape/cli.toml
+rm -rf ~/.local/state/mixtape-client</code></pre></div>
+<aside class="callout callout-tip" role="note"><p class="callout-title">tip</p><p>Backups of files Mixtape previously replaced live under <code>~/.local/state/mixtape-client/replaced/</code> (by date). Copy anything you want to keep before deleting that folder.</p></aside>
+<p>What stays behind until you clean it up:</p>
+<ul><li><strong>Symlinks</strong> pointing into <code>~/.local/share/mixtape/sources</code> (run <code>find ~ -maxdepth 4 -lname '*/.local/share/mixtape/*'</code> to list them; before deleting <code>~/.local/share/mixtape</code>, run <code>chmod -R u+w ~/.local/share/mixtape</code> because copies are kept read-only).</li><li><strong>Claude Code's <code>@</code> import</strong> line in <code>~/.claude/CLAUDE.md</code> (delete that line manually).</li><li><strong>Hook entries</strong> marked <code># mixtape:&lt;name&gt;</code> (or <code>mixtape:&lt;name&gt;</code> in Antigravity) inside your agents' config files.</li></ul>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/install-hub/"><span class="pager-dir">← Previous</span><span class="pager-title">Install the hub</span></a>
+          <a class="pager-card next" href="/skills/"><span class="pager-dir">Next →</span><span class="pager-title">Skills</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#prerequisites">Prerequisites</a></li><li><a class="toc-link depth-2" href="#three-ways-to-pair-a-machine">Three ways to pair a machine</a></li><li><a class="toc-link depth-3" href="#1-directly-on-the-machine-hub-ui">1. Directly on the machine (hub UI)</a></li><li><a class="toc-link depth-3" href="#2-over-ssh-from-another-computer">2. Over SSH from another computer</a></li><li><a class="toc-link depth-3" href="#3-one-command-remote-install-with-mixtaped-machines-add">3. One-command remote install with mixtaped machines add</a></li><li><a class="toc-link depth-2" href="#what-the-installer-does">What the installer does</a></li><li><a class="toc-link depth-2" href="#background-services-timer-wake-and-daemon">Background services: timer, wake, and daemon</a></li><li><a class="toc-link depth-2" href="#client-configuration-clienttoml">Client configuration (client.toml)</a></li><li><a class="toc-link depth-3" href="#machine-only-overrides-overridestoml">Machine-only overrides (overrides.toml)</a></li><li><a class="toc-link depth-2" href="#local-mixtape-mixtaped-ui">Local Mixtape (mixtaped ui)</a></li><li><a class="toc-link depth-2" href="#desktop-tray-app">Desktop tray app</a></li><li><a class="toc-link depth-2" href="#checking-machine-status">Checking machine status</a></li><li><a class="toc-link depth-2" href="#removing-a-machine">Removing a machine</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

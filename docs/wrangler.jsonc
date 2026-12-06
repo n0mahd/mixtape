@@ -1,0 +1,8 @@
+{
+  "name": "mixtape-docs",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "./public" },
+  "routes": [
+    { "pattern": "docs.mixtapeai.dev", "custom_domain": true }
+  ]
+}

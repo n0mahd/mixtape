@@ -107,6 +107,20 @@ jobs:
             !target/verify/latest
           retention-days: 14
 
+  docs:
+    # Verifies internal links, MCP/CLI parity, and that docs/public/ matches docs/content/.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Check docs site
+        run: node docs/build.mjs --check
+
   deny:
     # Advisories, licences, duplicate versions and sources, as deny.toml sets them.
     runs-on: ubuntu-latest

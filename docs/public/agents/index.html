@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Using Mixtape as an AI Agent — Mixtape Docs</title>
+<meta name="description" content="Operating rules and workflows for AI agents reading or modifying a user&#39;s shared Mixtape setup via MCP, CLI, or Markdown docs.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/agents/">
+<link rel="alternate" type="text/markdown" title="Using Mixtape as an AI Agent (Markdown)" href="https://docs.mixtapeai.dev/agents.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/agents/">
+<meta property="og:title" content="Using Mixtape as an AI Agent — Mixtape Docs">
+<meta property="og:description" content="Operating rules and workflows for AI agents reading or modifying a user&#39;s shared Mixtape setup via MCP, CLI, or Markdown docs.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/" aria-current="page"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow eyebrow-all">For AI agents</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/agents.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/agents.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Using Mixtape as an AI Agent</h1>
+        <p class="page-lede">Operating rules and workflows for AI agents reading or modifying a user's shared Mixtape setup via MCP, CLI, or Markdown docs.</p>
+      </header>
+      <div class="prose">
+        <p>Mixtape is designed to work cleanly with AI agents. Every paired machine receives a built-in <code>mixtape</code> skill and connects supporting agents to the built-in <code>mixtape</code> MCP server at <code>&lt;hub&gt;/gateway/mixtape</code>.</p>
+<h2 id="machine-readable-documentation-endpoints">Machine-readable documentation endpoints<a class="heading-anchor" href="#machine-readable-documentation-endpoints" aria-label="Link to Machine-readable documentation endpoints">#</a></h2>
+<p>When you need up-to-date Mixtape documentation, fetch plain Markdown instead of scraping HTML:</p>
+<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead><tbody><tr><td><code>https://docs.mixtapeai.dev/llms.txt</code></td><td>Compact index of every page and its <code>.md</code> URL</td></tr><tr><td><code>https://docs.mixtapeai.dev/llms-full.txt</code></td><td>Entire documentation site in a single Markdown document</td></tr><tr><td><code>https://docs.mixtapeai.dev/&lt;slug&gt;.md</code></td><td>Raw Markdown for one page (e.g. <code>/mcp-tools.md</code>, <code>/cli.md</code>, <code>/harnesses.md</code>)</td></tr></tbody></table></div>
+<h2 id="rule-1-never-edit-local-read-only-copies">Rule 1: Never edit local read-only copies<a class="heading-anchor" href="#rule-1-never-edit-local-read-only-copies" aria-label="Link to Rule 1: Never edit local read-only copies">#</a></h2>
+<p>When a user asks you to add, edit, toggle, or remove a skill, global instruction, memory note, hook, or MCP server, <strong>make the change on the hub</strong>, never in local agent folders.</p>
+<p>These paths are managed copies or symlinks maintained by <code>mixtaped</code>:</p>
+<ul><li><code>~/.local/share/mixtape/</code> (read-only synced copies and built-in skills)</li><li><code>~/.claude/skills/</code>, <code>~/.agents/skills/</code>, <code>~/.codex/</code>, <code>~/.config/opencode/</code>, <code>~/.pi/</code>, <code>~/.gemini/config/</code>, <code>~/.gemini/skills/</code>, <code>~/.copilot/</code>, <code>~/.grok/</code>, <code>~/.cursor/skills/</code>, <code>~/.kiro/</code></li></ul>
+<p>Reading those files is fine. Editing them locally will be set aside or overwritten on the next sync pass and will never reach the user's other machines.</p>
+<h2 id="rule-2-prefer-the-built-in-mixtape-mcp-server">Rule 2: Prefer the built-in <code>mixtape</code> MCP server<a class="heading-anchor" href="#rule-2-prefer-the-built-in-mixtape-mcp-server" aria-label="Link to Rule 2: Prefer the built-in mixtape MCP server">#</a></h2>
+<p>Every paired machine has access to the <code>mixtape</code> MCP server (via <code>&lt;hub&gt;/gateway/mixtape</code> for Claude Code, OpenCode, and Pi). Always <strong>read before you write</strong> so you preserve existing formatting and context:</p>
+<ol><li>Inspect state with <code>mixtape_status</code>, <code>list_machines</code>, <code>list_skills</code>, <code>read_skill</code>, <code>list_instructions</code>, <code>read_instruction</code>, <code>list_memory</code>, <code>read_memory</code>, <code>list_hooks</code>, <code>read_hook</code>, <code>list_mcp_servers</code>, and <code>list_proposals</code>.</li><li>Apply changes with <code>upsert_skill</code>, <code>delete_skill</code>, <code>set_skill_agents</code>, <code>set_skill_placement</code>, <code>add_skill_from_github</code>, <code>upsert_instruction</code>, <code>upsert_memory</code>, <code>upsert_hook</code>.</li><li>Every write tool creates a single git commit on the hub tagged <code>Mixtape-Change: mcp</code>.</li></ol>
+<p>See the complete schema for every tool in <a href="/mcp-tools/">Built-in MCP Server Reference</a>.</p>
+<h2 id="rule-3-use-mixtaped-cli-when-mcp-is-unavailable-or-scripting">Rule 3: Use <code>mixtaped</code> CLI when MCP is unavailable or scripting<a class="heading-anchor" href="#rule-3-use-mixtaped-cli-when-mcp-is-unavailable-or-scripting" aria-label="Link to Rule 3: Use mixtaped CLI when MCP is unavailable or scripting">#</a></h2>
+<p>If the current harness does not connect to the <code>mixtape</code> MCP server (for example Codex or Antigravity, or inside a shell script), use the <code>mixtaped</code> CLI. It requires a CLI token saved once via <code>mixtaped login &lt;hub-url&gt;</code>.</p>
+<p>Pass <code>--json</code> to any read command for structured machine output:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped skills list --json
+mixtaped skills show my-skill --json
+mixtaped skills add ./my-skill
+mixtaped skills add owner/repo --name pdf
+mixtaped skills edit my-skill --file ./SKILL.md
+mixtaped skills toggle my-skill --agent codex --off
+mixtaped instructions set global --file ./AGENTS.md
+mixtaped memory set deploy-notes --file ./deploy-notes.md
+mixtaped proposals list --json
+mixtaped sync status --json
+mixtaped status</code></pre></div>
+<p>See the full command list in <a href="/cli/">CLI Reference</a>.</p>
+<h2 id="rule-4-sync-expectations-and-security-boundaries">Rule 4: Sync expectations and security boundaries<a class="heading-anchor" href="#rule-4-sync-expectations-and-security-boundaries" aria-label="Link to Rule 4: Sync expectations and security boundaries">#</a></h2>
+<ul><li><strong>Background sync:</strong> When the user's hub has background sync enabled, MCP and CLI writes sync to all paired machines automatically (the write response includes <code>&quot;syncing&quot;: true</code>). Report plainly: <em>&quot;Saved to your Mixtape hub; it syncs to your machines on its own.&quot;</em></li><li><strong>Paused sync:</strong> If the hub responds that sync is paused, tell the user to resume background sync in <strong>Settings → Background sync</strong> on the hub (a CLI token or MCP call cannot resume sync).</li><li><strong>Owner-only boundaries:</strong> Adding or removing passkeys, resuming background sync, and publishing new <code>mixtaped</code> binary digests always require the owner's passkey in the hub UI.</li><li><strong>Never handle raw secrets:</strong> Never write API keys or tokens into <code>mcp.toml</code>, skills, memory notes, hooks, or chat. Instruct the user to store secrets in <strong>MCP → Secrets</strong> on the hub or run <code>mixtaped mcp secrets set &lt;name&gt;</code> themselves (it reads from stdin or a hidden prompt), then reference <code>{secret:&lt;name&gt;}</code> (for <code>hub</code> servers) or <code>key = &quot;&lt;name&gt;&quot;</code> (for <code>remote</code> servers).</li><li><strong>Respect hub refusals:</strong> If the hub refuses a write (secret detected, invalid hook manifest, flagged GitHub skill, dirty project file, or branch other than <code>main</code>), report the exact reason to the user rather than working around it locally.</li></ul>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/sync-and-updates/"><span class="pager-dir">← Previous</span><span class="pager-title">Sync &amp; updates</span></a>
+          <a class="pager-card next" href="/mcp-tools/"><span class="pager-dir">Next →</span><span class="pager-title">MCP tools reference</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#machine-readable-documentation-endpoints">Machine-readable documentation endpoints</a></li><li><a class="toc-link depth-2" href="#rule-1-never-edit-local-read-only-copies">Rule 1: Never edit local read-only copies</a></li><li><a class="toc-link depth-2" href="#rule-2-prefer-the-built-in-mixtape-mcp-server">Rule 2: Prefer the built-in mixtape MCP server</a></li><li><a class="toc-link depth-2" href="#rule-3-use-mixtaped-cli-when-mcp-is-unavailable-or-scripting">Rule 3: Use mixtaped CLI when MCP is unavailable or scripting</a></li><li><a class="toc-link depth-2" href="#rule-4-sync-expectations-and-security-boundaries">Rule 4: Sync expectations and security boundaries</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

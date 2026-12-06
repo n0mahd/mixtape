@@ -28,7 +28,7 @@ only for the wordmark and the tagline.
 
 ## 1. Hero (Act 1 · Record)
 
-- **Header:** cassette mark + `MIXTAPE` wordmark · links `How it works`, `Drift`, `The Hub`, `GitHub`
+- **Header:** cassette mark + `MIXTAPE` wordmark · links `How it works`, `Drift`, `The Hub`, `Docs` (`https://docs.mixtapeai.dev/`), `GitHub`
 - **Tagline:** `RECORD ONCE · PLAY EVERYWHERE`
 - **Heading:** `One setup for every AI agent, on every machine.`
 - **Subhead:** `One git repo on your own hub, written into each agent's own files.`
@@ -85,4 +85,4 @@ only for the wordmark and the tagline.
 - **Brand sign-off:** cassette mark, `MIXTAPE`, `RECORD ONCE · PLAY EVERYWHERE`,
   `One tape loop keeps every machine current while keys never leave the hub.`
 - **Rotating hub core:** `mixtape-hub` · `commit · sign · sync`
-- **Footer:** `Open source under the MIT licence · Source on GitHub`
+- **Footer:** `Open source under the MIT licence · Docs · Source on GitHub`

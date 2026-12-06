@@ -1,0 +1,70 @@
+---
+title: Using Mixtape as an AI Agent
+nav_title: For AI agents
+description: Operating rules and workflows for AI agents reading or modifying a user's shared Mixtape setup via MCP, CLI, or Markdown docs.
+section: For AI agents
+order: 1
+---
+
+Mixtape is designed to work cleanly with AI agents. Every paired machine receives a built-in `mixtape` skill and connects supporting agents to the built-in `mixtape` MCP server at `<hub>/gateway/mixtape`.
+
+## Machine-readable documentation endpoints
+
+When you need up-to-date Mixtape documentation, fetch plain Markdown instead of scraping HTML:
+
+| Endpoint | Purpose |
+|---|---|
+| `https://docs.mixtapeai.dev/llms.txt` | Compact index of every page and its `.md` URL |
+| `https://docs.mixtapeai.dev/llms-full.txt` | Entire documentation site in a single Markdown document |
+| `https://docs.mixtapeai.dev/<slug>.md` | Raw Markdown for one page (e.g. `/mcp-tools.md`, `/cli.md`, `/harnesses.md`) |
+
+## Rule 1: Never edit local read-only copies
+
+When a user asks you to add, edit, toggle, or remove a skill, global instruction, memory note, hook, or MCP server, **make the change on the hub**, never in local agent folders.
+
+These paths are managed copies or symlinks maintained by `mixtaped`:
+
+- `~/.local/share/mixtape/` (read-only synced copies and built-in skills)
+- `~/.claude/skills/`, `~/.agents/skills/`, `~/.codex/`, `~/.config/opencode/`, `~/.pi/`, `~/.gemini/config/`, `~/.gemini/skills/`, `~/.copilot/`, `~/.grok/`, `~/.cursor/skills/`, `~/.kiro/`
+
+Reading those files is fine. Editing them locally will be set aside or overwritten on the next sync pass and will never reach the user's other machines.
+
+## Rule 2: Prefer the built-in `mixtape` MCP server
+
+Every paired machine has access to the `mixtape` MCP server (via `<hub>/gateway/mixtape` for Claude Code, OpenCode, and Pi). Always **read before you write** so you preserve existing formatting and context:
+
+1. Inspect state with `mixtape_status`, `list_machines`, `list_skills`, `read_skill`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_hooks`, `read_hook`, `list_mcp_servers`, and `list_proposals`.
+2. Apply changes with `upsert_skill`, `delete_skill`, `set_skill_agents`, `set_skill_placement`, `add_skill_from_github`, `upsert_instruction`, `upsert_memory`, `upsert_hook`.
+3. Every write tool creates a single git commit on the hub tagged `Mixtape-Change: mcp`.
+
+See the complete schema for every tool in [Built-in MCP Server Reference](/mcp-tools/).
+
+## Rule 3: Use `mixtaped` CLI when MCP is unavailable or scripting
+
+If the current harness does not connect to the `mixtape` MCP server (for example Codex or Antigravity, or inside a shell script), use the `mixtaped` CLI. It requires a CLI token saved once via `mixtaped login <hub-url>`.
+
+Pass `--json` to any read command for structured machine output:
+
+```sh
+mixtaped skills list --json
+mixtaped skills show my-skill --json
+mixtaped skills add ./my-skill
+mixtaped skills add owner/repo --name pdf
+mixtaped skills edit my-skill --file ./SKILL.md
+mixtaped skills toggle my-skill --agent codex --off
+mixtaped instructions set global --file ./AGENTS.md
+mixtaped memory set deploy-notes --file ./deploy-notes.md
+mixtaped proposals list --json
+mixtaped sync status --json
+mixtaped status
+```
+
+See the full command list in [CLI Reference](/cli/).
+
+## Rule 4: Sync expectations and security boundaries
+
+- **Background sync:** When the user's hub has background sync enabled, MCP and CLI writes sync to all paired machines automatically (the write response includes `"syncing": true`). Report plainly: *"Saved to your Mixtape hub; it syncs to your machines on its own."*
+- **Paused sync:** If the hub responds that sync is paused, tell the user to resume background sync in **Settings → Background sync** on the hub (a CLI token or MCP call cannot resume sync).
+- **Owner-only boundaries:** Adding or removing passkeys, resuming background sync, and publishing new `mixtaped` binary digests always require the owner's passkey in the hub UI.
+- **Never handle raw secrets:** Never write API keys or tokens into `mcp.toml`, skills, memory notes, hooks, or chat. Instruct the user to store secrets in **MCP → Secrets** on the hub or run `mixtaped mcp secrets set <name>` themselves (it reads from stdin or a hidden prompt), then reference `{secret:<name>}` (for `hub` servers) or `key = "<name>"` (for `remote` servers).
+- **Respect hub refusals:** If the hub refuses a write (secret detected, invalid hook manifest, flagged GitHub skill, dirty project file, or branch other than `main`), report the exact reason to the user rather than working around it locally.

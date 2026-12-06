@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 130" width="200" height="130">
+  <title>Mixtape</title>
+  <rect x="3" y="3" width="194" height="124" rx="16" fill="none" stroke="#3EC6E0" stroke-width="4"/>
+  <rect x="11" y="11" width="178" height="108" rx="11" fill="none" stroke="#FFD12E" stroke-width="4"/>
+  <rect x="19" y="19" width="162" height="92" rx="7" fill="#FFF4DC"/>
+  <rect x="19" y="26" width="162" height="4.5" fill="#FF4436"/>
+  <rect x="19" y="32" width="162" height="4.5" fill="#FF8A1F"/>
+  <rect x="19" y="38" width="162" height="4.5" fill="#FFB800"/>
+  <rect x="19" y="44" width="162" height="4.5" fill="#3DBE7A"/>
+  <rect x="19" y="50" width="162" height="4.5" fill="#3EC6E0"/>
+  <rect x="52" y="62" width="96" height="30" rx="15" fill="#0A0A0C"/>
+  <circle cx="75" cy="77" r="10" fill="#FFF4DC"/><circle cx="75" cy="77" r="3.5" fill="#0A0A0C"/>
+  <circle cx="125" cy="77" r="10" fill="#FFF4DC"/><circle cx="125" cy="77" r="3.5" fill="#0A0A0C"/>
+  <path d="M58 111l7-11h70l7 11z" fill="#0A0A0C"/>
+</svg>

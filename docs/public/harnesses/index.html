@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Supported Agents &amp; File Paths — Mixtape Docs</title>
+<meta name="description" content="Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/harnesses/">
+<link rel="alternate" type="text/markdown" title="Supported Agents &amp; File Paths (Markdown)" href="https://docs.mixtapeai.dev/harnesses.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/harnesses/">
+<meta property="og:title" content="Supported Agents &amp; File Paths — Mixtape Docs">
+<meta property="og:description" content="Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/" aria-current="page"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow eyebrow-all">Reference</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/harnesses.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/harnesses.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Supported Agents &amp; File Paths</h1>
+        <p class="page-lede">Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.</p>
+      </header>
+      <div class="prose">
+        <p>Mixtape never patches an agent binary. It only writes each agent's own documented config files, and only the specific entries Mixtape manages — leaving your own files and hand edits intact.</p>
+<p>All paths below are relative to <code>$HOME</code>.</p>
+<h2 id="overview-by-agent">Overview by agent<a class="heading-anchor" href="#overview-by-agent" aria-label="Link to Overview by agent">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Skills</th><th>Global instructions</th><th>Hooks</th><th>MCP servers</th><th>Per-skill off switch</th></tr></thead><tbody><tr><td><strong>Claude Code</strong></td><td><code>.claude/skills</code></td><td><code>.claude/CLAUDE.md</code> (<code>@</code> import)</td><td><code>.claude/settings.json</code> (<code>hooks</code>)</td><td>Local + Gateway (plugin in <code>.claude/skills/mixtape-mcp</code>)</td><td><code>.claude/settings.json</code> / repo <code>.claude/settings.local.json</code></td></tr><tr><td><strong>Codex</strong></td><td><code>.agents/skills</code>, <code>.codex/skills</code></td><td><code>.codex/AGENTS.md</code></td><td><code>.codex/hooks.json</code></td><td>Local (<code>.codex/config.toml</code>)</td><td><code>.codex/config.toml</code> (<code>[[skills.config]]</code>)</td></tr><tr><td><strong>OpenCode</strong></td><td><code>.config/opencode/skills</code>, <code>.claude/skills</code>, <code>.agents/skills</code></td><td><code>.config/opencode/AGENTS.md</code></td><td><em>(JS/TS plugins)</em></td><td>Local + Gateway (<code>.config/opencode/opencode.jsonc</code>)</td><td><code>.config/opencode/opencode.jsonc</code> (<code>permission.skill</code>)</td></tr><tr><td><strong>Pi</strong></td><td><code>.pi/agent/skills</code>, <code>.agents/skills</code></td><td><code>.pi/agent/AGENTS.md</code></td><td><em>(TS extensions)</em></td><td>Local + Gateway (<code>.pi/agent/mcp.json</code>)</td><td><code>.pi/agent/settings.json</code> (<code>skills</code>)</td></tr><tr><td><strong>Antigravity</strong></td><td><code>.gemini/config/skills</code>, <code>.gemini/antigravity-cli/skills</code></td><td><code>.gemini/config/AGENTS.md</code></td><td><code>.gemini/config/hooks.json</code></td><td>Local (<code>.gemini/config/mcp_config.json</code>)</td><td><em>(none)</em></td></tr><tr><td><strong>Amp</strong></td><td><code>.config/agents/skills</code>, <code>.agents/skills</code>, <code>.config/amp/skills</code>, <code>.claude/skills</code></td><td><code>.config/amp/AGENTS.md</code>, <code>.config/AGENTS.md</code></td><td><em>(TS plugins)</em></td><td><em>(planned)</em></td><td><em>(none)</em></td></tr><tr><td><strong>Muse</strong></td><td><code>.config/muse/skills</code>, <code>.agents/skills</code>, <code>.claude/skills</code>, <code>.codex/skills</code></td><td><code>.config/muse/AGENTS.md</code></td><td><code>.config/muse/settings.json</code></td><td><em>(planned)</em></td><td><em>(none)</em></td></tr><tr><td><strong>Grok Build</strong></td><td><code>.grok/skills</code>, <code>.agents/skills</code>, <code>.claude/skills</code>, <code>.cursor/skills</code></td><td><code>.grok/AGENTS.md</code></td><td><code>.grok/hooks/mixtape.json</code></td><td><em>(planned)</em></td><td><em>(none)</em></td></tr><tr><td><strong>Cursor</strong></td><td><code>.cursor/skills</code>, <code>.claude/skills</code>, <code>.codex/skills</code>, <code>.grok/skills</code>, <code>.agents/skills</code></td><td><em>(editor User Rules)</em></td><td><em>(reads Claude Code's)</em></td><td><em>(planned)</em></td><td><em>(none)</em></td></tr><tr><td><strong>Gemini CLI</strong></td><td><code>.gemini/skills</code>, <code>.agents/skills</code></td><td><code>.gemini/GEMINI.md</code></td><td><code>.gemini/settings.json</code> (<code>hooks</code>)</td><td><em>(planned)</em></td><td><code>.gemini/settings.json</code> (<code>skills.disabled</code>)</td></tr><tr><td><strong>Copilot CLI</strong></td><td><code>.copilot/skills</code>, <code>.agents/skills</code></td><td><code>.copilot/copilot-instructions.md</code></td><td><code>.copilot/hooks/mixtape.json</code></td><td><em>(planned)</em></td><td><code>.copilot/settings.json</code> (<code>disabledSkills</code>)</td></tr><tr><td><strong>Kiro</strong></td><td><code>.kiro/skills</code></td><td><code>.kiro/steering/AGENTS.md</code></td><td><em>(not written yet)</em></td><td><em>(planned)</em></td><td><em>(none)</em></td></tr><tr><td><strong>T3 Code</strong></td><td><em>(host — runs the agents above)</em></td><td>—</td><td>—</td><td>—</td><td>—</td></tr><tr><td><strong>Herdr</strong></td><td><em>(host — runs the agents above)</em></td><td>—</td><td>—</td><td>—</td><td>—</td></tr></tbody></table></div>
+<p>T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the Machines page, and they automatically pick up the files Mixtape writes for the underlying agents they launch.</p>
+<h2 id="hook-formats">Hook formats<a class="heading-anchor" href="#hook-formats" aria-label="Link to Hook formats">#</a></h2>
+<p>Mixtape writes hook entries without overwriting your hand-authored hooks by marking every managed entry:</p>
+<ul><li><strong>Claude Code, Codex, Muse, Gemini CLI:</strong> adds a trailing shell comment <code># mixtape:&lt;name&gt;</code> to each managed command.</li><li><strong>Grok Build:</strong> writes <code>.grok/hooks/mixtape.json</code> holding only hooks not already delivered through Claude Code's settings.</li><li><strong>Copilot CLI:</strong> writes <code>.copilot/hooks/mixtape.json</code> with <code># mixtape:&lt;name&gt;</code> markers.</li><li><strong>Antigravity:</strong> writes under top-level key <code>mixtape:&lt;name&gt;</code> in <code>.gemini/config/hooks.json</code>.</li></ul>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>Codex requires hooks outside managed config to be trusted once in Codex's own <code>config.toml</code> trust state when a hook changes. Gemini CLI automatically maps Claude-style tool names (<code>Bash</code> → <code>run_shell_command</code>, <code>Edit</code> → <code>replace</code>, <code>Read</code> → <code>read_file</code>, <code>Write</code> → <code>write_file</code>, <code>Glob</code> → <code>glob</code>, <code>Grep</code> → <code>grep_search</code>, <code>LS</code> → <code>list_directory</code>) and converts timeout seconds to milliseconds.</p></aside>
+<h2 id="slash-commands-and-subagents">Slash commands and subagents<a class="heading-anchor" href="#slash-commands-and-subagents" aria-label="Link to Slash commands and subagents">#</a></h2>
+<p>Stored once in Claude Code's markdown format under <code>&lt;knowledge&gt;/commands/&lt;name&gt;.md</code> and <code>&lt;knowledge&gt;/agents/&lt;name&gt;.md</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Slash commands</th><th>Subagents</th></tr></thead><tbody><tr><td><strong>Claude Code</strong></td><td>Linked into <code>.claude/commands/&lt;name&gt;.md</code></td><td>Linked into <code>.claude/agents/&lt;name&gt;.md</code></td></tr><tr><td><strong>Grok Build</strong></td><td>Linked into <code>.grok/commands/</code> (or shared <code>.claude/commands/</code>)</td><td>Linked into <code>.grok/agents/</code> (or shared <code>.claude/agents/</code>)</td></tr><tr><td><strong>Pi</strong></td><td>Linked into <code>.pi/agent/prompts/&lt;name&gt;.md</code></td><td><em>(none)</em></td></tr><tr><td><strong>Codex</strong></td><td><em>(none; Codex uses skills)</em></td><td>Rendered as <code>.codex/agents/&lt;name&gt;.toml</code> (<code>name</code>, <code>description</code>, <code>developer_instructions</code>)</td></tr><tr><td><strong>OpenCode</strong></td><td>Linked/rendered into <code>.config/opencode/commands/</code></td><td>Rendered as <code>.config/opencode/agents/&lt;name&gt;.md</code> (<code>description</code>, <code>mode: subagent</code>)</td></tr></tbody></table></div>
+<p>When rendering a subagent for Codex or OpenCode, Mixtape omits <code>model</code> (each harness names models differently) and skips rendering subagents that specify a <code>tools</code> restriction rather than silently dropping the restriction.</p>
+<h2 id="mcp-server-formats">MCP server formats<a class="heading-anchor" href="#mcp-server-formats" aria-label="Link to MCP server formats">#</a></h2>
+<ul><li><strong>Claude Code:</strong> managed plugin folder <code>.claude/skills/mixtape-mcp</code> (<code>plugin.json</code> + <code>.mcp.json</code>). Gateway servers use <code>headersHelper</code> reading <code>~/.local/state/mixtape-client/gateway/headers.json</code>. Mixtape never writes <code>~/.claude.json</code>.</li><li><strong>Codex:</strong> <code>[mcp_servers.&lt;name&gt;]</code> in <code>.codex/config.toml</code> marked with <code># mixtape:&lt;name&gt;</code> and tracked in <code>~/.local/state/mixtape-client/codex-mcp.json</code> (so Codex rewriting its own file never orphans Mixtape entries).</li><li><strong>OpenCode:</strong> <code>.config/opencode/opencode.jsonc</code> entries marked <code>// mixtape:&lt;name&gt;</code>. Gateway servers reference <code>{file:&lt;gateway&gt;/token}</code>.</li><li><strong>Pi:</strong> <code>.pi/agent/mcp.json</code> with managed names listed under <code>&quot;mixtape:mcpServers&quot;</code>. Gateway servers reference <code>!cat '&lt;gateway&gt;/auth'</code>.</li><li><strong>Antigravity:</strong> <code>.gemini/config/mcp_config.json</code> with managed names listed under <code>&quot;mixtape:mcpServers&quot;</code>.</li></ul>
+<h2 id="agent-specific-notes">Agent-specific notes<a class="heading-anchor" href="#agent-specific-notes" aria-label="Link to Agent-specific notes">#</a></h2>
+<ul><li><strong>Gemini CLI vs Antigravity:</strong> both live under <code>~/.gemini/</code>. Mixtape treats <code>~/.gemini/config</code> as Antigravity's marker and <code>~/.gemini/tmp</code> as Gemini CLI's marker so neither is misdetected.</li><li><strong>Cursor Sync Skills:</strong> Mixtape links into <code>~/.cursor/skills</code> only when no other installed agent's shared folder already reaches Cursor, avoiding conflicts with Cursor's own skill sync.</li><li><strong>Gemini CLI <code>GEMINI.md</code>:</strong> if you set a custom <code>context.fileName</code> in Gemini CLI settings, Gemini ignores <code>GEMINI.md</code> and will not read Mixtape's symlink.</li></ul>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/cli/"><span class="pager-dir">← Previous</span><span class="pager-title">CLI reference</span></a>
+          <a class="pager-card next" href="/security/"><span class="pager-dir">Next →</span><span class="pager-title">Security</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#overview-by-agent">Overview by agent</a></li><li><a class="toc-link depth-2" href="#hook-formats">Hook formats</a></li><li><a class="toc-link depth-2" href="#slash-commands-and-subagents">Slash commands and subagents</a></li><li><a class="toc-link depth-2" href="#mcp-server-formats">MCP server formats</a></li><li><a class="toc-link depth-2" href="#agent-specific-notes">Agent-specific notes</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

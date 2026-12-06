@@ -1,0 +1,70 @@
+# Supported Agents & File Paths
+
+> Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.
+
+Source: https://docs.mixtapeai.dev/harnesses/
+
+Mixtape never patches an agent binary. It only writes each agent's own documented config files, and only the specific entries Mixtape manages — leaving your own files and hand edits intact.
+
+All paths below are relative to `$HOME`.
+
+## Overview by agent
+
+| Agent | Skills | Global instructions | Hooks | MCP servers | Per-skill off switch |
+|---|---|---|---|---|---|
+| **Claude Code** | `.claude/skills` | `.claude/CLAUDE.md` (`@` import) | `.claude/settings.json` (`hooks`) | Local + Gateway (plugin in `.claude/skills/mixtape-mcp`) | `.claude/settings.json` / repo `.claude/settings.local.json` |
+| **Codex** | `.agents/skills`, `.codex/skills` | `.codex/AGENTS.md` | `.codex/hooks.json` | Local (`.codex/config.toml`) | `.codex/config.toml` (`[[skills.config]]`) |
+| **OpenCode** | `.config/opencode/skills`, `.claude/skills`, `.agents/skills` | `.config/opencode/AGENTS.md` | *(JS/TS plugins)* | Local + Gateway (`.config/opencode/opencode.jsonc`) | `.config/opencode/opencode.jsonc` (`permission.skill`) |
+| **Pi** | `.pi/agent/skills`, `.agents/skills` | `.pi/agent/AGENTS.md` | *(TS extensions)* | Local + Gateway (`.pi/agent/mcp.json`) | `.pi/agent/settings.json` (`skills`) |
+| **Antigravity** | `.gemini/config/skills`, `.gemini/antigravity-cli/skills` | `.gemini/config/AGENTS.md` | `.gemini/config/hooks.json` | Local (`.gemini/config/mcp_config.json`) | *(none)* |
+| **Amp** | `.config/agents/skills`, `.agents/skills`, `.config/amp/skills`, `.claude/skills` | `.config/amp/AGENTS.md`, `.config/AGENTS.md` | *(TS plugins)* | *(planned)* | *(none)* |
+| **Muse** | `.config/muse/skills`, `.agents/skills`, `.claude/skills`, `.codex/skills` | `.config/muse/AGENTS.md` | `.config/muse/settings.json` | *(planned)* | *(none)* |
+| **Grok Build** | `.grok/skills`, `.agents/skills`, `.claude/skills`, `.cursor/skills` | `.grok/AGENTS.md` | `.grok/hooks/mixtape.json` | *(planned)* | *(none)* |
+| **Cursor** | `.cursor/skills`, `.claude/skills`, `.codex/skills`, `.grok/skills`, `.agents/skills` | *(editor User Rules)* | *(reads Claude Code's)* | *(planned)* | *(none)* |
+| **Gemini CLI** | `.gemini/skills`, `.agents/skills` | `.gemini/GEMINI.md` | `.gemini/settings.json` (`hooks`) | *(planned)* | `.gemini/settings.json` (`skills.disabled`) |
+| **Copilot CLI** | `.copilot/skills`, `.agents/skills` | `.copilot/copilot-instructions.md` | `.copilot/hooks/mixtape.json` | *(planned)* | `.copilot/settings.json` (`disabledSkills`) |
+| **Kiro** | `.kiro/skills` | `.kiro/steering/AGENTS.md` | *(not written yet)* | *(planned)* | *(none)* |
+| **T3 Code** | *(host — runs the agents above)* | — | — | — | — |
+| **Herdr** | *(host — runs the agents above)* | — | — | — | — |
+
+T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the Machines page, and they automatically pick up the files Mixtape writes for the underlying agents they launch.
+
+## Hook formats
+
+Mixtape writes hook entries without overwriting your hand-authored hooks by marking every managed entry:
+
+- **Claude Code, Codex, Muse, Gemini CLI:** adds a trailing shell comment `# mixtape:<name>` to each managed command.
+- **Grok Build:** writes `.grok/hooks/mixtape.json` holding only hooks not already delivered through Claude Code's settings.
+- **Copilot CLI:** writes `.copilot/hooks/mixtape.json` with `# mixtape:<name>` markers.
+- **Antigravity:** writes under top-level key `mixtape:<name>` in `.gemini/config/hooks.json`.
+
+> [!NOTE]
+> Codex requires hooks outside managed config to be trusted once in Codex's own `config.toml` trust state when a hook changes. Gemini CLI automatically maps Claude-style tool names (`Bash` → `run_shell_command`, `Edit` → `replace`, `Read` → `read_file`, `Write` → `write_file`, `Glob` → `glob`, `Grep` → `grep_search`, `LS` → `list_directory`) and converts timeout seconds to milliseconds.
+
+## Slash commands and subagents
+
+Stored once in Claude Code's markdown format under `<knowledge>/commands/<name>.md` and `<knowledge>/agents/<name>.md`:
+
+| Agent | Slash commands | Subagents |
+|---|---|---|
+| **Claude Code** | Linked into `.claude/commands/<name>.md` | Linked into `.claude/agents/<name>.md` |
+| **Grok Build** | Linked into `.grok/commands/` (or shared `.claude/commands/`) | Linked into `.grok/agents/` (or shared `.claude/agents/`) |
+| **Pi** | Linked into `.pi/agent/prompts/<name>.md` | *(none)* |
+| **Codex** | *(none; Codex uses skills)* | Rendered as `.codex/agents/<name>.toml` (`name`, `description`, `developer_instructions`) |
+| **OpenCode** | Linked/rendered into `.config/opencode/commands/` | Rendered as `.config/opencode/agents/<name>.md` (`description`, `mode: subagent`) |
+
+When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each harness names models differently) and skips rendering subagents that specify a `tools` restriction rather than silently dropping the restriction.
+
+## MCP server formats
+
+- **Claude Code:** managed plugin folder `.claude/skills/mixtape-mcp` (`plugin.json` + `.mcp.json`). Gateway servers use `headersHelper` reading `~/.local/state/mixtape-client/gateway/headers.json`. Mixtape never writes `~/.claude.json`.
+- **Codex:** `[mcp_servers.<name>]` in `.codex/config.toml` marked with `# mixtape:<name>` and tracked in `~/.local/state/mixtape-client/codex-mcp.json` (so Codex rewriting its own file never orphans Mixtape entries).
+- **OpenCode:** `.config/opencode/opencode.jsonc` entries marked `// mixtape:<name>`. Gateway servers reference `{file:<gateway>/token}`.
+- **Pi:** `.pi/agent/mcp.json` with managed names listed under `"mixtape:mcpServers"`. Gateway servers reference `!cat '<gateway>/auth'`.
+- **Antigravity:** `.gemini/config/mcp_config.json` with managed names listed under `"mixtape:mcpServers"`.
+
+## Agent-specific notes
+
+- **Gemini CLI vs Antigravity:** both live under `~/.gemini/`. Mixtape treats `~/.gemini/config` as Antigravity's marker and `~/.gemini/tmp` as Gemini CLI's marker so neither is misdetected.
+- **Cursor Sync Skills:** Mixtape links into `~/.cursor/skills` only when no other installed agent's shared folder already reaches Cursor, avoiding conflicts with Cursor's own skill sync.
+- **Gemini CLI `GEMINI.md`:** if you set a custom `context.fileName` in Gemini CLI settings, Gemini ignores `GEMINI.md` and will not read Mixtape's symlink.

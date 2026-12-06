@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Instruction Files — Mixtape Docs</title>
+<meta name="description" content="Maintain one global AGENTS.md and per-project instruction files linked to each agent&#39;s native path without overwriting hand edits.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/instructions/">
+<link rel="alternate" type="text/markdown" title="Instruction Files (Markdown)" href="https://docs.mixtapeai.dev/instructions.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/instructions/">
+<meta property="og:title" content="Instruction Files — Mixtape Docs">
+<meta property="og:description" content="Maintain one global AGENTS.md and per-project instruction files linked to each agent&#39;s native path without overwriting hand edits.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/" aria-current="page"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span>Using Mixtape</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/instructions.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/instructions.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Instruction Files</h1>
+        <p class="page-lede">Maintain one global AGENTS.md and per-project instruction files linked to each agent's native path without overwriting hand edits.</p>
+      </header>
+      <div class="prose">
+        <p>Instruction files tell your agents how to behave globally (coding style, preferences, tool habits) and inside specific repositories. Instead of maintaining separate copies of <code>CLAUDE.md</code>, <code>AGENTS.md</code>, <code>GEMINI.md</code>, and <code>copilot-instructions.md</code> across every laptop and server, you maintain one global file in your knowledge repo and Mixtape connects every installed agent to it.</p>
+<h2 id="global-instructions">Global instructions<a class="heading-anchor" href="#global-instructions" aria-label="Link to Global instructions">#</a></h2>
+<p>Your global instructions live at <code>&lt;knowledge&gt;/AGENTS.md</code>. On every paired machine, <code>mixtaped</code> connects each installed agent's home instruction path to that single file:</p>
+<div class="table-wrap"><table><thead><tr><th>Agent</th><th>How Mixtape connects global <code>AGENTS.md</code></th></tr></thead><tbody><tr><td><strong>Claude Code</strong></td><td>Adds a single <code>@&lt;path&gt;</code> import line inside <code>~/.claude/CLAUDE.md</code>, keeping any other lines you wrote yourself.</td></tr><tr><td><strong>Codex</strong></td><td>Symlinks <code>~/.codex/AGENTS.md</code></td></tr><tr><td><strong>OpenCode</strong></td><td>Symlinks <code>~/.config/opencode/AGENTS.md</code></td></tr><tr><td><strong>Pi</strong></td><td>Symlinks <code>~/.pi/agent/AGENTS.md</code></td></tr><tr><td><strong>Antigravity</strong></td><td>Symlinks <code>~/.gemini/config/AGENTS.md</code></td></tr><tr><td><strong>Amp</strong></td><td>Symlinks <code>~/.config/amp/AGENTS.md</code> and <code>~/.config/AGENTS.md</code></td></tr><tr><td><strong>Muse</strong></td><td>Symlinks <code>~/.config/muse/AGENTS.md</code></td></tr><tr><td><strong>Grok Build</strong></td><td>Symlinks <code>~/.grok/AGENTS.md</code></td></tr><tr><td><strong>Gemini CLI</strong></td><td>Symlinks <code>~/.gemini/GEMINI.md</code></td></tr><tr><td><strong>Copilot CLI</strong></td><td>Symlinks <code>~/.copilot/copilot-instructions.md</code></td></tr><tr><td><strong>Kiro</strong></td><td>Symlinks <code>~/.kiro/steering/AGENTS.md</code></td></tr><tr><td><strong>Cursor</strong></td><td>No home file (Cursor User Rules live inside its editor settings, not a markdown file).</td></tr></tbody></table></div>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>If an agent's home instruction file already exists as a regular file you wrote by hand, <code>mixtaped</code> leaves it untouched and reports it rather than overwriting your work. You can import its contents into Mixtape and then remove or move the local file aside.</p></aside>
+<h2 id="project-instructions">Project instructions<a class="heading-anchor" href="#project-instructions" aria-label="Link to Project instructions">#</a></h2>
+<p>When <code>projects_dir</code> is set in <code>hub.toml</code>, Mixtape discovers repositories containing agent files and shows each project's <code>AGENTS.md</code> and <code>CLAUDE.md</code> on the <strong>Instructions</strong> page.</p>
+<ul><li>Edits to project instruction files commit directly to that repository's <code>main</code> branch.</li><li>Saves refuse if the repository is not on <code>main</code> or if the file has uncommitted changes outside Mixtape.</li></ul>
+<h2 id="claude-codes-agentsmd-mode">Claude Code's <code>AGENTS.md</code> mode<a class="heading-anchor" href="#claude-codes-agentsmd-mode" aria-label="Link to Claude Code&#39;s AGENTS.md mode">#</a></h2>
+<p>Claude Code supports reading <code>AGENTS.md</code> in project repositories via its built-in plugin setting (<code>instructionFiles</code> in <code>~/.claude/settings.json</code>). You can manage this setting across your machines from the hub's <strong>Instructions</strong> page or via the CLI:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped instructions claude-mode claude-md-or-agents-md</code></pre></div>
+<p>Available modes:</p>
+<ul><li><code>claude-md-or-agents-md</code> (default): loads <code>AGENTS.md</code> when a project has no <code>CLAUDE.md</code>.</li><li><code>claude-md-and-agents-md</code>: loads both <code>CLAUDE.md</code> and <code>AGENTS.md</code>.</li><li><code>claude-md</code>: ignores <code>AGENTS.md</code> and loads only <code>CLAUDE.md</code>.</li><li><code>managed-only</code>: drops project instruction files.</li></ul>
+<h2 id="editing-from-the-terminal-or-an-agent">Editing from the terminal or an agent<a class="heading-anchor" href="#editing-from-the-terminal-or-an-agent" aria-label="Link to Editing from the terminal or an agent">#</a></h2>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh"># List all global and project instruction files
+mixtaped instructions list
+
+# Read global AGENTS.md
+mixtaped instructions show global
+
+# Replace global AGENTS.md from a file or stdin
+mixtaped instructions set global --file ./AGENTS.md
+cat AGENTS.md | mixtaped instructions set global --file -
+
+# Update a project's CLAUDE.md
+mixtaped instructions set my-project --file ./CLAUDE.md --claude</code></pre></div>
+<p>Agents can also call <code>list_instructions</code>, <code>read_instruction</code>, and <code>upsert_instruction</code> on the built-in <code>mixtape</code> MCP server.</p>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/skills/"><span class="pager-dir">← Previous</span><span class="pager-title">Skills</span></a>
+          <a class="pager-card next" href="/memory/"><span class="pager-dir">Next →</span><span class="pager-title">Memory</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#global-instructions">Global instructions</a></li><li><a class="toc-link depth-2" href="#project-instructions">Project instructions</a></li><li><a class="toc-link depth-2" href="#claude-codes-agentsmd-mode">Claude Code's AGENTS.md mode</a></li><li><a class="toc-link depth-2" href="#editing-from-the-terminal-or-an-agent">Editing from the terminal or an agent</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

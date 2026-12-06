@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP Servers &amp; Keystore — Mixtape Docs</title>
+<meta name="description" content="Configure local stdio, sandboxed hub-run, and remote MCP servers in mcp.toml while keeping every API key encrypted in the hub keystore.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/mcp/">
+<link rel="alternate" type="text/markdown" title="MCP Servers &amp; Keystore (Markdown)" href="https://docs.mixtapeai.dev/mcp.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/mcp/">
+<meta property="og:title" content="MCP Servers &amp; Keystore — Mixtape Docs">
+<meta property="og:description" content="Configure local stdio, sandboxed hub-run, and remote MCP servers in mcp.toml while keeping every API key encrypted in the hub keystore.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/" aria-current="page"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span>Using Mixtape</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/mcp.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/mcp.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">MCP Servers &amp; Keystore</h1>
+        <p class="page-lede">Configure local stdio, sandboxed hub-run, and remote MCP servers in mcp.toml while keeping every API key encrypted in the hub keystore.</p>
+      </header>
+      <div class="prose">
+        <p>Mixtape manages your MCP servers in one file (<code>&lt;knowledge&gt;/mcp.toml</code>) and keeps API keys out of git and off your client machines.</p>
+<h2 id="three-server-kinds">Three server kinds<a class="heading-anchor" href="#three-server-kinds" aria-label="Link to Three server kinds">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Kind</th><th>Where it runs</th><th>How agents reach it</th><th>Can use keystore secrets?</th></tr></thead><tbody><tr><td><code>local</code></td><td>Directly on each client machine (stdio)</td><td>Written into each agent's native MCP config</td><td>No (no keys in <code>mcp.toml</code>)</td></tr><tr><td><code>hub</code></td><td>On the hub machine, walled off in a <code>bubblewrap</code> sandbox</td><td>Through the hub's Streamable HTTP gateway (<code>&lt;hub&gt;/gateway/&lt;name&gt;</code>)</td><td>Yes (<code>{secret:&lt;name&gt;}</code> in <code>env</code>)</td></tr><tr><td><code>remote</code></td><td>External Streamable HTTP MCP server</td><td>Proxied through <code>&lt;hub&gt;/gateway/&lt;name&gt;</code> with the hub injecting the auth header</td><td>Yes (<code>key = &quot;&lt;name&gt;&quot;</code>)</td></tr></tbody></table></div>
+<p>Every paired machine also receives the built-in <strong><code>mixtape</code></strong> MCP server at <code>&lt;hub&gt;/gateway/mixtape</code>, which lets agents inspect and update your hub setup directly. See <a href="/mcp-tools/">Built-in MCP Server Reference</a>.</p>
+<h2 id="defining-servers-in-mcptoml">Defining servers in <code>mcp.toml</code><a class="heading-anchor" href="#defining-servers-in-mcptoml" aria-label="Link to Defining servers in mcp.toml">#</a></h2>
+<p>Manage servers from the <strong>MCP</strong> page in the hub UI, or edit <code>&lt;knowledge&gt;/mcp.toml</code> directly:</p>
+<div class="code-block"><div class="code-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-toml">version = 1
+
+# Local stdio server (runs on each paired machine, no secrets)
+[servers.cua-driver]
+kind = &quot;local&quot;
+command = &quot;~/.local/bin/cua-driver&quot;
+args = [&quot;mcp&quot;]
+env = { CUA_TELEMETRY_ENABLED = &quot;0&quot; }
+requires = [&quot;~/.local/bin/cua-driver&quot;]          # optional: skip machines lacking this path
+harnesses = { only = [&quot;claude-code&quot;, &quot;codex&quot;] } # optional; or { except = [...] }
+description = &quot;Desktop automation&quot;              # optional
+
+# Remote HTTP MCP server (hub adds the secret header)
+[servers.search]
+kind = &quot;remote&quot;
+url = &quot;https://mcp.example.com/mcp&quot;
+key = &quot;search&quot;                                  # name stored in hub keystore
+header = &quot;bearer&quot;                               # optional: &quot;bearer&quot; (default) or a custom header name
+tools = [&quot;search&quot;]                              # optional: allowlist of callable tools
+machines = [&quot;laptop&quot;]                           # optional: restrict to named machines
+
+# Hub-run stdio server (runs sandboxed on the hub; bridged over Streamable HTTP)
+[servers.github]
+kind = &quot;hub&quot;
+command = &quot;github-mcp-server&quot;
+args = [&quot;stdio&quot;]
+env = { GITHUB_TOKEN = &quot;{secret:github}&quot; }</code></pre></div>
+<h3 id="rules-and-path-expansion">Rules and path expansion<a class="heading-anchor" href="#rules-and-path-expansion" aria-label="Link to Rules and path expansion">#</a></h3>
+<ul><li>Server names use lowercase letters, digits, and single hyphens.</li><li><code>~/</code> or <code>$HOME/</code> at the start of <code>command</code>, <code>args</code>, <code>env</code> values, or <code>requires</code> expands to that machine's home directory.</li><li>Any value that looks like a raw API key or token in <code>mcp.toml</code> is refused. Store it in the keystore and reference <code>{secret:&lt;name&gt;}</code> (for <code>hub</code>) or <code>key = &quot;&lt;name&gt;&quot;</code> (for <code>remote</code>).</li><li>The hub only serves and starts MCP servers from the <strong>latest verified signed update</strong>, never from uncommitted files in your working tree.</li></ul>
+<h2 id="managing-secrets-in-the-keystore">Managing secrets in the keystore<a class="heading-anchor" href="#managing-secrets-in-the-keystore" aria-label="Link to Managing secrets in the keystore">#</a></h2>
+<p>Secrets live encrypted on the hub (<code>~/.local/state/mixtape-hub/keystore/</code>, one <code>age</code> X25519 file per key) and are write-only once stored.</p>
+<ul><li><strong>In the hub UI:</strong> open <strong>MCP → Secrets</strong> (requires a fresh passkey tap to set, replace, or remove a key).</li><li><strong>From a workstation with a CLI token:</strong></li></ul>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped mcp secrets list
+mixtaped mcp secrets set search        # reads value from stdin or a hidden prompt
+mixtaped mcp secrets remove search</code></pre></div>
+<ul><li><strong>Directly on the hub machine:</strong></li></ul>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtape-hub keystore set search
+mixtape-hub keystore list
+mixtape-hub keystore remove search</code></pre></div>
+<p>Keys set via the hub UI restart affected hub-run servers immediately. Keys set via <code>mixtape-hub keystore set</code> take effect the next time the server starts. See <a href="/install-hub/#keystore-backup-and-restore">Installing the Hub</a> for encrypted off-hub backups.</p>
+<h2 id="hub-run-sandbox-bubblewrap">Hub-run sandbox (<code>bubblewrap</code>)<a class="heading-anchor" href="#hub-run-sandbox-bubblewrap" aria-label="Link to Hub-run sandbox (bubblewrap)">#</a></h2>
+<p>Every <code>kind = &quot;hub&quot;</code> server runs inside a <code>bubblewrap</code> (<code>bwrap</code>) sandbox:</p>
+<ul><li><strong>Filesystem:</strong> system binaries/libraries and the command's own install directory are read-only; the server gets its own private writable folder under <code>&lt;state_dir&gt;/mcp-servers/&lt;name&gt;/</code> and its own <code>/tmp</code>.</li><li><strong>Hidden from the server:</strong> your <code>$HOME</code>, SSH keys, browser profiles, hub keystore, passkeys, sessions, tokens, <code>hub.toml</code>, knowledge repo, and project repos are completely out of sight.</li><li><strong>Environment &amp; lifecycle:</strong> only its own configured env vars and secret are passed; capabilities and new privileges are dropped; child processes die with the server.</li><li><strong>Network:</strong> hub servers share the hub machine's network namespace so they can reach external APIs. Note that they can also reach services listening on the hub machine's loopback, LAN, or tailnet — see <a href="/security/#mcp-gateway-and-hub-run-sandbox">Security &amp; Trust Model</a>.</li></ul>
+<aside class="callout callout-tip" role="note"><p class="callout-title">tip</p><p>Avoid naming a <code>mise</code> or <code>asdf</code> shim as a <code>hub</code> server command: inside the sandbox the shim cannot see its parent installs and may re-download runtimes into the server's private folder. Point <code>command</code> at the actual binary path instead.</p></aside>
+<h2 id="harness-support-and-gateway-tokens">Harness support and gateway tokens<a class="heading-anchor" href="#harness-support-and-gateway-tokens" aria-label="Link to Harness support and gateway tokens">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Harness</th><th>Local stdio servers</th><th>Hub &amp; remote gateway servers</th></tr></thead><tbody><tr><td><strong>Claude Code</strong></td><td>Yes (managed plugin <code>~/.claude/skills/mixtape-mcp</code>)</td><td>Yes (<code>headersHelper</code> reading private <code>headers.json</code>)</td></tr><tr><td><strong>OpenCode</strong></td><td>Yes (<code>~/.config/opencode/opencode.jsonc</code>)</td><td>Yes (<code>{file:...}</code> token reference)</td></tr><tr><td><strong>Pi</strong></td><td>Yes (<code>~/.pi/agent/mcp.json</code>)</td><td>Yes (<code>!cat</code> token file reference)</td></tr><tr><td><strong>Codex</strong></td><td>Yes (<code>~/.codex/config.toml</code>)</td><td>Not yet (Codex does not read bearer tokens from a file)</td></tr><tr><td><strong>Antigravity</strong></td><td>Yes (<code>~/.gemini/config/mcp_config.json</code>)</td><td>Not yet (Antigravity does not read bearer tokens from a file)</td></tr></tbody></table></div>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>In Claude Code, Mixtape delivers MCP servers through a plugin in <code>~/.claude/skills/mixtape-mcp</code>, so tools appear as <code>mcp__plugin_mixtape-mcp_&lt;server&gt;__&lt;tool&gt;</code>. Mixtape never writes <code>~/.claude.json</code>; if you have the same server configured there by hand, remove your manual copy to avoid duplicates.</p></aside>
+<h2 id="gateway-tokens-audit-log-and-revocation">Gateway tokens, audit log, and revocation<a class="heading-anchor" href="#gateway-tokens-audit-log-and-revocation" aria-label="Link to Gateway tokens, audit log, and revocation">#</a></h2>
+<p>Each paired machine gets its own gateway token stored in <code>~/.local/state/mixtape-client/gateway/</code> (mode <code>0600</code>).</p>
+<ul><li><strong>Use log:</strong> <strong>Settings → MCP gateway use</strong> records timestamp, machine, server, tool name, and allow/deny verdict (last 500 entries) — never tool arguments or return payloads.</li><li><strong>Revoke a machine:</strong> press <strong>Revoke gateway</strong> on the <strong>Machines</strong> page (requires a passkey tap) to cut off a machine's gateway access immediately until it is paired again.</li></ul>
+<h2 id="importing-existing-mcp-servers">Importing existing MCP servers<a class="heading-anchor" href="#importing-existing-mcp-servers" aria-label="Link to Importing existing MCP servers">#</a></h2>
+<p>The <strong>MCP</strong> page lists unmanaged servers found in your agents' configs on the hub machine under <strong>Outside Mixtape</strong>:</p>
+<ul><li>For local servers without keys, press <strong>Import</strong> to copy the definition into <code>mcp.toml</code>.</li><li>For Pi, Antigravity, or Codex servers that hold a single API key, <strong>Import</strong> offers a confirmed one-step migration that stores the key in the keystore, adds the server to <code>mcp.toml</code>, removes the entry from the agent's file, and keeps a redacted backup. For Claude Code (<code>~/.claude.json</code>), move keyed servers by hand.</li></ul>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/hooks/"><span class="pager-dir">← Previous</span><span class="pager-title">Hooks</span></a>
+          <a class="pager-card next" href="/sync-and-updates/"><span class="pager-dir">Next →</span><span class="pager-title">Sync &amp; updates</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#three-server-kinds">Three server kinds</a></li><li><a class="toc-link depth-2" href="#defining-servers-in-mcptoml">Defining servers in mcp.toml</a></li><li><a class="toc-link depth-3" href="#rules-and-path-expansion">Rules and path expansion</a></li><li><a class="toc-link depth-2" href="#managing-secrets-in-the-keystore">Managing secrets in the keystore</a></li><li><a class="toc-link depth-2" href="#hub-run-sandbox-bubblewrap">Hub-run sandbox (bubblewrap)</a></li><li><a class="toc-link depth-2" href="#harness-support-and-gateway-tokens">Harness support and gateway tokens</a></li><li><a class="toc-link depth-2" href="#gateway-tokens-audit-log-and-revocation">Gateway tokens, audit log, and revocation</a></li><li><a class="toc-link depth-2" href="#importing-existing-mcp-servers">Importing existing MCP servers</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

@@ -1,11 +1,13 @@
 # Mixtape user guide
 
-Mixtape keeps your whole agent setup in one place: skills, instruction files, memory and
-hooks, with MCP servers to follow. You edit it once, on your hub, and Mixtape carries it to
-every machine and every agent you use there: Claude Code, Codex, OpenCode, Pi,
-Antigravity, Amp, Muse, Grok Build, Cursor, Gemini CLI, Copilot CLI and Kiro. It also recognises T3 Code and Herdr, which run
-those agents, and shows them on the Machines page; they need nothing installed of their
-own.
+> The published, searchable documentation site (including agent-ready `/llms.txt`, `/llms-full.txt`, and `.md` endpoints) lives at [docs.mixtapeai.dev](https://docs.mixtapeai.dev/) (source in `docs/content/`).
+
+Mixtape keeps your whole agent setup in one place: skills, instruction files, memory, hooks
+and MCP servers. You edit it once, on your hub (or from the CLI or built-in MCP server),
+and Mixtape carries it to every machine and every agent you use there: Claude Code, Codex,
+OpenCode, Pi, Antigravity, Amp, Muse, Grok Build, Cursor, Gemini CLI, Copilot CLI and Kiro.
+It also recognises T3 Code and Herdr, which run those agents, and shows them on the Machines
+page; they need nothing installed of their own.
 
 Mixtape is early software by one developer: expect breaking changes.
 
@@ -13,15 +15,14 @@ Mixtape is early software by one developer: expect breaking changes.
 
 - **The hub** runs on one Linux machine you pick. You open its web page from any device
   on your Tailscale network (your "tailnet"). Nothing is on the public internet.
-- **mixtaped** runs on each machine, as your own account. Every minute a systemd user
-  timer (a launchd agent on macOS) starts it; it fetches the latest update and links
-  skills, instructions and hooks into each agent's own folders.
+- **mixtaped** runs on each machine, as your own account. `mixtaped wake` applies new
+  updates within a second or two, and a 1-minute systemd user timer (launchd agent on
+  macOS) stays active as a fallback.
 - **Everything is stored in git.** Every save is a commit, so nothing is lost and any
   change can be undone.
-- **Your passkey authorises changes.** Reading needs only your Tailscale login. Saving,
-  sending and pairing need a passkey tap.
-- **Save sends.** One passkey tap saves your edit, pushes it if it has a remote, and sends
-  an update. Your machines pick it up within a minute.
+- **Your passkey authorises changes.** Reading needs only your Tailscale login. Sign in
+  once with your passkey to turn on background sync; passkey changes, new `mixtaped`
+  builds, and sensitive account actions always ask for a fresh passkey tap.
 
 ## Pages
 
@@ -34,7 +35,8 @@ Mixtape is early software by one developer: expect breaking changes.
 
 ## What works today
 
-- Viewing and editing skills, instruction files and memory in the hub.
-- Hooks are shown, and mixtaped installs them, but you edit them in the repo, not the hub.
-- mixtaped on Linux (x86_64 and ARM) and macOS (Apple silicon and Intel).
-- MCP servers aren't managed yet. The MCP page says so.
+- Viewing and editing skills, instruction files, memory, hooks, subagents and MCP servers
+  in the hub, via `mixtaped` CLI, or via the built-in `mixtape` MCP server.
+- Encrypted MCP secrets keystore and sandboxed hub-run (`bubblewrap`) and remote MCP gateway.
+- mixtaped on Linux (x86_64 and ARM) and macOS (Apple silicon and Intel), with signed
+  self-updates and Local Mixtape (`mixtaped ui`).

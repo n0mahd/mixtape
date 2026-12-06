@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hooks — Mixtape Docs</title>
+<meta name="description" content="Define event-driven agent hooks once, carry their executable scripts safely across machines, and keep every front end under the same validation rules.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/hooks/">
+<link rel="alternate" type="text/markdown" title="Hooks (Markdown)" href="https://docs.mixtapeai.dev/hooks.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/hooks/">
+<meta property="og:title" content="Hooks — Mixtape Docs">
+<meta property="og:description" content="Define event-driven agent hooks once, carry their executable scripts safely across machines, and keep every front end under the same validation rules.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/" aria-current="page"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span>Using Mixtape</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/hooks.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/hooks.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Hooks</h1>
+        <p class="page-lede">Define event-driven agent hooks once, carry their executable scripts safely across machines, and keep every front end under the same validation rules.</p>
+      </header>
+      <div class="prose">
+        <p>Hooks run shell commands or scripts in response to agent lifecycle events — for example, blocking dangerous shell commands before a tool runs, formatting files after an edit, or loading session context on startup.</p>
+<h2 id="hook-layout">Hook layout<a class="heading-anchor" href="#hook-layout" aria-label="Link to Hook layout">#</a></h2>
+<p>Global hooks live in <code>&lt;knowledge&gt;/hooks/&lt;name&gt;/</code> (and project hooks in <code>&lt;project&gt;/.agents/hooks/&lt;name&gt;/</code>):</p>
+<div class="code-block"><div class="code-head"><span>text</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-text">hooks/
+  block-force-push/
+    hook.toml
+    run.sh
+    guard.py</code></pre></div>
+<h3 id="hooktoml-format"><code>hook.toml</code> format<a class="heading-anchor" href="#hooktoml-format" aria-label="Link to hook.toml format">#</a></h3>
+<div class="code-block"><div class="code-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-toml">event = &quot;pre-tool-use&quot;
+description = &quot;Refuse git push --force&quot;
+matcher = &quot;Bash&quot;
+timeout = 10
+harnesses = [&quot;claude-code&quot;, &quot;codex&quot;, &quot;gemini-cli&quot;]  # optional; omit for all supporting harnesses
+machines = [&quot;laptop&quot;, &quot;desktop&quot;]                    # optional; restrict to named machines</code></pre></div>
+<h3 id="supported-events">Supported events<a class="heading-anchor" href="#supported-events" aria-label="Link to Supported events">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Mixtape event</th><th>Tool matcher allowed?</th><th>Claude Code / Codex / Muse / Grok Build / Copilot CLI</th><th>Antigravity</th><th>Gemini CLI</th></tr></thead><tbody><tr><td><code>session-start</code></td><td>No</td><td><code>SessionStart</code></td><td><code>session-start</code></td><td><code>SessionStart</code></td></tr><tr><td><code>user-prompt</code></td><td>No</td><td><code>UserPromptSubmit</code></td><td><em>(skipped)</em></td><td><code>BeforeAgent</code></td></tr><tr><td><code>pre-tool-use</code></td><td>Yes</td><td><code>PreToolUse</code></td><td><code>pre-tool-use</code></td><td><code>BeforeTool</code></td></tr><tr><td><code>post-tool-use</code></td><td>Yes</td><td><code>PostToolUse</code></td><td><code>post-tool-use</code></td><td><code>AfterTool</code></td></tr><tr><td><code>stop</code></td><td>No</td><td><code>Stop</code></td><td><code>stop</code></td><td><code>AfterAgent</code></td></tr></tbody></table></div>
+<p>OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook entries, and Cursor and Kiro hooks are not yet written by Mixtape. See <a href="/harnesses/#hook-formats">Supported Agents &amp; File Paths</a> for details and tool-name mapping notes.</p>
+<aside class="callout callout-important" role="note"><p class="callout-title">important</p><p>Different harnesses use different tool names and JSON payloads (for example, Antigravity uses <code>run_command</code> instead of <code>Bash</code> and camelCase protojson payloads). Use <code>harnesses = [...]</code> in <code>hook.toml</code> to scope a hook to the harnesses its script understands.</p></aside>
+<h2 id="editing-hooks">Editing hooks<a class="heading-anchor" href="#editing-hooks" aria-label="Link to Editing hooks">#</a></h2>
+<ul><li><strong>In the hub UI:</strong> open <strong>Hooks</strong> to create, edit, import, or delete Global hooks. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (<code>#!</code>) and stays under 64 KiB, sets executable permissions (<code>0755</code>), and commits in one git commit.</li><li><strong>Through the built-in MCP server:</strong> agents can call <code>list_hooks</code>, <code>read_hook</code>, and <code>upsert_hook</code>. The MCP server runs the exact same validation checks as the hub editor.</li><li><strong>From the CLI:</strong></li></ul>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped hooks list --json
+mixtaped hooks show block-force-push
+mixtaped hooks import --all
+mixtaped hooks remove block-force-push</code></pre></div>
+<ul><li><strong>Project hooks:</strong> edit <code>.agents/hooks/&lt;name&gt;/</code> directly inside the project repository and commit to <code>main</code>.</li></ul>
+<h2 id="carried-scripts-and-safety-checks">Carried scripts and safety checks<a class="heading-anchor" href="#carried-scripts-and-safety-checks" aria-label="Link to Carried scripts and safety checks">#</a></h2>
+<p>Mixtape carries a hook's script inside <code>hooks/&lt;name&gt;/</code> rather than referencing loose paths on a single machine:</p>
+<ul><li><strong>Executable bit required:</strong> if a hook script committed by hand is not marked executable (<code>chmod +x</code>), <code>mixtaped</code> skips it and flags it until fixed.</li><li><strong>No escaping symlinks:</strong> a hook folder or script that is a symlink (or contains one) is skipped.</li><li><strong>Secret detection:</strong> importing or saving a hook runs Mixtape's secret detector and refuses scripts containing credential shapes.</li><li><strong>Machine-only skips:</strong> if a hook references a script that only exists on another machine, or is limited via <code>machines = [...]</code>, skipping it on other machines is normal and never shown as a red fault on the Machines page.</li><li><strong>Non-destructive config writes:</strong> <code>mixtaped</code> marks every hook entry it writes (trailing <code># mixtape:&lt;name&gt;</code> in shell commands, or top-level key <code>mixtape:&lt;name&gt;</code> in Antigravity) so your hand-edited hooks in the same config file are always preserved.</li></ul>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/memory/"><span class="pager-dir">← Previous</span><span class="pager-title">Memory</span></a>
+          <a class="pager-card next" href="/mcp/"><span class="pager-dir">Next →</span><span class="pager-title">MCP servers</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#hook-layout">Hook layout</a></li><li><a class="toc-link depth-3" href="#hooktoml-format">hook.toml format</a></li><li><a class="toc-link depth-3" href="#supported-events">Supported events</a></li><li><a class="toc-link depth-2" href="#editing-hooks">Editing hooks</a></li><li><a class="toc-link depth-2" href="#carried-scripts-and-safety-checks">Carried scripts and safety checks</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

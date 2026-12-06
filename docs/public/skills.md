@@ -1,0 +1,99 @@
+# Skills, Subagents & Commands
+
+> Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, subagents, and slash commands.
+
+Source: https://docs.mixtapeai.dev/skills/
+
+Skills are reusable instruction folders containing a `SKILL.md` file (with YAML frontmatter and markdown instructions) plus any supporting reference files or scripts. Mixtape keeps each skill once in git and links it into every agent's own skill folder on every paired machine.
+
+## Skill scopes
+
+Mixtape supports three places a skill can live:
+
+| Scope | Location | How it syncs |
+|---|---|---|
+| **Global (Private)** | `<knowledge>/skills/<name>/SKILL.md` | Synced to paired machines in the next update. |
+| **Global (Public)** | `<public_skills>/skills/<name>/SKILL.md` (when `public_skills` is set in `hub.toml`) | Synced in the next update. Mixtape never pushes the public repo for you — review and push it by hand. |
+| **Project** | `<project>/.agents/skills/<name>/SKILL.md` (or the project's existing skill folder) | Committed to the project's `main` branch. Distributed through the project repo itself (optionally pushed when *Also push project repos after saving* is on). |
+
+## Skill folder structure
+
+```text
+skills/
+  code-review/
+    SKILL.md
+    references/
+      checklist.md
+```
+
+A minimal `SKILL.md`:
+
+```markdown
+---
+name: code-review
+description: Structured code review checklist focusing on correctness, invariants, and test coverage.
+---
+
+# Code Review
+
+1. Check invariants and error paths first.
+2. Verify every behaviour change has a test.
+```
+
+You can edit `SKILL.md` as well as any supporting UTF-8 text file (up to 256 KiB) directly inside the hub UI, via the CLI (`mixtaped skills edit`), or through the built-in `mixtape` MCP server (`upsert_skill`).
+
+> [!NOTE]
+> A skill folder that bundles its own plugin manifest, MCP config, or hooks file is flagged and skipped by `mixtaped` rather than installed blindly. Links inside a skill folder are followed only to plain files inside the same repository (never hidden paths like `.env` or `.git`).
+
+## Per-agent switches and project limits
+
+By default, every Global skill is available to every installed agent. Exceptions live in `mixtape/placements.toml` inside your knowledge repo and can be toggled live from the hub's Skills page (changes apply immediately and save in the background) or from the CLI:
+
+- **Turn a skill off for specific agents:** Mixtape chooses the smallest set of skill folders that reaches only the wanted agents, and writes per-agent off switches (in Claude Code's `settings.json`, Codex's `config.toml`, OpenCode's `opencode.jsonc`, Pi's `settings.json`, Gemini CLI's `settings.json`, or Copilot CLI's `settings.json`) when a shared folder overlaps.
+- **Limit a Global skill to specific projects:** restrict a Global skill to named projects (`only_projects`); `mixtaped` links it into those checkouts under your `project_roots` and records the link in `.git/info/exclude` so `git status` stays clean.
+
+```sh
+# Turn off a skill for one agent
+mixtaped skills toggle pdf --agent codex --off
+
+# Restrict a global skill to two projects
+mixtaped skills scope deploy --projects web,api
+
+# Restore to global everywhere
+mixtaped skills scope deploy --global
+```
+
+## Importing skills and Tidy up
+
+- **Outside Mixtape:** the Skills page lists unmanaged skills found in your agents' home folders on the hub machine (and Local Mixtape lets you propose unmanaged skills from any other machine). Press **Import** (or `mixtaped skills import`) to copy them into Mixtape.
+- **Tidy up:** detects duplicate skills that exist in both Global and a project repo and lets you choose which copy to keep.
+
+## Adding skills from GitHub and auto-updates
+
+You can import skills directly from public GitHub repositories via **Skills → Add from GitHub**, `mixtaped skills add owner/repo`, or the MCP tool `add_skill_from_github`:
+
+```sh
+mixtaped skills add owner/repo --name pdf
+```
+
+- Every file is fetched and verified against its git blob SHA; nothing fetched is ever executed during import.
+- The content scanner checks every imported file for prompt-injection patterns, secrets, and runnable scripts.
+- **Auto-updates (opt-in):** enable in **Settings** (`mixtaped settings set --auto-update true`) to track upstream GitHub skills automatically. Clean updates commit and sync; edited, conflicted, scanner-flagged, or executable updates wait in **Home → To review** for your approval.
+
+```sh
+mixtaped skills updates check
+mixtaped skills updates apply --all
+```
+
+## Subagents and slash commands
+
+Mixtape also stores cross-agent subagents and slash commands once in Claude Code's markdown format inside your knowledge repo:
+
+- **Subagents:** `<knowledge>/agents/<name>.md` (YAML frontmatter requiring `name` matching the filename and a `description`, plus the system prompt body).
+- **Slash commands:** `<knowledge>/commands/<name>.md`.
+
+`mixtaped` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into `~/.local/share/mixtape/sources/rendered/` for others (such as Codex `.toml` subagents and OpenCode `.md` subagents). See [Supported Agents & File Paths](/harnesses/#slash-commands-and-subagents) for exact details.
+
+## The built-in `mixtape` skill
+
+Every paired machine automatically receives a read-only built-in `mixtape` skill (stored in `~/.local/share/mixtape/builtin-skills/mixtape/SKILL.md` unless you define your own skill named `mixtape`). It teaches every agent on that machine to edit skills, instructions, memory, hooks, and MCP servers through the hub rather than modifying local read-only copies.

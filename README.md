@@ -1,21 +1,24 @@
 # Mixtape
 
-One place for your complete agent setup: skills, instruction files, memory and hooks (MCP
-servers next), carried to every machine, harness and login.
+One place for your complete agent setup: skills, instruction files, memory, hooks and MCP
+servers, carried to every machine, harness and login.
+
+**Documentation:** [docs.mixtapeai.dev](https://docs.mixtapeai.dev/) (and [`llms.txt`](https://docs.mixtapeai.dev/llms.txt) / [`llms-full.txt`](https://docs.mixtapeai.dev/llms-full.txt) for AI agents).
 
 The hub runs on Linux. mixtaped, the client, runs on Linux (x86_64 and ARM) and macOS
 (Apple silicon and Intel).
 
 - **Hub:** a web app, reached over your Tailscale network, that keeps everything in a git
-  repo of your own. Edits need a passkey, and one tap saves them and sends them to your
-  machines.
-- **mixtaped:** a small service on each machine that applies the signed updates to each
+  repo of your own. Sign in once with your passkey to turn on background sync; every save
+  commits to git and reaches your machines automatically, while MCP secrets stay encrypted
+  in the hub keystore.
+- **mixtaped:** a small service on each machine that applies signed updates to each
   agent's own config (Claude Code, Codex, OpenCode, Pi, Antigravity and others) and
   reports what it applied.
 
 Mixtape is early software by one developer. It works day to day, but expect breaking
-changes between versions. Not yet built: MCP servers. The desktop tray app (`desktop/`) is
-a first slice: it builds from source on Linux and isn't packaged yet.
+changes between versions. The desktop tray app (`desktop/`) is a first slice: it builds
+from source on Linux and isn't packaged yet.
 
 ## You need
 
@@ -51,12 +54,15 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/m
    **Machines → Add a machine** in the hub, then run the command it shows.
 3. Edit a skill in the hub and press Save. Your machines have it within a minute.
 
-The [user guide](documents/guide/README.md) covers each step. The design is in
-`documents/` (strategy, architecture, decisions) and setup files are in `deploy/`. The
-public site (mixtapeai.dev) is in `site/`.
+The full documentation lives at [docs.mixtapeai.dev](https://docs.mixtapeai.dev/) (source in
+`docs/content/`, built with `node docs/build.mjs`), alongside the in-repo
+[user guide](documents/guide/README.md). The design is in `documents/` (strategy,
+architecture, decisions) and setup files are in `deploy/`. The public site (mixtapeai.dev)
+is in `site/`.
 
 ```sh
 cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
+node docs/build.mjs --check
 deploy/test-install.sh   # the installer, in throwaway homes with stand-in system tools
 ```
 

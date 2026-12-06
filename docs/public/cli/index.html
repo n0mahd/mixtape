@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLI Reference — Mixtape Docs</title>
+<meta name="description" content="Complete command reference for mixtaped (local sync, Local Mixtape, and remote hub management) and mixtape-hub.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/cli/">
+<link rel="alternate" type="text/markdown" title="CLI Reference (Markdown)" href="https://docs.mixtapeai.dev/cli.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/cli/">
+<meta property="og:title" content="CLI Reference — Mixtape Docs">
+<meta property="og:description" content="Complete command reference for mixtaped (local sync, Local Mixtape, and remote hub management) and mixtape-hub.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/" aria-current="page"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow eyebrow-all">Reference</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/cli.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/cli.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">CLI Reference</h1>
+        <p class="page-lede">Complete command reference for mixtaped (local sync, Local Mixtape, and remote hub management) and mixtape-hub.</p>
+      </header>
+      <div class="prose">
+        <p>Everything the hub web UI changes can also be managed from the terminal with <code>mixtaped</code>, using the exact same hub operations. Add <code>--json</code> to hub read commands for structured output suitable for scripts and agents.</p>
+<h2 id="mixtaped-local-machine-commands"><code>mixtaped</code> — local machine commands<a class="heading-anchor" href="#mixtaped-local-machine-commands" aria-label="Link to mixtaped — local machine commands">#</a></h2>
+<p>These commands operate on the local machine using <code>~/.config/mixtape/client.toml</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>Description</th></tr></thead><tbody><tr><td><code>mixtaped pair &lt;hub-url&gt; &lt;code&gt; [--machine NAME] [--adopt DIR]... [--memory-store DIR]</code></td><td>Pair this login with a hub using a one-time pairing code. <code>--adopt</code> takes over symlinks an older script made into <code>DIR</code>; <code>--memory-store</code> points Claude Code memory links at a local knowledge checkout.</td></tr><tr><td><code>mixtaped run</code></td><td>Fetch, verify, and apply the latest signed update. Self-updates first if the update names a newer owner-signed <code>mixtaped</code> digest.</td></tr><tr><td><code>mixtaped run --dry-run</code></td><td>Print what the next pass would change without modifying any files.</td></tr><tr><td><code>mixtaped run --summary</code></td><td>Apply the latest update and print a short two- or three-line summary.</td></tr><tr><td><code>mixtaped daemon</code></td><td>Run passes from one long-lived process (on start, every minute, and when poked by <code>mixtaped wake</code>), keeping checked-copy stamps in memory.</td></tr><tr><td><code>mixtaped wake [--trigger=systemd|launchd|exec]</code></td><td>Listen to <code>GET /api/events</code> on the hub and trigger a pass as soon as a newer update is stored.</td></tr><tr><td><code>mixtaped status</code></td><td>Show pairing details, last applied update, and any pending changes.</td></tr><tr><td><code>mixtaped ui [--print]</code></td><td>Start Local Mixtape on <code>127.0.0.1</code> and open it in the system browser (or print its URL with <code>--print</code>).</td></tr><tr><td><code>mixtaped sandbox-paths</code></td><td>Print <code>ReadWritePaths=</code> lines needed by <code>mixtaped.service</code> for <code>project_roots</code> or <code>memory_store</code> paths outside <code>$HOME</code>.</td></tr><tr><td><code>mixtaped --version</code></td><td>Print the installed <code>mixtaped</code> version.</td></tr></tbody></table></div>
+<h2 id="mixtaped-authenticating-to-the-hub-cli-api"><code>mixtaped</code> — authenticating to the hub CLI API<a class="heading-anchor" href="#mixtaped-authenticating-to-the-hub-cli-api" aria-label="Link to mixtaped — authenticating to the hub CLI API">#</a></h2>
+<p>Create a revocable CLI token in the hub under <strong>Settings → CLI tokens</strong> (requires a fresh passkey tap) or on the hub machine with <code>mixtape-hub token &lt;name&gt;</code>, then save it on your workstation (stored in <code>~/.config/mixtape/cli.toml</code>, mode <code>0600</code>):</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped login https://hub.example.ts.net:7443          # reads token from stdin or hidden prompt
+mixtaped auth https://hub.example.ts.net:7443 &lt;token&gt;   # alternative form</code></pre></div>
+<p>A CLI token can perform every edit, import, secret write, and sync pause through <code>/api/admin/*</code>, but can <strong>never</strong> enrol/remove passkeys, resume background sync, or sign updates.</p>
+<h2 id="mixtaped-managing-the-hub-from-the-terminal"><code>mixtaped</code> — managing the hub from the terminal<a class="heading-anchor" href="#mixtaped-managing-the-hub-from-the-terminal" aria-label="Link to mixtaped — managing the hub from the terminal">#</a></h2>
+<h3 id="machines-pairing">Machines &amp; pairing<a class="heading-anchor" href="#machines-pairing" aria-label="Link to Machines &amp; pairing">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped pair-code                      # get a one-time install command from the hub
+mixtaped machines [list]                # list paired and tracked machines
+mixtaped machines add &lt;you@host&gt;        # install and pair mixtaped over SSH using your local ssh keys
+mixtaped machines track &lt;name&gt;          # add an unpaired machine name to the hub
+mixtaped machines remove &lt;name-or-id&gt;   # remove a machine or unpair a client ID</code></pre></div>
+<h3 id="skills-mixtaped-skills">Skills (<code>mixtaped skills</code>)<a class="heading-anchor" href="#skills-mixtaped-skills" aria-label="Link to Skills (mixtaped skills)">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped skills list [--json]
+mixtaped skills show &lt;name&gt; [--project P | --public] [--file F] [--json]
+mixtaped skills add &lt;folder | github-url | owner/repo&gt; [--name N] [--project P]
+mixtaped skills edit &lt;name&gt; --file &lt;path|-&gt; [--project P]
+mixtaped skills toggle &lt;name&gt; --agent &lt;agent|all&gt; --on|--off [--project P]
+mixtaped skills scope &lt;name&gt; --global | --projects a,b
+mixtaped skills import [name | --all]
+mixtaped skills updates [check | apply &lt;name|--all&gt;] [--json]
+mixtaped skills remove &lt;name&gt; [--project P]</code></pre></div>
+<h3 id="instructions-mixtaped-instructions">Instructions (<code>mixtaped instructions</code>)<a class="heading-anchor" href="#instructions-mixtaped-instructions" aria-label="Link to Instructions (mixtaped instructions)">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped instructions list [--json]
+mixtaped instructions show [global | &lt;project&gt;] [--claude] [--json]
+mixtaped instructions set [global | &lt;project&gt;] --file &lt;path|-&gt; [--claude]
+mixtaped instructions claude-mode &lt;choice&gt;</code></pre></div>
+<h3 id="memory-mixtaped-memory">Memory (<code>mixtaped memory</code>)<a class="heading-anchor" href="#memory-mixtaped-memory" aria-label="Link to Memory (mixtaped memory)">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped memory list [--json]
+mixtaped memory show &lt;name&gt; [--json]
+mixtaped memory set &lt;name&gt; --file &lt;path|-&gt;
+mixtaped memory import [name | --all]
+mixtaped memory remove &lt;name&gt;</code></pre></div>
+<h3 id="hooks-mixtaped-hooks">Hooks (<code>mixtaped hooks</code>)<a class="heading-anchor" href="#hooks-mixtaped-hooks" aria-label="Link to Hooks (mixtaped hooks)">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped hooks list [--json]
+mixtaped hooks show &lt;name&gt; [--project P] [--json]
+mixtaped hooks import [name | --all]
+mixtaped hooks remove &lt;name&gt; [--project P]</code></pre></div>
+<h3 id="mcp-servers-secrets-mixtaped-mcp">MCP servers &amp; secrets (<code>mixtaped mcp</code>)<a class="heading-anchor" href="#mcp-servers-secrets-mixtaped-mcp" aria-label="Link to MCP servers &amp; secrets (mixtaped mcp)">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped mcp list [--json]
+mixtaped mcp remove &lt;name&gt;
+mixtaped mcp secrets list [--json]
+mixtaped mcp secrets set &lt;name&gt;      # reads value from stdin or hidden prompt, never an argument
+mixtaped mcp secrets remove &lt;name&gt;</code></pre></div>
+<h3 id="proposals-mixtaped-proposals">Proposals (<code>mixtaped proposals</code>)<a class="heading-anchor" href="#proposals-mixtaped-proposals" aria-label="Link to Proposals (mixtaped proposals)">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped proposals list [--json]
+mixtaped proposals approve &lt;id&gt;
+mixtaped proposals decline &lt;id&gt;</code></pre></div>
+<h3 id="settings-background-sync-mixtaped-settings-mixtaped-sync">Settings &amp; background sync (<code>mixtaped settings</code>, <code>mixtaped sync</code>)<a class="heading-anchor" href="#settings-background-sync-mixtaped-settings-mixtaped-sync" aria-label="Link to Settings &amp; background sync (mixtaped settings, mixtaped sync)">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped settings show [--json]
+mixtaped settings set [--push-after-save true|false] [--auto-update true|false]
+mixtaped sync status [--json]
+mixtaped sync pause                  # pause background sync immediately (resuming needs your passkey on the hub)</code></pre></div>
+<h2 id="mixtape-hub-hub-server-commands"><code>mixtape-hub</code> — hub server commands<a class="heading-anchor" href="#mixtape-hub-hub-server-commands" aria-label="Link to mixtape-hub — hub server commands">#</a></h2>
+<p>Run directly on the hub machine (uses <code>~/.config/mixtape/hub.toml</code> or <code>MIXTAPE_HUB_CONFIG</code>):</p>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>Description</th></tr></thead><tbody><tr><td><code>mixtape-hub</code></td><td>Start the hub server on its configured Unix socket.</td></tr><tr><td><code>mixtape-hub setup</code></td><td>Print a one-time setup link and QR code (valid 15 minutes) to add a passkey or recover from lockout.</td></tr><tr><td><code>mixtape-hub pair-code</code></td><td>Print a one-time install command to pair a machine.</td></tr><tr><td><code>mixtape-hub token &lt;name&gt;</code></td><td>Create a revocable CLI token for remote terminal management.</td></tr><tr><td><code>mixtape-hub keystore list</code></td><td>List stored MCP secret names (never values).</td></tr><tr><td><code>mixtape-hub keystore set &lt;name&gt;</code></td><td>Store or replace a secret from stdin or a hidden prompt.</td></tr><tr><td><code>mixtape-hub keystore remove &lt;name&gt;</code></td><td>Delete a secret from the keystore.</td></tr><tr><td><code>mixtape-hub keystore export &lt;file&gt; [--to &lt;age1...&gt;]</code></td><td>Export an encrypted backup of all secrets (passphrase or age recipient).</td></tr><tr><td><code>mixtape-hub keystore restore &lt;file&gt; [--identity &lt;key.txt&gt;]</code></td><td>Restore secrets from an encrypted backup.</td></tr></tbody></table></div>
+<h2 id="environment-variables">Environment variables<a class="heading-anchor" href="#environment-variables" aria-label="Link to Environment variables">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Variable</th><th>Binary</th><th>Purpose</th></tr></thead><tbody><tr><td><code>MIXTAPE_HUB_CONFIG</code></td><td><code>mixtape-hub</code></td><td>Override path to <code>hub.toml</code> (default <code>~/.config/mixtape/hub.toml</code>).</td></tr><tr><td><code>MIXTAPE_HUB_BWRAP</code></td><td><code>mixtape-hub</code></td><td>Override path to root-owned <code>bwrap</code> binary (default <code>/usr/bin/bwrap</code> or <code>/bin/bwrap</code>).</td></tr><tr><td><code>MIXTAPE_SKIP_CLOCK_SYNC_CHECK</code></td><td><code>mixtaped</code></td><td>Skip Linux <code>timedatectl</code> clock-sync verification before accepting delegated updates (for machines whose clock sync is not reported to systemd).</td></tr><tr><td><code>MIXTAPE_RELEASE_URL</code></td><td><code>deploy/get.sh</code></td><td>Override the HTTPS base URL used to download release artifacts.</td></tr></tbody></table></div>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/mcp-tools/"><span class="pager-dir">← Previous</span><span class="pager-title">MCP tools reference</span></a>
+          <a class="pager-card next" href="/harnesses/"><span class="pager-dir">Next →</span><span class="pager-title">Supported agents</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#mixtaped-local-machine-commands">mixtaped — local machine commands</a></li><li><a class="toc-link depth-2" href="#mixtaped-authenticating-to-the-hub-cli-api">mixtaped — authenticating to the hub CLI API</a></li><li><a class="toc-link depth-2" href="#mixtaped-managing-the-hub-from-the-terminal">mixtaped — managing the hub from the terminal</a></li><li><a class="toc-link depth-3" href="#machines-pairing">Machines &amp; pairing</a></li><li><a class="toc-link depth-3" href="#skills-mixtaped-skills">Skills (mixtaped skills)</a></li><li><a class="toc-link depth-3" href="#instructions-mixtaped-instructions">Instructions (mixtaped instructions)</a></li><li><a class="toc-link depth-3" href="#memory-mixtaped-memory">Memory (mixtaped memory)</a></li><li><a class="toc-link depth-3" href="#hooks-mixtaped-hooks">Hooks (mixtaped hooks)</a></li><li><a class="toc-link depth-3" href="#mcp-servers-secrets-mixtaped-mcp">MCP servers &amp; secrets (mixtaped mcp)</a></li><li><a class="toc-link depth-3" href="#proposals-mixtaped-proposals">Proposals (mixtaped proposals)</a></li><li><a class="toc-link depth-3" href="#settings-background-sync-mixtaped-settings-mixtaped-sync">Settings &amp; background sync (mixtaped settings, mixtaped sync)</a></li><li><a class="toc-link depth-2" href="#mixtape-hub-hub-server-commands">mixtape-hub — hub server commands</a></li><li><a class="toc-link depth-2" href="#environment-variables">Environment variables</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

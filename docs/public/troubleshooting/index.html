@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Troubleshooting — Mixtape Docs</title>
+<meta name="description" content="Practical fixes for hub installation, pairing errors, passkey issues, sync delays, saving refusals, and MCP sandbox problems.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/troubleshooting/">
+<link rel="alternate" type="text/markdown" title="Troubleshooting (Markdown)" href="https://docs.mixtapeai.dev/troubleshooting.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/troubleshooting/">
+<meta property="og:title" content="Troubleshooting — Mixtape Docs">
+<meta property="og:description" content="Practical fixes for hub installation, pairing errors, passkey issues, sync delays, saving refusals, and MCP sandbox problems.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/" aria-current="page"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow eyebrow-all">Reference</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/troubleshooting.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/troubleshooting.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Troubleshooting</h1>
+        <p class="page-lede">Practical fixes for hub installation, pairing errors, passkey issues, sync delays, saving refusals, and MCP sandbox problems.</p>
+      </header>
+      <div class="prose">
+        <h2 id="hub-installation">Hub installation<a class="heading-anchor" href="#hub-installation" aria-label="Link to Hub installation">#</a></h2>
+<h3 id="installer-pauses-at-putting-the-hub-on-your-tailscale-network">Installer pauses at &quot;Putting the hub on your Tailscale network&quot;<a class="heading-anchor" href="#installer-pauses-at-putting-the-hub-on-your-tailscale-network" aria-label="Link to Installer pauses at &quot;Putting the hub on your Tailscale network&quot;">#</a></h3>
+<p>Tailscale is waiting for you to enable HTTPS Certificates or Serve on your tailnet. Open the link Tailscale printed in your browser, approve it, and the installer continues automatically.</p>
+<h3 id="couldnt-keep-your-services-running-after-you-log-out">&quot;Couldn't keep your services running after you log out&quot;<a class="heading-anchor" href="#couldnt-keep-your-services-running-after-you-log-out" aria-label="Link to &quot;Couldn&#39;t keep your services running after you log out&quot;">#</a></h3>
+<p>Enable systemd lingering for your user so the hub stays running when no SSH/desktop session is open:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">sudo loginctl enable-linger &quot;$USER&quot;</code></pre></div>
+<h3 id="the-hub-service-isnt-running">&quot;The hub service isn't running&quot;<a class="heading-anchor" href="#the-hub-service-isnt-running" aria-label="Link to &quot;The hub service isn&#39;t running&quot;">#</a></h3>
+<p>Check the logs — most often <code>~/.config/mixtape/hub.toml</code> has a syntax error or unknown key:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">journalctl --user -u mixtape-hub -n 30</code></pre></div>
+<p>Fix <code>hub.toml</code>, then restart: <code>systemctl --user restart mixtape-hub</code>.</p>
+<h3 id="couldnt-tell-which-tailscale-login-this-machine-uses">&quot;Couldn't tell which Tailscale login this machine uses&quot;<a class="heading-anchor" href="#couldnt-tell-which-tailscale-login-this-machine-uses" aria-label="Link to &quot;Couldn&#39;t tell which Tailscale login this machine uses&quot;">#</a></h3>
+<p>The hub machine is signed into Tailscale with a tag (tagged devices have no user login). Create <code>~/.config/mixtape/hub.toml</code> manually from <code>deploy/hub.example.toml</code> and put your personal Tailscale login in <code>allowed_logins</code>.</p>
+<h2 id="adding-a-machine-pairing">Adding a machine &amp; pairing<a class="heading-anchor" href="#adding-a-machine-pairing" aria-label="Link to Adding a machine &amp; pairing">#</a></h2>
+<h3 id="command-not-found-mixtaped"><code>command not found: mixtaped</code><a class="heading-anchor" href="#command-not-found-mixtaped" aria-label="Link to command not found: mixtaped">#</a></h3>
+<ul><li>Use the full <code>curl &lt;hub&gt;/install | sh -s -- &lt;code&gt;</code> command from <strong>Machines → Add a machine</strong>; it downloads and pairs <code>mixtaped</code> in one step.</li><li>On macOS (or minimal shells), <code>~/.local/bin</code> may not be on your <code>PATH</code>. Run <code>~/.local/bin/mixtaped</code> or add <code>~/.local/bin</code> to your shell profile.</li></ul>
+<h3 id="curl-22-error-403"><code>curl: (22) … error: 403</code><a class="heading-anchor" href="#curl-22-error-403" aria-label="Link to curl: (22) … error: 403">#</a></h3>
+<p>The hub only answers logins listed in <code>allowed_logins</code>. Run <code>tailscale status</code> on the machine to confirm it is on your tailnet and signed in as your personal login (not a tagged device).</p>
+<h3 id="curl-22-error-400-or-this-hub-has-no-mixtaped-build-for"><code>curl: (22) … error: 400</code> or &quot;This hub has no mixtaped build for …&quot;<a class="heading-anchor" href="#curl-22-error-400-or-this-hub-has-no-mixtaped-build-for" aria-label="Link to curl: (22) … error: 400 or &quot;This hub has no mixtaped build for …&quot;">#</a></h3>
+<p>The hub's <code>&lt;state_dir&gt;/dist/</code> folder does not have a <code>mixtaped-&lt;os&gt;-&lt;cpu&gt;</code> build for this machine. Re-run <code>deploy/get.sh</code> on the hub to download all four platform builds, or build the missing target manually (<a href="/install-hub/#providing-mixtaped-builds-to-hand-out">Installing the Hub</a>).</p>
+<h3 id="that-pairing-code-is-wrong-has-expired-or-was-already-used">&quot;That pairing code is wrong, has expired or was already used&quot;<a class="heading-anchor" href="#that-pairing-code-is-wrong-has-expired-or-was-already-used" aria-label="Link to &quot;That pairing code is wrong, has expired or was already used&quot;">#</a></h3>
+<p>Pairing codes are single-use and valid for 15 minutes. After 5 wrong guesses in a minute the hub rate-limits; after 20 wrong guesses it invalidates all pending codes. Press <strong>Add a machine</strong> on the hub to generate a fresh code.</p>
+<h3 id="this-hubs-address-is-pair-using-that">&quot;This hub's address is …; pair using that&quot;<a class="heading-anchor" href="#this-hubs-address-is-pair-using-that" aria-label="Link to &quot;This hub&#39;s address is …; pair using that&quot;">#</a></h3>
+<p>Use the exact <code>https://&lt;host&gt;.ts.net:&lt;port&gt;</code> address configured in <code>public_url</code>, never an IP address or short hostname.</p>
+<h2 id="passkeys">Passkeys<a class="heading-anchor" href="#passkeys" aria-label="Link to Passkeys">#</a></h2>
+<h3 id="locked-out-or-missed-the-30-minute-first-run-window">Locked out or missed the 30-minute first-run window<a class="heading-anchor" href="#locked-out-or-missed-the-30-minute-first-run-window" aria-label="Link to Locked out or missed the 30-minute first-run window">#</a></h3>
+<p>On the hub machine, run:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtape-hub setup</code></pre></div>
+<p>Open the printed one-time URL (or scan its QR code) within 15 minutes to enrol a new passkey.</p>
+<h3 id="this-passkey-cant-sign-updates-add-a-passkey-that-can-sign-es256-or-ed25519">&quot;This passkey can't sign updates. Add a passkey that can sign (ES256 or Ed25519).&quot;<a class="heading-anchor" href="#this-passkey-cant-sign-updates-add-a-passkey-that-can-sign-es256-or-ed25519" aria-label="Link to &quot;This passkey can&#39;t sign updates. Add a passkey that can sign (ES256 or Ed25519).&quot;">#</a></h3>
+<p>Some authenticators generate RSA keys only, which Mixtape does not accept for signing updates. Use Touch ID, Face ID, a phone passkey, a FIDO2 security key, or a password manager that produces ES256 or Ed25519 passkeys.</p>
+<h3 id="this-browser-cant-use-passkeys">&quot;This browser can't use passkeys&quot;<a class="heading-anchor" href="#this-browser-cant-use-passkeys" aria-label="Link to &quot;This browser can&#39;t use passkeys&quot;">#</a></h3>
+<p>Ensure you are opening the hub over its <code>https://</code> <code>ts.net</code> URL in a current browser. Passkeys do not work over plain <code>http://</code> or raw IP addresses.</p>
+<h2 id="syncing-mixtaped">Syncing &amp; <code>mixtaped</code><a class="heading-anchor" href="#syncing-mixtaped" aria-label="Link to Syncing &amp; mixtaped">#</a></h2>
+<h3 id="a-machine-is-not-picking-up-changes">A machine is not picking up changes<a class="heading-anchor" href="#a-machine-is-not-picking-up-changes" aria-label="Link to A machine is not picking up changes">#</a></h3>
+<p>First inspect <strong>Machines</strong> on the hub to see the last update applied and last seen time. Then run on the machine:</p>
+<p>Linux:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">systemctl --user status mixtaped.timer
+systemctl --user status mixtaped-wake
+journalctl --user -u mixtaped -n 50
+mixtaped run --dry-run</code></pre></div>
+<p>macOS:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">launchctl print &quot;gui/$(id -u)/dev.mixtapeai.mixtaped&quot; | grep -E 'state|last exit'
+tail -n 50 ~/Library/Logs/mixtaped.log
+~/.local/bin/mixtaped run --dry-run</code></pre></div>
+<p>If the Linux timer is inactive, re-enable it:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">systemctl --user enable --now mixtaped.timer mixtaped-wake.service
+loginctl enable-linger &quot;$USER&quot;</code></pre></div>
+<h3 id="delegated-update-refused-because-the-clock-is-not-synchronized-linux">Delegated update refused because the clock is not synchronized (Linux)<a class="heading-anchor" href="#delegated-update-refused-because-the-clock-is-not-synchronized-linux" aria-label="Link to Delegated update refused because the clock is not synchronized (Linux)">#</a></h3>
+<p>On Linux, <code>mixtaped</code> checks <code>timedatectl</code> before accepting a delegated update to ensure delegation expiry checks are trustworthy. Fix NTP sync on the machine, send an owner-signed update, or set <code>MIXTAPE_SKIP_CLOCK_SYNC_CHECK=1</code> if the machine syncs time outside systemd.</p>
+<h3 id="newly-paired-machine-refuses-background-updates">Newly paired machine refuses background updates<a class="heading-anchor" href="#newly-paired-machine-refuses-background-updates" aria-label="Link to Newly paired machine refuses background updates">#</a></h3>
+<p>If your hub's updates already include signed <code>client_builds</code> digests, a freshly paired machine may wait for one owner-signed update before accepting delegated background updates. Open <strong>Settings → Updates</strong> and press <strong>Send update</strong> once with your passkey.</p>
+<h3 id="refused-release">&quot;refused release …&quot;<a class="heading-anchor" href="#refused-release" aria-label="Link to &quot;refused release …&quot;">#</a></h3>
+<ul><li>The machine trusts the passkeys it learned at pairing (plus newer passkeys introduced by updates signed by an already-trusted passkey). If you signed with a newly added passkey before the machine learned about it, send one update with an older passkey first — or pair the machine again.</li><li>If a machine is running a very old <code>mixtaped</code> build from before full-scope background sync, upgrade <code>mixtaped</code> on that machine or send an owner-signed update.</li></ul>
+<h3 id="is-your-own-folder-or-file-or-was-left-alone">&quot;… is your own folder or file&quot; or &quot;… was left alone&quot;<a class="heading-anchor" href="#is-your-own-folder-or-file-or-was-left-alone" aria-label="Link to &quot;… is your own folder or file&quot; or &quot;… was left alone&quot;">#</a></h3>
+<p><code>mixtaped</code> never overwrites your own unmanaged files or symlinks. To let Mixtape take over links previously created by an older dotfiles script pointing into a folder (such as <code>~/Knowledge</code>), add <code>adopt = [&quot;~/Knowledge&quot;]</code> to <code>~/.config/mixtape/client.toml</code> (or pass <code>--adopt ~/Knowledge</code> to <code>mixtaped pair</code>).</p>
+<h3 id="skill-links-keep-changing-back">Skill links keep changing back<a class="heading-anchor" href="#skill-links-keep-changing-back" aria-label="Link to Skill links keep changing back">#</a></h3>
+<p>Another dotfiles manager or old link script is still running on the machine and competing with <code>mixtaped</code>. Disable the older script or timer.</p>
+<h2 id="saving-edits">Saving edits<a class="heading-anchor" href="#saving-edits" aria-label="Link to Saving edits">#</a></h2>
+<ul><li><strong>&quot;The file changed since you opened it.&quot;</strong> Another edit or agent commit landed while the editor was open. Copy your changes, reload the page, and save again.</li><li><strong>&quot;This file has uncommitted changes made outside Mixtape.&quot;</strong> Commit or discard your local uncommitted edits in that git repo first.</li><li><strong>&quot;… is on <code>&lt;branch&gt;</code>, not <code>main</code>.&quot;</strong> Mixtape commits project edits only to <code>main</code>. Switch the repo back to <code>main</code>.</li><li><strong>&quot;This repo has no git name and email set.&quot;</strong> Run <code>git config --global user.name &quot;...&quot;</code> and <code>git config --global user.email &quot;...&quot;</code> on the hub machine.</li></ul>
+<h2 id="mcp-servers-sandbox">MCP servers &amp; sandbox<a class="heading-anchor" href="#mcp-servers-sandbox" aria-label="Link to MCP servers &amp; sandbox">#</a></h2>
+<h3 id="hub-run-mcp-server-shows-not-started">Hub-run MCP server shows &quot;Not started&quot;<a class="heading-anchor" href="#hub-run-mcp-server-shows-not-started" aria-label="Link to Hub-run MCP server shows &quot;Not started&quot;">#</a></h3>
+<p>The hub requires root-owned <code>bubblewrap</code> (<code>/usr/bin/bwrap</code> or <code>/bin/bwrap</code>, or <code>MIXTAPE_HUB_BWRAP</code>) to start <code>kind = &quot;hub&quot;</code> servers. Install the <code>bubblewrap</code> package and restart <code>mixtape-hub</code>. On Ubuntu 24.04+, if AppArmor restricts unprivileged user namespaces, ensure bubblewrap is allowed to create user namespaces.</p>
+<h3 id="projectroots-outside-home-fails-on-linux"><code>project_roots</code> outside <code>$HOME</code> fails on Linux<a class="heading-anchor" href="#projectroots-outside-home-fails-on-linux" aria-label="Link to project_roots outside $HOME fails on Linux">#</a></h3>
+<p><code>mixtaped.service</code> runs with <code>ProtectSystem=strict</code>. Run <code>mixtaped sandbox-paths</code> to print the <code>ReadWritePaths=</code> lines needed for paths outside <code>$HOME</code>, add them to your unit (or re-run the installer), and reload systemd (<code>systemctl --user daemon-reload</code>).</p>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/security/"><span class="pager-dir">← Previous</span><span class="pager-title">Security</span></a>
+          
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#hub-installation">Hub installation</a></li><li><a class="toc-link depth-3" href="#installer-pauses-at-putting-the-hub-on-your-tailscale-network">Installer pauses at &quot;Putting the hub on your Tailscale network&quot;</a></li><li><a class="toc-link depth-3" href="#couldnt-keep-your-services-running-after-you-log-out">&quot;Couldn't keep your services running after you log out&quot;</a></li><li><a class="toc-link depth-3" href="#the-hub-service-isnt-running">&quot;The hub service isn't running&quot;</a></li><li><a class="toc-link depth-3" href="#couldnt-tell-which-tailscale-login-this-machine-uses">&quot;Couldn't tell which Tailscale login this machine uses&quot;</a></li><li><a class="toc-link depth-2" href="#adding-a-machine-pairing">Adding a machine &amp; pairing</a></li><li><a class="toc-link depth-3" href="#command-not-found-mixtaped">command not found: mixtaped</a></li><li><a class="toc-link depth-3" href="#curl-22-error-403">curl: (22) … error: 403</a></li><li><a class="toc-link depth-3" href="#curl-22-error-400-or-this-hub-has-no-mixtaped-build-for">curl: (22) … error: 400 or &quot;This hub has no mixtaped build for …&quot;</a></li><li><a class="toc-link depth-3" href="#that-pairing-code-is-wrong-has-expired-or-was-already-used">&quot;That pairing code is wrong, has expired or was already used&quot;</a></li><li><a class="toc-link depth-3" href="#this-hubs-address-is-pair-using-that">&quot;This hub's address is …; pair using that&quot;</a></li><li><a class="toc-link depth-2" href="#passkeys">Passkeys</a></li><li><a class="toc-link depth-3" href="#locked-out-or-missed-the-30-minute-first-run-window">Locked out or missed the 30-minute first-run window</a></li><li><a class="toc-link depth-3" href="#this-passkey-cant-sign-updates-add-a-passkey-that-can-sign-es256-or-ed25519">&quot;This passkey can't sign updates. Add a passkey that can sign (ES256 or Ed25519).&quot;</a></li><li><a class="toc-link depth-3" href="#this-browser-cant-use-passkeys">&quot;This browser can't use passkeys&quot;</a></li><li><a class="toc-link depth-2" href="#syncing-mixtaped">Syncing &amp; mixtaped</a></li><li><a class="toc-link depth-3" href="#a-machine-is-not-picking-up-changes">A machine is not picking up changes</a></li><li><a class="toc-link depth-3" href="#delegated-update-refused-because-the-clock-is-not-synchronized-linux">Delegated update refused because the clock is not synchronized (Linux)</a></li><li><a class="toc-link depth-3" href="#newly-paired-machine-refuses-background-updates">Newly paired machine refuses background updates</a></li><li><a class="toc-link depth-3" href="#refused-release">&quot;refused release …&quot;</a></li><li><a class="toc-link depth-3" href="#is-your-own-folder-or-file-or-was-left-alone">&quot;… is your own folder or file&quot; or &quot;… was left alone&quot;</a></li><li><a class="toc-link depth-3" href="#skill-links-keep-changing-back">Skill links keep changing back</a></li><li><a class="toc-link depth-2" href="#saving-edits">Saving edits</a></li><li><a class="toc-link depth-2" href="#mcp-servers-sandbox">MCP servers &amp; sandbox</a></li><li><a class="toc-link depth-3" href="#hub-run-mcp-server-shows-not-started">Hub-run MCP server shows &quot;Not started&quot;</a></li><li><a class="toc-link depth-3" href="#projectroots-outside-home-fails-on-linux">project_roots outside $HOME fails on Linux</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

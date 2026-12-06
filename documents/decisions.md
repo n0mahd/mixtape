@@ -3438,3 +3438,29 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   restore); `crates/mixtape-web/tests/artifacts_api.rs`, `artifacts_cli.rs`;
   `crates/mixtape-fs/tests/artifact_mirror.rs`; `crates/mixtape-client/tests/artifacts_here.rs`;
   `gate::tests::no_surface_ever_allows_same_origin`.
+
+## 0112 · 2026-12-05 · Public documentation site at docs.mixtapeai.dev
+- **Context.** Mixtape's setup, background sync, MCP gateway, keystore, CLI, and built-in
+  MCP server have grown well past the brief `README.md` and `documents/guide/` pages. Both
+  people installing Mixtape and AI agents operating a user's hub need one clear, searchable,
+  machine-readable documentation site that stays in step with the code.
+- **Decision.**
+  - Add `docs/` as a static documentation site served on `docs.mixtapeai.dev` by its own
+    assets-only Cloudflare Worker (`mixtape-docs` in `docs/wrangler.jsonc`, matching
+    decisions 0017 and 0065). Deploy: `cd docs && npx wrangler deploy`.
+  - Author all documentation in plain Markdown with frontmatter under `docs/content/` and
+    compile into `docs/public/` with `docs/build.mjs` (zero external dependencies: Node.js
+    built-ins only). Shared fonts and marks are copied from `site/public/` during the build
+    so brand assets have one source.
+  - Design for both humans and AI agents: Tactile Studio HTML pages (`docs/assets/docs.css`,
+    `docs/assets/docs.js`) with light/dark/system switch, instant client-side search
+    (`search-index.json`), and one-click Copy Markdown; plus raw `/<slug>.md` files,
+    `/llms.txt`, `/llms-full.txt`, `/sitemap.xml`, and `/robots.txt`.
+  - Keep docs from drifting: `node docs/build.mjs --check` fails on broken internal links
+    or anchors, missing MCP tools (compared against `crates/mixtape-web/src/core_mcp/tools.json`),
+    missing CLI nouns (compared against `crates/mixtape-client/src/cli/mod.rs`), or a stale
+    `docs/public/`. `.github/workflows/ci.yml` runs it on every push and PR, and `AGENTS.md`
+    requires updating `docs/` in the same commit as user- or agent-facing changes.
+- **Consequences.** Zero npm install or framework churn for docs; fast sub-second rebuilds;
+  agents can fetch `https://docs.mixtapeai.dev/llms.txt` or any `.md` page directly; CI
+  catches forgotten rebuilds and undocumented MCP tools or CLI command groups.

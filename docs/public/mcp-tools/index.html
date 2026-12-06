@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Built-in MCP Server Reference — Mixtape Docs</title>
+<meta name="description" content="Complete input schemas and behaviour for every tool on Mixtape&#39;s built-in MCP server (/gateway/mixtape).">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/mcp-tools/">
+<link rel="alternate" type="text/markdown" title="Built-in MCP Server Reference (Markdown)" href="https://docs.mixtapeai.dev/mcp-tools.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/mcp-tools/">
+<meta property="og:title" content="Built-in MCP Server Reference — Mixtape Docs">
+<meta property="og:description" content="Complete input schemas and behaviour for every tool on Mixtape&#39;s built-in MCP server (/gateway/mixtape).">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/" aria-current="page"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow eyebrow-all">For AI agents</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/mcp-tools.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/mcp-tools.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Built-in MCP Server Reference</h1>
+        <p class="page-lede">Complete input schemas and behaviour for every tool on Mixtape's built-in MCP server (/gateway/mixtape).</p>
+      </header>
+      <div class="prose">
+        <p>Every Mixtape hub exposes a built-in Streamable HTTP MCP server at <code>&lt;hub&gt;/gateway/mixtape</code>. Paired machines authenticate with their per-machine gateway token. Every write tool commits to git on the hub (<code>Mixtape-Change: mcp</code>) and syncs automatically while background sync is on.</p>
+<h2 id="read-tools">Read tools<a class="heading-anchor" href="#read-tools" aria-label="Link to Read tools">#</a></h2>
+<h3 id="mixtapestatus"><code>mixtape_status</code><a class="heading-anchor" href="#mixtapestatus" aria-label="Link to mixtape_status">#</a></h3>
+<p>Returns a summary of the Mixtape hub: counts of skills, instructions, memory notes, hooks, MCP servers, paired machines, unsent changes, pending review items, and hub URL.</p>
+<ul><li><strong>Arguments:</strong> none (<code>{}</code>).</li></ul>
+<h3 id="listmachines"><code>list_machines</code><a class="heading-anchor" href="#listmachines" aria-label="Link to list_machines">#</a></h3>
+<p>Lists paired and tracked machines, their last reported applied update, harness counts, gateway token state, and reported machine faults.</p>
+<ul><li><strong>Arguments:</strong> none (<code>{}</code>).</li></ul>
+<h3 id="listskills"><code>list_skills</code><a class="heading-anchor" href="#listskills" aria-label="Link to list_skills">#</a></h3>
+<p>Lists all Global (<code>private</code> and <code>public</code>) and project skills with scope, description, supporting files, and placement exceptions.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td>Filter by <code>&quot;all&quot;</code> (default), <code>&quot;global&quot;</code>, <code>&quot;private&quot;</code>, <code>&quot;public&quot;</code>, or a registered project name.</td></tr></tbody></table></div>
+<h3 id="readskill"><code>read_skill</code><a class="heading-anchor" href="#readskill" aria-label="Link to read_skill">#</a></h3>
+<p>Reads a skill's <code>SKILL.md</code> or an optional supporting/reference file inside its folder.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Skill slug (lowercase letters, digits, single hyphens).</td></tr><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;private&quot;</code> (default), <code>&quot;public&quot;</code>, or a registered project name.</td></tr><tr><td><code>file</code></td><td><code>string</code></td><td>No</td><td>Relative file path inside the skill folder (defaults to <code>&quot;SKILL.md&quot;</code>).</td></tr></tbody></table></div>
+<h3 id="listinstructions"><code>list_instructions</code><a class="heading-anchor" href="#listinstructions" aria-label="Link to list_instructions">#</a></h3>
+<p>Lists Global and project instruction files (<code>AGENTS.md</code> and <code>CLAUDE.md</code>).</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;all&quot;</code> (default), <code>&quot;global&quot;</code>, or a registered project name.</td></tr></tbody></table></div>
+<h3 id="readinstruction"><code>read_instruction</code><a class="heading-anchor" href="#readinstruction" aria-label="Link to read_instruction">#</a></h3>
+<p>Reads Global <code>AGENTS.md</code> or a project's <code>AGENTS.md</code> / <code>CLAUDE.md</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;global&quot;</code> (default) or a registered project name.</td></tr><tr><td><code>file</code></td><td><code>string</code></td><td>No</td><td><code>&quot;AGENTS.md&quot;</code> (default) or <code>&quot;CLAUDE.md&quot;</code> (project scopes only).</td></tr></tbody></table></div>
+<h3 id="listmemory"><code>list_memory</code><a class="heading-anchor" href="#listmemory" aria-label="Link to list_memory">#</a></h3>
+<p>Lists store memory notes in the Knowledge repo, optionally filtered by kind, host, or search query.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>kind</code></td><td><code>string</code></td><td>No</td><td>Filter by frontmatter <code>type</code>: <code>&quot;user&quot;</code>, <code>&quot;feedback&quot;</code>, <code>&quot;project&quot;</code>, or <code>&quot;reference&quot;</code>.</td></tr><tr><td><code>host</code></td><td><code>string</code></td><td>No</td><td>Filter by frontmatter <code>host</code> (e.g. <code>&quot;all&quot;</code> or a machine name).</td></tr><tr><td><code>query</code></td><td><code>string</code></td><td>No</td><td>Case-insensitive substring match against note name or description.</td></tr></tbody></table></div>
+<h3 id="readmemory"><code>read_memory</code><a class="heading-anchor" href="#readmemory" aria-label="Link to read_memory">#</a></h3>
+<p>Reads a store memory note from the Knowledge repo (including frontmatter and body).</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Memory note name (file stem) or repo-relative path under <code>memory/</code>.</td></tr></tbody></table></div>
+<h3 id="listhooks"><code>list_hooks</code><a class="heading-anchor" href="#listhooks" aria-label="Link to list_hooks">#</a></h3>
+<p>Lists all hooks managed by Mixtape (Global and project hooks) with their event, matcher, harnesses, and machine limits.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;all&quot;</code> (default), <code>&quot;global&quot;</code>, or a registered project name.</td></tr></tbody></table></div>
+<h3 id="readhook"><code>read_hook</code><a class="heading-anchor" href="#readhook" aria-label="Link to read_hook">#</a></h3>
+<p>Reads a hook's <code>hook.toml</code>, <code>run.sh</code>, and any carried script files inside its folder.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Hook slug (lowercase letters, digits, single hyphens).</td></tr><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;global&quot;</code> (default) or a registered project name.</td></tr></tbody></table></div>
+<h3 id="listmcpservers"><code>list_mcp_servers</code><a class="heading-anchor" href="#listmcpservers" aria-label="Link to list_mcp_servers">#</a></h3>
+<p>Lists configured MCP servers (<code>local</code>, <code>hub</code>, <code>remote</code>, and the built-in <code>mixtape</code> server) and keystore key names (never key values).</p>
+<ul><li><strong>Arguments:</strong> none (<code>{}</code>).</li></ul>
+<h3 id="listproposals"><code>list_proposals</code><a class="heading-anchor" href="#listproposals" aria-label="Link to list_proposals">#</a></h3>
+<p>Lists what paired machines proposed and is waiting for the owner on the hub (notes, skills, hooks, edits): id, kind, machine, destination, and scanner flags. Never returns raw file contents; the owner reviews and imports or declines them on the hub.</p>
+<ul><li><strong>Arguments:</strong> none (<code>{}</code>).</li></ul>
+<h2 id="write-tools">Write tools<a class="heading-anchor" href="#write-tools" aria-label="Link to Write tools">#</a></h2>
+<p>All write tools perform atomic git commits on the hub. While background sync is enabled, changes distribute automatically; when paused, they wait for the owner on the hub.</p>
+<h3 id="upsertskill"><code>upsert_skill</code><a class="heading-anchor" href="#upsertskill" aria-label="Link to upsert_skill">#</a></h3>
+<p>Creates or updates a skill's <code>SKILL.md</code> and optional supporting text files in one git commit.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Skill slug (lowercase <code>a-z</code>, <code>0-9</code>, single hyphens).</td></tr><tr><td><code>content</code></td><td><code>string</code></td><td>Yes</td><td>Full text of <code>SKILL.md</code> (frontmatter + markdown body).</td></tr><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;private&quot;</code> (default) or a registered project name. Public skills are edited by hand.</td></tr><tr><td><code>files</code></td><td><code>array</code></td><td>No</td><td>Optional supporting UTF-8 text files (<code>{ &quot;path&quot;: &quot;references/guide.md&quot;, &quot;content&quot;: &quot;...&quot; }</code>, max 256 KiB each).</td></tr></tbody></table></div>
+<h3 id="deleteskill"><code>delete_skill</code><a class="heading-anchor" href="#deleteskill" aria-label="Link to delete_skill">#</a></h3>
+<p>Safely deletes a skill folder and removes its placement entry in one git commit.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Skill slug to delete.</td></tr><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;private&quot;</code> (default), <code>&quot;public&quot;</code>, or a registered project name.</td></tr></tbody></table></div>
+<h3 id="setskillagents"><code>set_skill_agents</code><a class="heading-anchor" href="#setskillagents" aria-label="Link to set_skill_agents">#</a></h3>
+<p>Turns a skill on or off for one agent (or every agent) in <code>mixtape/placements.toml</code> in one git commit.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Skill slug.</td></tr><tr><td><code>on</code></td><td><code>boolean</code></td><td>Yes</td><td><code>true</code> turns it on, <code>false</code> turns it off.</td></tr><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;private&quot;</code> (default), <code>&quot;public&quot;</code>, or a registered project name.</td></tr><tr><td><code>agent</code></td><td><code>string</code></td><td>No</td><td>Agent ID (e.g. <code>&quot;claude-code&quot;</code>, <code>&quot;codex&quot;</code>, <code>&quot;opencode&quot;</code>, <code>&quot;pi&quot;</code>, <code>&quot;antigravity&quot;</code>, <code>&quot;cursor&quot;</code>, <code>&quot;gemini-cli&quot;</code>). Omit for every agent.</td></tr></tbody></table></div>
+<h3 id="setskillplacement"><code>set_skill_placement</code><a class="heading-anchor" href="#setskillplacement" aria-label="Link to set_skill_placement">#</a></h3>
+<p>Updates a skill's placement exceptions (<code>agents_off</code> and/or <code>only_projects</code>) in <code>mixtape/placements.toml</code> in one git commit.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Skill slug.</td></tr><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;private&quot;</code> (default), <code>&quot;public&quot;</code>, or a registered project name.</td></tr><tr><td><code>agents_off</code></td><td><code>string[]</code></td><td>No</td><td>Agent IDs to switch off (pass <code>[]</code> to enable for all agents).</td></tr><tr><td><code>only_projects</code></td><td><code>string[] | null</code></td><td>No</td><td>For Global skills: restrict to named registered projects, or <code>null</code> for global everywhere.</td></tr></tbody></table></div>
+<h3 id="addskillfromgithub"><code>add_skill_from_github</code><a class="heading-anchor" href="#addskillfromgithub" aria-label="Link to add_skill_from_github">#</a></h3>
+<p>Imports skills from a public GitHub repository (<code>owner/repo</code>, a GitHub URL, or a folder URL). Every file is verified against its git SHA and scanned; a flagged skill or one containing a runnable script is refused (the owner can still add those on the hub's <strong>Add from GitHub</strong> page).</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>repo</code></td><td><code>string</code></td><td>Yes</td><td><code>owner/repo</code> or a <code>github.com</code> URL.</td></tr><tr><td><code>git_ref</code></td><td><code>string</code></td><td>No</td><td>Branch, tag, or commit (defaults to repository default branch).</td></tr><tr><td><code>target</code></td><td><code>string</code></td><td>No</td><td><code>&quot;private&quot;</code> (Global, default) or a registered project name.</td></tr><tr><td><code>names</code></td><td><code>string[]</code></td><td>No</td><td>Specific skill names to import; omit to import every skill found.</td></tr></tbody></table></div>
+<h3 id="upsertinstruction"><code>upsert_instruction</code><a class="heading-anchor" href="#upsertinstruction" aria-label="Link to upsert_instruction">#</a></h3>
+<p>Creates or updates Global <code>AGENTS.md</code> or a project's <code>AGENTS.md</code> / <code>CLAUDE.md</code> in one git commit.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>content</code></td><td><code>string</code></td><td>Yes</td><td>Full markdown content of the instruction file.</td></tr><tr><td><code>scope</code></td><td><code>string</code></td><td>No</td><td><code>&quot;global&quot;</code> (default) or a registered project name.</td></tr><tr><td><code>file</code></td><td><code>string</code></td><td>No</td><td><code>&quot;AGENTS.md&quot;</code> (default) or <code>&quot;CLAUDE.md&quot;</code> (project scopes only).</td></tr></tbody></table></div>
+<h3 id="upsertmemory"><code>upsert_memory</code><a class="heading-anchor" href="#upsertmemory" aria-label="Link to upsert_memory">#</a></h3>
+<p>Creates or updates a store memory note under <code>memory/</code> in the Knowledge repo in one git commit.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Note slug (e.g. <code>&quot;deploy-notes&quot;</code> → <code>memory/deploy-notes.md</code>) or relative path under <code>memory/</code>.</td></tr><tr><td><code>content</code></td><td><code>string</code></td><td>Yes</td><td>Full markdown content (with optional YAML frontmatter).</td></tr></tbody></table></div>
+<h3 id="upserthook"><code>upsert_hook</code><a class="heading-anchor" href="#upserthook" aria-label="Link to upsert_hook">#</a></h3>
+<p>Creates or updates a Global hook (<code>hook.toml</code>, <code>run.sh</code>, and executable carried script) in <code>hooks/&lt;name&gt;/</code> in one git commit. Runs the exact same validation and secret checks as the hub UI.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>Yes</td><td>Hook slug (lowercase <code>a-z</code>, <code>0-9</code>, single hyphens).</td></tr><tr><td><code>event</code></td><td><code>string</code></td><td>Yes</td><td>One of <code>&quot;session-start&quot;</code>, <code>&quot;user-prompt&quot;</code>, <code>&quot;pre-tool-use&quot;</code>, <code>&quot;post-tool-use&quot;</code>, <code>&quot;stop&quot;</code>.</td></tr><tr><td><code>script_filename</code></td><td><code>string</code></td><td>Yes</td><td>Plain filename for the carried script inside <code>hooks/&lt;name&gt;/</code> (must not be <code>hook.toml</code> or <code>run.sh</code>).</td></tr><tr><td><code>script_content</code></td><td><code>string</code></td><td>Yes</td><td>Executable script text (must include a <code>#!</code> shebang; secrets refused).</td></tr><tr><td><code>description</code></td><td><code>string</code></td><td>No</td><td>One-line description for <code>hook.toml</code>.</td></tr><tr><td><code>matcher</code></td><td><code>string | null</code></td><td>No</td><td>Optional tool matcher for tool events (<code>pre-tool-use</code>, <code>post-tool-use</code>).</td></tr><tr><td><code>timeout</code></td><td><code>integer | null</code></td><td>No</td><td>Optional timeout in seconds.</td></tr><tr><td><code>harnesses</code></td><td><code>string[] | null</code></td><td>No</td><td>Optional list of supporting harness IDs (omit for all supporting harnesses).</td></tr><tr><td><code>machines</code></td><td><code>string[] | null</code></td><td>No</td><td>Optional list of machine names to restrict the hook to.</td></tr></tbody></table></div>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/agents/"><span class="pager-dir">← Previous</span><span class="pager-title">For AI agents</span></a>
+          <a class="pager-card next" href="/cli/"><span class="pager-dir">Next →</span><span class="pager-title">CLI reference</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#read-tools">Read tools</a></li><li><a class="toc-link depth-3" href="#mixtapestatus">mixtape_status</a></li><li><a class="toc-link depth-3" href="#listmachines">list_machines</a></li><li><a class="toc-link depth-3" href="#listskills">list_skills</a></li><li><a class="toc-link depth-3" href="#readskill">read_skill</a></li><li><a class="toc-link depth-3" href="#listinstructions">list_instructions</a></li><li><a class="toc-link depth-3" href="#readinstruction">read_instruction</a></li><li><a class="toc-link depth-3" href="#listmemory">list_memory</a></li><li><a class="toc-link depth-3" href="#readmemory">read_memory</a></li><li><a class="toc-link depth-3" href="#listhooks">list_hooks</a></li><li><a class="toc-link depth-3" href="#readhook">read_hook</a></li><li><a class="toc-link depth-3" href="#listmcpservers">list_mcp_servers</a></li><li><a class="toc-link depth-3" href="#listproposals">list_proposals</a></li><li><a class="toc-link depth-2" href="#write-tools">Write tools</a></li><li><a class="toc-link depth-3" href="#upsertskill">upsert_skill</a></li><li><a class="toc-link depth-3" href="#deleteskill">delete_skill</a></li><li><a class="toc-link depth-3" href="#setskillagents">set_skill_agents</a></li><li><a class="toc-link depth-3" href="#setskillplacement">set_skill_placement</a></li><li><a class="toc-link depth-3" href="#addskillfromgithub">add_skill_from_github</a></li><li><a class="toc-link depth-3" href="#upsertinstruction">upsert_instruction</a></li><li><a class="toc-link depth-3" href="#upsertmemory">upsert_memory</a></li><li><a class="toc-link depth-3" href="#upserthook">upsert_hook</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>
