@@ -28,6 +28,84 @@ pub const GRANT_SECS: u64 = 12 * 3600;
 const ATTEMPTS: usize = 5;
 const WINDOW: Duration = Duration::from_mins(15);
 
+/// What a new share link holds, as the owner asked for it.
+pub(crate) struct NewLink {
+    pub label: String,
+    /// Pinned to one version, or the live one.
+    pub version: Option<mixtape_core::artifacts::VersionNo>,
+    /// Days until it expires (1 to 365), or never.
+    pub days: Option<u64>,
+    pub password: Option<String>,
+}
+
+/// Makes a share link for `slug` as `by` (the store refuses an agent) and answers its URL,
+/// shown this once: the store keeps only the token's hash. Needs the public listener and a
+/// share address.
+pub(crate) async fn create(
+    s: &crate::AppState,
+    st: std::sync::Arc<dyn mixtape_core::artifacts::port::ArtifactStore>,
+    by: mixtape_core::artifacts::Publisher,
+    slug: mixtape_core::artifacts::SiteSlug,
+    want: NewLink,
+) -> Result<Result<(ShareLink, String), mixtape_core::artifacts::port::StoreError>, crate::AppError>
+{
+    use crate::AppError;
+    let Some(origin) = s
+        .artifact_rt
+        .config
+        .public_origin()
+        .filter(|_| s.artifact_rt.config.listener())
+    else {
+        return Err(AppError::Bad(
+            "Share links need the public listener and a share address: set artifact_bind and artifact_public_url in hub.toml."
+                .into(),
+        ));
+    };
+    let t = super::now();
+    let expires_at = match want.days {
+        None => None,
+        Some(d) if (1..=365).contains(&d) => Some(t + 86_400 * d),
+        Some(_) => return Err(AppError::Bad("Pick when the link expires.".into())),
+    };
+    let password = match want.password.filter(|p| !p.is_empty()) {
+        None => None,
+        Some(pw) => {
+            if pw.chars().count() > 200 {
+                return Err(AppError::Bad("That password is too long.".into()));
+            }
+            let _permit = s
+                .artifact_rt
+                .unlock
+                .acquire()
+                .await
+                .map_err(|_| AppError::Internal)?;
+            Some(
+                tokio::task::spawn_blocking(move || hash_password(&pw))
+                    .await
+                    .map_err(|_| AppError::Internal)?
+                    .map_err(|e| {
+                        tracing::error!("share link: {e}");
+                        AppError::Internal
+                    })?,
+            )
+        }
+    };
+    let (token, token_hash) = new_token().map_err(|_| AppError::Internal)?;
+    let link = ShareLink {
+        id: new_id().map_err(|_| AppError::Internal)?,
+        token_hash,
+        version: want.version,
+        expires_at,
+        password,
+        pw_epoch: 0,
+        label: want.label.trim().to_owned(),
+        created_at: t,
+        revoked: false,
+    };
+    let made = super::blocking(move || st.create_share(&by, &slug, link)).await;
+    Ok(made.map(|link| (link, format!("{origin}/s/{token}/"))))
+}
+
 /// A fresh link token and its SHA-256.
 ///
 /// # Errors

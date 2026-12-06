@@ -18,8 +18,8 @@ use axum::routing::{get, post, put};
 use mixtape_core::artifacts::port::{ArtifactStore, StoreError};
 use mixtape_core::artifacts::wire::{NewComment, PublishFinish, PublishStart};
 use mixtape_core::artifacts::{
-    Artifact, BlobId, Domain, DomainName, DomainStatus, DomainTarget, Publisher, ShareLink,
-    SiteRef, SiteSlug, Target, VersionNo, Visibility, limits,
+    Artifact, BlobId, Domain, DomainName, DomainStatus, DomainTarget, Publisher, SiteRef, SiteSlug,
+    Target, VersionNo, Visibility, limits,
 };
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +78,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/settings/artifacts", post(settings_save))
 }
 
-async fn only_on(
+pub(crate) async fn only_on(
     State(s): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -145,7 +145,7 @@ struct ErrorJson {
 
 /// A store refusal for the page script, with a status that says what kind.
 #[allow(clippy::needless_pass_by_value)] // the refusal is spent here
-fn json_error(e: StoreError) -> Response {
+pub(crate) fn json_error(e: StoreError) -> Response {
     let status = match &e {
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Refused(_) => StatusCode::FORBIDDEN,
@@ -873,20 +873,6 @@ async fn share_create(
 ) -> Result<Response, AppError> {
     let st = store(&s)?;
     let slug = slug_of(&raw)?;
-    let Some(origin) = s
-        .artifact_rt
-        .config
-        .public_origin()
-        .filter(|_| s.artifact_rt.config.listener())
-    else {
-        return Ok(change::form_error(
-            &headers,
-            AppError::Bad(
-                "Share links need the public listener and a share address: set artifact_bind and artifact_public_url in hub.toml."
-                    .into(),
-            ),
-        ));
-    };
     let version = match f.version.as_str() {
         "" | "live" => None,
         n => Some(
@@ -897,59 +883,25 @@ async fn share_create(
                 .ok_or_else(|| AppError::Bad("Pick a version.".into()))?,
         ),
     };
-    let t = now();
-    let expires_at = match f.expires.as_str() {
+    let days = match f.expires.as_str() {
         "" | "never" => None,
         d => Some(
-            t + 86_400
-                * d.parse::<u64>()
-                    .ok()
-                    .filter(|d| (1..=365).contains(d))
-                    .ok_or_else(|| AppError::Bad("Pick when the link expires.".into()))?,
+            d.parse::<u64>()
+                .map_err(|_| AppError::Bad("Pick when the link expires.".into()))?,
         ),
     };
-    let password = if f.password.is_empty() {
-        None
-    } else {
-        if f.password.chars().count() > 200 {
-            return Err(AppError::Bad("That password is too long.".into()));
-        }
-        let pw = f.password.clone();
-        let _permit = s
-            .artifact_rt
-            .unlock
-            .acquire()
-            .await
-            .map_err(|_| AppError::Internal)?;
-        Some(
-            tokio::task::spawn_blocking(move || share::hash_password(&pw))
-                .await
-                .map_err(|_| AppError::Internal)?
-                .map_err(|e| {
-                    tracing::error!("share link: {e}");
-                    AppError::Internal
-                })?,
-        )
-    };
-    let (token, token_hash) = share::new_token().map_err(|_| AppError::Internal)?;
-    let link = ShareLink {
-        id: share::new_id().map_err(|_| AppError::Internal)?,
-        token_hash,
+    let want = share::NewLink {
+        label: f.label,
         version,
-        expires_at,
-        password,
-        pw_epoch: 0,
-        label: f.label.trim().to_owned(),
-        created_at: t,
-        revoked: false,
+        days,
+        password: Some(f.password),
     };
-    let s2 = slug.clone();
-    if let Err(e) = blocking(move || st.create_share(&Publisher::Owner, &s2, link)).await {
-        return Ok(form_error(&headers, e));
+    match share::create(&s, st, Publisher::Owner, slug.clone(), want).await {
+        // The token is shown on this answer only: the store keeps its hash.
+        Ok(Ok((_, url))) => render_detail(&s, &headers, slug, "sharing", None, "", Some(url)).await,
+        Ok(Err(e)) => Ok(form_error(&headers, e)),
+        Err(e) => Ok(change::form_error(&headers, e)),
     }
-    // The token is shown on this answer only: the store keeps its hash.
-    let url = format!("{origin}/s/{token}/");
-    render_detail(&s, &headers, slug, "sharing", None, "", Some(url)).await
 }
 
 async fn share_revoke(
@@ -1061,42 +1013,7 @@ async fn export(
 ) -> Result<Response, AppError> {
     let st = store(&s)?;
     let slug = slug_of(&raw)?;
-    let rt = Arc::clone(&s.artifact_rt);
-    let st2 = Arc::clone(&st);
-    let s2 = slug.clone();
-    let m = blocking(move || {
-        let Some(a) = st2.get(&s2)? else {
-            return Err(StoreError::NotFound);
-        };
-        let v = match q.v {
-            Some(n) => VersionNo::new(n).ok_or(StoreError::NotFound)?,
-            None => a
-                .live
-                .or(a.preview)
-                .or_else(|| VersionNo::new(a.latest))
-                .ok_or(StoreError::NotFound)?,
-        };
-        rt.manifests
-            .get(st2.as_ref(), &s2, v)?
-            .ok_or(StoreError::NotFound)
-    })
-    .await?;
-    let name = format!("{slug}-v{}.zip", m.version);
-    let body =
-        serve::stream_writer(move |out| mixtape_fs::artifacts::zip::export(st.as_ref(), &m, out));
-    let mut res = (
-        [
-            (header::CONTENT_TYPE, "application/zip".to_owned()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{name}\""),
-            ),
-        ],
-        body,
-    )
-        .into_response();
-    res.extensions_mut().insert(NoCompress);
-    Ok(res)
+    super::export_zip(Arc::clone(&s.artifact_rt), st, slug, q.v).await
 }
 
 // ---------------------------------------------------------------- uploads
@@ -1190,38 +1107,13 @@ async fn upload_zip(
         Target::Live
     };
     let done = blocking(move || {
-        let imported = mixtape_fs::artifacts::zip::import(st.as_ref(), &Publisher::Owner, &body)
-            .map_err(|e| match e {
-                mixtape_fs::artifacts::zip::ZipError::Store(e) => e,
-                other => StoreError::Invalid(other.to_string()),
-            })?;
-        let started = st.start(
+        super::publish_zip(
+            st.as_ref(),
             &Publisher::Owner,
-            PublishStart {
-                slug,
-                title,
-                description: None,
-                files: imported.files,
-                config: imported.config,
-                message: Some("Uploaded a .zip".into()),
-                target,
-            },
-        )?;
-        if !started.missing.is_empty() {
-            return Err(StoreError::Invalid(
-                "The zip's files didn't all reach the store.".into(),
-            ));
-        }
-        let mut published = st.finish(
-            &Publisher::Owner,
-            PublishFinish {
-                draft: started.draft,
-            },
-        )?;
-        let mut warnings = started.warnings;
-        warnings.append(&mut published.warnings);
-        published.warnings = warnings;
-        Ok(published)
+            (slug, title, "Uploaded a .zip".to_owned()),
+            target,
+            &body,
+        )
     })
     .await;
     match done {
@@ -1437,12 +1329,7 @@ pub(crate) struct DomainForm {
 csrf_field!(DomainForm);
 
 fn target_of(raw: &str) -> Result<DomainTarget, AppError> {
-    match raw {
-        "" | "all" => Ok(DomainTarget::AllPublic),
-        slug => Ok(DomainTarget::Artifact(
-            SiteSlug::new(slug).map_err(|e| AppError::Bad(e.0))?,
-        )),
-    }
+    domains::target_of(raw).map_err(AppError::Bad)
 }
 
 fn needs_listener(s: &AppState, headers: &HeaderMap) -> Option<Response> {
@@ -1465,36 +1352,13 @@ async fn domain_add(
     if let Some(r) = needs_listener(&s, &headers) {
         return Ok(r);
     }
-    let name = DomainName::parse(f.name.trim()).map_err(|e| AppError::Bad(e.0))?;
-    let target = match name {
-        DomainName::Wildcard(_) => DomainTarget::AllPublic,
-        DomainName::Exact(_) => target_of(&f.target)?,
-    };
-    let shown = name.display();
-    let d = Domain {
-        name,
-        challenge: domains::new_challenge().map_err(|_| AppError::Internal)?,
-        status: DomainStatus::PendingDns,
-        target,
-        checked_at: None,
-    };
-    let exists = {
-        let st = Arc::clone(&st);
-        let shown = shown.clone();
-        blocking(move || Ok(st.domains()?.iter().any(|x| x.name.display() == shown))).await?
-    };
-    if exists {
-        return Ok(change::form_error(
+    match domains::add(st, Publisher::Owner, &f.name, &f.target).await {
+        Ok(Ok(d)) => Ok(done(
             &headers,
-            AppError::Bad(format!("{shown} is already here.")),
-        ));
-    }
-    match blocking(move || st.upsert_domain(&Publisher::Owner, d)).await {
-        Ok(()) => Ok(done(
-            &headers,
-            &format!("/artifacts/domains?d={shown}&flash=added"),
+            &format!("/artifacts/domains?d={}&flash=added", d.name.display()),
         )),
-        Err(e) => Ok(form_error(&headers, e)),
+        Ok(Err(e)) => Ok(form_error(&headers, e)),
+        Err(e) => Ok(change::form_error(&headers, e)),
     }
 }
 
@@ -1508,17 +1372,15 @@ async fn domain_check(
         return Ok(r);
     }
     let name = f.name.trim().to_owned();
-    let st2 = Arc::clone(&st);
-    let n2 = name.clone();
-    let Some(mut d) =
-        blocking(move || Ok(st2.domains()?.into_iter().find(|d| d.name.display() == n2))).await?
-    else {
-        return Err(AppError::NotFound);
-    };
-    d.status = domains::check(s.artifact_rt.config.dns_resolver, &d).await;
-    d.checked_at = Some(now());
-    match blocking(move || st.upsert_domain(&Publisher::Owner, d)).await {
-        Ok(()) => Ok(done(
+    match domains::recheck(
+        s.artifact_rt.config.dns_resolver,
+        st,
+        Publisher::Owner,
+        &name,
+    )
+    .await?
+    {
+        Ok(_) => Ok(done(
             &headers,
             &format!("/artifacts/domains?d={name}&flash=checked"),
         )),

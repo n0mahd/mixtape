@@ -6,10 +6,14 @@
 //! Tailscale Funnel at the public listener.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mixtape_core::artifacts::dns::{self, QType, Record};
-use mixtape_core::artifacts::{Domain, DomainName, DomainStatus};
+use mixtape_core::artifacts::port::{ArtifactStore, StoreError};
+use mixtape_core::artifacts::{
+    Domain, DomainName, DomainStatus, DomainTarget, Publisher, SiteSlug,
+};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -244,6 +248,77 @@ pub fn records(d: &Domain) -> Vec<(&'static str, String, String)> {
         "your proxy (the machine running Caddy, cloudflared or Nginx)".to_owned(),
     ));
     out
+}
+
+/// What an exact domain serves, as the form and the API name it: `all` (or nothing) for
+/// every public artifact, else one artifact's slug.
+///
+/// # Errors
+/// Not a slug.
+pub(crate) fn target_of(raw: &str) -> Result<DomainTarget, String> {
+    match raw {
+        "" | "all" => Ok(DomainTarget::AllPublic),
+        slug => Ok(DomainTarget::Artifact(
+            SiteSlug::new(slug).map_err(|e| e.0)?,
+        )),
+    }
+}
+
+/// Adds `name` (exact or `*.base`, serving `target`; a wildcard always serves every public
+/// artifact) as `by`, waiting for its DNS record, and answers the name as shown. The store
+/// refuses an agent.
+pub(crate) async fn add(
+    st: Arc<dyn ArtifactStore>,
+    by: Publisher,
+    name: &str,
+    target: &str,
+) -> Result<Result<Domain, StoreError>, crate::AppError> {
+    use crate::AppError;
+    let name = DomainName::parse(name.trim()).map_err(|e| AppError::Bad(e.0))?;
+    let target = match name {
+        DomainName::Wildcard(_) => DomainTarget::AllPublic,
+        DomainName::Exact(_) => target_of(target).map_err(AppError::Bad)?,
+    };
+    let shown = name.display();
+    let d = Domain {
+        name,
+        challenge: new_challenge().map_err(|_| AppError::Internal)?,
+        status: DomainStatus::PendingDns,
+        target,
+        checked_at: None,
+    };
+    Ok(super::blocking(move || {
+        if st.domains()?.iter().any(|x| x.name.display() == shown) {
+            return Err(StoreError::Conflict(format!("{shown} is already here.")));
+        }
+        st.upsert_domain(&by, d.clone())?;
+        Ok(d)
+    })
+    .await)
+}
+
+/// Checks `name` again (DNS, then the routing probe) as `by` and keeps what it found.
+pub(crate) async fn recheck(
+    resolver: Option<SocketAddr>,
+    st: Arc<dyn ArtifactStore>,
+    by: Publisher,
+    name: &str,
+) -> Result<Result<Domain, StoreError>, crate::AppError> {
+    let st2 = Arc::clone(&st);
+    let n2 = name.trim().to_owned();
+    let Some(mut d) =
+        super::blocking(move || Ok(st2.domains()?.into_iter().find(|d| d.name.display() == n2)))
+            .await?
+    else {
+        return Err(crate::AppError::NotFound);
+    };
+    d.status = check(resolver, &d).await;
+    d.checked_at = Some(super::now());
+    Ok(super::blocking(move || {
+        st.upsert_domain(&by, d.clone())?;
+        Ok(d)
+    })
+    .await)
 }
 
 #[cfg(test)]

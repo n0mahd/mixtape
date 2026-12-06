@@ -81,6 +81,9 @@ pub const RESERVED_SLUGS: &[&str] = &[
     "well-known",
     "domains",
     "upload",
+    // `/api/artifacts/index` and `/api/artifacts/blob/<sha>` sit where a slug would.
+    "index",
+    "blob",
 ];
 
 /// An artifact's name: `[a-z0-9-]`, 1–50 characters, no `-` at either end and never
@@ -818,6 +821,8 @@ mod tests {
             "a",
             "well-known",
             "hub",
+            "index",
+            "blob",
             &long,
         ] {
             assert!(SiteSlug::new(bad).is_err(), "{bad}");

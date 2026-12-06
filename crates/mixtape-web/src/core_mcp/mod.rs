@@ -15,6 +15,7 @@
 //! paired machine runs), never sets an execute bit, and refuses a secret or any text the
 //! content scanner ([`mixtape_core::scan`]) flags in what it writes.
 
+mod artifacts;
 pub(crate) mod read;
 mod schema;
 pub(crate) mod write;
@@ -178,7 +179,7 @@ async fn handle_request(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": schema::tools(),
+                "tools": schema::tools(crate::artifacts::active(s).is_some()),
             },
         }),
         Some("tools/call") => handle_tool_call(s, gw, machine, message, params).await,
@@ -286,6 +287,15 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
             let list = crate::proposal_review::listed(s);
             ToolOutcome::ok(serde_json::json!({ "count": list.len(), "proposals": list }))
         }
+        // Artifacts (decision 0111), as an agent: no tool changes who sees an artifact or
+        // deletes one. While Artifacts is off each answers "artifacts off".
+        "list_artifacts" => artifacts::list_artifacts(s, machine).await,
+        "read_artifact" => artifacts::read_artifact(s, machine, args).await,
+        "read_artifact_file" => artifacts::read_artifact_file(s, machine, args).await,
+        "publish_artifact" => artifacts::publish_artifact(s, machine, args).await,
+        "promote_artifact" => artifacts::promote_artifact(s, machine, args).await,
+        "list_artifact_comments" => artifacts::list_artifact_comments(s, machine, args).await,
+        "reply_artifact_comment" => artifacts::reply_artifact_comment(s, machine, args).await,
         _ => ToolOutcome::Unknown,
     }
 }
