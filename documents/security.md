@@ -2,17 +2,31 @@
 
 What Mixtape protects, how, and where its protection stops. Mixtape is self-hosted: you
 run the hub, so some of its safety is yours to provide (see "What you provide"). Decisions
-0108 (background sync) and 0109 (this hardening) in `documents/decisions.md` say why.
+0108 (background sync), 0109 (this hardening), 0110 (cookie sync) and 0111 (Artifacts) in
+`documents/decisions.md` say why.
 
 ## Your keys and tokens
 
 - **MCP keys live only in the hub's keystore.** Each key is its own [age](https://age-encryption.org)
   file, encrypted to the hub's own X25519 identity (`keystore/identity.txt`, mode 0600, in
   a 0700 folder). In the hub's memory a key is a `Secret<T>`: it can't be printed, logged,
-  serialised or copied by accident, and its memory is zeroed when it is dropped. Only five
-  files may read a key's value (validating and encrypting it, the upstream request header,
-  a hub-run server's environment, Bring in, and typing a backup passphrase twice); a test
-  (`crates/mixtape-gateway/tests/expose_sites.rs`) fails when a sixth appears.
+  serialised or copied by accident, and its memory is zeroed when it is dropped. Only
+  eleven files may read a secret's value, 23 calls in all, and a test
+  (`crates/mixtape-gateway/tests/expose_sites.rs`) fails when a call or a file is added:
+
+  | File | Calls | What for |
+  |---|---|---|
+  | `crates/mixtape-keystore/src/store.rs` | 8 | validate, encrypt, bundle a backup, passphrase |
+  | `crates/mixtape-keystore/src/vault.rs` | 1 | encrypt a cookie vault entry |
+  | `crates/mixtape-gateway/src/lib.rs` | 3 | the upstream request header |
+  | `crates/mixtape-gateway/src/stdio.rs` | 1 | a hub-run server's environment |
+  | `crates/mixtape-fs/src/bring_key.rs` | 1 | Bring in: a copy without the key |
+  | `crates/mixtape-hub/src/keystore_cmd.rs` | 2 | typing a backup passphrase twice |
+  | `crates/mixtape-web/src/cookies/seal.rs` | 2 | sealing a domain's cookies |
+  | `crates/mixtape-web/src/cookies/wire.rs` | 1 | a kept cookie in a sink's answer |
+  | `crates/mixtape-client/src/cookies/chromium.rs` | 2 | decrypting a Chromium cookie |
+  | `crates/mixtape-client/src/cookies/wire.rs` | 1 | a cookie in a source's push |
+  | `crates/mixtape-client/src/cookies/cdp.rs` | 1 | a cookie handed to the browser |
 - **Backups are encrypted.** `mixtape-hub keystore export <file>` writes one age file, to a
   passphrase (scrypt) or to an age recipient you hold elsewhere. Restoring needs that.
 - **No key goes in git.** One detector (`mixtape_core::catalog::secret`) checks every value
@@ -101,11 +115,57 @@ machine without you looking, so the server holds them to less than you:
   If that trade-off is wrong for you, pause background sync: agent writes then wait for
   your tap.
 
+## Cookie sync (off by default)
+
+Cookie sync (decision 0110) carries signed-in sessions from a workstation's browser (a
+source) to agent machines' Chromium (a sink). It is the most sensitive thing Mixtape holds.
+
+- **Two keys.** A machine captures or injects only when the owner gave it a role on the hub
+  *and* its own `client.toml` agrees (`mixtaped cookies enable`). Turning cookie sync on and
+  **Revoke all** need a fresh passkey tap; turning it off and revoking one site never do,
+  and a CLI token can only take away.
+- **Never synced:** the hub's own host and its session cookie `__Host-mixtape`, whatever the
+  policy says. A source drops a refused cookie before anything is sent.
+- **Where values live.** Each kept site's cookies are one age file in
+  `<state>/cookies/vault/`, encrypted to the keystore's identity and named by a hash. No
+  value goes in git, a page, a drawer, the CLI's JSON, a log or `keystore export`. The sync
+  answer (`/api/cookies/sync`) is never compressed (BREACH) or cached, and a sink injects
+  only over DevTools on `127.0.0.1`.
+- **What it costs.** Whoever takes over the hub holds live sessions for every kept site.
+  Revoke removes a cookie from Mixtape and from your agent machines' browsers, but the
+  session stays valid at the site until you sign out there; do that after a suspected
+  compromise. Request and TLS buffers (axum's `Bytes`, the TLS stack) hold values briefly
+  without zeroing; only Mixtape's own buffers are zeroed.
+
+## Artifacts (off by default)
+
+Artifacts (decision 0111) are static pages an agent or you publish to the hub. A page is
+treated as hostile:
+
+- **No hub powers.** The hub's preview (`/a/…`) serves it with
+  `Content-Security-Policy: sandbox` *without* `allow-same-origin`, so its script runs in an
+  opaque origin: it can't read the hub's cookies or storage or call the hub as you. A
+  fetch-metadata gate refuses requests other sites start. Residual: previews share the hub's
+  origin by URL, and a browser that sends no fetch metadata passes the gate.
+- **A separate public listener** (`artifact_bind`) holds none of the hub's routes (404 on
+  every one) and never reads or sets a cookie. Wildcard domains serve public artifacts only,
+  never shared ones; sibling artifacts under one wildcard can set cookies for each other
+  (cookie tossing), which touches their own scripts, never the hub.
+- **Share links** keep only a hash of their token. A password is stored as
+  PBKDF2-HMAC-SHA256 with 600,000 rounds, five tries per link per 15 minutes, and unlocks a
+  signed 12-hour path grant (`/s/<token>/~<grant>/`) instead of a cookie.
+- **Agents publish to preview.** An agent's publish to a public or shared artifact never
+  goes live; you promote it. Agents can't change who sees an artifact, share links, domains
+  or the Artifacts switch, or delete anything.
+- **No secrets.** A text file holding a key-shaped line refuses the whole publish.
+- **Never code.** Artifacts stay outside git and signed updates; machines' read-only mirror
+  is never executable.
+
 ## What you provide
 
 - **The hub machine.** Whoever controls the hub's user controls Mixtape: they can read
-  `keystore/identity.txt` (every MCP key) and `delegation.json` (background sync's key,
-  which signs updates your machines accept). Run the hub as its own OS user, on a machine
+  `keystore/identity.txt` (every MCP key, and with cookie sync on every kept session) and
+  `delegation.json` (background sync's key, which signs updates your machines accept). Run the hub as its own OS user, on a machine
   with full-disk encryption, and keep its state folder (0700) off shared disks and
   unencrypted backups.
 - **Servers you let run.** A hub-run server with network access has its own key in its

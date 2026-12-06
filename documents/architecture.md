@@ -53,6 +53,8 @@ when this page and the code disagree about which crates exist or which paths it 
 | The built-in `mixtape` skill on machines | `crates/mixtape-client/assets/mixtape-skill/SKILL.md`, `crates/mixtape-client/src/builtin.rs` (written read-only, added to the plan unless the owner has one) |
 | Local Mixtape (`mixtaped ui`) | `documents/local-mixtape.md`, `crates/mixtape-client/src/ui/mod.rs` (server), `crates/mixtape-client/src/ui/gate.rs` (who may reach it), `crates/mixtape-client/templates/ui/` |
 | The desktop app (tray, first-run pairing, machine dashboard) | "Mixtape desktop" below, `desktop/src/app.rs` (commands, tray, close to tray), `desktop/src/status.rs` (what it reads, never the token), `desktop/src/pairing.rs` (the pasted install command), `desktop/tauri.conf.json` (CSP), `desktop/capabilities/default.json`, `desktop/ui/` |
+| Cookie sync (decision 0110) | `crates/mixtape-core/src/cookies.rs` (pure rules: browsers, metadata, the policy and hard blocks; never a value), `crates/mixtape-keystore/src/vault.rs` (encrypted per-domain entries), `crates/mixtape-web/src/cookies/` (hub: `store.rs` operations with no axum types, `seal.rs` and `wire.rs`, the only files that read a value, `api.rs` for machines, `admin.rs` for the CLI, `pages.rs` for `/cookies` and the Settings switch), `crates/mixtape-client/src/cookies/` (mixtaped: `sqlite.rs` read-only SQLite + WAL, `chromium.rs`, `firefox.rs`, `keyring.rs`, `ws.rs` + `cdp.rs` for DevTools on `127.0.0.1`, `sink_state.rs`, `cli.rs`) |
+| Artifacts (decision 0111) | `crates/mixtape-core/src/artifacts/` (pure: names, manifests, `config.rs`, `route.rs`, `dns.rs`, `policy.rs`, and `port.rs`, the `ArtifactStore` port), `crates/mixtape-fs/src/artifacts/` (`store.rs` on disk, `zip.rs` behind the `zip` feature), `crates/mixtape-web/src/artifacts/` (`pages.rs`, `serve.rs`, `gate.rs` headers and fetch-metadata gate, `public.rs` listener, `share.rs`, `domains.rs`, `settings.rs`), `crates/mixtape-web/src/artifacts_api.rs` (machines and the CLI), `crates/mixtape-web/src/core_mcp/artifacts.rs` (MCP tools), `crates/mixtape-client/src/cli/artifacts.rs` (`mixtaped artifacts`), `crates/mixtape-client/src/builtin_artifacts.rs` (built-in skill and nudge hook), `crates/mixtape-client/src/artifacts/` and `crates/mixtape-fs/src/artifact_mirror.rs` (the read-only mirror) |
 
 ## Components
 - **mixtape-hub**: runs on whichever machine the user picks. Web UI over Tailscale, git
@@ -73,17 +75,17 @@ Built:
 
 | Crate | Role |
 |---|---|
-| `mixtape-core` | Domain types, wire formats and pure rules. No I/O, no tokio, no axum: `crates/mixtape-core/tests/dependency_allowlist.rs` fails if it gains a dependency outside its allowlist. It defines no ports (traits) and no use cases yet. |
+| `mixtape-core` | Domain types, wire formats and pure rules. No I/O, no tokio, no axum: `crates/mixtape-core/tests/dependency_allowlist.rs` fails if it gains a dependency outside its allowlist. It defines one port so far, `ArtifactStore` (`crates/mixtape-core/src/artifacts/port.rs`), and no use cases yet. |
 | `mixtape-harness` | One pure format per harness: desired entries + current bytes → new bytes. No I/O. Golden tests on real configs. |
-| `mixtape-fs` | Reads the store, each harness's folders and each project's agent folders; writes edits atomically; `change`, the one way to commit a change to a store repo or a checkout (lock, branch, clean paths, one commit per repo, everything put back on failure), which the hub and Local Mixtape both call; and `review`, what an update changes from its pinned commits. Writes into a repo go through a cap-std directory handle; the read-only scans of agent folders use plain `std::fs`. |
+| `mixtape-fs` | Reads the store, each harness's folders and each project's agent folders; writes edits atomically; `artifacts`, the `ArtifactStore` adapter on disk (with `.zip` in and out behind the hub-only `zip` feature), and `artifact_mirror`, a machine's read-only copy of them; `change`, the one way to commit a change to a store repo or a checkout (lock, branch, clean paths, one commit per repo, everything put back on failure), which the hub and Local Mixtape both call; and `review`, what an update changes from its pinned commits. Writes into a repo go through a cap-std directory handle; the read-only scans of agent folders use plain `std::fs`. |
 | `mixtape-git` | Git through the `git` CLI: commit, push, clone, fetch and checkout of a pinned commit; a pack of one validated tree, or of what it adds to an earlier one (hub), and unpacking one into a staged copy, which may borrow the copy's own objects, before verifying the complete tree and moving it in (mixtaped). Many reads go through one `git cat-file --batch` session (`crates/mixtape-git/src/objects.rs`), and `remote_info` reads a branch, its upstream and remote at once. Updating one of mixtaped's copies moves its old tree aside, hands the caller every difference from the commit last checked out (`refs/mixtape/applied`) to keep, and only then checks out a fresh tree; the copy's files and folders are left read-only. |
 | `mixtape-signer` | WebAuthn passkeys: enrolment, sign-in and signing an update. |
 | `mixtape-verify` | Checks an update's passkey signature and returns a `VerifiedRelease`, the only form the hub stores; mixtaped applies one, or the update it applied before. Pure, like the core. |
-| `mixtape-web` | The hub's UI and API (axum + askama, with a small script of its own and no front-end framework). It also holds the write logic (saving, sending, pairing, tokens, sessions), which the target design puts behind ports in the core. |
-| `mixtape-client` | `mixtaped`: fetch, verify, plan, apply, report; `mixtaped wake`, which starts a pass when the hub stores a newer update; `mixtaped daemon`, which runs the same passes from one process and remembers checked copies in memory; the `mixtaped machines` workstation commands; and Local Mixtape, the page `mixtaped ui` serves on `127.0.0.1` (axum + askama, built with the hub's stylesheet, script and marks from `crates/mixtape-web/`). |
+| `mixtape-web` | The hub's UI and API (axum + askama, with a small script of its own and no front-end framework). It also holds the write logic (saving, sending, pairing, tokens, sessions), which the target design puts behind ports in the core; cookie sync's hub side (`cookies/`); and Artifacts' pages, preview, public listener and API, which call the core's `ArtifactStore` port. |
+| `mixtape-client` | `mixtaped`: fetch, verify, plan, apply, report; `mixtaped wake`, which starts a pass when the hub stores a newer update; `mixtaped daemon`, which runs the same passes from one process and remembers checked copies in memory; the `mixtaped machines` workstation commands; cookie sync's source and sink (`cookies/`); `mixtaped artifacts` and the Artifacts mirror; and Local Mixtape, the page `mixtaped ui` serves on `127.0.0.1` (axum + askama, built with the hub's stylesheet, script and marks from `crates/mixtape-web/`). |
 | `mixtape-tailscale` | Who a request is from: the login `tailscale serve` sets, believed only on a connection whose user id, as the kernel reports it (`SO_PEERCRED`), is tailscaled's. It doesn't call Tailscale's WhoIs: over a Unix socket the peer's address is only another header. |
 | `mixtape-hub` | The hub binary: configuration, the Unix socket, first run. |
-| `mixtape-keystore` | MCP keys on the hub: one age file per key (X25519, to the hub's own identity), read only into `Secret<T>`; export and restore of an encrypted backup. No serde, no web types. The key files are the default `store` feature; `Secret<T>` alone builds without it, which is how `mixtape-fs` takes it, so mixtaped builds no `age`, scrypt or ML-KEM (`cargo tree -i age -p mixtape-client` finds nothing). |
+| `mixtape-keystore` | MCP keys on the hub: one age file per key (X25519, to the hub's own identity), read only into `Secret<T>`; export and restore of an encrypted backup; and `Vault`, opaque blobs encrypted to the same identity under hashed names, which cookie sync uses and `keystore export` leaves out. No serde, no web types. The key files are the default `store` feature; `Secret<T>` alone builds without it, which is how `mixtape-fs` takes it, so mixtaped builds no `age`, scrypt or ML-KEM (`cargo tree -i age -p mixtape-client` finds nothing). |
 | `mixtape-gateway` | The MCP gateway: agents speak Streamable HTTP to it with their machine's gateway token; it checks the token and the server's scope and tool allowlist, adds the key from the keystore and forwards (remote servers) or bridges to a stdio child it runs walled off in a bubblewrap sandbox (hub servers). It reads only `method`, the tool name and `tools/list` results, and logs machine, server, tool and verdict, never arguments or results. |
 
 Planned (none of these exists, and nothing below may assume they do):
@@ -124,7 +126,9 @@ query the store directly instead of going through use cases.
   check by hand.
 - A hook is checked in one place, `hook_ops::checked` (`crates/mixtape-web/src/hook_ops.rs`),
   whichever front end wrote it; an event's id is `HookEvent::id` and its parse.
-- Whole files outside a repo are written only through `mixtape_fs::atomic`.
+- Whole files outside a repo are written only through `mixtape_fs::atomic`. Exceptions
+  (debt register): `mixtape-keystore` and `mixtape-signer` keep local copies, and the
+  artifact store writes inside its cap-std folder handle with its own temp-and-rename.
 
 ## Contexts
 In `mixtape-core` today:
@@ -135,6 +139,11 @@ In `mixtape-core` today:
 - **Scanning** (`mixtape_core::scan`): the content scanner's pure checks. It judges secrets
   with `mixtape_core::catalog::secret` (`secret_lines`), the one key detector, and keeps no
   second list of what a key looks like.
+- **Cookies** (`mixtape_core::cookies`): which browser a machine reads, a cookie's
+  metadata and the policy that keeps it, the hard blocks. Never a value.
+- **Artifacts** (`mixtape_core::artifacts`): slugs and file paths safe on every disk and in
+  every URL, a version's manifest, a site's config, how a path resolves, who may do what
+  (`policy::may`), and the store's port. Data outside git, unlike the Catalog.
 - **Shared kernel** (kept tiny): IDs, `Scope`, `HarnessKind`, `TreeHash`.
 
 Elsewhere or planned:
@@ -350,6 +359,11 @@ hub`); `Cli` holds a `CliAuth` (`crates/mixtape-web/src/tokens.rs`), which only
 save since decision 0108, and held by a routine-only delegation).
 Every operation the pages and the CLI API share takes one, so the two can't drift.
 
+`Publisher` (`crates/mixtape-core/src/artifacts/mod.rs`): who is changing an artifact,
+the owner (pages), the CLI token or an agent (a machine's token or gateway token). Every
+changing method of `ArtifactStore` takes one and checks `policy::may` first, so an
+agent's narrower powers hold whichever front end it came through.
+
 Planned: `ScopedPath`.
 
 ## Web UI (from phase 1)
@@ -496,6 +510,8 @@ signatures/attestations automatically in the installers.
 | Replay of an old release | Release numbers must increase. |
 | A hub flooding wake events | The stream holds only a number; `mixtaped wake` starts at most one ordinary pass every 5 seconds (three per update), reads 4 KiB lines at most, and never passes anything it hears to a command or the daemon's socket. The daemon reads nothing from a connection, and a flood of pokes is one more pass at most every 5 seconds. Each machine holds at most 4 streams and the hub 64. |
 | Tampering in transit, at the hub's file server or at GitHub | Signature and tree-hash checks in mixtaped; packs from the hub are unpacked with `--strict` in an isolated staging repo and checked against the signed tree hash and tree safety limits before moving into the live copy. |
+| Cookie values (decision 0110) | Capture needs both the hub's role and the machine's own consent; the hub's host and `__Host-mixtape` are hard-blocked; values are `Secret`s, sealed per domain in the vault, read only in the `.expose()` sites the test lists, and `/api/cookies/sync` is never compressed or stored. Not solved: a taken-over hub holds live sessions for every kept domain until the owner signs out there. |
+| A hostile artifact (decision 0111) | The hub's preview runs it in an opaque origin (`sandbox` without `allow-same-origin`) behind a fetch-metadata gate; the public listener holds none of the hub's routes and no cookie; share passwords unlock a signed path grant, not a cookie; an agent's publish to what others see lands in preview. Residual: previews share the hub's origin by URL, and siblings under one wildcard base can toss cookies at each other. |
 | Supply chain | Locked dependencies, pinned toolchain, CI with pinned actions, cargo-deny on every push, and release builds with `SHA256SUMS` and tag-only GitHub build-provenance attestations. Planned: a separate owner signing key checked by the installers. |
 
 ## Verification
@@ -520,6 +536,8 @@ Ubuntu, Debian and Arch machines under KVM, against the same throwaway hub and o
 | Subagents | `<knowledge>/agents/<name>.md` in Claude Code's format (frontmatter `name` and `description`, then the prompt), placed the same way for Claude Code, Codex, OpenCode and Grok Build (decisions 0028, 0078, 0079); listed and edited under Skills → Subagents |
 | MCP servers | `<knowledge>/mcp.toml`: local (stdio) servers, written into each harness's MCP config by mixtaped (decision 0055); hub and remote servers, which the hub's gateway serves only from the commit the latest signed update pins, plus the built-in `mixtape` server (`/gateway/mixtape`), which mixtaped writes into Claude Code's, OpenCode's and Pi's configs as the gateway's address plus a reference to the machine's token file |
 | MCP keys | `<state>/keystore/<name>.age` and `identity.txt` on the hub, never in git |
+| Cookie sync | `<state>/cookies/index.json` (metadata only) and `<state>/cookies/vault/<hash>.age` (one domain's sealed cookies) on the hub; `~/.local/state/mixtape-client/cookies.json` (what a sink injected, keys only) on a machine; never in git |
+| Artifacts | `<state>/artifacts/` on the hub (blobs, one manifest per version, comments, shares, domains, 30-day trash), never in git; the switch is `<knowledge>/mixtape/artifacts.toml`; a machine's read-only mirror in `~/.local/share/mixtape/artifacts/` |
 | A hub-run server's own folder | `<state>/mcp-servers/<name>/`: `home` (its `HOME` and download cache) and `work` (where it starts); the only part of the hub's files it sees |
 | Proposals from machines | `<state>/proposals.json` on the hub (0600), out of git: the content until the owner decides, then only the record |
 | Notes a machine already sent | `~/.local/state/mixtape-client/memory-returned.json` (0600): keys only |

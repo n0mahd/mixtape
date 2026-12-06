@@ -72,3 +72,7 @@ once with `mixtaped login <hub-url>`. Add `--json` to read commands for machine 
   store it under **MCP → Secrets** on the hub (or `mixtaped mcp secrets set <name>`) and
   reference it as `{secret:<name>}`. Never ask the user to paste a secret into chat.
 - If the hub refuses a write, report its reason; don't work around it locally.
+- Cookies (when on): `mixtaped cookies status|doctor` here; never read or print cookie
+  values. Turning it on, Keep and Revoke all are the owner's, on the hub.
+- Artifacts (when on): publish a page with `publish_artifact` or `mixtaped artifacts
+  publish`, then give the user the hub link; on a public or shared one it lands in preview.

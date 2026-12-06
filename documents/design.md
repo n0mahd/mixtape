@@ -35,6 +35,13 @@ of an open row on its section's pages. All five run as a 3px trim along the top 
 page. Stripes are decoration only:
 never the only way something is told apart, and never text colour.
 
+The emblem and the nav keep exactly these five stripes, in this order. A section that isn't
+one of the five things Mixtape carries wears no stripe (`stripe: ""`): Machines, and the
+optional features **Cookies** and **Artifacts**, which appear only while switched on in
+Settings. They sit after the nav divider (Cookies, Machines, Artifacts), with no stripe lamp,
+and their Home tiles come after the five striped ones, unstriped. A new optional feature
+follows the same rule; it never adds a sixth stripe.
+
 ## Tokens
 
 | Token | Light | Dark | Use |

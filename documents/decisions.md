@@ -3278,3 +3278,145 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   `crates/mixtape-web/tests/http.rs` and `e2e/journeys/security/headers.spec.mjs`; the CLI
   token journeys in `e2e/journeys/access/access.spec.mjs` and
   `e2e/journeys/distribute/cli.spec.mjs`.
+
+## 0110 · 2026-12-06 · Cookies: encrypted browser cookie sync with Keep/Revoke
+- **Context.** The owner's agents drive browsers on several machines (a sink: an agent
+  machine's Chromium) and keep having to sign in to sites the owner is already signed in
+  to on a workstation (a source). The owner asked for those sessions to follow them,
+  site by site, without a cookie's value ever landing in git, a page or a log, and with
+  one click to stop it all.
+- **Decision.**
+  - Optional and off by default: Settings' **Cookies** switch. Turning it on and **Revoke
+    all** each need a fresh passkey tap (grants `cookies_on` and `cookies_revoke_all`,
+    `crates/mixtape-web/src/cookies/pages.rs`); turning it off and revoking one domain are
+    protective and never ask for a tap, so stopping is always one click. Domains a source
+    saw wait under To review until the owner picks **Keep** (passkey session) or leaves
+    them; the CLI token can list, revoke and turn off, never keep, turn on or revoke all.
+  - Two keys start capture on a machine: the owner's role for it on the hub (off, source,
+    sink or both) and the machine's own consent (`[cookies] source` / `sink` in
+    `client.toml`, set by `mixtaped cookies enable`). Either side alone does nothing.
+  - Hard blocks, whatever the policy says: the hub's own host and its session cookie
+    `__Host-mixtape` are never captured or injected (`crates/mixtape-core/src/cookies.rs`).
+    A source filters with the hub's policy and the hard blocks before anything is
+    serialized, so a refused cookie's value never leaves the machine.
+  - Storage: each kept domain's cookies are sealed into one entry
+    (`crates/mixtape-web/src/cookies/seal.rs`) and encrypted to the keystore's identity in
+    `<state>/cookies/vault/<sha256[..32]>.age` through `Keystore::vault`
+    (`crates/mixtape-keystore/src/vault.rs`); the file name is a hash, so it never says
+    which site it holds. Metadata (names, flags, expiry, roles, tombstones) lives in
+    `<state>/cookies/index.json`; a value never goes in git, a page, a drawer, the admin
+    JSON, a log or `keystore export`. Values are `Secret`s end to end, and every new
+    `.expose()` is listed in `crates/mixtape-gateway/tests/expose_sites.rs`.
+  - Wire: `POST /api/cookies/sync` is a source's push and a sink's pull in one, with the
+    machine's client token, a 4 MiB body cap, `no-store`, and never compressed
+    (`compress::never` and `NoCompress`), since its answer holds session values beside
+    request-controlled text (BREACH). `GET /api/cookies/policy` is cached by version.
+  - No new crates. mixtaped reads browser stores with its own read-only SQLite + WAL reader
+    (`crates/mixtape-client/src/cookies/sqlite.rs`: no write handle, no lock, no temp
+    file), decrypts Chromium values with `aws-lc-rs` (already linked through rustls:
+    AES-128-CBC, PBKDF2-SHA1, and from `meta.version` 24 the 32-byte SHA-256 host digest
+    checked and stripped), and injects through Chrome DevTools on `127.0.0.1` only with its
+    own RFC 6455 client (`ws.rs`, `cdp.rs`): `Storage.setCookies` on the browser target,
+    and `Target.attachToTarget` + `Network.deleteCookies` to take one back (falling back
+    to setting it expired). A sink remembers only keys (`cookies.json`, 0600), so it
+    removes exactly what it put in and nothing the browser had of its own.
+  - Revoke is honest: it removes the cookie from the vault and every sink's browser, and
+    the page says the session "stays valid at <domain> until you sign out there".
+  - The wake stream (`GET /api/events`) is unchanged: it carries only the newest update's
+    number. Cookie changes ride mixtaped's own 30-second cookie tick
+    (`crates/mixtape-client/src/cookies/mod.rs`) instead, so no session data or
+    per-domain signal goes on a long-lived stream.
+- **Consequences.**
+  - A hub compromise now also yields live sessions for every kept domain, until the owner
+    signs out at each site. The two-key consent, the hard blocks and Off/Revoke all bound
+    it; `documents/security.md` says so.
+  - Request and TLS buffers (axum's `Bytes`, the TLS stack's records) hold values briefly
+    without zeroing; only Mixtape's own buffers are zeroed.
+  - `mixtape-keystore` gains a third writer of age files (keys, export bundles, vault
+    entries), sharing its local `write_private`.
+  - Sinks are Chromium only (CDP); Firefox is a source only.
+- Tests: `crates/mixtape-web/tests/cookies.rs` (values reach only a consenting sink,
+  credentials per route, tap to turn on and off wipes everything, revoke reaches sinks and
+  the CLI only takes away, the sync answer never compressed, oversized pushes refused
+  without echo); `crates/mixtape-client/tests/cookies_sqlite.rs`, `cookies_chromium.rs`,
+  `cookies_ws.rs`; `crates/mixtape-gateway/tests/expose_sites.rs`; the real-browser
+  journey `e2e/journeys/cookies/cookies.spec.mjs`.
+
+## 0111 · 2026-12-06 · Artifacts: self-hosted static sites outside git, origin-isolated serving, and narrower agent publish
+- **Context.** Agents write HTML pages and reports and hand the owner a file path on a
+  machine the owner may not be at. The owner asked for a place on the hub where an agent
+  publishes a page, every version is kept, and the owner can preview it, share it with a
+  link or a password, or serve it on a domain, without the pages going through git or the
+  signed update, and without a page ever getting the hub's powers.
+- **Decision.**
+  - Core's first hexagonal port: `mixtape_core::artifacts::port::ArtifactStore`
+    (`crates/mixtape-core/src/artifacts/port.rs`), implemented on disk by
+    `mixtape_fs::artifacts::store::FsArtifactStore`. The pure half (slugs, file paths,
+    manifests, the site config, routing, the DNS codec, MIME, `policy::may`) lives in
+    `crates/mixtape-core/src/artifacts/`. Every changing call takes the `Publisher` and
+    checks `policy::may` before it touches anything.
+  - Data, not configuration: blobs and manifests live under `<state>/artifacts/`, never in
+    git or a signed update. "Nothing is lost" holds by immutability: blobs are
+    content-addressed (0444), each version `v/<n>.json` is written once with `create_new`,
+    a deleted artifact sits in `trash/` for 30 days, and only orphan blobs are collected.
+    Only the switch, `mixtape/artifacts.toml` (`enabled = true`), is in git. A text file
+    holding a key-shaped line refuses the publish (`mixtape_core::catalog::secret`).
+  - Hub preview at `/a/<slug>[--v<n>]/…`, isolated by origin rather than trust:
+    `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups
+    allow-downloads; frame-ancestors 'self'`, never `allow-same-origin`, so an artifact's
+    script runs in an opaque origin; a fetch-metadata gate refuses requests other sites
+    start. Answers carry `ArtifactResponse` so the hub's `security_headers` leaves them
+    alone; the artifact's page carries `FramesSelf`, which adds only `frame-src 'self'`
+    (`crates/mixtape-web/src/artifacts/gate.rs`).
+  - A dedicated public listener (`artifact_bind`, and `artifact_public_url` for the share
+    host, in `hub.toml`): its own `public_router` with none of the hub's routes (404 on
+    every hub path), which never reads or sets a cookie. Exact custom domains serve
+    public artifacts; wildcard domains (`<slug>[--v<n>].<base>`) serve Public only, never
+    a merely shared one. Custom domains prove ownership with a TXT record asked over UDP
+    with the core's DNS codec, an HTTPS probe of `/.well-known/mixtape-artifacts/<challenge>`,
+    and Caddy's on-demand TLS `ask`.
+  - Share links: a 32-byte token of which the store keeps only the SHA-256, optional
+    expiry and password (PBKDF2-HMAC-SHA256, 600,000 rounds, 5 tries per link per 15
+    minutes). Unlocking answers with a signed 12-hour path grant, `/s/<token>/~<grant>/`,
+    not a cookie; changing the password or revoking the link voids it at once.
+  - Narrower agent powers. A paired machine's token (the API) and its gateway token
+    (`/gateway/mixtape`'s `publish_artifact` and friends) act as `Publisher::Agent`: it
+    may publish, promote a private artifact nobody else sees, and read and answer
+    comments. Its publish to a public artifact or one with a live share link always lands
+    as `preview` for the owner to promote; it never changes visibility, share links or
+    domains, deletes or restores, and has no tool that writes `mixtape/artifacts.toml`.
+    `/api/admin/artifacts/*` takes the CLI token only.
+  - On machines, while the signed update turns Artifacts on: the built-in
+    `mixtape-artifacts` skill, and a non-blocking `PostToolUse` hook whose command is a
+    fixed 0555 wrapper running this signed mixtaped as `mixtaped artifacts nudge`
+    (`crates/mixtape-client/src/builtin_artifacts.rs`); it runs nothing it was sent and
+    always exits 0. Because the switch is an ordinary setting, a delegated update (decision
+    0108) that turns it on adds that hook to every machine without a fresh tap; the hook
+    runs only the owner-signed binary.
+  - Reserved slugs that would shadow a hub path or host label: `www`, `api`, `admin`,
+    `mixtape`, `hub`, `static`, `s`, `a`, `well-known`, `domains`, `upload`, `index`,
+    `blob`.
+  - `mixtaped artifacts …` uses the CLI token when one is saved (the owner) and otherwise
+    the machine's own token (an agent). An opt-in read-only mirror on each machine
+    (`[artifacts] mirror = true`, `max_mb = 2048` in `client.toml`) keeps live and preview
+    versions under `~/.local/share/mixtape/artifacts/`, blobs checked by SHA-256, folders
+    0555, never executable (`crates/mixtape-fs/src/artifact_mirror.rs`).
+  - No new crates: `.zip` import and export use `flate2` and `crc32fast`, already in the
+    lock file, behind `mixtape-fs`'s `zip` feature, which only the hub builds and
+    `mixtape-client` never does.
+- **Consequences.**
+  - Debt #1 moves: the core now defines a port. The rest of the write logic still takes
+    HTTP types.
+  - All hub previews share the hub's origin by URL; their separation from each other rests
+    on the opaque-origin sandbox and the fetch-metadata gate, which lets through a client
+    that sends no fetch metadata. Sibling artifacts under one wildcard base can set
+    cookies for each other (cookie tossing); the public listener reads none, and the
+    hub's `__Host-` session cookie can't be set from another host.
+  - Artifacts are backed up with the hub's state folder, not with git.
+- Tests: `crates/mixtape-web/tests/artifacts.rs` (off answers 404 and loses nothing, the
+  sandboxed and gated preview, the hub's CSP unchanged, the public listener serves no hub
+  route and no cookie, shared artifacts never on a wildcard, Caddy's ask, share links and
+  password grants, a secret refuses the publish, zip round trip, promote, delete and
+  restore); `crates/mixtape-web/tests/artifacts_api.rs`, `artifacts_cli.rs`;
+  `crates/mixtape-fs/tests/artifact_mirror.rs`; `crates/mixtape-client/tests/artifacts_here.rs`;
+  `gate::tests::no_surface_ever_allows_same_origin`.

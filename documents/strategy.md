@@ -178,6 +178,26 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   from what they swap in, and every such form still works as a plain GET without script.
   Enforced by the tests in `compress.rs`, `crates/mixtape-web/tests/wire.rs`,
   `e2e/journeys/security/headers.spec.mjs` and `e2e/journeys/security/live-swap.spec.mjs`.
+- A cookie's value leaves the hub's vault only toward a consented sink's browser over
+  DevTools, never into git, HTML, a drawer, the admin JSON or a log, and capture starts on
+  a machine only with both keys: the owner's role for it on the hub and its own consent in
+  `client.toml` (decision 0110). The hub's own host and `__Host-mixtape` are never synced.
+  Enforced by `crates/mixtape-web/tests/cookies.rs` (canary values searched for in the
+  answers and in every file under the hub's state) and the `.expose()` list in
+  `crates/mixtape-gateway/tests/expose_sites.rs`.
+- An artifact never runs on the hub's origin with `allow-same-origin`, and the public
+  artifact listener serves no hub route and reads or sets no cookie (decision 0111).
+  Enforced by `crates/mixtape-web/src/artifacts/gate.rs`'s tests and
+  `crates/mixtape-web/tests/artifacts.rs`.
+- An agent's publish never moves `live` on a public or shared artifact: it lands in
+  preview for the owner to promote, and an agent never changes who sees an artifact.
+  Enforced by `mixtape_core::artifacts::policy::may`, which the store checks on every
+  change, and `crates/mixtape-web/tests/artifacts_api.rs`.
+- Artifacts are data: never in git, never in a signed update, never placed in a harness
+  folder, never executable (blobs 0444, the mirror's folders 0555). Only the switch,
+  `mixtape/artifacts.toml`, is in git. Enforced by `crates/mixtape-fs/tests/artifact_mirror.rs`
+  and the store's layout (`crates/mixtape-fs/src/artifacts/store.rs`); that nothing
+  places them in a harness folder is convention.
 
 ## Direction
 Build order: (1) read-only hub, (2) editing, (3) client service and local
@@ -205,7 +225,7 @@ Structure first, ranked by what it costs the next change (measured 2026-11-27 on
 skills work about to land):
 1. Write logic lives in `mixtape-web`: about 3,300 lines of saving, importing, placing,
    instruction moves, update checks and pairing sit in modules whose entry points take
-   HTTP types, and `mixtape-core` defines no ports. A second front end (Local Mixtape, an MCP
+   HTTP types, and `mixtape-core` defines one port so far. A second front end (Local Mixtape, an MCP
    server) would have to copy them. Fix in steps: split each module into operations with
    no axum types and pages; then move the operations behind traits in an application
    crate; then build `mixtape-testkit`. First moves, for Local Mixtape: the commit pipeline
@@ -215,6 +235,11 @@ skills work about to land):
    front end: it reuses the page operations through `change::Actor` instead of copying
    them, which is the first step done for those operations (skills, placements, memory,
    instructions, hooks, MCP servers, proposals, updates); the rest still take HTTP types.
+   Artifacts (decision 0111) went straight to the target: `ArtifactStore`
+   (`crates/mixtape-core/src/artifacts/port.rs`) is the core's first port, implemented
+   in `mixtape-fs`, so its pages, API and MCP tools share one store and one policy. It is
+   the pattern for the next moves; cookie sync's store (`crates/mixtape-web/src/cookies/store.rs`)
+   is split from axum but not yet behind a port.
 2. Eleven source files are over 800 lines; `mixtape-web`'s `views.rs`, `edit.rs` and
    `distribute.rs` are over 1,500 each and hold four or more jobs apiece.
 3. Retired (decision "Unified hook validation, data-driven MCP schema, single commit
@@ -231,10 +256,15 @@ skills work about to land):
 6. Planned protections the architecture page lists as not built: builds signed with a
    separate key (machines already take a new mixtaped only by a passkey-signed digest). (Tailscale WhoIs is no longer planned: it can't tie a request to a
    peer over a Unix socket. The hub checks the socket peer's user id instead.)
-7. One rule, three copies: whole private files are written atomically by
+7. One rule, four copies: whole private files are written atomically by
    `mixtape_fs::atomic`, and again by small local copies in `mixtape-keystore` and
    `mixtape-signer`, which sit below `mixtape-fs` (decision 0109). A tiny shared crate,
-   or moving the rule down into `mixtape-keystore`, would make it one.
+   or moving the rule down into `mixtape-keystore`, would make it one. Cookie sync's vault
+   (`crates/mixtape-keystore/src/vault.rs`, decision 0110) is a third writer of age files
+   in `mixtape-keystore` (keys, export bundles, vault entries); it shares the keystore's
+   local copy. The artifact store (`crates/mixtape-fs/src/artifacts/store.rs`, decision
+   0111) adds a fourth: its own temp-and-rename inside its cap-std folder handle, since
+   `mixtape_fs::atomic` takes paths. A `Dir`-based form of `atomic` would fold it back.
 
 Then the standing items:
 - mixtaped runs every minute (decision 0042), and also at once when `mixtaped wake` hears
