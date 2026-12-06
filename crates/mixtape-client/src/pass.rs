@@ -397,6 +397,9 @@ fn run_checked(
     // run every minute doesn't fill the log.
     let changed = out.lines.len() > before || state.last_applied != Some(n);
     let changed_for = (changed && !dry_run).then_some(n);
+    if !dry_run && out.artifacts_on && config.artifacts.mirror {
+        mirror_artifacts(paths, config, hub, keeper, out);
+    }
     if ok && !dry_run {
         next.last_applied = Some(n);
         next.last_digest = Some(checked.release.digest_hex());
@@ -638,6 +641,8 @@ struct Outcome {
     detail: Option<String>,
     /// See [`Pass::checkouts`].
     checkouts: Option<(Vec<ProjectRef>, Vec<checkout::Checkout>)>,
+    /// Artifacts is on in the update this pass planned from.
+    artifacts_on: bool,
 }
 
 impl Outcome {
@@ -700,6 +705,32 @@ fn kept_edits(paths: &Paths, kept: &[(PathBuf, PathBuf)], out: &mut Outcome) -> 
     Some(line)
 }
 
+/// Syncs this machine's copy of the hub's Artifacts ([`crate::artifacts::mirror`]), after
+/// the update is applied. A failure is said on stderr and never fails the pass: the copy
+/// stays as it was and the next pass tries again.
+fn mirror_artifacts(
+    paths: &Paths,
+    config: &Config,
+    hub: &dyn sources::Hub,
+    keeper: &Keeper,
+    out: &mut Outcome,
+) {
+    let Some(src) = hub.artifacts() else {
+        return;
+    };
+    let keep = keeper.folder_for(&paths.artifacts);
+    match crate::artifacts::mirror::sync(&paths.artifacts, src, config.artifacts.max_bytes(), &keep)
+    {
+        Ok(Some(done)) => out.lines.extend(crate::artifacts::mirror::said(
+            &done,
+            &paths.home,
+            &paths.artifacts,
+        )),
+        Ok(None) => {}
+        Err(e) => eprintln!("the Artifacts copy wasn't updated: {e}"),
+    }
+}
+
 /// Plans from the copies and, unless a dry run, applies. False when a change failed.
 fn apply_release(
     paths: &Paths,
@@ -731,6 +762,14 @@ fn apply_release(
     out.typed(desired.typed.iter().cloned());
     crate::builtin::add(
         &paths.builtin_skills,
+        &mut desired,
+        !dry_run,
+        &mut out.problems,
+    );
+    out.artifacts_on = crate::builtin_artifacts::enabled(knowledge.map(PathBuf::as_path));
+    crate::builtin_artifacts::add(
+        paths,
+        knowledge.map(PathBuf::as_path),
         &mut desired,
         !dry_run,
         &mut out.problems,

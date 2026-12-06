@@ -40,7 +40,8 @@ pub struct Want {
 }
 
 impl Want {
-    fn versions(&self) -> impl Iterator<Item = VersionNo> + '_ {
+    /// The versions wanted: live, then preview when it is another.
+    pub fn versions(&self) -> impl Iterator<Item = VersionNo> + '_ {
         self.live
             .into_iter()
             .chain(self.preview.filter(|p| Some(*p) != self.live))

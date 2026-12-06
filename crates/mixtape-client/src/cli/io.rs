@@ -34,6 +34,25 @@ pub trait Io {
     /// # Errors
     /// Nothing could be read.
     fn read_secret(&mut self, prompt: &str) -> Result<String, String>;
+    /// One call to the hub with raw bytes either way (a blob, a `.zip`): the answer, at
+    /// most `limit` bytes of it.
+    ///
+    /// # Errors
+    /// The hub refused it, couldn't be reached or answered more than `limit`.
+    fn bytes(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, Vec<u8>)>,
+        limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        let _ = (body, limit);
+        Err(format!("can't send {method} {path} here"))
+    }
+    /// The hub's address, for links.
+    fn hub(&self) -> String {
+        String::new()
+    }
     /// A line for the owner (stdout).
     fn say(&mut self, line: &str);
     /// A note for the owner (stderr).
@@ -58,6 +77,20 @@ impl std::fmt::Debug for Live {
 impl Io for Live {
     fn call(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
         crate::http::admin_call(&self.hub, &self.token, method, path, body)
+    }
+
+    fn bytes(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, Vec<u8>)>,
+        limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        crate::http::bytes_call(&self.hub, &self.token, (method, path), body, limit)
+    }
+
+    fn hub(&self) -> String {
+        self.hub.clone()
     }
 
     fn read_text(&mut self, path: &str) -> Result<String, String> {

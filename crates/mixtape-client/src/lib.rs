@@ -12,8 +12,10 @@
 //! mixtaped build whose digest the owner's passkey signed ([`self_update`]).
 
 pub mod apply;
+pub mod artifacts;
 pub mod bring;
 pub mod builtin;
+pub mod builtin_artifacts;
 pub mod checkout;
 pub mod cli;
 pub mod clock;

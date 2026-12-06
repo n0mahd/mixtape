@@ -62,6 +62,11 @@ The hub, from the terminal (with the CLI token `login` saved; add --json for the
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The built-in Artifacts hook: before anything that could fail, since it always exits 0.
+    if args == ["artifacts", "nudge"] {
+        mixtape_client::builtin_artifacts::nudge_stdin();
+        return ExitCode::SUCCESS;
+    }
     let result = home().and_then(|home| {
         let paths = Paths::new(&home);
         match args
@@ -122,6 +127,7 @@ fn main() -> ExitCode {
                 let token = io.read_secret("CLI token (not shown): ")?;
                 auth(&paths, hub, &token)
             }
+            ["artifacts", rest @ ..] => artifacts(&paths, rest),
             [noun, rest @ ..] if mixtape_client::cli::NOUNS.contains(noun) => {
                 let cli = CliConfig::load(&paths.cli)?;
                 let mut io = mixtape_client::cli::Live {
@@ -149,6 +155,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `mixtaped artifacts …` (but `nudge`, the built-in hook, which `main` runs first): with
+/// the CLI token when this login has one (the owner), else with this machine's own token,
+/// which the hub treats as an agent's.
+fn artifacts(paths: &Paths, rest: &[&str]) -> Result<ExitCode, String> {
+    let (hub, token) = if let Ok(cli) = CliConfig::load(&paths.cli) {
+        (cli.hub, cli.token)
+    } else {
+        let c = Config::load(&paths.config)?;
+        (c.hub, c.token)
+    };
+    let mut io = mixtape_client::cli::Live { hub, token };
+    mixtape_client::cli::run(&mut io, "artifacts", rest)
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -258,6 +278,9 @@ fn pair(
             .map_or_else(mixtape_client::config::default_project_roots, |c| {
                 c.project_roots.clone()
             }),
+        artifacts: earlier
+            .as_ref()
+            .map_or_else(Default::default, |c| c.artifacts.clone()),
         memory_store: memory_store.or_else(|| earlier.and_then(|c| c.memory_store)),
     }
     .save(&paths.config)?;

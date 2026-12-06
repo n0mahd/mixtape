@@ -267,6 +267,10 @@ impl std::fmt::Debug for HubTrees {
 }
 
 impl crate::sources::Hub for HubTrees {
+    fn artifacts(&self) -> Option<&dyn crate::artifacts::ArtifactSource> {
+        Some(self)
+    }
+
     fn tree(&self, key: &str, commit: &str) -> Result<Box<dyn std::io::Read>, String> {
         self.tree_having(key, commit, None)
     }
@@ -321,6 +325,122 @@ impl crate::sources::Hub for HubTrees {
         }
         Ok(Box::new(resp))
     }
+}
+
+impl HubTrees {
+    /// A client that never follows a redirect (the bearer token stays on the paired hub)
+    /// and allows a large download time.
+    fn long() -> Result<Client, String> {
+        builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_mins(10))
+            .build()
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl crate::artifacts::ArtifactSource for HubTrees {
+    fn index(&self, etag: Option<&str>) -> Result<crate::artifacts::Index, String> {
+        let mut req = Self::long()?
+            .get(format!("{}/api/artifacts/index", self.hub))
+            .bearer_auth(&self.token);
+        if let Some(tag) = etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+        let resp = req.send().map_err(|e| e.to_string())?;
+        if resp.status() == StatusCode::NOT_MODIFIED {
+            return Ok(crate::artifacts::Index::NotModified);
+        }
+        if resp.status() != StatusCode::OK {
+            return Err(refused(resp));
+        }
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let index = resp.json().map_err(|e| e.to_string())?;
+        Ok(crate::artifacts::Index::Fresh { etag, index })
+    }
+
+    fn manifest(
+        &self,
+        slug: &mixtape_core::artifacts::SiteSlug,
+        v: mixtape_core::artifacts::VersionNo,
+    ) -> Result<mixtape_core::artifacts::VersionManifest, String> {
+        let resp = Self::long()?
+            .get(format!("{}/api/artifacts/{slug}/v/{v}", self.hub))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if resp.status() != StatusCode::OK {
+            return Err(refused(resp));
+        }
+        resp.json().map_err(|e| e.to_string())
+    }
+
+    fn blob(&self, id: &mixtape_core::artifacts::BlobId, limit: u64) -> Result<Vec<u8>, String> {
+        let resp = Self::long()?
+            .get(format!("{}/api/artifacts/blob/{}", self.hub, id.hex()))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if resp.status() != StatusCode::OK {
+            return Err(refused(resp));
+        }
+        read_limited(resp, limit)
+    }
+}
+
+/// At most `limit` bytes of `r`; more is an error.
+fn read_limited(r: impl std::io::Read, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    r.take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 > limit {
+        return Err(format!("the hub sent more than {limit} bytes"));
+    }
+    Ok(out)
+}
+
+/// One request to the hub's Artifacts API with raw bytes either way (a blob, a zip), for
+/// `mixtaped artifacts`. Never follows a redirect; reads at most `limit` bytes of the
+/// answer. The token is never part of an error.
+///
+/// # Errors
+/// The hub is unreachable, refused (its `error` in words), or answered too much.
+pub fn bytes_call(
+    hub: &str,
+    token: &str,
+    (method, path): (&str, &str),
+    body: Option<(&str, Vec<u8>)>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+    let mut req = HubTrees::long()?
+        .request(method, format!("{hub}{path}"))
+        .bearer_auth(token);
+    if let Some((kind, bytes)) = body {
+        req = req.header(reqwest::header::CONTENT_TYPE, kind).body(bytes);
+    }
+    let resp = req.send().map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        let said = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| text.trim().to_owned());
+        return Err(if said.is_empty() {
+            format!("the hub answered {status}")
+        } else {
+            said
+        });
+    }
+    read_limited(resp, limit)
 }
 
 /// Downloads the hub's mixtaped build for `target` (`/install/mixtaped-<target>`) into

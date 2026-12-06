@@ -157,6 +157,13 @@ pub fn preview(paths: &Paths, config: &Config, manifest: &Manifest) -> Result<Pr
     let mut desired = desired::read(dir(&SourceId::Knowledge), dir(&SourceId::PublicSkills));
     let mut problems = desired.problems.clone();
     crate::builtin::add(&paths.builtin_skills, &mut desired, false, &mut problems);
+    crate::builtin_artifacts::add(
+        paths,
+        dir(&SourceId::Knowledge),
+        &mut desired,
+        false,
+        &mut problems,
+    );
     match crate::overrides::load(&paths.overrides) {
         Ok(off) => crate::overrides::apply(&off, &mut desired),
         Err(e) => problems.push(format!("{e}; nothing is turned off on this machine")),

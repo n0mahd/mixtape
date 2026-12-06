@@ -96,5 +96,11 @@ repo turns it on from Settings; off, every route here answers 404 and nothing is
   they're not listed and a call answers "artifacts off".
 - **Machines** (while on): the built-in `mixtape-artifacts` skill and its `PostToolUse`
   hook (`mixtaped artifacts nudge`: a hint after writing an `.html`/`.htm`/`.svg` outside
-  a git work tree or in a temp folder; never blocks), and a read-only mirror of every
-  artifact's live and preview version in `~/.local/share/mixtape/artifacts/<slug>/live`.
+  a git work tree or in a temp folder; never blocks, always exits 0), and a read-only
+  mirror of every artifact's live and preview version in
+  `~/.local/share/mixtape/artifacts/<slug>/live` (and `preview`), synced after each pass
+  applies. A pass the hub answers `304` writes nothing; files are 0444, folders 0555;
+  anything the owner changed in a version that goes is kept under
+  `~/.local/state/mixtape-client/replaced/<date>/`. `[artifacts] mirror = false` or
+  `max_mb` in `client.toml` turns it off or caps it (newest kept). Off on the hub, the
+  hook and skill are removed on the next pass.

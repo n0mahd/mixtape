@@ -56,6 +56,7 @@ fn setup() -> Setup {
         adopt: Vec::new(),
         project_roots: vec!["~/Projects".into()],
         memory_store: None,
+        artifacts: mixtape_client::config::ArtifactsConfig::default(),
     };
     Setup {
         paths: Paths::new(&home),

@@ -4595,6 +4595,7 @@ pub(crate) mod tests {
             adopt: Vec::new(),
             project_roots: Vec::new(),
             memory_store: None,
+            artifacts: mixtape_client::config::ArtifactsConfig::default(),
         };
         let state = mixtape_client::config::State {
             owner_keys: hub.writer().signer.owner_keys(),

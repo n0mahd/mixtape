@@ -61,6 +61,13 @@ impl Keeper {
         &self.root
     }
 
+    /// Where a copy of the folder `original` goes today, for a writer that moves files there
+    /// itself (the Artifacts mirror).
+    #[must_use]
+    pub fn folder_for(&self, original: &Path) -> PathBuf {
+        self.root.join(self.rel(original))
+    }
+
     /// The home folder copies' paths are given inside.
     #[must_use]
     pub fn home(&self) -> &Path {
