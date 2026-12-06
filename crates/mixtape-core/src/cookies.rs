@@ -193,7 +193,7 @@ impl Role {
     }
 }
 
-/// What a machine's owner agreed to on that machine (`mixtaped cookies consent`), reported
+/// What a machine's owner agreed to on that machine (`mixtaped cookies enable`), reported
 /// with every sync. The hub's role alone never starts capture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Consent {
