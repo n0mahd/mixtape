@@ -70,9 +70,15 @@ fn mapped(dir: &Path) -> BTreeSet<(String, String)> {
 #[test]
 fn every_route_has_a_journey_in_the_feature_map() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // The router (`lib.rs`) and the CLI API it merges (`admin_api.rs`).
+    // The router (`lib.rs`) and what it merges: the CLI API (`admin_api.rs`), the
+    // Artifacts pages and the artifacts API.
     let mut served = BTreeSet::new();
-    for file in ["src/lib.rs", "src/admin_api.rs"] {
+    for file in [
+        "src/lib.rs",
+        "src/admin_api.rs",
+        "src/artifacts/pages.rs",
+        "src/artifacts_api.rs",
+    ] {
         served.extend(routes(&std::fs::read_to_string(root.join(file)).unwrap()));
     }
     assert!(served.len() > 30, "parsed too few routes: {served:?}");

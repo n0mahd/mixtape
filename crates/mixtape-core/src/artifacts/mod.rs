@@ -79,6 +79,8 @@ pub const RESERVED_SLUGS: &[&str] = &[
     "s",
     "a",
     "well-known",
+    "domains",
+    "upload",
 ];
 
 /// An artifact's name: `[a-z0-9-]`, 1–50 characters, no `-` at either end and never

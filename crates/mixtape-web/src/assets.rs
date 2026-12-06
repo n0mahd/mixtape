@@ -70,6 +70,7 @@ const FILES: &[(&str, &str, Body)] = &[
     text!("mixtape.css", "text/css; charset=utf-8"),
     text!("mixtape.js", "text/javascript; charset=utf-8"),
     text!("passkey.js", "text/javascript; charset=utf-8"),
+    text!("artifacts.js", "text/javascript; charset=utf-8"),
     text!("optimistic.js", "text/javascript; charset=utf-8"),
     text!("optimistic.css", "text/css; charset=utf-8"),
     text!("mark.svg", "image/svg+xml"),

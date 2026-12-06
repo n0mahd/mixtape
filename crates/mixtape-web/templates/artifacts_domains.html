@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block scripts %}<script src="{{ crate::assets::url("artifacts.js")|safe }}" defer></script>
+{% endblock %}
+{% block content %}
+{% if !flash.is_empty() %}<p class="marginalia flash" role="status">{{ flash }}</p>{% endif %}
+<div class="sections">
+  {% if !listener %}
+  <section class="section">
+    <p class="row-desc">Domains need the public listener. <span class="info-wrap"><button type="button" class="info-btn" aria-label="About the public listener" aria-expanded="false" aria-controls="info-listener">i</button><span class="info-pop" role="tooltip" id="info-listener">Set artifact_bind in hub.toml (such as 127.0.0.1:8787), restart the hub, and point a proxy at it. It serves only public artifacts and share links, never the hub.</span></span></p>
+  </section>
+  {% else %}
+  <section class="section" id="add">
+    <div class="section-head"><span class="num" aria-hidden="true">1</span><h2>Add a domain</h2></div>
+    {% if page.signed_in %}
+    <form method="post" action="/artifacts/domains" class="art-sheet">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <div class="art-row">
+        <label class="field grow"><span class="row-name">Domain</span><input class="search mono" name="name" required maxlength="253" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="docs.example.org or *.sites.example.org"></label>
+        <label class="field"><span class="row-name">Serves</span><select class="select" name="target">{% for t in targets %}<option value="{{ t.value }}">{{ t.label }}</option>{% endfor %}</select></label>
+      </div>
+      <p class="row-desc">A wildcard (*.base) serves every public artifact at its own name, such as notes.sites.example.org.</p>
+      <div class="art-actions"><button class="button-plain" type="submit">Add</button></div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% else %}<p class="row-desc">Sign in to add a domain.</p>{% endif %}
+  </section>
+  {% endif %}
+  {% for d in rows %}
+  <section class="section art-domain" id="d-{{ d.name }}">
+    <div class="section-head"><h2 class="mono">{{ d.name }}</h2><span class="count{% if d.ok %} ok{% endif %}">{{ d.status }}</span></div>
+    <p class="row-desc">Serves {{ d.target }}{% if !d.checked.is_empty() %} · checked {{ d.checked }}{% endif %}</p>
+    {% if !d.points.is_empty() %}<p class="row-desc mono">Points at: {% for p in d.points %}{{ p }}{% if !loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+    {% if !d.problem.is_empty() %}<p class="marginalia warn-note" role="status">{{ d.problem }}</p>{% endif %}
+    <details class="art-steps"{% if d.open %} open{% endif %}>
+      <summary>Set up</summary>
+      <h3><span class="num" aria-hidden="true">2</span> Add these DNS records</h3>
+      <div class="table-wrap">
+        <table class="ledger-table">
+          <thead><tr><th scope="col">Type</th><th scope="col">Name</th><th scope="col">Value</th></tr></thead>
+          <tbody>{% for r in d.records %}<tr><td class="mono">{{ r.0 }}</td><td class="mono wrap">{{ r.1 }}</td><td class="mono wrap">{{ r.2 }}</td></tr>{% endfor %}</tbody>
+        </table>
+      </div>
+      <h3>Point a proxy at the listener</h3>
+      {% for sn in d.snippets %}
+      <details class="art-snippet" id="snip-{{ d.name }}-{{ sn.id }}"><summary>{{ sn.label }}</summary>
+        <div class="code-row"><pre class="ink-block">{{ sn.text }}</pre><button class="button-plain button-sm copy-btn" type="button" data-copy="{{ sn.text }}">Copy</button></div>
+      </details>
+      {% endfor %}
+      <h3><span class="num" aria-hidden="true">3</span> Check it</h3>
+      <p class="row-desc">The check looks for the TXT record, then fetches a small file over HTTPS through your proxy.</p>
+    </details>
+    {% if page.signed_in %}
+    <div class="art-bar">
+      <form method="post" action="/artifacts/domains/check" class="art-inline"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="name" value="{{ d.name }}"><button class="button-plain button-sm" type="submit">Check now</button></form>
+      {% if !d.wildcard %}
+      <form method="post" action="/artifacts/domains/attach" class="art-inline"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="name" value="{{ d.name }}"><label class="sr" for="t-{{ d.name }}">Serves</label><select id="t-{{ d.name }}" class="select" name="target">{% for t in targets %}<option value="{{ t.value }}"{% if t.value == d.target_value %} selected{% endif %}>{{ t.label }}</option>{% endfor %}</select> <button class="button-plain button-sm" type="submit">Save</button></form>
+      {% endif %}
+      <form method="post" action="/artifacts/domains/remove" class="art-inline" data-art-confirm="Remove {{ d.name }}? It stops serving at once."><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="name" value="{{ d.name }}"><button class="button-plain button-sm" type="submit">Remove</button></form>
+    </div>
+    {% endif %}
+  </section>
+  {% endfor %}
+</div>
+{% endblock %}

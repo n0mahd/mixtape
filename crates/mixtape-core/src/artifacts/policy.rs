@@ -76,9 +76,7 @@ pub fn may(
         } else {
             t
         })),
-        Action::Promote => {
-            Err(Refusal::AgentMayNot("promote an artifact others can see"))
-        }
+        Action::Promote => Err(Refusal::AgentMayNot("promote an artifact others can see")),
         _ if !agent => {
             if action == Action::Restore && a.is_none() {
                 return Err(Refusal::Missing);

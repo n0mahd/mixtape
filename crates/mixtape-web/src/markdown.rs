@@ -10,12 +10,22 @@ use pulldown_cmark::{Options, Parser, html};
 #[must_use]
 pub fn render(source: &Untrusted<Markdown>, memory_names: &HashSet<&str>) -> String {
     let text = link_wiki_names(source.raw().as_str(), memory_names);
+    to_clean_html(&text)
+}
+
+/// An artifact's Markdown file as sanitised HTML: no wiki links, relative links kept.
+#[must_use]
+pub fn render_artifact(text: &str) -> String {
+    to_clean_html(text)
+}
+
+fn to_clean_html(text: &str) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     let mut out = String::with_capacity(text.len() * 3 / 2);
-    html::push_html(&mut out, Parser::new_ext(&text, options));
+    html::push_html(&mut out, Parser::new_ext(text, options));
     ammonia::Builder::default()
         .link_rel(Some("noopener noreferrer"))
         .url_relative(ammonia::UrlRelative::PassThrough)

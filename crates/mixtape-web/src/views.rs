@@ -112,6 +112,8 @@ pub struct NavItem {
     pub label: &'static str,
     pub href: String,
     pub active: bool,
+    /// The divider before it: the sections that carry nothing start here.
+    pub sep: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +231,7 @@ impl Page {
                 label,
                 href: carry(href, scoped_page),
                 active: href == section,
+                sep: label == "Machines",
             })
             .collect();
         let title = title.into();

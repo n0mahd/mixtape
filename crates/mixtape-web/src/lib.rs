@@ -6,6 +6,8 @@
 //! ([`mixtape_tailscale::Serve`]). Changes also need a passkey session ([`edit`]).
 
 mod admin_api;
+mod artifacts;
+mod artifacts_api;
 mod assets;
 mod auth;
 mod change;
@@ -71,6 +73,7 @@ use serde::Deserialize;
 
 use mixtape_core::kernel::Scope;
 
+pub use crate::artifacts::{ArtifactConfig, public_router};
 pub use crate::edit::Writer;
 pub use crate::updates::batch::{
     AutoReviewItem, AutoUpdateTickReport, DEFAULT_AUTO_UPDATE_INTERVAL, run_auto_update_tick,
@@ -120,6 +123,10 @@ pub struct AppState {
     updates: Arc<updates::Updates>,
     /// Bounds concurrent `/api/source/{key}/{commit}` pack streams.
     tree_packs: Arc<tokio::sync::Semaphore>,
+    /// The artifact store (decision 0111), when the hub keeps one.
+    artifacts: Option<Arc<dyn mixtape_core::artifacts::port::ArtifactStore>>,
+    /// How artifacts are served, and what serving keeps between requests.
+    artifact_rt: Arc<artifacts::Runtime>,
 }
 
 impl AppState {
@@ -151,7 +158,29 @@ impl AppState {
             writer: writer.map(Arc::new),
             slices: Arc::new(snapshot::Slices::default()),
             tree_packs: Arc::new(tokio::sync::Semaphore::new(trees::MAX_CONCURRENT_PACKS)),
+            artifacts: None,
+            artifact_rt: Arc::new(artifacts::Runtime::new(ArtifactConfig::default())),
         }
+    }
+
+    /// The artifact store and how its public side is set up (`hub.toml`). Without it the
+    /// Artifacts switch, pages and public listener stay off.
+    #[must_use]
+    pub fn with_artifacts(
+        mut self,
+        store: Arc<dyn mixtape_core::artifacts::port::ArtifactStore>,
+        config: ArtifactConfig,
+    ) -> Self {
+        self.artifacts = Some(store);
+        self.artifact_rt = Arc::new(artifacts::Runtime::new(config));
+        self
+    }
+
+    /// Starts the artifact store's daily upkeep (Recently deleted past 30 days, orphan
+    /// blobs), when the hub has a store.
+    #[must_use]
+    pub fn spawn_artifact_upkeep(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.artifacts.clone().map(artifacts::spawn_upkeep)
     }
 
     /// How the hub walls off the MCP servers it runs, found once by the binary at start.
@@ -443,6 +472,7 @@ impl AppState {
             scope,
             scoped,
         );
+        artifacts::pages::decorate_nav(&mut page, self, section);
         edit::decorate(&mut page, self, headers);
         page
     }
@@ -470,6 +500,7 @@ impl AppState {
             &Scope::Global,
             false,
         );
+        artifacts::pages::decorate_nav(&mut page, self, section);
         edit::decorate(&mut page, self, headers);
         page
     }
@@ -693,6 +724,8 @@ pub fn router(state: AppState, access: Access) -> Router {
         .route("/settings/tokens/{id}/remove", post(edit::remove_token))
         .merge(distribute_routes())
         .merge(admin_api::routes())
+        .merge(artifacts::pages::routes(&state))
+        .merge(artifacts_api::routes())
         .route(
             "/skills/{home}/{name}/edit",
             get(edit::edit_skill).post(edit::save_skill),
@@ -754,14 +787,37 @@ async fn require_login(State(access): State<Arc<Access>>, req: Request, next: Ne
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
 img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// [`CSP`] for the one page that frames an artifact's sandboxed preview
+/// (`/artifacts/{slug}`, marked [`artifacts::gate::FramesSelf`]): it may frame this
+/// origin, and is still framed by nothing.
+const CSP_FRAMES_SELF: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
+img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'";
+
 async fn security_headers(req: Request, next: Next) -> Response {
     // Built-in files set their own caching (`assets`); everything else is never stored.
     let is_static = req.uri().path().starts_with("/static/") || req.uri().path() == "/sw.js";
     let mut res = next.run(req).await;
+    // An artifact's own answer carries its sandbox and headers (`artifacts::gate`).
+    if res
+        .extensions()
+        .get::<artifacts::gate::ArtifactResponse>()
+        .is_some()
+    {
+        return res;
+    }
+    let csp = if res
+        .extensions()
+        .get::<artifacts::gate::FramesSelf>()
+        .is_some()
+    {
+        CSP_FRAMES_SELF
+    } else {
+        CSP
+    };
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
+        HeaderValue::from_static(csp),
     );
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -1162,6 +1218,9 @@ async fn overview(
             href: "/settings#updates".to_owned(),
             action: "Send",
         });
+    }
+    if let Some(t) = artifacts::pages::home_tile(&s).await {
+        v.tiles.push(t);
     }
     let held = s.updates.review_items().await;
     Ok(Html(

@@ -10,7 +10,8 @@ publish.workspace = true
 ammonia.workspace = true
 askama.workspace = true
 mixtape-core = { path = "../mixtape-core" }
-mixtape-fs = { path = "../mixtape-fs" }
+# `zip`: Artifacts' .zip upload and export (mixtaped never builds it).
+mixtape-fs = { path = "../mixtape-fs", features = ["zip"] }
 mixtape-gateway = { path = "../mixtape-gateway" }
 mixtape-keystore = { path = "../mixtape-keystore" }
 mixtape-git = { path = "../mixtape-git" }
@@ -23,6 +24,10 @@ getrandom.workspace = true
 zeroize.workspace = true
 toml.workspace = true
 sha2.workspace = true
+# Artifacts' share-link passwords (PBKDF2-HMAC-SHA256) and signed path grants; both
+# already in the lock through the passkey library.
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+hmac = "0.13"
 axum.workspace = true
 form_urlencoded = "1"
 base64.workspace = true

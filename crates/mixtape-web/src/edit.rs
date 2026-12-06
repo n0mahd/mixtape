@@ -836,6 +836,8 @@ struct SettingsPage {
     sync: Option<crate::delegation::SyncView>,
     /// `[updates] auto-update-all` in placements.toml.
     auto_update_all: bool,
+    /// The Artifacts switch and its listener, on a hub that has a store.
+    artifacts: Option<crate::artifacts::pages::SettingsView>,
 }
 
 struct KeyRow {
@@ -1047,6 +1049,7 @@ async fn render_settings(
             sync,
             auto_update_all: mixtape_fs::library::read_placements(&s.sources.knowledge)
                 .is_ok_and(|(p, _)| p.updates.auto_update_all),
+            artifacts: crate::artifacts::pages::settings_view(s),
         }
         .render()?,
     )

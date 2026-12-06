@@ -17,7 +17,7 @@
 <script src="{{ crate::assets::url("mixtape.js")|safe }}"></script>
 {% if page.signed_in %}<script src="{{ crate::assets::url("passkey.js")|safe }}" defer></script>
 <script src="{{ crate::assets::url("optimistic.js")|safe }}" defer></script>
-{% endif %}
+{% endif %}{% block scripts %}{% endblock %}
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -32,7 +32,7 @@
       </div>
       <ul class="nav">
         {% for n in page.nav %}
-        <li{% if n.stripe.is_empty() %} class="nav-sep"{% endif %}><a href="{{ n.href }}" title="{{ n.label }}"{% if n.active %} class="active" aria-current="page"{% endif %}><span class="stripe{% if !n.stripe.is_empty() %} stripe-{{ n.stripe }}{% endif %}" aria-hidden="true"></span>{{ n.icon|safe }}<span class="label">{{ n.label }}</span></a></li>
+        <li{% if n.sep %} class="nav-sep"{% endif %}><a href="{{ n.href }}" title="{{ n.label }}"{% if n.active %} class="active" aria-current="page"{% endif %}><span class="stripe{% if !n.stripe.is_empty() %} stripe-{{ n.stripe }}{% endif %}" aria-hidden="true"></span>{{ n.icon|safe }}<span class="label">{{ n.label }}</span></a></li>
         {% endfor %}
       </ul>
       <div class="rail-foot">
