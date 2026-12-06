@@ -130,6 +130,7 @@ fn the_timers_run_prints_a_standing_problem_once() {
         project_roots: Vec::new(),
         memory_store: None,
         cookies: mixtape_client::config::CookiesConfig::default(),
+        artifacts: mixtape_client::config::ArtifactsConfig::default(),
     }
     .save(&paths.config)
     .unwrap();

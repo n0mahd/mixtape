@@ -645,6 +645,7 @@ mod client_end_to_end {
             project_roots: Vec::new(),
             memory_store: None,
             cookies,
+            artifacts: mixtape_client::config::ArtifactsConfig::default(),
         };
         config.save(&paths.config).unwrap();
         (paths, config)

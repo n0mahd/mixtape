@@ -250,6 +250,21 @@ pub(crate) async fn reload(s: &AppState) {
 
 // ---------------------------------------------------------------- routes
 
+/// The most `/gateway/mixtape` reads of one request: an Artifacts publish carries up to
+/// [`mixtape_core::artifacts::limits::MAX_INLINE_MCP_BYTES`] inline, base64 and all.
+pub(crate) const BUILTIN_BODY: usize = 12 << 20;
+
+/// `/gateway/mixtape`: the built-in Core Mixtape MCP server, with a body limit of its own
+/// ([`BUILTIN_BODY`]); every other server keeps the default.
+pub(crate) async fn serve_builtin(
+    State(s): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    crate::core_mcp::handle(&s, method, headers, body).await
+}
+
 /// `/gateway/<server>`: Streamable HTTP for agents, with their machine's gateway token.
 /// `/gateway/mixtape` serves the built-in Core Mixtape MCP server.
 pub(crate) async fn serve(

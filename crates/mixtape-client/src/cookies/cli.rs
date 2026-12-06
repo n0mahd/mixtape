@@ -273,6 +273,7 @@ mod tests {
             project_roots: Vec::new(),
             memory_store: None,
             cookies: crate::config::CookiesConfig::default(),
+            artifacts: crate::config::ArtifactsConfig::default(),
         }
         .save(&paths.config)
         .unwrap();

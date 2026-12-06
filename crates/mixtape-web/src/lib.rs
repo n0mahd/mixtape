@@ -679,6 +679,11 @@ fn distribute_routes() -> Router<AppState> {
         .route("/machines/forget", post(distribute::forget_machine_ui))
         .route("/machines/{id}/remove", post(distribute::unpair))
         .route("/machines/{id}/gateway/revoke", post(gateway::revoke))
+        .route(
+            "/gateway/mixtape",
+            any(gateway::serve_builtin)
+                .layer(axum::extract::DefaultBodyLimit::max(gateway::BUILTIN_BODY)),
+        )
         .route("/gateway/{server}", any(gateway::serve))
         .route("/api/gateway/token", post(gateway::api_token))
         .route("/install", get(install::script))
@@ -761,7 +766,7 @@ pub fn router(state: AppState, access: Access) -> Router {
         .merge(admin_api::routes())
         .merge(cookie_routes())
         .merge(artifacts::pages::routes(&state))
-        .merge(artifacts_api::routes())
+        .merge(artifacts_api::routes(&state))
         .route(
             "/skills/{home}/{name}/edit",
             get(edit::edit_skill).post(edit::save_skill),
@@ -883,8 +888,12 @@ async fn security_headers(req: Request, next: Next) -> Response {
         header::STRICT_TRANSPORT_SECURITY,
         HeaderValue::from_static("max-age=31536000"),
     );
-    if !is_static {
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // A blob an artifact names never changes, so it keeps its own caching
+    // (`artifacts_api`).
+    let immutable = res.extensions().get::<artifacts_api::Immutable>().is_some();
+    if !is_static && !immutable {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     res
 }

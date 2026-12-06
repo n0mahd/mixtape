@@ -12,12 +12,18 @@ pub(crate) mod serve;
 pub(crate) mod settings;
 pub(crate) mod share;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use mixtape_core::artifacts::port::{ArtifactStore, StoreError};
+use mixtape_core::artifacts::wire::{PublishFinish, PublishStart, Published};
+use mixtape_core::artifacts::{BlobId, Publisher, SiteSlug, Target, VersionNo};
 
+use crate::compress::NoCompress;
 use crate::{AppError, AppState};
 
 pub use public::public_router;
@@ -67,6 +73,9 @@ impl ArtifactConfig {
     }
 }
 
+/// Blobs by id, with their sizes.
+pub(crate) type BlobSizes = Arc<HashMap<BlobId, u64>>;
+
 /// What artifact serving keeps between requests.
 #[derive(Debug)]
 pub(crate) struct Runtime {
@@ -77,6 +86,9 @@ pub(crate) struct Runtime {
     /// Password checks running at once.
     pub unlock: tokio::sync::Semaphore,
     pub attempts: share::Attempts,
+    /// The blobs some version of an artifact not deleted names, by store generation
+    /// ([`live_blobs`]).
+    pub blobs: Mutex<Option<(u64, BlobSizes)>>,
 }
 
 impl Runtime {
@@ -87,6 +99,7 @@ impl Runtime {
             settings: Mutex::new(None),
             unlock: tokio::sync::Semaphore::new(2),
             attempts: share::Attempts::default(),
+            blobs: Mutex::new(None),
         }
     }
 }
@@ -126,6 +139,127 @@ impl From<StoreError> for AppError {
             other => Self::Bad(other.to_string()),
         }
     }
+}
+
+/// The blobs that some version of an artifact not deleted names, with their sizes: the
+/// only ones a machine may fetch by hash. Read once per store generation. Call it off the
+/// async threads.
+pub(crate) fn live_blobs(rt: &Runtime, st: &dyn ArtifactStore) -> Result<BlobSizes, StoreError> {
+    let generation = st.generation();
+    {
+        let c = rt
+            .blobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((g, set)) = c.as_ref()
+            && *g == generation
+        {
+            return Ok(Arc::clone(set));
+        }
+    }
+    let mut set = HashMap::new();
+    for a in st.list(false)? {
+        for n in 1..=a.latest {
+            let Some(v) = VersionNo::new(n) else { continue };
+            if let Some(m) = rt.manifests.get(st, &a.slug, v)? {
+                set.extend(m.files.values().map(|f| (f.blob, f.size)));
+            }
+        }
+    }
+    let set = Arc::new(set);
+    *rt.blobs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((generation, Arc::clone(&set)));
+    Ok(set)
+}
+
+/// Publishes a `.zip` upload as one version: checked and unpacked by
+/// [`mixtape_fs::artifacts::zip::import`], then start and finish as `by` (the store applies
+/// [`mixtape_core::artifacts::policy::may`], so an agent's publish to something others see
+/// lands in preview). Call it off the async threads.
+pub(crate) fn publish_zip(
+    st: &dyn ArtifactStore,
+    by: &Publisher,
+    (slug, title, message): (String, Option<String>, String),
+    target: Target,
+    body: &[u8],
+) -> Result<Published, StoreError> {
+    let imported = mixtape_fs::artifacts::zip::import(st, by, body).map_err(|e| match e {
+        mixtape_fs::artifacts::zip::ZipError::Store(e) => e,
+        other => StoreError::Invalid(other.to_string()),
+    })?;
+    let started = st.start(
+        by,
+        PublishStart {
+            slug,
+            title,
+            description: None,
+            files: imported.files,
+            config: imported.config,
+            message: Some(message),
+            target,
+        },
+    )?;
+    if !started.missing.is_empty() {
+        return Err(StoreError::Invalid(
+            "The zip's files didn't all reach the store.".into(),
+        ));
+    }
+    let mut published = st.finish(
+        by,
+        PublishFinish {
+            draft: started.draft,
+        },
+    )?;
+    let mut warnings = started.warnings;
+    warnings.append(&mut published.warnings);
+    published.warnings = warnings;
+    Ok(published)
+}
+
+/// One version of `slug` (`v`, else the live one, else the preview, else the newest) as a
+/// `.zip` download, streamed and never compressed again.
+pub(crate) async fn export_zip(
+    rt: Arc<Runtime>,
+    st: Arc<dyn ArtifactStore>,
+    slug: SiteSlug,
+    v: Option<u32>,
+) -> Result<Response, AppError> {
+    let st2 = Arc::clone(&st);
+    let s2 = slug.clone();
+    let m = blocking(move || {
+        let Some(a) = st2.get(&s2)? else {
+            return Err(StoreError::NotFound);
+        };
+        let v = match v {
+            Some(n) => VersionNo::new(n).ok_or(StoreError::NotFound)?,
+            None => a
+                .live
+                .or(a.preview)
+                .or_else(|| VersionNo::new(a.latest))
+                .ok_or(StoreError::NotFound)?,
+        };
+        rt.manifests
+            .get(st2.as_ref(), &s2, v)?
+            .ok_or(StoreError::NotFound)
+    })
+    .await?;
+    let name = format!("{slug}-v{}.zip", m.version);
+    let body =
+        serve::stream_writer(move |out| mixtape_fs::artifacts::zip::export(st.as_ref(), &m, out));
+    let mut res = (
+        [
+            (header::CONTENT_TYPE, "application/zip".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response();
+    res.extensions_mut().insert(NoCompress);
+    Ok(res)
 }
 
 /// Starts the daily upkeep: Recently deleted past 30 days goes for good, then orphan blobs.

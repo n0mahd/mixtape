@@ -4596,6 +4596,7 @@ pub(crate) mod tests {
             project_roots: Vec::new(),
             memory_store: None,
             cookies: mixtape_client::config::CookiesConfig::default(),
+            artifacts: mixtape_client::config::ArtifactsConfig::default(),
         };
         let state = mixtape_client::config::State {
             owner_keys: hub.writer().signer.owner_keys(),

@@ -66,6 +66,12 @@ pub trait Hub: Sync {
         let _ = have;
         self.tree(key, commit)
     }
+
+    /// Where the Artifacts mirror reads the hub's Artifacts ([`crate::artifacts::mirror`]).
+    /// None (the default): there is no mirror to sync.
+    fn artifacts(&self) -> Option<&dyn crate::artifacts::ArtifactSource> {
+        None
+    }
 }
 
 /// No hub to fetch trees from: every tree comes from its remote.

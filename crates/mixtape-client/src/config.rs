@@ -57,6 +57,12 @@ pub struct Paths {
     /// `~/.config/mixtape/overrides.toml`: what is turned off on this machine only
     /// ([`crate::overrides`]).
     pub overrides: PathBuf,
+    /// `~/.local/share/mixtape/builtin-hooks`: the wrappers of hooks mixtaped carries
+    /// itself, such as the Artifacts nudge ([`crate::builtin_artifacts`]).
+    pub builtin_hooks: PathBuf,
+    /// `~/.local/share/mixtape/artifacts`: this machine's copy of the hub's Artifacts
+    /// ([`crate::artifacts::mirror`]).
+    pub artifacts: PathBuf,
     /// `~/.cache/mixtape-client/preview`: checkouts of an update not applied yet, to show
     /// what it would change ([`crate::preview`]).
     pub preview: PathBuf,
@@ -77,6 +83,8 @@ impl Paths {
             ui: home.join(".local/state/mixtape-client/ui"),
             outbox: home.join(".local/state/mixtape-client/outbox"),
             overrides: home.join(".config/mixtape/overrides.toml"),
+            builtin_hooks: home.join(".local/share/mixtape/builtin-hooks"),
+            artifacts: home.join(".local/share/mixtape/artifacts"),
             preview: home.join(".cache/mixtape-client/preview"),
         }
     }
@@ -146,6 +154,10 @@ pub struct Config {
     /// the two. The hub's role alone never starts capture or injection.
     #[serde(default, skip_serializing_if = "CookiesConfig::is_default")]
     pub cookies: CookiesConfig,
+    /// Whether this machine keeps a copy of the hub's Artifacts, and how much room it may
+    /// take (`[artifacts]`).
+    #[serde(default, skip_serializing_if = "ArtifactsConfig::is_default")]
+    pub artifacts: ArtifactsConfig,
 }
 
 /// The CDP port a sink injects through unless `client.toml` says otherwise.
@@ -203,6 +215,39 @@ impl CookiesConfig {
             source: self.source,
             sink: self.sink,
         }
+    }
+}
+
+/// `[artifacts]` in `client.toml`: the mirror of the hub's Artifacts under
+/// `~/.local/share/mixtape/artifacts` ([`crate::artifacts::mirror`]). It only runs while
+/// Artifacts is on in the signed update.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtifactsConfig {
+    /// Keep a copy of every live and preview version. On unless turned off.
+    pub mirror: bool,
+    /// The most room the copy may take, in MiB; versions past it are left out, newest kept.
+    pub max_mb: u64,
+}
+
+impl Default for ArtifactsConfig {
+    fn default() -> Self {
+        Self {
+            mirror: true,
+            max_mb: 2048,
+        }
+    }
+}
+
+impl ArtifactsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `max_mb` in bytes.
+    #[must_use]
+    pub fn max_bytes(&self) -> u64 {
+        self.max_mb.saturating_mul(1024 * 1024)
     }
 }
 
@@ -265,6 +310,7 @@ impl fmt::Debug for Config {
             .field("project_roots", &self.project_roots)
             .field("memory_store", &self.memory_store)
             .field("cookies", &self.cookies)
+            .field("artifacts", &self.artifacts)
             .finish()
     }
 }
@@ -419,7 +465,24 @@ mod tests {
             project_roots: project_roots.iter().map(|s| (*s).to_owned()).collect(),
             memory_store: memory_store.map(str::to_owned),
             cookies: CookiesConfig::default(),
+            artifacts: ArtifactsConfig::default(),
         }
+    }
+
+    #[test]
+    fn artifacts_mirror_by_default_and_a_plain_file_stays_plain() {
+        let c: Config =
+            toml::from_str("hub = \"h\"\nclient_id = \"c\"\ntoken = \"t\"\nmachine = \"m\"\n")
+                .unwrap();
+        assert!(c.artifacts.mirror);
+        assert_eq!(c.artifacts.max_bytes(), 2048 * 1024 * 1024);
+        assert!(!toml::to_string(&c).unwrap().contains("artifacts"));
+        let off: Config = toml::from_str(
+            "hub = \"h\"\nclient_id = \"c\"\ntoken = \"t\"\nmachine = \"m\"\n[artifacts]\nmirror = false\n",
+        )
+        .unwrap();
+        assert!(!off.artifacts.mirror);
+        assert_eq!(off.artifacts.max_mb, 2048);
     }
 
     #[test]

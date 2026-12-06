@@ -1678,7 +1678,8 @@ enum RoutineKind {
     Agent,
     Placements,
     ProjectLock,
-    /// `mixtape/artifacts.toml`: the hub's Artifacts switch, which no machine reads.
+    /// `mixtape/artifacts.toml`: the hub's Artifacts switch. Machines read it to add the
+    /// built-in Artifacts skill and hook (which run only the signed mixtaped) and the mirror.
     ArtifactsSettings,
 }
 

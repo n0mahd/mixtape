@@ -101,7 +101,7 @@ pub(crate) fn routes() -> Router<AppState> {
 /// so it can't run, read the store or check its body without an active CLI token.
 pub(crate) struct Cli {
     pub(crate) w: Arc<Writer>,
-    auth: CliAuth,
+    pub(crate) auth: CliAuth,
 }
 
 impl FromRequestParts<AppState> for Cli {
@@ -142,7 +142,7 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn change_error(e: ChangeError) -> Response {
+pub(crate) fn change_error(e: ChangeError) -> Response {
     match e {
         ChangeError::ReadOnly => error(StatusCode::FORBIDDEN, "This hub is read-only."),
         ChangeError::Forbidden => error(StatusCode::UNAUTHORIZED, "Not authorised."),
@@ -203,7 +203,12 @@ pub(crate) struct Saved {
 
 /// The answer to a change the CLI made: committed, and sent by background sync when it is
 /// on (any change but a new passkey list), or waiting for the owner to resume it.
-async fn saved(s: &AppState, w: &Writer, outcome: &Outcome, files: Vec<String>) -> Response {
+pub(crate) async fn saved(
+    s: &AppState,
+    w: &Writer,
+    outcome: &Outcome,
+    files: Vec<String>,
+) -> Response {
     let hub_url = w.origin().to_owned();
     let mut out = Saved {
         committed: false,

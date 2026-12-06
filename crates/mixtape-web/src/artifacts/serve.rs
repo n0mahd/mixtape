@@ -125,7 +125,7 @@ pub(crate) fn stream_writer(
 }
 
 /// Streams a blob from the store.
-fn stream_blob(store: Arc<dyn ArtifactStore>, blob: BlobId, size: u64) -> Body {
+pub(crate) fn stream_blob(store: Arc<dyn ArtifactStore>, blob: BlobId, size: u64) -> Body {
     stream_writer(move |out| {
         let mut r = store.open_blob(&blob).map_err(io::Error::other)?.take(size);
         let mut buf = vec![0u8; 64 * 1024];

@@ -1,0 +1,110 @@
+[
+  {
+    "name": "list_artifacts",
+    "description": "List the owner's Artifacts (small static sites published to the hub): each one's slug, title, visibility, live and preview version, and hub links. Listed only while Artifacts is on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "read_artifact",
+    "description": "Read one artifact: its details, its versions (newest first), one version's files (the live one unless `version` is given), the hub links to preview it, and where the read-only copy is on paired machines (~/.local/share/mixtape/artifacts/<slug>/live).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "description": "The artifact's name, such as \"q3-report\"." },
+        "version": { "type": "integer", "minimum": 1, "description": "A version number. Default: live, else preview, else the newest." }
+      },
+      "required": ["slug"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "read_artifact_file",
+    "description": "Read one text file (HTML, CSS, JS, Markdown, SVG, JSON and the like, at most 1 MiB) of an artifact's version.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string" },
+        "version": { "type": "integer", "minimum": 1, "description": "Default: live, else preview, else the newest." },
+        "path": { "type": "string", "description": "The file's path in the site, such as \"index.html\"." }
+      },
+      "required": ["slug", "path"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "publish_artifact",
+    "description": "Publish a new version of an artifact (created if new) with its files inline (at most 8 MiB in all). With `base_version`, the files given replace or add to that version's and `delete_paths` drop some; without it, the files given are the whole version. Use relative links between files. The answer has the hub links to give the user. A publish to an artifact others can see (public, or with a live share link) always lands in preview for the owner to promote. Text that looks like a key, token or password refuses the publish.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "description": "1-50 of a-z, 0-9 and single hyphens." },
+        "title": { "type": "string" },
+        "message": { "type": "string", "description": "What changed in this version." },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string", "description": "Relative path in the site, such as \"index.html\" or \"img/chart.svg\"." },
+              "content": { "type": "string" },
+              "encoding": { "type": "string", "enum": ["utf8", "base64"], "description": "Default utf8; base64 for images and other binary files." }
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false
+          }
+        },
+        "base_version": { "type": "integer", "minimum": 1, "description": "Start from this version's files." },
+        "delete_paths": { "type": "array", "items": { "type": "string" }, "description": "Paths of the base version to leave out." },
+        "target": { "type": "string", "enum": ["live", "preview"], "description": "Default live." }
+      },
+      "required": ["slug", "files"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "promote_artifact",
+    "description": "Make a version of a private artifact live (or roll back to an older one). An agent can't promote an artifact others can see: the owner does that in the hub.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string" },
+        "version": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["slug", "version"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "list_artifact_comments",
+    "description": "List the comments on an artifact (the owner's review notes), optionally for one version or only those not resolved yet. Address them in a new version, then answer with reply_artifact_comment.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string" },
+        "version": { "type": "integer", "minimum": 1 },
+        "unresolved_only": { "type": "boolean" }
+      },
+      "required": ["slug"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "reply_artifact_comment",
+    "description": "Reply to a comment on an artifact, such as \"Fixed in v4\". Only the owner resolves comments, so `resolve` is refused for agents.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string" },
+        "comment_id": { "type": "string" },
+        "body": { "type": "string" },
+        "resolve": { "type": "boolean" }
+      },
+      "required": ["slug", "comment_id", "body"],
+      "additionalProperties": false
+    }
+  }
+]

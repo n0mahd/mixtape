@@ -1,5 +1,5 @@
 //! The owner's terminal commands for the hub (`mixtaped skills …`, `memory`, `instructions`,
-//! `hooks`, `mcp`, `proposals`, `settings`, `sync`): everything the hub's pages do, through
+//! `hooks`, `mcp`, `proposals`, `settings`, `sync`, `artifacts`): everything the hub's pages do, through
 //! its CLI API (`/api/admin/*`) with the CLI token `mixtaped login` saved.
 //!
 //! Each command reads its arguments, makes one or two calls and prints a line or two;
@@ -9,6 +9,7 @@
 //! line with the hub's address. A secret (an MCP key) is read from stdin or a prompt that
 //! doesn't echo, never from an argument.
 
+mod artifacts;
 pub mod io;
 
 use std::fmt::Write as _;
@@ -29,6 +30,7 @@ pub const NOUNS: &[&str] = &[
     "settings",
     "sync",
     "cookies",
+    "artifacts",
 ];
 
 /// The usage lines for these commands, joined to mixtaped's own.
@@ -71,7 +73,23 @@ pub const USAGE: &str = "\
   mixtaped cookies list [--domain D] [--json]      what the hub keeps (metadata only)
   mixtaped cookies revoke <domain> [--name N --path P]
   mixtaped cookies off                             turn cookie sync off and empty the vault
-  mixtaped cookies revoke-all                      needs your passkey: prints the hub's page";
+  mixtaped cookies revoke-all                      needs your passkey: prints the hub's page
+  mixtaped artifacts publish <folder|file.html|file.md|file.zip> --slug S
+                     [--title T] [--message M] [--preview]
+                                                  only changed files go up; prints the links
+  mixtaped artifacts list [--json] | show <slug> [--json] | versions <slug> [--json]
+  mixtaped artifacts promote <slug> <version> | rollback <slug> [version]
+  mixtaped artifacts export <slug> [--version N] [--out file.zip]
+  mixtaped artifacts pull <slug> [--version N] [--out folder]
+  mixtaped artifacts comments <slug> [--version N] [--unresolved] [--json]
+  mixtaped artifacts reply <slug> <comment-id> <text> [--resolve]
+  mixtaped artifacts share <slug> [--label L] [--version N] [--expires 7d] [--password]
+  mixtaped artifacts shares <slug> [--json] | unshare <slug> <share-id>
+  mixtaped artifacts visibility <slug> private|public
+  mixtaped artifacts domains [list] | add <name> [--target T] | check <name>
+                     | attach <name> --target T | remove <name>
+  mixtaped artifacts delete <slug> | restore <slug>
+  mixtaped settings artifacts on|off               turn Artifacts on or off on the hub";
 
 /// Flags that take a value.
 const VALUE_FLAGS: &[&str] = &[
@@ -85,6 +103,14 @@ const VALUE_FLAGS: &[&str] = &[
     "--scope",
     "--domain",
     "--path",
+    "--slug",
+    "--title",
+    "--message",
+    "--version",
+    "--out",
+    "--label",
+    "--expires",
+    "--target",
 ];
 
 /// One command's words: positional arguments, `--flag value` pairs and lone `--flags`.
@@ -251,6 +277,8 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         }
         ("settings", "show" | "") => settings_show(io, &a),
         ("settings", "set") => settings_set(io, &a),
+        ("settings", "artifacts") => artifacts::switch(io, &a),
+        ("artifacts", _) => artifacts::run(io, &a),
         ("sync", "status" | "") => sync_status(io, &a),
         // `lock` is pause's name before decision 0108.
         ("sync", "pause" | "lock") => {
