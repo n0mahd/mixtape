@@ -3286,19 +3286,22 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   site by site, without a cookie's value ever landing in git, a page or a log, and with
   one click to stop it all.
 - **Decision.**
-  - Optional and off by default: Settings' **Cookies** switch. Turning it on and **Revoke
-    all** each need a fresh passkey tap (grants `cookies_on` and `cookies_revoke_all`,
-    `crates/mixtape-web/src/cookies/pages.rs`); turning it off and revoking one domain are
-    protective and never ask for a tap, so stopping is always one click. Domains a source
-    saw wait under To review until the owner picks **Keep** (passkey session) or leaves
-    them; the CLI token can list, revoke and turn off, never keep, turn on or revoke all.
+  - Optional and off by default: Settings' **Cookies** switch. Turning it on, switching to
+    **Blocklist** mode, and **Revoke all** each need a fresh passkey tap (grants
+    `cookies_on`, `cookies_blocklist`, and `cookies_revoke_all`,
+    `crates/mixtape-web/src/cookies/pages.rs`); turning it off, returning to Allowlist, and
+    revoking one domain are protective and never ask for a tap, so stopping is always one
+    click. Domains a source saw wait under To review until the owner picks **Keep**
+    (passkey session) or leaves them; the CLI token can list, revoke and turn off, never
+    keep, turn on or revoke all.
   - Two keys start capture on a machine: the owner's role for it on the hub (off, source,
     sink or both) and the machine's own consent (`[cookies] source` / `sink` in
     `client.toml`, set by `mixtaped cookies enable`). Either side alone does nothing.
   - Hard blocks, whatever the policy says: the hub's own host and its session cookie
-    `__Host-mixtape` are never captured or injected (`crates/mixtape-core/src/cookies.rs`).
-    A source filters with the hub's policy and the hard blocks before anything is
-    serialized, so a refused cookie's value never leaves the machine.
+    `__Host-mixtape` are never captured or injected (`crates/mixtape-core/src/cookies.rs`),
+    enforced both by the hub and locally by the client (`crates/mixtape-client/src/cookies/mod.rs`)
+    regardless of what the hub sends. A source filters with the hub's policy and the hard
+    blocks before anything is serialized, so a refused cookie's value never leaves the machine.
   - Storage: each kept domain's cookies are sealed into one entry
     (`crates/mixtape-web/src/cookies/seal.rs`) and encrypted to the keystore's identity in
     `<state>/cookies/vault/<sha256[..32]>.age` through `Keystore::vault`
@@ -3316,10 +3319,13 @@ D-Bus stack. This decision removes all of that without changing what any page sh
     file), decrypts Chromium values with `aws-lc-rs` (already linked through rustls:
     AES-128-CBC, PBKDF2-SHA1, and from `meta.version` 24 the 32-byte SHA-256 host digest
     checked and stripped), and injects through Chrome DevTools on `127.0.0.1` only with its
-    own RFC 6455 client (`ws.rs`, `cdp.rs`): `Storage.setCookies` on the browser target,
-    and `Target.attachToTarget` + `Network.deleteCookies` to take one back (falling back
-    to setting it expired). A sink remembers only keys (`cookies.json`, 0600), so it
-    removes exactly what it put in and nothing the browser had of its own.
+    own RFC 6455 client (`ws.rs`, `cdp.rs`, `owner.rs`): before sending any cookie, it
+    verifies the listening socket belongs to the current OS user (`/proc/net/tcp`/`tcp6` on
+    Linux, `lsof` on macOS) and bounds every RPC call to a 10-second overall deadline. It
+    uses `Storage.setCookies` on the browser target, and `Target.attachToTarget` +
+    `Network.deleteCookies` to take one back (falling back to setting it expired). A sink
+    remembers only keys (`cookies.json`, 0600), so it removes exactly what it put in and
+    nothing the browser had of its own.
   - Revoke is honest: it removes the cookie from the vault and every sink's browser, and
     the page says the session "stays valid at <domain> until you sign out there".
   - The wake stream (`GET /api/events`) is unchanged: it carries only the newest update's
@@ -3359,22 +3365,32 @@ D-Bus stack. This decision removes all of that without changing what any page sh
     git or a signed update. "Nothing is lost" holds by immutability: blobs are
     content-addressed (0444), each version `v/<n>.json` is written once with `create_new`,
     a deleted artifact sits in `trash/` for 30 days, and only orphan blobs are collected.
-    Only the switch, `mixtape/artifacts.toml` (`enabled = true`), is in git. A text file
-    holding a key-shaped line refuses the publish (`mixtape_core::catalog::secret`).
-  - Hub preview at `/a/<slug>[--v<n>]/…`, isolated by origin rather than trust:
-    `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups
-    allow-downloads; frame-ancestors 'self'`, never `allow-same-origin`, so an artifact's
-    script runs in an opaque origin; a fetch-metadata gate refuses requests other sites
-    start. Answers carry `ArtifactResponse` so the hub's `security_headers` leaves them
-    alone; the artifact's page carries `FramesSelf`, which adds only `frame-src 'self'`
-    (`crates/mixtape-web/src/artifacts/gate.rs`).
+    Only the switch, `mixtape/artifacts.toml` (`enabled = true`), is in git. Every uploaded
+    file up to 25 MiB (text directly, binary via printable-run scanning) is checked for
+    key-shaped lines (`mixtape_core::catalog::secret`) and refused on match; slugs sitting
+    in `trash/` refuse new publishes until restored or purged.
+  - Hub preview at `/a/<slug>[--v<n>]/…` and `/a/~<grant>/<slug>[--v<n>]/…`, isolated by
+    origin rather than trust: `Content-Security-Policy: sandbox allow-scripts allow-forms
+    allow-popups allow-downloads; frame-ancestors 'self'`, never `allow-same-origin`, so an
+    artifact's script runs in an opaque origin. Without a grant, only hub-initiated
+    navigations (`Sec-Fetch-Dest: document|iframe`) pass and receive a 302 to a 12-hour
+    HMAC-signed preview grant (`preview:` domain-separated from share grants), preventing
+    hub pages from loading `/a/` scripts (`script-src 'self'`). Under a valid grant,
+    subresources from opaque `Origin: null` are served with `CORP: cross-origin` and
+    `ACAO: null` (no credentials) so multi-file CSS/JS/SVG/JSON artifacts work while
+    external origins receive 403. Hub and share answers force `Cache-Control: private,
+    no-store` and forbid off-site redirects. Answers carry `ArtifactResponse` so the hub's
+    `security_headers` leaves them alone; the artifact's page carries `FramesSelf`, which
+    adds only `frame-src 'self'` (`crates/mixtape-web/src/artifacts/gate.rs`).
   - A dedicated public listener (`artifact_bind`, and `artifact_public_url` for the share
     host, in `hub.toml`): its own `public_router` with none of the hub's routes (404 on
     every hub path), which never reads or sets a cookie. Exact custom domains serve
-    public artifacts; wildcard domains (`<slug>[--v<n>].<base>`) serve Public only, never
-    a merely shared one. Custom domains prove ownership with a TXT record asked over UDP
-    with the core's DNS codec, an HTTPS probe of `/.well-known/mixtape-artifacts/<challenge>`,
-    and Caddy's on-demand TLS `ask`.
+    public artifacts; wildcard domains (`<slug>[--v<n>].<base>`) serve Public only (never
+    a merely shared one), and versioned `--v<n>` URLs + Caddy `ask` serve only versions in
+    `public_versions` (made live while public; rolling back drops later versions immediately,
+    so unpromoted agent previews never leak). Custom domains refuse the hub/share hosts and
+    prove ownership with a TXT record asked over UDP with the core's DNS codec, an HTTPS
+    probe through the gateway's `Outward` SSRF resolver, and Caddy's on-demand TLS `ask`.
   - Share links: a 32-byte token of which the store keeps only the SHA-256, optional
     expiry and password (PBKDF2-HMAC-SHA256, 600,000 rounds, 5 tries per link per 15
     minutes). Unlocking answers with a signed 12-hour path grant, `/s/<token>/~<grant>/`,
@@ -3396,11 +3412,13 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   - Reserved slugs that would shadow a hub path or host label: `www`, `api`, `admin`,
     `mixtape`, `hub`, `static`, `s`, `a`, `well-known`, `domains`, `upload`, `index`,
     `blob`.
-  - `mixtaped artifacts …` uses the CLI token when one is saved (the owner) and otherwise
-    the machine's own token (an agent). An opt-in read-only mirror on each machine
-    (`[artifacts] mirror = true`, `max_mb = 2048` in `client.toml`) keeps live and preview
-    versions under `~/.local/share/mixtape/artifacts/`, blobs checked by SHA-256, folders
-    0555, never executable (`crates/mixtape-fs/src/artifact_mirror.rs`).
+  - On a paired machine, `mixtaped artifacts …` defaults to the machine's own token
+    (`Publisher::Agent`) so agents never inherit owner powers; passing `--as-owner` from an
+    interactive terminal (or running on an unpaired CLI-only workstation) uses the saved
+    CLI token (`Publisher::Cli`). The read-only mirror on each machine (`[artifacts]
+    mirror = true`, `max_mb = 2048` in `client.toml`) keeps live and preview versions under
+    `~/.local/share/mixtape/artifacts/`, blobs checked by SHA-256 and length, folders 0555,
+    never executable (`crates/mixtape-fs/src/artifact_mirror.rs`).
   - No new crates: `.zip` import and export use `flate2` and `crc32fast`, already in the
     lock file, behind `mixtape-fs`'s `zip` feature, which only the hub builds and
     `mixtape-client` never does.

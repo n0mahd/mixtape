@@ -121,16 +121,19 @@ Cookie sync (decision 0110) carries signed-in sessions from a workstation's brow
 source) to agent machines' Chromium (a sink). It is the most sensitive thing Mixtape holds.
 
 - **Two keys.** A machine captures or injects only when the owner gave it a role on the hub
-  *and* its own `client.toml` agrees (`mixtaped cookies enable`). Turning cookie sync on and
-  **Revoke all** need a fresh passkey tap; turning it off and revoking one site never do,
-  and a CLI token can only take away.
+  *and* its own `client.toml` agrees (`mixtaped cookies enable`). Turning cookie sync on,
+  switching to **Blocklist** mode, and **Revoke all** need a fresh passkey tap; turning it
+  off, switching to Allowlist, and revoking one site never do, and a CLI token can only
+  take away.
 - **Never synced:** the hub's own host and its session cookie `__Host-mixtape`, whatever the
-  policy says. A source drops a refused cookie before anything is sent.
+  policy says, enforced by both the hub and the client locally. A source drops a refused
+  cookie before anything is sent.
 - **Where values live.** Each kept site's cookies are one age file in
   `<state>/cookies/vault/`, encrypted to the keystore's identity and named by a hash. No
   value goes in git, a page, a drawer, the CLI's JSON, a log or `keystore export`. The sync
   answer (`/api/cookies/sync`) is never compressed (BREACH) or cached, and a sink injects
-  only over DevTools on `127.0.0.1`.
+  only over DevTools on `127.0.0.1` after verifying the listening socket is owned by the
+  same OS user.
 - **What it costs.** Whoever takes over the hub holds live sessions for every kept site.
   Revoke removes a cookie from Mixtape and from your agent machines' browsers, but the
   session stays valid at the site until you sign out there; do that after a suspected
@@ -145,19 +148,25 @@ treated as hostile:
 - **No hub powers.** The hub's preview (`/a/…`) serves it with
   `Content-Security-Policy: sandbox` *without* `allow-same-origin`, so its script runs in an
   opaque origin: it can't read the hub's cookies or storage or call the hub as you. A
-  fetch-metadata gate refuses requests other sites start. Residual: previews share the hub's
-  origin by URL, and a browser that sends no fetch metadata passes the gate.
+  fetch-metadata gate refuses subresource loads without a short-lived HMAC preview grant
+  (`/a/~<grant>/<site>/…`, blocking `<script src="/a/…">` from hub pages) and refuses
+  external web origins. Hub and share answers force `Cache-Control: private, no-store` and
+  forbid off-site redirects.
 - **A separate public listener** (`artifact_bind`) holds none of the hub's routes (404 on
   every one) and never reads or sets a cookie. Wildcard domains serve public artifacts only,
-  never shared ones; sibling artifacts under one wildcard can set cookies for each other
-  (cookie tossing), which touches their own scripts, never the hub.
+  never shared ones, and `--v<n>` URLs serve only versions promoted live while public (never
+  unpromoted agent previews or rolled-back versions). Custom-domain HTTPS probes go through
+  the gateway's `Outward` SSRF resolver.
 - **Share links** keep only a hash of their token. A password is stored as
   PBKDF2-HMAC-SHA256 with 600,000 rounds, five tries per link per 15 minutes, and unlocks a
   signed 12-hour path grant (`/s/<token>/~<grant>/`) instead of a cookie.
 - **Agents publish to preview.** An agent's publish to a public or shared artifact never
-  goes live; you promote it. Agents can't change who sees an artifact, share links, domains
-  or the Artifacts switch, or delete anything.
-- **No secrets.** A text file holding a key-shaped line refuses the whole publish.
+  goes live; you promote it. On paired machines `mixtaped artifacts` defaults to the machine
+  token (owner actions require `--as-owner` from a terminal). Agents can't change who sees
+  an artifact, share links, domains or the Artifacts switch, overwrite trashed slugs, or
+  delete anything.
+- **No secrets.** Every uploaded file up to 25 MiB is scanned for key-shaped lines and
+  refuses the whole publish on match.
 - **Never code.** Artifacts stay outside git and signed updates; machines' read-only mirror
   is never executable.
 
