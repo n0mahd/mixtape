@@ -5,6 +5,7 @@
 //! files outside that repo. Writes happen only in `edit` (one file) and `library`
 //! (folders and the placements file), atomically and inside the repo.
 
+pub mod artifact_mirror;
 pub mod artifacts;
 pub mod atomic;
 pub mod bring_key;
