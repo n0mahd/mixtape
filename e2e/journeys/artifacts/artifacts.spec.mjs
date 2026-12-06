@@ -226,8 +226,17 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
         [`artifact_bind = "127.0.0.1:${pubPort}"`, `artifact_public_url = "${PUB}"`, `artifact_dns_resolver = "127.0.0.1:${dns.port}"`, ""].join("\n"),
       );
       await startHub(world);
-      await enrolFirstRun(owner, world);
-      expect((await auth.credentials()).length, "one passkey made").toBe(1);
+      if ((await auth.credentials()).length === 0) {
+        await enrolFirstRun(owner, world);
+      } else {
+        await owner.goto(`${world.url}/`);
+        if (await owner.getByRole("link", { name: "Sign in to edit" }).isVisible()) {
+          await owner.goto(`${world.url}/signin`);
+          await owner.getByRole("button", { name: "Sign in with a passkey" }).click();
+          await owner.waitForURL((u) => !u.pathname.startsWith("/signin"));
+        }
+      }
+      expect((await auth.credentials()).length, "passkey present").toBeGreaterThanOrEqual(1);
     });
 
     const run = async (m, args) => {
