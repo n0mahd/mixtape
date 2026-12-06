@@ -47,8 +47,6 @@ const DRAFT_TTL: Duration = Duration::from_hours(1);
 pub const TRASH_SECS: u64 = 30 * 86_400;
 /// Orphan blobs younger than this are left alone: a publish may still name them.
 const ORPHAN_GRACE: Duration = Duration::from_hours(1);
-/// Text files the secret scan reads.
-const SCAN_MAX: u64 = 1 << 20;
 /// Share links one artifact may hold.
 const MAX_SHARES: usize = 100;
 
@@ -218,6 +216,29 @@ impl FsArtifactStore {
         Ok(self.shares(slug)?.iter().filter(|s| s.live(t)).count())
     }
 
+    /// The artifact by this name, or, when there is none, the newest one by this name in
+    /// Recently deleted (marked deleted, so [`policy::may`] refuses a publish over it until
+    /// it is restored or purged).
+    fn current(&self, slug: &SiteSlug) -> Result<Option<Artifact>, StoreError> {
+        if let Some(a) = self.get(slug)? {
+            return Ok(Some(a));
+        }
+        let newest = self
+            .trash_entries()
+            .into_iter()
+            .filter(|(_, s, _)| s == slug)
+            .max_by_key(|(_, _, at)| *at);
+        let Some((dir, _, at)) = newest else {
+            return Ok(None);
+        };
+        Ok(self
+            .read_json::<Artifact>(&format!("trash/{dir}/artifact.json"))?
+            .map(|mut a| {
+                a.deleted_at.get_or_insert(at);
+                a
+            }))
+    }
+
     fn must_get(&self, slug: &SiteSlug) -> Result<Artifact, StoreError> {
         self.get(slug)?.ok_or(StoreError::NotFound)
     }
@@ -302,24 +323,25 @@ impl FsArtifactStore {
             .collect()
     }
 
-    /// Refuses a version holding a secret, naming the first file and line.
+    /// Refuses a version holding a secret, naming the first file and line. Every file is
+    /// read whole, whatever its name, type or size (`.env`, `.pem`, a script, a bundle, a
+    /// file with no extension, an image), and judged by [`secret_line`]. A file is at most
+    /// [`limits::MAX_FILE_BYTES`], and one is in memory at a time.
     fn scan_secrets(&self, files: &FileSet) -> Result<(), StoreError> {
+        let mut seen = BTreeSet::new();
         for f in files.map().values() {
-            if f.size > SCAN_MAX || !mime::is_text(&f.mime) {
+            if !seen.insert(f.blob) {
                 continue;
             }
-            let mut text = Vec::new();
+            let mut bytes = Vec::new();
             self.open_blob(&f.blob)?
-                .take(SCAN_MAX)
-                .read_to_end(&mut text)
+                .take(f.size.min(limits::MAX_FILE_BYTES))
+                .read_to_end(&mut bytes)
                 .map_err(|e| io_err(&e))?;
-            let Ok(text) = String::from_utf8(text) else {
-                continue;
-            };
-            if let Some(line) = mixtape_core::catalog::secret::secret_lines(&text).first() {
+            if let Some(line) = secret_line(&bytes) {
                 return Err(StoreError::Secret {
                     path: f.path.to_string(),
-                    line: *line,
+                    line,
                 });
             }
         }
@@ -350,6 +372,49 @@ impl FsArtifactStore {
 }
 
 /// Writes `bytes` to `rel` inside `dir` through a temp file and a rename.
+/// Printable runs shorter than this, in a binary file, aren't read: a key is longer, and
+/// short runs in compressed bytes would read as `pw=…` by chance.
+const BINARY_RUN: usize = 16;
+
+/// The first line of a file that holds a secret. Text (UTF-8 without a NUL) is read as
+/// it is. Anything else is read the way `strings` reads it: each run of printable ASCII at
+/// least [`BINARY_RUN`] long is a line of its own, so a key inside an image, a font or a
+/// database is still found, and the line named is the one the run starts on.
+fn secret_line(bytes: &[u8]) -> Option<usize> {
+    use mixtape_core::catalog::secret::secret_lines;
+    if !bytes.contains(&0)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return secret_lines(text).first().copied();
+    }
+    let mut runs = String::new();
+    let mut starts = Vec::new();
+    let (mut line, mut run_line, mut run_start) = (1, 1, None);
+    for (i, &b) in bytes.iter().chain(std::iter::once(&b'\n')).enumerate() {
+        if b == b'\t' || (0x20..0x7f).contains(&b) {
+            if run_start.is_none() {
+                run_start = Some(i);
+                run_line = line;
+            }
+            continue;
+        }
+        if let Some(start) = run_start.take()
+            && i - start >= BINARY_RUN
+        {
+            // Printable ASCII is UTF-8.
+            runs.push_str(std::str::from_utf8(&bytes[start..i]).unwrap_or_default());
+            runs.push('\n');
+            starts.push(run_line);
+        }
+        if b == b'\n' {
+            line += 1;
+        }
+    }
+    secret_lines(&runs)
+        .first()
+        .and_then(|n| starts.get(n - 1).copied())
+}
+
 fn write_file(dir: &Dir, rel: &str, bytes: &[u8], mode: u32) -> io::Result<()> {
     let path = Path::new(rel);
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -514,7 +579,7 @@ impl ArtifactStore for FsArtifactStore {
 
     fn start(&self, by: &Publisher, req: PublishStart) -> Result<PublishStarted, StoreError> {
         let slug = SiteSlug::new(&req.slug).map_err(|e| invalid(e.0))?;
-        let existing = self.get(&slug)?;
+        let existing = self.current(&slug)?;
         policy::may(
             by,
             Action::Publish(req.target),
@@ -639,7 +704,7 @@ impl ArtifactStore for FsArtifactStore {
         // Every actor: secrets never go out on a page.
         self.scan_secrets(&draft.files)?;
         let _guard = self.lock();
-        let existing = self.get(&draft.slug)?;
+        let existing = self.current(&draft.slug)?;
         let target = match policy::may(
             by,
             Action::Publish(draft.target),
@@ -677,6 +742,7 @@ impl ArtifactStore for FsArtifactStore {
             created_at: t,
             updated_at: t,
             deleted_at: None,
+            public_versions: Vec::new(),
         });
         let n = a
             .latest
@@ -719,7 +785,7 @@ impl ArtifactStore for FsArtifactStore {
         a.latest = n.get();
         match target {
             Target::Live => {
-                a.live = Some(n);
+                a.went_live(n);
                 if a.preview.is_some_and(|p| p <= n) {
                     a.preview = None;
                 }
@@ -759,7 +825,7 @@ impl ArtifactStore for FsArtifactStore {
         if self.manifest(slug, v)?.is_none() {
             return Err(invalid(format!("There is no version {v}.")));
         }
-        a.live = Some(v);
+        a.went_live(v);
         if a.preview == Some(v) {
             a.preview = None;
         }
@@ -779,6 +845,7 @@ impl ArtifactStore for FsArtifactStore {
         let mut a = self.must_get(slug)?;
         policy::may(by, Action::SetVisibility, Some(&a), self.live_shares(slug)?)?;
         a.visibility = vis;
+        a.note_public_live();
         a.updated_at = now();
         self.save_artifact(&a)?;
         self.bump();
@@ -1291,6 +1358,192 @@ mod tests {
             }
         }
         assert!(s.get(&slug("leak")).unwrap().is_none());
+    }
+
+    #[test]
+    fn every_file_is_scanned_whatever_its_name_type_or_size() {
+        let t = tempfile::tempdir().unwrap();
+        let s = FsArtifactStore::open(&t.path().join("a"), 64 << 20, [0; 32]).unwrap();
+        let key = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let line = format!("GITHUB_TOKEN={key}\n");
+        // A bundle past the old 1 MiB cut-off, with the key near its end.
+        let mut bundle = "var a=1;\n".repeat(170_000).into_bytes();
+        bundle.extend_from_slice(format!("const t=\"{key}\";\n").as_bytes());
+        assert!(bundle.len() > 1_500_000);
+        // Bytes that aren't UTF-8 around it don't hide it either.
+        let mut binary = vec![0u8, 0xff, 0xfe, b'\n'];
+        binary.extend_from_slice(line.as_bytes());
+        let cases: Vec<(&str, Vec<u8>, usize)> = vec![
+            (".env", line.clone().into_bytes(), 1),
+            ("deploy.py", format!("import os\n{line}").into_bytes(), 2),
+            (
+                "run.sh",
+                format!("#!/bin/sh\nset -e\nexport {line}").into_bytes(),
+                3,
+            ),
+            ("CONFIG", format!("# settings\n\n{line}").into_bytes(), 3),
+            ("key.pem", format!("x\n{line}").into_bytes(), 2),
+            ("data.bin", binary, 2),
+            ("bundle.min.js", bundle, 170_001),
+        ];
+        for (name, bytes, want) in cases {
+            let e = publish(
+                &s,
+                &Publisher::Owner,
+                "leak",
+                &[("index.html", b"<p>hi</p>"), (name, &bytes)],
+                Target::Live,
+            )
+            .unwrap_err();
+            match e {
+                StoreError::Secret { path, line } => {
+                    assert_eq!((path.as_str(), line), (name, want));
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        assert!(s.get(&slug("leak")).unwrap().is_none());
+        // A clean binary file still publishes.
+        let png: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+        publish(
+            &s,
+            &Publisher::Owner,
+            "clean",
+            &[("index.html", b"<p>hi</p>"), ("img.png", &png)],
+            Target::Live,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn random_bytes_hold_no_secret_but_a_key_in_binary_is_found() {
+        // Compressed bytes look random; 32 MiB of them read as text found `pw=…` four times.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut bytes: Vec<u8> = (0..32 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_be_bytes()[4]
+            })
+            .collect();
+        assert_eq!(secret_line(&bytes), None);
+        let key = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        bytes.splice(1000..1000, format!("\0token={key}\0").into_bytes());
+        // The line the key's run starts on: one more than the newlines before it.
+        let line = bytes[..1001].split(|b| *b == b'\n').count();
+        assert_eq!(secret_line(&bytes), Some(line));
+        // A PEM block across two lines inside binary bytes.
+        let pem = concat!(
+            "-----BEGIN RSA PRI",
+            "VATE KEY-----\nMIIEowIBAAKCAQEAx4f3Z9w0l2kqv8Yb\n"
+        );
+        let mut bin = vec![0u8, 1, 2];
+        bin.extend_from_slice(pem.as_bytes());
+        assert_eq!(secret_line(&bin), Some(1));
+    }
+
+    #[test]
+    fn a_name_in_recently_deleted_takes_no_publish_until_restored() {
+        let t = tempfile::tempdir().unwrap();
+        let s = store(t.path());
+        let agent = Publisher::Agent {
+            machine: "box".into(),
+        };
+        publish(
+            &s,
+            &Publisher::Owner,
+            "old",
+            &[("a.txt", b"1")],
+            Target::Live,
+        )
+        .unwrap();
+        s.delete(&Publisher::Owner, &slug("old")).unwrap();
+        for by in [&agent, &Publisher::Owner, &Publisher::Cli] {
+            let e = publish(&s, by, "old", &[("a.txt", b"2")], Target::Live).unwrap_err();
+            assert!(e.to_string().contains("Recently deleted"), "{by:?}: {e}");
+        }
+        assert!(s.get(&slug("old")).unwrap().is_none(), "nothing was made");
+        // A draft started before the delete can't finish over it either.
+        let mut r: &[u8] = b"3";
+        let id = s.put_blob(&agent, None, 10, &mut r).unwrap();
+        s.restore(&Publisher::Owner, &slug("old")).unwrap();
+        let started = s
+            .start(
+                &agent,
+                PublishStart {
+                    slug: "old".into(),
+                    title: None,
+                    description: None,
+                    files: vec![WireFile {
+                        path: "a.txt".into(),
+                        sha256: id,
+                        size: 1,
+                    }],
+                    config: None,
+                    message: None,
+                    target: Target::Live,
+                },
+            )
+            .unwrap();
+        s.delete(&Publisher::Owner, &slug("old")).unwrap();
+        let e = s
+            .finish(
+                &agent,
+                PublishFinish {
+                    draft: started.draft,
+                },
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("Recently deleted"), "{e}");
+        // Restored, it is the same artifact, and takes publishes again.
+        s.restore(&Publisher::Owner, &slug("old")).unwrap();
+        let a = s.get(&slug("old")).unwrap().unwrap();
+        assert_eq!((a.latest, a.deleted_at), (1, None));
+        let p = publish(&s, &agent, "old", &[("a.txt", b"4")], Target::Live).unwrap();
+        assert_eq!(p.version.get(), 2);
+    }
+
+    #[test]
+    fn public_versions_are_the_ones_live_while_public() {
+        let t = tempfile::tempdir().unwrap();
+        let s = store(t.path());
+        let agent = Publisher::Agent {
+            machine: "box".into(),
+        };
+        let v = |n| VersionNo::new(n).unwrap();
+        publish(
+            &s,
+            &Publisher::Owner,
+            "pub",
+            &[("i.html", b"1")],
+            Target::Live,
+        )
+        .unwrap();
+        let a = s.get(&slug("pub")).unwrap().unwrap();
+        assert!(a.public_versions.is_empty(), "private: nothing public yet");
+        let a = s
+            .set_visibility(&Publisher::Owner, &slug("pub"), Visibility::Public)
+            .unwrap();
+        assert_eq!(a.public_versions, vec![v(1)]);
+        // The agent's v2 waits in preview and is no public version.
+        publish(&s, &agent, "pub", &[("i.html", b"2")], Target::Live).unwrap();
+        let a = s.get(&slug("pub")).unwrap().unwrap();
+        assert!(!a.serves_publicly(v(2)));
+        let a = s.promote(&Publisher::Owner, &slug("pub"), v(2)).unwrap();
+        assert!(a.serves_publicly(v(2)));
+        publish(
+            &s,
+            &Publisher::Owner,
+            "pub",
+            &[("i.html", b"3")],
+            Target::Live,
+        )
+        .unwrap();
+        // Rolled back to v1: v2 and v3 stop being public at once.
+        let a = s.promote(&Publisher::Owner, &slug("pub"), v(1)).unwrap();
+        assert_eq!(a.public_versions, vec![v(1)]);
+        assert!(!a.serves_publicly(v(2)) && !a.serves_publicly(v(3)));
     }
 
     #[test]

@@ -70,6 +70,56 @@ function probePage(version) {
 
 const NOTES_V2 = "# Notes\n\nPublished from machine 1 with the CLI.\n";
 
+const MULTI = "multi-file";
+/** The colour styles.css gives #styled, as getComputedStyle reports it. */
+const STYLED = "rgb(170, 51, 102)";
+/**
+ * A site of five files: the page, its stylesheet, its script (which fetches ./data.json and
+ * runs the same isolation checks as the probe), an SVG image and the JSON. Each loads from
+ * inside the sandbox's opaque origin, so each is a cross-site request from `null`.
+ */
+const MULTI_FILES = {
+  "index.html": `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Multi-file</title>
+<link rel="stylesheet" href="styles.css"></head>
+<body><h1 id="styled">Styled by styles.css</h1><img id="badge" src="badge.svg" alt="badge"><pre id="probe-result">running</pre>
+<script src="app.js"></script></body></html>
+`,
+  "styles.css": `#styled { color: ${STYLED}; }\nbody { font: 16px/1.5 system-ui, sans-serif; margin: 24px; }\n`,
+  "app.js": `(async function () {
+  var r = { script: "ran", origin: String(self.origin) };
+  try { var d = await (await fetch("./data.json")).json(); r.data = d.word; } catch (e) { r.data = "threw:" + e.name; }
+  try { r.cookie = document.cookie === "" ? "empty" : "readable:" + document.cookie; } catch (e) { r.cookie = "threw:" + e.name; }
+  try { r.parent = window.parent === window ? "top" : "readable:" + window.parent.document.title; } catch (e) { r.parent = "threw:" + e.name; }
+  try {
+    var res = await fetch("/settings", { credentials: "include" });
+    var body = await res.text();
+    r.fetch = "answered:" + res.status + (body.indexOf("mixtape-csrf") >= 0 ? ":hub-page" : "");
+  } catch (e) { r.fetch = "threw:" + e.name; }
+  var img = document.getElementById("badge");
+  if (!img.complete) await new Promise(function (ok) { img.onload = img.onerror = ok; });
+  r.badge = img.naturalWidth;
+  r.color = getComputedStyle(document.getElementById("styled")).color;
+  document.getElementById("probe-result").textContent = JSON.stringify(r);
+})();
+`,
+  "badge.svg": `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><rect width="40" height="20" fill="#2a7"/></svg>\n`,
+  "data.json": `{"word":"loaded from data.json"}\n`,
+};
+
+/** Every file of the multi-file site did its part, and the sandbox still held. */
+function expectMultiFileLoaded(r, where, framed) {
+  expect(r.script, `${where}: app.js ran`).toBe("ran");
+  expect(r.color, `${where}: styles.css applied`).toBe(STYLED);
+  expect(r.data, `${where}: app.js fetched ./data.json`).toBe("loaded from data.json");
+  expect(r.badge, `${where}: badge.svg loaded`).toBeGreaterThan(0);
+  expect(r.origin, `${where}: an opaque origin`).toBe("null");
+  expect(["empty", "threw:SecurityError"], `${where}: document.cookie ${r.cookie}`).toContain(r.cookie);
+  expect(r.parent, `${where}: window.parent`).toBe(framed ? "threw:SecurityError" : "top");
+  expect(r.fetch, `${where}: fetch('/settings')`).not.toContain("hub-page");
+  expect(r.fetch, `${where}: fetch('/settings')`).toMatch(/^threw:/);
+}
+
 /**
  * A real DNS server on UDP 127.0.0.1: answers TXT questions from `txt` (name → values),
  * anything else it doesn't know with NXDOMAIN, and keeps every question it was asked.
@@ -260,7 +310,8 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       const sandbox = await frame.getAttribute("sandbox");
       expect(sandbox).toContain("allow-scripts");
       expect(sandbox).not.toContain("allow-same-origin");
-      await expect(frame).toHaveAttribute("src", `/a/${SLUG}/`);
+      // The frame goes straight to an address with a grant for this one site.
+      await expect(frame).toHaveAttribute("src", new RegExp(`^/a/~[A-Za-z0-9_-]+/${SLUG}/$`));
       const r = await probeResult(owner);
       expect(r.version).toBe("v1");
       expect(r.framed).toBe(true);
@@ -332,7 +383,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       await expect(picker.locator("option")).toHaveText(["v2 · live", "v1"]);
       await picker.selectOption("1");
       await owner.waitForURL((u) => u.searchParams.get("v") === "1");
-      await expect(previewFrame(owner)).toHaveAttribute("src", `/a/${SLUG}--v1/`);
+      await expect(previewFrame(owner)).toHaveAttribute("src", new RegExp(`^/a/~[A-Za-z0-9_-]+/${SLUG}--v1/$`));
       const r = await probeResult(owner);
       expect(r.version).toBe("v1");
       expect(r.parent).toBe("threw:SecurityError");
@@ -525,6 +576,73 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
         const page = await stranger.newPage();
         expect((await page.goto(shareUrl)).status()).toBe(404);
         expect((await page.goto(grantUrl)).status()).toBe(404);
+      } finally {
+        await stranger.close();
+      }
+    });
+
+    await test.step("a multi-file artifact loads its CSS, script, SVG and JSON in the preview and on a share link", async () => {
+      const dir = path.join(world.root, "multi-file");
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [name, text] of Object.entries(MULTI_FILES)) fs.writeFileSync(path.join(dir, name), text);
+      const out = await run(maker, ["artifacts", "publish", dir, "--slug", MULTI, "--title", "Multi-file", "--message", "Five files"]);
+      expect(out).toContain(`Published ${MULTI} v1 (live)`);
+
+      // In the hub's preview frame: each file loads into the sandbox.
+      const loaded = [];
+      const watch = (r) => {
+        if (r.url().includes(`/${MULTI}/`)) loaded.push(`${r.status()} ${new URL(r.url()).pathname.split("/").pop()}`);
+      };
+      owner.on("response", watch);
+      await owner.goto(`/artifacts/${MULTI}`);
+      const r = await probeResult(owner);
+      owner.off("response", watch);
+      expectMultiFileLoaded(r, "preview", true);
+      for (const f of ["styles.css", "app.js", "badge.svg", "data.json"]) {
+        expect(loaded, `preview: ${f} answered 200`).toContain(`200 ${f}`);
+      }
+      // A hub page may not pull the artifact's script in as its own: refused without a grant.
+      // Chromium logs that refusal, sometimes naming the URL, sometimes only the 403.
+      allowConsole(owner, new RegExp(`/a/${MULTI}/app\\.js`), /Failed to load resource: .*status of 403/);
+      const asScript = await owner.evaluate(
+        (u) =>
+          new Promise((done) => {
+            const s = document.createElement("script");
+            s.src = u;
+            s.onload = () => done("loaded");
+            s.onerror = () => done("refused");
+            document.head.append(s);
+          }),
+        `/a/${MULTI}/app.js`,
+      );
+      expect(asScript, "a hub page's <script src=/a/…>").toBe("refused");
+      await shot(owner, "preview: multi-file artifact");
+
+      // On a share link, in a stranger's clean browser: the same files, the same sandbox.
+      await owner.goto(`/artifacts/${MULTI}?tab=sharing`);
+      const form = owner.locator("form[action$='/shares']");
+      await form.locator("input[name=label]").fill("Multi-file review");
+      await form.locator("select[name=expires]").selectOption("never");
+      await form.getByRole("button", { name: "Create link" }).click();
+      const multiUrl = (await owner.locator("#links pre[data-token]").textContent()).trim();
+      const stranger = await browser.newContext();
+      try {
+        const page = await stranger.newPage();
+        const shared = [];
+        page.on("response", (x) => shared.push(`${x.status()} ${new URL(x.url()).pathname.split("/").pop()}`));
+        expect((await page.goto(multiUrl)).status()).toBe(200);
+        await expect(page.locator("#probe-result")).toHaveText(/^\{.*\}$/, { timeout: 15000 });
+        expectMultiFileLoaded(JSON.parse(await page.locator("#probe-result").textContent()), "share link", false);
+        for (const f of ["styles.css", "app.js", "badge.svg", "data.json"]) {
+          expect(shared, `share link: ${f} answered 200`).toContain(`200 ${f}`);
+        }
+        const css = await page.request.get(multiUrl + "styles.css");
+        expect(css.headers()["cross-origin-resource-policy"]).toBe("cross-origin");
+        expect(css.headers()["cache-control"]).toBe("private, no-store");
+        expect(await stranger.cookies(), "no cookie was ever set").toEqual([]);
+        const file = path.join(SHOTS, "share-link-multi-file.png");
+        await page.screenshot({ path: file, fullPage: true });
+        await info.attach("share link multi-file", { path: file, contentType: "image/png" });
       } finally {
         await stranger.close();
       }

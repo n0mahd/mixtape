@@ -2,8 +2,10 @@
 //! `_mixtape-challenge.<domain>` reading `mixtape-verify=<challenge>`, asked of the
 //! resolver over UDP with the core's DNS codec), checking it reaches this hub (an HTTPS
 //! request for `/.well-known/mixtape-artifacts/<challenge>`, no redirects, 5 seconds, at
-//! most 256 bytes read), and the snippets that point Caddy, cloudflared, Nginx or
-//! Tailscale Funnel at the public listener.
+//! most 256 bytes read, its name resolved through the gateway's [`Outward`] so it never
+//! reaches a loopback, private, link-local or tailnet address), and the snippets that
+//! point Caddy, cloudflared, Nginx or Tailscale Funnel at the public listener. The hub's
+//! own name and the share host's are never a custom domain.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use mixtape_core::artifacts::port::{ArtifactStore, StoreError};
 use mixtape_core::artifacts::{
     Domain, DomainName, DomainStatus, DomainTarget, Publisher, SiteSlug,
 };
+use mixtape_gateway::Outward;
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,7 +81,9 @@ pub async fn lookup(resolver: SocketAddr, name: &str, t: QType) -> Result<Vec<Re
     }
 }
 
-/// Fetches the challenge from the domain over HTTPS, as a visitor would.
+/// Fetches the challenge from the domain over HTTPS, as a visitor would, through
+/// [`Outward`]: a name that resolves inward is never asked. Its errors are the same few
+/// words whatever went wrong, so nothing an inner server says comes back.
 ///
 /// # Errors
 /// The domain doesn't reach this hub's public listener.
@@ -87,23 +92,18 @@ pub async fn probe(host: &str, challenge: &str) -> Result<(), String> {
         .timeout(PROBE_TIMEOUT)
         .connect_timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(Outward))
         .user_agent("mixtape-hub-domain-check")
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "The check couldn't start.".to_owned())?;
     let url = format!("https://{host}/.well-known/mixtape-artifacts/{challenge}");
-    let mut res = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("{host} didn't answer over HTTPS ({e})."))?;
+    let unreached = || format!("{host} isn't reaching the public listener yet.");
+    let mut res = client.get(&url).send().await.map_err(|_| unreached())?;
     if !res.status().is_success() {
-        return Err(format!(
-            "{host} answered {}; it isn't reaching the public listener yet.",
-            res.status()
-        ));
+        return Err(unreached());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = res.chunk().await.map_err(|_| unreached())? {
         body.extend_from_slice(&chunk);
         if body.len() > 256 {
             return Err(format!("{host} answered with something else."));
@@ -264,17 +264,47 @@ pub(crate) fn target_of(raw: &str) -> Result<DomainTarget, String> {
     }
 }
 
+/// Whether `name` is the hub's own host or the share host, or names under one of them
+/// (`*.base` where `base` is one): the hub's own pages, or every share link, must never be
+/// answered as somebody's artifact. A parent domain stays the owner's to use.
+#[must_use]
+pub fn reserved(name: &DomainName, own: &[String]) -> bool {
+    let n = name.base();
+    own.iter()
+        .filter(|h| !h.is_empty())
+        .any(|h| n == h || n.ends_with(&format!(".{h}")))
+}
+
+/// The hosts no custom domain may take: the hub's own and the share host's.
+pub(crate) fn own_hosts(s: &crate::AppState) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(w) = s.writer.as_ref() {
+        let rest = w.origin().split_once("://").map_or(w.origin(), |(_, r)| r);
+        let host = rest.split(['/', ':']).next().unwrap_or_default();
+        out.push(host.to_ascii_lowercase());
+    }
+    out.extend(s.artifact_rt.config.public_host());
+    out
+}
+
 /// Adds `name` (exact or `*.base`, serving `target`; a wildcard always serves every public
 /// artifact) as `by`, waiting for its DNS record, and answers the name as shown. The store
-/// refuses an agent.
+/// refuses an agent; the hub's own host and the share host (`own`, see [`own_hosts`]) are
+/// refused for everyone.
 pub(crate) async fn add(
     st: Arc<dyn ArtifactStore>,
     by: Publisher,
-    name: &str,
-    target: &str,
+    (name, target): (&str, &str),
+    own: &[String],
 ) -> Result<Result<Domain, StoreError>, crate::AppError> {
     use crate::AppError;
     let name = DomainName::parse(name.trim()).map_err(|e| AppError::Bad(e.0))?;
+    if reserved(&name, own) {
+        return Err(AppError::Bad(format!(
+            "{} is this hub's own address or the share host; use a name of your own.",
+            name.display()
+        )));
+    }
     let target = match name {
         DomainName::Wildcard(_) => DomainTarget::AllPublic,
         DomainName::Exact(_) => target_of(target).map_err(AppError::Bad)?,
@@ -345,6 +375,56 @@ mod tests {
         assert!(s[0].text.contains("*.sites.example.org"));
         assert_eq!(probe_host(&d.name), "mixtape-check.sites.example.org");
         assert_eq!(new_challenge().unwrap().len(), 32);
+    }
+
+    #[test]
+    fn the_hub_and_share_hosts_are_never_custom_domains() {
+        let own = vec![
+            "hub.tail1234.ts.net".to_owned(),
+            "share.example.org".to_owned(),
+        ];
+        let n = |s: &str| DomainName::parse(s).unwrap();
+        for taken in [
+            "hub.tail1234.ts.net",
+            "x.hub.tail1234.ts.net",
+            "*.hub.tail1234.ts.net",
+            "share.example.org",
+            "a.share.example.org",
+            "*.share.example.org",
+        ] {
+            assert!(reserved(&n(taken), &own), "{taken}");
+        }
+        for fine in [
+            "example.org",
+            "docs.example.org",
+            "*.sites.example.org",
+            "*.example.org",
+            "myshare.example.org",
+            "example.com",
+        ] {
+            assert!(!reserved(&n(fine), &own), "{fine}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_probe_never_reaches_an_inward_address() {
+        // `localhost` resolves to loopback: refused before anything is sent.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hit = tokio::spawn(async move { listener.accept().await.is_ok() });
+        let e = probe(&format!("localhost:{port}"), "abc")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e,
+            format!("localhost:{port} isn't reaching the public listener yet.")
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !hit.is_finished(),
+            "nothing connected to the loopback listener"
+        );
+        hit.abort();
     }
 
     #[tokio::test]

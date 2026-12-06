@@ -2,8 +2,15 @@
 //! SHA-256; an optional password (PBKDF2-HMAC-SHA256, 600,000 rounds, a 16-byte salt,
 //! compared in constant time, at most two checks at once, five tries per link per 15
 //! minutes); and, once unlocked, a signed path grant instead of a cookie:
-//! `base64url(expiry ‖ HMAC-SHA256(grant.key, link id ‖ expiry ‖ password epoch))`, good
-//! for 12 hours, invalid at once when the password changes or the link is revoked.
+//! `base64url(expiry ‖ HMAC-SHA256(grant.key, link id ‖ 0 ‖ expiry ‖ password epoch))`,
+//! good for 12 hours, invalid at once when the password changes or the link is revoked.
+//!
+//! The hub's preview signs a grant the same way for one site (`<slug>` or
+//! `<slug>--v<n>`), over `"preview:" ‖ site ‖ 0 ‖ expiry` ([`make_preview_grant`]): it
+//! lets a sandboxed preview, whose requests come from an opaque origin, load its own
+//! files under `/a/~<grant>/<site>/`. A link id is base64url, which has no `:`, so a
+//! share grant and a preview grant never sign the same bytes and neither passes for the
+//! other.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -168,28 +175,45 @@ pub fn verify_password(password: &str, h: &PasswordHash) -> bool {
         == 0
 }
 
-fn mac(key: &[u8; 32], link: &ShareLink, expiry: u64) -> [u8; 32] {
+/// HMAC-SHA256 over `parts`, in order.
+fn sign(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     // HMAC takes a key of any length.
     let mut m = <hmac::Hmac<Sha256>>::new_from_slice(key).expect("HMAC takes any key length");
-    m.update(link.id.as_bytes());
-    m.update(&[0]);
-    m.update(&expiry.to_be_bytes());
-    m.update(&link.pw_epoch.to_be_bytes());
+    for p in parts {
+        m.update(p);
+    }
     m.finalize().into_bytes().into()
 }
 
-/// A grant for `link`, good until `now + GRANT_SECS`.
-#[must_use]
-pub fn make_grant(key: &[u8; 32], link: &ShareLink, now: u64) -> String {
+fn mac(key: &[u8; 32], link: &ShareLink, expiry: u64) -> [u8; 32] {
+    sign(
+        key,
+        &[
+            link.id.as_bytes(),
+            &[0],
+            &expiry.to_be_bytes(),
+            &link.pw_epoch.to_be_bytes(),
+        ],
+    )
+}
+
+fn preview_mac(key: &[u8; 32], site: &str, expiry: u64) -> [u8; 32] {
+    sign(
+        key,
+        &[b"preview:", site.as_bytes(), &[0], &expiry.to_be_bytes()],
+    )
+}
+
+/// `base64url(expiry ‖ mac)` for a grant good until `now + GRANT_SECS`.
+fn encode(now: u64, mac: impl FnOnce(u64) -> [u8; 32]) -> String {
     let expiry = now + GRANT_SECS;
     let mut raw = expiry.to_be_bytes().to_vec();
-    raw.extend_from_slice(&mac(key, link, expiry));
+    raw.extend_from_slice(&mac(expiry));
     B64.encode(raw)
 }
 
-/// Whether `grant` was made for `link` (as it is now) and hasn't expired.
-#[must_use]
-pub fn check_grant(key: &[u8; 32], link: &ShareLink, grant: &str, now: u64) -> bool {
+/// Whether `grant` is unexpired and signed as `mac` signs its expiry.
+fn verify(grant: &str, now: u64, mac: impl FnOnce(u64) -> [u8; 32]) -> bool {
     let Ok(raw) = B64.decode(grant) else {
         return false;
     };
@@ -202,12 +226,37 @@ pub fn check_grant(key: &[u8; 32], link: &ShareLink, grant: &str, now: u64) -> b
     if expiry <= now || expiry > now + GRANT_SECS {
         return false;
     }
-    let want = mac(key, link, expiry);
+    let want = mac(expiry);
     raw[8..]
         .iter()
         .zip(want.iter())
         .fold(0u8, |acc, (a, b)| acc | (a ^ b))
         == 0
+}
+
+/// A grant for `link`, good until `now + GRANT_SECS`.
+#[must_use]
+pub fn make_grant(key: &[u8; 32], link: &ShareLink, now: u64) -> String {
+    encode(now, |e| mac(key, link, e))
+}
+
+/// Whether `grant` was made for `link` (as it is now) and hasn't expired.
+#[must_use]
+pub fn check_grant(key: &[u8; 32], link: &ShareLink, grant: &str, now: u64) -> bool {
+    verify(grant, now, |e| mac(key, link, e))
+}
+
+/// A preview grant for `site` (`<slug>` or `<slug>--v<n>`, as written in the path), good
+/// until `now + GRANT_SECS`.
+#[must_use]
+pub fn make_preview_grant(key: &[u8; 32], site: &str, now: u64) -> String {
+    encode(now, |e| preview_mac(key, site, e))
+}
+
+/// Whether `grant` was made for exactly `site` and hasn't expired.
+#[must_use]
+pub fn check_preview_grant(key: &[u8; 32], site: &str, grant: &str, now: u64) -> bool {
+    verify(grant, now, |e| preview_mac(key, site, e))
 }
 
 /// Password tries per link.
@@ -289,6 +338,25 @@ mod tests {
         assert!(!check_grant(&key, &l, "not base64!", 1001));
         // A new password retires every grant.
         l.pw_epoch = 1;
+        assert!(!check_grant(&key, &l, &g, 1001));
+    }
+
+    #[test]
+    fn preview_grants_name_one_site_and_never_pass_for_share_grants() {
+        let key = [7; 32];
+        let g = make_preview_grant(&key, "site", 1000);
+        assert!(check_preview_grant(&key, "site", &g, 1001));
+        assert!(!check_preview_grant(&key, "site--v1", &g, 1001));
+        assert!(!check_preview_grant(&key, "other", &g, 1001));
+        assert!(!check_preview_grant(&key, "site", &g, 1000 + GRANT_SECS));
+        assert!(!check_preview_grant(&[8; 32], "site", &g, 1001));
+        // Neither kind passes for the other, even where the names line up.
+        let mut l = link();
+        l.id = "site".into();
+        let share = make_grant(&key, &l, 1000);
+        assert!(!check_preview_grant(&key, "site", &share, 1001));
+        assert!(!check_grant(&key, &l, &g, 1001));
+        l.id = "preview:site".into();
         assert!(!check_grant(&key, &l, &g, 1001));
     }
 

@@ -18,7 +18,7 @@
         <label class="field grow"><span class="row-name">Domain</span><input class="search mono" name="name" required maxlength="253" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="docs.example.org or *.sites.example.org"></label>
         <label class="field"><span class="row-name">Serves</span><select class="select" name="target">{% for t in targets %}<option value="{{ t.value }}">{{ t.label }}</option>{% endfor %}</select></label>
       </div>
-      <p class="row-desc">A wildcard (*.base) serves every public artifact at its own name, such as notes.sites.example.org.</p>
+      <p class="row-desc wrap">A wildcard (*.base) serves every public artifact at its own name, such as notes.sites.example.org.</p>
       <div class="art-actions"><button class="button-plain" type="submit">Add</button></div>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
@@ -28,8 +28,8 @@
   {% for d in rows %}
   <section class="section art-domain" id="d-{{ d.name }}">
     <div class="section-head"><h2 class="mono">{{ d.name }}</h2><span class="count{% if d.ok %} ok{% endif %}">{{ d.status }}</span></div>
-    <p class="row-desc">Serves {{ d.target }}{% if !d.checked.is_empty() %} · checked {{ d.checked }}{% endif %}</p>
-    {% if !d.points.is_empty() %}<p class="row-desc mono">Points at: {% for p in d.points %}{{ p }}{% if !loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+    <p class="row-desc wrap">Serves {{ d.target }}{% if !d.checked.is_empty() %} · checked {{ d.checked }}{% endif %}</p>
+    {% if !d.points.is_empty() %}<p class="row-desc wrap mono">Points at: {% for p in d.points %}{{ p }}{% if !loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
     {% if !d.problem.is_empty() %}<p class="marginalia warn-note" role="status">{{ d.problem }}</p>{% endif %}
     <details class="art-steps"{% if d.open %} open{% endif %}>
       <summary>Set up</summary>
@@ -47,7 +47,7 @@
       </details>
       {% endfor %}
       <h3><span class="num" aria-hidden="true">3</span> Check it</h3>
-      <p class="row-desc">The check looks for the TXT record, then fetches a small file over HTTPS through your proxy.</p>
+      <p class="row-desc wrap">The check looks for the TXT record, then fetches a small file over HTTPS through your proxy.</p>
     </details>
     {% if page.signed_in %}
     <div class="art-bar">

@@ -567,8 +567,10 @@ fn upstream_headers(headers: &HeaderMap, posted: Option<&rpc::Message>) -> Heade
 /// Resolves a remote server's host name, refusing it when any address it gives leads
 /// inward, so a name (or a rebinding of it) can't carry a key to the hub, its network or
 /// a cloud's metadata service. An address written in `mcp.toml` itself isn't resolved and
-/// isn't judged here: the owner chose it.
-struct Outward;
+/// isn't judged here: the owner chose it. The hub's artifact domain check resolves through
+/// it too, so a domain can't point the check at the hub's own network.
+#[derive(Debug, Clone, Copy)]
+pub struct Outward;
 
 impl reqwest::dns::Resolve for Outward {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

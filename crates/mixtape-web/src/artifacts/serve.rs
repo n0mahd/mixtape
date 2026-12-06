@@ -146,12 +146,19 @@ pub(crate) fn plain(surface: Surface, status: StatusCode, text: &'static str) ->
     res
 }
 
+/// Never kept by a browser or a proxy: the hub's preview and a share link can be revoked
+/// or rolled back, and must stop at once.
+const PRIVATE: &str = "private, no-store";
+
 fn finish(surface: Surface, res: &mut Response) {
     gate::apply(surface, res.headers_mut());
     res.extensions_mut().insert(ArtifactResponse);
     // Served as stored: a compressed copy would break the strong `ETag`.
     res.extensions_mut().insert(crate::compress::NoCompress);
-    if !res.headers().contains_key(header::CACHE_CONTROL) {
+    if surface != Surface::Dedicated {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(PRIVATE));
+    } else if !res.headers().contains_key(header::CACHE_CONTROL) {
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -205,22 +212,10 @@ pub(crate) async fn respond(
     let raw = query.is_some_and(|q| q.split('&').any(|p| p == "raw" || p.starts_with("raw=")));
     let file = |p: &FilePath| m.files.get(p).cloned();
     let mut res = match resolution {
-        Resolution::Redirect { status, location } => {
-            let location = if location.starts_with('/') && !location.starts_with("//") {
-                format!("{}{location}", site.prefix)
-            } else {
-                location
-            };
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::TEMPORARY_REDIRECT);
-            match HeaderValue::from_str(&location) {
-                Ok(v) => {
-                    let mut r = status.into_response();
-                    r.headers_mut().insert(header::LOCATION, v);
-                    r
-                }
-                Err(_) => StatusCode::NOT_FOUND.into_response(),
-            }
-        }
+        Resolution::Redirect { status, location } => match redirect(&site, status, &location) {
+            Some(r) => r,
+            None => return plain(site.surface, StatusCode::NOT_FOUND, "Not found.\n"),
+        },
         Resolution::Markdown(p) if !raw => {
             let Some(entry) = file(&p) else {
                 return plain(site.surface, StatusCode::NOT_FOUND, "Not found.\n");
@@ -298,10 +293,38 @@ pub(crate) async fn respond(
     res
 }
 
-/// The site's own headers for this path, from its config's closed list.
+/// A redirect the site's config asks for, kept inside the site's prefix. Only a site on
+/// its own domain may send a visitor elsewhere: the hub's preview and a share link never
+/// redirect off themselves (None).
+fn redirect(site: &Site, status: u16, location: &str) -> Option<Response> {
+    let inside = location.starts_with('/') && !location.starts_with("//");
+    if !inside && site.surface != Surface::Dedicated {
+        return None;
+    }
+    let location = if inside {
+        format!("{}{location}", site.prefix)
+    } else {
+        location.to_owned()
+    };
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::TEMPORARY_REDIRECT);
+    Some(match HeaderValue::from_str(&location) {
+        Ok(v) => {
+            let mut r = status.into_response();
+            r.headers_mut().insert(header::LOCATION, v);
+            r
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    })
+}
+
+/// The site's own headers for this path, from its config's closed list. Its
+/// `Cache-Control` counts only on its own domain; elsewhere [`finish`] sets [`PRIVATE`].
 fn headers_for(site: &Site, m: &VersionManifest, path: &str, res: &mut Response) {
     let decoded = mixtape_core::artifacts::percent_decode(path).unwrap_or_default();
     for (h, v) in m.config.headers_for(&decoded) {
+        if site.surface != Surface::Dedicated && h.name() == "cache-control" {
+            continue;
+        }
         if let Ok(v) = HeaderValue::from_str(&v) {
             res.headers_mut().insert(h.name(), v);
         }
@@ -309,9 +332,8 @@ fn headers_for(site: &Site, m: &VersionManifest, path: &str, res: &mut Response)
     if !res.headers().contains_key(header::CACHE_CONTROL) {
         let cache = match (site.surface, site.immutable) {
             (Surface::Dedicated, true) => "public, max-age=31536000, immutable",
-            (_, true) => "private, max-age=31536000, immutable",
             (Surface::Dedicated, false) => "no-cache",
-            (_, false) => "private, no-cache",
+            _ => PRIVATE,
         };
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));

@@ -110,6 +110,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             deleted_at: deleted.then_some(1),
+            public_versions: Vec::new(),
         }
     }
 

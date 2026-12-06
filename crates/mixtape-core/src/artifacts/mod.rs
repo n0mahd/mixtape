@@ -425,12 +425,15 @@ pub struct FileEntry {
     pub mime: String,
 }
 
-/// A version's files, keyed by path, refusing two paths that differ only in case (one
-/// would overwrite the other on a case-insensitive disk, such as a Mac's).
+/// A version's files, keyed by path, refusing two paths that differ only in case, in a
+/// file's name or in a folder's (one would overwrite or merge into the other on a
+/// case-insensitive disk, such as a Mac's), and a name that is both a file and a folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileSet {
     files: BTreeMap<FilePath, FileEntry>,
     folded: BTreeMap<String, FilePath>,
+    /// Every folder a path passes through, folded, as first spelled.
+    dirs: BTreeMap<String, String>,
 }
 
 impl FileSet {
@@ -445,13 +448,40 @@ impl FileSet {
         if self.files.len() >= limits::MAX_FILES_PER_VERSION {
             return Err(bad("A version holds at most 5,000 files."));
         }
-        let folded = entry.path.as_str().to_lowercase();
+        let path = entry.path.as_str();
+        let folded = path.to_lowercase();
         if let Some(other) = self.folded.get(&folded) {
             return Err(bad(format!(
                 "{} and {other} differ only in case; rename one.",
                 entry.path
             )));
         }
+        if let Some(dir) = self.dirs.get(&folded) {
+            return Err(bad(format!(
+                "{} is a file and {dir}/ a folder; rename one.",
+                entry.path
+            )));
+        }
+        let mut new_dirs = Vec::new();
+        for (i, _) in path.match_indices('/') {
+            let dir = &path[..i];
+            let key = dir.to_lowercase();
+            if let Some(file) = self.folded.get(&key) {
+                return Err(bad(format!(
+                    "{file} is a file and {dir}/ a folder; rename one."
+                )));
+            }
+            match self.dirs.get(&key) {
+                Some(seen) if seen != dir => {
+                    return Err(bad(format!(
+                        "The folders {dir}/ and {seen}/ differ only in case; rename one."
+                    )));
+                }
+                Some(_) => {}
+                None => new_dirs.push((key, dir.to_owned())),
+            }
+        }
+        self.dirs.extend(new_dirs);
         self.folded.insert(folded, entry.path.clone());
         self.files.insert(entry.path.clone(), entry);
         Ok(())
@@ -553,6 +583,44 @@ pub struct Artifact {
     pub updated_at: u64,
     #[serde(default)]
     pub deleted_at: Option<u64>,
+    /// The versions that were live while the artifact was public, in order: the only ones
+    /// besides the live one that `<slug>--v<n>` serves publicly. A rollback drops every
+    /// version after the one it goes back to, so a version pulled for a reason stops being
+    /// served at once; an agent's preview is never here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_versions: Vec<VersionNo>,
+}
+
+impl Artifact {
+    /// Whether anyone may see version `v` at its own public address: the artifact is
+    /// public and `v` is live, or was live while public and wasn't rolled back since.
+    #[must_use]
+    pub fn serves_publicly(&self, v: VersionNo) -> bool {
+        self.visibility == Visibility::Public
+            && self.deleted_at.is_none()
+            && (self.live == Some(v) || self.public_versions.contains(&v))
+    }
+
+    /// Records that `v` became live: kept as a public version when the artifact is
+    /// public, and a step back (to a version before the one live) drops every later one.
+    pub fn went_live(&mut self, v: VersionNo) {
+        if self.live.is_some_and(|old| v < old) {
+            self.public_versions.retain(|p| *p <= v);
+        }
+        self.live = Some(v);
+        self.note_public_live();
+    }
+
+    /// Keeps the live version as a public one while the artifact is public.
+    pub fn note_public_live(&mut self) {
+        if self.visibility == Visibility::Public
+            && let Some(v) = self.live
+            && !self.public_versions.contains(&v)
+        {
+            self.public_versions.push(v);
+            self.public_versions.sort_unstable();
+        }
+    }
 }
 
 /// One version, immutable once written.
@@ -909,6 +977,59 @@ mod tests {
         assert!(set.insert(entry("README.md")).is_err());
         assert_eq!(set.len(), 2);
         assert_eq!(set.total_bytes(), 2);
+        // Folders too: a Mac would merge `Docs/` and `docs/` into one.
+        set.insert(entry("Docs/a.html")).unwrap();
+        set.insert(entry("Docs/sub/b.html")).unwrap();
+        let e = set.insert(entry("docs/c.html")).unwrap_err();
+        assert!(e.0.contains("differ only in case"), "{}", e.0);
+        assert!(set.insert(entry("Docs/SUB/c.html")).is_err());
+        // A name can't be a file and a folder at once, in any case.
+        assert!(set.insert(entry("readme.md/x.html")).is_err());
+        assert!(set.insert(entry("docs")).is_err());
+        assert!(set.insert(entry("DOCS/SUB")).is_err());
+        set.insert(entry("Docs/sub/c.html")).unwrap();
+        assert_eq!(set.len(), 5);
+    }
+
+    #[test]
+    fn only_versions_live_while_public_are_served_publicly() {
+        let v = |n| VersionNo::new(n).unwrap();
+        let mut a = Artifact {
+            slug: SiteSlug::new("x").unwrap(),
+            title: "X".into(),
+            description: String::new(),
+            visibility: Visibility::Private,
+            live: None,
+            preview: None,
+            latest: 0,
+            created_at: 0,
+            updated_at: 0,
+            deleted_at: None,
+            public_versions: Vec::new(),
+        };
+        // Live while private: never a public version on its own.
+        a.went_live(v(1));
+        a.visibility = Visibility::Public;
+        assert!(a.serves_publicly(v(1)), "the live one is public");
+        a.note_public_live();
+        a.went_live(v(2));
+        a.preview = Some(v(3));
+        assert!(a.serves_publicly(v(1)) && a.serves_publicly(v(2)));
+        assert!(!a.serves_publicly(v(3)), "a preview never is");
+        a.went_live(v(3));
+        assert!(a.serves_publicly(v(3)));
+        // Rolling back to v1 pulls v2 and v3 at once.
+        a.went_live(v(1));
+        assert_eq!(a.public_versions, vec![v(1)]);
+        assert!(!a.serves_publicly(v(2)) && !a.serves_publicly(v(3)));
+        a.visibility = Visibility::Private;
+        assert!(!a.serves_publicly(v(1)));
+        // An artifact written before this field: its live version still counts.
+        let old: Artifact = serde_json::from_str(
+            r#"{"slug":"x","title":"X","visibility":"public","live":2,"latest":2,"created_at":0,"updated_at":0}"#,
+        )
+        .unwrap();
+        assert!(old.serves_publicly(v(2)) && !old.serves_publicly(v(1)));
     }
 
     #[test]

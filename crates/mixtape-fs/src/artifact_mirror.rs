@@ -206,15 +206,15 @@ impl Mirror {
                 for f in m.files.values() {
                     if !seen.contains(&f.blob) && !fresh.contains(&f.blob) {
                         fresh.push(f.blob);
-                        add += f.size;
+                        add = add.saturating_add(f.size);
                     }
                 }
             }
-            if used + add > max_bytes {
+            if used.saturating_add(add) > max_bytes {
                 out.over_cap.push(w.slug.clone());
                 continue;
             }
-            used += add;
+            used = used.saturating_add(add);
             seen.extend(fresh);
             kept_wants.push(w);
         }
@@ -262,6 +262,13 @@ impl Mirror {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("blob {} for {} is missing", f.blob, f.path),
+                ));
+            }
+            // The manifest's size is the one later passes check the file by.
+            if self.dir.metadata(&blob)?.len() != f.size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} isn't the size its manifest says", f.path),
                 ));
             }
             if self.dir.hard_link(&blob, &self.dir, &rel).is_err() {
@@ -621,5 +628,46 @@ mod tests {
         assert!(m.has_version(&one.site, one.version));
         assert!(!m.has_version(&two.site, two.version));
         assert_eq!(done.blobs_freed, 1, "the left-out blob goes");
+    }
+
+    #[test]
+    fn sizes_that_lie_or_overflow_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = Mirror::open(&tmp.path().join("a")).unwrap();
+        let want = |x: &VersionManifest| Want {
+            slug: x.site.clone(),
+            live: Some(x.version),
+            preview: None,
+        };
+        let put = |b: &[u8]| m.put_blob(&BlobId(Sha256::digest(b).into()), b).unwrap();
+        // A manifest that claims a size its blob isn't: no version is written.
+        let mut lying = manifest("lying", 1, &[("index.html", b"short")]);
+        put(b"short");
+        lying.files.values_mut().for_each(|f| f.size = 3);
+        let all = BTreeMap::from([((lying.site.clone(), lying.version), lying.clone())]);
+        let e = m
+            .apply(&[want(&lying)], &all, u64::MAX, &tmp.path().join("keep"))
+            .unwrap_err();
+        assert!(e.to_string().contains("isn't the size"), "{e}");
+        assert!(!m.has_version(&lying.site, lying.version));
+        // Sizes that would overflow a sum are over any cap, not wrapped round to small.
+        let mut huge = manifest("huge", 1, &[("a.html", b"a"), ("b.html", b"b")]);
+        huge.files.values_mut().for_each(|f| f.size = u64::MAX);
+        let small = manifest("small", 1, &[("index.html", b"s")]);
+        put(b"s");
+        let all = BTreeMap::from([
+            ((huge.site.clone(), huge.version), huge.clone()),
+            ((small.site.clone(), small.version), small.clone()),
+        ]);
+        let done = m
+            .apply(
+                &[want(&huge), want(&small)],
+                &all,
+                1000,
+                &tmp.path().join("keep"),
+            )
+            .unwrap();
+        assert_eq!(done.over_cap, vec![huge.site.clone()]);
+        assert!(m.has_version(&small.site, small.version));
     }
 }
