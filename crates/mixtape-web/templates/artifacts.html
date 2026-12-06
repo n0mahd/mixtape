@@ -13,7 +13,7 @@
     </div>
     <form class="art-sheet" data-art-sheet hidden>
       <label class="field"><span class="row-name">Title</span><input class="search" name="title" maxlength="120" required autocomplete="off"></label>
-      <label class="field"><span class="row-name">Name in addresses</span><input class="search mono" name="slug" maxlength="50" pattern="[a-z0-9](?:[a-z0-9-]*[a-z0-9])?" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label class="field"><span class="row-name">Name in addresses</span><input class="search mono" name="slug" maxlength="50" pattern="[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <label class="field"><span class="row-name">What changed</span><input class="search" name="message" maxlength="500" autocomplete="off"></label>
       <p class="row-desc" data-art-summary></p>
       <div class="art-actions"><button class="button-plain" type="submit">Publish</button> <button class="button-plain" type="button" data-art-cancel>Cancel</button></div>
