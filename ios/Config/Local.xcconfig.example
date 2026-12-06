@@ -1,0 +1,6 @@
+// Copy to Local.xcconfig (gitignored) to sign and upload with your Apple Developer account.
+// Never commit Local.xcconfig to git.
+
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+MIXTAPE_BUNDLE_ID = com.example.mixtape
+CODE_SIGN_STYLE = Automatic

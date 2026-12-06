@@ -3464,3 +3464,32 @@ D-Bus stack. This decision removes all of that without changing what any page sh
 - **Consequences.** Zero npm install or framework churn for docs; fast sub-second rebuilds;
   agents can fetch `https://docs.mixtapeai.dev/llms.txt` or any `.md` page directly; CI
   catches forgotten rebuilds and undocumented MCP tools or CLI command groups.
+
+## 0113 · 2026-12-06 · iOS companion app and Safari Web Extension for cookie sync
+- **Context.** Many sign-ins (passkeys, 1Password, Face ID, SMS 2FA, anti-bot flows) are
+  easiest in real iOS Safari on the owner's iPhone. Putting a web sign-in inside an embedded
+  browser loses native password managers and passkeys, whereas an iOS Safari Web Extension
+  can read cookies (including `HttpOnly` cookies) for the active site after a real Safari
+  sign-in and send them over Tailscale to the hub.
+- **Decision.**
+  - Extend cookie sync (`mixtape-core`, `mixtape-web`) with `BrowserFamily::Safari` /
+    `Browser::Safari` (`safari`) and an optional `partial: bool` flag on `POST
+    /api/cookies/sync`. When `partial: true`, the hub merges `seen` and `domains` for the
+    pushed site without purging other domains previously pushed by the same source machine.
+  - Add a standalone iOS project under `ios/` (outside the Rust workspace, like `desktop/`)
+    containing the SwiftUI companion app (`ios/Mixtape/`), MV3 Safari Web Extension
+    (`ios/MixtapeExtension/`), shared pure-Swift core (`ios/MixtapeShared/`), and unit tests
+    (`ios/MixtapeTests/`).
+  - Keep credentials strictly native: the paired hub origin and client token live only in
+    a shared iOS Keychain Access Group (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+    `popup.js` reads cookies for the active tab and sends them to `SafariWebExtensionHandler`
+    via `browser.runtime.sendNativeMessage`; Swift fetches policy, filters cookies on-device
+    (hard-blocking the hub's own host and `__Host-mixtape`), and posts over an ephemeral
+    `URLSession` (`Cache-Control: no-store`, zero disk cache). Neither the token nor raw
+    cookie values are ever returned to extension JavaScript or logged.
+  - Local signing overrides (`DEVELOPMENT_TEAM`, custom bundle ID) live in gitignored
+    `ios/Config/Local.xcconfig`; committed project files carry neutral defaults only.
+- **Consequences.** Owners can sign in natively on iOS Safari and push kept sites to their
+  hub with one tap without disturbing previously pushed sites; no personal developer IDs or
+  bundle IDs enter git; verified via Swift unit tests (`MixtapeTests`), Rust hub tests
+  (`partial_push_keeps_other_domains_from_same_source`), and iOS Simulator UI testing.

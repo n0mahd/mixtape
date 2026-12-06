@@ -1,0 +1,228 @@
+:root {
+  --ground: #F5F2EB;
+  --surface: #FFFFFF;
+  --surface-head: #FAF7F0;
+  --well: #EAE5DA;
+  --hair: #E4E0D7;
+  --ink: #17171A;
+  --muted: #5C5866;
+  --accent: #1A6F82;
+  --problem: #BA2A20;
+  --live: #3DBE7A;
+  --waiting: #FFB800;
+  --primary-bg: #17171A;
+  --primary-ink: #FFF4DC;
+  --key-top: #F8F7F4;
+  --key-bottom: #E5E3DC;
+  --key-border: #B5B2AA;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #0D0C10;
+    --surface: #18171D;
+    --surface-head: #1F1E25;
+    --well: #09080C;
+    --hair: #2B2930;
+    --ink: #EDEAE4;
+    --muted: #A29DAA;
+    --accent: #3EC6E0;
+    --problem: #FF6B60;
+    --primary-bg: #FFF4DC;
+    --primary-ink: #0A0A0C;
+    --key-top: #2A2A32;
+    --key-bottom: #1F1F26;
+    --key-border: #383742;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-width: 296px;
+  max-width: 360px;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+.trim {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  height: 3px;
+  width: 100%;
+}
+
+.s1 { background: #FF4436; }
+.s2 { background: #FF8A1F; }
+.s3 { background: #FFB800; }
+.s4 { background: #3DBE7A; }
+.s5 { background: #3EC6E0; }
+
+.panel {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mark {
+  border-radius: 5px;
+  display: block;
+}
+
+.wordmark {
+  font-weight: 900;
+  font-size: 14px;
+  letter-spacing: 0.08em;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--well);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.pill-live .dot { background: var(--live); }
+.pill-waiting .dot { background: var(--waiting); }
+.pill-problem .dot { background: var(--problem); }
+
+.sheet {
+  background: var(--surface);
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  background: var(--surface-head);
+  border-bottom: 1px solid var(--hair);
+}
+
+.domain {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.count-pill {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--well);
+  padding: 2px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.sheet-body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.message {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.message.is-problem {
+  color: var(--problem);
+}
+
+.message.is-ok {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.btn {
+  appearance: none;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  width: 100%;
+  text-align: center;
+  transition: transform 80ms ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.btn-primary {
+  background: var(--primary-bg);
+  color: var(--primary-ink);
+  border: 1px solid transparent;
+}
+
+.btn-secondary {
+  background: linear-gradient(180deg, var(--key-top), var(--key-bottom));
+  color: var(--ink);
+  border: 1px solid var(--key-border);
+}
+
+.foot {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

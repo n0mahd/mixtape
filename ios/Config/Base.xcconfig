@@ -1,0 +1,12 @@
+// Shared build configuration for Mixtape iOS app & Safari Web Extension.
+// Override signing and bundle ID locally in gitignored Local.xcconfig
+// (copy Local.xcconfig.example to Local.xcconfig).
+
+MIXTAPE_BUNDLE_ID = dev.mixtape.app
+MIXTAPE_APP_NAME = Mixtape
+MARKETING_VERSION = 1.0
+CURRENT_PROJECT_VERSION = 1
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+SWIFT_VERSION = 5.0
+
+#include? "Local.xcconfig"

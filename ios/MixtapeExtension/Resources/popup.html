@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+  <title>Mixtape</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="trim" aria-hidden="true">
+    <span class="s1"></span>
+    <span class="s2"></span>
+    <span class="s3"></span>
+    <span class="s4"></span>
+    <span class="s5"></span>
+  </div>
+
+  <main class="panel">
+    <header class="head">
+      <div class="brand">
+        <img class="mark" src="images/icon-48.png" width="24" height="24" alt="">
+        <span class="wordmark">MIXTAPE</span>
+      </div>
+      <span id="status-pill" class="pill pill-neutral">
+        <span class="dot"></span>
+        <span id="status-text">Checking</span>
+      </span>
+    </header>
+
+    <section class="sheet">
+      <div class="sheet-head">
+        <span id="site-domain" class="domain">Current site</span>
+        <span id="cookie-count" class="count-pill">—</span>
+      </div>
+      <div class="sheet-body">
+        <p id="message" class="message">Reading site status from your hub…</p>
+        <div id="actions" class="actions">
+          <button id="sync-btn" class="btn btn-primary" type="button" hidden>Sync to Mixtape</button>
+          <button id="report-btn" class="btn btn-secondary" type="button" hidden>Add site to Hub list</button>
+          <button id="hub-btn" class="btn btn-secondary" type="button" hidden>Open Cookies on Hub</button>
+        </div>
+      </div>
+    </section>
+
+    <footer id="foot" class="foot" hidden>
+      <span id="hub-meta" class="hub-meta"></span>
+    </footer>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

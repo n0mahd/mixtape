@@ -9,3 +9,9 @@
 *.pem
 *.key
 /hub.toml
+/ios/Config/Local.xcconfig
+/ios/build/
+/ios/*.xcarchive
+/ios/*.ipa
+*.xcuserstate
+xcuserdata/
