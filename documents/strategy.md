@@ -81,7 +81,11 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   token to reach the hub's MCP gateway. MCP keys live only in the hub's keystore as
   `Secret<T>`; enforced by the tests in `crates/mixtape-keystore/tests/` and
   `crates/mixtape-gateway/tests/` (no key in any answer, log or file, `expose()` call sites
-  listed). Elsewhere convention.
+  listed). Every front end refuses a key-shaped line before it commits (the hub's editors
+  through `change::no_secret`, hooks, `mcp.toml`, the CLI, MCP, proposals), judged by the
+  one detector in `crates/mixtape-core/src/catalog/secret.rs`; enforced by
+  `edit::tests::a_secret_in_an_editor_save_is_refused_and_nothing_is_committed` and the
+  `core_mcp` and `hook_ops` tests. Elsewhere convention.
 - The hub serves and runs user-configured MCP servers only from the latest signed update
   (owner-signed, or signed under a full-scope delegation whose owner signature checks out
   against the hub's passkeys); never from the working copy or an unsent commit. The
@@ -90,6 +94,11 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   on. Enforced by `the_hub_runs_a_command_only_from_the_signed_update` in
   `crates/mixtape-web/src/gateway.rs`, `crates/mixtape-web/tests/core_mcp.rs` and
   `crates/mixtape-web/src/delegation.rs`.
+- An agent writes less than the owner (decision 0109): `/gateway/mixtape` offers no hook
+  writes, never sets or keeps an execute bit, and refuses a secret or any text the content
+  scanner flags in a skill, instruction file or memory note. Enforced by
+  `crates/mixtape-web/tests/core_mcp.rs` and the `core_mcp::write` and `core_mcp::schema`
+  tests in `crates/mixtape-web/src/core_mcp/`.
 - A CLI token is never a passkey: through `/api/admin/*` it commits (`Mixtape-Change:
   cli`), sets MCP keys write-only and can pause background sync, and its changes go out
   only under a delegation the owner's passkey already signed; it can't turn sync on or
@@ -107,10 +116,10 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   bubblewrap, `crates/mixtape-hub/tests/service_unit.rs`.
 - Project skills belong to their project repo; Mixtape commits edits there (to `main`).
   Enforced by tests in `crates/mixtape-web`.
-- Every front end refuses the same hooks: the hub's editor, the CLI and the built-in MCP
-  server check a hook through `hook_ops::checked` (`hook_files::manifest_text`,
-  `check_script`, the secret check). Enforced by the `core_mcp::write` tests in
-  `crates/mixtape-web/src/core_mcp/write.rs`.
+- Every front end that writes hooks refuses the same ones: the hub's editor and the CLI
+  check a hook through `hook_ops::checked` (`hook_files::manifest_text`, `check_script`,
+  the secret check); the built-in MCP server writes none (decision 0109). Enforced by the
+  `core_mcp::write` tests in `crates/mixtape-web/src/core_mcp/write.rs`.
 - Every state-changing route checks the passkey session and CSRF token (or, on
   `/api/admin/*`, a CLI token) before its handler runs, through the `change::Owner` and
   `admin_api` `Cli` extractors; the passkey ceremonies and the editor's save check by
@@ -222,6 +231,10 @@ skills work about to land):
 6. Planned protections the architecture page lists as not built: builds signed with a
    separate key (machines already take a new mixtaped only by a passkey-signed digest). (Tailscale WhoIs is no longer planned: it can't tie a request to a
    peer over a Unix socket. The hub checks the socket peer's user id instead.)
+7. One rule, three copies: whole private files are written atomically by
+   `mixtape_fs::atomic`, and again by small local copies in `mixtape-keystore` and
+   `mixtape-signer`, which sit below `mixtape-fs` (decision 0109). A tiny shared crate,
+   or moving the rule down into `mixtape-keystore`, would make it one.
 
 Then the standing items:
 - mixtaped runs every minute (decision 0042), and also at once when `mixtaped wake` hears

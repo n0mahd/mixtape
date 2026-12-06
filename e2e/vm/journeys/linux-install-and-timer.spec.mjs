@@ -45,7 +45,7 @@ async function expectInstalled(vm) {
   expect(wake.stdout.trim().split("\n"), both(wake)).toEqual(["enabled", "active"]);
 }
 
-/** The owner's workstation on this host: a CLI token saved by `mixtaped auth`, and the
+/** The owner's workstation on this host: a CLI token saved by `mixtaped login`, and the
  * VMs' ssh wrapper first on its PATH, so `ssh mix@vm-debian` reaches the VM by name. */
 let ws;
 async function workstation(world, vm) {
@@ -53,7 +53,8 @@ async function workstation(world, vm) {
   const m = machine(world, "workstation");
   const made = await hubCommand(world, "token", "workstation");
   expect(made.code, made.out).toBe(0);
-  const auth = await mixtaped(m, made.out.match(/mixtaped auth \S+ \S+/)[0].split(" ").slice(1));
+  const login = made.out.match(/mixtaped login \S+/)[0].split(" ").slice(1);
+  const auth = await mixtaped(m, login, { input: made.out.match(/Token:\s+(\S+)/)[1] });
   expect(auth.code, auth.out).toBe(0);
   ws = { add: (target) => mixtaped(m, ["machines", "add", target], { path: vm.sshWrapperDir() }) };
   return ws;

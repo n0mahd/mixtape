@@ -173,7 +173,7 @@
   },
   {
     "name": "upsert_skill",
-    "description": "Create or update a skill's SKILL.md and optional supporting files in one git commit. Changes commit on the hub and background sync carries them to the owner's machines.",
+    "description": "Create or update a skill's SKILL.md and optional supporting text files in one git commit. Files are written without execute bits, and text the content scanner flags (instruction overrides, sending secrets out, download-and-run, hidden characters, script markup) or a secret is refused. Background sync carries the change to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -279,85 +279,8 @@
     }
   },
   {
-    "name": "upsert_hook",
-    "description": "Create or update a Global hook (hook.toml, run.sh, and executable carried script) in hooks/<name>/ in one git commit. Refuses secrets. Background sync carries the change to the owner's machines.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string",
-          "description": "Hook slug (lowercase a-z, 0-9, single hyphens)."
-        },
-        "event": {
-          "type": "string",
-          "enum": [
-            "session-start",
-            "user-prompt",
-            "pre-tool-use",
-            "post-tool-use",
-            "stop"
-          ],
-          "description": "Mixtape hook event."
-        },
-        "description": {
-          "type": "string",
-          "description": "Optional one-line description for hook.toml."
-        },
-        "matcher": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "Optional tool matcher for tool events (e.g. \"Bash\" or \"Edit|Write\")."
-        },
-        "timeout": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "description": "Optional timeout in seconds."
-        },
-        "harnesses": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "description": "Optional list of harness IDs (e.g. [\"claude-code\", \"codex\"]). Omit for all harnesses supporting the event.",
-          "items": {
-            "type": "string"
-          }
-        },
-        "machines": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "description": "Optional non-empty list of machine names to restrict the hook to.",
-          "items": {
-            "type": "string"
-          }
-        },
-        "script_filename": {
-          "type": "string",
-          "description": "Plain filename for the carried script inside hooks/<name>/ (e.g. \"guard.py\"). Must not be hook.toml or run.sh."
-        },
-        "script_content": {
-          "type": "string",
-          "description": "Executable script text (include a shebang such as #!/bin/sh or #!/usr/bin/env python3; max 256 KiB; secrets refused)."
-        }
-      },
-      "required": [
-        "name",
-        "event",
-        "script_filename",
-        "script_content"
-      ],
-      "additionalProperties": false
-    }
-  },
-  {
     "name": "upsert_instruction",
-    "description": "Create or update Global AGENTS.md or a project's AGENTS.md / CLAUDE.md in one git commit. Background sync carries the change to the owner's machines.",
+    "description": "Create or update Global AGENTS.md or a project's AGENTS.md / CLAUDE.md in one git commit. Secrets and text the content scanner flags are refused. Background sync carries the change to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -382,7 +305,7 @@
   },
   {
     "name": "upsert_memory",
-    "description": "Create or update a store memory note in the Knowledge repo's memory/ folder in one git commit.",
+    "description": "Create or update a store memory note in the Knowledge repo's memory/ folder in one git commit. Secrets and text the content scanner flags are refused. Background sync carries the change to the owner's machines.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -867,3 +867,49 @@ async fn the_pages_offer_the_changes_to_a_signed_in_owner() {
     assert!(!blob.body.contains("/edit/blob.dat"), "{}", blob.body);
     assert!(blob.body.contains("/rename/blob.dat"));
 }
+
+/// A key pasted into a skill's file is refused, whether the file is edited or added, and
+/// nothing is written or committed; the refusal names the line, never the key.
+#[tokio::test]
+async fn a_secret_in_a_skill_file_is_refused_when_edited_or_added() {
+    let hub = hub();
+    let before = commits(&hub.knowledge);
+    // Built here, so no key-shaped literal sits in the source.
+    let key = format!("{}{}", "tskey-auth-", "kQ7xK2mP9vR4CNTRL-tY8wZ3nB6cF1hJ5");
+    let text = format!("# Notes\nLogin with {key}\n");
+    let page = get(&hub, "/skills/private/pdf/edit/references/notes.md").await;
+    let got = post(
+        &hub,
+        "/skills/private/pdf/edit/references/notes.md",
+        &[("base", &base_of(&page.body)), ("text", &text)],
+    )
+    .await;
+    assert!(got.body.contains("secrets never go in git"), "{}", got.body);
+    assert!(
+        got.body.contains("Line 2 of references/notes.md"),
+        "{}",
+        got.body
+    );
+
+    for confirmed in ["", "1"] {
+        let got = post(
+            &hub,
+            "/skills/private/pdf/files",
+            &[
+                ("op", "add"),
+                ("path", "references/key.md"),
+                ("text", &text),
+                ("confirmed", confirmed),
+            ],
+        )
+        .await;
+        assert!(got.body.contains("secrets never go in git"), "{}", got.body);
+    }
+    assert!(!hub.knowledge.join("skills/pdf/references/key.md").exists());
+    assert!(
+        !fs::read_to_string(hub.knowledge.join("skills/pdf/references/notes.md"))
+            .unwrap()
+            .contains(&key)
+    );
+    assert_eq!(commits(&hub.knowledge), before);
+}

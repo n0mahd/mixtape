@@ -495,7 +495,9 @@ fn gateway_rows(
         .iter()
         .map(|sv| {
             let (kind, kind_icon, runs, env) = match &sv.kind {
-                GatewayKind::Hub { command, args, env } => {
+                GatewayKind::Hub {
+                    command, args, env, ..
+                } => {
                     let plain: BTreeMap<String, String> = env
                         .iter()
                         .filter_map(|(k, v)| match v {

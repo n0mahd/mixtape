@@ -1,5 +1,5 @@
 // Managing machines from a workstation: a CLI token made in Settings (or with
-// `mixtape-hub token`), saved with `mixtaped auth`, then `mixtaped machines list/track/remove/add`
+// `mixtape-hub token`), saved with `mixtaped login` (the token on stdin), then `mixtaped machines list/track/remove/add`
 // and `mixtaped pair-code`. Revoking the token locks the CLI out.
 
 import fs from "node:fs";
@@ -17,14 +17,15 @@ test("a CLI token from Settings drives mixtaped machines and pair-code", async (
   await form.getByLabel("Name the CLI token").fill("workstation");
   await form.getByRole("button", { name: "Create token" }).click();
   await expect(owner.locator("#cli-tokens [role=status]")).toContainText("Token for workstation (shown once)");
-  const command = (await owner.locator("#cli-tokens pre.ink-block").textContent()).trim();
-  expect(command).toMatch(new RegExp(`^mixtaped auth ${world.url} \\S+$`));
+  const command = (await owner.locator("#cli-tokens pre.ink-block").first().textContent()).trim();
+  expect(command).toBe(`mixtaped login ${world.url}`);
+  const token = (await owner.locator("#cli-tokens pre[data-token]").textContent()).trim();
   await shot(owner, "cli token created");
   await owner.goto("/settings");
   await expect(owner.locator("#cli-tokens pre.ink-block"), "the token shows once").toHaveCount(0);
   await expect(owner.locator("#cli-tokens .rows")).toContainText("workstation");
 
-  const auth = await mixtaped(ws, command.split(" ").slice(1));
+  const auth = await mixtaped(ws, command.split(" ").slice(1), { input: `${token}\n` });
   expect(auth.code, auth.out).toBe(0);
   expect(auth.out).toContain(`Saved CLI token for ${world.url} (hub: verify-hub`);
   expect(fs.statSync(path.join(ws.home, ".config/mixtape/cli.toml")).mode & 0o777).toBe(0o600);
@@ -78,8 +79,10 @@ test("mixtaped machines add installs over the workstation's own ssh", async ({ w
   const ws = machine(world, "workstation2");
   const made = await hubCommand(world, "token", "workstation2");
   expect(made.code, made.out).toBe(0);
-  const command = made.out.match(/mixtaped auth \S+ \S+/)[0];
-  expect((await mixtaped(ws, command.split(" ").slice(1))).code).toBe(0);
+  const login = made.out.match(/mixtaped login \S+/)[0];
+  const token = made.out.match(/Token:\s+(\S+)/)[1];
+  expect(made.out).not.toMatch(/mixtaped (auth|login) \S+ \S+/);
+  expect((await mixtaped(ws, login.split(" ").slice(1), { input: token })).code).toBe(0);
 
   const target = machine(world, "workbench");
   const add = await mixtaped(ws, ["machines", "add", "verify@workbench"], { path: fake.bin });

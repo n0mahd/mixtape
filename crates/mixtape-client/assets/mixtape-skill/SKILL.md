@@ -38,7 +38,11 @@ Write (each call is one git commit on the hub):
   `agent`, `on`). Limit to projects: `set_skill_placement` with `only_projects`
 - Memory note: `upsert_memory` (`name` such as `deploy-notes`, full `content`)
 - Instructions: `upsert_instruction` (`scope` `global` or a project, `file`, `content`)
-- Hook: `upsert_hook` (event, script file and its content)
+- Hooks are the owner's: a hook is a script every machine runs, so the MCP server can't
+  write one. Ask the user to add or change it on the hub's Hooks page.
+- The hub refuses a write holding a secret or text its content scanner flags (overriding
+  instructions, sending secrets out, download-and-run, hidden characters), and files you
+  write are never executable. Report the refusal; the user can make that change themselves.
 
 ## 3. The `mixtaped` CLI
 

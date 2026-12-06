@@ -9,7 +9,12 @@
 //! knowledge, public skills and project repos are out of sight: a folder holding one is
 //! not shown at all. It has its own user, PID, IPC, UTS and cgroup namespaces, no
 //! capabilities, no new privileges, can't make further user namespaces and gets its own
-//! session. The network stays on: servers call their APIs.
+//! session. The network stays on, since servers call their APIs, unless the server says
+//! `network = false`: then it has only a loopback of its own.
+//!
+//! bubblewrap itself starts with no environment but the server's keys (so a key is never
+//! in a command line); everything else the server gets, `HOME`, `PATH` and its plain
+//! `env`, is set inside with `--setenv`, so no loader variable ever reaches bubblewrap.
 //!
 //! Every path is judged as given and with its links resolved, against the home, hidden
 //! and credential paths in both forms too ([`Rules`]), so a home or state folder reached
@@ -28,10 +33,10 @@ const SYSTEM: &[&str] = &[
     "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/opt",
 ];
 
-/// The namespaces and limits every sandbox gets.
+/// The namespaces and limits every sandbox gets; `--share-net` is added for a server with
+/// the network.
 const BASE: &[&str] = &[
     "--unshare-all",
-    "--share-net",
     "--unshare-user",
     "--disable-userns",
     "--die-with-parent",
@@ -97,7 +102,15 @@ impl Isolation {
         let mut args: Vec<OsString> = BASE.iter().map(OsString::from).collect();
         system_args(&mut args);
         for a in [
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--", "true",
+            "--share-net",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--",
+            "true",
         ] {
             args.push(a.into());
         }
@@ -213,6 +226,13 @@ const CREDENTIALS: &[&str] = &[
     ".pypirc",
     ".git-credentials",
     ".password-store",
+    ".config/sops",
+    ".config/age",
+    ".config/stripe",
+    ".config/git",
+    ".config/1Password",
+    ".local/share/fish",
+    ".local/share/atuin",
     ".mozilla",
     ".cargo/credentials",
     ".cargo/credentials.toml",
@@ -311,10 +331,17 @@ impl Rules {
             .any(|h| p.starts_with(h) || h.starts_with(p))
     }
 
-    /// Directly in the home (`~/.bash_history`, `~/.netrc`).
-    fn in_home_root(&self, p: &Path) -> bool {
-        p.parent()
-            .is_some_and(|d| self.homes.iter().any(|h| h == d))
+    /// A file in the home whose folder isn't [`Rules::narrow`] (`~/.netrc`,
+    /// `~/.config/foo.conf`); with `loose`, only one directly in the home.
+    fn loose_in_home(&self, file: &Path, loose: bool) -> bool {
+        let Some(dir) = file.parent() else {
+            return true;
+        };
+        if loose {
+            self.homes.iter().any(|h| h == dir)
+        } else {
+            self.homes.iter().any(|h| dir.starts_with(h)) && !self.narrow(dir)
+        }
     }
 
     /// Whether a folder is narrow enough to show a server: never the root, the hub's home
@@ -337,9 +364,10 @@ impl Rules {
 
     /// `path` as the server may see it, read-only, judged as named and with its links
     /// resolved: only a plain file or a folder (never a socket or device); never broad,
-    /// never a file directly in the home, never a walled path, one inside one or one
-    /// holding one. Already visible (a system folder): nothing to add.
-    fn showable(&self, path: &Path) -> Option<Vec<Read>> {
+    /// never a file in the home outside a narrow folder (an executable, `exe`: only one
+    /// directly in the home), never a walled path, one inside one or one holding one.
+    /// Already visible (a system folder): nothing to add.
+    fn showable(&self, path: &Path, exe: bool) -> Option<Vec<Read>> {
         let real = std::fs::canonicalize(path).ok()?;
         let kind = std::fs::metadata(&real).ok()?.file_type();
         if !(kind.is_dir() || kind.is_file()) {
@@ -352,7 +380,7 @@ impl Rules {
             if kind.is_dir() && !in_system(p) && !self.narrow(p) {
                 return None;
             }
-            if kind.is_file() && self.in_home_root(p) {
+            if kind.is_file() && self.loose_in_home(p, exe) {
                 return None;
             }
         }
@@ -384,7 +412,7 @@ impl Rules {
         candidates.push(exe);
         candidates
             .into_iter()
-            .find_map(|c| self.showable(c))
+            .find_map(|c| self.showable(c, true))
             .unwrap_or_default()
     }
 }
@@ -456,7 +484,7 @@ pub(crate) fn reads(
     let mut out: Vec<Read> = files.iter().flat_map(|f| rules.install_tree(f)).collect();
     for a in args {
         if let Some(p) = expand(home, a)
-            && let Some(r) = rules.showable(&p)
+            && let Some(r) = rules.showable(&p, false)
         {
             out.extend(r);
         }
@@ -512,14 +540,21 @@ pub(crate) struct Plan<'a> {
     pub path: &'a OsStr,
     /// Never seen: the hub's state folder and [`Walls::hidden`].
     pub hidden: &'a [PathBuf],
+    /// Its plain env, set inside the sandbox (its keys come through bubblewrap's own).
+    pub env: &'a [(&'a str, &'a str)],
+    /// Whether it shares the hub's network.
+    pub network: bool,
 }
 
-/// bubblewrap's arguments for one start, ending with the command itself, and the PATH
-/// the child gets.
-pub(crate) fn bwrap_args(p: &Plan<'_>) -> (Vec<OsString>, OsString) {
+/// bubblewrap's arguments for one start, ending with the command itself: the walls, then
+/// `HOME`, `PATH` (only what the child sees) and the plain env as `--setenv`.
+pub(crate) fn bwrap_args(p: &Plan<'_>) -> Vec<OsString> {
     let rules = Rules::new(p.home, p.hidden);
     let reads = reads(p.exe, p.args, p.home, p.path, &rules);
     let mut a: Vec<OsString> = BASE.iter().map(OsString::from).collect();
+    if p.network {
+        a.push("--share-net".into());
+    }
     system_args(&mut a);
     for x in ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"] {
         a.push(x.into());
@@ -556,10 +591,18 @@ pub(crate) fn bwrap_args(p: &Plan<'_>) -> (Vec<OsString>, OsString) {
             own.as_os_str().to_owned(),
         ]);
     }
+    let path = visible_path(p.path, &reads);
+    let fixed = [("HOME", p.own_home.as_os_str()), ("PATH", path.as_os_str())];
+    for (k, v) in fixed
+        .into_iter()
+        .chain(p.env.iter().map(|(k, v)| (*k, OsStr::new(*v))))
+    {
+        a.extend(["--setenv".into(), k.into(), v.to_owned()]);
+    }
     a.extend(["--chdir".into(), p.work.as_os_str().to_owned(), "--".into()]);
     a.push(p.exe.as_os_str().to_owned());
     a.extend(p.args.iter().map(OsString::from));
-    (a, visible_path(p.path, &reads))
+    a
 }
 
 #[cfg(test)]
@@ -754,8 +797,9 @@ mod tests {
             work: &tmp.path().join("work"),
             path: OsStr::new("/usr/bin"),
             hidden: &hidden,
-        })
-        .0;
+            env: &[],
+            network: true,
+        });
         let tmpfs: Vec<&OsString> = args
             .windows(2)
             .filter(|w| w[0] == "--tmpfs")
@@ -766,6 +810,108 @@ mod tests {
             tmpfs.contains(&&real_home.clone().into_os_string()),
             "the real home is an empty tmpfs too: {args:?}"
         );
+    }
+
+    /// A file in the home is shown only from a narrow folder (`~/tools/x/readme`, not
+    /// `~/.config/foo.conf`); the newer credential stores never are.
+    #[test]
+    fn files_in_the_home_need_a_narrow_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        for f in [
+            ".config/foo.conf",
+            "secret.txt",
+            "tools/x/readme",
+            ".config/sops/age/keys.txt",
+            ".config/age/key.txt",
+            ".config/git/credentials",
+            ".config/1Password/settings.json",
+            ".local/share/atuin/key",
+            ".local/share/fish/fish_history",
+            ".password-store/x/y.gpg",
+            "bin/tool",
+        ] {
+            mk(&home.join(f), true);
+        }
+        let shown_at = |f: &str| {
+            reads(
+                Path::new("/usr/bin/true"),
+                &[format!("~/{f}")],
+                &home,
+                OsStr::new(""),
+                &Rules::new(&home, &[]),
+            )
+        };
+        for f in [
+            ".config/foo.conf",
+            "secret.txt",
+            "bin/tool",
+            ".config/sops/age/keys.txt",
+            ".config/age/key.txt",
+            ".config/git/credentials",
+            ".config/1Password/settings.json",
+            ".local/share/atuin/key",
+            ".local/share/fish/fish_history",
+            ".password-store/x/y.gpg",
+        ] {
+            assert_eq!(shown_at(f), Vec::new(), "~/{f} is never shown");
+        }
+        let readme = home.join("tools/x/readme");
+        assert_eq!(
+            shown_at("tools/x/readme"),
+            [Read {
+                from: readme.clone(),
+                at: readme
+            }]
+        );
+        // An executable is still shown from a one-level folder: it must run.
+        let rules = Rules::new(&home, &[]);
+        let tool = home.join("bin/tool");
+        assert_eq!(
+            reads(&tool, &[], &home, OsStr::new(""), &rules),
+            [Read {
+                from: tool.clone(),
+                at: tool
+            }]
+        );
+    }
+
+    #[test]
+    fn the_network_and_env_are_as_the_server_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = |network| {
+            bwrap_args(&Plan {
+                exe: Path::new("/usr/bin/true"),
+                args: &[],
+                home: &tmp.path().join("home"),
+                own_home: &tmp.path().join("own"),
+                work: &tmp.path().join("work"),
+                path: OsStr::new("/usr/bin:/home/u/bin"),
+                hidden: &[],
+                env: &[("MODE", "read")],
+                network,
+            })
+        };
+        assert!(plan(true).iter().any(|a| a == "--share-net"));
+        let off = plan(false);
+        assert!(!off.iter().any(|a| a == "--share-net"), "{off:?}");
+        assert!(off.iter().any(|a| a == "--unshare-all"));
+        let set: Vec<(&OsString, &OsString)> = off
+            .windows(3)
+            .filter(|w| w[0] == "--setenv")
+            .map(|w| (&w[1], &w[2]))
+            .collect();
+        let own = tmp.path().join("own").into_os_string();
+        assert_eq!(
+            set,
+            [
+                (&"HOME".into(), &own),
+                (&"PATH".into(), &"/usr/bin".into()),
+                (&"MODE".into(), &"read".into())
+            ]
+        );
+        let dash = off.iter().position(|a| a == "--").unwrap();
+        assert_eq!(off[..dash].iter().filter(|a| *a == "--setenv").count(), 3);
     }
 
     #[test]

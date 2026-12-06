@@ -250,6 +250,7 @@ pub(crate) async fn save(
         let text = mixtape_core::catalog::edit::prepare(&f.text, false)
             .map_err(|e| refused(format!("The file can't be saved: {e}.")))?;
         files::check_path(&rel).map_err(|e| refused(say(&e)))?;
+        change::no_secret(&rel, &text).map_err(refused)?;
         let (root, folder, file, base) = (
             at.root.clone(),
             at.folder.clone(),
@@ -581,12 +582,12 @@ pub(crate) async fn change_files(
     };
     // Text as the editor saves it: LF line ends, one newline at the end.
     let text = if op == Op::Add {
-        match mixtape_core::catalog::edit::prepare(&f.text, false) {
+        match mixtape_core::catalog::edit::prepare(&f.text, false)
+            .map_err(|e| format!("The file can't be added: {e}."))
+            .and_then(|t| change::no_secret(f.path.trim(), &t).map(|()| t))
+        {
             Ok(t) => t,
-            Err(e) => {
-                let msg = format!("The file can't be added: {e}.");
-                return refuse(&s, &headers, &at, &f, op, msg).await;
-            }
+            Err(msg) => return refuse(&s, &headers, &at, &f, op, msg).await,
         }
     } else {
         String::new()

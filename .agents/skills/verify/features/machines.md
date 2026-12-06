@@ -74,7 +74,7 @@ workstation CLI (decisions 0019, 0031).
   reach ssh. the old `/machines/pair/ssh` route is gone (404) and `mixtape-hub add-machine` only says
   where the command went.
 - **CLI**: Settings → CLI tokens (shown once; revocable) or `mixtape-hub token <name>`;
-  `mixtaped auth`, `mixtaped machines [list|track|remove|add]`, `mixtaped pair-code`.
+  `mixtaped login` (`mixtaped auth <hub> <token>` deprecated), `mixtaped machines [list|track|remove|add]`, `mixtaped pair-code`.
 
 ## How to get to it (owner's view)
 Front page → V Machines. CLI tokens: Settings (top right) → III CLI tokens.

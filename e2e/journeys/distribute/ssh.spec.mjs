@@ -18,13 +18,14 @@ const sshLog = (world) =>
 const ledgerOf = (owner, name) =>
   owner.locator("section.ledger", { has: owner.getByRole("heading", { name, exact: true }) });
 
-/** A workstation with a CLI token saved by `mixtaped auth`, and the fake ssh to use there. */
+/** A workstation with a CLI token saved by `mixtaped login`, and the fake ssh to use there. */
 async function workstation(world, name = "workstation") {
   const ws = machine(world, name);
   const made = await hubCommand(world, "token", name);
   expect(made.code, made.out).toBe(0);
-  const command = made.out.match(/mixtaped auth \S+ \S+/)[0];
-  const auth = await mixtaped(ws, command.split(" ").slice(1));
+  const command = made.out.match(/mixtaped login \S+/)[0];
+  const token = made.out.match(/Token:\s+(\S+)/)[1];
+  const auth = await mixtaped(ws, command.split(" ").slice(1), { input: token });
   expect(auth.code, auth.out).toBe(0);
   return { ws, fake: writeFakeBin(world.root) };
 }

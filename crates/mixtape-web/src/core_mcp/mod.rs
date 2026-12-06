@@ -6,8 +6,14 @@
 //! arguments or results).
 //!
 //! Write tools commit atomically to git with the `Mixtape-Change: mcp` trailer and never
-//! sign or store a `VerifiedRelease`: changes reach machines only after the owner reviews
-//! and taps their passkey on the hub.
+//! sign or store a `VerifiedRelease` themselves. While the owner's background sync is on,
+//! the hub's sync worker sends each commit under the full-scope delegation the owner's
+//! passkey signed (decision 0108); while it is paused, they wait for the owner to resume.
+//!
+//! Because an agent can be steered by text it reads, this surface is narrower than the
+//! owner's (decision 0109): it writes no hooks (no `upsert_hook`: a hook is a script every
+//! paired machine runs), never sets an execute bit, and refuses a secret or any text the
+//! content scanner ([`mixtape_core::scan`]) flags in what it writes.
 
 pub(crate) mod read;
 mod schema;
@@ -266,7 +272,8 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
         "set_skill_placement" => {
             write::into_tool(s, write::set_skill_placement(s, agent, args).await)
         }
-        "upsert_hook" => write::into_tool(s, write::upsert_hook(s, agent, args).await),
+        // No `upsert_hook`: a hook is a script every paired machine runs, so only the owner
+        // writes one (the hub's editor, or `mixtaped hooks` with a CLI token).
         "upsert_instruction" => {
             write::into_tool(s, write::upsert_instruction(s, agent, args).await)
         }

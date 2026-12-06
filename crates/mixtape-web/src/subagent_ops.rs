@@ -80,6 +80,7 @@ pub(crate) fn plan_save(
 ) -> Result<Planned, String> {
     let text = text.replace("\r\n", "\n");
     subagents::check(name.as_str(), &text)?;
+    crate::change::no_secret(&subagents::rel(name), &text)?;
     subagents::read(knowledge, name).map_err(|why| format!("agents/{name}.md: {why}."))?;
     let (root, slug, base) = (knowledge.to_path_buf(), name.clone(), base.to_owned());
     let apply: Apply = Box::new(move || {
@@ -252,6 +253,30 @@ mod tests {
         assert!(!k.join("agents/helper.md").exists());
         assert_eq!(git(k, &["status", "--porcelain"]), "");
         assert!(plan_delete(k, &slug("helper")).is_err());
+    }
+
+    #[test]
+    fn a_secret_in_a_subagent_or_a_new_description_is_refused() {
+        let r = repo(&[("agents/reviewer.md", REVIEWER)]);
+        let k = r.path();
+        let base = mixtape_fs::edit::content_hash(REVIEWER);
+        // Built here, so no key-shaped literal sits in the source.
+        let key = format!("{}{}", "sk_live_", "Q7xK2mP9vR4tY8wZ3nB6cF1h");
+        let keyed = format!("{REVIEWER}Use {key} to call the API.\n");
+        let refused = plan_save(k, &slug("reviewer"), &keyed, &base)
+            .err()
+            .unwrap();
+        assert!(
+            refused.contains("Line 6 of agents/reviewer.md"),
+            "{refused}"
+        );
+        assert!(!refused.contains(&key), "{refused}");
+        let refused = plan_create(k, &slug("helper"), &format!("Calls with {key}"))
+            .err()
+            .unwrap();
+        assert!(refused.contains("looks like a key"), "{refused}");
+        assert_eq!(subagents::read(k, &slug("reviewer")).unwrap(), REVIEWER);
+        assert!(!k.join("agents/helper.md").exists());
     }
 
     #[test]

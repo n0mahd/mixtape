@@ -878,7 +878,14 @@ fn h3_mixed_case_reserved_top_level_and_case_colliding_paths_are_refused() {
             ..w.manifest(2, &[&owner])
         };
         let r2 = sign_delegated(&m2, &owner, &del_key, NOW, NOW + 3600);
-        assert_delegated_refused(&mut w, &r2, NOW + 10, "collides in case", "case collision");
+        // The tree check refuses it before checkout, as a hub pack's would.
+        assert_delegated_refused(
+            &mut w,
+            &r2,
+            NOW + 10,
+            "collides with another path on a filesystem that ignores case",
+            "case collision",
+        );
     }
 }
 

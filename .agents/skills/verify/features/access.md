@@ -39,7 +39,8 @@
   authenticator), remove one (not the last: no button, plus a nudge to add a second); a
   removed passkey can't sign in; the two switches (send on save, push project repos) save
   and change the editor's note and send behaviour.
-- CLI tokens: create (shown once as `mixtaped auth <hub> <token>`, Copy button), listed
+- CLI tokens: create (shown once as `mixtaped login <hub>` and the token beside it, each with
+  a Copy button; the token is pasted at the hidden prompt, never put on a command line), listed
   after reload without the secret, works on `/api/admin/machines`, revoke → 401; a blank
   name is refused with a reason.
 

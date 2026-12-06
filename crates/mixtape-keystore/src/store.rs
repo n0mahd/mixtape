@@ -84,23 +84,44 @@ fn valid_value(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_VALUE && !value.contains(['\n', '\r', '\0'])
 }
 
-/// Writes `bytes` to `path` (mode 0600) through a temporary file and a rename.
+/// Tells one writer's temp file from another's within this process.
+static TEMP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Writes `bytes` to `path` (mode 0600) through a fresh temp file beside it and a rename,
+/// as `mixtape_fs::atomic` does (this crate sits below it): the temp is new
+/// (`create_new`, so never through a link or into another writer's temp), synced, renamed
+/// over `path`, and the folder is synced so the rename survives a power cut. A failed
+/// write removes its temp file.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("keystore");
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.mixtape-{}-{n}", std::process::id()));
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        // Best effort: the key is written either way, so a folder that can't be synced
+        // doesn't turn a done write into an error.
+        if let Some(dir) = path.parent()
+            && let Ok(d) = std::fs::File::open(dir)
+        {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Reads a whole file into memory that is zeroed when dropped, without reallocating

@@ -70,7 +70,7 @@ pub struct Writer {
     /// The update this hub last stored and what else it changed, for the notice after.
     pub(crate) last_sent: Mutex<Option<(u64, crate::review::Others)>>,
     /// A CLI token just created, by session key, waiting to be shown once. Memory only:
-    /// it holds the raw token.
+    /// it holds the raw token, and is dropped unshown after [`NEW_TOKEN_TTL`].
     new_tokens: Mutex<std::collections::HashMap<String, NewToken>>,
     /// Repos opened once, by the folder asked for, so a save doesn't look each up again.
     repos: Mutex<std::collections::HashMap<PathBuf, mixtape_git::Repo>>,
@@ -747,11 +747,10 @@ fn sign_in_with_sync(
         signature: mixtape_signer::b64url(&credential.response.signature),
     };
     let credential_id = signature.credential_id.clone();
-    let keys = w.signer.owner_keys();
     let now = crate::clients::now();
     match w
         .delegation
-        .finish_ceremony(pending, bind, signature, w.origin(), &keys, now, false)
+        .finish_ceremony(pending, bind, signature, w.origin(), &w.signer, now, false)
     {
         Ok(crate::delegation::Activated::On { .. }) => {
             let state = s.clone();
@@ -770,9 +769,12 @@ fn sign_in_with_sync(
             tracing::error!("signed in, but background sync couldn't be turned on: {e}");
         }
     }
+    // `finish_ceremony` recorded the key's counter and last use once it checked out.
     w.signer
-        .mark_used(&credential_id)
-        .map_err(|_| Box::new(forbidden("That passkey didn't check out.\n")))
+        .keys()
+        .into_iter()
+        .find(|k| k.id == credential_id)
+        .ok_or_else(|| Box::new(forbidden("That passkey didn't check out.\n")))
 }
 
 #[derive(Deserialize)]
@@ -853,7 +855,21 @@ struct TokenRow {
 
 struct NewToken {
     name: String,
+    /// `mixtaped login <origin>`: it asks for the token without echoing it, so the token
+    /// stays out of shell history and the process list.
     command: String,
+    token: String,
+    made: std::time::Instant,
+}
+
+/// How long a created CLI token waits in memory to be shown once. Past it, the owner
+/// revokes it and makes another.
+const NEW_TOKEN_TTL: std::time::Duration = std::time::Duration::from_mins(5);
+
+impl NewToken {
+    fn fresh(&self) -> bool {
+        self.made.elapsed() < NEW_TOKEN_TTL
+    }
 }
 
 /// Days since the epoch to a civil date (Howard Hinnant's algorithm).
@@ -929,10 +945,10 @@ pub(crate) async fn settings_page(
     };
     // A token just created shows on this one page view; a reload doesn't show it again.
     let new_token = w.auth.session_key(&headers).and_then(|k| {
-        w.new_tokens
-            .lock()
-            .ok()
-            .and_then(|mut pending| pending.remove(&k))
+        w.new_tokens.lock().ok().and_then(|mut pending| {
+            pending.retain(|_, t| t.fresh());
+            pending.remove(&k)
+        })
     });
     render_settings(&s, &headers, flash, new_token, token_error.to_owned()).await
 }
@@ -1072,9 +1088,12 @@ pub(crate) async fn create_token(
             tracing::warn!("CLI token \"{}\" created", record.name);
             let new = NewToken {
                 name: record.name,
-                command: format!("mixtaped auth {} {raw}", w.origin()),
+                command: format!("mixtaped login {}", w.origin()),
+                token: raw,
+                made: std::time::Instant::now(),
             };
             if let Ok(mut pending) = w.new_tokens.lock() {
+                pending.retain(|_, t| t.fresh());
                 pending.insert(session, new);
             }
             ""
@@ -1416,6 +1435,9 @@ async fn save(
         Ok(p) => p,
         Err(e) => return refused(e.to_string()).await,
     };
+    if let Err(msg) = crate::change::no_secret(&located.rel, &prepared) {
+        return refused(msg).await;
+    }
     let repos = vec![RepoChange {
         kind: located.kind.clone(),
         root: located.root.clone(),
@@ -2041,6 +2063,72 @@ mod tests {
         );
     }
 
+    /// A key pasted into an editor is refused before anything is written or committed,
+    /// naming the line, never repeating it, and keeping the owner's text in the editor.
+    #[tokio::test]
+    async fn a_secret_in_an_editor_save_is_refused_and_nothing_is_committed() {
+        let hub = hub();
+        // Built here, so no key-shaped literal sits in the source.
+        let key = format!("{}{}", "ghp_", "Q7xK2mP9vR4tY8wZ3nB6cF1hJ5aD0sL9");
+        let before = git(&hub.knowledge, &["rev-parse", "HEAD"]);
+        for (path, text) in [
+            (
+                "/memory/fact/edit",
+                format!("---\nname: fact\ndescription: A fact\n---\nToken {key} here.\n"),
+            ),
+            (
+                "/instructions/global/AGENTS.md/edit",
+                format!("# Rules\nexport GH_TOKEN={key}\n"),
+            ),
+        ] {
+            let (_, _, page) = send(&hub, get(&hub, path, true)).await;
+            let base = base_of(&page);
+            let (status, _, page) = send(
+                &hub,
+                post(
+                    &hub,
+                    path,
+                    &[("csrf", &hub.csrf), ("base", &base), ("text", &text)],
+                    ORIGIN,
+                    true,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{path}: the editor again");
+            assert!(
+                page.contains("looks like a key, token or password"),
+                "{page}"
+            );
+            assert!(page.contains("Line "), "{page}");
+            // The text stays in the editor (escaped), so it can be fixed and saved.
+            assert!(
+                page.contains("here.") || page.contains("GH_TOKEN"),
+                "{page}"
+            );
+
+            let mut req = post(
+                &hub,
+                path,
+                &[("csrf", &hub.csrf), ("base", &base), ("text", &text)],
+                ORIGIN,
+                true,
+            );
+            req.headers_mut()
+                .insert(header::ACCEPT, "application/json".parse().unwrap());
+            let (_, _, body) = send(&hub, req).await;
+            let v: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+            let error = v["error"].as_str().unwrap();
+            assert!(error.contains("secrets never go in git"), "{body}");
+            assert!(!error.contains(&key), "never repeated: {body}");
+        }
+        assert_eq!(git(&hub.knowledge, &["rev-parse", "HEAD"]), before);
+        assert!(
+            !fs::read_to_string(hub.knowledge.join("memory/fact.md"))
+                .unwrap()
+                .contains(&key)
+        );
+    }
+
     #[tokio::test]
     async fn projects_save_only_on_main() {
         let hub = hub();
@@ -2562,7 +2650,7 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location, "/settings?flash=unconfirmed#cli-tokens");
         let (_, _, page) = page_as(&hub, "/settings", &owner).await;
-        assert!(!page.contains("mixtaped auth"));
+        assert!(!page.contains("mixtaped login"));
 
         let grant = confirm(&hub, &owner, &mut laptop, "create_token")
             .await
@@ -2575,12 +2663,21 @@ mod tests {
         let (status, location, body) = form_as(&hub, "/settings/tokens", &fields, &owner).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "post, then redirect: {body}");
         assert_eq!(location, "/settings#cli-tokens");
-        assert!(!location.contains("mixtaped") && !body.contains("mixtaped auth"));
+        assert!(!location.contains("mixtaped") && !body.contains("mixtaped login"));
         let (_, _, page) = page_as(&hub, "/settings", &owner).await;
-        assert!(page.contains(&format!("mixtaped auth {ORIGIN} ")), "{page}");
+        // The command asks for the token; it never carries it into shell history.
+        assert!(
+            page.contains(&format!(">mixtaped login {ORIGIN}</pre>")),
+            "{page}"
+        );
+        assert!(!page.contains("mixtaped auth"), "{page}");
+        assert!(
+            page.contains("<pre class=\"ink-block wrap\" data-token>"),
+            "{page}"
+        );
         let (_, _, page) = page_as(&hub, "/settings", &owner).await;
         assert!(
-            !page.contains("mixtaped auth"),
+            !page.contains("mixtaped login") && !page.contains("data-token"),
             "a reload doesn't show it again"
         );
         assert!(page.contains("desk"));
@@ -2600,7 +2697,7 @@ mod tests {
         let _ = form_as(&hub, "/settings/tokens", &fields, &owner).await;
         let other = sign_in_with(&hub, &mut laptop).await;
         let (_, _, page) = page_as(&hub, "/settings", &other).await;
-        assert!(!page.contains("mixtaped auth"));
+        assert!(!page.contains("mixtaped login"));
     }
 
     /// A signed-in enrolment started after a tap.

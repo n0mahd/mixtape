@@ -223,11 +223,13 @@ exec setsid -w env -i PATH="${shims}:/usr/local/bin:/usr/bin:/bin" HOME="$home" 
  * so a synchronous child that talks to the hub (as `machine().mixtaped` does) would wait
  * on a proxy that can't answer. Resolves to `{ code, out }` with stdout and stderr.
  */
-export function run(program, args, { env, timeout = 90000 } = {}) {
+export function run(program, args, { env, timeout = 90000, input } = {}) {
   return new Promise((resolve, reject) => {
     // detached: true starts a new session without a controlling /dev/tty, so the install
     // script's interactive prompt never hangs when Playwright itself runs under a PTY.
-    const child = spawn(program, args, { env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const stdin = input === undefined ? "ignore" : "pipe";
+    const child = spawn(program, args, { env, stdio: [stdin, "pipe", "pipe"], detached: true });
+    if (input !== undefined) child.stdin.end(input);
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
@@ -247,9 +249,9 @@ export function run(program, args, { env, timeout = 90000 } = {}) {
 }
 
 /** `mixtaped ...args` as machine `m`; `path` puts extra folders first on its PATH. */
-export function mixtaped(m, args, { path: extra } = {}) {
+export function mixtaped(m, args, { path: extra, input } = {}) {
   const env = sandboxEnv(m.home, extra ? { PATH: `${extra}:${process.env.PATH}` } : {});
-  return run(path.join(BIN, "mixtaped"), args, { env });
+  return run(path.join(BIN, "mixtaped"), args, { env, input });
 }
 
 /** Runs a shell command as machine `m` (its HOME, its hostname, systemctl shimmed). */

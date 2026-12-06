@@ -30,13 +30,25 @@ impl Message {
 ///
 /// # Errors
 /// A sentence when the body isn't one JSON-RPC message (batches were removed from MCP in
-/// 2025-06-18 and are refused, so a tool call can't hide inside one).
+/// 2025-06-18 and are refused, so a tool call can't hide inside one), its `method` isn't a
+/// string, or a notification carries an `id`.
 pub fn read(body: &[u8]) -> Result<Message, &'static str> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "The body isn't JSON.")?;
     let obj = v
         .as_object()
         .ok_or("Send one JSON-RPC message per request; batches aren't supported.")?;
-    let method = obj.get("method").and_then(Value::as_str).map(str::to_owned);
+    let method = match obj.get("method") {
+        None => None,
+        Some(Value::String(m)) => Some(m.clone()),
+        Some(_) => return Err("A message's method must be a string."),
+    };
+    if method
+        .as_deref()
+        .is_some_and(|m| m.starts_with("notifications/"))
+        && obj.contains_key("id")
+    {
+        return Err("A notification carries no id.");
+    }
     let tool = (method.as_deref() == Some("tools/call"))
         .then(|| {
             obj.get("params")
@@ -208,6 +220,17 @@ mod tests {
         assert!(read(b"nope").is_err());
         let n = read(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
         assert!(!n.is_request());
+        for bad in [
+            &br#"{"jsonrpc":"2.0","id":1,"method":123}"#[..],
+            br#"{"jsonrpc":"2.0","id":1,"method":null}"#,
+            br#"{"jsonrpc":"2.0","id":1,"method":["tools/call"]}"#,
+            br#"{"jsonrpc":"2.0","id":1,"method":"notifications/initialized"}"#,
+            br#"{"jsonrpc":"2.0","id":null,"method":"notifications/cancelled"}"#,
+        ] {
+            assert!(read(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+        let reply = read(br#"{"jsonrpc":"2.0","id":3,"result":{}}"#).unwrap();
+        assert!(reply.method.is_none() && !reply.is_request());
     }
 
     #[test]

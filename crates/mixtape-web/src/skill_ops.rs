@@ -216,6 +216,7 @@ pub(crate) fn check_description(text: &str) -> Result<String, String> {
             "Keep the description under {MAX_DESCRIPTION} characters."
         ));
     }
+    crate::change::no_secret("the description", t)?;
     Ok(t.to_owned())
 }
 

@@ -1944,7 +1944,7 @@ pub(crate) mod tests {
     }
 
     /// The owner's passkey.
-    fn owner_key() -> p256::ecdsa::SigningKey {
+    pub(crate) fn owner_key() -> p256::ecdsa::SigningKey {
         key_from(7)
     }
 
@@ -1981,13 +1981,16 @@ pub(crate) mod tests {
     }
 
     /// Signs `challenge` for pending update `pending` exactly as a browser's passkey
-    /// prompt would.
+    /// prompt would, its signature counter going up with each tap as a hardware key's
+    /// does (the hub refuses one that goes backwards).
     pub(crate) fn assertion(challenge: &[u8], pending: &str) -> String {
         use p256::ecdsa::signature::Signer as _;
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let b64 = mixtape_signer::b64url;
         let mut auth_data = Sha256::digest(b"hub.test").to_vec();
         auth_data.push(0x05);
-        auth_data.extend_from_slice(&1u32.to_be_bytes());
+        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        auth_data.extend_from_slice(&count.to_be_bytes());
         let client = format!(
             r#"{{"type":"webauthn.get","challenge":"{}","origin":"{ORIGIN}"}}"#,
             b64(challenge)

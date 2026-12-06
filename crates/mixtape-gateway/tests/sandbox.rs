@@ -258,6 +258,7 @@ fn server(name: &str, env: &[(&str, EnvValue)], args: &[String]) -> Server {
             command: std::env::current_exe().unwrap().display().to_string(),
             args: a,
             env: all,
+            network: true,
         },
         tools: None,
         machines: None,

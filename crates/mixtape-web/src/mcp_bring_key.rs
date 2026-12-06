@@ -253,7 +253,7 @@ pub(crate) async fn confirm(
         Ok(b) => b,
         Err(e) => return Ok(refuse(&e.0)),
     };
-    let copy = bring_key::without_key(&was, &key, name);
+    let copy = bring_key::without_key(kind, &was, &key, name);
     if bring_key::holds(&plan.entry.to_string(), &key) {
         return Ok(refuse(
             "The new mcp.toml entry would hold the key, so nothing was moved. Move it by hand.",

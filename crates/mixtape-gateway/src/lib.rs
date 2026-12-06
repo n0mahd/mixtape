@@ -35,22 +35,22 @@ pub use mixtape_core::catalog::mcp_gateway::GatewayServer as Server;
 use mixtape_core::catalog::mcp_gateway::{GatewayKind, KeyHeader};
 
 /// Request headers passed upstream; everything else (the agent's own `Authorization`,
-/// cookies, Tailscale headers) stays at the gateway.
+/// cookies, Tailscale headers) stays at the gateway. Protocol 2026-07-28 (SEP-2243)'s
+/// `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*` go too, only with a posted message:
+/// see [`upstream_headers`].
 const FORWARD_UP: &[&str] = &[
     "content-type",
     "accept",
     "mcp-session-id",
     "mcp-protocol-version",
     "last-event-id",
-    // Protocol 2026-07-28 (SEP-2243) repeats the method, name and some arguments in
-    // headers; `rpc::headers_agree` checks them against the body first.
-    "mcp-method",
-    "mcp-name",
 ];
 /// Response headers passed back.
 const FORWARD_DOWN: &[&str] = &["content-type", "mcp-session-id", "mcp-protocol-version"];
 /// The largest `tools/list` answer the gateway reads to filter.
 const MAX_LIST: usize = 8 * 1024 * 1024;
+/// The longest an upstream may go quiet: as long as a hub-run server's call may take.
+const READ_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Everything the gateway needs, shared by every request.
 pub struct Gateway {
@@ -120,6 +120,8 @@ impl Gateway {
             // A redirect would carry the key to wherever it points.
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(READ_TIMEOUT)
+            .dns_resolver(Outward)
             .build()
             .map_err(|e| OpenError::Http(e.to_string()))?;
         Ok(Self {
@@ -171,12 +173,18 @@ impl Gateway {
         let hub: BTreeMap<_, _> = map
             .iter()
             .filter_map(|(n, s)| match &s.kind {
-                GatewayKind::Hub { command, args, env } => Some((
+                GatewayKind::Hub {
+                    command,
+                    args,
+                    env,
+                    network,
+                } => Some((
                     n.clone(),
                     stdio::HubCommand {
                         command: command.clone(),
                         args: args.clone(),
                         env: env.clone(),
+                        network: *network,
                     },
                 )),
                 GatewayKind::Remote { .. } => None,
@@ -325,8 +333,8 @@ impl Gateway {
                     key: key.as_deref(),
                     header,
                 };
-                self.forward(s, &upstream, method, &headers, body, filter)
-                    .await
+                let up = upstream_headers(&headers, (method == Method::POST).then_some(&message));
+                self.forward(s, &upstream, method, up, body, filter).await
             }
             GatewayKind::Hub { .. } => self.bridge(s, &method, &message, filter).await,
         }
@@ -361,11 +369,10 @@ impl Gateway {
         s: &Server,
         r: &Upstream<'_>,
         method: Method,
-        headers: &HeaderMap,
+        mut up: HeaderMap,
         body: Bytes,
         filter: bool,
     ) -> Response {
-        let mut up = upstream_headers(headers);
         if let Some(key_name) = r.key {
             // Reading a key opens two files and decrypts one: off the async workers.
             let (keystore, name) = (self.keystore.clone(), key_name.to_owned());
@@ -537,20 +544,72 @@ async fn read_bounded(res: reqwest::Response) -> Result<Vec<u8>, &'static str> {
     Ok(buf)
 }
 
-/// The agent's headers that go upstream: the protocol's own, nothing else.
-fn upstream_headers(headers: &HeaderMap) -> HeaderMap {
+/// The agent's headers that go upstream: the protocol's own, nothing else. Those that
+/// repeat a message (`Mcp-Method`, `Mcp-Param-*`, and `Mcp-Name` for a tool call) go only
+/// with the `posted` message they were checked against.
+fn upstream_headers(headers: &HeaderMap, posted: Option<&rpc::Message>) -> HeaderMap {
     let mut up = HeaderMap::new();
-    for name in FORWARD_UP {
-        for v in headers.get_all(*name) {
-            up.append(HeaderName::from_static(name), v.clone());
-        }
-    }
     for (name, v) in headers {
-        if name.as_str().starts_with("mcp-param-") {
+        let n = name.as_str();
+        let goes = match n {
+            "mcp-method" => posted.is_some(),
+            "mcp-name" => posted.is_some_and(|m| m.tool.is_some()),
+            _ if n.starts_with("mcp-param-") => posted.is_some(),
+            _ => FORWARD_UP.contains(&n),
+        };
+        if goes {
             up.append(name.clone(), v.clone());
         }
     }
     up
+}
+
+/// Resolves a remote server's host name, refusing it when any address it gives leads
+/// inward, so a name (or a rebinding of it) can't carry a key to the hub, its network or
+/// a cloud's metadata service. An address written in `mcp.toml` itself isn't resolved and
+/// isn't judged here: the owner chose it.
+struct Outward;
+
+impl reqwest::dns::Resolve for Outward {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() || addrs.iter().any(|a| inward(a.ip())) {
+                return Err("the host resolves to an address the gateway won't reach".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Whether a resolved address leads anywhere but the internet: loopback, private and
+/// unique local, link-local (cloud metadata), Tailscale's 100.64/10, multicast, broadcast
+/// or unspecified, IPv4 written as IPv6 included.
+fn inward(ip: std::net::IpAddr) -> bool {
+    let v4 = match ip {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(v6) => {
+            let Some(v4) = v6.to_ipv4() else {
+                let first = v6.segments()[0];
+                return v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || first & 0xfe00 == 0xfc00
+                    || first & 0xffc0 == 0xfe80;
+            };
+            v4
+        }
+    };
+    let [a, b, ..] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || a == 0
+        || (a == 100 && b & 0xc0 == 64)
 }
 
 /// Where a remote server's requests go and how its key is sent.
@@ -597,4 +656,109 @@ fn key_header(
     let mut value = value;
     value.set_sensitive(true);
     Some((name, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_resolve_inward_are_refused() {
+        for ip in [
+            "127.0.0.1",
+            "127.8.9.10",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "fc00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(inward(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2606:4700::1111",
+        ] {
+            assert!(!inward(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_resolver_refuses_a_name_for_the_hub_itself() {
+        use reqwest::dns::Resolve as _;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(Outward.resolve(name).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_key_never_goes_to_a_name_that_resolves_to_the_hub() {
+        let state = tempfile::tempdir().unwrap();
+        let gw = Gateway::open(state.path(), Path::new("/nonexistent")).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let sent = gw
+            .http
+            .get(format!("http://localhost:{port}/mcp"))
+            .send()
+            .await;
+        assert!(sent.is_err(), "refused before it connects");
+        let literal = gw
+            .http
+            .get(format!("http://127.0.0.1:{port}/mcp"))
+            .timeout(Duration::from_millis(200))
+            .send()
+            .await;
+        assert!(
+            literal.is_err_and(|e| e.is_timeout()),
+            "a literal address in mcp.toml is connected to (and here never answers)"
+        );
+    }
+
+    #[test]
+    fn message_headers_go_only_with_the_message_they_repeat() {
+        let mut h = HeaderMap::new();
+        for (k, v) in [
+            ("content-type", "application/json"),
+            ("mcp-method", "tools/list"),
+            ("mcp-name", "search"),
+            ("mcp-param-q", "x"),
+            ("authorization", "Bearer agent"),
+            ("cookie", "c"),
+        ] {
+            h.insert(k, HeaderValue::from_static(v));
+        }
+        let names = |up: HeaderMap| up.keys().map(|k| k.as_str().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(upstream_headers(&h, None)), ["content-type"]);
+        let list = rpc::read(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+        assert_eq!(
+            names(upstream_headers(&h, Some(&list))),
+            ["content-type", "mcp-method", "mcp-param-q"]
+        );
+        let call = rpc::read(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            names(upstream_headers(&h, Some(&call))),
+            ["content-type", "mcp-method", "mcp-name", "mcp-param-q"]
+        );
+    }
 }

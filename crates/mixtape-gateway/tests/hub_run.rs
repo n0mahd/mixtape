@@ -122,6 +122,7 @@ fn server(name: &str) -> Server {
             command: exe.display().to_string(),
             args: vec!["--exact".into(), "fake_server".into(), "--nocapture".into()],
             env,
+            network: true,
         },
         tools: Some(["check_key", "crash", "flood"].map(str::to_owned).into()),
         machines: None,

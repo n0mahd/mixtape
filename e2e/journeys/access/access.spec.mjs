@@ -242,10 +242,13 @@ test("a CLI token is shown once, works, and stops working when revoked", async (
   await owner.getByRole("button", { name: "Create token" }).click();
   const tokens = owner.locator("#cli-tokens");
   await expect(tokens.getByRole("status")).toContainText("Token for workstation (shown once)");
-  const command = await tokens.locator("pre.ink-block").innerText();
-  const raw = command.match(new RegExp(`^mixtaped auth ${world.url} (\\S+)$`))?.[1];
-  expect(raw, command).toBeTruthy();
-  await expect(tokens.getByRole("button", { name: "Copy" })).toBeVisible();
+  // The command asks for the token; the token is shown beside it, never on a command line.
+  const command = await tokens.locator("pre.ink-block").first().innerText();
+  expect(command).toBe(`mixtaped login ${world.url}`);
+  const raw = (await tokens.locator("pre[data-token]").innerText()).trim();
+  expect(raw).toMatch(/^\S{20,}$/);
+  await expect(tokens.getByRole("button", { name: "Copy", exact: true })).toBeVisible();
+  await expect(tokens.getByRole("button", { name: "Copy token" })).toBeVisible();
   await expect(tokens.locator("ul.rows .row-name")).toHaveText(["workstation"]);
   await expect(tokens.locator("ul.rows .row-desc")).toContainText("last used never");
   await shot(owner, "token created");

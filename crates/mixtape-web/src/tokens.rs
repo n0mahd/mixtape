@@ -1,4 +1,4 @@
-//! Passkey-issued admin tokens for the remote CLI (`mixtaped auth` / `mixtaped machines`).
+//! Passkey-issued admin tokens for the remote CLI (`mixtaped login` / `mixtaped machines`).
 //!
 //! Each token is kept on disk only as a SHA-256 hash (mode 0600), separated from paired
 //! client tokens so an ordinary `mixtaped` sync login cannot add or remove other machines.

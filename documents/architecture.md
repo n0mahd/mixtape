@@ -9,6 +9,7 @@ when this page and the code disagree about which crates exist or which paths it 
 ## Start here
 | Task | Read first |
 |---|---|
+| What Mixtape protects and where that stops (keys, passkeys, agents, the hub machine) | `documents/security.md` (user-facing), then the decision records it names |
 | A page or form in the hub | `crates/mixtape-web/src/lib.rs` (routes), then the handler's module and `crates/mixtape-web/templates/` |
 | Saving an edit as a commit | `crates/mixtape-web/src/edit.rs` (locates the file, then the one pipeline), `crates/mixtape-fs/src/change.rs`, `crates/mixtape-git/src/lib.rs` |
 | Sign-in, sessions, passkeys | `crates/mixtape-web/src/auth.rs`, `crates/mixtape-signer/src/lib.rs`; who a request is from: `crates/mixtape-tailscale/src/lib.rs` |
@@ -47,7 +48,7 @@ when this page and the code disagree about which crates exist or which paths it 
 | Instruction files | `crates/mixtape-harness/src/readers.rs`, `crates/mixtape-harness/src/instructions.rs`, `crates/mixtape-web/src/instructions_manage.rs` |
 | Skill updates & Add from GitHub | `crates/mixtape-fs/src/lock.rs`, `crates/mixtape-web/src/updates.rs`, `crates/mixtape-web/src/updates/batch.rs` (Update all & background auto-update), `crates/mixtape-web/src/updates/discover.rs` (Add from GitHub) |
 | Projects and memory on each machine | `crates/mixtape-client/src/project.rs`, `crates/mixtape-client/src/tree.rs` |
-| The MCP gateway and keys | `crates/mixtape-gateway/src/lib.rs` (one request), `crates/mixtape-gateway/src/stdio.rs` and `crates/mixtape-gateway/src/sandbox.rs` (hub-run servers and their walls), `crates/mixtape-web/src/gateway.rs` (signed servers, tokens, pages), `crates/mixtape-web/src/core_mcp/mod.rs` (built-in Mixtape MCP server at `/gateway/mixtape`; its tools are data in `crates/mixtape-web/src/core_mcp/tools.json`), `crates/mixtape-keystore/src/store.rs` (the key files and backups), `crates/mixtape-keystore/src/secret.rs` |
+| The MCP gateway and keys | `crates/mixtape-gateway/src/lib.rs` (one request), `crates/mixtape-gateway/src/stdio.rs` and `crates/mixtape-gateway/src/sandbox.rs` (hub-run servers and their walls), `crates/mixtape-web/src/gateway.rs` (signed servers, tokens, pages), `crates/mixtape-web/src/core_mcp/mod.rs` (built-in Mixtape MCP server at `/gateway/mixtape`; its tools are data in `crates/mixtape-web/src/core_mcp/tools.json`; what an agent may write, narrower than the owner, in `crates/mixtape-web/src/core_mcp/write.rs`), `crates/mixtape-keystore/src/store.rs` (the key files and backups), `crates/mixtape-keystore/src/secret.rs` |
 | The hub from the terminal (`mixtaped skills …`, CLI tokens) | `crates/mixtape-web/src/admin_api.rs` (`/api/admin/*`: each route calls the same operation as its page), `crates/mixtape-web/src/change.rs` (`Actor`: who a change is from), `crates/mixtape-web/src/tokens.rs` (`CliAuth`), `crates/mixtape-client/src/cli/mod.rs` (the commands), `crates/mixtape-client/src/cli/io.rs` (hub, files, no-echo prompt) |
 | The built-in `mixtape` skill on machines | `crates/mixtape-client/assets/mixtape-skill/SKILL.md`, `crates/mixtape-client/src/builtin.rs` (written read-only, added to the plan unless the owner has one) |
 | Local Mixtape (`mixtaped ui`) | `documents/local-mixtape.md`, `crates/mixtape-client/src/ui/mod.rs` (server), `crates/mixtape-client/src/ui/gate.rs` (who may reach it), `crates/mixtape-client/templates/ui/` |
@@ -299,13 +300,19 @@ cross-machine memory return"). A machine never commits.
 - A hub-run server (`kind = "hub"`) runs on the hub walled off in a bubblewrap sandbox
   (`crates/mixtape-gateway/src/sandbox.rs`): the system read-only, its own command's files
   read-only, its own folder under `<state>/mcp-servers/<name>/` and its own `/tmp`
-  writable, and only its own key in its environment. The hub's home, state folder
-  (keystore and identity, sessions, tokens), config and repos are out of its sight; it has
-  no capabilities or new privileges, and it dies with its server. Paths are judged in one
-  place, as given and with links resolved. Its network is the hub's own, so it can reach
-  whatever the hub's machine can: services on its loopback, the LAN and the tailnet, and it
-  can read the hub's pages (a request from the hub's machine carries the owner's login);
-  every place a hub server is shown says so in one line. A hub without a
+  writable, and `bwrap` started from a cleared environment with `HOME`, `PATH` and plain
+  env vars passed via `--setenv`, loader/libc variables (`LD_*`, `MALLOC_*`, `GCONV_PATH`,
+  `GLIBC_TUNABLES`, etc.) refused by `loader_env()`, and only its own `{secret:…}` entries
+  inherited so they stay off `/proc/<pid>/cmdline`. The hub's home, state folder (keystore
+  and identity, sessions, tokens), config and repos are out of its sight; files inside
+  `$HOME` named in `args` must sit in a narrow folder; it has no capabilities or new
+  privileges, and it dies with its server. Paths are judged in one place, as given and with
+  links resolved. Its network is shared by default (`--share-net`) so servers that call
+  outside APIs work, and can be cut off per server with `network = false` in `mcp.toml`
+  (dropping `--share-net`). When network is on, it can reach whatever the hub's machine
+  can: services on its loopback, the LAN and the tailnet, and it can read the hub's pages
+  (a request from the hub's machine carries the owner's login); every place a hub server is
+  shown says so in one line. A hub without a
   working bubblewrap starts none (found once at start). The hub's own unit (`deploy/mixtape-hub.service`)
   therefore has no setting that needs a mount namespace (PrivateTmp, ProtectSystem and the
   like): in a user service each maps only the hub's user, so bwrap no longer looks root's

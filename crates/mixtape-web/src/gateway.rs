@@ -213,11 +213,17 @@ pub(crate) async fn reload(s: &AppState) {
                 .await
                 .ok()?;
         servers.retain(|sv| match &sv.kind {
-            mixtape_core::catalog::mcp_gateway::GatewayKind::Hub { command, args, env } => {
+            mixtape_core::catalog::mcp_gateway::GatewayKind::Hub {
+                command,
+                args,
+                env,
+                network,
+            } => {
                 let cmd = mixtape_gateway::stdio::HubCommand {
                     command: command.clone(),
                     args: args.clone(),
                     env: env.clone(),
+                    network: *network,
                 };
                 let from_repo = runs_from_repo(&sources, &cmd);
                 if from_repo {
@@ -573,12 +579,14 @@ mod tests {
             command: script.display().to_string(),
             args: Vec::new(),
             env: std::collections::BTreeMap::new(),
+            network: true,
         };
         assert!((super::guard(std::sync::Arc::clone(&hub.state.sources)))(&cmd).is_err());
         let fine = mixtape_gateway::stdio::HubCommand {
             command: "/bin/true".to_owned(),
             args: Vec::new(),
             env: std::collections::BTreeMap::new(),
+            network: true,
         };
         assert!((super::guard(std::sync::Arc::clone(&hub.state.sources)))(&fine).is_ok());
     }

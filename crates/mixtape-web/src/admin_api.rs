@@ -984,11 +984,8 @@ async fn secret_put(
     let Some(gw) = &s.gateway else {
         return error(StatusCode::NOT_FOUND, "The MCP gateway is off on this hub.");
     };
-    if !mixtape_keystore::valid_name(&name) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "A key's name is letters, digits, '-' and '_' (at most 64).",
-        );
+    if let Some(no) = bad_key_name(&name) {
+        return no;
     }
     let replaced = gw.keystore().has(&name);
     match gw.keystore().set(&name, &value) {
@@ -1021,6 +1018,19 @@ async fn secret_put(
     }
 }
 
+/// Refuses a key name the keystore can't hold or that looks like a key itself, before it
+/// is used, logged or echoed.
+fn bad_key_name(name: &str) -> Option<Response> {
+    (!mixtape_keystore::valid_name(name)
+        || mixtape_core::catalog::secret::looks_secret(name))
+    .then(|| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "A key's name is lowercase letters, digits, '.', '-' and '_' (at most 64), and not a key itself.",
+        )
+    })
+}
+
 async fn secret_delete(
     State(s): State<AppState>,
     Cli { auth, .. }: Cli,
@@ -1029,6 +1039,9 @@ async fn secret_delete(
     let Some(gw) = &s.gateway else {
         return error(StatusCode::NOT_FOUND, "The MCP gateway is off on this hub.");
     };
+    if let Some(no) = bad_key_name(&name) {
+        return no;
+    }
     match gw.keystore().remove(&name) {
         Ok(true) => {
             gw.key_changed(&name);
@@ -1406,6 +1419,24 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A name that isn't a key name, or looks like a key, is refused before it is
+        // used or echoed back.
+        let fake = "ghp_000000000000000000000000000000000000";
+        for bad in ["..", "Upper", "a%2Fb", fake] {
+            let (status, body) = call(
+                &hub.app,
+                req(
+                    "DELETE",
+                    &format!("/api/admin/mcp/secrets/{bad}"),
+                    Some(&t),
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            assert!(!body.contains(fake), "{body}");
+        }
     }
 
     /// The owner turns background sync on with a passkey; the token's saves, hooks

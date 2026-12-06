@@ -105,6 +105,14 @@ async fn every_page_renders_with_strict_headers() {
         // Not no-referrer: Chrome then sends `Origin: null` on form posts, which the
         // same-origin check on saves must refuse.
         assert_eq!(headers["referrer-policy"], "same-origin", "{path}");
+        assert_eq!(
+            headers["cross-origin-resource-policy"], "same-origin",
+            "{path}"
+        );
+        assert_eq!(
+            headers["strict-transport-security"], "max-age=31536000",
+            "{path}"
+        );
         assert!(!body.contains(" style=\""), "inline style on {path}");
     }
 }

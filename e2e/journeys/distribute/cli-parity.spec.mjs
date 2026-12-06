@@ -41,8 +41,7 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   const form = owner.locator("form[action='/settings/tokens']");
   await form.getByLabel("Name the CLI token").fill("workstation");
   await form.getByRole("button", { name: "Create token" }).click();
-  const command = (await owner.locator("#cli-tokens pre.ink-block").textContent()).trim();
-  const token = command.split(" ").at(-1);
+  const token = (await owner.locator("#cli-tokens pre[data-token]").textContent()).trim();
 
   // login reads the token from stdin, so it never sits in the process list or history.
   const login = await mixtapedIn(ws, ["login", world.url], `${token}\n`);

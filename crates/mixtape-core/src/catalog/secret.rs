@@ -25,8 +25,12 @@ pub const REFUSAL: &str = "This looks like a key or token, so it can't go in mcp
 /// What is shown in place of a hidden value.
 pub const HIDDEN: &str = "••••";
 
-/// Prefixes of well-known key and token formats.
-const PREFIXES: [&str; 20] = [
+/// Prefixes of well-known key and token formats. A word counts only with a random-looking
+/// rest after the prefix (see [`known_token`]), so prose that merely starts the same way
+/// (`pypi-release-notes`) doesn't. The Python package index's is `pypi-AgE`: every token
+/// it issues is a macaroon whose base64 starts so, and plain `pypi-` begins ordinary
+/// package names.
+const PREFIXES: [&str; 33] = [
     "sk-",
     "sk_live_",
     "sk_test_",
@@ -47,6 +51,32 @@ const PREFIXES: [&str; 20] = [
     "ya29.",
     "npm_",
     "hf_",
+    // Tailscale auth and API keys.
+    "tskey-",
+    // An age X25519 identity: the hub keystore's own private key.
+    "AGE-SECRET-KEY-1",
+    // Stripe webhook signing secret.
+    "whsec_",
+    // SendGrid.
+    "SG.",
+    // Groq.
+    "gsk_",
+    // xAI.
+    "xai-",
+    // Replicate.
+    "r8_",
+    // PyPI upload token (see above).
+    "pypi-AgE",
+    // DigitalOcean personal access token.
+    "dop_v1_",
+    // Linear API key.
+    "lin_api_",
+    // Notion integration token.
+    "ntn_",
+    // Supabase personal access token.
+    "sbp_",
+    // Shopify admin API access token.
+    "shpat_",
 ];
 
 /// Words in a name (env variable, header, flag, URL parameter) that say its value is a
@@ -1795,6 +1825,49 @@ mod tests {
         ];
         for text in ordinary {
             assert!(!secret_in_script(text), "flagged: {text:?}");
+        }
+    }
+
+    /// The newer prefixes: each fake key is found in a script, in a markdown note and as
+    /// an MCP value, and words that only begin the same way are not. Built here, so no
+    /// key-shaped literal sits in the source.
+    #[test]
+    fn newer_key_prefixes_are_found_and_lookalike_words_are_not() {
+        let rest = "Q7xK2mP9vR4tY8wZ3nB6cF1hJ5";
+        let age = format!(
+            "AGE-SECRET-KEY-1{}",
+            "QZ7X3KP9M2VR8TY4WN6CF1HJ5QZ7X3KP9M2VR8TY4WN6CF1HJ5QZ7XA"
+        );
+        let tailscale = format!("tskey-auth-kTEST1CNTRL-{rest}");
+        let mut keys = vec![age.clone(), tailscale.clone()];
+        for prefix in [
+            "whsec_", "SG.", "gsk_", "xai-", "r8_", "pypi-AgE", "dop_v1_", "lin_api_", "ntn_",
+            "sbp_", "shpat_",
+        ] {
+            keys.push(format!("{prefix}{rest}"));
+        }
+        for key in &keys {
+            assert!(
+                secret_in_script(&format!("#!/bin/sh\nexec tool --login {key}\n")),
+                "missed in a script: {key}"
+            );
+            assert_eq!(
+                secret_line(&format!("# Note\n\nThe key is {key} for now.\n")),
+                Some(3),
+                "missed in a note: {key}"
+            );
+            assert!(looks_secret(key), "missed as a value: {key}");
+        }
+        // The keystore's own identity file, as `age-keygen` writes it.
+        let identity = format!("# created: 2026-01-01T00:00:00Z\n# public key: age1xyz\n{age}\n");
+        assert_eq!(secret_line(&identity), Some(3));
+        assert!(looks_secret(&tailscale));
+        for prose in [
+            "Publish with the pypi-release-workflow from the docs.\n",
+            "Run tskey-rotation weekly.\n",
+            "See the xai-integration-guide page.\n",
+        ] {
+            assert_eq!(secret_line(prose), None, "flagged: {prose}");
         }
     }
 

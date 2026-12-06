@@ -6,9 +6,10 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod setup;
@@ -64,7 +65,59 @@ struct StoredKey {
     /// Whether the owner has been told at a sign-in that this key was added.
     #[serde(default = "yes")]
     announced: bool,
+    /// The highest signature counter this key has shown, from a sign-in or an assertion
+    /// checked elsewhere ([`Signer::record_assertion_use`]). Mixtape keeps its own: the one
+    /// inside `passkey` is webauthn-rs's and isn't readable.
+    #[serde(default)]
+    sign_count: u32,
     passkey: Passkey,
+}
+
+/// Tells one writer's temp file from another's within this process.
+static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Writes `bytes` to `path` (mode 0600) through a fresh temp file beside it and a rename,
+/// as `mixtape_fs::atomic` does (this crate sits below it): the temp is new
+/// (`create_new`, so never through a link or into another writer's temp), synced, renamed
+/// over `path`, and the folder is synced so the rename survives a power cut. A failed
+/// write removes its temp file.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.mixtape-{}-{n}", std::process::id()));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        // Best effort: the file is written either way.
+        if let Some(dir) = path.parent()
+            && let Ok(d) = fs::File::open(dir)
+        {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Makes the hub's state folder (0700), and narrows an existing one to 0700 as well, as
+/// `Keystore::open` does for its folder: it holds the passkeys, sessions' secrets and the
+/// background sync key.
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
 const fn yes() -> bool {
@@ -166,11 +219,7 @@ impl Signer {
         let webauthn = WebauthnBuilder::new(host, origin)
             .and_then(|b| b.rp_name("Mixtape").build())
             .map_err(|e| SignerError::Origin(e.to_string()))?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(state_dir)
-            .map_err(|e| SignerError::Store(e.to_string()))?;
+        private_dir(state_dir).map_err(|e| SignerError::Store(e.to_string()))?;
         let path = state_dir.join("passkeys.json");
         let file = match fs::read(&path) {
             Ok(bytes) => {
@@ -197,20 +246,9 @@ impl Signer {
 
     /// Writes the store atomically, readable only by this user.
     fn save(&self, file: &StoreFile) -> Result<(), SignerError> {
-        let err = |e: std::io::Error| SignerError::Store(e.to_string());
         let bytes =
             serde_json::to_vec_pretty(file).map_err(|e| SignerError::Store(e.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(err)?;
-        out.write_all(&bytes).map_err(err)?;
-        out.sync_all().map_err(err)?;
-        fs::rename(&tmp, &self.path).map_err(err)
+        write_private(&self.path, &bytes).map_err(|e| SignerError::Store(e.to_string()))
     }
 
     #[must_use]
@@ -294,6 +332,7 @@ impl Signer {
             last_used: None,
             added_by: info.added_by.clone(),
             announced,
+            sign_count: 0,
             passkey,
         });
         self.save(&file)?;
@@ -332,29 +371,39 @@ impl Signer {
             .find(|k| k.passkey.cred_id() == result.cred_id())
             .ok_or(SignerError::UnknownKey)?;
         key.passkey.update_credential(&result);
+        key.sign_count = key.sign_count.max(result.counter());
         key.last_used = Some(now());
         let used = info(key);
         self.save(&file)?;
         Ok(used)
     }
 
-    /// Records a sign-in whose assertion was checked elsewhere (the hub's sign-in that also
-    /// signs a background sync delegation, checked with `mixtape-verify` against
-    /// [`owner_keys`](Self::owner_keys)): the key's last use, by its credential id.
+    /// Records an assertion checked elsewhere (the sign-in that also signs background
+    /// sync's delegation, and `/delegation/finish`, both checked with `mixtape-verify`):
+    /// the key's signature counter and last use, by its credential id. Refuses a counter
+    /// that went backwards or stood still when both it and the one stored are above zero,
+    /// which is what a cloned authenticator shows (WebAuthn §6.1.1). Synced passkeys
+    /// send 0 every time and pass.
     ///
     /// # Errors
-    /// Unknown id, or the store can't be written.
-    pub fn mark_used(&self, credential_id: &str) -> Result<KeyInfo, SignerError> {
+    /// Unknown id, a counter that didn't go up, or the store can't be written; the
+    /// sentence never holds key material.
+    pub fn record_assertion_use(&self, credential_id: &str, sign_count: u32) -> Result<(), String> {
         let mut file = self.lock();
         let key = file
             .keys
             .iter_mut()
             .find(|k| key_id(&k.passkey) == credential_id)
-            .ok_or(SignerError::UnknownKey)?;
+            .ok_or_else(|| SignerError::UnknownKey.to_string())?;
+        if key.sign_count > 0 && sign_count > 0 && sign_count <= key.sign_count {
+            return Err(format!(
+                "passkey {} showed signature counter {sign_count}, not above {}: it may have been cloned",
+                key.name, key.sign_count
+            ));
+        }
+        key.sign_count = key.sign_count.max(sign_count);
         key.last_used = Some(now());
-        let used = info(key);
-        self.save(&file)?;
-        Ok(used)
+        self.save(&file).map_err(|e| e.to_string())
     }
 
     /// The owner's passkeys as public keys for release signatures, in the form clients

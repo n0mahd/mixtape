@@ -102,10 +102,14 @@
   <section class="section" id="cli-tokens">
     <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}IV{% else %}III{% endif %}</span><h2>CLI tokens</h2><span class="count">{{ tokens.len() }}</span></div>
     {% if let Some(t) = new_token %}
-    <p class="marginalia" role="status">Token for <strong>{{ t.name }}</strong> (shown once). Run this on that machine:</p>
+    <p class="marginalia" role="status">Token for <strong>{{ t.name }}</strong> (shown once). Run this on that machine and paste the token when it asks, so it stays out of your shell history:</p>
     <div class="code-row">
       <pre class="ink-block wrap">{{ t.command }}</pre>
       <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ t.command }}">Copy</button>
+    </div>
+    <div class="code-row">
+      <pre class="ink-block wrap" data-token>{{ t.token }}</pre>
+      <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ t.token }}">Copy token</button>
     </div>
     {% endif %}
     {% if !token_error.is_empty() %}

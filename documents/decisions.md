@@ -3181,3 +3181,100 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   `worker::tests::the_watcher_asks_on_new_commits_and_backs_off_after_a_failed_push` and
   `admin_api::tests::a_cli_token_syncs_saves_in_the_background_but_never_resumes_it`; the
   Playwright journeys under `e2e/journeys/distribute/background-sync.spec.mjs`.
+
+## 0109 · 2026-12-06 · Security hardening: bwrap env isolation, /gateway/mixtape lockdown, SSRF guard, and secret-in-git parity
+- **Context.** Decision 0108 made background sync carry every change without a tap, so a
+  prompt-injected agent with the built-in MCP server's write tools could commit a hook (a
+  `0755` script every paired machine runs) or an executable skill file and have it reach
+  every machine: fleet-wide code execution from one poisoned page. A security review also
+  found hub-run servers inheriting the hub's environment, remote MCP targets that could
+  point at private addresses, Web UI editors that committed key-shaped lines the CLI and
+  MCP refused, the Settings page teaching `mixtaped auth <hub> <token>` (the token in
+  shell history and `/proc/<pid>/cmdline`), state files written through a fixed `.tmp`
+  name, and no user-facing account of what Mixtape protects. Delivered in two tracks.
+- **Decision.**
+  - Track 1 (gateway): `bwrap` starts from `env_clear()` with `HOME`, `PATH` and plain env
+    vars passed via `--setenv` and only the server's validated `{secret:…}` entries
+    inherited (off `/proc/<pid>/cmdline`), while `loader_env()` refuses `LD_*`, `MALLOC_*`,
+    `GCONV_PATH`, `GLIBC_TUNABLES`, `BASH_ENV`, `ENV`, `IFS`, `ZDOTDIR` and related linker
+    overrides (`crates/mixtape-core/src/catalog/mcp_gateway.rs`,
+    `crates/mixtape-gateway/src/stdio.rs`, `crates/mixtape-gateway/src/sandbox.rs`);
+    `sandbox.rs` requires narrow folders for `$HOME` files in `args`, expands the
+    `CREDENTIALS` denylist, and adds `network = false` opt-out in `mcp.toml` (keeping
+    network on by default for existing servers). Remote MCP targets validate URLs strictly
+    (`http://` allowed only for literal `127.0.0.1` / `[::1]`), resolve hostnames through
+    `Outward` rejecting loopback, RFC1918/ULA, link-local/metadata, Tailscale CGNAT,
+    multicast and unspecified IPs (SSRF and DNS rebinding; literal IPs written directly in
+    `mcp.toml` bypass DNS), enforce a 5-minute read timeout, and tighten JSON-RPC method/id
+    and header forwarding (`crates/mixtape-gateway/src/lib.rs`, `rpc.rs`). `without_key()`
+    scrubs all secret values across JSON/TOML in `<state>/brought-in/` backups
+    (`crates/mixtape-fs/src/bring_key.rs`, `crates/mixtape-web/src/mcp_bring_key.rs`), and
+    `secret_delete` validates key names via `bad_key_name()` before removing or logging
+    (`crates/mixtape-web/src/admin_api.rs`).
+  - Track 2, `/gateway/mixtape`: `upsert_hook` is gone from the MCP surface
+    (`crates/mixtape-web/src/core_mcp/tools.json`, `dispatch_tool` in
+    `crates/mixtape-web/src/core_mcp/mod.rs`); `core_mcp::write::upsert_hook` stays for
+    the owner's `mixtaped hooks`. For `Actor::Agent`, skill files are always written
+    `0644` (an existing `+x` is dropped), and `upsert_skill`, `upsert_instruction` and
+    `upsert_memory` refuse text with any content scanner flag (`agent_scan` in
+    `crates/mixtape-web/src/core_mcp/write.rs`, reason `content flagged` in the use log).
+    The owner's own saves are still only flagged, never refused.
+  - Track 2, secrets: `PREFIXES` in `crates/mixtape-core/src/catalog/secret.rs` gains
+    Tailscale (`tskey-`), age identities (`AGE-SECRET-KEY-1`, the keystore's own key),
+    Stripe webhooks, SendGrid, Groq, xAI, Replicate, PyPI (`pypi-AgE`, every PyPI token's
+    macaroon prefix, since plain `pypi-` starts package names), DigitalOcean, Linear,
+    Notion, Supabase and Shopify. Every Web UI save of a skill, a skill's file, an
+    instruction file, a memory note, a subagent or a new skill's or subagent's description
+    refuses a key-shaped line through `change::no_secret`
+    (`crates/mixtape-web/src/change.rs`), as hooks, `mcp.toml`, the CLI, MCP and proposals
+    already did.
+  - Track 2, CLI tokens: Settings and `mixtape-hub token` show `mixtaped login <hub>` and
+    the token beside it; `mixtaped auth <hub> <token>` still works, marked deprecated.
+    A created token waits in memory at most five minutes to be shown.
+  - Track 2, defence in depth: the keystore's and the signer's state files are written
+    through a unique `create_new` temp, `0600`, `sync_all`, rename and a folder sync, the
+    temp removed on failure (`crates/mixtape-keystore/src/store.rs`,
+    `crates/mixtape-signer/src/lib.rs`, `crates/mixtape-signer/src/setup.rs`); the signer
+    narrows an existing state folder to `0700`. The hub sends
+    `Strict-Transport-Security: max-age=31536000` and
+    `Cross-Origin-Resource-Policy: same-origin`. The sign-in that signs a delegation and
+    `/delegation/finish` record the passkey's signature counter and refuse one that didn't
+    go up when both are above zero (`Signer::record_assertion_use`, called from
+    `finish_ceremony` in `crates/mixtape-web/src/delegation.rs` before activation; Mixtape
+    keeps its own `sign_count`, since webauthn-rs's is private). mixtaped validates a tree
+    fetched from a git remote fallback with `validate_tree`, as it does a hub pack
+    (`crates/mixtape-client/src/sources.rs`). Waiting passkey ceremonies and taps are
+    capped at 64 each (`crates/mixtape-web/src/auth.rs`).
+  - `documents/security.md`: the user-facing account of the above and of the trust
+    boundaries Mixtape can't enforce.
+- **Consequences.**
+  - An agent can no longer get code run on every machine through `/gateway/mixtape` by a
+    hook or an execute bit; it can still change text agents read (the scanner catches the
+    known shapes, not every wording) and add plain-text scripts a skill tells agents to
+    run. Pause sync remains the owner's switch for holding agent writes.
+  - A skill, instruction or note that legitimately quotes an injection phrase (a security
+    skill's examples) can't be updated by an agent; the owner edits it.
+  - A file that already holds a key-shaped line can't be saved from its editor until the
+    line is taken out, even when the edit is elsewhere.
+  - No new crates; `mixtape-keystore` and `mixtape-signer` each keep a small local
+    atomic write because they sit below `mixtape-fs` (debt: three copies of one rule).
+  - A knowledge tree fetched from a git remote with a link leaving the repo or paths that
+    collide in case is now refused whole, as a hub pack always was, instead of checked out
+    with those files skipped one by one; the per-file rules still judge links inside the
+    repo and project checkouts.
+  - Residual: a CLI token saved on a machine lets anything with a shell there change
+    hooks; `documents/security.md` says so.
+- Tests: `crates/mixtape-web/tests/core_mcp.rs`, `core_mcp::write::tests`,
+  `core_mcp::schema::tests`; `catalog::secret::tests::newer_key_prefixes_are_found_and_lookalike_words_are_not`;
+  `edit::tests::a_secret_in_an_editor_save_is_refused_and_nothing_is_committed`,
+  `edit::tests::a_cli_token_asks_for_a_tap_and_is_shown_on_one_page_view`,
+  `subagent_ops::tests::a_secret_in_a_subagent_or_a_new_description_is_refused`;
+  `delegation::tests::a_regressed_signature_counter_is_refused_as_a_cloned_passkey`;
+  `auth::tests::waiting_taps_are_capped_and_the_oldest_goes_first`;
+  `a_secret_in_a_skill_file_is_refused_when_edited_or_added` in
+  `crates/mixtape-web/tests/skill_files.rs`;
+  `an_update_with_a_link_out_of_the_repo_is_refused_whole` in
+  `crates/mixtape-client/tests/installable.rs`; the header checks in
+  `crates/mixtape-web/tests/http.rs` and `e2e/journeys/security/headers.spec.mjs`; the CLI
+  token journeys in `e2e/journeys/access/access.spec.mjs` and
+  `e2e/journeys/distribute/cli.spec.mjs`.

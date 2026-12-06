@@ -113,6 +113,26 @@ struct PendingFlow {
     expires: Instant,
 }
 
+/// At most this many passkey ceremonies, and as many taps, wait at once: memory stays
+/// bounded however often a page asks for one.
+const MAX_PENDING: usize = 64;
+
+/// Drops what has expired from `map`, then the entries that expire soonest (the oldest:
+/// every entry gets the same time to live) until one more fits under [`MAX_PENDING`].
+fn make_room<V>(map: &mut HashMap<String, V>, now: Instant, expires: impl Fn(&V) -> Instant) {
+    map.retain(|_, v| expires(v) > now);
+    while map.len() >= MAX_PENDING {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| expires(v))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
 /// Sessions and passkey ceremonies. Sessions are saved to `sessions.json` in the hub's
 /// state folder (0600, hashed ids) so restarting or redeploying the hub doesn't sign the
 /// owner out; ceremonies stay in memory, since they last minutes.
@@ -180,7 +200,7 @@ impl Auth {
         let id = token();
         if let Ok(mut flows) = self.flows.lock() {
             let now = Instant::now();
-            flows.retain(|_, f| f.expires > now);
+            make_room(&mut flows, now, |f| f.expires);
             flows.insert(
                 id.clone(),
                 PendingFlow {
@@ -286,7 +306,7 @@ impl Auth {
         let id = token();
         if let Ok(mut grants) = self.grants.lock() {
             let now = Instant::now();
-            grants.retain(|_, g| g.expires > now);
+            make_room(&mut grants, now, |g| g.expires);
             grants.insert(
                 id.clone(),
                 Grant {
@@ -602,5 +622,18 @@ mod tests {
         });
         assert!(auth.take_flow(&id).is_some());
         assert!(auth.take_flow(&id).is_none());
+    }
+
+    #[test]
+    fn waiting_taps_are_capped_and_the_oldest_goes_first() {
+        let auth = Auth::new();
+        let first = auth.grant("s", "a");
+        // So no later tap shares the first one's instant.
+        std::thread::sleep(Duration::from_millis(2));
+        let rest: Vec<String> = (0..MAX_PENDING).map(|_| auth.grant("s", "a")).collect();
+        assert_eq!(auth.grants.lock().unwrap().len(), MAX_PENDING);
+        assert!(!auth.use_grant(&first, "s", "a"), "the oldest was dropped");
+        assert!(auth.use_grant(&rest[MAX_PENDING - 1], "s", "a"));
+        assert!(auth.use_grant(&rest[1], "s", "a"));
     }
 }

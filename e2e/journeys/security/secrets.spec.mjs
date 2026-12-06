@@ -25,8 +25,7 @@ test("full path: send, pair, run, and a CLI token from Settings", async ({ owner
   await owner.goto("/settings#cli-tokens");
   await owner.getByPlaceholder("Name this workstation").fill("workstation");
   await owner.getByRole("button", { name: "Create token" }).click();
-  const command = await owner.locator("#cli-tokens pre.ink-block").innerText();
-  s.cli = /mixtaped auth \S+ ([0-9a-f]{64})/.exec(command)[1];
+  s.cli = /^([0-9a-f]{64})$/.exec((await owner.locator("#cli-tokens pre[data-token]").innerText()).trim())[1];
   await shot(owner, "CLI token shown once");
   const ws = machine(world, "workstation");
   const auth = await mixtaped(ws, "auth", world.url, s.cli);

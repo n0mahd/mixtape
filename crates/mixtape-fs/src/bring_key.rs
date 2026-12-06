@@ -7,8 +7,8 @@
 //! again when the owner confirms, and refuses if the file changed since. The key is held
 //! only in an [`mixtape_keystore::Secret`]. [`without_entry`] gives the agent's file without
 //! the server's entry, and [`without_key`] a copy of the file as it was with the key's
-//! value taken out, which is what is kept as the copy of the old file: the key is never
-//! written anywhere new.
+//! value taken out and every other server's key hidden too, which is what is kept as the
+//! copy of the old file: no key is ever written anywhere new.
 //!
 //! Formats handled: Pi and Antigravity (`mcpServers` in strict JSON) and Codex
 //! (`[mcp_servers.<name>]` in TOML). Claude Code's `~/.claude.json` is never edited (Claude
@@ -18,7 +18,9 @@
 use std::collections::BTreeMap;
 
 use mixtape_core::catalog::mcp_gateway::valid_key_name;
-use mixtape_core::catalog::secret::{looks_secret, secret_env, secret_in_command, secret_name};
+use mixtape_core::catalog::secret::{
+    HIDDEN, looks_secret, mask_args, secret_env, secret_in_command, secret_name,
+};
 use mixtape_core::kernel::HarnessKind;
 use mixtape_keystore::Secret;
 use serde_json::{Map, Value};
@@ -336,10 +338,18 @@ pub fn without_entry(kind: HarnessKind, bytes: &[u8], name: &str) -> Result<Vec<
     Ok(out)
 }
 
-/// The file as it was, with every place the key's value appears replaced by a note: the
-/// copy kept of the old file holds no key.
+/// The file as it was (`kind`'s format), with every place the key's value appears
+/// replaced by a note and every other value that looks like a key (another server's
+/// included) by [`HIDDEN`]: the copy kept of the old file holds no key.
 #[must_use]
-pub fn without_key(bytes: &[u8], key: &Secret<String>, name: &str) -> Vec<u8> {
+pub fn without_key(kind: HarnessKind, bytes: &[u8], key: &Secret<String>, name: &str) -> Vec<u8> {
+    hide_keys(kind, &key_out(bytes, key, name)).unwrap_or_else(|| {
+        b"(Mixtape couldn't read this file to hide its keys, so kept nothing of it)\n".to_vec()
+    })
+}
+
+/// `bytes` with the key's value replaced by a note.
+fn key_out(bytes: &[u8], key: &Secret<String>, name: &str) -> Vec<u8> {
     // The one place the value is reached: to find it, as written plain and as JSON or
     // TOML escape it in a quoted string.
     let raw = key.expose();
@@ -359,7 +369,96 @@ pub fn without_key(bytes: &[u8], key: &Secret<String>, name: &str) -> Vec<u8> {
 /// Whether `text` holds the key, as written or escaped.
 #[must_use]
 pub fn holds(text: &str, key: &Secret<String>) -> bool {
-    without_key(text.as_bytes(), key, "") != text.as_bytes()
+    key_out(text.as_bytes(), key, "") != text.as_bytes()
+}
+
+const MOVED: &str = "(moved to the Mixtape keystore as ";
+
+/// Whether a string under `name` is to be hidden: it looks like a key, or its name says
+/// it is one; the note left for the moved key stays.
+fn hide(name: Option<&str>, v: &str) -> bool {
+    !v.contains(MOVED) && (looks_secret(v) || name.is_some_and(|n| secret_env(n, v)))
+}
+
+/// A list of strings (a command line) with its keys hidden, None if it holds no key.
+fn hidden_list(list: &[String]) -> Option<Vec<String>> {
+    let masked: Vec<String> = mask_args(list)
+        .into_iter()
+        .map(|a| if hide(None, &a) { HIDDEN.to_owned() } else { a })
+        .collect();
+    (masked != list).then_some(masked)
+}
+
+/// Every key in a parsed file hidden; None if it doesn't parse.
+fn hide_keys(kind: HarnessKind, bytes: &[u8]) -> Option<Vec<u8>> {
+    if kind == HarnessKind::Codex {
+        let mut doc: toml_edit::DocumentMut = std::str::from_utf8(bytes).ok()?.parse().ok()?;
+        hide_toml(doc.as_item_mut(), None);
+        return Some(doc.to_string().into_bytes());
+    }
+    let mut doc: Value = serde_json::from_slice(bytes).ok()?;
+    hide_json(&mut doc, None);
+    let mut out = serde_json::to_vec_pretty(&doc).ok()?;
+    out.push(b'\n');
+    Some(out)
+}
+
+fn hide_json(v: &mut Value, name: Option<&str>) {
+    match v {
+        Value::String(s) if hide(name, s) => HIDDEN.clone_into(s),
+        Value::Array(a) => {
+            let strings: Option<Vec<String>> =
+                a.iter().map(|x| x.as_str().map(str::to_owned)).collect();
+            match strings.as_deref().and_then(hidden_list) {
+                Some(masked) => *a = masked.into_iter().map(Value::String).collect(),
+                None => a.iter_mut().for_each(|x| hide_json(x, name)),
+            }
+        }
+        Value::Object(o) => o.iter_mut().for_each(|(k, x)| hide_json(x, Some(k))),
+        _ => {}
+    }
+}
+
+fn hide_toml(item: &mut toml_edit::Item, name: Option<&str>) {
+    match item {
+        toml_edit::Item::Value(v) => hide_toml_value(v, name),
+        toml_edit::Item::Table(t) => t.iter_mut().for_each(|(k, i)| hide_toml(i, Some(k.get()))),
+        toml_edit::Item::ArrayOfTables(a) => a.iter_mut().for_each(|t| {
+            t.iter_mut().for_each(|(k, i)| hide_toml(i, Some(k.get())));
+        }),
+        toml_edit::Item::None => {}
+    }
+}
+
+fn hide_toml_value(v: &mut toml_edit::Value, name: Option<&str>) {
+    use toml_edit::Value as V;
+    match v {
+        V::String(s) if hide(name, s.value()) => replace_toml(v, HIDDEN.to_owned()),
+        V::Array(a) => {
+            let strings: Option<Vec<String>> =
+                a.iter().map(|x| x.as_str().map(str::to_owned)).collect();
+            if let Some(masked) = strings.as_deref().and_then(hidden_list) {
+                for (x, m) in a.iter_mut().zip(masked) {
+                    if x.as_str() != Some(m.as_str()) {
+                        replace_toml(x, m);
+                    }
+                }
+            } else {
+                a.iter_mut().for_each(|x| hide_toml_value(x, name));
+            }
+        }
+        V::InlineTable(t) => t
+            .iter_mut()
+            .for_each(|(k, x)| hide_toml_value(x, Some(k.get()))),
+        _ => {}
+    }
+}
+
+/// `v` replaced by the string `to`, its spacing kept.
+fn replace_toml(v: &mut toml_edit::Value, to: String) {
+    let decor = v.decor().clone();
+    *v = toml_edit::Value::from(to);
+    *v.decor_mut() = decor;
 }
 
 fn replace_all(bytes: &[u8], needle: &[u8], name: &str) -> Vec<u8> {
@@ -419,10 +518,18 @@ mod tests {
             String::from_utf8(without_entry(HarnessKind::Pi, bytes.as_bytes(), "github").unwrap())
                 .unwrap();
         assert!(!after.contains("github") && after.contains("notes") && !after.contains(FAKE));
-        let kept = String::from_utf8(without_key(bytes.as_bytes(), &key, "github")).unwrap();
+        let kept = String::from_utf8(without_key(
+            HarnessKind::Pi,
+            bytes.as_bytes(),
+            &key,
+            "github",
+        ))
+        .unwrap();
         let escaped = Secret::new("test\"key\\not-real".to_owned());
         let json = r#"{"k": "test\"key\\not-real"}"#;
-        let kept_json = String::from_utf8(without_key(json.as_bytes(), &escaped, "k")).unwrap();
+        let kept_json =
+            String::from_utf8(without_key(HarnessKind::Pi, json.as_bytes(), &escaped, "k"))
+                .unwrap();
         assert!(!kept_json.contains("not-real"), "{kept_json}");
         assert!(!kept.contains(FAKE) && kept.contains("moved to the Mixtape keystore as github"));
 
@@ -493,5 +600,76 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.0.contains("command line") && !e.0.contains(FAKE));
+    }
+
+    /// Bringing one server in keeps a copy of the file with no key in it at all: neither
+    /// the one moved nor another server's, in either format.
+    #[test]
+    fn the_copy_kept_holds_no_other_servers_key_either() {
+        let slack = concat!(
+            "xoxb-",
+            "000000000000-",
+            "000000000000-",
+            "aaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        let other = "sk-test-0000000000000000000000000000000000000000";
+        let pi = format!(
+            r#"{{"mcpServers": {{
+  "github": {{"command": "github-mcp", "env": {{"GITHUB_TOKEN": "{FAKE}", "MODE": "read"}}}},
+  "slack": {{"command": "slack-mcp", "args": ["--token", "plain-hunter2"], "env": {{"SLACK_BOT_TOKEN": "{slack}"}}}},
+  "web": {{"url": "https://mcp.example.com/mcp", "headers": {{"X-Api-Key": "{other}"}}}}
+}}}}"#
+        );
+        let p = plan(
+            HarnessKind::Pi,
+            ".pi/agent/mcp.json",
+            pi.as_bytes(),
+            "github",
+        )
+        .unwrap();
+        let key = take_key(HarnessKind::Pi, pi.as_bytes(), "github", &p).unwrap();
+        let kept =
+            String::from_utf8(without_key(HarnessKind::Pi, pi.as_bytes(), &key, "github")).unwrap();
+        for secret in [FAKE, slack, other, "plain-hunter2"] {
+            assert!(!kept.contains(secret), "{secret} in {kept}");
+        }
+        let v: Value = serde_json::from_str(&kept).unwrap();
+        let servers = &v["mcpServers"];
+        assert_eq!(
+            servers["github"]["env"]["GITHUB_TOKEN"],
+            "(moved to the Mixtape keystore as github)"
+        );
+        assert_eq!(servers["github"]["env"]["MODE"], "read");
+        assert_eq!(servers["slack"]["env"]["SLACK_BOT_TOKEN"], HIDDEN);
+        assert_eq!(servers["slack"]["args"][0], "--token");
+        assert_eq!(servers["web"]["url"], "https://mcp.example.com/mcp");
+
+        let codex = format!(
+            "# mine\n[mcp_servers.github]\ncommand = \"github-mcp\"\nenv = {{ GITHUB_TOKEN = \"{FAKE}\" }}\n\n[mcp_servers.slack]\ncommand = \"slack-mcp\" # chat\nenv = {{ SLACK_BOT_TOKEN = \"{slack}\" }}\nargs = [\"--api-key\", \"{other}\"]\n"
+        );
+        let p = plan(
+            HarnessKind::Codex,
+            ".codex/config.toml",
+            codex.as_bytes(),
+            "github",
+        )
+        .unwrap();
+        let key = take_key(HarnessKind::Codex, codex.as_bytes(), "github", &p).unwrap();
+        let kept = String::from_utf8(without_key(
+            HarnessKind::Codex,
+            codex.as_bytes(),
+            &key,
+            "github",
+        ))
+        .unwrap();
+        for secret in [FAKE, slack, other] {
+            assert!(!kept.contains(secret), "{secret} in {kept}");
+        }
+        assert!(
+            kept.contains("# mine")
+                && kept.contains("command = \"slack-mcp\" # chat")
+                && kept.contains("moved to the Mixtape keystore as github"),
+            "{kept}"
+        );
     }
 }

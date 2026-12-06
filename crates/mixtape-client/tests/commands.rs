@@ -237,7 +237,11 @@ fn files_that_break_the_installable_rule_are_skipped() {
     let h = w.home().to_path_buf();
     let remote = w.knowledge_remote();
     fs::write(remote.join("commands/binary.md"), [0xff, 0xfe, 0x00]).unwrap();
-    std::os::unix::fs::symlink("/etc/hostname", remote.join("commands/outside.md")).unwrap();
+    // A link to a hidden file elsewhere in the repo; one leaving the repo refuses the whole
+    // update (`installable::an_update_with_a_link_out_of_the_repo_is_refused_whole`).
+    fs::create_dir_all(remote.join(".private")).unwrap();
+    fs::write(remote.join(".private/x.md"), "# x\n").unwrap();
+    std::os::unix::fs::symlink("../.private/x.md", remote.join("commands/outside.md")).unwrap();
     w.change_knowledge(&[]);
     let pass = w.apply(1, &key);
     for (name, why) in [

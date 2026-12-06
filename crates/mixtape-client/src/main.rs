@@ -45,7 +45,12 @@ usage:
                                                   needs for folders outside the home
   mixtaped ui [--print]                             open Local Mixtape, this machine's page, in
                                                   the browser; --print shows its address
-  mixtaped auth <hub-url> <token>                   save a CLI token from Settings → CLI tokens
+  mixtaped login <hub-url>                          save a CLI token from Settings → CLI tokens;
+                                                  asks for it without echoing it (or reads
+                                                  it from stdin), so it stays out of shell
+                                                  history. (`mixtaped auth <hub-url> <token>`
+                                                  still works but is deprecated: the token
+                                                  lands in history and the process list.)
   mixtaped pair-code                                get a one-time install command from the hub
   mixtaped machines [list]                          list machines on the hub
   mixtaped machines add <you@host>                  install and pair mixtaped over SSH from here

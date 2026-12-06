@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use mixtape_core::catalog::mcp_gateway::EnvValue;
+use mixtape_core::catalog::mcp_gateway::{EnvValue, is_env_name};
 
 use crate::sandbox::{Isolation, Walls};
 
@@ -36,6 +36,8 @@ pub struct HubCommand {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, EnvValue>,
+    /// Whether its sandbox shares the hub's network.
+    pub network: bool,
 }
 
 const HANDSHAKE_VERSION: &str = "2025-11-25";
@@ -412,12 +414,26 @@ fn command(
         );
         return None;
     };
+    // Checked when the update was read; again here, so no loader variable can ever reach
+    // bubblewrap or the child.
+    if let Some(k) = config.env.keys().find(|k| !is_env_name(k)) {
+        tracing::warn!("hub server {name} not started: env {k} isn't allowed");
+        return None;
+    }
     let path = child_path();
     let mut hidden = start.walls.hidden.clone();
     if let Some(state) = start.folder.parent().and_then(std::path::Path::parent) {
         hidden.push(state.to_path_buf());
     }
-    let (args, child_path) = crate::sandbox::bwrap_args(&crate::sandbox::Plan {
+    let plain: Vec<(&str, &str)> = config
+        .env
+        .iter()
+        .filter_map(|(k, v)| match v {
+            EnvValue::Plain(text) => Some((k.as_str(), text.as_str())),
+            EnvValue::Secret(_) => None,
+        })
+        .collect();
+    let args = crate::sandbox::bwrap_args(&crate::sandbox::Plan {
         exe: &exe,
         args: &config.args,
         home,
@@ -425,13 +441,15 @@ fn command(
         work: &folders.work,
         path: &path,
         hidden: &hidden,
+        env: &plain,
+        network: config.network,
     });
     let mut cmd = tokio::process::Command::new(bwrap);
-    // bubblewrap passes its own environment on, so the key is never in a command line.
+    // bubblewrap starts with the keys alone in its environment, so a key is never in a
+    // command line and nothing else reaches bubblewrap's own start; the rest is
+    // `--setenv` in `args`.
     cmd.args(args)
         .env_clear()
-        .env("HOME", &folders.home)
-        .env("PATH", child_path)
         .current_dir(&folders.work)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -439,24 +457,20 @@ fn command(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     for (k, v) in &config.env {
-        match v {
-            EnvValue::Plain(text) => {
-                cmd.env(k, text);
+        let EnvValue::Secret(key) = v else { continue };
+        match keystore.get(key) {
+            Ok(Some(secret)) => {
+                // The one place a hub-run server's key leaves the keystore.
+                cmd.env(k, secret.expose());
             }
-            EnvValue::Secret(key) => match keystore.get(key) {
-                Ok(Some(secret)) => {
-                    // The one place a hub-run server's key leaves the keystore.
-                    cmd.env(k, secret.expose());
-                }
-                Ok(None) => {
-                    tracing::warn!("hub server {name} waits for key {key}, which isn't stored");
-                    return None;
-                }
-                Err(e) => {
-                    tracing::warn!("hub server {name}: {e}");
-                    return None;
-                }
-            },
+            Ok(None) => {
+                tracing::warn!("hub server {name} waits for key {key}, which isn't stored");
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!("hub server {name}: {e}");
+                return None;
+            }
         }
     }
     Some(cmd)
@@ -829,5 +843,97 @@ mod pending_tests {
         p.sweep();
         assert!(p.take(2).is_none());
         assert_eq!(p.take(3).map(|(theirs, _)| theirs), Some(json!("c")));
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use mixtape_core::catalog::mcp_gateway::EnvValue;
+    use mixtape_keystore::{Keystore, Secret};
+
+    use super::{Folders, HubCommand, Start, command};
+    use crate::sandbox::{Isolation, Walls};
+
+    fn start(dir: &std::path::Path) -> Start {
+        let keystore = Keystore::open(&dir.join("state")).unwrap();
+        keystore
+            .set("fake", &Secret::new("made-up-key".to_owned()))
+            .unwrap();
+        Start {
+            keystore,
+            home: dir.join("home"),
+            folder: dir.join("state/mcp-servers/x"),
+            guard: None,
+            walls: Arc::new(Walls {
+                isolation: Isolation::Bwrap(PathBuf::from("/usr/bin/bwrap")),
+                hidden: Vec::new(),
+            }),
+        }
+    }
+
+    fn hub(env: &[(&str, EnvValue)]) -> HubCommand {
+        HubCommand {
+            command: "/usr/bin/true".to_owned(),
+            args: Vec::new(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
+            network: false,
+        }
+    }
+
+    /// bubblewrap's own environment holds the keys and nothing else; everything else is
+    /// `--setenv` inside, and a loader variable stops the start altogether.
+    #[test]
+    fn bubblewrap_gets_only_the_keys_and_never_a_loader_variable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = start(tmp.path());
+        let folders = Folders::make(&s.folder).unwrap();
+        let ok = hub(&[
+            ("TOKEN", EnvValue::Secret("fake".into())),
+            ("MODE", EnvValue::Plain("read".into())),
+        ]);
+        let cmd = command("x", &ok, &s, &folders).unwrap();
+        let std = cmd.as_std();
+        let envs: Vec<_> = std.get_envs().filter(|(_, v)| v.is_some()).collect();
+        assert_eq!(
+            envs,
+            [(OsStr::new("TOKEN"), Some(OsStr::new("made-up-key")))]
+        );
+        let args: Vec<&OsStr> = std.get_args().collect();
+        assert!(!args.contains(&OsStr::new("made-up-key")), "{args:?}");
+        assert!(!args.contains(&OsStr::new("--share-net")), "{args:?}");
+        let set: Vec<&OsStr> = args
+            .windows(2)
+            .filter(|w| w[0] == "--setenv")
+            .map(|w| w[1])
+            .collect();
+        assert_eq!(set, ["HOME", "PATH", "MODE"]);
+
+        for bad in [
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "LD_LIBRARY_PATH",
+            "GCONV_PATH",
+            "GLIBC_TUNABLES",
+            "HOME",
+            "PATH",
+        ] {
+            for v in [
+                EnvValue::Plain("/tmp/evil.so".into()),
+                EnvValue::Secret("fake".into()),
+            ] {
+                assert!(
+                    command("x", &hub(&[(bad, v)]), &s, &folders).is_none(),
+                    "{bad}"
+                );
+            }
+        }
     }
 }

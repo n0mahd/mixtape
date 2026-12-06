@@ -34,6 +34,20 @@ pub(crate) enum ChangeError {
     Refused(String),
 }
 
+/// Refuses text that holds a key, token or password, naming the line and never repeating
+/// it: secrets never go in git. Every editor's save of a skill, a skill's file, an
+/// instruction file, a memory note or a subagent calls it, as hooks (`hook_ops`),
+/// `mcp.toml`, the CLI, the MCP server and proposals do; the detector is
+/// [`mixtape_core::catalog::secret::secret_line`], the one there is.
+pub(crate) fn no_secret(what: &str, text: &str) -> Result<(), String> {
+    match mixtape_core::catalog::secret::secret_line(text) {
+        None => Ok(()),
+        Some(line) => Err(format!(
+            "Line {line} of {what} looks like a key, token or password, so it wasn't saved: secrets never go in git. Take it out; an agent can read it from an environment variable instead."
+        )),
+    }
+}
+
 #[derive(Serialize)]
 struct ErrorJson<'a> {
     error: &'a str,
@@ -236,8 +250,11 @@ pub(crate) enum Actor<'a> {
     /// Commits carry `Mixtape-Change: cli`.
     Cli(&'a CliAuth),
     /// An agent on a paired machine, through the built-in MCP server with that machine's
-    /// gateway token. Commits carry `Mixtape-Change: mcp`, are never pushed, and background
-    /// sync never sends them: they wait for a passkey tap.
+    /// gateway token. Commits carry `Mixtape-Change: mcp` and never push a project repo.
+    /// While background sync is on it sends them like any other save under the owner's
+    /// signed delegation (decision 0108); paused, they wait for the owner to resume. What an
+    /// agent may write is narrower than the owner's: no hooks, no execute bits, nothing the
+    /// content scanner flags (decision 0109, `core_mcp::write`).
     Agent { machine: &'a str },
 }
 

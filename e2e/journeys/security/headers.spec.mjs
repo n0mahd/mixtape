@@ -34,6 +34,8 @@ function expectHeaders(res, p) {
   expect(h["x-frame-options"], p).toBe("DENY");
   expect(h["referrer-policy"], p).toBe("same-origin");
   expect(h["cross-origin-opener-policy"], p).toBe("same-origin");
+  expect(h["cross-origin-resource-policy"], p).toBe("same-origin");
+  expect(h["strict-transport-security"], p).toBe("max-age=31536000");
   expect(h["permissions-policy"], p).toBe("camera=(), microphone=(), geolocation=(), interest-cohort=()");
   // Built-in files set their own caching (see the static files test below).
   if (p === "/sw.js") expect(h["cache-control"], p).toBe("no-cache");

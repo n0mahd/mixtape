@@ -42,7 +42,7 @@ test("setup: a paired laptop and a CLI token, made the owner's way", async ({ ow
   await owner.goto("/settings#cli-tokens");
   await owner.getByPlaceholder("Name this workstation").fill("workstation");
   await owner.getByRole("button", { name: "Create token" }).click();
-  t.cli = /mixtaped auth \S+ ([0-9a-f]{64})/.exec(await owner.locator("#cli-tokens pre.ink-block").innerText())[1];
+  t.cli = /^([0-9a-f]{64})$/.exec((await owner.locator("#cli-tokens pre[data-token]").innerText()).trim())[1];
   // Controls: each token works where it belongs.
   // Background sync sent Update 1 at enrolment, so the laptop is handed it.
   expect((await call(world, routes.client[0], `Bearer ${t.client}`)).status).toBe(200);

@@ -392,7 +392,9 @@ impl DelegationStore {
     /// Finishes a ceremony started with [`start_ceremony`](Self::start_ceremony) for
     /// `session`: checks the owner's passkey assertion over the challenge with
     /// [`mixtape_verify::verify_delegation_at`] (the exact hub origin and relying party,
-    /// user present and verified, one of `keys`, the revocation epoch), then persists the
+    /// user present and verified, one of `passkeys`' keys, the revocation epoch), records
+    /// the key's signature counter, refusing one that went backwards as a cloned
+    /// authenticator would ([`mixtape_signer::Signer::record_assertion_use`]), then persists the
     /// delegation (`0600`), clears any pause, and makes it the live one. A ceremony is used
     /// once, whether or not it checks out. Answers [`Activated::StillPaused`] when it
     /// checked out but the owner paused sync meanwhile and this isn't `resume`.
@@ -407,11 +409,12 @@ impl DelegationStore {
         session: &str,
         credential: Signature,
         origin: &str,
-        keys: &[mixtape_core::release::OwnerKey],
+        passkeys: &mixtape_signer::Signer,
         now: u64,
         resume: bool,
     ) -> Result<Activated, Finish> {
         let pending = self.take_ceremony(id, session).ok_or(Finish::Expired)?;
+        let keys = passkeys.owner_keys();
         let signed = SignedDelegation {
             bytes: pending.delegation_bytes,
             signature: credential,
@@ -424,11 +427,22 @@ impl DelegationStore {
             .lock()
             .map_err(|_| Finish::Failed("delegation lock poisoned".to_owned()))?;
         if let Err(e) =
-            mixtape_verify::verify_delegation_at(&signed, origin, keys, now, guard.revoked_before)
+            mixtape_verify::verify_delegation_at(&signed, origin, &keys, now, guard.revoked_before)
         {
             tracing::warn!("delegation signature refused: {e:?}");
             return Err(Finish::Refused);
         }
+        let used = sign_count(&signed.signature)
+            .ok_or(Finish::Refused)
+            .and_then(|n| {
+                passkeys
+                    .record_assertion_use(&signed.signature.credential_id, n)
+                    .map_err(|e| {
+                        tracing::warn!("delegation signature refused: {e}");
+                        Finish::Refused
+                    })
+            });
+        used?;
         // A sign-in started before the owner paused sync elsewhere doesn't undo the pause.
         if !resume && guard.paused {
             return Ok(Activated::StillPaused);
@@ -872,6 +886,17 @@ struct FinishResponse {
     released: Option<u64>,
 }
 
+/// The signature counter in an assertion's authenticator data: the four big-endian bytes
+/// after the relying party's hash (32 bytes) and the flags (1).
+pub(crate) fn sign_count(signature: &Signature) -> Option<u32> {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(signature.authenticator_data.trim_end_matches('='))
+        .ok()?;
+    let bytes: [u8; 4] = data.get(33..37)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
 /// `POST /delegation/finish`: verifies the passkey assertion with
 /// [`mixtape_verify::verify_delegation_at`], clears any pause, persists the active
 /// delegation (`0600`), sends whatever is waiting
@@ -885,13 +910,12 @@ pub(crate) async fn finish(
     }: Owner<Json<FinishRequest>>,
 ) -> Result<Response, AppError> {
     let now = crate::clients::now();
-    let keys = w.signer.owner_keys();
     let expires_at = match w.delegation.finish_ceremony(
         &req.pending,
         &session,
         req.credential,
         w.origin(),
-        &keys,
+        &w.signer,
         now,
         true,
     ) {
@@ -1045,6 +1069,65 @@ mod tests {
             call(&hub.app, hub.post("/delegation/finish", &finish_body, true)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         serde_json::from_str(&body).unwrap()
+    }
+
+    /// The `/delegation/finish` body for a fresh ceremony, signed with signature counter
+    /// `count` (as `assertion` signs, but with the counter chosen).
+    async fn finish_with_counter(hub: &SendHub, count: u32) -> (StatusCode, String) {
+        use p256::ecdsa::signature::Signer as _;
+        let (status, body) = call(&hub.app, hub.post("/delegation/start", "{}", true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: Value = serde_json::from_str(&body).unwrap();
+        let pending = start["pending"].as_str().unwrap();
+        let challenge =
+            crate::distribute::decode_b64(start["challenge"].as_str().unwrap()).unwrap();
+        // Take the shape (credential id, client data) from the usual assertion, then sign
+        // authenticator data carrying `count`.
+        let usual: Value = serde_json::from_str(&assertion(&challenge, pending)).unwrap();
+        let client = crate::distribute::decode_b64(
+            usual["credential"]["client_data_json"].as_str().unwrap(),
+        )
+        .unwrap();
+        let mut auth_data = sha2::Sha256::digest(b"hub.test").to_vec();
+        auth_data.push(0x05);
+        auth_data.extend_from_slice(&count.to_be_bytes());
+        let mut message = auth_data.clone();
+        message.extend_from_slice(&sha2::Sha256::digest(&client));
+        let sig: p256::ecdsa::Signature = crate::distribute::tests::owner_key().sign(&message);
+        let mut body = usual;
+        body["credential"]["authenticator_data"] = json!(mixtape_signer::b64url(&auth_data));
+        body["credential"]["signature"] = json!(mixtape_signer::b64url(&sig.to_der().to_bytes()));
+        call(
+            &hub.app,
+            hub.post("/delegation/finish", &body.to_string(), true),
+        )
+        .await
+    }
+
+    /// A passkey whose signature counter goes backwards (or stands still) above zero is
+    /// what a cloned authenticator shows: background sync isn't turned on with it. A
+    /// counter of 0, as synced passkeys send, always passes.
+    #[tokio::test]
+    async fn a_regressed_signature_counter_is_refused_as_a_cloned_passkey() {
+        let hub = SendHub::new();
+        seed_owner_v1(&hub).await;
+        let (status, body) = finish_with_counter(&hub, 1_000_000).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        hub.writer().delegation.pause().unwrap();
+        for stale in [999_999, 1_000_000] {
+            let (status, body) = finish_with_counter(&hub, stale).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{stale}: {body}");
+            assert!(!hub.writer().delegation.is_active(crate::clients::now()));
+        }
+        let (status, body) = finish_with_counter(&hub, 0).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a synced passkey's 0 passes: {body}"
+        );
+        hub.writer().delegation.pause().unwrap();
+        let (status, body) = finish_with_counter(&hub, 1_000_001).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     /// The delegation the hub holds, as stored, and its signed bytes.
@@ -1584,20 +1667,11 @@ mod tests {
                     "content": "---\nname: mcp-note\ndescription: Agent note\n---\nHello.\n"
                 }),
             ),
-            (
-                "upsert_hook",
-                json!({
-                    "name": "mcp-hook",
-                    "event": "pre-tool-use",
-                    "script_filename": "check.sh",
-                    "script_content": "#!/bin/sh\nexit 0\n"
-                }),
-            ),
         ]
     }
 
-    /// An agent's writes through `/gateway/mixtape` (hooks with scripts included) sync on
-    /// their own under background sync, and its answer says so.
+    /// An agent's writes through `/gateway/mixtape` sync on their own under background
+    /// sync, and its answer says so. (It can write no hooks: decision 0109.)
     #[tokio::test]
     async fn core_mcp_writes_sync_in_the_background() {
         let hub = SendHub::new();

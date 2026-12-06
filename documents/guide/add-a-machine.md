@@ -55,8 +55,9 @@ mixtaped machines add you@laptop
 ```
 
 To give a computer a CLI token, create one in the hub under **Settings → CLI tokens** (or
-run `mixtape-hub token <name>` on the hub machine) and run the `mixtaped auth …` line it
-shows on that computer. **Other ways** on the Machines page shows the same command.
+run `mixtape-hub token <name>` on the hub machine), run the `mixtaped login …` line it
+shows on that computer and paste the token when it asks; it isn't echoed, so it stays out
+of your shell history. **Other ways** on the Machines page shows the same command.
 
 The hub itself never runs SSH: it holds no SSH access to your machines.
 

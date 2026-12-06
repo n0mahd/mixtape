@@ -1,0 +1,118 @@
+# Security
+
+What Mixtape protects, how, and where its protection stops. Mixtape is self-hosted: you
+run the hub, so some of its safety is yours to provide (see "What you provide"). Decisions
+0108 (background sync) and 0109 (this hardening) in `documents/decisions.md` say why.
+
+## Your keys and tokens
+
+- **MCP keys live only in the hub's keystore.** Each key is its own [age](https://age-encryption.org)
+  file, encrypted to the hub's own X25519 identity (`keystore/identity.txt`, mode 0600, in
+  a 0700 folder). In the hub's memory a key is a `Secret<T>`: it can't be printed, logged,
+  serialised or copied by accident, and its memory is zeroed when it is dropped. Only five
+  files may read a key's value (validating and encrypting it, the upstream request header,
+  a hub-run server's environment, Bring in, and typing a backup passphrase twice); a test
+  (`crates/mixtape-gateway/tests/expose_sites.rs`) fails when a sixth appears.
+- **Backups are encrypted.** `mixtape-hub keystore export <file>` writes one age file, to a
+  passphrase (scrypt) or to an age recipient you hold elsewhere. Restoring needs that.
+- **No key goes in git.** One detector (`mixtape_core::catalog::secret`) checks every value
+  and every file Mixtape is asked to commit: `mcp.toml`, hooks and their scripts, skills
+  and their files, instruction files, memory notes and subagents, whether they come from
+  the hub's pages, the `mixtaped` CLI, the built-in MCP server or a machine's proposal. A
+  line that looks like a key is refused, named by its line number, never repeated. It knows
+  the shapes of the common providers' keys (GitHub, GitLab, Slack, AWS, Google, OpenAI,
+  Anthropic, Stripe, Hugging Face, npm, Tailscale, SendGrid, Groq, xAI, Replicate, PyPI,
+  DigitalOcean, Linear, Notion, Supabase, Shopify and age identities) as well as
+  key-named assignments, bearer headers, passwords in URLs and private key blocks.
+  It errs toward "secret"; a false alarm costs a rename.
+- **Machines hold no keys.** A paired machine has only revocable tokens of its own: its
+  client token and its gateway token (`atg_…`), each revocable on the Machines page. Its
+  agents reach MCP servers through the hub's gateway, which adds the key on the hub.
+- **CLI tokens stay out of your shell history.** `mixtaped login <hub>` asks for the token
+  without echoing it (or reads it from stdin). `mixtaped auth <hub> <token>` still works
+  but is deprecated: the token lands in history and the process list.
+
+## Signing in and what your passkey signs
+
+- **Passkeys only.** Signing in, adding or removing a passkey and making a CLI token
+  each need a passkey tap with the user present and verified (WebAuthn UP and UV). Sessions last 12 hours; their ids are stored hashed.
+- **What machines trust is signed.** A machine applies an update only if your passkey
+  signed it, or background sync's key signed it under a delegation your passkey signed
+  (decision 0108). That key can carry content and config, but never a new list of your
+  passkeys or a new `mixtaped` build: those always wait for your own tap. **Pause sync**
+  in Settings ends the delegation at once, and machines refuse updates it signed after.
+- **A cloned passkey is refused.** A passkey's signature counter must go up between taps
+  (or stay 0, as synced passkeys send); one that goes backwards is what a cloned
+  authenticator shows, and the hub won't turn background sync on with it.
+
+## The hub on the network
+
+- **Only you reach it.** The hub listens on a Unix socket readable by its own user, behind
+  `tailscale serve`. It believes the `Tailscale-User-Login` header only on a connection
+  the kernel says comes from tailscaled (`SO_PEERCRED`), and only for your login.
+- **TLS** to outside services uses `aws-lc-rs` with post-quantum key exchange
+  (`X25519MLKEM768`).
+- **The pages are locked down**: a strict Content Security Policy (no inline script or
+  style), `Strict-Transport-Security`, `Cross-Origin-Resource-Policy` and
+  `Cross-Origin-Opener-Policy: same-origin`, no framing, `no-store` caching for pages,
+  and a CSRF token on every change. Compression never puts a secret beside text another
+  site could make the page reflect (BREACH): the CSRF token is masked afresh in every
+  answer, only same-origin requests get compressed answers, and secrets' pages are never
+  compressed.
+- **Memory stays bounded**: waiting passkey ceremonies and taps are capped, and a new CLI
+  token waits in memory at most five minutes to be shown.
+- **No `unsafe` Rust** anywhere in the workspace (`unsafe_code = "forbid"`).
+
+## MCP servers the hub runs
+
+- **Walled off.** A `kind = "hub"` server runs in a bubblewrap sandbox: its own user, PID
+  and IPC namespaces, no capabilities, `bwrap` started from a cleared environment (`HOME`,
+  `PATH` and plain env vars passed via `--setenv`, loader overrides such as `LD_PRELOAD`
+  refused, and only its own `{secret:…}` values inherited so they stay off the command
+  line), and no sight of the hub's home, state, keystore, config or repos. Set
+  `network = false` in `mcp.toml` to cut off network access completely (`--share-net`
+  dropped) for local-only servers. Without a working bubblewrap no hub server runs.
+- **Remote servers** reached by hostname must resolve only to public internet addresses:
+  the gateway's `Outward` resolver refuses loopback, RFC1918/ULA, link-local/metadata and
+  Tailscale CGNAT targets (blocking SSRF and DNS rebinding; explicit IPs written directly
+  in `mcp.toml` are not DNS-resolved, and `http://` is permitted only for literal
+  `127.0.0.1` / `[::1]`). Redirects are disabled so headers are never forwarded elsewhere.
+- **Tool allowlists**: a server can be limited to the tools you list, and the gateway
+  logs which machine called which tool and whether it was allowed, never the arguments.
+
+## What an agent can change
+
+Agents on your machines can use the built-in `mixtape` MCP server (`/gateway/mixtape`) with
+their machine's gateway token. With background sync on, what they write reaches every
+machine without you looking, so the server holds them to less than you:
+
+- **No hooks.** A hook is a script every machine runs, so the MCP server has no
+  `upsert_hook`; only you add hooks, on the Hooks page or with `mixtaped hooks`.
+- **No executable files.** Files an agent writes into a skill are never executable, even
+  where the file it replaces was.
+- **Nothing the scanner flags.** Skills, instruction files and memory notes an agent writes
+  are refused when the content scanner flags them: instructions that override yours or
+  hide things from you, sending keys or SSH files out, download-and-run, hidden
+  characters or script markup. Skills it adds from GitHub must be strictly clean.
+- **What remains.** An agent can still change the text your agents read: a carefully
+  worded instruction the scanner doesn't recognise, or a skill whose plain-text script a
+  later agent runs because the skill says to. Every change is a git commit with
+  `Mixtape-Change: mcp` and the machine's name, listed in Settings → Updates and undoable.
+  If that trade-off is wrong for you, pause background sync: agent writes then wait for
+  your tap.
+
+## What you provide
+
+- **The hub machine.** Whoever controls the hub's user controls Mixtape: they can read
+  `keystore/identity.txt` (every MCP key) and `delegation.json` (background sync's key,
+  which signs updates your machines accept). Run the hub as its own OS user, on a machine
+  with full-disk encryption, and keep its state folder (0700) off shared disks and
+  unencrypted backups.
+- **Servers you let run.** A hub-run server with network access has its own key in its
+  environment and can send it anywhere; the sandbox stops it reading anything else. Give
+  each server its own key with the least access its provider allows.
+- **CLI tokens on machines you trust.** A CLI token can change everything a page can
+  (hooks included) except passkeys and turning sync back on. An agent with a shell on a
+  machine where `mixtaped login` saved a token can use it. Keep tokens only on your own
+  workstations and revoke ones you no longer use in Settings → CLI tokens.
+- **Your passkeys.** Enrol at least two, and remove a lost one in Settings at once.

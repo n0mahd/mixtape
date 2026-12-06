@@ -239,6 +239,10 @@ fn fetch_and_check(
             source.commit.as_str()
         )
     })?;
+    // The same check a hub pack passes before it is used: within the limits, plain files
+    // and links that stay inside, no paths that clash on a case-insensitive disk.
+    repo.validate_tree(source.tree.as_str(), TreeLimits::DEFAULT)
+        .map_err(|e| format!("{name} from its remote isn't safe to check out: {e}"))?;
     Ok((repo, commit, None))
 }
 

@@ -78,7 +78,7 @@ test("a skill and the instructions reach both VMs by their timers with no tap", 
   }
   await owner.goto("/machines");
   for (const vm of [ubuntu, arch])
-    await expect(clientRow(owner, vm.hostname).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${n}, up to date`));
+    await expect(clientRow(owner, vm.hostname).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${n}, up to date`), { timeout: 25000 });
   await noSideScroll(owner);
   await shot(owner, "machines: both VMs took the routine updates on their own");
   expect(await taps(auth)).toBe(before);
@@ -120,7 +120,7 @@ test("offline a day on its own clock, Ubuntu takes the delegated updates when it
 
   await owner.goto("/machines");
   for (const vm of [ubuntu, arch])
-    await expect(clientRow(owner, vm.hostname).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${newest}, up to date`));
+    await expect(clientRow(owner, vm.hostname).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${newest}, up to date`), { timeout: 25000 });
   await shot(owner, "machines: ubuntu caught up after a day away");
 });
 

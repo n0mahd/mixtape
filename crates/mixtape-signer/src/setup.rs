@@ -6,8 +6,7 @@
 //! access when every passkey is lost.
 
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -73,11 +72,7 @@ fn lock(state_dir: &Path, file: &str) -> Result<Locked, SignerError> {
     let guard = IN_PROCESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(state_dir)
-        .map_err(err)?;
+    crate::private_dir(state_dir).map_err(err)?;
     let f = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -105,19 +100,9 @@ fn load(state_dir: &Path, file: &str) -> CodeFile {
 }
 
 fn store(state_dir: &Path, file: &str, links: &CodeFile) -> Result<(), SignerError> {
-    let err = |e: std::io::Error| SignerError::Store(e.to_string());
     let bytes = serde_json::to_vec_pretty(links).map_err(|e| SignerError::Store(e.to_string()))?;
-    let tmp = state_dir.join(format!("{file}.tmp"));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(err)?;
-    f.write_all(&bytes).map_err(err)?;
-    f.sync_all().map_err(err)?;
-    fs::rename(&tmp, path(state_dir, file)).map_err(err)
+    crate::write_private(&path(state_dir, file), &bytes)
+        .map_err(|e| SignerError::Store(e.to_string()))
 }
 
 /// Issues a token valid for `ttl`. Older expired links are dropped.

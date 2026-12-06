@@ -18,6 +18,7 @@
 //! command = "/usr/local/bin/github-mcp-server"
 //! args = ["stdio"]
 //! env = { GITHUB_TOKEN = "{secret:github}", READ_ONLY = "1" }
+//! network = false                # no network at all (on when absent: servers call APIs)
 //! ```
 //!
 //! Every other value goes through the same secret detector as a local server's: a literal
@@ -70,6 +71,8 @@ pub struct GatewayDef {
     pub machines: Option<Vec<String>>,
     pub harnesses: Option<HarnessFilter>,
     pub description: Option<String>,
+    /// A hub server's network: on unless `false`.
+    pub network: Option<bool>,
 }
 
 /// How the key is added to an upstream request.
@@ -96,6 +99,8 @@ pub enum GatewayKind {
         command: String,
         args: Vec<String>,
         env: BTreeMap<String, EnvValue>,
+        /// Whether its sandbox shares the hub's network.
+        network: bool,
     },
     /// An HTTP server the hub forwards to.
     Remote {
@@ -140,7 +145,8 @@ fn is_header_name(h: &str) -> bool {
         && !h.to_ascii_lowercase().starts_with("mcp-param-")
 }
 
-/// `https://…`, or `http://` to the hub itself only.
+/// `https://…`, or `http://` to the hub itself only, written as a loopback address
+/// (`127.0.0.1`, `[::1]`), never a name that DNS could point elsewhere.
 fn checked_url(url: &str) -> Result<String, McpError> {
     let bad = |m: &str| Err(McpError::Invalid(m.to_owned()));
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -156,29 +162,86 @@ fn checked_url(url: &str) -> Result<String, McpError> {
     if url.contains("{secret:") || looks_secret(url) {
         return Err(McpError::Secret("its url".to_owned()));
     }
-    if url.contains(char::is_whitespace) {
-        return bad("`url` can't hold spaces");
+    if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+        return bad("`url` can't hold spaces, control characters or `\\`");
     }
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(h, _)| h)
-        .to_ascii_lowercase();
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']').unwrap_or(0);
+        let after = &authority[end + 1..];
+        if end == 0
+            || authority[1..end].parse::<std::net::Ipv6Addr>().is_err()
+            || !(after.is_empty() || after.starts_with(':'))
+        {
+            return bad("`url`'s IPv6 host must be a whole address in `[…]`");
+        }
+        (&authority[..=end], after.strip_prefix(':'))
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty()
+        || !(host.starts_with('[')
+            || host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    {
+        return bad("`url`'s host must be a name or an IP address");
+    }
+    if port.is_some_and(|p| {
+        !p.bytes().all(|b| b.is_ascii_digit()) || !matches!(p.parse::<u16>(), Ok(1..))
+    }) {
+        return bad("`url`'s port must be a number from 1 to 65535");
+    }
     match scheme.to_ascii_lowercase().as_str() {
         "https" => Ok(url.to_owned()),
-        "http" if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") => {
-            Ok(url.to_owned())
-        }
-        _ => bad("`url` must be https (http only to the hub's own machine)"),
+        "http" if matches!(host, "127.0.0.1" | "[::1]") => Ok(url.to_owned()),
+        _ => bad("`url` must be https (http only to the hub's own machine, as 127.0.0.1 or [::1])"),
     }
 }
 
-fn is_env_name(k: &str) -> bool {
+/// A plain env name: letters, digits and `_`, not starting with a digit, and not one that
+/// takes over how the command starts ([`loader_env`]).
+#[must_use]
+pub fn is_env_name(k: &str) -> bool {
     let mut chars = k.chars();
     k.len() <= 128
         && chars
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !loader_env(k)
+}
+
+/// Env names read before a command runs a line of its own, or that redirect what it loads:
+/// the dynamic linker's (`LD_*`), glibc's (`MALLOC_*` and these), a shell's start-up
+/// files, and `HOME` and `PATH`, which the hub sets itself.
+const LOADER_ENV: &[&str] = &[
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "RES_OPTIONS",
+    "LOCPATH",
+    "NLSPATH",
+    "GETCONF_DIR",
+    "RESOLV_HOST_CONF",
+    "NIS_PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "HOME",
+    "PATH",
+];
+
+/// Whether env name `k` is one a hub-run command may never be given ([`LOADER_ENV`]),
+/// in any case.
+#[must_use]
+pub fn loader_env(k: &str) -> bool {
+    let up = k.to_ascii_uppercase();
+    up.starts_with("LD_") || up.starts_with("MALLOC_") || LOADER_ENV.contains(&up.as_str())
 }
 
 /// Names as a set, each one a plain word (tool names, machine names).
@@ -271,6 +334,7 @@ impl GatewayServer {
                     command,
                     args: def.args,
                     env,
+                    network: def.network.unwrap_or(true),
                 }
             }
         };
@@ -331,6 +395,7 @@ fn remote(def: &GatewayDef) -> Result<GatewayKind, McpError> {
         ("command", def.command.is_some()),
         ("args", !def.args.is_empty()),
         ("env", !def.env.is_empty()),
+        ("network", def.network.is_some()),
     ] {
         if set {
             return Err(McpError::Invalid(format!(
@@ -384,13 +449,18 @@ fn hub(command: &str, args: &[String], env: &BTreeMap<String, String>) -> Result
             "`command` must be a name on the hub's PATH or a full path (/… or ~/…)".to_owned(),
         ));
     }
+    if env.keys().any(|k| key_like_name(k)) {
+        return Err(McpError::Secret("an env name".to_owned()));
+    }
+    if let Some(k) = env.keys().find(|k| loader_env(k)) {
+        return Err(McpError::Invalid(format!(
+            "env {k} can't be set: it changes how the command starts (HOME and PATH are the hub's)"
+        )));
+    }
     if env.keys().any(|k| !is_env_name(k)) {
         return Err(McpError::Invalid(
             "an env name must be letters, digits and _, not starting with a digit".to_owned(),
         ));
-    }
-    if env.keys().any(|k| key_like_name(k)) {
-        return Err(McpError::Secret("an env name".to_owned()));
     }
     if command.contains("{secret:") || looks_secret(command) {
         return Err(McpError::Secret("its command".to_owned()));
@@ -460,6 +530,7 @@ mod tests {
             machines: None,
             harnesses: None,
             description: None,
+            network: None,
         }
     }
 
@@ -547,9 +618,92 @@ mod tests {
         assert_eq!(secret_ref("{secret:ok}"), Some("ok"));
         assert_eq!(secret_ref("{secret:Bad}"), None);
 
+        for bad in [
+            "http://localhost:9000/mcp",
+            "http://127.0.0.2/mcp",
+            "https://example.com\\@evil.com/",
+            "https://exa\u{7}mple.com/",
+            "https://[::1/mcp",
+            "https://[nope]/mcp",
+            "https://[::1]x/mcp",
+            "https://::1/mcp",
+            "https://example.com:0/",
+            "https://example.com:65536/",
+            "https://example.com:+80/",
+            "https://example.com:/",
+            "https://exa_mple.com/",
+        ] {
+            assert!(url(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            "http://[::1]:9000/mcp",
+            "https://[2001:db8::1]:8443/mcp",
+            "https://example.com:443/mcp?x=1",
+        ] {
+            assert!(url(ok).is_ok(), "{ok}");
+        }
+        let mut net = def(McpKind::Remote);
+        net.url = Some("https://example.com/".into());
+        net.network = Some(false);
+        assert!(
+            GatewayServer::new("x", net).is_err(),
+            "network is a hub server's"
+        );
+
         let mut reserved = def(McpKind::Remote);
         reserved.url = Some("https://example.com/mcp".into());
         let err = GatewayServer::new(BUILTIN_SERVER, reserved).unwrap_err();
         assert!(err.to_string().contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn env_that_takes_over_how_a_command_starts_is_refused() {
+        let hub = |k: &str| {
+            let mut d = def(McpKind::Hub);
+            d.command = Some("srv".into());
+            d.env.insert(k.into(), "/tmp/x.so".into());
+            GatewayServer::new("x", d)
+        };
+        for bad in [
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "LD_LIBRARY_PATH",
+            "ld_preload",
+            "MALLOC_CHECK_",
+            "GCONV_PATH",
+            "GLIBC_TUNABLES",
+            "BASH_ENV",
+            "HOME",
+            "PATH",
+            "Path",
+        ] {
+            assert!(!is_env_name(bad) && loader_env(bad), "{bad}");
+            let e = hub(bad).unwrap_err().to_string();
+            assert!(e.contains("changes how the command starts"), "{bad}: {e}");
+        }
+        for ok in [
+            "GITHUB_TOKEN",
+            "FOO",
+            "API_KEY",
+            "RUST_LOG",
+            "HOMEBREW_X",
+            "LDAP_URL",
+        ] {
+            assert!(is_env_name(ok) && !loader_env(ok), "{ok}");
+        }
+        assert!(hub("RUST_LOG").is_ok());
+    }
+
+    #[test]
+    fn a_hub_server_has_the_network_unless_it_says_no() {
+        let mut d = def(McpKind::Hub);
+        d.command = Some("srv".into());
+        let net = |d: GatewayDef| match GatewayServer::new("x", d).unwrap().kind {
+            GatewayKind::Hub { network, .. } => network,
+            GatewayKind::Remote { .. } => unreachable!(),
+        };
+        assert!(net(d.clone()));
+        d.network = Some(false);
+        assert!(!net(d));
     }
 }

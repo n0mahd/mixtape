@@ -173,7 +173,7 @@ fn create_token(home: &Path, config: &Config, name: &str) {
     let tokens = mixtape_web::tokens::CliTokens::open(&state_dir(home, config));
     let (record, raw) = tokens.create(name).unwrap_or_else(|e| fail(e));
     println!(
-        "Created CLI token \"{}\" (shown once; revoke anytime in Settings → CLI tokens).\n\nRun on that machine:\n\n  mixtaped auth {origin} {raw}",
+        "Created CLI token \"{}\" (shown once; revoke anytime in Settings → CLI tokens).\n\nRun on that machine, and paste the token when it asks (it stays out of shell history):\n\n  mixtaped login {origin}\n\nToken:\n\n  {raw}",
         record.name
     );
 }
@@ -227,7 +227,7 @@ fn subcommand(home: &Path, args: &[String]) -> bool {
         }
         // The hub runs no SSH (decision "Remove SSH from the hub"); say where the command went.
         Some("add-machine") => fail(
-            "the hub no longer installs over SSH. From your own computer run `mixtaped machines add you@host` (after `mixtaped auth`), or `mixtape-hub pair-code` for the command to run on the machine",
+            "the hub no longer installs over SSH. From your own computer run `mixtaped machines add you@host` (after `mixtaped login`), or `mixtape-hub pair-code` for the command to run on the machine",
         ),
         Some("-h" | "--help" | "help") => println!("{USAGE}\n{}", keystore_cmd::USAGE),
         Some(other) => fail(format!(
