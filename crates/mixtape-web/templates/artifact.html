@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block scripts %}<script src="{{ crate::assets::url("artifacts.js")|safe }}" defer></script>
+{% endblock %}
+{% block content %}
+{% if !flash.is_empty() %}<p class="marginalia flash" role="status">{{ flash }}</p>{% endif %}
+{% if !description.is_empty() %}<p class="row-desc">{{ description }}</p>{% endif %}
+<div class="art-bar">
+  <span class="row-flag">{{ vis }}</span>
+  <a class="button-plain button-sm" href="{{ open_href }}" target="_blank" rel="noopener noreferrer">Open</a>
+  <button class="button-plain button-sm" type="button" data-copy-href="{{ open_href }}" hidden>Copy link</button>
+  <a class="button-plain button-sm" href="{{ export_href }}" download>Export .zip</a>
+  {% if page.signed_in %}<form method="post" action="/artifacts/{{ slug }}/delete" class="art-inline" data-art-confirm="Move {{ title }} to Recently deleted?"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button class="button-plain button-sm" type="submit">Delete</button></form>{% endif %}
+</div>
+<nav class="art-tabs" aria-label="Artifact">{% for t in tabs %}<a href="{{ t.href }}"{% if t.active %} class="active" aria-current="page"{% endif %}>{{ t.label }}</a>{% endfor %}</nav>
+<div class="sections">
+{% if tab == "preview" %}
+  <section class="section" id="preview">
+    <div class="art-frame-tools">
+      <form method="get" action="/artifacts/{{ slug }}" class="art-inline">
+        <input type="hidden" name="tab" value="preview">
+        <label class="sr" for="art-version">Version</label>
+        <select id="art-version" class="select" name="v" data-autosubmit>
+          {% for v in versions %}<option value="{{ v.n }}"{% if v.selected %} selected{% endif %}>v{{ v.n }}{% if v.live %} · live{% endif %}{% if v.preview %} · preview{% endif %}</option>{% endfor %}
+        </select>
+        <noscript><button type="submit" class="button-plain button-sm">Show</button></noscript>
+      </form>
+      <div class="segmented" role="group" aria-label="Preview width" data-art-widths hidden>
+        <button type="button" data-art-width="phone" aria-pressed="false">Phone</button>
+        <button type="button" data-art-width="tablet" aria-pressed="false">Tablet</button>
+        <button type="button" data-art-width="desktop" aria-pressed="true">Desktop</button>
+      </div>
+    </div>
+    <div class="art-frame" data-art-frame data-width="desktop">
+      <iframe src="{{ frame_src }}" title="Preview of {{ title }}, version {{ shown }}" sandbox="allow-scripts allow-forms allow-downloads" referrerpolicy="same-origin" loading="lazy"></iframe>
+    </div>
+  </section>
+{% else if tab == "versions" %}
+  <section class="section" id="versions">
+    <div class="section-head"><h2>Versions</h2><span class="count">{{ versions.len() }}</span></div>
+    <ul class="rows">
+      {% for v in versions %}
+      <li><div class="row static">
+        <span class="row-main"><span class="row-name"><a href="{{ v.href }}">v{{ v.n }}</a>{% if v.live %} <span class="row-flag">Live</span>{% endif %}{% if v.preview %} <span class="row-flag">Preview</span>{% endif %}</span><span class="row-desc">{% if !v.message.is_empty() %}{{ v.message }} · {% endif %}by {{ v.by }} · {{ v.at }} · {{ v.files }} file{% if v.files != 1 %}s{% endif %}, {{ v.size }}</span></span>
+        {% if page.signed_in && !v.live %}<form method="post" action="/artifacts/{{ slug }}/promote"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="version" value="{{ v.n }}"><button class="button-plain button-sm" type="submit">{% if v.n < shown %}Roll back{% else %}Promote{% endif %}</button></form>{% endif %}
+      </div></li>
+      {% endfor %}
+    </ul>
+    {% if more_versions > 0 %}<p class="row-desc">{{ more_versions }} older version{% if more_versions != 1 %}s{% endif %} not shown.</p>{% endif %}
+  </section>
+{% else if tab == "files" %}
+  <section class="section" id="files">
+    <div class="section-head"><h2>Files in v{{ shown }}</h2><span class="count">{{ files.len() }}</span></div>
+    <ul class="rows art-files">
+      {% for f in files %}
+      <li><div class="row static">
+        <span class="row-main"><span class="row-name mono wrap"><a href="{{ f.href }}" target="_blank" rel="noopener noreferrer">{{ f.path }}</a></span><span class="row-desc mono">{{ f.mime }} · {{ f.size }}</span></span>
+      </div></li>
+      {% endfor %}
+    </ul>
+  </section>
+{% else if tab == "comments" %}
+  <section class="section" id="comments">
+    <div class="section-head"><h2>Comments</h2><span class="count">{{ comments.len() }}</span></div>
+    {% if comments.is_empty() %}<p class="empty">No comments yet.</p>{% else %}
+    <ul class="rows">
+      {% for c in comments %}
+      <li><div class="row static{% if c.resolved %} art-resolved{% endif %}">
+        <span class="row-main"><span class="row-desc mono">v{{ c.version }}{% if !c.path.is_empty() %} · {{ c.path }}{% endif %} · {{ c.by }} · {{ c.at }}{% if c.resolved %} · resolved{% endif %}</span><span class="row-name wrap art-comment">{{ c.body }}</span></span>
+        {% if page.signed_in %}<form method="post" action="/artifacts/{{ slug }}/comments/{{ c.id }}/resolve"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="resolved" value="{% if c.resolved %}0{% else %}1{% endif %}"><button class="button-plain button-sm" type="submit">{% if c.resolved %}Reopen{% else %}Resolve{% endif %}</button></form>{% endif %}
+      </div></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% if page.signed_in %}
+    <form method="post" action="/artifacts/{{ slug }}/comments" class="art-sheet">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <div class="art-row">
+        <label class="field"><span class="row-name">Version</span><select class="select" name="version">{% for v in versions %}<option value="{{ v.n }}"{% if v.selected %} selected{% endif %}>v{{ v.n }}</option>{% endfor %}</select></label>
+        <label class="field grow"><span class="row-name">File (optional)</span><input class="search mono" name="path" maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="index.html"></label>
+      </div>
+      <label class="field"><span class="row-name">Comment</span><textarea name="body" rows="3" maxlength="4000" required></textarea></label>
+      <div class="art-actions"><button class="button-plain" type="submit">Add comment</button></div>
+    </form>
+    {% endif %}
+  </section>
+{% else %}
+  <section class="section" id="sharing">
+    <div class="section-head"><h2>Who can see it</h2><span class="count">{{ vis }}</span></div>
+    {% if page.signed_in %}
+    <form method="post" action="/artifacts/{{ slug }}/visibility" class="setting-row">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <span class="row-main"><span class="row-name">Visibility<span class="info-wrap"><button type="button" class="info-btn" aria-label="About visibility" aria-expanded="false" aria-controls="info-vis">i</button><span class="info-pop" role="tooltip" id="info-vis">{% if listener %}Private: only you, here in the hub. Public: anyone, at the domains attached below. Share links work either way.{% else %}Public and share links need the public listener. Set artifact_bind (and artifact_public_url for share links) in hub.toml and restart the hub.{% endif %}</span></span></span></span>
+      <div class="segmented" role="group" aria-label="Visibility">
+        <button type="submit" name="visibility" value="private" aria-pressed="{{ !public }}">Private</button>
+        <button type="submit" name="visibility" value="public" aria-pressed="{{ public }}"{% if !listener %} disabled{% endif %}>Public</button>
+      </div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% endif %}
+    {% if !public_urls.is_empty() %}
+    <ul class="list-plain mono">{% for u in public_urls %}<li><a href="{{ u }}" target="_blank" rel="noopener noreferrer">{{ u }}</a></li>{% endfor %}</ul>
+    {% else if public %}
+    <p class="row-desc">Public, but no active domain serves it yet. <a class="link-cap" href="/artifacts/domains">Set up a domain</a></p>
+    {% endif %}
+  </section>
+  <section class="section" id="links">
+    <div class="section-head"><h2>Share links</h2><span class="count">{{ shares.len() }}</span></div>
+    {% if let Some(url) = new_link %}
+    <p class="marginalia" role="status">Your new link, shown this once. Copy it now: the hub keeps only a fingerprint of it.</p>
+    <div class="code-row">
+      <pre class="ink-block wrap" data-token>{{ url }}</pre>
+      <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ url }}">Copy</button>
+    </div>
+    {% endif %}
+    {% if !shares.is_empty() %}
+    <ul class="rows">
+      {% for l in shares %}
+      <li><div class="row static">
+        <span class="row-main"><span class="row-name">{{ l.label }}</span><span class="row-desc">{{ l.state }} · {{ l.version }} · {{ l.expires }}{% if l.password %} · password{% endif %}</span></span>
+        {% if page.signed_in && l.live %}<form method="post" action="/artifacts/{{ slug }}/shares/{{ l.id }}/revoke"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button class="button-plain button-sm" type="submit">Revoke</button></form>{% endif %}
+      </div></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% if page.signed_in %}
+    {% if shares_ready %}
+    <form method="post" action="/artifacts/{{ slug }}/shares" class="art-sheet">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <div class="art-row">
+        <label class="field grow"><span class="row-name">Label</span><input class="search" name="label" maxlength="100" autocomplete="off" placeholder="For the design review"></label>
+        <label class="field"><span class="row-name">Shows</span><select class="select" name="version"><option value="live">The live version</option>{% for v in versions %}<option value="{{ v.n }}">Only v{{ v.n }}</option>{% endfor %}</select></label>
+        <label class="field"><span class="row-name">Expires</span><select class="select" name="expires"><option value="never">Never</option><option value="1">In a day</option><option value="7" selected>In a week</option><option value="30">In 30 days</option></select></label>
+      </div>
+      <label class="field"><span class="row-name">Password (optional)</span><input class="search" type="password" name="password" maxlength="200" autocomplete="new-password"></label>
+      <div class="art-actions"><button class="button-plain" type="submit">Create link</button></div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% else %}
+    <p class="row-desc">Share links need the public listener and a share address. <span class="info-wrap"><button type="button" class="info-btn" aria-label="About share links" aria-expanded="false" aria-controls="info-share">i</button><span class="info-pop" role="tooltip" id="info-share">Set artifact_bind and artifact_public_url in hub.toml, point a proxy (Caddy, cloudflared, Nginx or Tailscale Funnel) at the listener, and restart the hub.</span></span></p>
+    {% endif %}
+    {% endif %}
+  </section>
+  <section class="section" id="domains">
+    <div class="section-head"><h2>Domains</h2><span class="count">{{ attached.len() }}</span></div>
+    {% if attached.is_empty() %}<p class="empty">No domain serves this artifact.</p>{% else %}
+    <ul class="rows">{% for d in attached %}<li><div class="row static"><span class="row-main"><span class="row-name mono">{{ d.name }}</span><span class="row-desc">{{ d.status }}</span></span></div></li>{% endfor %}</ul>
+    {% endif %}
+    {% if listener %}<p><a class="link-cap" href="/artifacts/domains">Manage domains</a></p>{% endif %}
+  </section>
+{% endif %}
+</div>
+{% endblock %}

@@ -3,6 +3,7 @@
 //! Pure types, ports and use cases. This crate performs no I/O and depends on no async
 //! runtime or web framework; `tests/dependency_allowlist.rs` enforces that.
 
+pub mod artifacts;
 pub mod catalog;
 pub mod cookies;
 pub mod distribution;

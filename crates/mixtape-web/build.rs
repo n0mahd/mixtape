@@ -15,6 +15,7 @@ const TEXT: &[&str] = &[
     "optimistic.css",
     "mixtape.js",
     "passkey.js",
+    "artifacts.js",
     "optimistic.js",
     "sw.js",
     "mark.svg",

@@ -1514,3 +1514,32 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
   .button-ink:active, .button-plain:active, .tool:active, .tool.on, .mini:active, .edit-button:active, .icon-button:active,
   .nav a:active, .nav a.active, .foot-link:active, .foot-link.active, .foot-button:active, .live-pill:active { transform: none; }
 }
+
+/* ---------------------------------------------------------------- artifacts */
+.art-drop { border: 1.5px dashed var(--muted); border-radius: 8px; padding: 20px 16px; text-align: center; cursor: default; }
+.art-drop.over, .art-drop:focus-visible { border-color: var(--accent); background: var(--accent-soft); outline: none; }
+.art-drop-title { margin: 0 0 4px; font-weight: 600; }
+.art-pick { cursor: pointer; }
+.art-sheet { display: grid; gap: 10px; margin-top: 12px; }
+.art-sheet .field { display: grid; gap: 4px; }
+.art-sheet textarea { width: 100%; font: inherit; }
+.art-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+.art-row .grow { flex: 1 1 14rem; }
+.art-actions { display: flex; gap: 8px; }
+.art-filters, .art-tabs { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 4px 0 12px; }
+.art-filters a, .art-tabs a { color: var(--muted); text-decoration: none; padding: 4px 0; border-bottom: 2px solid transparent; }
+.art-filters a.active, .art-tabs a.active { color: var(--ink); border-bottom-color: var(--accent); }
+.art-head-link { margin-left: auto; }
+.art-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 12px; }
+.art-inline { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
+.art-frame-tools { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.art-frame { margin: 0 auto; max-width: 100%; transition: width .2s ease; }
+.art-frame[data-width="phone"] { width: 390px; }
+.art-frame[data-width="tablet"] { width: 820px; }
+.art-frame[data-width="desktop"] { width: 100%; }
+.art-frame iframe { display: block; width: 100%; height: 70vh; min-height: 360px; border: 1px solid var(--muted); border-radius: 6px; background: #fff; }
+.art-resolved { opacity: .6; }
+.art-comment { white-space: pre-wrap; font-weight: 400; }
+.art-steps h3 { font-size: 1rem; margin: 14px 0 6px; }
+.art-snippet { margin: 6px 0; }
+.art-snippet pre { white-space: pre; overflow-x: auto; }

@@ -1,0 +1,1648 @@
+//! The owner's Artifacts pages in the hub: the list with its drop zone (`/artifacts`), one
+//! artifact (`/artifacts/{slug}`: preview, versions, files, comments, sharing), custom
+//! domains (`/artifacts/domains`), the upload endpoints the page script uses, the
+//! preview under `/a/…`, the Settings switch, and the nav item and Home tile. Every route
+//! answers 404 while Artifacts is off; every change needs the owner's session and CSRF
+//! token ([`Owner`]).
+
+use std::sync::Arc;
+
+use askama::Template;
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post, put};
+use mixtape_core::artifacts::port::{ArtifactStore, StoreError};
+use mixtape_core::artifacts::wire::{NewComment, PublishFinish, PublishStart};
+use mixtape_core::artifacts::{
+    Artifact, BlobId, Domain, DomainName, DomainStatus, DomainTarget, Publisher, ShareLink,
+    SiteRef, SiteSlug, Target, VersionNo, Visibility, limits,
+};
+use serde::{Deserialize, Serialize};
+
+use super::gate::{self, FramesSelf, Surface};
+use super::serve::{self, Site};
+use super::{active, blocking, domains, now, settings, share};
+use crate::change::{self, Actor, Owner, csrf_field};
+use crate::compress::NoCompress;
+use crate::edit::{day, when};
+use crate::views::{NavItem, Page, Tile};
+use crate::{AppError, AppState, icons};
+
+/// A file's upload: its size limit and a little for the request around it.
+const BLOB_BODY: usize = 26 << 20;
+/// A `.zip` upload: a whole version's limit and a little more.
+const ZIP_BODY: usize = 101 << 20;
+/// Versions the Versions tab lists, newest first.
+const VERSIONS_SHOWN: u32 = 50;
+
+/// The Artifacts routes. All but the Settings switch answer 404 while Artifacts is off,
+/// before any extractor reads a body or a session.
+pub(crate) fn routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .route("/artifacts", get(list))
+        .route("/artifacts/domains", get(domains_page).post(domain_add))
+        .route("/artifacts/domains/check", post(domain_check))
+        .route("/artifacts/domains/attach", post(domain_attach))
+        .route("/artifacts/domains/remove", post(domain_remove))
+        .route("/artifacts/upload/start", post(upload_start))
+        .route(
+            "/artifacts/upload/blob/{sha}",
+            put(upload_blob).layer(DefaultBodyLimit::max(BLOB_BODY)),
+        )
+        .route("/artifacts/upload/finish", post(upload_finish))
+        .route(
+            "/artifacts/upload/zip",
+            post(upload_zip).layer(DefaultBodyLimit::max(ZIP_BODY)),
+        )
+        .route("/artifacts/{slug}", get(detail))
+        .route("/artifacts/{slug}/promote", post(promote))
+        .route("/artifacts/{slug}/visibility", post(visibility))
+        .route("/artifacts/{slug}/shares", post(share_create))
+        .route("/artifacts/{slug}/shares/{id}/revoke", post(share_revoke))
+        .route("/artifacts/{slug}/comments", post(comment_add))
+        .route(
+            "/artifacts/{slug}/comments/{id}/resolve",
+            post(comment_resolve),
+        )
+        .route("/artifacts/{slug}/delete", post(delete))
+        .route("/artifacts/{slug}/restore", post(restore))
+        .route("/artifacts/{slug}/export.zip", get(export))
+        .route("/a/{site}", get(preview))
+        .route("/a/{site}/", get(preview))
+        .route("/a/{site}/{*path}", get(preview))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), only_on))
+        .route("/settings/artifacts", post(settings_save))
+}
+
+async fn only_on(
+    State(s): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if active(&s).is_none() {
+        return AppError::NotFound.into_response();
+    }
+    next.run(req).await
+}
+
+// ---------------------------------------------------------------- shared bits
+
+fn store(s: &AppState) -> Result<Arc<dyn ArtifactStore>, AppError> {
+    active(s).ok_or(AppError::NotFound)
+}
+
+fn slug_of(raw: &str) -> Result<SiteSlug, AppError> {
+    SiteSlug::new(raw).map_err(|_| AppError::NotFound)
+}
+
+/// "1.4 MB".
+pub(crate) fn bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1000 {
+        return format!("{n} B");
+    }
+    #[allow(clippy::cast_precision_loss)] // a size in words
+    let mut v = n as f64 / 1000.0;
+    let mut unit = 0;
+    while v >= 1000.0 && unit < UNITS.len() - 1 {
+        v /= 1000.0;
+        unit += 1;
+    }
+    if v < 10.0 {
+        format!("{v:.1} {}", UNITS[unit])
+    } else {
+        format!("{v:.0} {}", UNITS[unit])
+    }
+}
+
+fn vis_word(v: Visibility) -> &'static str {
+    match v {
+        Visibility::Private => "Private",
+        Visibility::Public => "Public",
+    }
+}
+
+fn see_other(to: &str) -> Response {
+    Redirect::to(to).into_response()
+}
+
+/// A change's answer: JSON `{ok}` for the page script, or back to `next`.
+fn done(headers: &HeaderMap, next: &str) -> Response {
+    if crate::edit::wants_json(headers) {
+        return Json(serde_json::json!({ "ok": true, "next": next })).into_response();
+    }
+    see_other(next)
+}
+
+#[derive(Serialize)]
+struct ErrorJson {
+    error: String,
+}
+
+/// A store refusal for the page script, with a status that says what kind.
+#[allow(clippy::needless_pass_by_value)] // the refusal is spent here
+fn json_error(e: StoreError) -> Response {
+    let status = match &e {
+        StoreError::NotFound => StatusCode::NOT_FOUND,
+        StoreError::Refused(_) => StatusCode::FORBIDDEN,
+        StoreError::Quota { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+        StoreError::Secret { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        StoreError::Conflict(_) => StatusCode::CONFLICT,
+        StoreError::Invalid(_) => StatusCode::BAD_REQUEST,
+        StoreError::Io(m) => {
+            tracing::error!("artifact store: {m}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorJson {
+                    error: "Something went wrong. Nothing was published.".into(),
+                }),
+            )
+                .into_response();
+        }
+    };
+    (
+        status,
+        Json(ErrorJson {
+            error: e.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+fn form_error(headers: &HeaderMap, e: StoreError) -> Response {
+    change::form_error(headers, AppError::from(e))
+}
+
+/// The page around an Artifacts view, with the nav item lit.
+async fn frame(
+    s: &AppState,
+    headers: &HeaderMap,
+    title: impl Into<String>,
+) -> Result<Page, AppError> {
+    let f = s.frame().await?;
+    Ok(s.page_frame(headers, "/artifacts", title, &f))
+}
+
+/// Adds Artifacts to the nav, after Machines, while it is on. It wears no stripe: it
+/// isn't one of the five things Mixtape carries to machines.
+pub(crate) fn decorate_nav(page: &mut Page, s: &AppState, section: &str) {
+    if !settings::enabled(s) {
+        return;
+    }
+    page.nav.push(NavItem {
+        stripe: "",
+        icon: icons::section("Artifacts"),
+        label: "Artifacts",
+        href: "/artifacts".to_owned(),
+        active: section == "/artifacts",
+        sep: false,
+    });
+}
+
+/// Home's Artifacts tile, unstriped, while Artifacts is on.
+pub(crate) async fn home_tile(s: &AppState) -> Option<Tile> {
+    let st = active(s)?;
+    let all = blocking(move || st.list(false)).await.ok()?;
+    let public = all
+        .iter()
+        .filter(|a| a.visibility == Visibility::Public)
+        .count();
+    Some(Tile {
+        stripe: "",
+        label: "Artifacts",
+        count: all.len(),
+        detail: format!("{public} public"),
+        href: "/artifacts",
+    })
+}
+
+/// The public URLs an artifact answers on, from the domains that serve it.
+fn public_urls(a: &Artifact, all: &[Domain]) -> Vec<String> {
+    if a.visibility != Visibility::Public {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for d in all.iter().filter(|d| d.status.serves()) {
+        match (&d.name, &d.target) {
+            (DomainName::Exact(n), DomainTarget::Artifact(s)) if *s == a.slug => {
+                out.push(format!("https://{n}/"));
+            }
+            (DomainName::Exact(n), DomainTarget::AllPublic) => {
+                out.push(format!("https://{n}/{}/", a.slug));
+            }
+            (DomainName::Wildcard(base), _) => out.push(format!("https://{}.{base}/", a.slug)),
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the list
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ListQuery {
+    #[serde(default)]
+    filter: String,
+    #[serde(default)]
+    flash: String,
+}
+
+struct Row {
+    title: String,
+    href: String,
+    slug: String,
+    vis: &'static str,
+    shares: usize,
+    live: String,
+    updated: String,
+}
+
+struct DeletedRow {
+    slug: String,
+    title: String,
+    deleted: String,
+}
+
+struct FilterLink {
+    label: &'static str,
+    href: &'static str,
+    active: bool,
+}
+
+#[derive(Template)]
+#[template(path = "artifacts.html")]
+struct ListPage {
+    page: Page,
+    rows: Vec<Row>,
+    filters: Vec<FilterLink>,
+    deleted: Vec<DeletedRow>,
+    usage: String,
+    quota: String,
+    listener: bool,
+    flash: &'static str,
+    empty_line: &'static str,
+}
+
+fn list_flash(key: &str) -> &'static str {
+    match key {
+        "deleted" => "Moved to Recently deleted. Restore it within 30 days.",
+        "restored" => "Restored.",
+        _ => "",
+    }
+}
+
+async fn list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let st2 = Arc::clone(&st);
+    let (all, counts) = blocking(move || {
+        let all = st2.list(true)?;
+        let t = now();
+        let mut counts = Vec::with_capacity(all.len());
+        for a in &all {
+            let n = if a.deleted_at.is_some() {
+                0
+            } else {
+                st2.shares(&a.slug)?.iter().filter(|l| l.live(t)).count()
+            };
+            counts.push(n);
+        }
+        Ok((all, counts))
+    })
+    .await?;
+    let filter = match q.filter.as_str() {
+        "private" | "public" | "shared" => q.filter.as_str(),
+        _ => "all",
+    };
+    let mut rows = Vec::new();
+    let mut deleted = Vec::new();
+    for (a, shares) in all.iter().zip(counts) {
+        if let Some(at) = a.deleted_at {
+            deleted.push(DeletedRow {
+                slug: a.slug.to_string(),
+                title: a.title.clone(),
+                deleted: day(at),
+            });
+            continue;
+        }
+        let keep = match filter {
+            "private" => a.visibility == Visibility::Private,
+            "public" => a.visibility == Visibility::Public,
+            "shared" => shares > 0,
+            _ => true,
+        };
+        if !keep {
+            continue;
+        }
+        let live = match (a.live, a.preview) {
+            (Some(l), Some(p)) => format!("v{l} live · v{p} in preview"),
+            (Some(l), None) => format!("v{l} live"),
+            (None, Some(p)) => format!("v{p} in preview"),
+            (None, None) => "no version yet".to_owned(),
+        };
+        rows.push(Row {
+            title: a.title.clone(),
+            href: format!("/artifacts/{}", a.slug),
+            slug: a.slug.to_string(),
+            vis: vis_word(a.visibility),
+            shares,
+            live,
+            updated: day(a.updated_at),
+        });
+    }
+    let filters = [
+        ("All", "all", "/artifacts"),
+        ("Private", "private", "/artifacts?filter=private"),
+        ("Public", "public", "/artifacts?filter=public"),
+        ("Shared", "shared", "/artifacts?filter=shared"),
+    ]
+    .into_iter()
+    .map(|(label, key, href)| FilterLink {
+        label,
+        href,
+        active: key == filter,
+    })
+    .collect();
+    let mut page = frame(&s, &headers, "Artifacts").await?;
+    let live_total = all.iter().filter(|a| a.deleted_at.is_none()).count();
+    page.totals = format!("{live_total}");
+    let empty_line = if live_total == 0 {
+        "Nothing published yet. Drop a folder, an .html or .md file, or a .zip above."
+    } else {
+        "None match this filter."
+    };
+    let html = ListPage {
+        page,
+        rows,
+        filters,
+        deleted,
+        usage: bytes(st.usage_bytes()),
+        quota: bytes(st.quota_bytes()),
+        listener: s.artifact_rt.config.listener(),
+        flash: list_flash(&q.flash),
+        empty_line,
+    }
+    .render()?;
+    Ok(Html(html).into_response())
+}
+
+// ---------------------------------------------------------------- one artifact
+
+#[derive(Deserialize, Default)]
+pub(crate) struct DetailQuery {
+    #[serde(default)]
+    tab: String,
+    #[serde(default)]
+    v: Option<u32>,
+    #[serde(default)]
+    flash: String,
+}
+
+struct TabLink {
+    label: &'static str,
+    href: String,
+    active: bool,
+}
+
+struct VersionRow {
+    n: u32,
+    message: String,
+    by: String,
+    at: String,
+    size: String,
+    files: usize,
+    live: bool,
+    preview: bool,
+    selected: bool,
+    href: String,
+}
+
+struct FileRow {
+    path: String,
+    size: String,
+    mime: String,
+    href: String,
+}
+
+struct CommentRow {
+    id: String,
+    version: u32,
+    path: String,
+    body: String,
+    by: String,
+    at: String,
+    resolved: bool,
+}
+
+struct ShareRow {
+    id: String,
+    label: String,
+    version: String,
+    expires: String,
+    password: bool,
+    state: &'static str,
+    live: bool,
+}
+
+struct AttachedDomain {
+    name: String,
+    status: String,
+}
+
+#[derive(Template)]
+#[template(path = "artifact.html")]
+struct DetailPage {
+    page: Page,
+    slug: String,
+    title: String,
+    description: String,
+    vis: &'static str,
+    public: bool,
+    tab: &'static str,
+    tabs: Vec<TabLink>,
+    /// The version the preview and the files show.
+    shown: u32,
+    frame_src: String,
+    open_href: String,
+    export_href: String,
+    versions: Vec<VersionRow>,
+    more_versions: u32,
+    files: Vec<FileRow>,
+    comments: Vec<CommentRow>,
+    shares: Vec<ShareRow>,
+    /// A share link just made: its URL, shown this once.
+    new_link: Option<String>,
+    attached: Vec<AttachedDomain>,
+    public_urls: Vec<String>,
+    listener: bool,
+    shares_ready: bool,
+    flash: &'static str,
+}
+
+fn detail_flash(key: &str) -> &'static str {
+    match key {
+        "promoted" => "That version is live now.",
+        "public" => "Public now, on the domains that serve it.",
+        "private" => "Private now. Share links still work until you revoke them.",
+        "revoked" => "Link revoked. It stopped working at once.",
+        "comment" => "Comment added.",
+        "resolved" => "Comment resolved.",
+        "reopened" => "Comment reopened.",
+        "published" => "Published.",
+        _ => "",
+    }
+}
+
+fn tab_of(raw: &str) -> &'static str {
+    match raw {
+        "versions" => "versions",
+        "files" => "files",
+        "comments" => "comments",
+        "sharing" => "sharing",
+        _ => "preview",
+    }
+}
+
+async fn detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    Query(q): Query<DetailQuery>,
+) -> Result<Response, AppError> {
+    let slug = slug_of(&raw)?;
+    render_detail(
+        &s,
+        &headers,
+        slug,
+        tab_of(&q.tab),
+        q.v,
+        detail_flash(&q.flash),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)] // one page, tab by tab
+async fn render_detail(
+    s: &AppState,
+    headers: &HeaderMap,
+    slug: SiteSlug,
+    tab: &'static str,
+    asked: Option<u32>,
+    flash: &'static str,
+    new_link: Option<String>,
+) -> Result<Response, AppError> {
+    let st = store(s)?;
+    let rt = Arc::clone(&s.artifact_rt);
+    let st2 = Arc::clone(&st);
+    let slug2 = slug.clone();
+    let (a, manifests, comments, shares, all_domains) = blocking(move || {
+        let Some(a) = st2.get(&slug2)? else {
+            return Err(StoreError::NotFound);
+        };
+        let lowest = a.latest.saturating_sub(VERSIONS_SHOWN - 1).max(1);
+        let mut manifests = Vec::new();
+        for n in (lowest..=a.latest).rev() {
+            if let Some(v) = VersionNo::new(n)
+                && let Some(m) = rt.manifests.get(st2.as_ref(), &slug2, v)?
+            {
+                manifests.push(m);
+            }
+        }
+        Ok((
+            a,
+            manifests,
+            st2.comments(&slug2)?,
+            st2.shares(&slug2)?,
+            st2.domains()?,
+        ))
+    })
+    .await?;
+    let default_v = a.live.or(a.preview).map_or(a.latest, VersionNo::get);
+    let shown = asked
+        .filter(|n| manifests.iter().any(|m| m.version.get() == *n))
+        .unwrap_or(default_v);
+    let shown_ref = match (VersionNo::new(shown), asked) {
+        (Some(v), Some(_)) => SiteRef::Version(slug.clone(), v).to_string(),
+        _ => slug.to_string(),
+    };
+    let base = format!("/artifacts/{slug}");
+    let tabs = [
+        ("Preview", "preview"),
+        ("Versions", "versions"),
+        ("Files", "files"),
+        ("Comments", "comments"),
+        ("Sharing", "sharing"),
+    ]
+    .into_iter()
+    .map(|(label, id)| TabLink {
+        label,
+        href: match asked {
+            Some(v) => format!("{base}?tab={id}&v={v}"),
+            None => format!("{base}?tab={id}"),
+        },
+        active: id == tab,
+    })
+    .collect();
+    let versions: Vec<VersionRow> = manifests
+        .iter()
+        .map(|m| {
+            let n = m.version.get();
+            VersionRow {
+                n,
+                message: m.message.clone(),
+                by: m.by.words(),
+                at: when(m.at),
+                size: bytes(m.total_bytes),
+                files: m.files.len(),
+                live: a.live == Some(m.version),
+                preview: a.preview == Some(m.version),
+                selected: n == shown,
+                href: format!("{base}?tab=preview&v={n}"),
+            }
+        })
+        .collect();
+    let files = manifests
+        .iter()
+        .find(|m| m.version.get() == shown)
+        .map_or_default(|m| {
+            m.files
+                .values()
+                .map(|f| FileRow {
+                    path: f.path.as_str().to_owned(),
+                    size: bytes(f.size),
+                    mime: f.mime.clone(),
+                    href: format!(
+                        "/a/{}--v{shown}/{}?raw",
+                        slug,
+                        f.path
+                            .as_str()
+                            .split('/')
+                            .map(href_seg)
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    ),
+                })
+                .collect()
+        });
+    let mut comments: Vec<CommentRow> = comments
+        .into_iter()
+        .map(|c| CommentRow {
+            id: c.id,
+            version: c.version.get(),
+            path: c.path.map_or_default(|p| p.as_str().to_owned()),
+            body: c.body,
+            by: c.by.words(),
+            at: when(c.at),
+            resolved: c.resolved,
+        })
+        .collect();
+    comments.sort_by(|a, b| a.resolved.cmp(&b.resolved).then(b.at.cmp(&a.at)));
+    let t = now();
+    let shares = shares
+        .into_iter()
+        .rev()
+        .map(|l| ShareRow {
+            live: l.live(t),
+            state: if l.revoked {
+                "Revoked"
+            } else if l.live(t) {
+                "Working"
+            } else {
+                "Expired"
+            },
+            id: l.id,
+            label: if l.label.is_empty() {
+                "Untitled link".to_owned()
+            } else {
+                l.label
+            },
+            version: l
+                .version
+                .map_or_else(|| "live version".to_owned(), |v| format!("v{v}")),
+            expires: l.expires_at.map_or_else(
+                || "never expires".to_owned(),
+                |e| format!("until {}", when(e)),
+            ),
+            password: l.password.is_some(),
+        })
+        .collect();
+    let attached = all_domains
+        .iter()
+        .filter(|d| match &d.target {
+            DomainTarget::Artifact(x) => *x == slug,
+            DomainTarget::AllPublic => true,
+        })
+        .map(|d| AttachedDomain {
+            name: d.name.display(),
+            status: status_word(&d.status).to_owned(),
+        })
+        .collect();
+    let listener = s.artifact_rt.config.listener();
+    let mut page = frame(s, headers, a.title.clone()).await?;
+    page.back_href = Some("/artifacts".to_owned());
+    page.totals = slug.to_string();
+    let public_urls = public_urls(&a, &all_domains);
+    let more_versions = a.latest.saturating_sub(VERSIONS_SHOWN);
+    let secret_shown = new_link.is_some();
+    let html = DetailPage {
+        page,
+        slug: slug.to_string(),
+        title: a.title.clone(),
+        description: a.description.clone(),
+        vis: vis_word(a.visibility),
+        public: a.visibility == Visibility::Public,
+        tab,
+        tabs,
+        shown,
+        frame_src: format!("/a/{shown_ref}/"),
+        open_href: format!("/a/{shown_ref}/"),
+        export_href: format!("{base}/export.zip?v={shown}"),
+        versions,
+        more_versions,
+        files,
+        comments,
+        shares,
+        new_link,
+        attached,
+        public_urls,
+        listener,
+        shares_ready: listener && s.artifact_rt.config.public_origin().is_some(),
+        flash,
+    }
+    .render()?;
+    let mut res = Html(html).into_response();
+    // Only this page may frame the preview (`frame-src 'self'`).
+    res.extensions_mut().insert(FramesSelf);
+    if secret_shown {
+        res.extensions_mut().insert(NoCompress);
+    }
+    Ok(res)
+}
+
+/// A path segment written into a link.
+fn href_seg(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- changes to one artifact
+
+#[derive(Deserialize)]
+pub(crate) struct CsrfOnly {
+    #[serde(default)]
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PromoteForm {
+    #[serde(default)]
+    csrf: String,
+    version: u32,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VisibilityForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    visibility: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ShareForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    expires: String,
+    #[serde(default)]
+    password: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CommentForm {
+    #[serde(default)]
+    csrf: String,
+    version: u32,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    body: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ResolveForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    resolved: String,
+}
+
+csrf_field!(
+    CsrfOnly,
+    PromoteForm,
+    VisibilityForm,
+    ShareForm,
+    CommentForm,
+    ResolveForm
+);
+
+async fn promote(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    Owner { body: Form(f), .. }: Owner<Form<PromoteForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    let Some(v) = VersionNo::new(f.version) else {
+        return Err(AppError::Bad("Pick a version.".into()));
+    };
+    let s2 = slug.clone();
+    match blocking(move || st.promote(&Publisher::Owner, &s2, v)).await {
+        Ok(_) => Ok(done(
+            &headers,
+            &format!("/artifacts/{slug}?tab=versions&flash=promoted"),
+        )),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn visibility(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    Owner { body: Form(f), .. }: Owner<Form<VisibilityForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    let vis = match f.visibility.as_str() {
+        "public" => {
+            if !s.artifact_rt.config.listener() {
+                return Ok(change::form_error(
+                    &headers,
+                    AppError::Bad(
+                        "Public needs the public listener: set artifact_bind in hub.toml.".into(),
+                    ),
+                ));
+            }
+            Visibility::Public
+        }
+        "private" => Visibility::Private,
+        _ => return Err(AppError::Bad("Pick Private or Public.".into())),
+    };
+    let s2 = slug.clone();
+    match blocking(move || st.set_visibility(&Publisher::Owner, &s2, vis)).await {
+        Ok(_) => Ok(done(
+            &headers,
+            &format!(
+                "/artifacts/{slug}?tab=sharing&flash={}",
+                if vis == Visibility::Public {
+                    "public"
+                } else {
+                    "private"
+                }
+            ),
+        )),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn share_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    Owner { body: Form(f), .. }: Owner<Form<ShareForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    let Some(origin) = s
+        .artifact_rt
+        .config
+        .public_origin()
+        .filter(|_| s.artifact_rt.config.listener())
+    else {
+        return Ok(change::form_error(
+            &headers,
+            AppError::Bad(
+                "Share links need the public listener and a share address: set artifact_bind and artifact_public_url in hub.toml."
+                    .into(),
+            ),
+        ));
+    };
+    let version = match f.version.as_str() {
+        "" | "live" => None,
+        n => Some(
+            n.trim_start_matches('v')
+                .parse::<u32>()
+                .ok()
+                .and_then(VersionNo::new)
+                .ok_or_else(|| AppError::Bad("Pick a version.".into()))?,
+        ),
+    };
+    let t = now();
+    let expires_at = match f.expires.as_str() {
+        "" | "never" => None,
+        d => Some(
+            t + 86_400
+                * d.parse::<u64>()
+                    .ok()
+                    .filter(|d| (1..=365).contains(d))
+                    .ok_or_else(|| AppError::Bad("Pick when the link expires.".into()))?,
+        ),
+    };
+    let password = if f.password.is_empty() {
+        None
+    } else {
+        if f.password.chars().count() > 200 {
+            return Err(AppError::Bad("That password is too long.".into()));
+        }
+        let pw = f.password.clone();
+        let _permit = s
+            .artifact_rt
+            .unlock
+            .acquire()
+            .await
+            .map_err(|_| AppError::Internal)?;
+        Some(
+            tokio::task::spawn_blocking(move || share::hash_password(&pw))
+                .await
+                .map_err(|_| AppError::Internal)?
+                .map_err(|e| {
+                    tracing::error!("share link: {e}");
+                    AppError::Internal
+                })?,
+        )
+    };
+    let (token, token_hash) = share::new_token().map_err(|_| AppError::Internal)?;
+    let link = ShareLink {
+        id: share::new_id().map_err(|_| AppError::Internal)?,
+        token_hash,
+        version,
+        expires_at,
+        password,
+        pw_epoch: 0,
+        label: f.label.trim().to_owned(),
+        created_at: t,
+        revoked: false,
+    };
+    let s2 = slug.clone();
+    if let Err(e) = blocking(move || st.create_share(&Publisher::Owner, &s2, link)).await {
+        return Ok(form_error(&headers, e));
+    }
+    // The token is shown on this answer only: the store keeps its hash.
+    let url = format!("{origin}/s/{token}/");
+    render_detail(&s, &headers, slug, "sharing", None, "", Some(url)).await
+}
+
+async fn share_revoke(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((raw, id)): Path<(String, String)>,
+    Owner { .. }: Owner<Form<CsrfOnly>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    let s2 = slug.clone();
+    match blocking(move || st.revoke_share(&Publisher::Owner, &s2, &id)).await {
+        Ok(()) => Ok(done(
+            &headers,
+            &format!("/artifacts/{slug}?tab=sharing&flash=revoked"),
+        )),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn comment_add(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    Owner { body: Form(f), .. }: Owner<Form<CommentForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    let Some(version) = VersionNo::new(f.version) else {
+        return Err(AppError::Bad("Pick a version.".into()));
+    };
+    let path = f.path.trim().trim_start_matches('/');
+    let c = NewComment {
+        version,
+        path: (!path.is_empty()).then(|| path.to_owned()),
+        body: f.body,
+        reply_to: None,
+    };
+    let s2 = slug.clone();
+    match blocking(move || st.add_comment(&Publisher::Owner, &s2, c)).await {
+        Ok(_) => Ok(done(
+            &headers,
+            &format!("/artifacts/{slug}?tab=comments&flash=comment"),
+        )),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn comment_resolve(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((raw, id)): Path<(String, String)>,
+    Owner { body: Form(f), .. }: Owner<Form<ResolveForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    let resolved = f.resolved != "0";
+    let s2 = slug.clone();
+    match blocking(move || st.resolve_comment(&Publisher::Owner, &s2, &id, resolved)).await {
+        Ok(()) => Ok(done(
+            &headers,
+            &format!(
+                "/artifacts/{slug}?tab=comments&flash={}",
+                if resolved { "resolved" } else { "reopened" }
+            ),
+        )),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    Owner { .. }: Owner<Form<CsrfOnly>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    match blocking(move || st.delete(&Publisher::Owner, &slug)).await {
+        Ok(()) => Ok(done(&headers, "/artifacts?flash=deleted")),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn restore(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    Owner { .. }: Owner<Form<CsrfOnly>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    match blocking(move || st.restore(&Publisher::Owner, &slug)).await {
+        Ok(()) => Ok(done(&headers, "/artifacts?flash=restored")),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ExportQuery {
+    #[serde(default)]
+    v: Option<u32>,
+}
+
+async fn export(
+    State(s): State<AppState>,
+    Path(raw): Path<String>,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let slug = slug_of(&raw)?;
+    let rt = Arc::clone(&s.artifact_rt);
+    let st2 = Arc::clone(&st);
+    let s2 = slug.clone();
+    let m = blocking(move || {
+        let Some(a) = st2.get(&s2)? else {
+            return Err(StoreError::NotFound);
+        };
+        let v = match q.v {
+            Some(n) => VersionNo::new(n).ok_or(StoreError::NotFound)?,
+            None => a
+                .live
+                .or(a.preview)
+                .or_else(|| VersionNo::new(a.latest))
+                .ok_or(StoreError::NotFound)?,
+        };
+        rt.manifests
+            .get(st2.as_ref(), &s2, v)?
+            .ok_or(StoreError::NotFound)
+    })
+    .await?;
+    let name = format!("{slug}-v{}.zip", m.version);
+    let body =
+        serve::stream_writer(move |out| mixtape_fs::artifacts::zip::export(st.as_ref(), &m, out));
+    let mut res = (
+        [
+            (header::CONTENT_TYPE, "application/zip".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response();
+    res.extensions_mut().insert(NoCompress);
+    Ok(res)
+}
+
+// ---------------------------------------------------------------- uploads
+
+async fn upload_start(
+    State(s): State<AppState>,
+    Owner {
+        body: Json(req), ..
+    }: Owner<Json<PublishStart>>,
+) -> Response {
+    let Some(st) = active(&s) else {
+        return AppError::NotFound.into_response();
+    };
+    match blocking(move || st.start(&Publisher::Owner, req)).await {
+        Ok(started) => Json(started).into_response(),
+        Err(e) => json_error(e),
+    }
+}
+
+async fn upload_blob(
+    State(s): State<AppState>,
+    Path(sha): Path<String>,
+    Owner { body, .. }: Owner<Bytes>,
+) -> Response {
+    let Some(st) = active(&s) else {
+        return AppError::NotFound.into_response();
+    };
+    let Ok(expected) = BlobId::parse(&sha) else {
+        return json_error(StoreError::Invalid("That isn't a SHA-256.".into()));
+    };
+    match blocking(move || {
+        st.put_blob(
+            &Publisher::Owner,
+            Some(&expected),
+            limits::MAX_FILE_BYTES,
+            &mut &body[..],
+        )
+    })
+    .await
+    {
+        Ok(id) => Json(serde_json::json!({ "sha256": id.hex() })).into_response(),
+        Err(e) => json_error(e),
+    }
+}
+
+async fn upload_finish(
+    State(s): State<AppState>,
+    Owner {
+        body: Json(req), ..
+    }: Owner<Json<PublishFinish>>,
+) -> Response {
+    let Some(st) = active(&s) else {
+        return AppError::NotFound.into_response();
+    };
+    match blocking(move || st.finish(&Publisher::Owner, req)).await {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => json_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ZipQuery {
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    preview: Option<String>,
+}
+
+async fn upload_zip(
+    State(s): State<AppState>,
+    Query(q): Query<ZipQuery>,
+    Owner { body, .. }: Owner<Bytes>,
+) -> Response {
+    let Some(st) = active(&s) else {
+        return AppError::NotFound.into_response();
+    };
+    let slug = if q.slug.is_empty() {
+        SiteSlug::suggest(&q.title).map(|s| s.to_string())
+    } else {
+        Some(q.slug.clone())
+    };
+    let Some(slug) = slug else {
+        return json_error(StoreError::Invalid("Name the artifact first.".into()));
+    };
+    let title = (!q.title.trim().is_empty()).then(|| q.title.trim().to_owned());
+    let target = if q.preview.is_some() {
+        Target::Preview
+    } else {
+        Target::Live
+    };
+    let done = blocking(move || {
+        let imported = mixtape_fs::artifacts::zip::import(st.as_ref(), &Publisher::Owner, &body)
+            .map_err(|e| match e {
+                mixtape_fs::artifacts::zip::ZipError::Store(e) => e,
+                other => StoreError::Invalid(other.to_string()),
+            })?;
+        let started = st.start(
+            &Publisher::Owner,
+            PublishStart {
+                slug,
+                title,
+                description: None,
+                files: imported.files,
+                config: imported.config,
+                message: Some("Uploaded a .zip".into()),
+                target,
+            },
+        )?;
+        if !started.missing.is_empty() {
+            return Err(StoreError::Invalid(
+                "The zip's files didn't all reach the store.".into(),
+            ));
+        }
+        let mut published = st.finish(
+            &Publisher::Owner,
+            PublishFinish {
+                draft: started.draft,
+            },
+        )?;
+        let mut warnings = started.warnings;
+        warnings.append(&mut published.warnings);
+        published.warnings = warnings;
+        Ok(published)
+    })
+    .await;
+    match done {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => json_error(e),
+    }
+}
+
+// ---------------------------------------------------------------- the preview under /a/
+
+/// `/a/<slug>[--v<n>]/…`: the owner's preview, sandboxed in its own opaque origin by the
+/// headers [`gate`] sets; never anything the hub's own pages could be confused with.
+async fn preview(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Response {
+    let Some(st) = active(&s) else {
+        return AppError::NotFound.into_response();
+    };
+    if !gate::check(&headers) {
+        return serve::plain(
+            Surface::Hub,
+            StatusCode::FORBIDDEN,
+            "Open this from the hub's own pages.\n",
+        );
+    }
+    let rest = uri.path().strip_prefix("/a/").unwrap_or_default();
+    let (seg, tail) = rest
+        .split_once('/')
+        .map_or((rest, None), |(a, b)| (a, Some(b)));
+    let Ok(r) = SiteRef::parse(seg) else {
+        return serve::plain(Surface::Hub, StatusCode::NOT_FOUND, "Not found.\n");
+    };
+    let Some(tail) = tail else {
+        let to = match uri.query() {
+            Some(q) => format!("/a/{seg}/?{q}"),
+            None => format!("/a/{seg}/"),
+        };
+        let mut res = StatusCode::PERMANENT_REDIRECT.into_response();
+        if let Ok(v) = HeaderValue::from_str(&to) {
+            res.headers_mut().insert(header::LOCATION, v);
+        }
+        return res;
+    };
+    let rt = Arc::clone(&s.artifact_rt);
+    let st2 = Arc::clone(&st);
+    let r2 = r.clone();
+    let found = blocking(move || {
+        let Some(a) = st2.get(r2.slug())? else {
+            return Ok(None);
+        };
+        let v = match r2.version() {
+            Some(v) if v.get() <= a.latest => v,
+            Some(_) => return Ok(None),
+            None => match a.live.or(a.preview).or_else(|| VersionNo::new(a.latest)) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+        };
+        rt.manifests.get(st2.as_ref(), r2.slug(), v)
+    })
+    .await;
+    let Ok(Some(manifest)) = found else {
+        return serve::plain(Surface::Hub, StatusCode::NOT_FOUND, "Not found.\n");
+    };
+    let site = Site {
+        manifest,
+        prefix: format!("/a/{seg}"),
+        surface: Surface::Hub,
+        immutable: r.version().is_some(),
+    };
+    serve::respond(st, site, &format!("/{tail}"), uri.query(), &headers).await
+}
+
+// ---------------------------------------------------------------- domains
+
+struct DomainView {
+    name: String,
+    status: &'static str,
+    ok: bool,
+    problem: String,
+    checked: String,
+    target: String,
+    target_value: String,
+    wildcard: bool,
+    records: Vec<(&'static str, String, String)>,
+    snippets: Vec<domains::Snippet>,
+    open: bool,
+    /// What the name's address records say now (only for the domain just checked).
+    points: Vec<String>,
+}
+
+struct TargetChoice {
+    value: String,
+    label: String,
+}
+
+#[derive(Template)]
+#[template(path = "artifacts_domains.html")]
+struct DomainsPage {
+    page: Page,
+    listener: bool,
+    rows: Vec<DomainView>,
+    targets: Vec<TargetChoice>,
+    flash: String,
+}
+
+fn status_word(st: &DomainStatus) -> &'static str {
+    match st {
+        DomainStatus::PendingDns => "Waiting for DNS",
+        DomainStatus::Verified => "Verified, not reaching this hub yet",
+        DomainStatus::Active => "Active",
+        DomainStatus::Failing(_) => "Check failed",
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct DomainsQuery {
+    #[serde(default)]
+    d: String,
+    #[serde(default)]
+    flash: String,
+}
+
+async fn domains_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DomainsQuery>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let (all, arts) = blocking(move || Ok((st.domains()?, st.list(false)?))).await?;
+    let bind = s.artifact_rt.config.bind.clone().unwrap_or_default();
+    // Only the domain just checked is looked up: each lookup may wait seconds.
+    let points = match all.iter().find(|d| d.name.display() == q.d) {
+        Some(d) => domains::addresses(s.artifact_rt.config.dns_resolver, &d.name).await,
+        None => Vec::new(),
+    };
+    let rows = all
+        .iter()
+        .map(|d| {
+            let name = d.name.display();
+            DomainView {
+                status: status_word(&d.status),
+                ok: matches!(d.status, DomainStatus::Active),
+                problem: match &d.status {
+                    DomainStatus::Failing(m) => m.clone(),
+                    _ => String::new(),
+                },
+                checked: d.checked_at.map_or_default(when),
+                target: match &d.target {
+                    DomainTarget::AllPublic => "Every public artifact".to_owned(),
+                    DomainTarget::Artifact(a) => a.to_string(),
+                },
+                target_value: match &d.target {
+                    DomainTarget::AllPublic => "all".to_owned(),
+                    DomainTarget::Artifact(a) => a.to_string(),
+                },
+                wildcard: matches!(d.name, DomainName::Wildcard(_)),
+                records: domains::records(d),
+                snippets: domains::snippets(&d.name, &bind),
+                points: if q.d == name {
+                    points.clone()
+                } else {
+                    Vec::new()
+                },
+                open: q.d == name || !d.status.serves(),
+                name,
+            }
+        })
+        .collect();
+    let mut targets = vec![TargetChoice {
+        value: "all".into(),
+        label: "Every public artifact".into(),
+    }];
+    targets.extend(arts.iter().map(|a| TargetChoice {
+        value: a.slug.to_string(),
+        label: format!("{} ({})", a.title, a.slug),
+    }));
+    let mut page = frame(&s, &headers, "Domains").await?;
+    page.back_href = Some("/artifacts".to_owned());
+    let flash = match q.flash.as_str() {
+        "added" => "Added. Add the DNS records below, then check.".to_owned(),
+        "removed" => "Domain removed.".to_owned(),
+        "attached" => "Saved.".to_owned(),
+        "checked" => format!(
+            "Checked: {}.",
+            all.iter()
+                .find(|d| d.name.display() == q.d)
+                .map_or("done", |d| status_word(&d.status))
+        ),
+        _ => String::new(),
+    };
+    Ok(Html(
+        DomainsPage {
+            page,
+            listener: s.artifact_rt.config.listener(),
+            rows,
+            targets,
+            flash,
+        }
+        .render()?,
+    )
+    .into_response())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DomainForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    target: String,
+}
+
+csrf_field!(DomainForm);
+
+fn target_of(raw: &str) -> Result<DomainTarget, AppError> {
+    match raw {
+        "" | "all" => Ok(DomainTarget::AllPublic),
+        slug => Ok(DomainTarget::Artifact(
+            SiteSlug::new(slug).map_err(|e| AppError::Bad(e.0))?,
+        )),
+    }
+}
+
+fn needs_listener(s: &AppState, headers: &HeaderMap) -> Option<Response> {
+    (!s.artifact_rt.config.listener()).then(|| {
+        change::form_error(
+            headers,
+            AppError::Bad(
+                "Domains need the public listener: set artifact_bind in hub.toml.".into(),
+            ),
+        )
+    })
+}
+
+async fn domain_add(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner { body: Form(f), .. }: Owner<Form<DomainForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    if let Some(r) = needs_listener(&s, &headers) {
+        return Ok(r);
+    }
+    let name = DomainName::parse(f.name.trim()).map_err(|e| AppError::Bad(e.0))?;
+    let target = match name {
+        DomainName::Wildcard(_) => DomainTarget::AllPublic,
+        DomainName::Exact(_) => target_of(&f.target)?,
+    };
+    let shown = name.display();
+    let d = Domain {
+        name,
+        challenge: domains::new_challenge().map_err(|_| AppError::Internal)?,
+        status: DomainStatus::PendingDns,
+        target,
+        checked_at: None,
+    };
+    let exists = {
+        let st = Arc::clone(&st);
+        let shown = shown.clone();
+        blocking(move || Ok(st.domains()?.iter().any(|x| x.name.display() == shown))).await?
+    };
+    if exists {
+        return Ok(change::form_error(
+            &headers,
+            AppError::Bad(format!("{shown} is already here.")),
+        ));
+    }
+    match blocking(move || st.upsert_domain(&Publisher::Owner, d)).await {
+        Ok(()) => Ok(done(
+            &headers,
+            &format!("/artifacts/domains?d={shown}&flash=added"),
+        )),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn domain_check(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner { body: Form(f), .. }: Owner<Form<DomainForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    if let Some(r) = needs_listener(&s, &headers) {
+        return Ok(r);
+    }
+    let name = f.name.trim().to_owned();
+    let st2 = Arc::clone(&st);
+    let n2 = name.clone();
+    let Some(mut d) =
+        blocking(move || Ok(st2.domains()?.into_iter().find(|d| d.name.display() == n2))).await?
+    else {
+        return Err(AppError::NotFound);
+    };
+    d.status = domains::check(s.artifact_rt.config.dns_resolver, &d).await;
+    d.checked_at = Some(now());
+    match blocking(move || st.upsert_domain(&Publisher::Owner, d)).await {
+        Ok(()) => Ok(done(
+            &headers,
+            &format!("/artifacts/domains?d={name}&flash=checked"),
+        )),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn domain_attach(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner { body: Form(f), .. }: Owner<Form<DomainForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    if let Some(r) = needs_listener(&s, &headers) {
+        return Ok(r);
+    }
+    let target = target_of(&f.target)?;
+    let name = f.name.trim().to_owned();
+    let n2 = name.clone();
+    match blocking(move || st.attach_domain(&Publisher::Owner, &n2, target)).await {
+        Ok(()) => Ok(done(
+            &headers,
+            &format!("/artifacts/domains?d={name}&flash=attached"),
+        )),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+async fn domain_remove(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner { body: Form(f), .. }: Owner<Form<DomainForm>>,
+) -> Result<Response, AppError> {
+    let st = store(&s)?;
+    let name = f.name.trim().to_owned();
+    match blocking(move || st.remove_domain(&Publisher::Owner, &name)).await {
+        Ok(()) => Ok(done(&headers, "/artifacts/domains?flash=removed")),
+        Err(e) => Ok(form_error(&headers, e)),
+    }
+}
+
+// ---------------------------------------------------------------- Settings
+
+/// Settings' Artifacts section, on a hub with a store.
+pub(crate) struct SettingsView {
+    pub enabled: bool,
+    pub listener: bool,
+    pub bind: String,
+    pub share_url: String,
+    pub usage: String,
+    pub quota: String,
+    pub percent: u64,
+}
+
+pub(crate) fn settings_view(s: &AppState) -> Option<SettingsView> {
+    let st = s.artifacts.as_ref()?;
+    let c = &s.artifact_rt.config;
+    let (used, quota) = (st.usage_bytes(), st.quota_bytes());
+    Some(SettingsView {
+        enabled: settings::enabled(s),
+        listener: c.listener(),
+        bind: c.bind.clone().unwrap_or_default(),
+        share_url: c.public_origin().unwrap_or_default(),
+        usage: bytes(used),
+        quota: bytes(quota),
+        percent: (used.saturating_mul(100))
+            .checked_div(quota)
+            .unwrap_or(0)
+            .min(100),
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SwitchForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    mode: String,
+}
+
+csrf_field!(SwitchForm);
+
+async fn settings_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner { body: Form(f), .. }: Owner<Form<SwitchForm>>,
+) -> Result<Response, AppError> {
+    if s.artifacts.is_none() {
+        return Err(AppError::NotFound);
+    }
+    let on = match f.mode.as_str() {
+        "on" | "true" | "1" => true,
+        "off" | "false" | "0" => false,
+        _ => {
+            return Ok(change::form_error(
+                &headers,
+                AppError::Bad("Artifacts must be on or off.".into()),
+            ));
+        }
+    };
+    let res = settings::set_enabled(
+        &s,
+        Actor::Owner {
+            headers: &headers,
+            csrf: &f.csrf,
+        },
+        on,
+    )
+    .await;
+    Ok(match res {
+        Ok(outcome) => change::respond(&s, &headers, &outcome, "/settings#artifacts").await,
+        Err(e) => e.into_response(&headers),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_read_as_words() {
+        assert_eq!(bytes(12), "12 B");
+        assert_eq!(bytes(1_400), "1.4 KB");
+        assert_eq!(bytes(25_000_000), "25 MB");
+        assert_eq!(bytes(5_000_000_000), "5.0 GB");
+    }
+}

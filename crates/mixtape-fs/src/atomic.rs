@@ -101,6 +101,81 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic(path, bytes, Some(0o600))
 }
 
+/// A file [`persist_stream`] wrote: its SHA-256 and size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Persisted {
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
+/// Streams `reader` into a fresh temp file in `tmp_dir`, hashing it (SHA-256) as it goes
+/// and refusing more than `max` bytes (`ErrorKind::FileTooLarge`), then sets `mode`,
+/// syncs it and renames it to the path `dest` names for its hash. `dest` returning None
+/// means the file is already there: the temp file is dropped and the hash still returned.
+/// A failure removes the temp file.
+///
+/// # Errors
+/// Reading or writing fails, the stream is too long, or `dest` fails.
+pub fn persist_stream(
+    tmp_dir: &Path,
+    reader: &mut dyn io::Read,
+    max: u64,
+    mode: u32,
+    dest: impl FnOnce(&[u8; 32]) -> io::Result<Option<PathBuf>>,
+) -> io::Result<Persisted> {
+    use sha2::{Digest as _, Sha256};
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = tmp_dir.join(format!(".stream.mixtape-{}-{n}", std::process::id()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let mut hasher = Sha256::new();
+        let mut size: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let got = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            size += got as u64;
+            if size > max {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("more than {max} bytes"),
+                ));
+            }
+            hasher.update(&buf[..got]);
+            file.write_all(&buf[..got])?;
+        }
+        let sha256: [u8; 32] = hasher.finalize().into();
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        drop(file);
+        match dest(&sha256)? {
+            Some(path) => {
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                fs::rename(&tmp, &path)?;
+                sync_parent(&path);
+            }
+            None => {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        Ok(Persisted { sha256, size })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +195,27 @@ mod tests {
         ] {
             assert_eq!(temp_of(not), None, "{not}");
         }
+    }
+
+    #[test]
+    fn streams_hash_cap_and_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut data: &[u8] = b"hello";
+        let p = persist_stream(dir.path(), &mut data, 5, 0o444, |h| {
+            Ok(Some(dir.path().join(format!("{:02x}", h[0]))))
+        })
+        .unwrap();
+        assert_eq!(p.size, 5);
+        let dest = dir.path().join(format!("{:02x}", p.sha256[0]));
+        assert_eq!(fs::read(&dest).unwrap(), b"hello");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        let mut big: &[u8] = b"toolong";
+        let e = persist_stream(dir.path(), &mut big, 5, 0o444, |_| Ok(None)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
+        // Nothing but the one file is left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

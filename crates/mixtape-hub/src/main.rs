@@ -43,6 +43,82 @@ struct Config {
     /// Minutes after start during which the first passkey can be made from the browser by
     /// an allowed Tailscale login, while none exists. Default 30; 0 turns it off.
     first_run_minutes: Option<u64>,
+    /// Where the public artifact listener listens, such as `127.0.0.1:8787` (decision
+    /// 0111). It serves public artifacts and share links only, never the hub; put a proxy
+    /// in front of it. Unset: no public artifacts, share links or domains.
+    artifact_bind: Option<String>,
+    /// The share links' address, such as `https://share.example.org`.
+    artifact_public_url: Option<String>,
+    /// How much the artifact store may hold, in megabytes. Default 5120.
+    artifact_quota_mb: Option<u64>,
+    /// The DNS server domain checks ask, such as `9.9.9.9:53`. Default: the first
+    /// `nameserver` in `/etc/resolv.conf`.
+    artifact_dns_resolver: Option<String>,
+}
+
+/// The first `nameserver` in `/etc/resolv.conf`, on port 53.
+fn system_resolver() -> Option<std::net::SocketAddr> {
+    let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+    resolver_from(&text)
+}
+
+fn resolver_from(text: &str) -> Option<std::net::SocketAddr> {
+    text.lines().find_map(|l| {
+        let mut words = l.split_whitespace();
+        (words.next() == Some("nameserver"))
+            .then(|| words.next())
+            .flatten()
+            .and_then(|ip| ip.split('%').next()?.parse::<std::net::IpAddr>().ok())
+            .map(|ip| std::net::SocketAddr::new(ip, 53))
+    })
+}
+
+/// The artifact store under the state folder, when the hub can write, and how its public
+/// side is set up.
+fn artifacts(
+    home: &Path,
+    config: &Config,
+    can_write: bool,
+) -> Option<(
+    std::sync::Arc<mixtape_fs::artifacts::FsArtifactStore>,
+    mixtape_web::ArtifactConfig,
+)> {
+    if !can_write {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).unwrap_or_else(|e| fail(format!("no randomness: {e}")));
+    let quota = config
+        .artifact_quota_mb
+        .map_or(mixtape_core::artifacts::limits::DEFAULT_QUOTA_BYTES, |mb| {
+            mb.saturating_mul(1 << 20)
+        });
+    let store = mixtape_fs::artifacts::FsArtifactStore::open(
+        &state_dir(home, config).join("artifacts"),
+        quota,
+        key,
+    )
+    .map_err(|e| tracing::warn!("Artifacts is off: the store can't open: {e}"))
+    .ok()?;
+    let dns_resolver = match config.artifact_dns_resolver.as_deref() {
+        Some(r) => Some(
+            r.parse::<std::net::SocketAddr>()
+                .or_else(|_| {
+                    r.parse::<std::net::IpAddr>()
+                        .map(|ip| std::net::SocketAddr::new(ip, 53))
+                })
+                .unwrap_or_else(|_| fail(format!("artifact_dns_resolver {r:?} isn't an address"))),
+        ),
+        None => system_resolver(),
+    };
+    Some((
+        std::sync::Arc::new(store),
+        mixtape_web::ArtifactConfig {
+            public_url: config.artifact_public_url.clone(),
+            bind: config.artifact_bind.clone(),
+            dns_resolver,
+        },
+    ))
 }
 
 fn expand(home: &Path, p: &str) -> PathBuf {
@@ -322,9 +398,35 @@ async fn main() {
     walls
         .hidden
         .extend(sources.projects.iter().map(|p| p.root.clone()));
-    let state = AppState::new(sources, &hub_name, config.machines, writer)
+    let artifacts = artifacts(&home, &config, writer.is_some());
+    let mut state = AppState::new(sources, &hub_name, config.machines.clone(), writer)
         .with_skills_lock(skills_lock)
         .with_hub_walls(walls);
+    if let Some((store, artifact_config)) = artifacts {
+        state = state.with_artifacts(store, artifact_config);
+    }
+    let _artifact_upkeep = state.spawn_artifact_upkeep();
+    // The public listener: its own router, none of the hub's routes, no cookies.
+    if let Some(bind) = config.artifact_bind.as_deref() {
+        let addr: std::net::SocketAddr = bind
+            .parse()
+            .unwrap_or_else(|_| fail(format!("artifact_bind {bind:?} isn't an address")));
+        if !addr.ip().is_loopback() {
+            tracing::warn!(
+                "the public artifact listener is on {addr}, not loopback: anything that reaches it sees public artifacts and share links. Prefer 127.0.0.1 behind a proxy."
+            );
+        }
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .unwrap_or_else(|e| fail(format!("can't listen on {addr}: {e}")));
+        let public = mixtape_web::public_router(state.clone());
+        tracing::info!("public artifact listener on {addr}");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, public).await {
+                tracing::error!("the public artifact listener stopped: {e}");
+            }
+        });
+    }
     state.load_gateway().await;
     let _auto_update = state.spawn_auto_update_loop(mixtape_web::DEFAULT_AUTO_UPDATE_INTERVAL);
     let _background_sync = state.spawn_background_sync();
@@ -428,6 +530,21 @@ fn check_private(socket: &Path) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_resolver_is_the_first_nameserver() {
+        let text =
+            "# generated\nsearch example.org\nnameserver 100.100.100.100\nnameserver 9.9.9.9\n";
+        assert_eq!(
+            super::resolver_from(text),
+            Some("100.100.100.100:53".parse().unwrap())
+        );
+        assert_eq!(
+            super::resolver_from("nameserver fe80::1%eth0\n"),
+            Some("[fe80::1]:53".parse().unwrap())
+        );
+        assert_eq!(super::resolver_from("search x\n"), None);
+    }
+
     use super::*;
 
     /// `RUST_LOG` still works without `EnvFilter`: a level, a level per crate, or both.

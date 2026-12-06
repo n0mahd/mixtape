@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block scripts %}<script src="{{ crate::assets::url("artifacts.js")|safe }}" defer></script>
+{% endblock %}
+{% block content %}
+{% if !flash.is_empty() %}<p class="marginalia flash" role="status">{{ flash }}</p>{% endif %}
+<div class="sections">
+  {% if page.signed_in %}
+  <section class="section" id="publish">
+    <div class="section-head"><h2>Publish</h2><span class="count">{{ usage }} of {{ quota }}</span></div>
+    <div class="art-drop" data-art-drop tabindex="0" role="button" aria-describedby="art-drop-help">
+      <p class="art-drop-title">Drop a folder, an .html or .md file, or a .zip</p>
+      <p class="row-desc" id="art-drop-help">Or <label class="link-cap art-pick">choose files<input type="file" data-art-files multiple hidden></label> · <label class="link-cap art-pick">choose a folder<input type="file" data-art-folder webkitdirectory hidden></label>. Each upload is a new private version; nothing is public until you say so.</p>
+    </div>
+    <form class="art-sheet" data-art-sheet hidden>
+      <label class="field"><span class="row-name">Title</span><input class="search" name="title" maxlength="120" required autocomplete="off"></label>
+      <label class="field"><span class="row-name">Name in addresses</span><input class="search mono" name="slug" maxlength="50" pattern="[a-z0-9](?:[a-z0-9-]*[a-z0-9])?" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label class="field"><span class="row-name">What changed</span><input class="search" name="message" maxlength="500" autocomplete="off"></label>
+      <p class="row-desc" data-art-summary></p>
+      <div class="art-actions"><button class="button-plain" type="submit">Publish</button> <button class="button-plain" type="button" data-art-cancel>Cancel</button></div>
+      <p class="marginalia" data-art-progress hidden role="status"></p>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
+  {% endif %}
+  <section class="section" id="list">
+    <div class="section-head"><h2>Artifacts</h2><span class="count">{{ rows.len() }}</span>{% if listener %}<a class="link-cap art-head-link" href="/artifacts/domains">Domains</a>{% endif %}</div>
+    <nav class="art-filters" aria-label="Filter">{% for f in filters %}<a href="{{ f.href }}"{% if f.active %} class="active" aria-current="page"{% endif %}>{{ f.label }}</a>{% endfor %}</nav>
+    {% if rows.is_empty() %}
+    <p class="empty">{{ empty_line }}</p>
+    {% else %}
+    <ul class="rows">
+      {% for r in rows %}
+      <li><a class="row" href="{{ r.href }}">
+        <span class="row-main"><span class="row-name">{{ r.title }}</span><span class="row-desc mono">{{ r.slug }} · {{ r.live }} · updated {{ r.updated }}</span></span>
+        <span class="row-flag">{{ r.vis }}{% if r.shares > 0 %} · {{ r.shares }} link{% if r.shares != 1 %}s{% endif %}{% endif %}</span>
+        <span class="chev right" aria-hidden="true"></span>
+      </a></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  {% if !deleted.is_empty() %}
+  <section class="section" id="deleted" data-fold>
+    <div class="section-head"><h2>Recently deleted</h2><span class="count">{{ deleted.len() }}</span></div>
+    <p class="row-desc">Kept for 30 days, then removed for good.</p>
+    <ul class="rows">
+      {% for d in deleted %}
+      <li><div class="row static">
+        <span class="row-main"><span class="row-name">{{ d.title }}</span><span class="row-desc mono">{{ d.slug }} · deleted {{ d.deleted }}</span></span>
+        {% if page.signed_in %}<form method="post" action="/artifacts/{{ d.slug }}/restore"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button class="button-plain button-sm" type="submit">Restore</button></form>{% endif %}
+      </div></li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

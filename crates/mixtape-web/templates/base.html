@@ -17,7 +17,7 @@
 <script src="{{ crate::assets::url("mixtape.js")|safe }}"></script>
 {% if page.signed_in %}<script src="{{ crate::assets::url("passkey.js")|safe }}" defer></script>
 <script src="{{ crate::assets::url("optimistic.js")|safe }}" defer></script>
-{% endif %}
+{% endif %}{% block scripts %}{% endblock %}
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>

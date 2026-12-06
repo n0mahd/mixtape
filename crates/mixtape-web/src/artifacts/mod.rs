@@ -1,0 +1,181 @@
+//! Artifacts in the hub (decision 0111): the owner's pages (`pages`), the preview under
+//! `/a/…` (`serve`, behind `gate`), the separate public listener (`public`), share
+//! links (`share`), custom domains (`domains`) and the on/off switch (`settings`). The
+//! store itself is a port ([`ArtifactStore`]) that `mixtape-fs` implements; every call
+//! to it runs off the async threads.
+
+pub(crate) mod domains;
+pub(crate) mod gate;
+pub(crate) mod pages;
+pub mod public;
+pub(crate) mod serve;
+pub(crate) mod settings;
+pub(crate) mod share;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mixtape_core::artifacts::port::{ArtifactStore, StoreError};
+
+use crate::{AppError, AppState};
+
+pub use public::public_router;
+
+/// How the hub serves artifacts beyond its own pages, from `hub.toml`.
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactConfig {
+    /// The share host's address, such as `https://share.example.org` (`artifact_public_url`).
+    pub public_url: Option<String>,
+    /// Where the public listener listens, such as `127.0.0.1:8787` (`artifact_bind`).
+    pub bind: Option<String>,
+    /// The DNS server domain checks ask (`artifact_dns_resolver`).
+    pub dns_resolver: Option<SocketAddr>,
+}
+
+impl ArtifactConfig {
+    /// The share host's name, lowercased, without scheme or port.
+    #[must_use]
+    pub fn public_host(&self) -> Option<String> {
+        let url = self.public_url.as_deref()?;
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        let host = rest.split(['/', '?', '#']).next()?;
+        let host = host.rsplit_once(':').map_or(host, |(h, p)| {
+            if p.bytes().all(|b| b.is_ascii_digit()) {
+                h
+            } else {
+                host
+            }
+        });
+        (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    }
+
+    /// The share host's origin, without a trailing `/`.
+    #[must_use]
+    pub fn public_origin(&self) -> Option<String> {
+        self.public_url
+            .as_deref()
+            .map(|u| u.trim_end_matches('/').to_owned())
+    }
+
+    /// The public listener is set up: public artifacts, share links and domains work.
+    #[must_use]
+    pub fn listener(&self) -> bool {
+        self.bind.is_some()
+    }
+}
+
+/// What artifact serving keeps between requests.
+#[derive(Debug)]
+pub(crate) struct Runtime {
+    pub config: ArtifactConfig,
+    pub manifests: serve::ManifestCache,
+    /// The switch, by snapshot generation (`settings::enabled`).
+    pub settings: Mutex<Option<(u64, bool)>>,
+    /// Password checks running at once.
+    pub unlock: tokio::sync::Semaphore,
+    pub attempts: share::Attempts,
+}
+
+impl Runtime {
+    pub(crate) fn new(config: ArtifactConfig) -> Self {
+        Self {
+            config,
+            manifests: serve::ManifestCache::default(),
+            settings: Mutex::new(None),
+            unlock: tokio::sync::Semaphore::new(2),
+            attempts: share::Attempts::default(),
+        }
+    }
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The store, when the hub has one and Artifacts is on.
+pub(crate) fn active(s: &AppState) -> Option<Arc<dyn ArtifactStore>> {
+    if settings::enabled(s) {
+        s.artifacts.clone()
+    } else {
+        None
+    }
+}
+
+/// Runs a store call off the async threads.
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|_| Err(StoreError::Io("the store call stopped".into())))
+}
+
+impl From<StoreError> for AppError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::NotFound => Self::NotFound,
+            StoreError::Io(m) => {
+                tracing::error!("artifact store: {m}");
+                Self::Internal
+            }
+            other => Self::Bad(other.to_string()),
+        }
+    }
+}
+
+/// Starts the daily upkeep: Recently deleted past 30 days goes for good, then orphan blobs.
+pub(crate) fn spawn_upkeep(store: Arc<dyn ArtifactStore>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_hours(24));
+        loop {
+            tick.tick().await;
+            let s = Arc::clone(&store);
+            let done = blocking(move || {
+                let purged = s.purge_expired(now())?;
+                let gc = s.gc()?;
+                Ok((purged, gc))
+            })
+            .await;
+            match done {
+                Ok((purged, gc)) if purged > 0 || gc.blobs > 0 => tracing::info!(
+                    "artifacts upkeep: {purged} deleted artifacts purged, {} blobs ({} bytes) freed",
+                    gc.blobs,
+                    gc.bytes
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("artifacts upkeep failed: {e}"),
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_share_host_is_read_from_the_url() {
+        let c = |u: &str| ArtifactConfig {
+            public_url: Some(u.to_owned()),
+            ..ArtifactConfig::default()
+        };
+        assert_eq!(
+            c("https://Share.Example.org/").public_host().as_deref(),
+            Some("share.example.org")
+        );
+        assert_eq!(
+            c("https://share.example.org:8443").public_host().as_deref(),
+            Some("share.example.org")
+        );
+        assert_eq!(c("share.example.org").public_host(), None);
+        assert_eq!(
+            c("https://x.test/").public_origin().as_deref(),
+            Some("https://x.test")
+        );
+    }
+}

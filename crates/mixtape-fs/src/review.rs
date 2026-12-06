@@ -1678,6 +1678,8 @@ enum RoutineKind {
     Agent,
     Placements,
     ProjectLock,
+    /// `mixtape/artifacts.toml`: the hub's Artifacts switch, which no machine reads.
+    ArtifactsSettings,
 }
 
 fn has_valid_components(parts: &[&str]) -> bool {
@@ -1752,8 +1754,19 @@ fn allowed_routine_kind(source: &SourceId, parts: &[&str]) -> Option<RoutineKind
             Some(RoutineKind::Agent)
         }
         (SourceId::Knowledge, ["mixtape", "placements.toml"]) => Some(RoutineKind::Placements),
+        (SourceId::Knowledge, ["mixtape", "artifacts.toml"]) => {
+            Some(RoutineKind::ArtifactsSettings)
+        }
         _ => None,
     }
+}
+
+/// `mixtape/artifacts.toml` as the hub writes it: `enabled` and nothing else.
+fn artifacts_settings_ok(text: &str) -> bool {
+    toml::from_str::<toml::Table>(text).is_ok_and(|t| {
+        t.iter()
+            .all(|(k, v)| k == "enabled" && matches!(v, toml::Value::Boolean(_)))
+    })
 }
 
 fn check_routine_deletion(
@@ -2476,6 +2489,13 @@ fn check_routine_blob(
         }
         RoutineKind::Command => check_command_blob(path, text, reasons),
         RoutineKind::Agent => check_agent_blob(path, text, reasons),
+        RoutineKind::ArtifactsSettings => {
+            if !artifacts_settings_ok(text) {
+                reasons.push(format!(
+                    "{path} holds more than `enabled = true` or `false` (requires a passkey tap)"
+                ));
+            }
+        }
         RoutineKind::Plain => {}
     }
 
@@ -2668,6 +2688,21 @@ mod tests {
             Kind::Acted(Acted::Subagent("reviewer".into()))
         );
         assert_eq!(classify(&k, "mixtape/placements.toml"), Kind::Other);
+        assert_eq!(classify(&k, "mixtape/artifacts.toml"), Kind::Other);
+    }
+
+    #[test]
+    fn the_artifacts_switch_is_routine_only_as_the_hub_writes_it() {
+        assert_eq!(
+            allowed_routine_kind(&SourceId::Knowledge, &["mixtape", "artifacts.toml"]),
+            Some(RoutineKind::ArtifactsSettings)
+        );
+        assert!(artifacts_settings_ok("enabled = true\n"));
+        assert!(artifacts_settings_ok("enabled = false\n"));
+        assert!(artifacts_settings_ok(""));
+        assert!(!artifacts_settings_ok("enabled = \"yes\"\n"));
+        assert!(!artifacts_settings_ok("enabled = true\nother = 1\n"));
+        assert!(!artifacts_settings_ok("[x]\n"));
     }
 
     #[test]

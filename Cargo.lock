@@ -2493,6 +2493,8 @@ name = "mixtape-fs"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "crc32fast",
+ "flate2",
  "mixtape-core",
  "mixtape-git",
  "mixtape-harness",
@@ -2560,6 +2562,8 @@ name = "mixtape-hub"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "getrandom 0.4.3",
+ "mixtape-core",
  "mixtape-fs",
  "mixtape-gateway",
  "mixtape-keystore",
@@ -2637,6 +2641,7 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "getrandom 0.4.3",
+ "hmac 0.13.0",
  "http-body",
  "mixtape-client",
  "mixtape-core",
@@ -2650,6 +2655,7 @@ dependencies = [
  "mixtape-verify",
  "mixtape-web",
  "p256 0.14.0",
+ "pbkdf2 0.13.0",
  "pulldown-cmark",
  "reqwest",
  "serde",

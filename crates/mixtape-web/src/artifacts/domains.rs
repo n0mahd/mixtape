@@ -1,0 +1,298 @@
+//! Custom domains: proving the owner holds one (a TXT record at
+//! `_mixtape-challenge.<domain>` reading `mixtape-verify=<challenge>`, asked of the
+//! resolver over UDP with the core's DNS codec), checking it reaches this hub (an HTTPS
+//! request for `/.well-known/mixtape-artifacts/<challenge>`, no redirects, 5 seconds, at
+//! most 256 bytes read), and the snippets that point Caddy, cloudflared, Nginx or
+//! Tailscale Funnel at the public listener.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use mixtape_core::artifacts::dns::{self, QType, Record};
+use mixtape_core::artifacts::{Domain, DomainName, DomainStatus};
+
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The TXT record's name for a domain (a wildcard's hangs under its base).
+#[must_use]
+pub fn challenge_name(name: &DomainName) -> String {
+    format!("_mixtape-challenge.{}", name.base())
+}
+
+/// The TXT record's value.
+#[must_use]
+pub fn challenge_value(challenge: &str) -> String {
+    format!("mixtape-verify={challenge}")
+}
+
+/// A fresh challenge: 16 random bytes in hex.
+///
+/// # Errors
+/// The OS has no randomness to give.
+pub fn new_challenge() -> Result<String, String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| format!("no randomness: {e}"))?;
+    Ok(raw.iter().fold(String::with_capacity(32), |mut out, b| {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+        out
+    }))
+}
+
+/// Asks `resolver` for `name`'s records of type `t`.
+///
+/// # Errors
+/// No answer in time, or one that doesn't parse.
+pub async fn lookup(resolver: SocketAddr, name: &str, t: QType) -> Result<Vec<Record>, String> {
+    let mut idb = [0u8; 2];
+    getrandom::fill(&mut idb).map_err(|e| e.to_string())?;
+    let id = u16::from_be_bytes(idb);
+    let query = dns::encode_query(id, name, t).map_err(|e| e.to_string())?;
+    let bind: SocketAddr = if resolver.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    let sock = tokio::net::UdpSocket::bind(bind)
+        .await
+        .map_err(|e| e.to_string())?;
+    sock.connect(resolver).await.map_err(|e| e.to_string())?;
+    sock.send(&query).await.map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + DNS_TIMEOUT;
+    loop {
+        let n = tokio::time::timeout_at(deadline, sock.recv(&mut buf))
+            .await
+            .map_err(|_| "The DNS server didn't answer in time.".to_owned())?
+            .map_err(|e| e.to_string())?;
+        // Answers to other ids (late ones, spoofs) are skipped.
+        match dns::parse_answer(&buf[..n], id, name) {
+            Err(dns::DnsError::Mismatch) => {}
+            other => return other.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Fetches the challenge from the domain over HTTPS, as a visitor would.
+///
+/// # Errors
+/// The domain doesn't reach this hub's public listener.
+pub async fn probe(host: &str, challenge: &str) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .connect_timeout(PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("mixtape-hub-domain-check")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("https://{host}/.well-known/mixtape-artifacts/{challenge}");
+    let mut res = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{host} didn't answer over HTTPS ({e})."))?;
+    if !res.status().is_success() {
+        return Err(format!(
+            "{host} answered {}; it isn't reaching the public listener yet.",
+            res.status()
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        body.extend_from_slice(&chunk);
+        if body.len() > 256 {
+            return Err(format!("{host} answered with something else."));
+        }
+    }
+    if String::from_utf8_lossy(&body).trim() == challenge {
+        Ok(())
+    } else {
+        Err(format!("{host} answered with something else."))
+    }
+}
+
+/// The host a check probes: the domain itself, or a name under a wildcard's base.
+#[must_use]
+pub fn probe_host(name: &DomainName) -> String {
+    match name {
+        DomainName::Exact(n) => n.clone(),
+        DomainName::Wildcard(base) => format!("mixtape-check.{base}"),
+    }
+}
+
+/// Checks one domain: the TXT record first, then whether it reaches this hub.
+pub async fn check(resolver: Option<SocketAddr>, d: &Domain) -> DomainStatus {
+    let Some(resolver) = resolver else {
+        return DomainStatus::Failing(
+            "No DNS resolver is set (artifact_dns_resolver in hub.toml).".into(),
+        );
+    };
+    let want = challenge_value(&d.challenge);
+    match lookup(resolver, &challenge_name(&d.name), QType::Txt).await {
+        Err(e) => return DomainStatus::Failing(e),
+        Ok(records) => {
+            let found = records
+                .iter()
+                .any(|r| matches!(r, Record::Txt(t) if t.trim() == want));
+            if !found {
+                return DomainStatus::PendingDns;
+            }
+        }
+    }
+    match probe(&probe_host(&d.name), &d.challenge).await {
+        Ok(()) => DomainStatus::Active,
+        // The name is proven; traffic may follow once the proxy is set up.
+        Err(_) => DomainStatus::Verified,
+    }
+}
+
+/// What the domain's address records say now, for the wizard.
+pub async fn addresses(resolver: Option<SocketAddr>, name: &DomainName) -> Vec<String> {
+    let Some(resolver) = resolver else {
+        return Vec::new();
+    };
+    let host = probe_host(name);
+    let mut out = Vec::new();
+    for t in [QType::Cname, QType::A, QType::Aaaa] {
+        if let Ok(records) = lookup(resolver, &host, t).await {
+            for r in records {
+                let line = match r {
+                    Record::A(a) => format!("A {a}"),
+                    Record::Aaaa(a) => format!("AAAA {a}"),
+                    Record::Cname(c) => format!("CNAME {c}"),
+                    Record::Txt(_) => continue,
+                };
+                if !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One tab of setup instructions.
+#[derive(Debug, Clone)]
+pub struct Snippet {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub text: String,
+}
+
+/// Setup snippets for `name`, aimed at the public listener on `bind`.
+#[must_use]
+pub fn snippets(name: &DomainName, bind: &str) -> Vec<Snippet> {
+    let host = name.display();
+    let upstream = bind.to_owned();
+    let caddy_site = match name {
+        DomainName::Exact(_) => host.clone(),
+        DomainName::Wildcard(base) => format!("*.{base}"),
+    };
+    let caddy = format!(
+        "{{\n\ton_demand_tls {{\n\t\task http://{upstream}/.well-known/mixtape-artifacts/ask\n\t}}\n}}\n\n{caddy_site} {{\n\ttls {{\n\t\ton_demand\n\t}}\n\treverse_proxy {upstream}\n}}\n"
+    );
+    let cloudflared = format!(
+        "ingress:\n  - hostname: \"{host}\"\n    service: http://{upstream}\n  - service: http_status:404\n"
+    );
+    let nginx = format!(
+        "server {{\n    listen 443 ssl;\n    server_name {};\n    # ssl_certificate / ssl_certificate_key for this name\n    location / {{\n        proxy_pass http://{upstream};\n        proxy_set_header Host $host;\n    }}\n}}\n",
+        match name {
+            DomainName::Exact(n) => n.clone(),
+            DomainName::Wildcard(base) => format!("*.{base}"),
+        }
+    );
+    let port = upstream.rsplit(':').next().unwrap_or("8787");
+    let funnel = format!(
+        "# Funnel serves this machine's own *.ts.net name, not {host}.\n# Use it as the share host (artifact_public_url):\ntailscale funnel --bg {port}\n"
+    );
+    vec![
+        Snippet {
+            id: "caddy",
+            label: "Caddy",
+            text: caddy,
+        },
+        Snippet {
+            id: "cloudflared",
+            label: "cloudflared",
+            text: cloudflared,
+        },
+        Snippet {
+            id: "nginx",
+            label: "Nginx",
+            text: nginx,
+        },
+        Snippet {
+            id: "funnel",
+            label: "Tailscale Funnel",
+            text: funnel,
+        },
+    ]
+}
+
+/// The DNS records to add: (type, name, value).
+#[must_use]
+pub fn records(d: &Domain) -> Vec<(&'static str, String, String)> {
+    let mut out = vec![(
+        "TXT",
+        challenge_name(&d.name),
+        challenge_value(&d.challenge),
+    )];
+    out.push((
+        "CNAME or A",
+        d.name.display(),
+        "your proxy (the machine running Caddy, cloudflared or Nginx)".to_owned(),
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_and_snippets_name_the_domain() {
+        let d = Domain {
+            name: DomainName::parse("*.sites.example.org").unwrap(),
+            challenge: "abc".into(),
+            status: DomainStatus::PendingDns,
+            target: mixtape_core::artifacts::DomainTarget::AllPublic,
+            checked_at: None,
+        };
+        let r = records(&d);
+        assert_eq!(r[0].1, "_mixtape-challenge.sites.example.org");
+        assert_eq!(r[0].2, "mixtape-verify=abc");
+        let s = snippets(&d.name, "127.0.0.1:8787");
+        assert!(
+            s[0].text
+                .contains("ask http://127.0.0.1:8787/.well-known/mixtape-artifacts/ask")
+        );
+        assert!(s[0].text.contains("*.sites.example.org"));
+        assert_eq!(probe_host(&d.name), "mixtape-check.sites.example.org");
+        assert_eq!(new_challenge().unwrap().len(), 32);
+    }
+
+    #[tokio::test]
+    async fn a_txt_lookup_round_trips_through_a_local_resolver() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            let mut r = buf[..n].to_vec();
+            r[2] = 0x81;
+            r[3] = 0x80;
+            r[7] = 1;
+            let txt = b"mixtape-verify=zz";
+            r.extend_from_slice(&[0xC0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0]);
+            r.push(u8::try_from(txt.len() + 1).unwrap());
+            r.push(u8::try_from(txt.len()).unwrap());
+            r.extend_from_slice(txt);
+            server.send_to(&r, from).await.unwrap();
+        });
+        let got = lookup(addr, "_mixtape-challenge.example.org", QType::Txt)
+            .await
+            .unwrap();
+        assert_eq!(got, vec![Record::Txt("mixtape-verify=zz".into())]);
+    }
+}
