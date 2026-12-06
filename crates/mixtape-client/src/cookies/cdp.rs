@@ -1,0 +1,474 @@
+//! Injecting cookies into a running Chromium browser through its `DevTools` protocol, on
+//! the loopback address only: `http://127.0.0.1:<port>/json/version` names the browser
+//! target's WebSocket, which must be `ws://127.0.0.1:<port>/devtools/browser/<id>` and
+//! nothing else. Cookies are set with `Storage.setCookies` on the browser target, and
+//! removed with `Network.deleteCookies` in a page's session (falling back to setting them
+//! expired).
+
+use std::io::{Read as _, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::time::Duration;
+
+use mixtape_core::cookies::{CookieKey, CookieMeta, SameSite};
+use mixtape_keystore::Secret;
+use serde::Serialize;
+use serde::ser::{SerializeMap as _, Serializer};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::wire::InCookie;
+use super::ws::Ws;
+
+/// How long `/json/version` may take.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HTTP: u64 = 64 * 1024;
+/// Cookies per `Storage.setCookies` call.
+const BATCH: usize = 200;
+/// How many messages a call reads past (events) before giving up on its answer.
+const MAX_SKIPPED: usize = 10_000;
+
+/// Why the browser couldn't be reached or refused a call. Never carries a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CdpError {
+    /// Nothing answers on the port: the browser isn't running with it.
+    Unreachable(String),
+    /// Something answers, but not as a browser on this machine should.
+    Refused(String),
+    /// The browser answered a call with an error.
+    Protocol(String),
+}
+
+impl std::fmt::Display for CdpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(e) => write!(f, "the browser isn't reachable ({e})"),
+            Self::Refused(e) => write!(f, "the DevTools endpoint was refused ({e})"),
+            Self::Protocol(e) => write!(f, "the browser refused a call ({e})"),
+        }
+    }
+}
+
+/// `/json/version`: the browser's name and its target's WebSocket path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    /// `Chrome/131.0.6778.85`, as the browser says.
+    pub browser: String,
+    /// `/devtools/browser/<id>`.
+    pub path: String,
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
+
+/// Joins a chunked body's chunks.
+fn dechunk(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
+    }
+}
+
+/// Asks `http://127.0.0.1:<port>/json/version`, and checks the WebSocket it names is
+/// this port's browser target on the loopback address.
+///
+/// # Errors
+/// Nothing answers, or the answer isn't a browser's on this port.
+pub fn version(port: u16) -> Result<Version, CdpError> {
+    let mut stream = TcpStream::connect_timeout(&loopback(port), HTTP_TIMEOUT)
+        .map_err(|e| CdpError::Unreachable(e.kind().to_string()))?;
+    let io = |e: std::io::Error| CdpError::Unreachable(e.kind().to_string());
+    stream.set_read_timeout(Some(HTTP_TIMEOUT)).map_err(io)?;
+    stream.set_write_timeout(Some(HTTP_TIMEOUT)).map_err(io)?;
+    write!(
+        stream,
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(io)?;
+    let mut raw = Vec::new();
+    stream.take(MAX_HTTP).read_to_end(&mut raw).map_err(io)?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| CdpError::Refused("not an HTTP answer".into()))?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    if head.split_whitespace().nth(1) != Some("200") {
+        return Err(CdpError::Refused("/json/version didn't answer 200".into()));
+    }
+    let body = &raw[split + 4..];
+    let body = if head.contains("transfer-encoding: chunked") {
+        dechunk(body).ok_or_else(|| CdpError::Refused("a broken chunked answer".into()))?
+    } else {
+        body.to_vec()
+    };
+    let v: Value = serde_json::from_slice(&body)
+        .map_err(|_| CdpError::Refused("/json/version isn't JSON".into()))?;
+    let url = v
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::Refused("no webSocketDebuggerUrl".into()))?;
+    let prefix = format!("ws://127.0.0.1:{port}/devtools/browser/");
+    let id = url
+        .strip_prefix(&prefix)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .ok_or_else(|| {
+            CdpError::Refused(format!(
+                "its WebSocket isn't this port's browser on 127.0.0.1 ({prefix}…)"
+            ))
+        })?;
+    let browser = v
+        .get("Browser")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    Ok(Version {
+        browser,
+        path: format!("/devtools/browser/{id}"),
+    })
+}
+
+/// A cookie as `Storage.setCookies` takes it. A value of None sets it empty and expired:
+/// the browser then drops it.
+struct Param<'a> {
+    meta: &'a CookieMeta,
+    value: Option<&'a Secret<String>>,
+}
+
+impl Serialize for Param<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let m = self.meta;
+        let k = &m.key;
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("name", &k.name)?;
+        // The one place a value leaves this machine's memory for the browser.
+        let value: &str = self.value.map_or("", |v| v.expose().as_str());
+        map.serialize_entry("value", value)?;
+        if m.host_only {
+            let scheme = if m.secure { "https" } else { "http" };
+            map.serialize_entry("url", &format!("{scheme}://{}{}", k.domain, k.path))?;
+        } else {
+            map.serialize_entry("domain", &format!(".{}", k.domain))?;
+        }
+        map.serialize_entry("path", &k.path)?;
+        map.serialize_entry("secure", &m.secure)?;
+        map.serialize_entry("httpOnly", &m.http_only)?;
+        if m.same_site != SameSite::Unspecified {
+            map.serialize_entry("sameSite", m.same_site.label())?;
+        }
+        if self.value.is_none() {
+            map.serialize_entry("expires", &1)?;
+        } else if let Some(e) = m.expires {
+            map.serialize_entry("expires", &e)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+struct Call<'a, P: Serialize> {
+    id: u64,
+    method: &'a str,
+    params: P,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SetCookies<'a> {
+    cookies: &'a [Param<'a>],
+}
+
+/// A `DevTools` session with the browser target.
+#[derive(Debug)]
+pub struct Cdp {
+    ws: Ws,
+    next: u64,
+    /// The browser's own name and version (`Chrome/131.0.6778.85`).
+    pub browser: String,
+}
+
+impl Cdp {
+    /// Connects to the browser listening on `127.0.0.1:<port>`.
+    ///
+    /// # Errors
+    /// Nothing answers, or the endpoint isn't this port's browser.
+    pub fn connect(port: u16) -> Result<Self, CdpError> {
+        let v = version(port)?;
+        let ws = Ws::connect(loopback(port), &format!("127.0.0.1:{port}"), &v.path)
+            .map_err(|e| CdpError::Unreachable(e.to_string()))?;
+        Ok(Self {
+            ws,
+            next: 0,
+            browser: v.browser,
+        })
+    }
+
+    /// Sends one call's bytes and reads past events to its answer's `result`.
+    fn round_trip(&mut self, id: u64, message: &[u8]) -> Result<Value, CdpError> {
+        let io = |e: std::io::Error| CdpError::Unreachable(e.to_string());
+        self.ws.send_text(message).map_err(io)?;
+        for _ in 0..MAX_SKIPPED {
+            let raw = self.ws.recv().map_err(io)?;
+            let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+                continue;
+            };
+            if v.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                let said = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("an error")
+                    .chars()
+                    .take(200)
+                    .collect();
+                return Err(CdpError::Protocol(said));
+            }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+        Err(CdpError::Protocol("no answer".into()))
+    }
+
+    fn call<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: P,
+        session: Option<&str>,
+    ) -> Result<Value, CdpError> {
+        self.next += 1;
+        let id = self.next;
+        let mut buf = Zeroizing::new(Vec::with_capacity(1024));
+        serde_json::to_writer(
+            &mut *buf,
+            &Call {
+                id,
+                method,
+                params,
+                session,
+            },
+        )
+        .map_err(|_| CdpError::Protocol("a call couldn't be written".into()))?;
+        self.round_trip(id, &buf)
+    }
+
+    fn set(&mut self, params: &[Param<'_>]) -> Result<(), CdpError> {
+        for chunk in params.chunks(BATCH) {
+            self.call("Storage.setCookies", SetCookies { cookies: chunk }, None)?;
+        }
+        Ok(())
+    }
+
+    /// Sets `cookies` in the browser's default context.
+    ///
+    /// # Errors
+    /// The browser couldn't be reached or refused them.
+    pub fn set_cookies(&mut self, cookies: &[&InCookie]) -> Result<(), CdpError> {
+        let params: Vec<Param<'_>> = cookies
+            .iter()
+            .map(|c| Param {
+                meta: &c.meta,
+                value: Some(&c.value.value),
+            })
+            .collect();
+        self.set(&params)
+    }
+
+    /// Removes the cookies with these keys (and whether each was host-only): with
+    /// `Network.deleteCookies` in a page's session (a blank page opened for it, and
+    /// closed, when none is open), and any that call couldn't remove set expired instead.
+    ///
+    /// # Errors
+    /// The browser couldn't be reached or refused even the fallback.
+    pub fn delete_cookies(&mut self, keys: &[(CookieKey, bool)]) -> Result<(), CdpError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut left: Vec<&(CookieKey, bool)> = keys.iter().collect();
+        if let Ok((session, created)) = self.page_session() {
+            left.retain(|(k, host_only)| {
+                let domain = if *host_only {
+                    k.domain.clone()
+                } else {
+                    format!(".{}", k.domain)
+                };
+                let params = json!({ "name": k.name, "domain": domain, "path": k.path });
+                self.call("Network.deleteCookies", params, Some(&session))
+                    .is_err()
+            });
+            let _ = self.call(
+                "Target.detachFromTarget",
+                json!({ "sessionId": session }),
+                None,
+            );
+            if let Some(target) = created {
+                let _ = self.call("Target.closeTarget", json!({ "targetId": target }), None);
+            }
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        let metas: Vec<CookieMeta> = left
+            .iter()
+            .map(|(k, host_only)| CookieMeta {
+                key: k.clone(),
+                host_only: *host_only,
+                // Secure, so a `__Secure-`/`__Host-` name is accepted for removal too.
+                secure: true,
+                http_only: false,
+                same_site: SameSite::Unspecified,
+                expires: None,
+                bound_hint: false,
+            })
+            .collect();
+        let params: Vec<Param<'_>> = metas
+            .iter()
+            .map(|meta| Param { meta, value: None })
+            .collect();
+        self.set(&params)
+    }
+
+    /// A flattened session attached to a page target, and the target when one was opened
+    /// for it.
+    fn page_session(&mut self) -> Result<(String, Option<String>), CdpError> {
+        let targets = self.call("Target.getTargets", json!({}), None)?;
+        let page = targets
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .and_then(|all| {
+                all.iter()
+                    .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+            })
+            .and_then(|t| t.get("targetId")?.as_str().map(str::to_owned));
+        let (target, created) = if let Some(t) = page {
+            (t, None)
+        } else {
+            let made = self.call("Target.createTarget", json!({ "url": "about:blank" }), None)?;
+            let t = made
+                .get("targetId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CdpError::Protocol("no target was made".into()))?
+                .to_owned();
+            (t.clone(), Some(t))
+        };
+        let attached = self.call(
+            "Target.attachToTarget",
+            json!({ "targetId": target, "flatten": true }),
+            None,
+        );
+        let session = attached.and_then(|a| {
+            a.get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| CdpError::Protocol("no session".into()))
+        });
+        match session {
+            Ok(s) => Ok((s, created)),
+            Err(e) => {
+                if let Some(t) = created {
+                    let _ = self.call("Target.closeTarget", json!({ "targetId": t }), None);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Which browser a `/json/version` `Browser` names, when it says.
+#[must_use]
+pub fn browser_of(said: &str) -> Option<mixtape_core::cookies::Browser> {
+    use mixtape_core::cookies::Browser as B;
+    let s = said.to_ascii_lowercase();
+    [
+        ("edg", B::Edge),
+        ("brave", B::Brave),
+        ("ardia", B::Ardia),
+        ("arc", B::Arc),
+        ("dia/", B::Dia),
+        ("chromium", B::Chromium),
+        ("chrome", B::Chrome),
+    ]
+    .into_iter()
+    .find(|(word, _)| s.contains(word))
+    .map(|(_, b)| b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_bodies_join() {
+        assert_eq!(
+            dechunk(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").as_deref(),
+            Some(&b"Wikipedia"[..])
+        );
+        assert_eq!(dechunk(b"zz\r\n"), None);
+    }
+
+    #[test]
+    fn browsers_are_named_from_their_version_string() {
+        use mixtape_core::cookies::Browser as B;
+        assert_eq!(browser_of("Chrome/131.0.6778.85"), Some(B::Chrome));
+        assert_eq!(browser_of("HeadlessChrome/131.0"), Some(B::Chrome));
+        assert_eq!(browser_of("Edg/120.0"), Some(B::Edge));
+        assert_eq!(browser_of("Netscape/4"), None);
+    }
+
+    #[test]
+    fn params_follow_cdp_and_omit_what_is_unset() {
+        let mut meta = CookieMeta {
+            key: CookieKey {
+                domain: "example.com".into(),
+                name: "sid".into(),
+                path: "/".into(),
+            },
+            host_only: true,
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Unspecified,
+            expires: None,
+            bound_hint: false,
+        };
+        let v = Secret::new("not-a-real-value".to_owned());
+        let p = serde_json::to_value(Param {
+            meta: &meta,
+            value: Some(&v),
+        })
+        .unwrap();
+        assert_eq!(
+            p,
+            json!({ "name": "sid", "value": "not-a-real-value", "url": "https://example.com/",
+                    "path": "/", "secure": true, "httpOnly": true })
+        );
+        meta.host_only = false;
+        meta.same_site = SameSite::Lax;
+        meta.expires = Some(2_000_000_000);
+        let p = serde_json::to_value(Param {
+            meta: &meta,
+            value: None,
+        })
+        .unwrap();
+        assert_eq!(p["domain"], ".example.com");
+        assert_eq!(p["sameSite"], "Lax");
+        assert_eq!(p["value"], "");
+        assert_eq!(p["expires"], 1, "a removal is set expired");
+        assert!(p.get("url").is_none());
+    }
+}

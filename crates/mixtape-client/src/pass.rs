@@ -829,7 +829,7 @@ fn said_once(paths: &Paths, skipped: Vec<ReportedProblem>, dry_run: bool, out: &
         return;
     }
     let _ = if now.is_empty() {
-        std::fs::remove_file(&file)
+        std::fs::remove_file(file)
     } else {
         std::fs::create_dir_all(paths.state.parent().unwrap_or(Path::new("."))).and_then(|()| {
             crate::fsx::write_atomic(
@@ -860,11 +860,22 @@ pub enum Said {
 /// itself (an unreachable hub, a refused update) still leaves the home as it was.
 #[must_use]
 pub fn said(paths: &Paths, problems: &[String], dry_run: bool) -> Said {
+    said_in(
+        paths,
+        &paths.state.with_file_name("problems-said.json"),
+        problems,
+        dry_run,
+    )
+}
+
+/// [`said`] with its own record in `file` (beside `state.json`), for problems said apart
+/// from the pass's: cookie sync's (`cookies-said.json`).
+#[must_use]
+pub fn said_in(paths: &Paths, file: &Path, problems: &[String], dry_run: bool) -> Said {
     if dry_run {
         return Said::Changed;
     }
-    let file = paths.state.with_file_name("problems-said.json");
-    let before: Option<BTreeSet<String>> = std::fs::read(&file)
+    let before: Option<BTreeSet<String>> = std::fs::read(file)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
     let now: BTreeSet<String> = problems.iter().cloned().collect();
@@ -872,13 +883,13 @@ pub fn said(paths: &Paths, problems: &[String], dry_run: bool) -> Said {
         return Said::Unchanged;
     }
     let _ = if now.is_empty() {
-        std::fs::remove_file(&file)
+        std::fs::remove_file(file)
     } else {
         serde_json::to_vec(&now)
             .map_err(std::io::Error::other)
             .and_then(|bytes| {
                 std::fs::create_dir_all(paths.state.parent().unwrap_or(Path::new(".")))?;
-                crate::fsx::write_atomic(&file, &bytes, Some(0o600))
+                crate::fsx::write_atomic(file, &bytes, Some(0o600))
             })
     };
     if now.is_empty() {

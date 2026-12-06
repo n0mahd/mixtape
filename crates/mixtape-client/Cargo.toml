@@ -15,8 +15,13 @@ mixtape-core = { path = "../mixtape-core" }
 mixtape-fs = { path = "../mixtape-fs" }
 mixtape-git = { path = "../mixtape-git" }
 mixtape-harness = { path = "../mixtape-harness" }
+# Only `Secret<T>` for cookie values and keyring keys: no keystore files, so no age.
+mixtape-keystore = { path = "../mixtape-keystore", default-features = false }
 mixtape-verify = { path = "../mixtape-verify" }
 askama.workspace = true
+# Already linked through rustls; used directly for Chromium's cookie decryption
+# (PBKDF2-HMAC-SHA1 and AES-128-CBC). Pinned to the locked version, same features.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 axum.workspace = true
 base64.workspace = true
 # reqwest 0.13 renamed 0.12's `rustls-tls` feature to `rustls`.
@@ -29,6 +34,7 @@ tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 tower.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true

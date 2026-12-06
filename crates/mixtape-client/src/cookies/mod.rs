@@ -1,0 +1,795 @@
+//! Cookie sync on this machine (decision 0110): a source reads its browser's cookies and
+//! sends the hub those the owner's policy keeps; a sink injects the hub's kept cookies
+//! into its running Chromium browser through `DevTools`.
+//!
+//! Two keys start either side: this machine's own consent (`[cookies] source` / `sink` in
+//! `client.toml`, set by `mixtaped cookies enable`) and the owner's role for it on the hub.
+//! A source filters with the hub's policy and hard blocks before anything is serialized,
+//! so a refused cookie's value never leaves the machine. Values are held only in
+//! `Secret`s and buffers zeroed when dropped; they are never printed, logged or written to
+//! disk here (`sink_state` keeps keys only). `.expose()` is called in three files only:
+//! `chromium.rs` (decrypting), `wire.rs` (the push) and `cdp.rs` (the injection); a test
+//! in `mixtape-gateway` (`tests/expose_sites.rs`) counts them.
+//!
+//! - `sqlite`: a read-only SQLite + WAL reader. `discover`: browsers and profiles.
+//! - `firefox`, `chromium` (+ `keyring`): reading each family's store.
+//! - `wire`: the sync JSON. `ws` + `cdp`: `DevTools` over a WebSocket on 127.0.0.1.
+//! - `sink_state`: what a sink injected. `doctor`, `cli`: `mixtaped cookies …`.
+//!
+//! [`tick`] is one sync: `mixtaped daemon` runs one every [`TICK`] on its own thread
+//! ([`serve`]), keeping derived keyring keys and what it last sent in memory; a timer's
+//! `mixtaped run` runs one after its pass ([`once`]).
+
+pub mod cdp;
+pub mod chromium;
+pub mod cli;
+pub mod discover;
+pub mod doctor;
+pub mod firefox;
+pub mod keyring;
+pub mod sink_state;
+pub mod sqlite;
+pub mod wire;
+pub mod ws;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use mixtape_core::cookies::{
+    Browser, BrowserFamily, CookieKey, CookieMeta, PolicyAnswer, SeenDomain, SinkStatus, Tombstone,
+    Verdict,
+};
+use mixtape_keystore::Secret;
+use sha2::{Digest as _, Sha256};
+
+use crate::config::{Config, CookiesConfig, Paths};
+use discover::{Os, Profile};
+use sink_state::{InjectedCookie, SinkState};
+use wire::{InCookie, SyncAnswer, SyncRequest};
+
+/// How often `mixtaped daemon` syncs cookies.
+pub const TICK: Duration = Duration::from_secs(30);
+
+/// One cookie read from a browser: its metadata and its value. The value's length and a
+/// salted digest are taken as it is read, so nothing needs to look at it again but the
+/// push.
+#[allow(missing_debug_implementations, reason = "holds a cookie value")]
+pub struct Cookie {
+    pub meta: CookieMeta,
+    pub value: Secret<String>,
+    /// The value's length in bytes.
+    pub len: usize,
+    /// SHA-256 of this process's salt and the value: whether it changed, in memory only.
+    digest: [u8; 32],
+}
+
+/// This process's salt for value digests, so a digest means nothing outside it.
+fn salt() -> &'static [u8; 16] {
+    static SALT: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+    SALT.get_or_init(|| *uuid::Uuid::new_v4().as_bytes())
+}
+
+impl Cookie {
+    /// A cookie from its metadata and its value's bytes, or None when they aren't UTF-8.
+    #[must_use]
+    pub fn new(meta: CookieMeta, bytes: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut h = Sha256::new();
+        h.update(salt());
+        h.update(bytes);
+        Some(Self {
+            meta,
+            len: bytes.len(),
+            digest: h.finalize().into(),
+            value: Secret::new(text.to_owned()),
+        })
+    }
+}
+
+/// What reading one cookie store gave.
+#[derive(Default)]
+#[allow(missing_debug_implementations, reason = "holds cookie values")]
+pub struct Harvest {
+    pub cookies: Vec<Cookie>,
+    /// Rows left out: partitioned, a container's, an IP host, not UTF-8.
+    pub skipped: usize,
+    /// Values no key here decrypts.
+    pub undecryptable: usize,
+    /// Chromium's `meta.version`; Firefox's `user_version`.
+    pub schema: i64,
+    /// How many values of each kind it holds.
+    pub kinds: BTreeMap<chromium::Kind, usize>,
+}
+
+/// Reads one profile's cookie store.
+///
+/// # Errors
+/// The store can't be read.
+pub fn read_profile(profile: &Profile, keys: &mut chromium::Keys) -> Result<Harvest, String> {
+    match profile.browser.family() {
+        BrowserFamily::Firefox => firefox::read(&profile.db),
+        BrowserFamily::Chromium => chromium::read(&profile.db, keys),
+    }
+}
+
+/// A file's size and time, to tell whether a store changed since it was last read.
+type Stamp = (PathBuf, Option<(u64, Option<SystemTime>)>);
+
+fn stamps(profiles: &[Profile]) -> Vec<Stamp> {
+    profiles
+        .iter()
+        .flat_map(|p| [p.db.clone(), sqlite::wal_path(&p.db)])
+        .map(|f| {
+            let m = std::fs::metadata(&f)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()));
+            (f, m)
+        })
+        .collect()
+}
+
+/// What cookie sync keeps between ticks, in memory only: the keyring's derived keys, the
+/// policy last heard, and what the last push sent (by domain, a salted digest).
+pub struct Engine {
+    os: Os,
+    keys: BTreeMap<Browser, chromium::Keys>,
+    policy: Option<PolicyAnswer>,
+    stamps: Vec<Stamp>,
+    sent: BTreeMap<String, [u8; 32]>,
+    sent_policy: Option<u64>,
+    pushed_once: bool,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("os", &self.os)
+            .field("domains_sent", &self.sent.len())
+            .field("pushed_once", &self.pushed_once)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new(Os::here())
+    }
+}
+
+impl Engine {
+    #[must_use]
+    pub fn new(os: Os) -> Self {
+        Self {
+            os,
+            keys: BTreeMap::new(),
+            policy: None,
+            stamps: Vec::new(),
+            sent: BTreeMap::new(),
+            sent_policy: None,
+            pushed_once: false,
+        }
+    }
+
+    /// Keys given outright for a browser (tests; a key derived elsewhere).
+    pub fn set_keys(&mut self, browser: Browser, keys: chromium::Keys) {
+        self.keys.insert(browser, keys);
+    }
+
+    fn keys_for(&mut self, browser: Browser) -> &mut chromium::Keys {
+        let os = self.os;
+        self.keys
+            .entry(browser)
+            .or_insert_with(|| chromium::Keys::new(browser, os))
+    }
+}
+
+/// What one tick did, in words. Never a value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ticked {
+    pub lines: Vec<String>,
+    pub problems: Vec<String>,
+}
+
+/// A source's push, ready to send.
+struct Prepared {
+    cookies: Vec<Cookie>,
+    seen: Vec<SeenDomain>,
+    digests: BTreeMap<String, [u8; 32]>,
+    stamps: Vec<Stamp>,
+    policy: u64,
+    domains: usize,
+}
+
+fn hard_lists(p: &PolicyAnswer) -> (Vec<&str>, Vec<&str>) {
+    (
+        p.hard_block_hosts.iter().map(String::as_str).collect(),
+        p.hard_block_names.iter().map(String::as_str).collect(),
+    )
+}
+
+fn hard_blocked_host(domain: &str, hosts: &[&str]) -> bool {
+    hosts
+        .iter()
+        .any(|h| mixtape_core::cookies::rule_matches(h, domain))
+}
+
+/// Reads the source's profiles and filters them with `policy`, or None when nothing
+/// changed since the last push (the stores and the policy both stood still).
+fn prepare(
+    home: &std::path::Path,
+    local: &CookiesConfig,
+    engine: &mut Engine,
+    policy: &PolicyAnswer,
+    now: i64,
+) -> Result<Option<Prepared>, String> {
+    let profiles = discover::select(home, engine.os, &local.browsers, policy.browser)?;
+    if profiles.is_empty() {
+        return Err("no browser with a cookie store was found on this machine".to_owned());
+    }
+    let now_stamps = stamps(&profiles);
+    if engine.pushed_once
+        && engine.sent_policy == Some(policy.policy.version)
+        && engine.stamps == now_stamps
+    {
+        return Ok(None);
+    }
+    let mut all: BTreeMap<(CookieKey, bool), Cookie> = BTreeMap::new();
+    for p in &profiles {
+        let keys = engine.keys_for(p.browser);
+        let harvest = read_profile(p, keys).map_err(|e| format!("{}: {e}", p.spec()))?;
+        for c in harvest.cookies {
+            all.entry((c.meta.key.clone(), c.meta.host_only))
+                .or_insert(c);
+        }
+    }
+    let (hosts, names) = hard_lists(policy);
+    let mut seen: BTreeMap<String, u32> = BTreeMap::new();
+    let mut kept: BTreeMap<String, Vec<Cookie>> = BTreeMap::new();
+    for (_, c) in all {
+        let domain = &c.meta.key.domain;
+        if hard_blocked_host(domain, &hosts) || mixtape_core::cookies::expired(&c.meta, now) {
+            continue;
+        }
+        *seen.entry(domain.clone()).or_default() += 1;
+        // Refused here, so its value never leaves the machine.
+        let keep = policy.policy.decides(&c.meta.key, &hosts, &names) == Verdict::Keep
+            && c.meta.validate(c.len).is_ok();
+        if keep {
+            kept.entry(domain.clone()).or_default().push(c);
+        }
+    }
+    let digests: BTreeMap<String, [u8; 32]> = kept
+        .iter()
+        .map(|(d, cs)| {
+            let mut h = Sha256::new();
+            for c in cs {
+                h.update(serde_json::to_vec(&c.meta).unwrap_or_default());
+                h.update(c.digest);
+            }
+            (d.clone(), h.finalize().into())
+        })
+        .collect();
+    let cold = !engine.pushed_once || engine.sent_policy != Some(policy.policy.version);
+    // A domain sent before whose kept cookies are all gone: left out of `seen` this once,
+    // so the hub removes what it holds of it.
+    let emptied: BTreeSet<&String> = engine
+        .sent
+        .keys()
+        .filter(|d| !digests.contains_key(*d))
+        .collect();
+    let mut cookies = Vec::new();
+    let mut domains = 0;
+    for (d, cs) in kept {
+        if cold || engine.sent.get(&d) != digests.get(&d) {
+            domains += 1;
+            cookies.extend(cs);
+        }
+    }
+    let seen = seen
+        .into_iter()
+        .filter(|(d, _)| !emptied.contains(d))
+        .map(|(domain, cookies)| SeenDomain { domain, cookies })
+        .collect();
+    Ok(Some(Prepared {
+        cookies,
+        seen,
+        digests,
+        stamps: now_stamps,
+        policy: policy.policy.version,
+        domains,
+    }))
+}
+
+/// Which browser a sink injects into, for the hub's page.
+fn sink_browser(
+    local: &CookiesConfig,
+    said: Option<&str>,
+    home: &std::path::Path,
+    os: Os,
+) -> Browser {
+    said.and_then(cdp::browser_of)
+        .or_else(|| {
+            local.browsers.iter().find_map(|s| {
+                Browser::from_slug(s.split(':').next().unwrap_or_default())
+                    .filter(|b| b.family() == BrowserFamily::Chromium)
+            })
+        })
+        .or_else(|| {
+            discover::installed(home, os)
+                .into_iter()
+                .find(|b| b.family() == BrowserFamily::Chromium)
+        })
+        .unwrap_or(Browser::Chrome)
+}
+
+/// Now, in Unix seconds.
+fn now() -> i64 {
+    i64::try_from(crate::release::now_secs()).unwrap_or(i64::MAX)
+}
+
+/// The sync request: this machine's consent and browsers, a source's push, and a sink's
+/// state (whether its browser answers on the CDP port now).
+fn request<'a>(
+    home: &std::path::Path,
+    local: &CookiesConfig,
+    os: Os,
+    sink: &SinkState,
+    prepared: Option<&'a Prepared>,
+) -> SyncRequest<'a> {
+    let status = local.sink.then(|| {
+        let v = cdp::version(local.cdp_port).ok();
+        SinkStatus {
+            browser: sink_browser(local, v.as_ref().map(|v| v.browser.as_str()), home, os),
+            open: v.is_some(),
+            injected_at: sink.injected_at,
+        }
+    });
+    SyncRequest {
+        protocol: mixtape_core::cookies::PROTOCOL,
+        consent: local.consent(),
+        browsers: discover::installed(home, os)
+            .into_iter()
+            .map(|b| b.slug().to_owned())
+            .collect(),
+        since: if local.sink { sink.applied_gen } else { 0 },
+        seen: prepared.map_or_default(|p| p.seen.clone()),
+        cookies: prepared.map(|p| p.cookies.as_slice()),
+        sink: status,
+    }
+}
+
+/// One sync with the hub: a source's push (when both keys allow capture and its store or
+/// the policy changed) and a sink's pull and injection (when both keys allow it). Never
+/// fails outright: what went wrong is in [`Ticked::problems`].
+pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
+    let local = &config.cookies;
+    let mut t = Ticked::default();
+    if !local.active() {
+        return t;
+    }
+    let now = now();
+    if local.source {
+        let known = engine.policy.as_ref().map(|p| p.policy.version);
+        match crate::http::cookie_policy(&config.hub, &config.token, known) {
+            Ok(Some(p)) => engine.policy = Some(p),
+            Ok(None) => {}
+            Err(e) => {
+                t.problems
+                    .push(format!("cookie sync couldn't reach the hub: {e}"));
+                return t;
+            }
+        }
+    }
+    let capture = local.source
+        && engine
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.enabled && p.role.sources());
+    let mut prepared = None;
+    if capture && let Some(policy) = engine.policy.clone() {
+        match prepare(&paths.home, local, engine, &policy, now) {
+            Ok(p) => prepared = p,
+            Err(e) => t.problems.push(format!("cookies weren't read: {e}")),
+        }
+    }
+
+    let state_path = sink_state::path(paths);
+    let mut sink = if local.sink {
+        SinkState::load(&state_path)
+    } else {
+        SinkState::default()
+    };
+    let req = request(&paths.home, local, engine.os, &sink, prepared.as_ref());
+    let Some(body) = req.to_json() else {
+        t.problems
+            .push("the cookie sync request couldn't be written".to_owned());
+        return t;
+    };
+    drop(req);
+    let answer = match crate::http::cookie_sync(&config.hub, &config.token, body)
+        .and_then(|bytes| SyncAnswer::from_json(&bytes))
+    {
+        Ok(a) => a,
+        Err(e) => {
+            t.problems
+                .push(format!("cookie sync couldn't reach the hub: {e}"));
+            return t;
+        }
+    };
+    if let Some(p) = prepared {
+        let n = p.cookies.len();
+        if n > 0 || p.domains > 0 {
+            t.lines.push(format!(
+                "Cookies: sent {n} for {} site{} (the hub kept {}, dropped {}).",
+                p.domains,
+                if p.domains == 1 { "" } else { "s" },
+                answer.accepted,
+                answer.dropped
+            ));
+        }
+        engine.sent = p.digests;
+        engine.stamps = p.stamps;
+        engine.sent_policy = Some(p.policy);
+        engine.pushed_once = true;
+    }
+    if engine.policy.as_ref().map(|p| p.policy.version) != Some(answer.policy.policy.version) {
+        // The policy moved: the next tick reads and sends afresh.
+        engine.pushed_once = false;
+    }
+    engine.policy = Some(answer.policy.clone());
+    if local.sink {
+        apply(local, &answer, &mut sink, &state_path, now, &mut t);
+    }
+    t
+}
+
+/// What a sink must do with an answer: the cookies to remove (key, host-only), those to
+/// set, the injected set after, and the generation to remember.
+struct Plan<'a> {
+    delete: Vec<(CookieKey, bool)>,
+    set: Vec<&'a InCookie>,
+    injected: BTreeSet<(CookieKey, bool)>,
+    generation: u64,
+}
+
+/// Works out an answer in the protocol's order: with `full` everything injected goes;
+/// then each tombstone; then each listed domain's cookies replace what was injected there.
+fn plan<'a>(answer: &'a SyncAnswer, sink: &SinkState) -> Plan<'a> {
+    let mut injected: BTreeSet<(CookieKey, bool)> = sink
+        .injected
+        .iter()
+        .map(|c| (c.key.clone(), c.host_only))
+        .collect();
+    let mut delete: BTreeSet<(CookieKey, bool)> = BTreeSet::new();
+    let mut take = |injected: &mut BTreeSet<(CookieKey, bool)>,
+                    pick: &dyn Fn(&CookieKey) -> bool| {
+        let gone: Vec<(CookieKey, bool)> =
+            injected.iter().filter(|(k, _)| pick(k)).cloned().collect();
+        for g in gone {
+            injected.remove(&g);
+            delete.insert(g);
+        }
+    };
+    if answer.full {
+        take(&mut injected, &|_| true);
+    }
+    for t in &answer.delete {
+        match t {
+            Tombstone::All => take(&mut injected, &|_| true),
+            Tombstone::Domain(d) => take(&mut injected, &|k| k.domain == *d),
+            Tombstone::Cookie(c) => take(&mut injected, &|k| k == c),
+        }
+    }
+    let (hosts, names) = hard_lists(&answer.policy);
+    let mut set: Vec<&InCookie> = Vec::new();
+    for d in &answer.domains {
+        let incoming: Vec<&InCookie> = answer
+            .cookies
+            .iter()
+            .filter(|c| c.meta.key.domain == *d)
+            .filter(|c| {
+                c.meta.validate(c.value.len).is_ok()
+                    && !hard_blocked_host(d, &hosts)
+                    && !names
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&c.meta.key.name))
+            })
+            .collect();
+        let now_here: BTreeSet<(CookieKey, bool)> = incoming
+            .iter()
+            .map(|c| (c.meta.key.clone(), c.meta.host_only))
+            .collect();
+        take(&mut injected, &|k| k.domain == *d);
+        injected.extend(now_here);
+        set.extend(incoming);
+    }
+    // A cookie set again needn't be removed first: setting it replaces it.
+    for c in &set {
+        delete.remove(&(c.meta.key.clone(), c.meta.host_only));
+    }
+    let sinking = answer.enabled && answer.role.sinks();
+    Plan {
+        delete: delete.into_iter().collect(),
+        set,
+        injected,
+        // Not a sink now: start from nothing when it becomes one again.
+        generation: if sinking { answer.generation } else { 0 },
+    }
+}
+
+/// Applies an answer as a sink: through CDP when there is anything to change, and keeps
+/// the new generation only once the browser took it.
+fn apply(
+    local: &CookiesConfig,
+    answer: &SyncAnswer,
+    sink: &mut SinkState,
+    state_path: &std::path::Path,
+    now: i64,
+    t: &mut Ticked,
+) {
+    let p = plan(answer, sink);
+    if p.delete.is_empty() && p.set.is_empty() {
+        if sink.applied_gen != p.generation {
+            sink.applied_gen = p.generation;
+            if let Err(e) = sink.save(state_path) {
+                t.problems.push(e);
+            }
+        }
+        return;
+    }
+    let mut cdp = match cdp::Cdp::connect(local.cdp_port) {
+        Ok(c) => c,
+        Err(e) => {
+            t.problems.push(format!(
+                "cookies weren't injected: {e}. Start the browser with --remote-debugging-port={}",
+                local.cdp_port
+            ));
+            return;
+        }
+    };
+    if let Err(e) = cdp
+        .delete_cookies(&p.delete)
+        .and_then(|()| cdp.set_cookies(&p.set))
+    {
+        t.problems.push(format!("cookies weren't injected: {e}"));
+        return;
+    }
+    sink.injected = p
+        .injected
+        .into_iter()
+        .map(|(key, host_only)| InjectedCookie { key, host_only })
+        .collect();
+    sink.applied_gen = p.generation;
+    sink.injected_at = Some(now);
+    if let Err(e) = sink.save(state_path) {
+        t.problems.push(e);
+    }
+    t.lines.push(format!(
+        "Cookies: injected {} into {}, removed {}.",
+        p.set.len(),
+        cdp.browser,
+        p.delete.len()
+    ));
+}
+
+/// Removes every cookie this machine injected, through CDP, and forgets them.
+///
+/// # Errors
+/// The browser isn't reachable (they stay recorded, to remove later).
+pub fn remove_injected(paths: &Paths, port: u16) -> Result<usize, String> {
+    let path = sink_state::path(paths);
+    let mut sink = SinkState::load(&path);
+    if sink.injected.is_empty() {
+        return Ok(0);
+    }
+    let keys: Vec<(CookieKey, bool)> = sink
+        .injected
+        .iter()
+        .map(|c| (c.key.clone(), c.host_only))
+        .collect();
+    let mut cdp = cdp::Cdp::connect(port).map_err(|e| e.to_string())?;
+    cdp.delete_cookies(&keys).map_err(|e| e.to_string())?;
+    sink.injected.clear();
+    sink.applied_gen = 0;
+    sink.save(&path)?;
+    Ok(keys.len())
+}
+
+/// Tells the hub this machine's consent now (after `mixtaped cookies disable`), with
+/// nothing pushed and nothing asked for. Best effort.
+pub fn report_consent(config: &Config) {
+    let req = SyncRequest {
+        protocol: mixtape_core::cookies::PROTOCOL,
+        consent: config.cookies.consent(),
+        browsers: Vec::new(),
+        since: 0,
+        seen: Vec::new(),
+        cookies: None,
+        sink: None,
+    };
+    if let Some(body) = req.to_json() {
+        let _ = crate::http::cookie_sync(&config.hub, &config.token, body);
+    }
+}
+
+/// One tick after a timer's pass: what it did printed, its problems printed only when
+/// they change (`cookies-said.json`, as the pass's own). Nothing when cookie sync is off
+/// here.
+pub fn once(paths: &Paths) {
+    let Ok(config) = Config::load(&paths.config) else {
+        return;
+    };
+    if !config.cookies.active() {
+        return;
+    }
+    let t = tick(paths, &config, &mut Engine::default());
+    for l in &t.lines {
+        println!("{l}");
+    }
+    let file = paths.state.with_file_name("cookies-said.json");
+    match crate::pass::said_in(paths, &file, &t.problems, false) {
+        crate::pass::Said::Unchanged => {}
+        crate::pass::Said::Cleared => println!("Cookie sync problems cleared."),
+        crate::pass::Said::Changed => {
+            for p in &t.problems {
+                eprintln!("problem: {p}");
+            }
+        }
+    }
+}
+
+/// `mixtaped daemon`'s cookie thread: a tick every [`TICK`] while either key is on here,
+/// with keyring keys and what it sent kept in memory between ticks. A problem is printed
+/// once, until it changes.
+pub fn serve(paths: &Paths) -> ! {
+    let mut engine = Engine::default();
+    let mut said: Vec<String> = Vec::new();
+    loop {
+        if let Ok(config) = Config::load(&paths.config)
+            && config.cookies.active()
+        {
+            let t = tick(paths, &config, &mut engine);
+            for l in &t.lines {
+                println!("{l}");
+            }
+            if t.problems != said {
+                for p in &t.problems {
+                    eprintln!("problem: {p}");
+                }
+                if t.problems.is_empty() && !said.is_empty() {
+                    println!("Cookie sync problems cleared.");
+                }
+                said = t.problems;
+            }
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mixtape_core::cookies::{Policy, Role, SameSite};
+
+    #[allow(clippy::needless_pass_by_value, reason = "built inline by each case")]
+    fn answer(json: serde_json::Value) -> SyncAnswer {
+        SyncAnswer::from_json(json.to_string().as_bytes()).unwrap()
+    }
+
+    fn policy() -> serde_json::Value {
+        serde_json::to_value(PolicyAnswer {
+            protocol: 1,
+            enabled: true,
+            role: Role::Sink,
+            browser: None,
+            policy: Policy::default(),
+            hard_block_hosts: vec!["hub.example.ts.net".into()],
+            hard_block_names: vec!["__Host-mixtape".into()],
+        })
+        .unwrap()
+    }
+
+    fn c(domain: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({ "domain": domain, "name": name, "path": "/", "host_only": false,
+            "secure": true, "http_only": true, "same_site": "lax", "expires": null,
+            "value": "not-a-real-value" })
+    }
+
+    fn injected(domain: &str, name: &str) -> InjectedCookie {
+        InjectedCookie {
+            key: CookieKey {
+                domain: domain.into(),
+                name: name.into(),
+                path: "/".into(),
+            },
+            host_only: false,
+        }
+    }
+
+    #[test]
+    fn a_sink_applies_an_answer_in_the_protocols_order() {
+        let sink = SinkState {
+            applied_gen: 4,
+            injected: vec![
+                injected("a.com", "x"),
+                injected("a.com", "y"),
+                injected("b.com", "z"),
+                injected("c.com", "w"),
+            ],
+            injected_at: None,
+        };
+        let a = answer(serde_json::json!({
+            "protocol": 1, "enabled": true, "role": "sink", "browser": null,
+            "policy": policy(), "generation": 7, "full": false,
+            "domains": ["a.com", "d.com"],
+            "cookies": [c("a.com", "x"), c("d.com", "n"), c("hub.example.ts.net", "s"),
+                        c("d.com", "__Host-mixtape")],
+            "delete": [{ "domain": "b.com" }, { "cookie": { "domain": "c.com", "name": "w", "path": "/" } }],
+        }));
+        let p = plan(&a, &sink);
+        let names = |v: &[(CookieKey, bool)]| -> Vec<String> {
+            v.iter()
+                .map(|(k, _)| format!("{}/{}", k.domain, k.name))
+                .collect()
+        };
+        assert_eq!(names(&p.delete), ["a.com/y", "b.com/z", "c.com/w"]);
+        let set: Vec<String> = p
+            .set
+            .iter()
+            .map(|c| format!("{}/{}", c.meta.key.domain, c.meta.key.name))
+            .collect();
+        assert_eq!(
+            set,
+            ["a.com/x", "d.com/n"],
+            "hard blocks are never injected"
+        );
+        let now: Vec<String> = p
+            .injected
+            .iter()
+            .map(|(k, _)| format!("{}/{}", k.domain, k.name))
+            .collect();
+        assert_eq!(now, ["a.com/x", "d.com/n"]);
+        assert_eq!(p.generation, 7);
+
+        // Full: everything injected goes, unless set again.
+        let a = answer(serde_json::json!({
+            "protocol": 1, "enabled": true, "role": "both", "browser": null,
+            "policy": policy(), "generation": 9, "full": true,
+            "domains": ["c.com"], "cookies": [c("c.com", "w")], "delete": [],
+        }));
+        let p = plan(&a, &sink);
+        assert_eq!(names(&p.delete), ["a.com/x", "a.com/y", "b.com/z"]);
+        assert_eq!(p.set.len(), 1);
+
+        // Not a sink: remove all, and start over later.
+        let a = answer(serde_json::json!({
+            "protocol": 1, "enabled": false, "role": "off", "browser": null,
+            "policy": policy(), "generation": 12, "delete": ["all"],
+        }));
+        let p = plan(&a, &sink);
+        assert_eq!(p.delete.len(), 4);
+        assert!(p.injected.is_empty());
+        assert_eq!(p.generation, 0);
+    }
+
+    #[test]
+    fn cookies_keep_their_length_and_refuse_non_utf8() {
+        let meta = CookieMeta {
+            key: CookieKey {
+                domain: "example.com".into(),
+                name: "n".into(),
+                path: "/".into(),
+            },
+            host_only: true,
+            secure: true,
+            http_only: false,
+            same_site: SameSite::Lax,
+            expires: None,
+            bound_hint: false,
+        };
+        let c = Cookie::new(meta.clone(), b"abc").unwrap();
+        assert_eq!(c.len, 3);
+        assert!(Cookie::new(meta, &[0xff, 0xfe]).is_none());
+    }
+}

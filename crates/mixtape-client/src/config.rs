@@ -142,6 +142,68 @@ pub struct Config {
     /// owner's sync. Unset: the first `adopt` folder inside such a checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_store: Option<String>,
+    /// Cookie sync's local consent (`[cookies]`, decision 0110): this machine's own key of
+    /// the two. The hub's role alone never starts capture or injection.
+    #[serde(default, skip_serializing_if = "CookiesConfig::is_default")]
+    pub cookies: CookiesConfig,
+}
+
+/// The CDP port a sink injects through unless `client.toml` says otherwise.
+pub const DEFAULT_CDP_PORT: u16 = 9223;
+
+/// `[cookies]` in `client.toml`: what this machine's owner agreed to here
+/// (`mixtaped cookies enable`), the browser `DevTools` port a sink injects through, and
+/// which browser profiles a source reads (`firefox:default-release`, `chrome:Default`, or
+/// a bare browser for its default profile; empty lets the hub's pick or the most recently
+/// used one decide).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CookiesConfig {
+    #[serde(default)]
+    pub source: bool,
+    #[serde(default)]
+    pub sink: bool,
+    #[serde(default = "default_cdp_port")]
+    pub cdp_port: u16,
+    #[serde(default)]
+    pub browsers: Vec<String>,
+}
+
+const fn default_cdp_port() -> u16 {
+    DEFAULT_CDP_PORT
+}
+
+impl Default for CookiesConfig {
+    fn default() -> Self {
+        Self {
+            source: false,
+            sink: false,
+            cdp_port: DEFAULT_CDP_PORT,
+            browsers: Vec::new(),
+        }
+    }
+}
+
+impl CookiesConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Either key turned on here: cookie sync has something to do on this machine.
+    #[must_use]
+    pub const fn active(&self) -> bool {
+        self.source || self.sink
+    }
+
+    /// The local half of the two keys, as the hub hears it.
+    #[must_use]
+    pub const fn consent(&self) -> mixtape_core::cookies::Consent {
+        mixtape_core::cookies::Consent {
+            source: self.source,
+            sink: self.sink,
+        }
+    }
 }
 
 /// Where project checkouts are looked for unless `client.toml` says otherwise.
@@ -202,6 +264,7 @@ impl fmt::Debug for Config {
             .field("adopt", &self.adopt)
             .field("project_roots", &self.project_roots)
             .field("memory_store", &self.memory_store)
+            .field("cookies", &self.cookies)
             .finish()
     }
 }
@@ -267,6 +330,21 @@ impl Config {
         let text = toml::to_string(self).map_err(|e| e.to_string())?;
         fsx::write_private(path, text.as_bytes())
             .map_err(|e| format!("can't write {}: {e}", path.display()))
+    }
+
+    /// Changes `[cookies]` in the file at `path` and nothing else: the file is read again
+    /// just before, so a change made meanwhile (a new pairing) isn't undone.
+    ///
+    /// # Errors
+    /// The file is missing, isn't valid, or couldn't be written.
+    pub fn update_cookies(
+        path: &Path,
+        change: impl FnOnce(&mut CookiesConfig),
+    ) -> Result<CookiesConfig, String> {
+        let mut config = Self::load(path)?;
+        change(&mut config.cookies);
+        config.save(path)?;
+        Ok(config.cookies)
     }
 }
 
@@ -340,6 +418,7 @@ mod tests {
             adopt: Vec::new(),
             project_roots: project_roots.iter().map(|s| (*s).to_owned()).collect(),
             memory_store: memory_store.map(str::to_owned),
+            cookies: CookiesConfig::default(),
         }
     }
 
@@ -402,5 +481,35 @@ mod tests {
             config(&["srv/work"], None).outside_home_writes(home.path()),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn cookies_are_off_unless_written_and_kept_through_a_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client.toml");
+        config(&["~/Projects"], None).save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[cookies]"), "{text}");
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.cookies, CookiesConfig::default());
+        assert!(!loaded.cookies.active());
+        let got = Config::update_cookies(&path, |c| {
+            c.source = true;
+            c.browsers = vec!["firefox:default-release".into()];
+        })
+        .unwrap();
+        assert!(got.source && !got.sink);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[cookies]"), "{text}");
+        assert!(text.contains("cdp-port = 9223"), "{text}");
+        let again = Config::load(&path).unwrap();
+        assert_eq!(again.cookies, got);
+        assert_eq!(again.hub, "https://hub.example.ts.net");
+        let partial: Config = toml::from_str(
+            "hub = \"h\"\nclient_id = \"c\"\ntoken = \"t\"\nmachine = \"m\"\n[cookies]\nsink = true\n",
+        )
+        .unwrap();
+        assert!(partial.cookies.sink && !partial.cookies.source);
+        assert_eq!(partial.cookies.cdp_port, DEFAULT_CDP_PORT);
     }
 }

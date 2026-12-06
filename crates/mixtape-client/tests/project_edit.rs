@@ -56,6 +56,7 @@ fn setup() -> Setup {
         adopt: Vec::new(),
         project_roots: vec!["~/Projects".into()],
         memory_store: None,
+        cookies: mixtape_client::config::CookiesConfig::default(),
     };
     Setup {
         paths: Paths::new(&home),

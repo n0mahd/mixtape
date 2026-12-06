@@ -129,6 +129,7 @@ fn the_timers_run_prints_a_standing_problem_once() {
         adopt: Vec::new(),
         project_roots: Vec::new(),
         memory_store: None,
+        cookies: mixtape_client::config::CookiesConfig::default(),
     }
     .save(&paths.config)
     .unwrap();
