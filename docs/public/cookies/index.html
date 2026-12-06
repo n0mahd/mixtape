@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cookie Sync — Mixtape Docs</title>
+<meta name="description" content="Carry browser sign-ins from the machine you browse on to your agent machines&#39; Chromium, one site at a time, with values encrypted on the hub.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mixtapeai.dev/cookies/">
+<link rel="alternate" type="text/markdown" title="Cookie Sync (Markdown)" href="https://docs.mixtapeai.dev/cookies.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mixtapeai.dev/cookies/">
+<meta property="og:title" content="Cookie Sync — Mixtape Docs">
+<meta property="og:description" content="Carry browser sign-ins from the machine you browse on to your agent machines&#39; Chromium, one site at a time, with values encrypted on the hub.">
+<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.4f6b9252.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li><li><a class="nav-link" href="/cookies/" aria-current="page"><span>Cookies</span></a></li><li><a class="nav-link" href="/artifacts/"><span>Artifacts</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow eyebrow-all">Using Mixtape</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/cookies.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/cookies.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Cookie Sync</h1>
+        <p class="page-lede">Carry browser sign-ins from the machine you browse on to your agent machines' Chromium, one site at a time, with values encrypted on the hub.</p>
+      </header>
+      <div class="prose">
+        <p>Cookie sync copies the sign-in cookies of sites you choose from one machine's browser (a <strong>source</strong>) to the Chromium browser on your agent machines (a <strong>sink</strong>), over your Tailscale network. Your agents can then use sites you are already signed in to, without you signing in again on every machine.</p>
+<p>It is optional and <strong>off by default</strong>. It is the most sensitive thing Mixtape holds, so read <a href="#what-it-costs">what it costs</a> before you turn it on.</p>
+<h2 id="how-it-works">How it works<a class="heading-anchor" href="#how-it-works" aria-label="Link to How it works">#</a></h2>
+<ol><li>A source machine reads its browser's cookie store, read-only, every 30 seconds.</li><li>It drops every cookie your policy doesn't keep, and the hub's own cookies, before anything leaves the machine.</li><li>The hub encrypts each kept site's cookies into its vault.</li><li>Each sink machine fetches the kept cookies and puts them into its running Chromium through the browser's local DevTools port.</li></ol>
+<p>Cookie values never go in git, a signed update, a hub page, the CLI's output or a log. Pages and commands show metadata only: domains, cookie names, flags and expiry.</p>
+<h2 id="turn-it-on">Turn it on<a class="heading-anchor" href="#turn-it-on" aria-label="Link to Turn it on">#</a></h2>
+<ol><li>On the hub, open <strong>Settings → Cookies</strong> and turn it on. This needs a fresh passkey tap.</li><li>Open the <strong>Cookies</strong> page (<code>/cookies</code>). Under <strong>Machines</strong>, give each machine a role: <strong>Off</strong>, <strong>Source</strong>, <strong>Sink</strong> or <strong>Both</strong>. For a source, pick which browser to read.</li><li>On each machine, give that machine's own consent (below).</li></ol>
+<p>A machine does nothing until <strong>both keys</strong> agree: the role you gave it on the hub, and its own consent in <code>client.toml</code>. Either one alone does nothing. The <strong>Machines</strong> list shows a mark for each consent a machine has given.</p>
+<h3 id="on-a-source-machine">On a source machine<a class="heading-anchor" href="#on-a-source-machine" aria-label="Link to On a source machine">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped cookies enable --source</code></pre></div>
+<p>By default the source reads the browser the hub picked for it, or the most recently used profile. To name one, add <code>--browser</code> (repeatable), with an optional profile:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped cookies enable --source --browser firefox:default-release
+mixtaped cookies enable --source --browser chrome:Default</code></pre></div>
+<h3 id="on-a-sink-machine">On a sink machine<a class="heading-anchor" href="#on-a-sink-machine" aria-label="Link to On a sink machine">#</a></h3>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped cookies enable --sink                  # uses DevTools port 9223
+mixtaped cookies enable --sink --cdp-port 9300  # or pick another port</code></pre></div>
+<p>Then start the agent machine's Chromium browser with the DevTools port on, for example:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">chromium --remote-debugging-port=9223</code></pre></div>
+<p>Before sending any cookie, <code>mixtaped</code> checks that the browser listening on <code>127.0.0.1:&lt;port&gt;</code> runs as your own OS user. It never connects to any other address.</p>
+<p>The consent lives in <code>[cookies]</code> in <code>~/.config/mixtape/client.toml</code> (<code>source</code>, <code>sink</code>, <code>cdp-port</code>, <code>browsers</code>). Withdraw it with <code>mixtaped cookies disable</code> (both), <code>--source</code> or <code>--sink</code>. Disabling a sink first removes every cookie Mixtape put into its browser, while the browser is open.</p>
+<h2 id="supported-browsers">Supported browsers<a class="heading-anchor" href="#supported-browsers" aria-label="Link to Supported browsers">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Browser</th><th>Family</th><th>Can be a source</th><th>Can be a sink</th></tr></thead><tbody><tr><td>Firefox, Zen, LibreWolf, Floorp</td><td>Firefox</td><td>Yes</td><td>No</td></tr><tr><td>Chrome, Chromium, Brave, Edge, Arc, Dia, Ardia</td><td>Chromium</td><td>Yes</td><td>Yes</td></tr></tbody></table></div>
+<p>Sinks are Chromium only, because injection uses the Chrome DevTools Protocol. Browsers are read on Linux and macOS.</p>
+<aside class="callout callout-tip" role="note"><p class="callout-title">tip</p><p><strong>macOS Keychain.</strong> Chromium browsers on macOS encrypt cookies with a key kept in the Keychain (&quot;Chrome Safe Storage&quot; and similar). When <code>mixtaped</code> starts and macOS asks to let it read that item, choose <strong>Allow</strong>, not <strong>Always Allow</strong>. <strong>Always Allow</strong> adds the <code>security</code> tool to the item's access list, so any program you run could then read that key without asking.</p></aside>
+<h2 id="choose-which-sites-sync">Choose which sites sync<a class="heading-anchor" href="#choose-which-sites-sync" aria-label="Link to Choose which sites sync">#</a></h2>
+<p>The <strong>Cookies</strong> page has two modes:</p>
+<ul><li><strong>Allowlist</strong> (default): only the sites you keep sync. Nothing syncs until you keep one. New domains a source sees wait under <strong>To review</strong> on Home until you choose <strong>Keep</strong> or leave them.</li><li><strong>Blocklist</strong>: every site syncs except the ones you revoke. Switching to Blocklist needs a fresh passkey tap; switching back to Allowlist never does.</li></ul>
+<p>For each domain, or each cookie inside it:</p>
+<ul><li><strong>Keep</strong> puts it in the vault and sends it to your sinks.</li><li><strong>Revoke</strong> removes it from the vault and from every sink's browser, and stops it syncing again.</li></ul>
+<p><strong>Revoke all</strong> (a fresh passkey tap) empties the vault, marks every kept site as revoked, and tells every sink to remove every cookie Mixtape gave it.</p>
+<aside class="callout callout-important" role="note"><p class="callout-title">important</p><p>Revoking removes Mixtape's copies, not the session itself. The session stays valid at the site until you sign out there. If you think a machine or the hub was compromised, sign out at each site too.</p></aside>
+<h2 id="turn-it-off">Turn it off<a class="heading-anchor" href="#turn-it-off" aria-label="Link to Turn it off">#</a></h2>
+<p>Turn the switch in <strong>Settings → Cookies</strong> off. This never asks for a passkey tap, so stopping is always one click. It empties the vault and tells every sink to remove what it was given.</p>
+<p>A CLI token can list, revoke and turn cookie sync off, but never turn it on, keep a site, switch to Blocklist or revoke all.</p>
+<h2 id="what-is-never-synced">What is never synced<a class="heading-anchor" href="#what-is-never-synced" aria-label="Link to What is never synced">#</a></h2>
+<p>Whatever the policy says, the hub's own address and its sign-in cookie <code>__Host-mixtape</code> are never captured or injected, so no machine can carry your hub session. The hub enforces this, and so does each machine on its own, whatever the hub sends.</p>
+<h2 id="where-values-are-kept">Where values are kept<a class="heading-anchor" href="#where-values-are-kept" aria-label="Link to Where values are kept">#</a></h2>
+<ul><li>Each kept site's cookies are one encrypted file in <code>&lt;state_dir&gt;/cookies/vault/</code>, encrypted to the hub keystore's key. The file name is a hash, so it doesn't say which site it holds.</li><li>Metadata (names, flags, expiry, roles) lives in <code>&lt;state_dir&gt;/cookies/index.json</code>.</li><li><code>mixtape-hub keystore export</code> does not include cookie values.</li><li>A sink remembers only which cookies it injected (<code>cookies.json</code>, mode <code>0600</code>), so it removes exactly those and nothing the browser had of its own.</li></ul>
+<h2 id="check-a-machine">Check a machine<a class="heading-anchor" href="#check-a-machine" aria-label="Link to Check a machine">#</a></h2>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped cookies status        # this machine's consent, its hub role, what was injected
+mixtaped cookies doctor        # browsers found, whether they decrypt, the DevTools port
+mixtaped cookies sync          # run one sync now</code></pre></div>
+<p><code>mixtaped cookies doctor</code> prints counts only, never a cookie's name or value. It shows this machine's consent, the hub's role for it, each browser profile found and how many of its cookies decrypt, and whether a browser answers on the DevTools port. See <a href="/troubleshooting/#cookie-sync">Troubleshooting</a> for what its lines mean.</p>
+<p>From any machine with a CLI token, you can also manage the hub's side: see <a href="/cli/#cookie-sync-mixtaped-cookies"><code>mixtaped cookies</code></a>.</p>
+<h2 id="what-it-costs">What it costs<a class="heading-anchor" href="#what-it-costs" aria-label="Link to What it costs">#</a></h2>
+<p>Whoever takes over the hub machine holds live sessions for every site you keep, until you sign out at each one. The two-key consent, the hard blocks, Allowlist mode and one-click Off limit that, but they don't remove it. See <a href="/security/#cookie-sync">Security</a>.</p>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/sync-and-updates/"><span class="pager-dir">← Previous</span><span class="pager-title">Sync &amp; updates</span></a>
+          <a class="pager-card next" href="/artifacts/"><span class="pager-dir">Next →</span><span class="pager-title">Artifacts</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#how-it-works">How it works</a></li><li><a class="toc-link depth-2" href="#turn-it-on">Turn it on</a></li><li><a class="toc-link depth-3" href="#on-a-source-machine">On a source machine</a></li><li><a class="toc-link depth-3" href="#on-a-sink-machine">On a sink machine</a></li><li><a class="toc-link depth-2" href="#supported-browsers">Supported browsers</a></li><li><a class="toc-link depth-2" href="#choose-which-sites-sync">Choose which sites sync</a></li><li><a class="toc-link depth-2" href="#turn-it-off">Turn it off</a></li><li><a class="toc-link depth-2" href="#what-is-never-synced">What is never synced</a></li><li><a class="toc-link depth-2" href="#where-values-are-kept">Where values are kept</a></li><li><a class="toc-link depth-2" href="#check-a-machine">Check a machine</a></li><li><a class="toc-link depth-2" href="#what-it-costs">What it costs</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

@@ -61,6 +61,23 @@ Mixtape keeps your complete AI agent setup in one private, git-backed hub (`mixt
   </a>
 </div>
 
+## Optional extras
+
+Two optional features build on the hub. Both are off until you turn them on in **Settings**.
+
+<div class="card-grid card-grid-2">
+  <a class="card" href="/cookies/">
+    <span class="card-bar"></span>
+    <strong>Cookies</strong>
+    <span>Carry browser sign-ins from the machine you browse on to your agent machines' Chromium, site by site.</span>
+  </a>
+  <a class="card" href="/artifacts/">
+    <span class="card-bar"></span>
+    <strong>Artifacts</strong>
+    <span>Publish pages and small sites from your agents to the hub, keep every version, and share them.</span>
+  </a>
+</div>
+
 ## How the pieces fit together
 
 | Component | Where it runs | What it does |
@@ -78,4 +95,4 @@ Every page on `docs.mixtapeai.dev` is also served as clean Markdown:
 - **Complete docs in one file:** [`/llms-full.txt`](/llms-full.txt)
 - **Single page Markdown:** append `.md` to any page slug (for example, [`/quick-start.md`](/quick-start.md), [`/mcp-tools.md`](/mcp-tools.md), or [`/cli.md`](/cli.md)).
 
-If you are an agent running on a paired machine and the user asks you to add or edit a skill, instruction, memory note, hook, or MCP server, start with [Using Mixtape as an AI Agent](/agents/).
+If you are an agent running on a paired machine and the user asks you to add or edit a skill, instruction, memory note, hook, or MCP server, or to publish a page as an artifact, start with [Using Mixtape as an AI Agent](/agents/).

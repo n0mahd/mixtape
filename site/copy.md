@@ -79,6 +79,9 @@ only for the wordmark and the tagline.
   3. `03` **Approved by you:** `Every update waits for a quick passkey tap before leaving the hub.`
   4. `04` **Syncs every machine:** `Laptops, desktops, and servers pull updates automatically — and keep working offline.`
   5. `05` **Holds your MCPs:** `Runs shared MCP servers on the hub and keeps their API keys locked away, never in git.`
+- **Optional extras line** (under the lede, muted, no ribbon or stripe of its own):
+  `Optional on the hub, off until you turn them on: Cookies carries browser sign-ins to your agent machines, site by site, and Artifacts publishes the pages your agents make, with every version kept.`
+  (`Cookies` links to `https://docs.mixtapeai.dev/cookies/`, `Artifacts` to `https://docs.mixtapeai.dev/artifacts/`.)
 
 ## 5. Hub core and footer
 

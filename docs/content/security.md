@@ -56,6 +56,28 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 - Preserves any local file or edit it replaces under `~/.local/state/mixtape-client/replaced/` before writing.
 - Keeps local repo copies read-only between checkouts and re-checks target bytes immediately before atomic writes so hand edits made concurrently are never clobbered.
 
+## Cookie sync
+
+[Cookie sync](/cookies/) is off by default and is the most sensitive thing Mixtape holds.
+
+- **Two keys.** A machine reads or receives cookies only when you gave it a role on the hub *and* it agreed on its own (`mixtaped cookies enable`, stored in its `client.toml`).
+- **Taps to widen, one click to stop.** Turning cookie sync on, switching to Blocklist mode and **Revoke all** need a fresh passkey tap. Turning it off, switching back to Allowlist and revoking one site never do. A CLI token can only take away.
+- **Never synced:** the hub's own address and its session cookie `__Host-mixtape`, whatever the policy says. The hub and each machine both enforce this. A source drops refused cookies before anything is sent.
+- **Encrypted at rest.** Each kept site's cookies are one age-encrypted file in `<state_dir>/cookies/vault/`, encrypted to the keystore's key and named by a hash. No value goes in git, a page, the CLI's output, a log or `keystore export`. The sync answer is never compressed or cached.
+- **Local injection only.** A sink injects only through DevTools on `127.0.0.1`, after checking that the listening browser runs as the same OS user.
+- **What it costs.** Whoever takes over the hub holds live sessions for every kept site. Revoke removes Mixtape's copies from the hub and your agent machines' browsers, but the session stays valid at the site until you sign out there. After a suspected compromise, sign out at each site.
+
+## Artifacts
+
+[Artifacts](/artifacts/) are off by default. Every published page is treated as untrusted.
+
+- **No hub powers.** The hub's preview (`/a/…`) runs each page in a sandbox with an opaque origin, never the hub's own. Its scripts can't read the hub's cookies or storage or call the hub as you. Its files load only through a short-lived signed preview grant, other web sites can't load them, and hub pages can't run them.
+- **A separate public listener.** Public artifacts and share links are served by `artifact_bind`, which has none of the hub's routes and never reads or sets a cookie. Wildcard domains serve only public artifacts, and versioned addresses serve only versions that went live while public, never unpromoted previews.
+- **Share links** keep only a hash of their token. Passwords are stored as PBKDF2-HMAC-SHA256 with 600,000 rounds, with five tries per link every 15 minutes, and unlock a signed 12-hour path grant instead of a cookie.
+- **Agents publish to preview.** An agent's publish to a public or shared artifact never goes live on its own. On paired machines `mixtaped artifacts` acts as the machine unless you pass `--as-owner` in a terminal. Agents can't change who sees an artifact, share links, domains or the Artifacts switch, or delete anything.
+- **No secrets.** Every uploaded file is scanned for text that looks like a key, token or password; a match refuses the whole publish.
+- **Never code.** Artifacts stay outside git and signed updates. The read-only copy on each machine is never executable.
+
 ## Release provenance
 
 Prebuilt GitHub releases include `SHA256SUMS` (checked by `deploy/get.sh` and `deploy/install.sh`) and GitHub build-provenance attestations on tagged releases. You can verify any release artifact manually with:

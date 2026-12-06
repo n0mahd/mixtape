@@ -140,3 +140,52 @@ The hub requires root-owned `bubblewrap` (`/usr/bin/bwrap` or `/bin/bwrap`, or `
 ### `project_roots` outside `$HOME` fails on Linux
 
 `mixtaped.service` runs with `ProtectSystem=strict`. Run `mixtaped sandbox-paths` to print the `ReadWritePaths=` lines needed for paths outside `$HOME`, add them to your unit (or re-run the installer), and reload systemd (`systemctl --user daemon-reload`).
+
+## Cookie sync
+
+Start with `mixtaped cookies doctor` on the machine. It prints counts only, never cookie names or values. See [Cookie Sync](/cookies/).
+
+### Nothing syncs
+
+Both keys must agree. The doctor's first lines show this machine's consent (`source on/off, sink on/off`) and the role the hub gave it. If the consent is off, run `mixtaped cookies enable --source` or `--sink`. If the role is off, set it on the hub's **Cookies** page. In **Allowlist** mode, nothing syncs until you **Keep** at least one site.
+
+### "CDP on 127.0.0.1:9223: … A sink needs its Chromium browser started with --remote-debugging-port=9223"
+
+No browser answers on the sink's DevTools port. Start the agent machine's Chromium with `--remote-debugging-port=9223` (or the port you set with `mixtaped cookies enable --sink --cdp-port N`). Firefox-family browsers can't be sinks.
+
+### "refusing CDP port …: owned by another user"
+
+The browser listening on that port runs as a different OS user, so `mixtaped` won't send it anything. Start the browser as the same user that runs `mixtaped`, or pick a port no other user's browser uses.
+
+### "… can't be decrypted here"
+
+A Chromium browser's cookies are encrypted with a key from the OS keyring. On macOS, choose **Allow** when the Keychain asks for the browser's Safe Storage after `mixtaped` starts (not **Always Allow**, which lets any program read that key without asking). On Linux, the key comes from the Secret Service through `secret-tool` when it is installed; check that your keyring is unlocked.
+
+### Revoked, but still signed in
+
+Revoke removes Mixtape's copies from the hub and from your agent machines' browsers. The session itself stays valid at the site until you sign out there.
+
+## Artifacts
+
+### "… need the public listener: set artifact_bind in hub.toml."
+
+Public artifacts, share links and custom domains are served by a separate public listener. Set `artifact_bind` (and `artifact_public_url` for share links) in `~/.config/mixtape/hub.toml`, point a proxy at it, and restart the hub. See [Optional Artifacts settings](/install-hub/#optional-artifacts-settings).
+
+### A domain's check fails
+
+**Check now** looks for the TXT record at `_mixtape-challenge.<domain>`, then fetches a small file over HTTPS through your proxy.
+
+- **TXT record not found:** DNS changes can take a few minutes. If they still don't show, set `artifact_dns_resolver` in `hub.toml` to a public resolver such as `9.9.9.9:53` and restart the hub.
+- **"… isn't reaching the public listener yet":** the domain resolves, but your proxy isn't forwarding it to `artifact_bind`. Use the proxy setup shown on the domain's page, and check that the proxy can reach the listener's address.
+
+### Styles, scripts or images are missing
+
+Use relative links between files (`css/site.css`, not `/css/site.css`). An artifact is served under `/a/<slug>/` on the hub and under `/s/<token>/` for share links, so links that start with `/` point outside it there.
+
+### A publish is refused for a secret
+
+Every file is checked for text that looks like a key, token or password. Remove it from the file and publish again. Keys belong in the hub keystore, never in a page.
+
+### An agent's publish didn't go live
+
+An agent's publish to a public artifact, or one with a live share link, always lands in preview. Open the artifact on the hub and **Promote** the version.

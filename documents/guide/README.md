@@ -33,6 +33,13 @@ Mixtape is early software by one developer: expect breaking changes.
 4. [Troubleshooting](troubleshooting.md): common problems and their fixes.
 5. [Security](security.md): who can change what, in plain terms.
 
+Optional features are documented on the docs site:
+
+- [Cookies](https://docs.mixtapeai.dev/cookies/): carry browser sign-ins to your agent
+  machines' Chromium, site by site.
+- [Artifacts](https://docs.mixtapeai.dev/artifacts/): publish pages and small sites from
+  your agents to the hub, keep every version, and share them.
+
 ## What works today
 
 - Viewing and editing skills, instruction files, memory, hooks, subagents and MCP servers
@@ -40,3 +47,5 @@ Mixtape is early software by one developer: expect breaking changes.
 - Encrypted MCP secrets keystore and sandboxed hub-run (`bubblewrap`) and remote MCP gateway.
 - mixtaped on Linux (x86_64 and ARM) and macOS (Apple silicon and Intel), with signed
   self-updates and Local Mixtape (`mixtaped ui`).
+- Optional cookie sync (Settings → Cookies) and Artifacts (Settings → Artifacts), both off
+  by default.

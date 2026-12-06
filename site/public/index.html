@@ -278,6 +278,8 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
 .foot-r { justify-self: end; text-align: right; }
 .foot-links { margin: 0; font-size: 14.5px; color: var(--muted); }
 .foot-links a { color: var(--soft); text-underline-offset: 3px; }
+.hub-more { margin: 14px 0 0; max-width: 34em; font-size: 15px; line-height: 1.55; color: var(--muted); text-wrap: pretty; }
+.hub-more a { color: var(--soft); text-underline-offset: 3px; }
 
 /* tape transport: counter + tour */
 .transport { position: fixed; right: 16px; bottom: 16px; z-index: 30; display: flex; align-items: center; gap: 10px; padding: 6px 6px 8px 14px; overflow: hidden; background: rgba(10, 10, 12, .88); border: 1px solid var(--hair-strong); border-radius: 999px; box-shadow: 0 10px 30px rgba(0, 0, 0, .5); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); font-family: var(--mono); font-size: 12px; color: var(--soft); }
@@ -603,6 +605,7 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
         <p class="eyebrow">the hub</p>
         <h2 id="hub-h">What is a Hub?</h2>
         <p class="lede">Whichever machine you pick to hold your source of truth and run your shared MCP servers. No cloud account — every other machine syncs with it.</p>
+        <p class="hub-more">Optional on the hub, off until you turn them on: <a href="https://docs.mixtapeai.dev/cookies/">Cookies</a> carries browser sign-ins to your agent machines, site by site, and <a href="https://docs.mixtapeai.dev/artifacts/">Artifacts</a> publishes the pages your agents make, with every version kept.</p>
       </div>
       <ol class="cols" id="cols">
         <li class="ch c1">

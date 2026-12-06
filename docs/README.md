@@ -20,7 +20,7 @@ node docs/verify.mjs         # Playwright visual/layout checks across phone, tab
 `--check` runs in CI (`.github/workflows/ci.yml`) and fails when:
 
 - any internal link or `#anchor` is broken,
-- any MCP tool in `crates/mixtape-web/src/core_mcp/tools.json` is missing from `docs/content/mcp-tools.md`,
+- any MCP tool in `crates/mixtape-web/src/core_mcp/tools.json` or `artifact_tools.json` is missing from `docs/content/mcp-tools.md`,
 - any CLI noun in `crates/mixtape-client/src/cli/mod.rs` is missing from `docs/content/cli.md`, or
 - `docs/public/` is out of date with `docs/content/` and `docs/assets/`.
 

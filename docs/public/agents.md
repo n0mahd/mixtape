@@ -34,6 +34,7 @@ Every paired machine has access to the `mixtape` MCP server (via `<hub>/gateway/
 1. Inspect state with `mixtape_status`, `list_machines`, `list_skills`, `read_skill`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_hooks`, `read_hook`, `list_mcp_servers`, and `list_proposals`.
 2. Apply changes with `upsert_skill`, `delete_skill`, `set_skill_agents`, `set_skill_placement`, `add_skill_from_github`, `upsert_instruction`, `upsert_memory`, `upsert_hook`.
 3. Every write tool creates a single git commit on the hub tagged `Mixtape-Change: mcp`.
+4. When the owner has turned on [Artifacts](/artifacts/), seven more tools appear for publishing pages: `list_artifacts`, `read_artifact`, `read_artifact_file`, `publish_artifact`, `promote_artifact`, `list_artifact_comments` and `reply_artifact_comment`. They don't commit to git. See [Artifacts](#artifacts) below.
 
 See the complete schema for every tool in [Built-in MCP Server Reference](/mcp-tools/).
 
@@ -66,3 +67,17 @@ See the full command list in [CLI Reference](/cli/).
 - **Owner-only boundaries:** Adding or removing passkeys, resuming background sync, and publishing new `mixtaped` binary digests always require the owner's passkey in the hub UI.
 - **Never handle raw secrets:** Never write API keys or tokens into `mcp.toml`, skills, memory notes, hooks, or chat. Instruct the user to store secrets in **MCP → Secrets** on the hub or run `mixtaped mcp secrets set <name>` themselves (it reads from stdin or a hidden prompt), then reference `{secret:<name>}` (for `hub` servers) or `key = "<name>"` (for `remote` servers).
 - **Respect hub refusals:** If the hub refuses a write (secret detected, invalid hook manifest, flagged GitHub skill, dirty project file, or branch other than `main`), report the exact reason to the user rather than working around it locally.
+
+## Artifacts
+
+When the owner has turned on [Artifacts](/artifacts/), publish pages you make for the user to the hub instead of handing them a file path:
+
+- Publish with `publish_artifact`, or from a shell with `mixtaped artifacts publish <folder|file> --slug <name>`, and give the user the hub link from the answer.
+- Use relative links between files. Text that looks like a key, token or password refuses the publish.
+- To address the owner's review notes, read them with `list_artifact_comments`, publish a new version, then answer with `reply_artifact_comment`.
+- A publish to a public or shared artifact lands in **preview**; tell the user it is waiting for them to promote it. You can't change visibility, share links, domains, or delete artifacts.
+- Every paired machine has a read-only copy of live and preview versions under `~/.local/share/mixtape/artifacts/<slug>/`.
+
+While Artifacts is on, Mixtape also installs the built-in `mixtape-artifacts` skill and a quiet `PostToolUse` hook. After you write an `.html`, `.htm` or `.svg` file outside a git repository, the hook adds a short reminder to publish it. It never blocks you.
+
+There are no MCP tools for [cookie sync](/cookies/). Don't try to read or copy browser cookies yourself; the owner manages cookie sync on the hub.

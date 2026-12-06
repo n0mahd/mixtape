@@ -115,7 +115,63 @@ mixtaped settings show [--json]
 mixtaped settings set [--push-after-save true|false] [--auto-update true|false]
 mixtaped sync status [--json]
 mixtaped sync pause                  # pause background sync immediately (resuming needs your passkey on the hub)
+mixtaped settings artifacts on|off   # turn Artifacts on or off on the hub
 ```
+
+### Cookie sync (`mixtaped cookies`)
+
+See [Cookie Sync](/cookies/). These commands run on the machine itself and need no CLI token; they set this machine's own consent in `[cookies]` in `client.toml` (the owner's role on the hub is the other key):
+
+```sh
+mixtaped cookies enable --source [--browser firefox[:profile]]...   # this machine may send its browser's cookies
+mixtaped cookies enable --sink [--cdp-port N]                       # this machine may receive them (default port 9223)
+mixtaped cookies disable [--source | --sink]    # withdraw consent; --sink first removes what was injected
+mixtaped cookies status [--json]                # consent, hub role, injected count
+mixtaped cookies doctor                         # browsers, decryption, DevTools port (counts only)
+mixtaped cookies sync                           # run one sync now
+```
+
+These manage the hub's side and use your CLI token. They show metadata only, never values, and can only take away:
+
+```sh
+mixtaped cookies list [--domain D] [--json]     # what the hub keeps
+mixtaped cookies revoke <domain> [--name N --path P]
+mixtaped cookies off                            # turn cookie sync off and empty the vault
+mixtaped cookies revoke-all                     # needs your passkey: prints the hub page to do it
+```
+
+### Artifacts (`mixtaped artifacts`)
+
+See [Artifacts](/artifacts/). Artifacts must be on (`mixtaped settings artifacts on`).
+
+```sh
+mixtaped artifacts publish <folder|file.html|file.md|file.zip> --slug S [--title T] [--message M] [--preview]
+mixtaped artifacts list [--json]
+mixtaped artifacts show <slug> [--json]
+mixtaped artifacts versions <slug> [--json]
+mixtaped artifacts promote <slug> <version>
+mixtaped artifacts rollback <slug> [version]
+mixtaped artifacts export <slug> [--version N] [--out file.zip]
+mixtaped artifacts pull <slug> [--version N] [--out folder]
+mixtaped artifacts comments <slug> [--version N] [--unresolved] [--json]
+mixtaped artifacts reply <slug> <comment-id> <text> [--resolve]
+mixtaped artifacts share <slug> [--label L] [--version N] [--expires 7d] [--password]
+mixtaped artifacts shares <slug> [--json]
+mixtaped artifacts unshare <slug> <share-id>
+mixtaped artifacts visibility <slug> private|public
+mixtaped artifacts domains [list]
+mixtaped artifacts domains add <name> [--target T]
+mixtaped artifacts domains check <name>
+mixtaped artifacts domains attach <name> --target T
+mixtaped artifacts domains remove <name>
+mixtaped artifacts delete <slug>
+mixtaped artifacts restore <slug>
+```
+
+`publish` uploads only changed files and prints the hub links. `share --password` reads the password from standard input or a hidden prompt, never from an argument.
+
+> [!NOTE]
+> **`--as-owner`.** On a paired machine, `mixtaped artifacts …` acts as the machine, with an agent's narrower powers: its publishes to public or shared artifacts land in preview, and it can't change visibility, share links or domains, delete, restore, or resolve comments. Add `--as-owner` from an interactive terminal to use your saved CLI token instead. On a workstation that only has a CLI token and isn't paired, the CLI token is used.
 
 ## `mixtape-hub` — hub server commands
 

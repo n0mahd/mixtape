@@ -4,7 +4,7 @@
 
 Source: https://docs.mixtapeai.dev/mcp-tools/
 
-Every Mixtape hub exposes a built-in Streamable HTTP MCP server at `<hub>/gateway/mixtape`. Paired machines authenticate with their per-machine gateway token. Every write tool commits to git on the hub (`Mixtape-Change: mcp`) and syncs automatically while background sync is on.
+Every Mixtape hub exposes a built-in Streamable HTTP MCP server at `<hub>/gateway/mixtape`. Paired machines authenticate with their per-machine gateway token. Every write tool commits to git on the hub (`Mixtape-Change: mcp`) and syncs automatically while background sync is on. The [artifact tools](#artifact-tools) are the exception: artifacts live on the hub outside git.
 
 ## Read tools
 
@@ -193,3 +193,78 @@ Creates or updates a Global hook (`hook.toml`, `run.sh`, and executable carried 
 | `timeout` | `integer \| null` | No | Optional timeout in seconds. |
 | `harnesses` | `string[] \| null` | No | Optional list of supporting harness IDs (omit for all supporting harnesses). |
 | `machines` | `string[] \| null` | No | Optional list of machine names to restrict the hook to. |
+
+## Artifact tools
+
+These seven tools appear only while [Artifacts](/artifacts/) is on. They act with an agent's narrower powers: an agent may publish, promote a private artifact nobody else can see, and read and answer comments. A publish to an artifact others can see (public, or with a live share link) always lands in **preview** for the owner to promote. Agents can't change visibility, share links or domains, delete or restore artifacts, resolve comments, or turn Artifacts on or off.
+
+There are no cookie tools: [cookie sync](/cookies/) is managed only on the hub and with `mixtaped cookies`.
+
+### `list_artifacts`
+
+Lists the owner's artifacts: each one's slug, title, visibility, live and preview version, and hub links.
+
+- **Arguments:** none (`{}`).
+
+### `read_artifact`
+
+Reads one artifact: its details, its versions (newest first), one version's files (the live one unless `version` is given), the hub links to preview it, and where the read-only copy is on paired machines (`~/.local/share/mixtape/artifacts/<slug>/live`).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | The artifact's name, such as `"q3-report"`. |
+| `version` | `integer` | No | A version number. Default: live, else preview, else the newest. |
+
+### `read_artifact_file`
+
+Reads one text file (HTML, CSS, JS, Markdown, SVG, JSON and the like, at most 1 MiB) of an artifact's version.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | The artifact's name. |
+| `path` | `string` | Yes | The file's path in the site, such as `"index.html"`. |
+| `version` | `integer` | No | Default: live, else preview, else the newest. |
+
+### `publish_artifact`
+
+Publishes a new version of an artifact (created if new) with its files inline, at most 8 MiB in all. With `base_version`, the files given replace or add to that version's files and `delete_paths` drops some; without it, the files given are the whole version. Use relative links between files. The answer has the hub links to give the user. Text that looks like a key, token or password refuses the publish.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | 1–50 of `a-z`, `0-9` and single hyphens. |
+| `files` | `array` | Yes | `{ "path": "index.html", "content": "...", "encoding": "utf8" }` items. `encoding` is `"utf8"` (default) or `"base64"` for images and other binary files. |
+| `title` | `string` | No | The artifact's title. |
+| `message` | `string` | No | What changed in this version. |
+| `base_version` | `integer` | No | Start from this version's files. |
+| `delete_paths` | `string[]` | No | Paths of the base version to leave out. |
+| `target` | `string` | No | `"live"` (default) or `"preview"`. Public or shared artifacts always get `"preview"`. |
+
+### `promote_artifact`
+
+Makes a version of a private artifact live, or rolls back to an older one. An agent can't promote an artifact others can see; the owner does that in the hub.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | The artifact's name. |
+| `version` | `integer` | Yes | The version to make live. |
+
+### `list_artifact_comments`
+
+Lists the comments on an artifact (the owner's review notes), optionally for one version or only those not resolved yet. Address them in a new version, then answer with `reply_artifact_comment`.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | The artifact's name. |
+| `version` | `integer` | No | Only comments on this version. |
+| `unresolved_only` | `boolean` | No | Only comments not resolved yet. |
+
+### `reply_artifact_comment`
+
+Replies to a comment on an artifact, such as "Fixed in v4". Only the owner resolves comments, so `resolve` is refused for agents.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | The artifact's name. |
+| `comment_id` | `string` | Yes | The comment to answer. |
+| `body` | `string` | Yes | The reply. |
+| `resolve` | `boolean` | No | Refused for agents. |

@@ -16,6 +16,15 @@ The hub runs on Linux. mixtaped, the client, runs on Linux (x86_64 and ARM) and 
   agent's own config (Claude Code, Codex, OpenCode, Pi, Antigravity and others) and
   reports what it applied.
 
+Two optional features, off until you turn them on in the hub's Settings:
+
+- **[Cookies](https://docs.mixtapeai.dev/cookies/):** carry browser sign-ins from the machine
+  you browse on to your agent machines' Chromium, site by site. Values are encrypted on the
+  hub and never go in git.
+- **[Artifacts](https://docs.mixtapeai.dev/artifacts/):** you or your agents publish HTML,
+  Markdown and SVG pages or small static sites to the hub. Every version is kept; share
+  them with a link or on your own domain.
+
 Mixtape is early software by one developer. It works day to day, but expect breaking
 changes between versions. The desktop tray app (`desktop/`) is a first slice: it builds
 from source on Linux and isn't packaged yet.

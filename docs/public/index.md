@@ -8,6 +8,10 @@ Mixtape keeps your complete AI agent setup in one private, git-backed hub (`mixt
 
 ## The five things Mixtape carries
 
+## Optional extras
+
+Two optional features build on the hub. Both are off until you turn them on in **Settings**.
+
 ## How the pieces fit together
 
 | Component | Where it runs | What it does |
@@ -25,4 +29,4 @@ Every page on `docs.mixtapeai.dev` is also served as clean Markdown:
 - **Complete docs in one file:** [`/llms-full.txt`](/llms-full.txt)
 - **Single page Markdown:** append `.md` to any page slug (for example, [`/quick-start.md`](/quick-start.md), [`/mcp-tools.md`](/mcp-tools.md), or [`/cli.md`](/cli.md)).
 
-If you are an agent running on a paired machine and the user asks you to add or edit a skill, instruction, memory note, hook, or MCP server, start with [Using Mixtape as an AI Agent](/agents/).
+If you are an agent running on a paired machine and the user asks you to add or edit a skill, instruction, memory note, hook, or MCP server, or to publish a page as an artifact, start with [Using Mixtape as an AI Agent](/agents/).

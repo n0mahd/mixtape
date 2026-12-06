@@ -91,6 +91,26 @@ public_url = "https://hub.example.ts.net:7443"   # passkeys are bound to this or
 > [!IMPORTANT]
 > Passkeys are cryptographically bound to `public_url`. Pick the hostname and port once; omitting `public_url` puts the hub in read-only mode.
 
+### Optional Artifacts settings
+
+These keys matter only if you use [Artifacts](/artifacts/) and want public artifacts, share links or custom domains. Without them, Artifacts still works privately inside the hub.
+
+```toml
+# artifact_bind = "127.0.0.1:8787"                  # the public listener for public artifacts and share links
+# artifact_public_url = "https://share.example.org" # the address share links use
+# artifact_quota_mb = 5120                          # room for all artifacts, in MB (default 5120)
+# artifact_dns_resolver = "9.9.9.9:53"              # DNS server for domain checks (default: first nameserver in /etc/resolv.conf)
+```
+
+| Key | Default | What it does |
+|---|---|---|
+| `artifact_bind` | unset (no public listener) | Address for a second listener that serves only public artifacts and share links, never the hub's pages or APIs, and never reads or sets a cookie. Keep it on `127.0.0.1` and put a proxy (Caddy, Cloudflare Tunnel, Nginx or Tailscale Funnel) in front of it. |
+| `artifact_public_url` | unset | The public HTTPS address share links are made with. |
+| `artifact_quota_mb` | `5120` | How much all artifacts together may hold on the hub. |
+| `artifact_dns_resolver` | first `nameserver` in `/etc/resolv.conf` | The DNS server custom-domain checks ask, as `ip` or `ip:port`. |
+
+Restart the hub after changing them: `systemctl --user restart mixtape-hub`.
+
 ### 3. Enable the systemd user service
 
 ```sh

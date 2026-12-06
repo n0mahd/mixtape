@@ -1,0 +1,120 @@
+---
+title: Cookie Sync
+nav_title: Cookies
+description: Carry browser sign-ins from the machine you browse on to your agent machines' Chromium, one site at a time, with values encrypted on the hub.
+section: Using Mixtape
+order: 7
+---
+
+Cookie sync copies the sign-in cookies of sites you choose from one machine's browser (a **source**) to the Chromium browser on your agent machines (a **sink**), over your Tailscale network. Your agents can then use sites you are already signed in to, without you signing in again on every machine.
+
+It is optional and **off by default**. It is the most sensitive thing Mixtape holds, so read [what it costs](#what-it-costs) before you turn it on.
+
+## How it works
+
+1. A source machine reads its browser's cookie store, read-only, every 30 seconds.
+2. It drops every cookie your policy doesn't keep, and the hub's own cookies, before anything leaves the machine.
+3. The hub encrypts each kept site's cookies into its vault.
+4. Each sink machine fetches the kept cookies and puts them into its running Chromium through the browser's local DevTools port.
+
+Cookie values never go in git, a signed update, a hub page, the CLI's output or a log. Pages and commands show metadata only: domains, cookie names, flags and expiry.
+
+## Turn it on
+
+1. On the hub, open **Settings → Cookies** and turn it on. This needs a fresh passkey tap.
+2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Source**, **Sink** or **Both**. For a source, pick which browser to read.
+3. On each machine, give that machine's own consent (below).
+
+A machine does nothing until **both keys** agree: the role you gave it on the hub, and its own consent in `client.toml`. Either one alone does nothing. The **Machines** list shows a mark for each consent a machine has given.
+
+### On a source machine
+
+```sh
+mixtaped cookies enable --source
+```
+
+By default the source reads the browser the hub picked for it, or the most recently used profile. To name one, add `--browser` (repeatable), with an optional profile:
+
+```sh
+mixtaped cookies enable --source --browser firefox:default-release
+mixtaped cookies enable --source --browser chrome:Default
+```
+
+### On a sink machine
+
+```sh
+mixtaped cookies enable --sink                  # uses DevTools port 9223
+mixtaped cookies enable --sink --cdp-port 9300  # or pick another port
+```
+
+Then start the agent machine's Chromium browser with the DevTools port on, for example:
+
+```sh
+chromium --remote-debugging-port=9223
+```
+
+Before sending any cookie, `mixtaped` checks that the browser listening on `127.0.0.1:<port>` runs as your own OS user. It never connects to any other address.
+
+The consent lives in `[cookies]` in `~/.config/mixtape/client.toml` (`source`, `sink`, `cdp-port`, `browsers`). Withdraw it with `mixtaped cookies disable` (both), `--source` or `--sink`. Disabling a sink first removes every cookie Mixtape put into its browser, while the browser is open.
+
+## Supported browsers
+
+| Browser | Family | Can be a source | Can be a sink |
+|---|---|---|---|
+| Firefox, Zen, LibreWolf, Floorp | Firefox | Yes | No |
+| Chrome, Chromium, Brave, Edge, Arc, Dia, Ardia | Chromium | Yes | Yes |
+
+Sinks are Chromium only, because injection uses the Chrome DevTools Protocol. Browsers are read on Linux and macOS.
+
+> [!TIP]
+> **macOS Keychain.** Chromium browsers on macOS encrypt cookies with a key kept in the Keychain ("Chrome Safe Storage" and similar). When `mixtaped` starts and macOS asks to let it read that item, choose **Allow**, not **Always Allow**. **Always Allow** adds the `security` tool to the item's access list, so any program you run could then read that key without asking.
+
+## Choose which sites sync
+
+The **Cookies** page has two modes:
+
+- **Allowlist** (default): only the sites you keep sync. Nothing syncs until you keep one. New domains a source sees wait under **To review** on Home until you choose **Keep** or leave them.
+- **Blocklist**: every site syncs except the ones you revoke. Switching to Blocklist needs a fresh passkey tap; switching back to Allowlist never does.
+
+For each domain, or each cookie inside it:
+
+- **Keep** puts it in the vault and sends it to your sinks.
+- **Revoke** removes it from the vault and from every sink's browser, and stops it syncing again.
+
+**Revoke all** (a fresh passkey tap) empties the vault, marks every kept site as revoked, and tells every sink to remove every cookie Mixtape gave it.
+
+> [!IMPORTANT]
+> Revoking removes Mixtape's copies, not the session itself. The session stays valid at the site until you sign out there. If you think a machine or the hub was compromised, sign out at each site too.
+
+## Turn it off
+
+Turn the switch in **Settings → Cookies** off. This never asks for a passkey tap, so stopping is always one click. It empties the vault and tells every sink to remove what it was given.
+
+A CLI token can list, revoke and turn cookie sync off, but never turn it on, keep a site, switch to Blocklist or revoke all.
+
+## What is never synced
+
+Whatever the policy says, the hub's own address and its sign-in cookie `__Host-mixtape` are never captured or injected, so no machine can carry your hub session. The hub enforces this, and so does each machine on its own, whatever the hub sends.
+
+## Where values are kept
+
+- Each kept site's cookies are one encrypted file in `<state_dir>/cookies/vault/`, encrypted to the hub keystore's key. The file name is a hash, so it doesn't say which site it holds.
+- Metadata (names, flags, expiry, roles) lives in `<state_dir>/cookies/index.json`.
+- `mixtape-hub keystore export` does not include cookie values.
+- A sink remembers only which cookies it injected (`cookies.json`, mode `0600`), so it removes exactly those and nothing the browser had of its own.
+
+## Check a machine
+
+```sh
+mixtaped cookies status        # this machine's consent, its hub role, what was injected
+mixtaped cookies doctor        # browsers found, whether they decrypt, the DevTools port
+mixtaped cookies sync          # run one sync now
+```
+
+`mixtaped cookies doctor` prints counts only, never a cookie's name or value. It shows this machine's consent, the hub's role for it, each browser profile found and how many of its cookies decrypt, and whether a browser answers on the DevTools port. See [Troubleshooting](/troubleshooting/#cookie-sync) for what its lines mean.
+
+From any machine with a CLI token, you can also manage the hub's side: see [`mixtaped cookies`](/cli/#cookie-sync-mixtaped-cookies).
+
+## What it costs
+
+Whoever takes over the hub machine holds live sessions for every site you keep, until you sign out at each one. The two-key consent, the hard blocks, Allowlist mode and one-click Off limit that, but they don't remove it. See [Security](/security/#cookie-sync).

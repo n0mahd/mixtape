@@ -60,7 +60,7 @@
     <span>Navigation</span>
     <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
   </div>
-  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/" aria-current="page"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/" aria-current="page"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li><li><a class="nav-link" href="/cookies/"><span>Cookies</span></a></li><li><a class="nav-link" href="/artifacts/"><span>Artifacts</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
   <div class="sidebar-agent-box">
     <strong>For AI agents</strong>
     Fetch plain Markdown directly instead of scraping HTML.
@@ -148,12 +148,26 @@
     <span>Local stdio, sandboxed hub-run, and remote MCP servers with keys locked in the hub keystore.</span>
   </a>
 </div>
+<h2 id="optional-extras">Optional extras<a class="heading-anchor" href="#optional-extras" aria-label="Link to Optional extras">#</a></h2>
+<p>Two optional features build on the hub. Both are off until you turn them on in <strong>Settings</strong>.</p>
+<div class="card-grid card-grid-2">
+  <a class="card" href="/cookies/">
+    <span class="card-bar"></span>
+    <strong>Cookies</strong>
+    <span>Carry browser sign-ins from the machine you browse on to your agent machines' Chromium, site by site.</span>
+  </a>
+  <a class="card" href="/artifacts/">
+    <span class="card-bar"></span>
+    <strong>Artifacts</strong>
+    <span>Publish pages and small sites from your agents to the hub, keep every version, and share them.</span>
+  </a>
+</div>
 <h2 id="how-the-pieces-fit-together">How the pieces fit together<a class="heading-anchor" href="#how-the-pieces-fit-together" aria-label="Link to How the pieces fit together">#</a></h2>
 <div class="table-wrap"><table><thead><tr><th>Component</th><th>Where it runs</th><th>What it does</th></tr></thead><tbody><tr><td><strong>mixtape-hub</strong></td><td>One Linux machine with systemd</td><td>Serves the private web UI over Tailscale HTTPS, commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore.</td></tr><tr><td><strong>mixtaped</strong></td><td>Every Linux or macOS machine (one per login)</td><td>Pulls and verifies updates, checks out read-only local copies, writes only the entries Mixtape manages in each agent's own config files, and reports machine status.</td></tr><tr><td><strong>Local Mixtape</strong> (<code>mixtaped ui</code>)</td><td>On any paired machine (<code>127.0.0.1</code>)</td><td>Shows what Mixtape manages locally, previews pending updates, toggles machine-only overrides, and sends local items back to the hub as proposals.</td></tr><tr><td><strong>Mixtape desktop</strong></td><td>Optional tray app (<code>desktop/</code>)</td><td>Tray indicator and first-run pairing window built with Tauri v2 that delegates all work to <code>mixtaped</code> and opens the hub and Local Mixtape in your system browser.</td></tr></tbody></table></div>
 <h2 id="for-ai-agents-reading-these-docs">For AI agents reading these docs<a class="heading-anchor" href="#for-ai-agents-reading-these-docs" aria-label="Link to For AI agents reading these docs">#</a></h2>
 <p>Every page on <code>docs.mixtapeai.dev</code> is also served as clean Markdown:</p>
 <ul><li><strong>Index for agents:</strong> <a href="/llms.txt"><code>/llms.txt</code></a></li><li><strong>Complete docs in one file:</strong> <a href="/llms-full.txt"><code>/llms-full.txt</code></a></li><li><strong>Single page Markdown:</strong> append <code>.md</code> to any page slug (for example, <a href="/quick-start.md"><code>/quick-start.md</code></a>, <a href="/mcp-tools.md"><code>/mcp-tools.md</code></a>, or <a href="/cli.md"><code>/cli.md</code></a>).</li></ul>
-<p>If you are an agent running on a paired machine and the user asks you to add or edit a skill, instruction, memory note, hook, or MCP server, start with <a href="/agents/">Using Mixtape as an AI Agent</a>.</p>
+<p>If you are an agent running on a paired machine and the user asks you to add or edit a skill, instruction, memory note, hook, or MCP server, or to publish a page as an artifact, start with <a href="/agents/">Using Mixtape as an AI Agent</a>.</p>
       </div>
     </article>
     <nav class="pager" aria-label="Pagination">
@@ -168,7 +182,7 @@
 
   <aside class="toc" aria-label="On this page">
           <p class="toc-title">On this page</p>
-          <ul class="toc-list"><li><a class="toc-link depth-2" href="#the-five-things-mixtape-carries">The five things Mixtape carries</a></li><li><a class="toc-link depth-2" href="#how-the-pieces-fit-together">How the pieces fit together</a></li><li><a class="toc-link depth-2" href="#for-ai-agents-reading-these-docs">For AI agents reading these docs</a></li></ul>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#the-five-things-mixtape-carries">The five things Mixtape carries</a></li><li><a class="toc-link depth-2" href="#optional-extras">Optional extras</a></li><li><a class="toc-link depth-2" href="#how-the-pieces-fit-together">How the pieces fit together</a></li><li><a class="toc-link depth-2" href="#for-ai-agents-reading-these-docs">For AI agents reading these docs</a></li></ul>
         </aside>
 </div>
 

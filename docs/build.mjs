@@ -819,16 +819,23 @@ function verifyLinks(pages, generatedFiles) {
 function verifyCodeParity(pages) {
   const errors = [];
 
-  // 1. Every MCP tool in tools.json must be documented in mcp-tools.md
-  const toolsJsonPath = path.join(REPO_ROOT, "crates/mixtape-web/src/core_mcp/tools.json");
+  // 1. Every MCP tool in tools.json and artifact_tools.json must be documented in mcp-tools.md
+  const toolFiles = ["tools.json", "artifact_tools.json"];
   const mcpPage = pages.find((p) => p.slug === "mcp-tools");
   if (!mcpPage) {
     errors.push("Missing docs/content/mcp-tools.md");
-  } else if (fs.existsSync(toolsJsonPath)) {
-    const tools = JSON.parse(fs.readFileSync(toolsJsonPath, "utf8"));
-    for (const tool of tools) {
-      if (!mcpPage.body.includes(`\`${tool.name}\``)) {
-        errors.push(`docs/content/mcp-tools.md is missing MCP tool \`${tool.name}\` from tools.json`);
+  } else {
+    for (const file of toolFiles) {
+      const toolsJsonPath = path.join(REPO_ROOT, "crates/mixtape-web/src/core_mcp", file);
+      if (!fs.existsSync(toolsJsonPath)) {
+        errors.push(`crates/mixtape-web/src/core_mcp/${file} is missing (update docs/build.mjs)`);
+        continue;
+      }
+      const tools = JSON.parse(fs.readFileSync(toolsJsonPath, "utf8"));
+      for (const tool of tools) {
+        if (!mcpPage.body.includes(`\`${tool.name}\``)) {
+          errors.push(`docs/content/mcp-tools.md is missing MCP tool \`${tool.name}\` from ${file}`);
+        }
       }
     }
   }
