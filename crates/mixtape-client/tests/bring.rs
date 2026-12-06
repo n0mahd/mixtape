@@ -74,6 +74,7 @@ fn a_skill_folder_becomes_a_proposal_and_waits_for_the_hub() {
         adopt: Vec::new(),
         project_roots: Vec::new(),
         memory_store: None,
+        cookies: mixtape_client::config::CookiesConfig::default(),
     };
     let flushed = outbox::flush(&paths.outbox, &config);
     assert!(flushed.sent.is_empty() && flushed.refused.is_empty());
@@ -178,6 +179,7 @@ fn a_proposal_the_hub_cant_take_waits_its_turn_and_holds_up_no_other() {
         adopt: Vec::new(),
         project_roots: Vec::new(),
         memory_store: None,
+        cookies: mixtape_client::config::CookiesConfig::default(),
     };
     let mut backoff = outbox::Backoff::default();
     let t0 = std::time::Instant::now();

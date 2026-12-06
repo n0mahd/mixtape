@@ -38,6 +38,10 @@ pub trait Io {
     fn say(&mut self, line: &str);
     /// A note for the owner (stderr).
     fn note(&mut self, line: &str);
+    /// The hub's origin, for a line that sends the owner to its pages.
+    fn hub(&self) -> String {
+        String::new()
+    }
 }
 
 /// The real hub, files and terminal.
@@ -89,6 +93,10 @@ impl Io for Live {
 
     fn note(&mut self, line: &str) {
         eprintln!("{line}");
+    }
+
+    fn hub(&self) -> String {
+        self.hub.clone()
     }
 }
 

@@ -18,6 +18,7 @@ pub mod checkout;
 pub mod cli;
 pub mod clock;
 pub mod config;
+pub mod cookies;
 pub mod daemon;
 pub mod defs;
 pub mod desired;

@@ -574,3 +574,346 @@ async fn oversized_and_malformed_pushes_are_refused_without_echo() {
         StatusCode::BAD_REQUEST
     );
 }
+
+/// A real mixtaped cookie tick against this hub served over TCP: a source machine reads a
+/// Firefox store (made with the `sqlite3` CLI), filters it with the hub's policy before
+/// anything leaves it and pushes; a sink machine pulls and injects into a stand-in browser
+/// over CDP, keeps only keys on disk, and takes a cookie back out once it is revoked.
+mod client_end_to_end {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Body;
+    use axum::http::{HeaderValue, Request, header};
+    use mixtape_client::config::{Config, CookiesConfig, Paths};
+    use mixtape_client::cookies::{Engine, Ticked, tick};
+    use serde_json::{Value, json};
+
+    use super::{
+        HUB_HOST, HUB_HOST_VALUE, HUB_SESSION, KEPT, LOGIN, NOT_KEPT, arrange, files, hub, send,
+    };
+
+    fn sqlite3(db: &Path, sql: &str) -> bool {
+        let Ok(o) = std::process::Command::new("sqlite3")
+            .arg(db)
+            .arg(sql)
+            .output()
+        else {
+            eprintln!("note: sqlite3 isn't installed; this test is skipped");
+            return false;
+        };
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        true
+    }
+
+    /// A home with a Firefox profile holding the canary cookies.
+    fn firefox_home(home: &Path) -> bool {
+        let root = home.join(".mozilla/firefox");
+        std::fs::create_dir_all(root.join("abc.default-release")).unwrap();
+        std::fs::write(
+            root.join("profiles.ini"),
+            "[Profile0]\nName=default-release\nIsRelative=1\nPath=abc.default-release\nDefault=1\n",
+        )
+        .unwrap();
+        let row = |name: &str, value: &str, host: &str| {
+            format!(
+                "INSERT INTO moz_cookies(name, value, host, path, expiry, isSecure, isHttpOnly, sameSite, rawSameSite) VALUES ('{name}', '{value}', '{host}', '/', 4000000000, 1, 1, 1, 1);"
+            )
+        };
+        let sql = [
+            "PRAGMA journal_mode=WAL;".to_owned(),
+            "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0, sameSite INTEGER DEFAULT 0, rawSameSite INTEGER DEFAULT 0, schemeMap INTEGER DEFAULT 0);".to_owned(),
+            row("user_session", KEPT, ".github.com"),
+            row("__Host-mixtape", HUB_SESSION, "github.com"),
+            row("_gitlab_session", NOT_KEPT, ".gitlab.com"),
+            row("anything", HUB_HOST_VALUE, HUB_HOST),
+        ]
+        .join("\n");
+        sqlite3(&root.join("abc.default-release/cookies.sqlite"), &sql)
+    }
+
+    fn machine(home: &Path, hub: &str, token: &str, cookies: CookiesConfig) -> (Paths, Config) {
+        let paths = Paths::new(home);
+        let config = Config {
+            hub: hub.to_owned(),
+            client_id: "c".into(),
+            token: token.to_owned(),
+            machine: "m".into(),
+            adopt: Vec::new(),
+            project_roots: Vec::new(),
+            memory_store: None,
+            cookies,
+        };
+        config.save(&paths.config).unwrap();
+        (paths, config)
+    }
+
+    async fn run(paths: &Paths, config: &Config, engine: Engine) -> (Ticked, Engine) {
+        let (paths, config) = (paths.clone(), config.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut engine = engine;
+            let t = tick(&paths, &config, &mut engine);
+            (t, engine)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn frame_in(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut h = [0u8; 2];
+        s.read_exact(&mut h).ok()?;
+        let len = match h[1] & 0x7f {
+            126 => {
+                let mut b = [0u8; 2];
+                s.read_exact(&mut b).ok()?;
+                usize::from(u16::from_be_bytes(b))
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                s.read_exact(&mut b).ok()?;
+                usize::try_from(u64::from_be_bytes(b)).ok()?
+            }
+            n => usize::from(n),
+        };
+        let mut m = [0u8; 4];
+        s.read_exact(&mut m).ok()?;
+        let mut p = vec![0u8; len];
+        s.read_exact(&mut p).ok()?;
+        for (i, b) in p.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+        Some((h[0] & 0x0f, p))
+    }
+
+    fn frame_out(s: &mut TcpStream, p: &[u8]) {
+        let mut f = vec![0x81];
+        if p.len() < 126 {
+            f.push(u8::try_from(p.len()).unwrap());
+        } else {
+            f.push(126);
+            f.extend_from_slice(&u16::try_from(p.len()).unwrap().to_be_bytes());
+        }
+        f.extend_from_slice(p);
+        s.write_all(&f).unwrap();
+    }
+
+    /// A stand-in Chromium on a loopback port: every CDP call it gets is recorded.
+    fn browser() -> (u16, Arc<Mutex<Vec<Value>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { return };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                let mut key = String::new();
+                loop {
+                    let mut l = String::new();
+                    r.read_line(&mut l).unwrap();
+                    if l.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = l.strip_prefix("Sec-WebSocket-Key:") {
+                        v.trim().clone_into(&mut key);
+                    }
+                }
+                if first.starts_with("GET /json/version") {
+                    let body = json!({ "Browser": "Chrome/131.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/e2e") })
+                    .to_string();
+                    write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    continue;
+                }
+                let accept = mixtape_client::cookies::ws::accept_key(&key);
+                write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+                while let Some((op, p)) = frame_in(&mut s) {
+                    if op == 8 {
+                        break;
+                    }
+                    let msg: Value = serde_json::from_slice(&p).unwrap();
+                    seen.lock().unwrap().push(msg.clone());
+                    let result = match msg["method"].as_str() {
+                        Some("Target.getTargets") => {
+                            json!({ "targetInfos": [{ "targetId": "P", "type": "page" }] })
+                        }
+                        Some("Target.attachToTarget") => json!({ "sessionId": "S" }),
+                        _ => json!({}),
+                    };
+                    frame_out(
+                        &mut s,
+                        json!({ "id": msg["id"], "result": result })
+                            .to_string()
+                            .as_bytes(),
+                    );
+                }
+            }
+        });
+        (port, calls)
+    }
+
+    fn closed_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines, reason = "one story, source to sink and back")]
+    async fn a_real_client_pushes_and_a_real_sink_injects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let laptop_home: PathBuf = tmp.path().join("laptop");
+        if !firefox_home(&laptop_home) {
+            return;
+        }
+        let hub = hub(true);
+        arrange(&hub).await;
+        let app = hub.app.clone().layer(axum::middleware::map_request(
+            |mut req: Request<Body>| async move {
+                // As tailscale serve says who a request is from.
+                req.headers_mut()
+                    .insert("tailscale-user-login", HeaderValue::from_static(LOGIN));
+                req
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // The source: only the kept cookie leaves the machine.
+        let (lp, lc) = machine(
+            &laptop_home,
+            &origin,
+            &hub.laptop.1,
+            CookiesConfig {
+                source: true,
+                browsers: vec!["firefox".into()],
+                ..CookiesConfig::default()
+            },
+        );
+        let (t, engine) = run(&lp, &lc, Engine::default()).await;
+        assert_eq!(t.problems, Vec::<String>::new());
+        assert_eq!(
+            t.lines,
+            ["Cookies: sent 1 for 1 site (the hub kept 1, dropped 0)."],
+            "the client refused the rest itself"
+        );
+        // Nothing changed: nothing is read or sent again.
+        let (t, _) = run(&lp, &lc, engine).await;
+        assert_eq!(t, Ticked::default());
+
+        // The sink, with no browser open yet: nothing applied, its place kept.
+        let agent_home = tmp.path().join("agent");
+        let (ap, mut ac) = machine(
+            &agent_home,
+            &origin,
+            &hub.agent.1,
+            CookiesConfig {
+                sink: true,
+                cdp_port: closed_port(),
+                ..CookiesConfig::default()
+            },
+        );
+        let (t, _) = run(&ap, &ac, Engine::default()).await;
+        assert_eq!(t.problems.len(), 1, "{t:?}");
+        assert!(t.problems[0].contains("weren't injected"), "{t:?}");
+        let state = ap.state.with_file_name("cookies.json");
+        assert!(!state.exists(), "nothing applied, nothing recorded");
+
+        // The browser open: the kept cookie is injected; only its key is kept on disk.
+        let (port, calls) = browser();
+        ac.cookies.cdp_port = port;
+        let (t, _) = run(&ap, &ac, Engine::default()).await;
+        assert_eq!(t.problems, Vec::<String>::new());
+        assert_eq!(
+            t.lines,
+            ["Cookies: injected 1 into Chrome/131.0.0.0, removed 0."]
+        );
+        let set: Vec<Value> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["method"] == "Storage.setCookies")
+            .cloned()
+            .collect();
+        assert_eq!(set.len(), 1);
+        let c = &set[0]["params"]["cookies"][0];
+        assert_eq!(
+            (
+                c["name"].as_str(),
+                c["value"].as_str(),
+                c["domain"].as_str()
+            ),
+            (Some("user_session"), Some(KEPT), Some(".github.com"))
+        );
+        let text = std::fs::read_to_string(&state).unwrap();
+        assert!(
+            text.contains("user_session") && !text.contains(KEPT),
+            "{text}"
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&state).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+        let applied = serde_json::from_str::<Value>(&text).unwrap()["applied_gen"]
+            .as_u64()
+            .unwrap();
+        assert!(applied > 0);
+
+        // Revoked on the hub (the CLI's route): the sink takes it back out.
+        let req = Request::post("/api/admin/cookies/revoke")
+            .header("tailscale-user-login", LOGIN)
+            .header(header::AUTHORIZATION, format!("Bearer {}", hub.cli))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "domain": "github.com" }).to_string()))
+            .unwrap();
+        assert!(send(&hub, req).await.0.is_success());
+        calls.lock().unwrap().clear();
+        let (t, _) = run(&ap, &ac, Engine::default()).await;
+        assert_eq!(t.problems, Vec::<String>::new());
+        let deleted: Vec<Value> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["method"] == "Network.deleteCookies")
+            .map(|c| c["params"].clone())
+            .collect();
+        assert_eq!(
+            deleted,
+            [json!({ "name": "user_session", "domain": ".github.com", "path": "/" })]
+        );
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(after["injected"], json!([]));
+
+        // No value ever reached a file on either machine or the hub in the clear.
+        // (The laptop's own browser store holds them, as it did before; mixtaped's files
+        // there are client.toml and nothing else.)
+        for dir in [
+            &hub.state,
+            &laptop_home.join(".config"),
+            &laptop_home.join(".local"),
+            &agent_home,
+        ] {
+            if !dir.exists() {
+                continue;
+            }
+            for (p, bytes) in files(dir) {
+                for canary in [KEPT, NOT_KEPT, HUB_SESSION, HUB_HOST_VALUE] {
+                    assert!(
+                        !super::contains(&bytes, canary),
+                        "{} holds a value",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+}

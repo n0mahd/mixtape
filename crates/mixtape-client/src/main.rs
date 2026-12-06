@@ -122,6 +122,9 @@ fn main() -> ExitCode {
                 let token = io.read_secret("CLI token (not shown): ")?;
                 auth(&paths, hub, &token)
             }
+            ["cookies", rest @ ..] if mixtape_client::cookies::cli::is_local(rest) => {
+                mixtape_client::cookies::cli::run(&paths, rest)
+            }
             [noun, rest @ ..] if mixtape_client::cli::NOUNS.contains(noun) => {
                 let cli = CliConfig::load(&paths.cli)?;
                 let mut io = mixtape_client::cli::Live {
@@ -258,6 +261,11 @@ fn pair(
             .map_or_else(mixtape_client::config::default_project_roots, |c| {
                 c.project_roots.clone()
             }),
+        // This machine's cookie consent was given for that hub; another one starts off.
+        cookies: earlier
+            .as_ref()
+            .filter(|_| same_hub)
+            .map_or_default(|c| c.cookies.clone()),
         memory_store: memory_store.or_else(|| earlier.and_then(|c| c.memory_store)),
     }
     .save(&paths.config)?;
@@ -362,7 +370,12 @@ fn after_self_update(paths: &Paths, mode: Mode) -> Result<ExitCode, String> {
 }
 
 fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, String> {
-    run_in(paths, mode, after_self_update, &mut Session::one_shot()).map(|ran| match ran {
+    let ran = run_in(paths, mode, after_self_update, &mut Session::one_shot())?;
+    // The timer's one cookie sync, after the pass; it never fails or holds up the pass.
+    if mode != Mode::DryRun && matches!(ran, Ran::Pass(_)) {
+        mixtape_client::cookies::once(paths);
+    }
+    Ok(match ran {
         Ran::Pass(code) => code,
         Ran::SelfUpdated => ExitCode::SUCCESS,
     })
@@ -396,6 +409,12 @@ fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
             String::new()
         }
     );
+    // Cookie sync on its own thread, every 30 seconds while this machine consents
+    // (`[cookies]` in client.toml); its keyring keys stay in this process's memory.
+    {
+        let paths = paths.clone();
+        std::thread::spawn(move || mixtape_client::cookies::serve(&paths));
+    }
     let mut session = Session {
         warm: Warm::daemon(),
         ..Session::one_shot()

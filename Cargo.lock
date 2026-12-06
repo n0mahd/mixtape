@@ -2458,6 +2458,7 @@ name = "mixtape-client"
 version = "0.1.0"
 dependencies = [
  "askama",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "ed25519-dalek",
@@ -2465,6 +2466,7 @@ dependencies = [
  "mixtape-fs",
  "mixtape-git",
  "mixtape-harness",
+ "mixtape-keystore",
  "mixtape-verify",
  "p256 0.14.0",
  "reqwest",
@@ -2477,6 +2479,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tower",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -414,6 +414,96 @@ pub fn report(hub: &str, token: &str, report: &Report) -> Result<(), String> {
     }
 }
 
+/// A request body read from memory that is zeroed when dropped (a cookie push).
+struct Wiped {
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    at: usize,
+}
+
+impl std::io::Read for Wiped {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rest = &self.bytes[self.at..];
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// The largest cookie sync answer read.
+const MAX_COOKIE_ANSWER: u64 = 64 << 20;
+
+/// `GET /api/cookies/policy`: the owner's cookie policy and this machine's role, or None
+/// when it is still version `known`.
+///
+/// # Errors
+/// The hub is unreachable, refused the token, or answered something else.
+pub fn cookie_policy(
+    hub: &str,
+    token: &str,
+    known: Option<u64>,
+) -> Result<Option<mixtape_core::cookies::PolicyAnswer>, String> {
+    let url = match known {
+        Some(v) => format!("{hub}/api/cookies/policy?v={v}"),
+        None => format!("{hub}/api/cookies/policy"),
+    };
+    let resp = client()?
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .map_err(|e| Unreachable::from_error(&e).said)?;
+    if resp.status() == StatusCode::NOT_MODIFIED {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(refused(resp));
+    }
+    resp.json()
+        .map(Some)
+        .map_err(|_| "the hub's cookie policy isn't valid".to_owned())
+}
+
+/// `POST /api/cookies/sync` with `body` (its JSON, which may hold cookie values), and the
+/// answer's bytes, read into memory that is zeroed when dropped.
+///
+/// # Errors
+/// The hub is unreachable or refused the request; its words never echo a value.
+pub fn cookie_sync(
+    hub: &str,
+    token: &str,
+    body: zeroize::Zeroizing<Vec<u8>>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use std::io::Read as _;
+    let len = body.len() as u64;
+    let resp = client()?
+        .post(format!("{hub}/api/cookies/sync"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(reqwest::blocking::Body::sized(
+            Wiped { bytes: body, at: 0 },
+            len,
+        ))
+        .send()
+        .map_err(|e| Unreachable::from_error(&e).said)?;
+    if !resp.status().is_success() {
+        return Err(refused(resp));
+    }
+    let cap = resp
+        .content_length()
+        .unwrap_or(64 * 1024)
+        .min(MAX_COOKIE_ANSWER);
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
+        usize::try_from(cap).unwrap_or(0).saturating_add(1),
+    ));
+    resp.take(MAX_COOKIE_ANSWER + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("the hub's cookie answer couldn't be read ({})", e.kind()))?;
+    if out.len() as u64 > MAX_COOKIE_ANSWER {
+        return Err("the hub's cookie answer is too big".to_owned());
+    }
+    Ok(out)
+}
+
 /// Lists all machines and paired accounts known to the hub (admin CLI token required).
 ///
 /// # Errors

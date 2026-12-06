@@ -28,6 +28,7 @@ pub const NOUNS: &[&str] = &[
     "proposals",
     "settings",
     "sync",
+    "cookies",
 ];
 
 /// The usage lines for these commands, joined to mixtaped's own.
@@ -60,7 +61,17 @@ pub const USAGE: &str = "\
   mixtaped settings show [--json]
   mixtaped settings set [--push-after-save true|false] [--auto-update true|false]
   mixtaped sync status [--json] | pause            Background sync's state; pause it now
-                                                  (resuming needs your passkey on the hub)";
+                                                  (resuming needs your passkey on the hub)
+  mixtaped cookies enable --source [--browser firefox[:profile]]... | --sink [--cdp-port N]
+                                                  this machine's consent to cookie sync
+                                                  (the owner's role on the hub is the other key)
+  mixtaped cookies disable [--source | --sink]     withdraw it; --sink first removes what was
+                                                  injected, when the browser is open
+  mixtaped cookies status [--json] | doctor | sync this machine's side; sync runs one now
+  mixtaped cookies list [--domain D] [--json]      what the hub keeps (metadata only)
+  mixtaped cookies revoke <domain> [--name N --path P]
+  mixtaped cookies off                             turn cookie sync off and empty the vault
+  mixtaped cookies revoke-all                      needs your passkey: prints the hub's page";
 
 /// Flags that take a value.
 const VALUE_FLAGS: &[&str] = &[
@@ -72,6 +83,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--push-after-save",
     "--auto-update",
     "--scope",
+    "--domain",
+    "--path",
 ];
 
 /// One command's words: positional arguments, `--flag value` pairs and lone `--flags`.
@@ -244,10 +257,117 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
             let v = io.call("POST", "/api/admin/sync/pause", None)?;
             done(io, &a, &v, text(&v, "message"))
         }
+        ("cookies", _) => cookies(io, &a, verb),
         _ => Err(format!(
             "unknown command: mixtaped {noun} {verb}\nusage:\n{USAGE}"
         )),
     }
+}
+
+// ---------------------------------------------------------------- cookies
+
+/// `mixtaped cookies list | revoke | off | revoke-all`: the hub's side of cookie sync.
+fn cookies(io: &mut dyn Io, a: &Args, verb: &str) -> Result<ExitCode, String> {
+    match verb {
+        "list" | "" => cookies_list(io, a),
+        "revoke" => {
+            a.only(&["--name", "--path"])?;
+            let domain = need(a, 1, "domain")?;
+            let body =
+                json!({ "domain": domain, "name": a.value("--name"), "path": a.value("--path") });
+            let v = io.call("POST", "/api/admin/cookies/revoke", Some(&body))?;
+            let what = match a.value("--name") {
+                Some(n) => format!("the cookie {n} on {domain}"),
+                None => domain.to_owned(),
+            };
+            done(
+                io,
+                a,
+                &v,
+                &format!("Revoked {what}. Sinks remove it on their next sync."),
+            )
+        }
+        "off" => {
+            a.only(&[])?;
+            let v = io.call("POST", "/api/admin/cookies/off", None)?;
+            done(
+                io,
+                a,
+                &v,
+                "Cookie sync is off: the vault was emptied and sinks remove what they injected.",
+            )
+        }
+        "revoke-all" => {
+            a.only(&[])?;
+            io.say(&format!(
+                "Revoking every kept cookie needs your passkey. Open {}/cookies#revoke-all and confirm there.",
+                io.hub().trim_end_matches('/')
+            ));
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!(
+            "unknown command: mixtaped cookies {other}\nusage:\n{USAGE}"
+        )),
+    }
+}
+
+fn cookies_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--domain"])?;
+    let v = io.call("GET", "/api/admin/cookies", None)?;
+    if a.json() {
+        return print_json(io, &v);
+    }
+    let on = v["enabled"].as_bool() == Some(true);
+    io.say(&format!(
+        "Cookie sync: {}, {} ({} domains kept, {} cookies).",
+        if on { "on" } else { "off" },
+        text(&v, "mode"),
+        v["domains_kept"].as_u64().unwrap_or(0),
+        v["cookies_kept"].as_u64().unwrap_or(0)
+    ));
+    let only = a.value("--domain").map(str::to_ascii_lowercase);
+    for d in v["domains"].as_array().into_iter().flatten() {
+        let domain = text(d, "domain");
+        if only.as_deref().is_some_and(|o| o != domain) {
+            continue;
+        }
+        let mut line = format!(
+            "  {domain}: {}, {} cookies",
+            text(d, "status").replace('_', " "),
+            d["cookies"].as_u64().unwrap_or(0)
+        );
+        let names: Vec<&str> = d["names"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !names.is_empty() {
+            let _ = write!(line, " ({})", names.join(", "));
+        }
+        if d["new"].as_bool() == Some(true) {
+            line.push_str(", new");
+        }
+        io.say(&line);
+    }
+    for m in v["machines"].as_array().into_iter().flatten() {
+        io.say(&format!(
+            "  machine {}: {}{}{}",
+            text(m, "name"),
+            text(m, "role"),
+            if m["consent_source"].as_bool() == Some(true) {
+                ", source consent"
+            } else {
+                ""
+            },
+            if m["consent_sink"].as_bool() == Some(true) {
+                ", sink consent"
+            } else {
+                ""
+            },
+        ));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -1222,5 +1342,48 @@ mod tests {
             f.said,
             ["Saved to hub. Open https://hub.example/settings to send with your passkey."]
         );
+    }
+
+    #[test]
+    fn cookie_commands_only_take_away_and_send_the_passkey_part_to_the_page() {
+        let f = calls(
+            "cookies",
+            &["revoke", "github.com", "--name", "sid", "--path", "/app"],
+            vec![],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/cookies/revoke".to_owned(),
+                Some(json!({ "domain": "github.com", "name": "sid", "path": "/app" }))
+            )]
+        );
+        let f = calls("cookies", &["off"], vec![]);
+        assert_eq!(f.calls[0].1, "/api/admin/cookies/off");
+        let listed = json!({ "enabled": true, "mode": "allowlist", "domains_kept": 1, "cookies_kept": 2,
+            "domains": [{ "domain": "github.com", "status": "kept", "cookies": 2, "names": ["a", "b"], "new": false },
+                        { "domain": "gitlab.com", "status": "not_synced", "cookies": 0, "names": [], "new": true }],
+            "machines": [{ "name": "laptop", "role": "source", "consent_source": true, "consent_sink": false }] });
+        let f = calls("cookies", &["list", "--domain", "github.com"], vec![listed]);
+        assert_eq!(f.calls[0].1, "/api/admin/cookies");
+        assert!(
+            f.said
+                .iter()
+                .any(|l| l.contains("github.com: kept, 2 cookies (a, b)")),
+            "{:?}",
+            f.said
+        );
+        assert!(
+            !f.said.iter().any(|l| l.contains("gitlab.com")),
+            "{:?}",
+            f.said
+        );
+        let f = calls("cookies", &["revoke-all"], vec![]);
+        assert!(
+            f.calls.is_empty(),
+            "revoke-all needs the passkey, not the CLI token"
+        );
+        assert!(f.said[0].contains("/cookies#revoke-all"), "{:?}", f.said);
     }
 }
