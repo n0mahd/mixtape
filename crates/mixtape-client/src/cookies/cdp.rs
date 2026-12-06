@@ -5,7 +5,7 @@
 //! removed with `Network.deleteCookies` in a page's session (falling back to setting them
 //! expired).
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::time::Duration;
 
@@ -78,6 +78,62 @@ fn dechunk(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn chunked(head: &str) -> bool {
+    head.contains("transfer-encoding: chunked")
+}
+
+/// The `Content-Length` a (lowercased) head declares.
+fn content_length(head: &str) -> Option<usize> {
+    head.lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Reads one HTTP answer: its head (lowercased) and its body, up to the end the head
+/// declares (`Content-Length`, or a chunked body's last chunk), else up to the connection
+/// closing. Chromium keeps the connection open after answering even when asked to close
+/// it, so reading to the close would only end at the timeout.
+///
+/// # Errors
+/// The connection fails or times out before the answer is whole, or it is too long.
+fn read_answer(stream: &mut impl std::io::Read) -> Result<(String, Vec<u8>), CdpError> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+        if let Some(split) = split {
+            let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            let body = &raw[split + 4..];
+            let whole = if chunked(&head) {
+                dechunk(body).is_some()
+            } else {
+                content_length(&head).is_some_and(|n| body.len() >= n)
+            };
+            if whole {
+                let mut body = body.to_vec();
+                if let Some(n) = content_length(&head).filter(|_| !chunked(&head)) {
+                    body.truncate(n);
+                }
+                return Ok((head, body));
+            }
+        }
+        if raw.len() as u64 > MAX_HTTP {
+            return Err(CdpError::Refused(
+                "/json/version's answer is too long".into(),
+            ));
+        }
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| CdpError::Unreachable(e.kind().to_string()))?;
+        if n == 0 {
+            let split = split.ok_or_else(|| CdpError::Refused("not an HTTP answer".into()))?;
+            let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            return Ok((head, raw[split + 4..].to_vec()));
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+}
+
 /// Asks `http://127.0.0.1:<port>/json/version`, and checks the WebSocket it names is
 /// this port's browser target on the loopback address.
 ///
@@ -94,21 +150,14 @@ pub fn version(port: u16) -> Result<Version, CdpError> {
         "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     )
     .map_err(io)?;
-    let mut raw = Vec::new();
-    stream.take(MAX_HTTP).read_to_end(&mut raw).map_err(io)?;
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| CdpError::Refused("not an HTTP answer".into()))?;
-    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let (head, body) = read_answer(&mut stream)?;
     if head.split_whitespace().nth(1) != Some("200") {
         return Err(CdpError::Refused("/json/version didn't answer 200".into()));
     }
-    let body = &raw[split + 4..];
-    let body = if head.contains("transfer-encoding: chunked") {
-        dechunk(body).ok_or_else(|| CdpError::Refused("a broken chunked answer".into()))?
+    let body = if chunked(&head) {
+        dechunk(&body).ok_or_else(|| CdpError::Refused("a broken chunked answer".into()))?
     } else {
-        body.to_vec()
+        body
     };
     let v: Value = serde_json::from_slice(&body)
         .map_err(|_| CdpError::Refused("/json/version isn't JSON".into()))?;
@@ -420,6 +469,56 @@ mod tests {
             Some(&b"Wikipedia"[..])
         );
         assert_eq!(dechunk(b"zz\r\n"), None);
+    }
+
+    /// Hands out `chunks` one read at a time, then fails as a socket whose read timed out
+    /// would: the connection a browser keeps open after its answer.
+    struct OpenConnection(std::collections::VecDeque<&'static [u8]>);
+
+    impl std::io::Read for OpenConnection {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.0.pop_front() else {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            };
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn an_answer_ends_where_its_head_says_not_at_the_close() {
+        let mut open = OpenConnection(
+            [
+                &b"HTTP/1.1 200 OK\r\nContent-Length:"[..],
+                b"7\r\nContent-Type:application/json\r\n\r\n{\"a\"",
+                b":1}",
+            ]
+            .into(),
+        );
+        let (head, body) = read_answer(&mut open).unwrap();
+        assert!(head.starts_with("http/1.1 200 ok"));
+        assert_eq!(body, b"{\"a\":1}");
+
+        let mut open = OpenConnection(
+            [&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n"[..]]
+                .into(),
+        );
+        assert_eq!(
+            dechunk(&read_answer(&mut open).unwrap().1).unwrap(),
+            b"Wiki"
+        );
+
+        // Cut short: the timeout is still an unreachable browser.
+        let mut open =
+            OpenConnection([&b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}"[..]].into());
+        assert!(matches!(
+            read_answer(&mut open),
+            Err(CdpError::Unreachable(_))
+        ));
+
+        // No length and no chunks: up to the close.
+        let mut closes = &b"HTTP/1.1 200 OK\r\n\r\n{}"[..];
+        assert_eq!(read_answer(&mut closes).unwrap().1, b"{}");
     }
 
     #[test]

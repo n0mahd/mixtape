@@ -1,0 +1,604 @@
+// Cookie sync end to end (decision 0110), with nothing faked: a throwaway hub, two real
+// mixtaped machines (a source whose HOME holds a real Firefox profile, and a sink), and a
+// real headless Chromium started with --remote-debugging-port as the sink's browser. The
+// owner drives /cookies in a real browser with a virtual passkey.
+//
+// The values are canaries. Only the kept one may travel, and only inside
+// `POST /api/cookies/sync` (the source's push, the sink's answer); every other hub
+// answer, page, drawer and file on the hub and the machines is searched for all four.
+//
+// The hub's own host here is `localhost` (public_url must be https, or http on localhost,
+// and mixtaped pairs only with the origin the hub names itself by). A `localhost` cookie
+// is dropped on the source as IP-like before the host hard block is asked, so this journey
+// proves it never leaves the source and can't be kept; the host block itself on a real
+// name is covered by the client's and hub's Rust tests.
+
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import zlib from "node:zlib";
+import { chromium, devices } from "@playwright/test";
+import { test, expect, shot, allowConsole, watchConsole } from "../../lib/owner.mjs";
+import { machine } from "../../lib/world.mjs";
+import { mixtaped, pairCode } from "../../lib/distribute.mjs";
+
+const HUB_HOST = "localhost";
+const SITE = "example-canary.test";
+const UNKEPT = "unkept.test";
+const CANARY = "mixtape-canary-c00kie-e2e-9f2a";
+const HOST_PREFIX_CANARY = "mixtape-canary-hostpfx-e2e-3b8e";
+const UNKEPT_CANARY = "mixtape-canary-unkept-e2e-5a6f";
+const HUB_CANARY = "mixtape-canary-hubhost-e2e-7d1c";
+/** Values that must never leave the source machine at all. */
+const NEVER_LEAVE = [HOST_PREFIX_CANARY, UNKEPT_CANARY, HUB_CANARY];
+const ALL_CANARIES = [CANARY, ...NEVER_LEAVE];
+const SHOTS = "/tmp/mixtape-cookies-screenshots";
+const SYNC = "/api/cookies/sync";
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+    s.on("error", reject);
+  });
+}
+
+/**
+ * A real Firefox profile in `home`: `profiles.ini` and a `cookies.sqlite` the `sqlite3`
+ * CLI writes in Firefox's own schema. Four cookies: the canary on the site the owner will
+ * keep, a `__Host-mixtape` beside it (refused by name), one on a site never kept, and one
+ * on the hub's own host (refused by host).
+ */
+function firefoxProfile(home) {
+  const root = path.join(home, ".mozilla/firefox");
+  const dir = path.join(root, "e2etest.default-release");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "profiles.ini"),
+    "[Profile0]\nName=default-release\nIsRelative=1\nPath=e2etest.default-release\nDefault=1\n\n[General]\nStartWithLastProfile=1\nVersion=2\n",
+  );
+  const expiry = Math.floor(Date.now() / 1000) + 30 * 86400;
+  const now = Date.now() * 1000;
+  // sameSite: 0 None, 1 Lax, 2 Strict. A host without a leading dot is host-only.
+  const row = (name, value, host, sameSite) =>
+    `INSERT INTO moz_cookies(originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, rawSameSite) VALUES ('', '${name}', '${value}', '${host}', '/', ${expiry}, ${now}, ${now}, 1, 1, ${sameSite}, ${sameSite});`;
+  const sql = [
+    "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0, sameSite INTEGER DEFAULT 0, rawSameSite INTEGER DEFAULT 0, schemeMap INTEGER DEFAULT 0, isPartitionedAttributeSet INTEGER DEFAULT 0, CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes));",
+    row("session_canary", CANARY, SITE, 1),
+    row("__Host-mixtape", HOST_PREFIX_CANARY, SITE, 2),
+    row("unkept_session", UNKEPT_CANARY, `.${UNKEPT}`, 1),
+    row("hub_session", HUB_CANARY, HUB_HOST, 1),
+    "PRAGMA user_version = 14;",
+  ].join("\n");
+  execFileSync("sqlite3", ["-bail", path.join(dir, "cookies.sqlite")], { input: sql });
+  return dir;
+}
+
+/** A real headless Chromium with DevTools on `port`: the sink machine's browser. */
+async function startSinkBrowser(port, dataDir) {
+  const exe = process.env.MIXTAPE_VERIFY_CHROMIUM || chromium.executablePath();
+  const proc = spawn(
+    exe,
+    [
+      "--headless=new",
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${dataDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--password-store=basic",
+      "--use-mock-keychain",
+      "about:blank",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let err = "";
+  proc.stderr.on("data", (d) => (err += d));
+  const end = Date.now() + 20000;
+  for (;;) {
+    if (proc.exitCode !== null) throw new Error(`the sink's Chromium exited (${proc.exitCode}):\n${err}`);
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`);
+      if (r.ok) break;
+    } catch {
+      // not up yet
+    }
+    if (Date.now() > end) throw new Error(`the sink's Chromium never answered on ${port}:\n${err}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return proc;
+}
+
+/** Every cookie the sink's real Chromium holds: `Storage.getCookies` on its browser target. */
+async function browserCookies(port) {
+  const v = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+  const ws = new WebSocket(v.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = () => reject(new Error("the sink's DevTools WebSocket failed"));
+  });
+  try {
+    const result = await new Promise((resolve, reject) => {
+      ws.onmessage = (e) => {
+        const m = JSON.parse(e.data);
+        if (m.id !== 1) return;
+        if (m.error) reject(new Error(m.error.message));
+        else resolve(m.result);
+      };
+      ws.send(JSON.stringify({ id: 1, method: "Storage.getCookies" }));
+    });
+    return result.cookies;
+  } finally {
+    ws.close();
+  }
+}
+
+/**
+ * Listens on the world's proxy (the one door to the hub, as `tailscale serve` is) and keeps
+ * every request and answer body, ungzipped, with its path.
+ */
+function tapProxy(world) {
+  const seen = [];
+  world.servers[0].on("request", (req, res) => {
+    const entry = { method: req.method, url: req.url, req: [], res: [], enc: "" };
+    seen.push(entry);
+    req.on("data", (c) => entry.req.push(Buffer.from(c)));
+    const write = res.write.bind(res);
+    const endRes = res.end.bind(res);
+    res.write = (chunk, ...rest) => {
+      if (chunk) entry.res.push(Buffer.from(chunk));
+      return write(chunk, ...rest);
+    };
+    res.end = (chunk, ...rest) => {
+      if (chunk && typeof chunk !== "function") entry.res.push(Buffer.from(chunk));
+      entry.enc = String(res.getHeader("content-encoding") ?? "");
+      return endRes(chunk, ...rest);
+    };
+  });
+  const text = (e) => {
+    const raw = Buffer.concat(e.res);
+    let body = raw;
+    try {
+      if (e.enc.includes("gzip")) body = zlib.gunzipSync(raw);
+    } catch {
+      body = raw;
+    }
+    return { req: Buffer.concat(e.req).toString("latin1"), res: body.toString("latin1") };
+  };
+  return { seen, text };
+}
+
+/** Every file under `dir` (but `skip`) whose bytes hold one of `needles`. */
+function filesHolding(dir, needles, skip) {
+  const hits = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (skip.some((s) => p === s || p.startsWith(s + path.sep))) continue;
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile()) {
+        const bytes = fs.readFileSync(p);
+        for (const n of needles) if (bytes.includes(n)) hits.push(`${path.relative(dir, p)}: ${n}`);
+      }
+    }
+  };
+  walk(dir);
+  return hits;
+}
+
+/** The `/cookies` row of one domain. */
+const domainRow = (page, domain) => page.locator("#cookie-domains li[data-row]", { has: page.locator(".row-name", { hasText: new RegExp(`^${domain.replace(/\./g, "\\.")}$`) }) });
+/** The Machines row of one paired machine. */
+const machineRow = (page, name) => page.locator("li[id^='cookie-machine-']", { has: page.locator(".row-name", { hasText: name }) });
+
+/** Opens a domain's row (its drawer loads metadata on open) and waits for the drawer. */
+async function openDomain(page, domain) {
+  const row = domainRow(page, domain);
+  const details = row.locator("details.row");
+  if (!(await details.evaluate((d) => d.open))) await row.locator("summary").first().click();
+  await expect(details).toHaveAttribute("open", "");
+  await expect(row.locator(".drawer[id^='cd-'] .drawer-later")).toHaveCount(0);
+  return row;
+}
+
+// One journey drives both widths itself (desktop and phone screenshots).
+test.skip(({ isMobile }) => isMobile, "the desktop project's journey takes the phone screenshots too");
+
+test("cookies: off by default, turned on with a passkey, kept, injected into a real Chromium, revoked, off again", async ({ owner, auth, world, browser }, info) => {
+  test.setTimeout(300000);
+  fs.rmSync(SHOTS, { recursive: true, force: true });
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const tap = tapProxy(world);
+  const procs = [];
+  try {
+    // The machines: a source with a Firefox profile, a sink with a real Chromium.
+    const source = machine(world, "cookie-source");
+    const sink = machine(world, "cookie-sink");
+    const profileDir = firefoxProfile(source.home);
+    const cdpPort = await freePort();
+    const sinkData = path.join(world.root, "sink-chromium");
+    procs.push(await startSinkBrowser(cdpPort, sinkData));
+    const outputs = [];
+    const run = async (m, args) => {
+      const r = await mixtaped(m, args);
+      outputs.push(`${m.name}$ mixtaped ${args.join(" ")}\n${r.out}`);
+      expect(r.code, `${m.name}: mixtaped ${args.join(" ")}\n${r.out}`).toBe(0);
+      return r.out;
+    };
+    for (const m of [source, sink]) {
+      const { code } = await pairCode(owner);
+      await run(m, ["pair", world.url, code, "--machine", m.name]);
+    }
+    const sinkCookies = () => browserCookies(cdpPort);
+    expect(await sinkCookies(), "the sink's browser starts empty").toEqual([]);
+
+    await test.step("off by default: no nav item, no Home tile, /cookies is one sheet", async () => {
+      await owner.goto("/");
+      await expect(owner.locator(".rail .nav a[href='/cookies']")).toHaveCount(0);
+      await expect(owner.locator(".tiles a.tile[href='/cookies']")).toHaveCount(0);
+      await owner.goto("/cookies");
+      await expect(owner.getByRole("heading", { name: "Cookies are off", level: 2 })).toBeVisible();
+      await expect(owner.locator("#cookie-domains")).toHaveCount(0);
+      await expect(owner.getByRole("button", { name: "Turn on…" })).toBeVisible();
+      await shot(owner, "cookies are off");
+    });
+
+    await test.step("turn on with a fresh passkey tap (cookies_on)", async () => {
+      const before = (await auth.credentials())[0].signCount;
+      const confirm = owner.waitForResponse((r) => r.url().endsWith("/auth/confirm/finish") && r.ok());
+      const start = owner.waitForRequest((r) => r.url().endsWith("/auth/confirm/start") && r.postData()?.includes('"cookies_on"'));
+      await owner.getByRole("button", { name: "Turn on…" }).click();
+      await start;
+      await confirm;
+      await owner.waitForURL((u) => u.pathname === "/cookies");
+      await expect(owner.getByRole("heading", { name: "Machines", level: 2 })).toBeVisible();
+      expect((await auth.credentials())[0].signCount, "the passkey signed the confirmation").toBeGreaterThan(before);
+
+      // Nav: Cookies after the divider, before Machines, with no stripe of its own.
+      const navItems = owner.locator(".rail .nav > li");
+      const hrefs = await navItems.locator("a").evaluateAll((as) => as.map((a) => a.getAttribute("href")));
+      const at = hrefs.indexOf("/cookies");
+      expect(at, `nav: ${hrefs.join(" ")}`).toBeGreaterThan(0);
+      expect(hrefs[at + 1]).toBe("/machines");
+      const item = navItems.nth(at);
+      await expect(item).toHaveClass(/nav-sep/);
+      expect(await owner.locator(".rail .nav > li.nav-sep").count(), "one divider").toBe(1);
+      expect(await item.locator(".stripe").getAttribute("class")).toBe("stripe");
+      const striped = await owner.locator(".rail .nav .stripe[class*='stripe-']").count();
+      expect(striped, "still five striped sections: Cookies adds no sixth").toBe(5);
+
+      await owner.goto("/");
+      const tile = owner.locator(".tiles a.tile[href='/cookies']");
+      await expect(tile).toHaveClass(/unstriped/);
+      await expect(tile.locator(".stripe-bar")).toHaveCount(0);
+      await expect(tile.locator(".label")).toHaveText("Cookies");
+      await shot(owner, "home with the cookies tile");
+    });
+
+    await test.step("each machine agrees on its own, and says so in a sync", async () => {
+      const said = await run(source, ["cookies", "enable", "--source", "--browser", "firefox"]);
+      expect(said).toContain("may now send its browser's cookies");
+      expect(await run(sink, ["cookies", "enable", "--sink", "--cdp-port", String(cdpPort)])).toContain(`--remote-debugging-port=${cdpPort}`);
+      await run(source, ["cookies", "sync"]);
+      await run(sink, ["cookies", "sync"]);
+    });
+
+    await test.step("the owner makes one a Source and one a Sink (optimistic)", async () => {
+      await owner.goto("/cookies");
+      for (const [name, role] of [
+        ["cookie-source", "Source"],
+        ["cookie-sink", "Sink"],
+      ]) {
+        const row = machineRow(owner, name);
+        const saved = owner.waitForResponse((r) => /\/cookies\/machines\/[^/]+\/role$/.test(r.url()) && r.request().method() === "POST");
+        await row.getByRole("button", { name: role, exact: true }).click();
+        await expect(machineRow(owner, name).getByRole("button", { name: role, exact: true })).toHaveAttribute("aria-pressed", "true");
+        expect((await saved).ok()).toBe(true);
+      }
+      await owner.reload();
+      const src = machineRow(owner, "cookie-source");
+      const snk = machineRow(owner, "cookie-sink");
+      await expect(src.getByRole("button", { name: "Source", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(snk.getByRole("button", { name: "Sink", exact: true })).toHaveAttribute("aria-pressed", "true");
+      // Each machine's own consent, as it said in its sync.
+      await expect(src.locator(".consent-mark").nth(0)).toHaveText("Source ✓");
+      await expect(src.locator(".consent-mark").nth(1)).toHaveText("Sink —");
+      await expect(snk.locator(".consent-mark").nth(0)).toHaveText("Source —");
+      await expect(snk.locator(".consent-mark").nth(1)).toHaveText("Sink ✓");
+      await shot(owner, "roles set: consent marks");
+    });
+
+    await test.step("the source reads Firefox: sites appear Not synced, Home asks to review", async () => {
+      const out = await run(source, ["cookies", "sync"]);
+      expect(out, "nothing is kept yet, so no value is sent").not.toContain("Cookies: sent");
+      await run(sink, ["cookies", "sync"]);
+      await owner.goto("/cookies");
+      for (const d of [SITE, UNKEPT]) {
+        const row = domainRow(owner, d);
+        await expect(row.locator(".chip.status")).toHaveText("Not synced");
+        await expect(row.locator(".badge")).toHaveText("New");
+        await expect(row.locator(".row-desc")).toContainText("from cookie-source");
+      }
+      await expect(domainRow(owner, HUB_HOST), "the hub's own host is never even listed as seen").toHaveCount(0);
+      // The hub's host is shown locked in Policy.
+      await expect(owner.locator("#policy .chip.locked")).toHaveText(HUB_HOST);
+
+      await owner.goto("/");
+      const notice = owner.locator("a[href='/cookies?show=new']").locator("xpath=ancestor::*[contains(@class,'row')][1]");
+      await expect(owner.getByText("2 new domains seen on cookie-source")).toBeVisible();
+      await expect(notice).toHaveCount(1);
+      await shot(owner, "home: new domains to review");
+      await owner.locator("a[href='/cookies?show=new']").click();
+      await owner.waitForURL(/\/cookies\?show=new/);
+      await expect(owner.locator("#cookie-domains li[data-row]")).toHaveCount(2);
+    });
+
+    await test.step("the hub's own host can't be kept", async () => {
+      allowConsole(owner, /status of 400/);
+      await owner.goto("/cookies");
+      const r = await owner.evaluate(async (domain) => {
+        const csrf = document.querySelector('meta[name="mixtape-csrf"]').content;
+        const res = await fetch("/cookies/keep", {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ csrf, domain }).toString(),
+        });
+        return { status: res.status, body: await res.text() };
+      }, HUB_HOST);
+      expect(r.status, r.body).toBe(400);
+      await owner.reload();
+      await expect(domainRow(owner, HUB_HOST)).toHaveCount(0);
+    });
+
+    await test.step("Keep the site; the source sends it, the sink injects it into real Chromium", async () => {
+      await owner.goto("/cookies");
+      const row = await openDomain(owner, SITE);
+      await row.getByRole("button", { name: `Keep ${SITE}` }).click();
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Kept");
+      await expect(domainRow(owner, UNKEPT).locator(".chip.status")).toHaveText("Not synced");
+
+      const sent = await run(source, ["cookies", "sync"]);
+      expect(sent).toMatch(/Cookies: sent 1 for 1 site \(the hub kept 1, dropped 0\)\./);
+      const injected = await run(sink, ["cookies", "sync"]);
+      expect(injected).toMatch(/Cookies: injected 1 into .*, removed 0\./);
+
+      const jar = await sinkCookies();
+      const canary = jar.find((c) => c.name === "session_canary");
+      expect(canary, JSON.stringify(jar.map((c) => `${c.domain}/${c.name}`))).toBeTruthy();
+      expect(canary.value).toBe(CANARY);
+      expect(canary.domain.replace(/^\./, "")).toBe(SITE);
+      expect(canary.httpOnly).toBe(true);
+      expect(canary.secure).toBe(true);
+      expect(canary.sameSite).toBe("Lax");
+      for (const c of jar) {
+        expect(c.name, "__Host-mixtape is refused by name").not.toBe("__Host-mixtape");
+        expect(c.domain.replace(/^\./, ""), `${c.name} on ${c.domain}`).not.toBe(UNKEPT);
+        expect(c.domain.replace(/^\./, ""), `${c.name} on ${c.domain}`).not.toBe(HUB_HOST);
+        expect(NEVER_LEAVE).not.toContain(c.value);
+      }
+      expect(jar.map((c) => c.name)).toEqual(["session_canary"]);
+    });
+
+    await test.step("the drawer shows names and flags, never a value", async () => {
+      await owner.goto("/cookies");
+      const row = await openDomain(owner, SITE);
+      const drawer = row.locator(".drawer[id^='cd-']");
+      const cookieRow = drawer.locator("table.cookie-table tbody tr");
+      await expect(cookieRow).toHaveCount(1);
+      await expect(cookieRow.locator("td").first()).toHaveText("session_canary");
+      await expect(cookieRow.locator(".chip-name")).toHaveText(["HttpOnly", "Secure", "SameSite=Lax"]);
+      await expect(cookieRow.locator("td").nth(2)).toHaveText(/^in (29|30) days$/);
+      await expect(drawer).not.toContainText("__Host-mixtape");
+      const drawerHtml = await drawer.innerHTML();
+      const html = await owner.content();
+      const text = await owner.locator("body").innerText();
+      for (const v of ALL_CANARIES) {
+        expect(drawerHtml).not.toContain(v);
+        expect(html).not.toContain(v);
+        expect(text).not.toContain(v);
+      }
+      // The drawer's own answer, fetched as the page does.
+      const fragment = await owner.evaluate(async (d) => (await fetch(`/cookies/d/${d}/drawer`)).text(), SITE);
+      expect(fragment).toContain("session_canary");
+      for (const v of ALL_CANARIES) expect(fragment).not.toContain(v);
+      await shot(owner, "drawer: metadata only");
+    });
+
+    await test.step("the live filter: q and show", async () => {
+      await owner.goto("/cookies");
+      const rows = owner.locator("#cookie-domains li[data-row]");
+      await expect(rows).toHaveCount(2);
+      await owner.locator("#cookie-search").fill("example-canary");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first().locator(".row-name")).toHaveText(SITE);
+      await expect(owner).toHaveURL(/q=example-canary/);
+      await owner.locator("#cookie-search").fill("");
+      await expect(rows).toHaveCount(2);
+      await owner.locator("fieldset.tabs label.tab", { hasText: "Kept" }).click();
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first().locator(".row-name")).toHaveText(SITE);
+      await expect(owner).toHaveURL(/show=kept/);
+      await owner.locator("fieldset.tabs label.tab", { hasText: "Revoked" }).click();
+      await expect(rows).toHaveCount(0);
+      await expect(owner.locator("#cookie-domains .empty")).toHaveText("No domains match.");
+      await expect(owner).toHaveURL(/show=revoked/);
+      await owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" }).click();
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first().locator(".row-name")).toHaveText(UNKEPT);
+      // A filter by cookie name finds its domain.
+      await owner.goto("/cookies?q=session_canary&show=all");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first().locator(".row-name")).toHaveText(SITE);
+    });
+
+    await test.step("screenshots: desktop and phone, light and dark", async () => {
+      const desktopSize = owner.viewportSize();
+      await owner.setViewportSize({ width: 1440, height: 900 });
+      const phone = await browser.newContext({
+        ...devices["Pixel 7"],
+        baseURL: world.url,
+        viewport: { width: 390, height: 844 },
+        storageState: await owner.context().storageState(),
+      });
+      try {
+        const phonePage = await phone.newPage();
+        const phoneProblems = watchConsole(phonePage);
+        for (const [label, page] of [
+          ["desktop", owner],
+          ["phone", phonePage],
+        ]) {
+          for (const scheme of ["light", "dark"]) {
+            await page.emulateMedia({ colorScheme: scheme });
+            await page.goto("/cookies");
+            await page.evaluate(() => document.fonts.ready);
+            await openDomain(page, SITE);
+            await expect(page.locator("#cookie-domains table.cookie-table")).toBeVisible();
+            const file = path.join(SHOTS, `cookies-${label}-${scheme}.png`);
+            await page.screenshot({ path: file, fullPage: true });
+            await info.attach(`cookies ${label} ${scheme}`, { path: file, contentType: "image/png" });
+            // No sideways scroll at either width.
+            const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+            expect(overflow, `${label} ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
+            await page.goto("/");
+            await page.evaluate(() => document.fonts.ready);
+            const home = path.join(SHOTS, `home-${label}-${scheme}.png`);
+            await page.screenshot({ path: home, fullPage: true });
+            await info.attach(`home ${label} ${scheme}`, { path: home, contentType: "image/png" });
+          }
+          await page.emulateMedia({ colorScheme: null });
+        }
+        expect(phoneProblems, "no console errors on the phone").toEqual([]);
+      } finally {
+        await phone.close();
+        await owner.setViewportSize(desktopSize);
+      }
+    });
+
+    await test.step("Revoke says the session stays valid, and the sink really deletes the cookie", async () => {
+      await owner.goto("/cookies");
+      const row = await openDomain(owner, SITE);
+      await row.locator("details.confirm-remove > summary").click();
+      const box = row.locator("form.confirm-box");
+      await expect(box.locator(".confirm-text")).toHaveText(
+        `Removes it from Mixtape and your agent machines' browsers. The session stays valid at ${SITE} until you sign out there.`,
+      );
+      await shot(owner, "revoke: the honest confirm");
+      await box.getByRole("button", { name: "Revoke", exact: true }).click();
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Revoked");
+
+      const out = await run(sink, ["cookies", "sync"]);
+      expect(out).toMatch(/Cookies: injected 0 into .*, removed 1\./);
+      expect((await sinkCookies()).map((c) => c.name), "session_canary was deleted from the real browser").toEqual([]);
+      await run(source, ["cookies", "sync"]);
+      await owner.goto("/cookies?show=revoked");
+      await expect(owner.locator("#cookie-domains li[data-row]")).toHaveCount(1);
+    });
+
+    await test.step("Keep again, then Revoke all with a fresh tap (cookies_revoke_all)", async () => {
+      await owner.goto("/cookies");
+      const row = await openDomain(owner, SITE);
+      await row.getByRole("button", { name: `Keep ${SITE}` }).click();
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Kept");
+      expect(await run(source, ["cookies", "sync"])).toContain("Cookies: sent 1 for 1 site");
+      expect(await run(sink, ["cookies", "sync"])).toMatch(/injected 1 into/);
+      expect((await sinkCookies()).find((c) => c.name === "session_canary")?.value).toBe(CANARY);
+
+      await owner.goto("/cookies");
+      const start = owner.waitForRequest((r) => r.url().endsWith("/auth/confirm/start") && r.postData()?.includes('"cookies_revoke_all"'));
+      const before = (await auth.credentials())[0].signCount;
+      await owner.getByRole("button", { name: "Revoke all…" }).click();
+      await start;
+      await owner.waitForURL((u) => u.pathname === "/cookies");
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Revoked");
+      expect((await auth.credentials())[0].signCount).toBeGreaterThan(before);
+      const vault = path.join(world.state, "cookies/vault");
+      expect(fs.existsSync(vault) ? fs.readdirSync(vault).filter((f) => f.endsWith(".age")) : [], "the vault is empty").toEqual([]);
+
+      expect(await run(sink, ["cookies", "sync"])).toMatch(/removed 1\./);
+      expect(await sinkCookies(), "Revoke all removed it from the real browser").toEqual([]);
+    });
+
+    await test.step("turning off needs no tap, empties the vault and the sink's browser", async () => {
+      // Kept and injected once more, so turning off has something to take back.
+      await owner.goto("/cookies");
+      const row = await openDomain(owner, SITE);
+      await row.getByRole("button", { name: `Keep ${SITE}` }).click();
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Kept");
+      await run(source, ["cookies", "sync"]);
+      await run(sink, ["cookies", "sync"]);
+      expect((await sinkCookies()).map((c) => c.name)).toEqual(["session_canary"]);
+      const vault = path.join(world.state, "cookies/vault");
+      expect(fs.readdirSync(vault).filter((f) => f.endsWith(".age")).length).toBe(1);
+
+      // A passkey prompt now would fail: off must not ask for one.
+      await auth.refuse(true);
+      let asked = false;
+      owner.on("request", (r) => {
+        if (r.url().includes("/auth/confirm/")) asked = true;
+      });
+      await owner.goto("/settings#cookies");
+      const toggle = owner.locator("#cookies").getByRole("switch", { name: /Sync browser sign-ins/ });
+      await expect(toggle).toHaveAttribute("aria-checked", "true");
+      await toggle.click();
+      await expect(owner.locator("#cookies").getByRole("switch", { name: /Sync browser sign-ins/ })).toHaveAttribute("aria-checked", "false");
+      expect(asked, "no passkey ceremony to turn off").toBe(false);
+      await auth.refuse(false);
+
+      expect(fs.readdirSync(vault).filter((f) => f.endsWith(".age")), "the vault is purged").toEqual([]);
+      await expect(owner.locator(".rail .nav a[href='/cookies']")).toHaveCount(0);
+      await owner.goto("/");
+      await expect(owner.locator(".tiles a.tile[href='/cookies']")).toHaveCount(0);
+      await expect(owner.getByText(/new domains? seen on/)).toHaveCount(0);
+      await owner.goto("/cookies");
+      await expect(owner.getByRole("heading", { name: "Cookies are off", level: 2 })).toBeVisible();
+      await shot(owner, "off again");
+
+      const out = await run(sink, ["cookies", "sync"]);
+      expect(out).toMatch(/removed 1\./);
+      expect(await sinkCookies(), "off removed every injected cookie from the real browser").toEqual([]);
+      const status = JSON.parse(await run(sink, ["cookies", "status", "--json"]));
+      expect(status.hub.enabled).toBe(false);
+      expect(status.sink.injected).toBe(0);
+    });
+
+    await test.step("no value anywhere it shouldn't be", async () => {
+      // Every hub answer and request through the one door: only the sync route carries
+      // the kept value; the other three never left the source at all.
+      expect(tap.seen.length).toBeGreaterThan(20);
+      let pushed = 0;
+      let answered = 0;
+      for (const e of tap.seen) {
+        const { req, res } = tap.text(e);
+        const route = e.url.split("?")[0];
+        for (const v of NEVER_LEAVE) {
+          expect(req, `${e.method} ${e.url} request`).not.toContain(v);
+          expect(res, `${e.method} ${e.url} answer`).not.toContain(v);
+        }
+        if (route === SYNC) {
+          if (req.includes(CANARY)) pushed++;
+          if (res.includes(CANARY)) answered++;
+        } else {
+          expect(req, `${e.method} ${e.url} request`).not.toContain(CANARY);
+          expect(res, `${e.method} ${e.url} answer`).not.toContain(CANARY);
+        }
+      }
+      expect(pushed, "the source pushed the kept value").toBeGreaterThanOrEqual(1);
+      expect(answered, "the sink was answered with it").toBeGreaterThanOrEqual(1);
+
+      // Nothing the hub or the machines wrote holds a value in the clear: index.json, the
+      // vault's names, logs, client state. Only the source's own Firefox profile and the
+      // sink's own browser hold them.
+      const hits = filesHolding(world.root, ALL_CANARIES, [profileDir, sinkData, path.join(world.root, "video")]);
+      expect(hits).toEqual([]);
+      for (const o of outputs) for (const v of ALL_CANARIES) expect(o).not.toContain(v);
+    });
+
+  } finally {
+    for (const p of procs) if (p.exitCode === null) p.kill("SIGKILL");
+  }
+});

@@ -223,6 +223,9 @@ fn browser(ws_url: Option<String>, open_pages: bool) -> Browser {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&calls);
     let thread = std::thread::spawn(move || {
+        // A real Chromium answers /json/version and keeps the connection open, even when
+        // asked to close it: so does this one.
+        let mut kept_open = Vec::new();
         for conn in l.incoming() {
             let Ok(mut s) = conn else { return };
             let (path, headers) = read_head(&mut s);
@@ -239,6 +242,7 @@ fn browser(ws_url: Option<String>, open_pages: bool) -> Browser {
                     body.len()
                 )
                 .unwrap();
+                kept_open.push(s);
                 continue;
             }
             assert_eq!(path, "/devtools/browser/abc-123");
