@@ -525,6 +525,7 @@ fn cookie_routes() -> Router<AppState> {
         .route("/cookies/d/{domain}/drawer", get(cookies::pages::drawer))
         .route("/settings/cookies", post(cookies::pages::toggle))
         .route("/cookies/keep", post(cookies::pages::keep))
+        .route("/cookies/remove", post(cookies::pages::remove))
         .route("/cookies/revoke", post(cookies::pages::revoke))
         .route("/cookies/revoke-all", post(cookies::pages::revoke_all))
         .route("/cookies/policy", post(cookies::pages::policy))

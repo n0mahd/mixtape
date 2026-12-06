@@ -523,6 +523,19 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       expect(await sinkCookies(), "Revoke all removed it from the real browser").toEqual([]);
     });
 
+    await test.step("add a website by URL directly on /cookies, then remove it cleanly", async () => {
+      await owner.goto("/cookies");
+      const addForm = owner.locator("#cookie-domains form.cookie-add");
+      await addForm.locator("input[name='domain']").fill("https://Linear.App/team/inbox");
+      await addForm.getByRole("button", { name: "Add website" }).click();
+      await expect(domainRow(owner, "linear.app").locator(".chip.status")).toHaveText("Kept");
+      await expect(domainRow(owner, "linear.app")).toContainText("Waiting for source browser to sync");
+      await expect(addForm.locator("input[name='domain']")).toHaveValue("");
+      const row = await openDomain(owner, "linear.app");
+      await row.getByRole("button", { name: "Remove linear.app" }).click();
+      await expect(domainRow(owner, "linear.app")).toHaveCount(0);
+    });
+
     await test.step("turning off needs no tap, empties the vault and the sink's browser", async () => {
       // Kept and injected once more, so turning off has something to take back.
       await owner.goto("/cookies");

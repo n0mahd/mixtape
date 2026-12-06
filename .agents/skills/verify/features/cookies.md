@@ -11,6 +11,7 @@ or in a log line.
 - `GET /cookies/d/{domain}/drawer`
 - `POST /settings/cookies`
 - `POST /cookies/keep`
+- `POST /cookies/remove`
 - `POST /cookies/revoke`
 - `POST /cookies/revoke-all`
 - `POST /cookies/policy`

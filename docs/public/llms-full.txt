@@ -1053,8 +1053,10 @@ The **Cookies** page has two modes:
 
 For each domain, or each cookie inside it:
 
-- **Keep** puts it in the vault and sends it to your sinks.
-- **Revoke** removes it from the vault and from every sink's browser, and stops it syncing again.
+- **Add website** lets you type a domain or paste a URL (such as `github.com` or `https://linear.app/inbox`) directly on `/cookies` to start sharing it right away, even before a source machine has synced it.
+- **Keep** puts a discovered site in the vault and sends it to your sinks.
+- **Remove** takes a website off your list, purges its stored cookies from Mixtape, and tells sinks to delete them.
+- **Revoke** removes it from the vault and from every sink's browser, and explicitly blocks it from syncing again (handy in Blocklist mode).
 
 **Revoke all** (a fresh passkey tap) empties the vault, marks every kept site as revoked, and tells every sink to remove every cookie Mixtape gave it.
 

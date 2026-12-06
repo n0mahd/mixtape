@@ -63,8 +63,27 @@ pub(crate) struct Pushed {
     pub dropped: usize,
 }
 
+/// Normalizes a domain or pasted website URL (`https://github.com/settings` → `github.com`).
 fn domain_of(raw: &str) -> Result<String, StoreError> {
-    core::normalize_domain(raw).map_err(|e| StoreError::Bad(e.to_string()))
+    let mut s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("HTTPS://"))
+        .or_else(|| s.strip_prefix("HTTP://"))
+    {
+        s = rest;
+    }
+    if let Some(i) = s.find(['/', '?', '#']) {
+        s = &s[..i];
+    }
+    if let Some((host, port)) = s.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        s = host;
+    }
+    core::normalize_domain(s).map_err(|e| StoreError::Bad(e.to_string()))
 }
 
 fn bump(idx: &mut Index) -> u64 {
@@ -527,6 +546,30 @@ pub(crate) fn revoke(
         purge_where(idx, cx, |d, _| core::rule_matches(&domain, d))?;
         reviewed(idx, &domain);
     }
+    prune(idx, cx.now);
+    Ok(((), true))
+}
+
+/// Removes an explicit rule for a domain (and any per-cookie revocations on it), purging
+/// any stored cookies that are no longer kept and telling sinks to delete them.
+pub(crate) fn remove(idx: &mut Index, cx: &Ctx<'_>, domain: &str) -> Done<()> {
+    let domain = domain_of(domain)?;
+    let had_rule = idx.policy.rules.iter().any(|r| r.pattern == domain);
+    let had_revoked = idx.policy.revoked.iter().any(|k| k.domain == domain);
+    let had_bundle = idx.domains.contains_key(&domain);
+    if !had_rule && !had_revoked && !had_bundle {
+        return Ok(((), false));
+    }
+    idx.policy.rules.retain(|r| r.pattern != domain);
+    idx.policy.revoked.retain(|k| k.domain != domain);
+    reviewed(idx, &domain);
+    bump(idx);
+    bump_policy(idx);
+    let policy = idx.policy.clone();
+    let hard = cx.hard.clone();
+    purge_where(idx, cx, |d, _| {
+        core::rule_matches(&domain, d) && policy.domain_status(d, &hard) != Status::Kept
+    })?;
     prune(idx, cx.now);
     Ok(((), true))
 }
@@ -1003,5 +1046,41 @@ mod tests {
         prune(&mut idx, STONE_AGE + 1);
         assert_eq!(idx.tombstones.len(), 0);
         assert_eq!(idx.floor, 1005);
+    }
+
+    #[test]
+    fn add_by_url_and_remove_cleans_rule_and_vault() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        // Pasted URL with scheme, uppercase host, port and path normalizes cleanly.
+        keep(
+            &mut t.idx,
+            &c,
+            " https://Linear.App:443/team/inbox?x=1 ",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            t.idx.policy.domain_status("linear.app", &c.hard),
+            Status::Kept
+        );
+        // Push a cookie for it, then remove the site cleanly.
+        let mut r = request(vec![cookie("linear.app", "sid", CANARY)], BOTH, 0);
+        assert_eq!(sync(&mut t, "src", &mut r).accepted, 1);
+        assert!(t.vault.get(&entry_name("linear.app")).unwrap().is_some());
+        let c = cx(&t.vault);
+        let ((), changed) = remove(&mut t.idx, &c, "https://linear.app/").unwrap();
+        assert!(changed);
+        assert_eq!(t.idx.policy.rules.len(), 0);
+        assert!(!t.idx.domains.contains_key("linear.app"));
+        assert!(t.vault.get(&entry_name("linear.app")).unwrap().is_none());
+        assert_eq!(
+            t.idx.tombstones.last().unwrap().what,
+            Tombstone::Domain("linear.app".into())
+        );
+        // Removing again is a no-op.
+        let ((), changed) = remove(&mut t.idx, &c, "linear.app").unwrap();
+        assert!(!changed);
     }
 }

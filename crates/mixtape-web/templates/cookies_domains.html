@@ -1,13 +1,21 @@
 <section class="section" id="cookie-domains" aria-labelledby="cookie-domains-head">
   <div class="section-head"><h2 id="cookie-domains-head">Domains</h2><span class="count">{{ v.rows.len() }}</span></div>
+  {% if page.signed_in %}
+  <form class="setting-row cookie-add" method="post" action="/cookies/keep" data-optimistic data-refresh="cookie-domains">
+    <input type="hidden" name="csrf" value="{{ page.csrf }}">
+    <label class="field grow"><span class="sr">Add a website</span><input class="search" name="domain" placeholder="Add a website (e.g. github.com or https://linear.app)" autocomplete="off" spellcheck="false" required></label>
+    <button class="button-ink" type="submit">Add website</button>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  {% endif %}
   {% if v.rows.is_empty() %}
-  <p class="empty">{% if v.q.is_empty() && show == "all" %}No domains yet. Make a machine a source, and the sites its browser is signed in to appear here for you to keep.{% else %}No domains match.{% endif %}</p>
+  <p class="empty">{% if v.q.is_empty() && show == "all" %}No domains yet. Add a website above, or make a machine a source so the sites its browser is signed in to appear here for you to keep.{% else %}No domains match.{% endif %}</p>
   {% else %}
   <ul class="rows">
     {% for r in v.rows %}
     <li data-row="{{ r.id }}"><details class="row" data-key="{{ r.id }}">
       <summary>
-        <span class="row-main"><span class="row-name mono">{{ r.domain }}</span><span class="row-desc">{% if !r.source.is_empty() %}from {{ r.source }}{% endif %}{% if !r.sinks.is_empty() %} → {{ r.sinks }}{% endif %}{% if !r.synced.is_empty() %} · synced {{ r.synced }}{% endif %}</span></span>
+        <span class="row-main"><span class="row-name mono">{{ r.domain }}</span><span class="row-desc">{% if !r.source.is_empty() %}from {{ r.source }}{% if !r.sinks.is_empty() %} → {{ r.sinks }}{% endif %}{% if !r.synced.is_empty() %} · synced {{ r.synced }}{% endif %}{% else if r.status == mixtape_core::cookies::Status::Kept %}Waiting for source browser to sync{% if !r.sinks.is_empty() %} → {{ r.sinks }}{% endif %}{% endif %}</span></span>
         {% if r.new %}<span class="badge">New</span>{% endif %}
         <span class="count" title="Cookies">{{ r.count }}</span>
         <span class="chip status status-{{ r.status.slug() }}"><span class="chip-name">{{ r.status.label() }}</span></span>
@@ -36,6 +44,14 @@
               <p class="marginalia warn-note" data-error hidden role="alert"></p>
             </form>
           </details>
+          {% endif %}
+          {% if r.has_rule %}
+          <form method="post" action="/cookies/remove" data-optimistic data-refresh="cookie-domains">
+            <input type="hidden" name="csrf" value="{{ page.csrf }}">
+            <input type="hidden" name="domain" value="{{ r.domain }}">
+            <button class="button-plain button-small" type="submit" aria-label="Remove {{ r.domain }}">Remove</button>
+            <p class="marginalia warn-note" data-error hidden role="alert"></p>
+          </form>
           {% endif %}
         </div>
       </div>

@@ -97,6 +97,7 @@ pub(crate) struct DomainRow {
     pub synced: String,
     pub status: Status,
     pub new: bool,
+    pub has_rule: bool,
 }
 
 /// The `/cookies` page.
@@ -281,6 +282,8 @@ pub(crate) fn view(
             }
             _ => String::new(),
         };
+        let has_rule = idx.policy.rules.iter().any(|r| r.pattern == d)
+            || idx.policy.revoked.iter().any(|k| k.domain == d);
         rows.push(DomainRow {
             domain: d.to_owned(),
             id: format!("cd-{}", entry_name(d)),
@@ -296,6 +299,7 @@ pub(crate) fn view(
             synced: ago(entry.map(|e| e.updated)),
             status,
             new,
+            has_rule,
         });
     }
     let machines = machine_rows(idx, clients);
@@ -708,6 +712,23 @@ pub(crate) async fn keep(
     let domain = f.domain.clone();
     match hub
         .run(move |idx, cx| store::keep(idx, cx, &domain, cookie))
+        .await
+    {
+        Ok(()) => Ok(done(&headers, &next_of(&f.next))),
+        Err(e) => Ok(failed(&headers, &e)),
+    }
+}
+
+/// `POST /cookies/remove`: deletes the site's rule and purges any cookies no longer kept.
+pub(crate) async fn remove(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner { body: Form(f), .. }: Owner<Form<DomainForm>>,
+) -> Result<Response, AppError> {
+    let hub = Arc::clone(hub_of(&s)?);
+    let domain = f.domain.clone();
+    match hub
+        .run(move |idx, cx| store::remove(idx, cx, &domain))
         .await
     {
         Ok(()) => Ok(done(&headers, &next_of(&f.next))),
