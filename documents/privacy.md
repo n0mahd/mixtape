@@ -73,7 +73,7 @@ All on the hub, under its state folder (default `~/.local/state/mixtape-hub`) un
 | `mixtape.fold.*` (hub, sessionStorage) | Which sections are folded | The tab | No (not personal) |
 | Service worker `/sw.js` (hub) | Nothing: it has no fetch handler and writes nothing to CacheStorage, so no page or API answer is kept in the browser; on activation it deletes any cache that exists. It is registered only so the hub can be installed as an app | Until unregistered | n/a (holds no data) |
 | `mixtape-stars` (public site, localStorage) | Cached GitHub star count and time | 1 hour cache | n/a (no sign-in) |
-| Hub session cookie | Passkey session | Session | Yes |
+| Hub session cookie | Passkey session (in the desktop app's window too, after a browser-approved hand-off) | Session | Yes |
 | Artifacts share-link grant (in the URL, `/s/<token>/~<grant>/`) | That the link's password was given, for 12 hours; no cookie is set | 12 hours, or until the password changes or the link is revoked | n/a (not a sign-in) |
 
 ## Third parties
@@ -100,7 +100,7 @@ None. Mixtape counts nothing and reports no errors anywhere except its own logs.
 | Keystore identity | `<state>/keystore/identity.txt` on the hub (0600) | Hub compromise: restore the keys from a backup into a new hub, which makes its own |
 | MCP gateway tokens | Hashes on the hub; on each machine in `~/.local/state/mixtape-client/gateway/` (0600), which agents' configs name by path | Revoking on Machines, or a lost machine |
 | Client / CLI tokens | Hashes on the hub; plaintext only on each client (`~/.config/mixtape`, 0600). A CLI token reaches `/api/admin/*` only: it can change the store, set or remove MCP keys (never read one) and pause background sync, but never sign, resume background sync or touch passkeys | Unpairing, a lost machine, or removing it in Settings → CLI tokens |
-| Passkey sessions | `sessions.json` on the hub (0600, SHA-256 of each id, the passkey that opened it), 12 h | Sign-out, Sign out everywhere, removing that passkey, expiry |
+| Passkey sessions | `sessions.json` on the hub (0600, SHA-256 of each id, the passkey that opened it), 12 h. The desktop app's session comes from a browser-approved hand-off: a waiting hand-off lives only in memory for 5 minutes (its poll secret as SHA-256, a six-digit code, the approving passkey's id) and is used once | Sign-out, Sign out everywhere, removing that passkey, expiry |
 | Kept cookies (decision 0110) | `<state>/cookies/vault/` on the hub, age-encrypted to the keystore identity; in memory as `Secret`s; never on a source's disk beyond the browser's own store, and on a sink only in its browser | Suspected hub compromise: Revoke all, then sign out at each site |
 | Artifacts share-link grant key | `<state>/artifacts/grant.key` on the hub (0600) | Suspected hub compromise (replacing it voids every unlocked grant) |
 | Background sync delegate key | `delegation.json` on the hub (0600, ephemeral Ed25519 key certified by owner passkey for the chosen lifetime, at most a year or with no expiry; `delegation-revoked.json` records the cutoff for the next owner release) | Lock (plus one owner passkey tap to push the revocation cutoff to every machine; the only end of a never-expiring key), removing a passkey, expiry |
