@@ -134,12 +134,13 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   hand first. Convention for new routes; the extractor makes it the easy path.
 - The `Tailscale-User-Login` header counts only on connections from tailscaled's user id.
   Enforced by `crates/mixtape-web/tests/peer.rs` and `e2e/journeys/security/socket.spec.mjs`.
-- A red line on a Machines card is a fault to fix on that machine, nothing else: notes to
-  bring in go to Home's To review, hooks skipped where their script isn't go nowhere
-  (decision 0089), and a store-side skill problem (a skill skipped, a global skill a
-  project's own copy shadows) goes to Home and the Skills tab, where the hub finds it in
-  its own catalog; routed by each problem's kind when mixtaped sends kinds and by its
-  words for older builds and untyped `other` lines; a machine merely quiet reads as asleep or offline, in muted
+- A red line on a Machines card is a machine-level sync, trust, or I/O fault to fix on
+  that machine, nothing else: notes to bring in go to Home's To review, hooks skipped go
+  nowhere on Machines (decision 0089), and skill, instruction, subagent, or hand-configured
+  MCP conflicts (unmanaged links, own folders, `mcp_by_hand`) belong on Home or their own
+  Skills / Instructions / Hooks / MCP tabs rather than Machines; routed by each problem's
+  kind when mixtaped sends kinds and by its words for older builds and untyped `other`
+  lines; a machine merely quiet reads as asleep or offline, in muted
   text (decision "Client versions, typed problem reports, and honest machine contact
   state"). Enforced by
   `machines_page_shows_only_machine_faults_never_imports_or_skipped_hooks`,

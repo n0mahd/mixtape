@@ -77,10 +77,14 @@ pub fn password(keyring: &Keyring, os: Os) -> Option<Secret<String>> {
             secret_from(cmd)
         }
         Os::Linux => {
-            let app = keyring.linux_app?;
-            let mut cmd = Command::new("secret-tool");
-            cmd.args(["lookup", "application", app]);
-            secret_from(cmd)
+            for &app in keyring.linux_apps {
+                let mut cmd = Command::new("secret-tool");
+                cmd.args(["lookup", "application", app]);
+                if let Some(secret) = secret_from(cmd) {
+                    return Some(secret);
+                }
+            }
+            None
         }
     }
 }
@@ -98,5 +102,12 @@ mod tests {
         let s = secret_from(c).unwrap();
         assert_eq!(s.expose(), "not-a-real-password");
         assert!(secret_from(Command::new("/nonexistent/tool")).is_none());
+    }
+
+    #[test]
+    fn ardia_linux_keyring_falls_back_to_chromium() {
+        let kr = super::super::discover::keyring(mixtape_core::cookies::Browser::Ardia)
+            .expect("Ardia uses Chromium Safe Storage");
+        assert_eq!(kr.linux_apps, &["ardia", "chromium"]);
     }
 }

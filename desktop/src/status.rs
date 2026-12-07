@@ -399,13 +399,31 @@ pub fn display_host(origin: &str) -> String {
     rest.split(':').next().unwrap_or(rest).to_owned()
 }
 
-/// Whether a line from mixtaped is a fault to fix here. Notes waiting to be brought in and
-/// hooks left out where their script isn't are choices working as meant (decision 0089).
+/// Whether a line from mixtaped is a machine-sync fault to fix here. Notes waiting to be
+/// brought in, skipped hooks, unmanaged local skill/instruction files, and hand-configured
+/// MCP servers belong in their own tabs or Home, never as red machine faults (decision 0089).
 #[must_use]
 pub fn is_fault(text: &str) -> bool {
     let notes = text.contains("in Mixtape yet") && text.contains("bring");
-    let hook_skipped = text.starts_with("hook ") && text.contains(" skipped here");
-    !(notes || hook_skipped)
+    let hook_skipped = text.starts_with("hook ")
+        && (text.contains(" skipped here") || text.contains(" skipped: "));
+    let skill_skipped = text.starts_with("skill ") && text.contains(" skipped: ");
+    let shadowed = text.contains(" has its own skill ")
+        && text.ends_with("the global skill of that name isn't linked there");
+    let unmanaged_link = text.contains(" links to ")
+        && text.ends_with(", which Mixtape doesn't manage, so it was left alone");
+    let own_folder = text.contains(" is your own folder or file, so Mixtape didn't link ");
+    let unmanaged_file = text.ends_with(" isn't a file Mixtape made, so it was left alone");
+    let mcp_by_hand = (text.starts_with("MCP server ") && text.contains(" is set up by hand in "))
+        || text.contains(" is also set up by hand in ");
+    !(notes
+        || hook_skipped
+        || skill_skipped
+        || shadowed
+        || unmanaged_link
+        || own_folder
+        || unmanaged_file
+        || mcp_by_hand)
 }
 
 #[cfg(test)]
@@ -614,14 +632,17 @@ project_roots = ["~/Projects"]
             r#"{"number":5,"at":1764900100,"summary":[],"lines":[],"problems":[
               "2 notes in ~/.claude/projects/x/memory aren't in Mixtape yet, so the folder stays; bring them in from the hub's Memory page",
               "hook fmt skipped here: cargo isn't installed",
+              "~/.claude/skills/cua-driver links to ~/.cua-driver/skills/cua-driver, which Mixtape doesn't manage, so it was left alone",
+              "cua-driver is also set up by hand in Claude Code; remove it there to avoid duplicates",
+              "MCP server cua-driver is set up by hand in ~/.gemini/config/mcp_config.json, so Mixtape left it alone; remove it there to let Mixtape manage it",
               "can't write ~/.codex/config.toml: permission denied"
             ]}"#,
         );
         let s = Snapshot::read(&f);
         let p = s.problems();
-        assert_eq!(p.len(), 3);
+        assert_eq!(p.len(), 6);
         assert!(p[0].fault && p[0].text.starts_with("can't write"));
-        assert!(!p[1].fault && !p[2].fault);
+        assert!(p[1..].iter().all(|item| !item.fault));
         assert_eq!(s.led(false), Led::Attention);
     }
 

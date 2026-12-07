@@ -147,6 +147,9 @@ fn enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
             c.cdp_port = p;
         }
     })?;
+    if let Ok(updated) = Config::load(&paths.config) {
+        super::report_consent(&updated);
+    }
     if source {
         println!(
             "This machine may now send its browser's cookies to the hub, once the owner makes it a source there; only cookies the owner's policy keeps leave it."

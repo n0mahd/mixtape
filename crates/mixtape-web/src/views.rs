@@ -2071,13 +2071,29 @@ pub fn classify_client_message(text: &str) -> ClientMessage {
     if let Some(n) = pending_notes(text) {
         return ClientMessage::NotesToBringIn(n);
     }
-    let skipped_here = text.starts_with("hook ") && text.contains(" skipped here: ");
+    let hook_skipped = text.starts_with("hook ")
+        && (text.contains(" skipped here: ") || text.contains(" skipped: "));
     let not_yet = text.contains("isn't in Mixtape yet") || text.contains("aren't in Mixtape yet");
-    // The store's to fix, and the hub finds it there (`ProblemKind::is_fault`).
+    // Skill, instruction, subagent, hook and MCP config conflicts belong on Home or their
+    // own section, never as red machine faults on the Machines tab.
     let skill_skipped = text.starts_with("skill ") && text.contains(" skipped: ");
     let shadowed = text.contains(" has its own skill ")
         && text.ends_with("the global skill of that name isn't linked there");
-    if skipped_here || not_yet || skill_skipped || shadowed {
+    let unmanaged_link = text.contains(" links to ")
+        && text.ends_with(", which Mixtape doesn't manage, so it was left alone");
+    let own_folder = text.contains(" is your own folder or file, so Mixtape didn't link ");
+    let unmanaged_file = text.ends_with(" isn't a file Mixtape made, so it was left alone");
+    let mcp_by_hand = (text.starts_with("MCP server ") && text.contains(" is set up by hand in "))
+        || text.contains(" is also set up by hand in ");
+    if hook_skipped
+        || not_yet
+        || skill_skipped
+        || shadowed
+        || unmanaged_link
+        || own_folder
+        || unmanaged_file
+        || mcp_by_hand
+    {
         return ClientMessage::NotAFault;
     }
     ClientMessage::Fault
@@ -2857,28 +2873,34 @@ mod tests {
         .unwrap()
     }
 
-    /// Lines mixtaped reports that are not faults on that machine, in the words
-    /// `mixtape-client` writes them (`project::adopt_notes`, `desired::keep_what_runs_here`).
+    /// Lines mixtaped reports that are not machine-sync faults on Machines, in the words
+    /// `mixtape-client` writes them (`project::adopt_notes`, `desired::keep_what_runs_here`,
+    /// `plan`, `plan::mcp`, `defs`).
     const NOT_FAULTS: &[&str] = &[
         "1 note in ~/.claude/projects/-home-u-Projects-app/memory isn't in Mixtape yet, so the folder stays; bring it in from the hub's Memory page",
         "2 notes in ~/.claude/projects/-home-u-Projects-shop/memory aren't in Mixtape yet, so the folder stays; bring them in from the hub's Memory page",
         "hook guard skipped here: ~/.claude/hooks/guard.py is not on this machine",
         "hook legacy skipped here: ~/.claude/hooks/legacy.sh can't run here",
-        // The store's to fix: the Skills page and Home's To review show it.
+        "hook broken skipped: hook.toml can't be read",
+        // Skill, instruction, subagent, and MCP config conflicts belong on their own tabs or Home.
         "skill scratch skipped: SKILL.md (external symlink)",
         "/home/u/Projects/app has its own skill deploy, so the global skill of that name isn't linked there",
+        "~/.claude/skills/deploy is your own folder or file, so Mixtape didn't link its skill deploy there",
+        "~/.claude/skills/cua-driver links to ~/.cua-driver/skills/cua-driver, which Mixtape doesn't manage, so it was left alone",
+        "~/.codex/AGENTS.md links to ~/old/AGENTS.md, which Mixtape doesn't manage, so it was left alone",
+        "~/.claude/commands/review.md isn't a file Mixtape made, so it was left alone",
+        "cua-driver is also set up by hand in Claude Code; remove it there to avoid duplicates",
+        "MCP server cua-driver is set up by hand in ~/.gemini/config/mcp_config.json, so Mixtape left it alone; remove it there to let Mixtape manage it",
     ];
 
-    /// Faults to fix on that machine, in the words `mixtape-client` writes them.
+    /// Machine-level sync, trust, or I/O faults to fix on that machine, in the words
+    /// `mixtape-client` writes them.
     const FAULTS: &[&str] = &[
         "refused update 9: its signature was refused: the delegation has expired",
         "refused update 9: this machine's clock is not synchronized yet, so it can't judge when the delegation expires; waiting for NTP or an owner-signed update",
         "this machine's gateway token was revoked on the hub, so its agents can't reach hub and remote MCP servers until it is paired again",
         "can't write /home/u/.config/mixtape/client.toml: Read-only file system (os error 30)",
-        "~/.claude/skills/deploy is your own folder or file, so Mixtape didn't link its skill deploy there",
-        "~/.codex/AGENTS.md links to ~/old/AGENTS.md, which Mixtape doesn't manage, so it was left alone",
         "couldn't fetch knowledge: the hub didn't answer",
-        "hook broken skipped: hook.toml can't be read",
     ];
 
     /// The owner's rule (decision 0089): a Machines card's problem list, in problem red,
@@ -2951,6 +2973,9 @@ mod tests {
         let project = include_str!("../../mixtape-client/src/project.rs");
         let desired = include_str!("../../mixtape-client/src/desired.rs");
         let gateway = include_str!("../../mixtape-client/src/gateway.rs");
+        let plan = include_str!("../../mixtape-client/src/plan.rs");
+        let plan_mcp = include_str!("../../mixtape-client/src/plan/mcp.rs");
+        let defs = include_str!("../../mixtape-client/src/defs.rs");
         for (file, text, wording) in [
             (
                 "project.rs",
@@ -2968,6 +2993,26 @@ mod tests {
                 "project.rs",
                 project,
                 "has its own skill {name}, so the global skill of that name isn't linked there\"",
+            ),
+            (
+                "plan.rs",
+                plan,
+                "links to {}, which Mixtape doesn't manage, so it was left alone",
+            ),
+            (
+                "defs.rs",
+                defs,
+                "isn't a file Mixtape made, so it was left alone",
+            ),
+            (
+                "plan/mcp.rs",
+                plan_mcp,
+                "MCP server {name} is set up by hand in {shown}",
+            ),
+            (
+                "plan/mcp.rs",
+                plan_mcp,
+                "is also set up by hand in Claude Code",
             ),
             ("gateway.rs", gateway, FAULTS[2]),
         ] {

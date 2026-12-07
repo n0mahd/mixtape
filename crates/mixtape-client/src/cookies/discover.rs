@@ -35,8 +35,8 @@ pub struct Keyring {
     /// macOS Keychain service and account.
     pub service: &'static str,
     pub account: &'static str,
-    /// The `application` attribute `secret-tool` finds it by on Linux, when known.
-    pub linux_app: Option<&'static str>,
+    /// Candidate `application` attributes `secret-tool` tries in order on Linux.
+    pub linux_apps: &'static [&'static str],
 }
 
 /// The folders (relative to the home) a browser's profiles may live in, on `os`.
@@ -80,26 +80,28 @@ pub const fn keyring(browser: Browser) -> Option<Keyring> {
     const fn k(
         service: &'static str,
         account: &'static str,
-        linux_app: Option<&'static str>,
+        linux_apps: &'static [&'static str],
     ) -> Keyring {
         Keyring {
             service,
             account,
-            linux_app,
+            linux_apps,
         }
     }
     match browser {
-        B::Chrome => Some(k("Chrome Safe Storage", "Chrome", Some("chrome"))),
-        B::Chromium => Some(k("Chromium Safe Storage", "Chromium", Some("chromium"))),
-        B::Brave => Some(k("Brave Safe Storage", "Brave", Some("brave"))),
+        B::Chrome => Some(k("Chrome Safe Storage", "Chrome", &["chrome"])),
+        B::Chromium => Some(k("Chromium Safe Storage", "Chromium", &["chromium"])),
+        B::Brave => Some(k("Brave Safe Storage", "Brave", &["brave"])),
         B::Edge => Some(k(
             "Microsoft Edge Safe Storage",
             "Microsoft Edge",
-            Some("edge"),
+            &["edge"],
         )),
-        B::Arc => Some(k("Arc Safe Storage", "Arc", None)),
-        B::Dia => Some(k("Dia Safe Storage", "Dia", None)),
-        B::Ardia => Some(k("Ardia Safe Storage", "Ardia", None)),
+        B::Arc => Some(k("Arc Safe Storage", "Arc", &[])),
+        B::Dia => Some(k("Dia Safe Storage", "Dia", &[])),
+        // Ardia embeds Chromium on Linux and uses Chromium's Secret Service entry unless it
+        // registers its own "ardia" entry.
+        B::Ardia => Some(k("Ardia Safe Storage", "Ardia", &["ardia", "chromium"])),
         B::Firefox | B::Zen | B::LibreWolf | B::Floorp | B::Safari => None,
     }
 }
