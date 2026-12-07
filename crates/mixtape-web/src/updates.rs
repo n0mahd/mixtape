@@ -1851,6 +1851,19 @@ struct AddGitHubPage {
     send_on_save: bool,
 }
 
+impl AddGitHubPage {
+    fn selectable_count(&self) -> usize {
+        self.skills.iter().filter(|sk| !sk.already_exists).count()
+    }
+
+    fn initial_selected(&self) -> usize {
+        self.skills
+            .iter()
+            .filter(|sk| !sk.already_exists && sk.flags.is_empty())
+            .count()
+    }
+}
+
 fn target_choices(s: &AppState) -> Vec<(String, String)> {
     let mut out = vec![("global".to_owned(), "Global (Knowledge)".to_owned())];
     for p in &s.sources.projects {

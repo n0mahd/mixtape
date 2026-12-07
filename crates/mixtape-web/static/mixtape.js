@@ -48,14 +48,31 @@
     });
   }
 
+  function bulkBoxes(formId) {
+    var safe = window.CSS && CSS.escape ? CSS.escape(formId) : formId;
+    var out = Array.prototype.slice.call(document.querySelectorAll('input.pick-box[form="' + safe + '"]:not(:disabled)'));
+    var form = document.getElementById(formId);
+    if (form) {
+      form.querySelectorAll('input[type="checkbox"][data-pick]:not(:disabled)').forEach(function (b) {
+        if (out.indexOf(b) === -1) out.push(b);
+      });
+    }
+    return out;
+  }
+
   function syncBulk(formId) {
-    var boxes = Array.prototype.slice.call(document.querySelectorAll('input.pick-box[form="' + formId + '"]'));
+    var safe = window.CSS && CSS.escape ? CSS.escape(formId) : formId;
+    var boxes = bulkBoxes(formId);
     var checked = boxes.filter(function (b) { return b.checked; }).length;
-    document.querySelectorAll('[data-select-count="' + formId + '"]').forEach(function (el) {
+    document.querySelectorAll('[data-select-count="' + safe + '"]').forEach(function (el) {
       el.textContent = checked + " selected";
     });
-    document.querySelectorAll('[data-select-all="' + formId + '"]').forEach(function (btn) {
+    document.querySelectorAll('[data-select-all="' + safe + '"]').forEach(function (btn) {
       btn.textContent = boxes.length > 0 && checked === boxes.length ? "Clear" : "Select all";
+    });
+    document.querySelectorAll('[data-select-set="' + safe + '"]').forEach(function (btn) {
+      var mode = btn.getAttribute("data-select-value");
+      btn.disabled = mode === "all" ? (boxes.length === 0 || checked === boxes.length) : checked === 0;
     });
   }
 
@@ -73,10 +90,18 @@
     var selAll = event.target.closest("[data-select-all]");
     if (selAll) {
       var formId = selAll.getAttribute("data-select-all");
-      var boxes = Array.prototype.slice.call(document.querySelectorAll('input.pick-box[form="' + formId + '"]'));
+      var boxes = bulkBoxes(formId);
       var allChecked = boxes.length > 0 && boxes.every(function (b) { return b.checked; });
       boxes.forEach(function (b) { b.checked = !allChecked; });
       syncBulk(formId);
+      return;
+    }
+    var selSet = event.target.closest("[data-select-set]");
+    if (selSet) {
+      var targetId = selSet.getAttribute("data-select-set");
+      var want = selSet.getAttribute("data-select-value") === "all";
+      bulkBoxes(targetId).forEach(function (b) { b.checked = want; });
+      syncBulk(targetId);
       return;
     }
     var themeBtn = event.target.closest("[data-theme-pick]");
@@ -104,6 +129,7 @@
     var el = event.target;
     if (el.matches && el.matches("select[data-autosubmit]") && el.form) el.form.requestSubmit();
     if (el.matches && el.matches("input.pick-box[form]")) syncBulk(el.getAttribute("form"));
+    if (el.matches && el.matches('input[type="checkbox"][data-pick]') && el.form && el.form.id) syncBulk(el.form.id);
   });
 
   // Slow forms marked data-busy disable their button while the hub works, so a second

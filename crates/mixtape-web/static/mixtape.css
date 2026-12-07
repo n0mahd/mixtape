@@ -1499,8 +1499,12 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .find-form .field.grow { flex: 2 1 260px; }
 .find-form .field.ref { flex: 1 1 140px; width: auto; min-width: 0; }
 .find-form .select { width: 100%; }
+.step-head { flex-wrap: wrap; }
 .step-head .step-mark { width: 20px; height: 20px; font-size: 11px; }
 .step-head .step-mark.done { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.pick-actions { gap: 6px; }
+.pick-count { font-size: 12px; margin-right: 2px; white-space: nowrap; }
+.pick-actions .mini:disabled { cursor: default; }
 .found-row { display: flex; align-items: flex-start; gap: 11px; padding: 10px 14px; cursor: pointer; }
 .found-row:hover { background: var(--surface-head); }
 .found-row.taken { cursor: default; }
@@ -1518,6 +1522,9 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
   .updates-bar > .button-ink { flex: 1 1 100%; }
   .up-row { flex-wrap: wrap; row-gap: 6px; }
   .up-row .row-main { flex: 1 1 100%; }
+  .step-head > h2 { flex: 0 1 auto; }
+  .step-head > .pick-actions { flex: 1 1 100%; margin-left: 0; padding-top: 2px; }
+  .step-head > .pick-actions .pick-count { margin-right: auto; }
 }
 
 /* ------------------------------------------------------------ (i) info popovers */

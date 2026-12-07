@@ -22,12 +22,23 @@
 
   {% if !discovered_repo.is_empty() %}
   <section class="section" id="discovered" aria-labelledby="choose-head">
-    <div class="section-head step-head"><span class="step-mark" aria-hidden="true">2</span><h2 id="choose-head">Choose what to add</h2><span class="count">{{ skills.len() }} found</span></div>
+    <div class="section-head step-head">
+      <span class="step-mark" aria-hidden="true">2</span>
+      <h2 id="choose-head">Choose what to add</h2>
+      <span class="count">{{ skills.len() }} found</span>
+      {% if self.selectable_count() > 0 %}
+      <span class="switches pick-actions">
+        <span class="muted mono pick-count" data-select-count="add-github-install" aria-live="polite">{{ self.initial_selected() }} selected</span>
+        <button class="mini" type="button" data-select-set="add-github-install" data-select-value="all"{% if self.initial_selected() == self.selectable_count() %} disabled{% endif %}>Select all</button>
+        <button class="mini" type="button" data-select-set="add-github-install" data-select-value="none"{% if self.initial_selected() == 0 %} disabled{% endif %}>Select none</button>
+      </span>
+      {% endif %}
+    </div>
     <p class="section-note">From <span class="mono">{{ discovered_repo }}</span>{% if !discovered_ref.is_empty() %} at <span class="mono">{{ discovered_ref }}</span>{% endif %}.{% if truncated %} GitHub cut the listing short, so each skill folder was checked on its own.{% endif %}</p>
     {% if skills.is_empty() %}
     <p class="empty">No skills this hub can add were found in this repo.</p>
     {% else %}
-    <form method="post" action="/skills/add-github/install"{% if send_on_save %} data-send-on-save{% endif %}>
+    <form id="add-github-install" method="post" action="/skills/add-github/install"{% if send_on_save %} data-send-on-save{% endif %}>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="repo" value="{{ discovered_repo }}">
       <input type="hidden" name="git_ref" value="{{ discovered_ref }}">
@@ -37,7 +48,7 @@
         <li>
           <input type="hidden" name="pin" value="{{ sk.tree_sha }}:{{ sk.folder }}">
           <label class="found-row{% if sk.already_exists %} taken{% endif %}">
-            <input type="checkbox" name="skill" value="{{ sk.folder }}"{% if sk.already_exists %} disabled{% else if sk.flags.is_empty() %} checked{% endif %}>
+            <input type="checkbox" name="skill" value="{{ sk.folder }}" data-pick{% if sk.already_exists %} disabled{% else if sk.flags.is_empty() %} checked{% endif %}>
             <span class="row-main">
               <span class="row-name">{{ sk.slug }}</span>
               {% if !sk.description.is_empty() %}<span class="row-desc">{{ sk.description }}</span>{% endif %}

@@ -1772,6 +1772,13 @@ async fn add_from_github_discovers_validates_and_installs_global_and_project() {
         page.contains(&format!(r#"name="pin" value="{tutor_pin}""#)),
         "discover page must pin each discovered skill's tree SHA: {page}"
     );
+    assert!(
+        page.contains(r#"data-select-count="add-github-install""#)
+            && page.contains("1 selected")
+            && page.contains(r#"data-select-set="add-github-install" data-select-value="all""#)
+            && page.contains(r#"data-select-set="add-github-install" data-select-value="none""#),
+        "discover page must show selected count and Select all/none controls: {page}"
+    );
 
     // Missing discovery pin is refused (409).
     let (status, _, body) = hub
