@@ -1534,6 +1534,12 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 }
 .info-btn[aria-expanded="true"] + .info-pop { display: block; }
 .info-wrap.end > .info-pop { left: auto; right: -6px; }
+/* A card clips to its rounded corners and a row's name or note to one line, which would
+   cut an open popover (this kind or the older details.info) off at their edge. While one
+   is open, the clip lifts so it shows in full over the cards below; the head keeps the
+   card's rounded top on its own meanwhile. */
+:is(.section, .row-name, .row-desc):has(.info-btn[aria-expanded="true"], .info[open]) { overflow: visible; }
+.section:has(.info-btn[aria-expanded="true"], .info[open]) > .section-head:first-child { border-radius: calc(var(--rad) - 1px) calc(var(--rad) - 1px) 0 0; }
 .info-list { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; }
 .info-list > span { position: relative; padding-left: 12px; }
 .info-list > span::before { content: ""; position: absolute; left: 2px; top: 0.6em; width: 4px; height: 4px; border-radius: 50%; background: var(--muted); }
