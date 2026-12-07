@@ -2380,7 +2380,7 @@ pub(crate) mod tests {
         let (status, script) = call(&hub.app, hub.get("/install")).await;
         assert_eq!(status, StatusCode::OK);
         let run = script
-            .find("mixtaped\" run --summary")
+            .find("mxtp\" run --summary")
             .expect("first run in the foreground");
         let enable = script
             .find("systemctl --user enable --now mixtaped.timer\n")
