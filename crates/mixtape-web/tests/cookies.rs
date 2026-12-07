@@ -433,16 +433,21 @@ async fn turning_on_needs_a_tap_and_off_wipes_everything() {
     arrange(&hub).await;
     sync(&hub, &hub.laptop.1, &push_body()).await;
     let (_, nav) = page(&hub, "/cookies").await;
-    // Cookies sits after the divider, before Machines, without a stripe.
-    let cookies_at = nav
-        .find("<li class=\"nav-sep\"><a href=\"/cookies\"")
+    // Cookies sits in the primary striped section right after MCP, before the Machines divider,
+    // wearing the 5th stripe (cyan).
+    let mcp_at = nav.find("<li><a href=\"/mcp\"").unwrap();
+    let cookies_at = nav.find("<li><a href=\"/cookies\"").unwrap();
+    let machines_at = nav
+        .find("<li class=\"nav-sep\"><a href=\"/machines\"")
         .unwrap();
-    let machines_at = nav.find("<li><a href=\"/machines\"").unwrap();
-    assert!(cookies_at < machines_at);
-    assert!(nav[cookies_at..machines_at].contains("<span class=\"stripe\" aria-hidden=\"true\">"));
+    assert!(mcp_at < cookies_at && cookies_at < machines_at);
+    assert!(
+        nav[cookies_at..machines_at]
+            .contains("<span class=\"stripe stripe-cookies\" aria-hidden=\"true\">")
+    );
     let (_, home) = page(&hub, "/").await;
     assert!(
-        home.contains("tile unstriped") && home.contains("1 domain kept, 0 revoked"),
+        home.contains("stripe-bar stripe-cookies") && home.contains("1 domain kept, 0 revoked"),
         "{home}"
     );
     // Off: no tap, the vault emptied, every role off, every sink told.

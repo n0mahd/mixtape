@@ -1,5 +1,5 @@
-/* Mixtape (documents/design.md). Tactile 80s hi-fi working UI: a brushed top transport nav
-   bar with glowing stripe lamps, beveled hardware keys, Alfa Slab One page headers, and warm
+/* Mixtape (documents/design.md). Tactile 80s hi-fi working UI: a brushed left side banner
+   with glowing stripe lamps, beveled hardware keys, Alfa Slab One page headers, and warm
    paper / dark studio sheets. No inline styles anywhere: the CSP forbids them. */
 
 @font-face { font-family: "Inter"; src: url("fonts/inter.woff2") format("woff2"); font-weight: 400 900; font-display: swap; }
@@ -78,19 +78,21 @@
   --rail-active-fg: #FFFFFF;
   --rail-accent: #3EC6E0;
   --rail-problem: #FF6B60;
-  /* The five stripes, in the logo's order: decoration only, never text. */
+  /* The five stripes, in the logo's order: decoration only, never text.
+     Skills and Instructions share red; Memory, Hooks and MCP shift up; Cookies takes cyan. */
   --stripe-skills: #FF4436;
-  --stripe-instructions: #FF8A1F;
-  --stripe-memory: #FFB800;
-  --stripe-hooks: #3DBE7A;
-  --stripe-mcp: #3EC6E0;
+  --stripe-instructions: #FF4436;
+  --stripe-memory: #FF8A1F;
+  --stripe-hooks: #FFB800;
+  --stripe-mcp: #3DBE7A;
+  --stripe-cookies: #3EC6E0;
   --ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --display: "Alfa Slab One", "Rockwell", serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --rad: 8px;
   --rad-sm: 6px;
   --rad-xs: 4px;
-  --rail-w: 168px;
+  --rail-w: 204px;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -236,8 +238,8 @@ a:hover { color: var(--accent-deep); }
 body::before {
   content: ""; position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 40; pointer-events: none;
   background: linear-gradient(90deg,
-    var(--stripe-skills) 0 20%, var(--stripe-instructions) 20% 40%, var(--stripe-memory) 40% 60%,
-    var(--stripe-hooks) 60% 80%, var(--stripe-mcp) 80% 100%);
+    var(--stripe-skills) 0 20%, var(--stripe-memory) 20% 40%, var(--stripe-hooks) 40% 60%,
+    var(--stripe-mcp) 60% 80%, var(--stripe-cookies) 80% 100%);
 }
 
 /* The stripe colours, worn by a rail dash, a tile bar and a title dash. */
@@ -246,44 +248,46 @@ body::before {
 .stripe-memory { background: var(--stripe-memory); }
 .stripe-hooks { background: var(--stripe-hooks); }
 .stripe-mcp { background: var(--stripe-mcp); }
+.stripe-cookies { background: var(--stripe-cookies); }
 
-/* ------------------------------------------------------------ frame and top transport bar */
+/* ------------------------------------------------------------ frame and side banner */
 
-.frame { display: flex; flex-direction: column; min-height: calc(100vh - 3px); }
+.frame { display: flex; flex-direction: row; min-height: calc(100vh - 3px); }
 .rail {
-  flex: none; width: 100%;
-  position: sticky; top: 3px; z-index: 30;
+  flex: 0 0 var(--rail-w); width: var(--rail-w);
+  position: sticky; top: 3px; height: calc(100vh - 3px); overflow-y: auto; z-index: 30;
   background: var(--nav-plate); color: var(--ink);
-  border-bottom: 1px solid var(--nav-bezel);
-  box-shadow: inset 0 1px 0 var(--bevel), 0 1px 4px rgba(0, 0, 0, 0.06);
+  border-right: 1px solid var(--nav-bezel);
+  box-shadow: inset 1px 0 0 var(--bevel), 1px 0 6px rgba(0, 0, 0, 0.06);
 }
 .rail-inner {
-  max-width: 1120px; margin-inline: auto; padding: 8px 20px;
-  display: flex; align-items: center; gap: 10px;
+  min-height: 100%; padding: 14px 12px 12px;
+  display: flex; flex-direction: column; gap: 12px;
 }
 .rail-head {
   display: flex; align-items: center; flex: none;
+  padding: 2px 4px 12px; border-bottom: 1px solid var(--nav-bezel);
 }
 .brand {
-  display: inline-flex; align-items: center; gap: 8px; padding: 2px 4px 2px 0;
+  display: inline-flex; align-items: center; gap: 9px; padding: 2px 4px 2px 0;
   text-decoration: none; color: var(--brand-ink); border-radius: var(--rad-xs); min-width: 0;
 }
 .brand:hover { color: var(--brand-ink); }
-.brand-mark { width: 24px; height: 24px; flex: none; display: block; }
+.brand-mark { width: 26px; height: 26px; flex: none; display: block; }
 .brand-word {
-  font-family: var(--display); font-weight: 400; font-size: 16px; line-height: 1;
+  font-family: var(--display); font-weight: 400; font-size: 17px; line-height: 1;
   letter-spacing: 0.04em; color: var(--brand-ink);
 }
 
-.nav { list-style: none; margin: 0; padding: 0; display: flex; align-items: center; gap: 5px; flex: 0 1 auto; }
-.nav li { display: flex; align-items: center; }
-.nav li.nav-sep { margin-left: 3px; padding-left: 8px; border-left: 1px solid var(--nav-bezel); }
+.nav { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; }
+.nav li { display: block; }
+.nav li.nav-sep { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--nav-bezel); }
 .nav a {
-  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
+  display: flex; align-items: center; gap: 9px; width: 100%; height: 34px; padding: 0 11px;
   background: var(--key-bg); color: var(--ink);
   border: 1px solid var(--key-border); border-radius: var(--rad-xs);
   box-shadow: var(--key-shadow);
-  text-decoration: none; font-family: var(--ui); font-weight: 600; font-size: 12.5px; line-height: 1; white-space: nowrap;
+  text-decoration: none; font-family: var(--ui); font-weight: 600; font-size: 13px; line-height: 1; white-space: nowrap;
   transition: background 0.1s, border-color 0.1s, transform 0.08s, box-shadow 0.08s;
 }
 .nav a:hover { background: var(--key-bg-hover); border-color: var(--key-border-hover); color: var(--ink); }
@@ -291,31 +295,33 @@ body::before {
   background: var(--key-active-bg); box-shadow: var(--key-active-shadow);
   transform: translateY(1px); color: var(--ink);
 }
-/* Each section's stripe lamp; sections without one (Machines) omit the slot on desktop. */
+/* Each section's stripe lamp; unstriped sections (Machines, Artifacts) show their icon instead. */
 .stripe {
-  display: block; flex: none; width: 10px; height: 4px; border-radius: 1px;
-  opacity: 0.65; transition: opacity 0.12s, box-shadow 0.12s;
+  display: block; flex: none; width: 12px; height: 4px; border-radius: 1.5px;
+  opacity: 0.72; transition: opacity 0.12s, box-shadow 0.12s;
 }
 .stripe:not([class*="stripe-"]) { display: none; }
-.nav a:hover .stripe { opacity: 0.9; }
+.nav a:hover .stripe { opacity: 0.92; }
 .nav a.active .stripe { opacity: 1; }
 .nav a.active .stripe-skills { box-shadow: 0 0 7px var(--stripe-skills); }
 .nav a.active .stripe-instructions { box-shadow: 0 0 7px var(--stripe-instructions); }
 .nav a.active .stripe-memory { box-shadow: 0 0 7px var(--stripe-memory); }
 .nav a.active .stripe-hooks { box-shadow: 0 0 7px var(--stripe-hooks); }
 .nav a.active .stripe-mcp { box-shadow: 0 0 7px var(--stripe-mcp); }
+.nav a.active .stripe-cookies { box-shadow: 0 0 7px var(--stripe-cookies); }
 .nav-icon { display: block; width: 14px; height: 14px; flex: none; opacity: 0.85; }
-/* Desktop transport keys read by label and lamp; icons serve compact & phone widths. */
-.nav .nav-icon { display: none; }
+/* Desktop side banner keys: striped sections wear their lamp; unstriped sections wear their icon. */
+.nav a:has(.stripe[class*="stripe-"]) .nav-icon { display: none; }
 .nav a.active .nav-icon { opacity: 1; }
 
 .rail-foot {
-  margin-left: auto; display: flex; align-items: center; gap: 5px; flex: none;
+  margin-top: auto; padding-top: 12px; border-top: 1px solid var(--nav-bezel);
+  display: flex; flex-direction: column; gap: 6px; flex: none;
   font-size: 12.5px; color: var(--ink); white-space: nowrap;
 }
 .foot-link, .foot-button {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  height: 32px; padding: 0 10px;
+  display: flex; align-items: center; justify-content: flex-start; gap: 8px;
+  width: 100%; height: 34px; padding: 0 11px;
   background: var(--key-bg); color: var(--ink);
   border: 1px solid var(--key-border); border-radius: var(--rad-xs);
   box-shadow: var(--key-shadow);
@@ -328,7 +334,7 @@ body::before {
   transform: translateY(1px); color: var(--ink);
 }
 .foot-link.active .foot-icon { color: var(--accent); }
-.foot-form { margin: 0; display: inline-flex; }
+.foot-form { margin: 0; display: block; width: 100%; }
 .foot-button { cursor: pointer; }
 .foot-icon { display: block; width: 14px; height: 14px; flex: none; opacity: 0.85; }
 .hub-line { display: none; }
@@ -346,7 +352,8 @@ body::before {
 [data-sync="paused"] .led.locked, [data-sync="off"] .led.locked, .row .led.locked { opacity: 0.7; box-shadow: 0 0 0 2px rgba(255, 184, 0, 0.12); }
 @keyframes led-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .live-pill {
-  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
+  display: flex; align-items: center; justify-content: flex-start; gap: 8px;
+  width: 100%; height: 34px; padding: 0 11px;
   border-radius: var(--rad-xs); background: var(--key-bg); color: var(--ink); text-decoration: none;
   border: 1px solid var(--key-border); box-shadow: var(--key-shadow);
   font-family: var(--ui); font-size: 12.5px; font-weight: 600; line-height: 1;
@@ -357,8 +364,8 @@ body::before {
 [data-install][hidden] { display: none; }
 
 .theme-switch {
-  display: grid; grid-template-columns: repeat(3, 24px); gap: 2px;
-  padding: 2px; height: 32px; border-radius: var(--rad-xs);
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px;
+  width: 100%; padding: 2px; height: 32px; border-radius: var(--rad-xs);
   border: 1px solid var(--nav-bezel); background: var(--well);
   box-shadow: var(--well-shadow);
 }
@@ -374,8 +381,8 @@ body::before {
   box-shadow: inset 0 1px 0 var(--bevel), 0 1px 2px rgba(0, 0, 0, 0.16);
 }
 
-main { flex: 1 1 auto; min-width: 0; padding: 20px 20px 48px; }
-.page-inner { max-width: 1080px; margin-inline: auto; }
+main { flex: 1 1 auto; min-width: 0; padding: 24px 28px 48px; }
+.page-inner { max-width: 1040px; margin-inline: auto; }
 
 /* ------------------------------------------------------------ masthead */
 
@@ -585,6 +592,7 @@ main[data-stripe="instructions"] { --page-stripe: var(--stripe-instructions); }
 main[data-stripe="memory"] { --page-stripe: var(--stripe-memory); }
 main[data-stripe="hooks"] { --page-stripe: var(--stripe-hooks); }
 main[data-stripe="mcp"] { --page-stripe: var(--stripe-mcp); }
+main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 
 .drawer {
   margin: 0; padding: 10px 14px 12px 16px;
@@ -651,6 +659,9 @@ main[data-stripe="mcp"] { --page-stripe: var(--stripe-mcp); }
 .tiles {
   display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px;
   margin-bottom: 18px;
+}
+.tiles:has(> :nth-child(6)) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .tile {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 16px;
@@ -1025,7 +1036,7 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .tool-count.warn { background: var(--problem-soft); color: var(--problem); }
 
 .bulk-bar {
-  position: sticky; top: 56px; z-index: 4; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  position: sticky; top: 12px; z-index: 4; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
   margin: 0 0 12px; padding: 10px 14px;
   background: var(--surface); border: 1px solid var(--hair); border-left: 3px solid var(--accent); border-radius: var(--rad-sm);
 }
@@ -1158,47 +1169,56 @@ form.row.static { margin: 0; }
 
 /* ------------------------------------------------------------ responsive */
 
-@media (max-width: 1100px) {
-  .rail-inner { padding: 8px 12px; gap: 6px; }
-  .nav a { padding: 0 8px; font-size: 12px; }
-  .foot-link, .foot-button { padding: 0 8px; }
-  .foot-link .label, .foot-button .label { display: none; }
-}
 @media (max-width: 1000px) {
+  :root { --rail-w: 184px; }
+  main { padding: 20px 20px 44px; }
   .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .split { grid-template-columns: 1fr; }
   .aside { position: static; }
 }
 @media (max-width: 720px) {
-  .rail { overflow-x: auto; scrollbar-width: none; }
-  .rail-inner { padding: 0 6px; gap: 3px; height: 48px; }
+  .frame { flex-direction: column; }
+  .rail {
+    flex: none; width: 100%; height: auto;
+    border-right: 0; border-bottom: 1px solid var(--nav-bezel);
+    box-shadow: inset 0 1px 0 var(--bevel), 0 1px 4px rgba(0, 0, 0, 0.06);
+    overflow-x: auto; overflow-y: visible; scrollbar-width: none;
+  }
+  .rail-inner { flex-direction: row; align-items: center; min-height: 0; padding: 0 6px; gap: 3px; height: 48px; }
+  .rail-head { border-bottom: 0; padding: 0; }
+  .brand-mark { width: 24px; height: 24px; }
   .brand-word, .rail .live-pill, .rail [data-install] { display: none; }
   .rail .brand { min-width: 32px; height: 46px; padding: 0; justify-content: center; }
-  .rail .rail-foot { margin-left: 0; gap: 2px; }
+  .rail .rail-foot {
+    margin-top: 0; padding-top: 0; border-top: 0; margin-left: 0;
+    flex-direction: row; align-items: center; gap: 2px;
+  }
   /* On a phone the appearance switch lives in Settings, so every top-bar target stays wide. */
   .rail .theme-switch { display: none; }
+  .rail .foot-form { display: inline-flex; width: auto; }
   .rail .foot-link, .rail .foot-button {
-    height: 44px; min-width: 36px; padding: 0 4px; flex-direction: column; justify-content: center; gap: 2px;
+    width: auto; height: 44px; min-width: 36px; padding: 0 4px; flex-direction: column; justify-content: center; gap: 2px;
     background: transparent; border-color: transparent; box-shadow: none; color: var(--muted); font-weight: 500;
   }
   .rail .foot-link:hover, .rail .foot-button:hover, .rail .foot-link.active {
     background: var(--well); border-color: transparent; box-shadow: none; transform: none; color: var(--ink);
   }
-  .nav { flex: 1; justify-content: space-between; gap: 2px; }
-  .nav li.nav-sep { margin-left: 0; padding-left: 0; border-left: 0; }
+  .nav { flex-direction: row; align-items: center; flex: 1; justify-content: space-between; gap: 2px; }
+  .nav li { display: flex; align-items: center; }
+  .nav li.nav-sep { margin-top: 0; padding-top: 0; border-top: 0; }
   .nav a {
-    height: 44px; min-width: 36px; padding: 0 5px; flex-direction: column; justify-content: center; gap: 3px;
+    width: auto; height: 44px; min-width: 36px; padding: 0 5px; flex-direction: column; justify-content: center; gap: 3px;
     background: transparent; border-color: transparent; box-shadow: none; font-weight: 500;
   }
   .nav a:hover, .nav a.active {
     background: var(--well); border-color: transparent; box-shadow: none; transform: none;
   }
-  .nav .nav-icon { display: block; }
+  .nav a:has(.stripe[class*="stripe-"]) .nav-icon, .nav .nav-icon { display: block; }
   .stripe { width: 12px; height: 3px; order: 2; opacity: 1; }
   .stripe:not([class*="stripe-"]) { display: block; opacity: 0; }
   .rail .label { order: 3; display: block; font-size: 10px; }
   main { padding: 14px 16px 40px; }
-  .tiles { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .tiles, .tiles:has(> :nth-child(6)) { grid-template-columns: 1fr 1fr; gap: 10px; }
   .tile { padding: 14px; }
   .tile:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .toolbar .tools { width: 100%; }
@@ -1252,21 +1272,28 @@ form.row.static { margin: 0; }
   .nav a, .rail .foot-link, .rail .foot-button { min-width: 32px; padding: 0; }
 }
 
-/* Installed PWA window (Window Controls Overlay): blend the top transport bar into the titlebar. */
+/* Installed PWA window (Window Controls Overlay): leave titlebar clearance above the frame. */
 @media (display-mode: window-controls-overlay) {
-  body { padding-top: 0; }
-  body::before { display: none; }
+  body { padding-top: env(titlebar-area-height, 3px); }
   .rail {
-    top: 0;
-    padding-left: env(titlebar-area-x, 0px);
-    padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
-    min-height: env(titlebar-area-height, 44px);
-    -webkit-app-region: drag;
+    top: env(titlebar-area-height, 3px);
+    height: calc(100vh - env(titlebar-area-height, 3px));
   }
-  .rail a, .rail button, .rail input, .rail .theme-switch { -webkit-app-region: no-drag; }
+  @media (max-width: 720px) {
+    body { padding-top: 0; }
+    body::before { display: none; }
+    .rail {
+      top: 0; height: auto;
+      padding-left: env(titlebar-area-x, 0px);
+      padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
+      min-height: env(titlebar-area-height, 44px);
+      -webkit-app-region: drag;
+    }
+    .rail a, .rail button, .rail input, .rail .theme-switch { -webkit-app-region: no-drag; }
+  }
 }
 
-/* Appearance in Settings: shown on phones, where the top bar has no room for it. */
+/* Appearance in Settings: shown on phones, where the compact top bar has no room for it. */
 .phone-only { display: none; }
 @media (max-width: 720px) { .phone-only { display: block; } }
 .segmented { display: inline-grid; grid-template-columns: repeat(3, auto); gap: 2px; padding: 2px; border: 1px solid var(--hair); border-radius: var(--rad-sm); background: var(--well); box-shadow: var(--well-shadow); }
@@ -1275,7 +1302,7 @@ form.row.static { margin: 0; }
 
 /* ------------------------------------------------------------ cookies */
 
-/* Cookies wears no stripe (design.md: five stripes, five things Mixtape carries). */
+/* Unstriped tiles (Artifacts) keep the same top alignment as striped ones. */
 .tile.unstriped { padding-top: 18px; }
 .segmented.two { grid-template-columns: repeat(2, auto); }
 .segmented.four { grid-template-columns: repeat(4, auto); }

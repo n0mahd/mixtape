@@ -195,7 +195,7 @@ mixtape-hub keystore restore ~/mixtape-keys.age --identity key.txt
 
 ## Installing the hub as a desktop web app (PWA)
 
-Open your hub URL in Chrome, Chromium, Brave, or Edge and click **Install Mixtape** (the install icon in the address bar or browser menu). This creates a dedicated window with the Mixtape cassette icon and blends the top transport bar into the window titlebar where supported.
+Open your hub URL in Chrome, Chromium, Brave, or Edge and click **Install Mixtape** (the install icon in the address bar or browser menu). This creates a dedicated window with the Mixtape cassette icon and native window chrome.
 
 ## Checking hub status
 

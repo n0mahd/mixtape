@@ -259,23 +259,26 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(owner.getByRole("heading", { name: "Machines", level: 2 })).toBeVisible();
       expect((await auth.credentials())[0].signCount, "the passkey signed the confirmation").toBeGreaterThan(before);
 
-      // Nav: Cookies after the divider, before Machines, with no stripe of its own.
+      // Nav: Cookies sits in the primary striped section right after MCP, before the Machines
+      // divider, wearing the 5th stripe (cyan).
       const navItems = owner.locator(".rail .nav > li");
       const hrefs = await navItems.locator("a").evaluateAll((as) => as.map((a) => a.getAttribute("href")));
       const at = hrefs.indexOf("/cookies");
       expect(at, `nav: ${hrefs.join(" ")}`).toBeGreaterThan(0);
+      expect(hrefs[at - 1]).toBe("/mcp");
       expect(hrefs[at + 1]).toBe("/machines");
       const item = navItems.nth(at);
-      await expect(item).toHaveClass(/nav-sep/);
+      await expect(item).not.toHaveClass(/nav-sep/);
+      await expect(navItems.nth(at + 1)).toHaveClass(/nav-sep/);
       expect(await owner.locator(".rail .nav > li.nav-sep").count(), "one divider").toBe(1);
-      expect(await item.locator(".stripe").getAttribute("class")).toBe("stripe");
+      expect(await item.locator(".stripe").getAttribute("class")).toBe("stripe stripe-cookies");
       const striped = await owner.locator(".rail .nav .stripe[class*='stripe-']").count();
-      expect(striped, "still five striped sections: Cookies adds no sixth").toBe(5);
+      expect(striped, "six striped sections across the five brand colours").toBe(6);
 
       await owner.goto("/");
       const tile = owner.locator(".tiles a.tile[href='/cookies']");
-      await expect(tile).toHaveClass(/unstriped/);
-      await expect(tile.locator(".stripe-bar")).toHaveCount(0);
+      await expect(tile).not.toHaveClass(/unstriped/);
+      await expect(tile.locator(".stripe-bar")).toHaveClass(/stripe-cookies/);
       await expect(tile.locator(".label")).toHaveText("Cookies");
       await shot(owner, "home with the cookies tile");
     });

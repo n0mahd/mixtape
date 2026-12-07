@@ -3,7 +3,7 @@ title: Background Sync & Updates
 nav_title: Sync & updates
 description: How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mixtaped.
 section: Using Mixtape
-order: 6
+order: 7
 ---
 
 Every edit in Mixtape travels through a verifiable pipeline: **commit → sign → fetch pinned trees → plan → atomic apply → report**.

@@ -99,7 +99,7 @@ It shuts down automatically after an hour of inactivity. Pass `--print` to print
 
 ## Desktop tray app
 
-The optional Tauri v2 desktop app (`desktop/`) provides a menu-bar / system-tray status indicator (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**) and a first-run pairing window. It runs the real `mixtaped` binary for every action and opens the hub and Local Mixtape in your system browser so passkeys work cleanly. It currently builds from source on Linux and is not yet packaged as a standalone installer.
+The optional Tauri v2 desktop app (`desktop/`) provides a menu-bar / system-tray status indicator (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**), a first-run pairing window, and one-click local **Browser sign-ins** (cookie source/sink) opt-in toggles. It runs the real `mixtaped` binary for every action and opens the hub in your system browser so passkeys work cleanly.
 
 ## Checking machine status
 

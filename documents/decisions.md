@@ -3529,3 +3529,27 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   is explicitly audited in `crates/mixtape-gateway/tests/expose_sites.rs`; `/mcp/approve/`
   and `/mcp/connect/` are excluded from HTTP compression (`compress.rs`); verified end to
   end in `crates/mixtape-gateway/tests/executor_features.rs` and `crates/mixtape-web/tests/core_mcp.rs`.
+
+## 0115 · 2026-12-06 · Left side banner navigation and shifted stripe colours
+
+- **Context.** With Cookies and Artifacts added alongside Skills, Instructions, Memory, Hooks,
+  MCP, Machines, Sync, Settings, Sign out, and the theme switch, the horizontal top transport
+  bar (`0105`) became crowded on laptop viewports. At the same time, Cookies belongs alongside
+  the other synced resources rather than hidden past the divider.
+- **Decision.**
+  - Convert the desktop navigation (`> 720px`) back into a sticky left side banner (`204px`,
+    `184px` below `1000px`) keeping the Tactile Studio brushed faceplate, full-width beveled
+    hardware keycaps, glowing stripe lamps, and bottom-pinned utility controls (Sync LED,
+    Settings, Sign out, and full-width Appearance switch). Phone widths (`<= 720px`) keep
+    the compact horizontal icon-first top bar.
+  - Keep the five cassette colours in exact logo order (red, orange, amber, green, cyan) on
+    the 3px top trim and map them across synced sections: **Skills** and **Instructions** share
+    red (`#FF4436`), **Memory** shifts up to orange (`#FF8A1F`), **Hooks** shifts up to amber
+    (`#FFB800`), **MCP** shifts up to green (`#3DBE7A`), and **Cookies** moves into the primary
+    striped group right after MCP wearing cyan (`#3EC6E0`, including its Home tile and page
+    accent). **Machines** and **Artifacts** remain unstriped after the horizontal divider,
+    wearing monochrome icons.
+- **Consequences.** Desktop nav keys never clip or hide labels; Home's `.tiles` shifts cleanly
+  to a 3-column grid when 6+ tiles are visible; `documents/design.md`, `docs/assets/docs.css`,
+  `crates/mixtape-web/tests/cookies.rs`, and `e2e/journeys/cookies/cookies.spec.mjs` updated
+  in lockstep.

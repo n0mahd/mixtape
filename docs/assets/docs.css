@@ -49,11 +49,12 @@
   --cream: #FFF4DC;
   --tape: #0A0A0C;
   --stripe-skills: #FF4436;
-  --stripe-instructions: #FF8A1F;
-  --stripe-memory: #FFB800;
-  --stripe-hooks: #3DBE7A;
-  --stripe-mcp: #3EC6E0;
-  --stripes: linear-gradient(90deg, var(--stripe-skills) 0 20%, var(--stripe-instructions) 20% 40%, var(--stripe-memory) 40% 60%, var(--stripe-hooks) 60% 80%, var(--stripe-mcp) 80%);
+  --stripe-instructions: #FF4436;
+  --stripe-memory: #FF8A1F;
+  --stripe-hooks: #FFB800;
+  --stripe-mcp: #3DBE7A;
+  --stripe-cookies: #3EC6E0;
+  --stripes: linear-gradient(90deg, var(--stripe-skills) 0 20%, var(--stripe-memory) 20% 40%, var(--stripe-hooks) 40% 60%, var(--stripe-mcp) 60% 80%, var(--stripe-cookies) 80%);
   --ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --display: "Alfa Slab One", Georgia, serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -323,6 +324,7 @@ button { font: inherit; color: inherit; }
 .stripe-memory { --stripe-c: var(--stripe-memory); }
 .stripe-hooks { --stripe-c: var(--stripe-hooks); }
 .stripe-mcp { --stripe-c: var(--stripe-mcp); }
+.stripe-cookies { --stripe-c: var(--stripe-cookies); }
 
 .sidebar-agent-box {
   margin-top: 22px; padding: 12px; border-radius: var(--rad);
@@ -489,9 +491,9 @@ button { font: inherit; color: inherit; }
   letter-spacing: 0.04em; text-transform: uppercase; color: var(--accent);
 }
 .callout > :last-child { margin-bottom: 0; }
-.callout-tip { border-left-color: var(--stripe-hooks); background: var(--ok-soft); }
+.callout-tip { border-left-color: var(--stripe-mcp); background: var(--ok-soft); }
 .callout-tip .callout-title { color: var(--ok); }
-.callout-important { border-left-color: var(--stripe-instructions); background: var(--warn-soft); }
+.callout-important { border-left-color: var(--stripe-memory); background: var(--warn-soft); }
 .callout-important .callout-title { color: var(--warn); }
 .callout-warning, .callout-caution { border-left-color: var(--problem); background: var(--problem-soft); }
 .callout-warning .callout-title, .callout-caution .callout-title { color: var(--problem); }

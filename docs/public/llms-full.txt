@@ -26,7 +26,7 @@ Two optional features build on the hub. Both are off until you turn them on in *
 | **mixtape-hub** | One Linux machine with systemd | Serves the private web UI over Tailscale HTTPS, commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore. |
 | **mixtaped** | Every Linux or macOS machine (one per login) | Pulls and verifies updates, checks out read-only local copies, writes only the entries Mixtape manages in each agent's own config files, and reports machine status. |
 | **Local Mixtape** (`mixtaped ui`) | On any paired machine (`127.0.0.1`) | Shows what Mixtape manages locally, previews pending updates, toggles machine-only overrides, and sends local items back to the hub as proposals. |
-| **Mixtape desktop** | Optional tray app (`desktop/`) | Tray indicator and first-run pairing window built with Tauri v2 that delegates all work to `mixtaped` and opens the hub and Local Mixtape in your system browser. |
+| **Mixtape desktop** | Optional tray app (`desktop/`) | Tray indicator, first-run pairing window, and local browser sign-in opt-in toggles built with Tauri v2 that delegate all work to `mixtaped` and open the hub in your system browser. |
 
 ## For AI agents reading these docs
 
@@ -84,7 +84,7 @@ Open the setup link printed by the installer (or open your hub URL directly with
 2. Tap once more when prompted to sign in and authorise **Background sync**.
 3. Open **Settings → Passkeys** and add a second passkey (such as your phone) so losing one device does not lock you out.
 
-Once background sync is active, the top transport bar shows a green **Synced** indicator. Every save you make in the hub, from the CLI, or through the built-in MCP server commits to git and syncs to your machines on its own.
+Once background sync is active, the side banner shows a green **Synced** indicator. Every save you make in the hub, from the CLI, or through the built-in MCP server commits to git and syncs to your machines on its own.
 
 ## 3. Add your first machine
 
@@ -324,7 +324,7 @@ mixtape-hub keystore restore ~/mixtape-keys.age --identity key.txt
 
 ## Installing the hub as a desktop web app (PWA)
 
-Open your hub URL in Chrome, Chromium, Brave, or Edge and click **Install Mixtape** (the install icon in the address bar or browser menu). This creates a dedicated window with the Mixtape cassette icon and blends the top transport bar into the window titlebar where supported.
+Open your hub URL in Chrome, Chromium, Brave, or Edge and click **Install Mixtape** (the install icon in the address bar or browser menu). This creates a dedicated window with the Mixtape cassette icon and native window chrome.
 
 ## Checking hub status
 
@@ -447,7 +447,7 @@ It shuts down automatically after an hour of inactivity. Pass `--print` to print
 
 ## Desktop tray app
 
-The optional Tauri v2 desktop app (`desktop/`) provides a menu-bar / system-tray status indicator (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**) and a first-run pairing window. It runs the real `mixtaped` binary for every action and opens the hub and Local Mixtape in your system browser so passkeys work cleanly. It currently builds from source on Linux and is not yet packaged as a standalone installer.
+The optional Tauri v2 desktop app (`desktop/`) provides a menu-bar / system-tray status indicator (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**), a first-run pairing window, and one-click local **Browser sign-ins** (cookie source/sink) opt-in toggles. It runs the real `mixtaped` binary for every action and opens the hub in your system browser so passkeys work cleanly.
 
 ## Checking machine status
 
@@ -958,62 +958,6 @@ The **MCP** page lists unmanaged servers found in your agents' configs on the hu
 
 ---
 
-# Background Sync & Updates
-
-> How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mixtaped.
-
-Source: https://docs.mixtapeai.dev/sync-and-updates/
-
-Every edit in Mixtape travels through a verifiable pipeline: **commit → sign → fetch pinned trees → plan → atomic apply → report**.
-
-## How a change travels
-
-1. **Commit:** saving in the hub UI, running a `mixtaped` CLI command, calling a tool on the built-in `mixtape` MCP server, or committing directly to your knowledge repo creates a standard git commit.
-2. **Scan:** the content scanner checks files for risky instructions or credential shapes and flags them (never blocking a save).
-3. **Sign & publish:** when background sync is on, the hub's background worker builds update `N`, pins your knowledge repo (and pushed public skills repo) by exact commit and tree hash, signs the manifest with its passkey-authorised delegation key, pushes the exact signed commit to your git remote (if configured), stores the verified update, and reloads the MCP gateway.
-4. **Instant wake:** the hub notifies connected machines of the new update number `N` over `GET /api/events` (server-sent events). `mixtaped wake` triggers a pass within a second or two; the 1-minute timer stays active as a fallback.
-5. **Verify & fetch:** `mixtaped` verifies the cryptographic signature, checks that `N` is strictly greater than its last applied update, fetches only missing objects as a delta tree pack from `GET /api/source/{key}/{commit}` (falling back to the git remote if configured and the hub cannot answer), unpacks into a staged repo with `git index-pack --strict`, and verifies the exact signed tree hash and tree safety limits.
-6. **Plan & apply:** before replacing anything, `mixtaped` preserves any local edits in `~/.local/state/mixtape-client/replaced/`, checks out read-only copies under `~/.local/share/mixtape/sources/`, computes a pure plan, writes only Mixtape-managed config entries atomically, and reports its status back to the hub.
-
-## Background sync (one passkey tap)
-
-When you sign in to the hub with your passkey (or complete first-run setup), that single tap also signs a full-scope delegation (`<state_dir>/delegation.json`, mode `0600`) that lets the hub sync changes to your machines automatically:
-
-- **Top transport bar indicator:** shows **Synced** (emerald), **Syncing…** (amber, breathing), or **Paused** (muted amber). Clicking it opens **Settings → Background sync**.
-- **What syncs automatically:** UI saves, CLI commands, built-in MCP server writes, outside commits detected by the hub's 2-second ref watcher, and clean GitHub skill auto-updates.
-- **What always waits for your own passkey tap:**
-  - Changing the list of trusted owner passkeys (`owner_keys`)
-  - Publishing a new `mixtaped` client binary digest (`client_builds`)
-  - Any update while background sync is paused
-  - Flagged, edited, or executable GitHub skill auto-updates (held in **Home → To review**)
-- **Failed git push:** if pushing to your git remote fails, Home displays a calm **Not synced yet** notice (never asking for a passkey) and retries on a doubling backoff from 30 seconds up to 15 minutes.
-
-### Pausing and resuming sync
-
-- **Pause sync:** click **Pause sync** under **Settings → Background sync** or run `mixtaped sync pause` from any workstation with a CLI token. Pausing immediately destroys the delegation key, advances the revocation epoch carried by the next update, and stays paused across future browser sign-ins until you explicitly resume it.
-- **Resume sync:** click **Resume sync** in **Settings → Background sync** and tap your passkey once. A CLI token can pause sync, but can never resume it or sign updates.
-
-## Signed self-updating `mixtaped`
-
-When you place newer `mixtaped` builds in `<state_dir>/dist/` on the hub and send an owner-signed update (**Settings → Updates → Send update**):
-
-1. The signed manifest records the SHA-256 digest of each platform's build (`client_builds`). Background sync carries those digests forward untouched and machines refuse any delegated update that attempts to change them.
-2. On its next pass, `mixtaped` downloads the matching binary, verifies its SHA-256 digest before making it executable, installs it under `~/.local/lib/mixtape/versions/`, swaps `~/.local/bin/mixtaped`, and runs the new build's first pass.
-3. If the new build fails its first pass, `mixtaped` automatically rolls back to the previous version.
-
-> [!NOTE]
-> Self-update applies to machines where `~/.local/bin/mixtaped` was installed by Mixtape's installer. Machines installed from a system package or build folder are upgraded manually.
-
-## Working offline
-
-Every paired machine keeps read-only local copies of its synced trees under `~/.local/share/mixtape/sources/`. If the hub is unreachable or your laptop is offline:
-
-- All installed agents keep using their linked skills, instructions, hooks, and local MCP servers without interruption.
-- `mixtaped` makes no changes and prints nothing once an outage has been reported.
-- Proposals made via Local Mixtape wait in `~/.local/state/mixtape-client/outbox/` and flush automatically when connectivity returns.
-
----
-
 # Cookie Sync
 
 > Carry browser sign-ins from the machine you browse on to your agent machines' Chromium, one site at a time, with values encrypted on the hub.
@@ -1146,6 +1090,62 @@ From any machine with a CLI token, you can also manage the hub's side: see [`mix
 ## What it costs
 
 Whoever takes over the hub machine holds live sessions for every site you keep, until you sign out at each one. The two-key consent, the hard blocks, Allowlist mode and one-click Off limit that, but they don't remove it. See [Security](/security/#cookie-sync).
+
+---
+
+# Background Sync & Updates
+
+> How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mixtaped.
+
+Source: https://docs.mixtapeai.dev/sync-and-updates/
+
+Every edit in Mixtape travels through a verifiable pipeline: **commit → sign → fetch pinned trees → plan → atomic apply → report**.
+
+## How a change travels
+
+1. **Commit:** saving in the hub UI, running a `mixtaped` CLI command, calling a tool on the built-in `mixtape` MCP server, or committing directly to your knowledge repo creates a standard git commit.
+2. **Scan:** the content scanner checks files for risky instructions or credential shapes and flags them (never blocking a save).
+3. **Sign & publish:** when background sync is on, the hub's background worker builds update `N`, pins your knowledge repo (and pushed public skills repo) by exact commit and tree hash, signs the manifest with its passkey-authorised delegation key, pushes the exact signed commit to your git remote (if configured), stores the verified update, and reloads the MCP gateway.
+4. **Instant wake:** the hub notifies connected machines of the new update number `N` over `GET /api/events` (server-sent events). `mixtaped wake` triggers a pass within a second or two; the 1-minute timer stays active as a fallback.
+5. **Verify & fetch:** `mixtaped` verifies the cryptographic signature, checks that `N` is strictly greater than its last applied update, fetches only missing objects as a delta tree pack from `GET /api/source/{key}/{commit}` (falling back to the git remote if configured and the hub cannot answer), unpacks into a staged repo with `git index-pack --strict`, and verifies the exact signed tree hash and tree safety limits.
+6. **Plan & apply:** before replacing anything, `mixtaped` preserves any local edits in `~/.local/state/mixtape-client/replaced/`, checks out read-only copies under `~/.local/share/mixtape/sources/`, computes a pure plan, writes only Mixtape-managed config entries atomically, and reports its status back to the hub.
+
+## Background sync (one passkey tap)
+
+When you sign in to the hub with your passkey (or complete first-run setup), that single tap also signs a full-scope delegation (`<state_dir>/delegation.json`, mode `0600`) that lets the hub sync changes to your machines automatically:
+
+- **Top transport bar indicator:** shows **Synced** (emerald), **Syncing…** (amber, breathing), or **Paused** (muted amber). Clicking it opens **Settings → Background sync**.
+- **What syncs automatically:** UI saves, CLI commands, built-in MCP server writes, outside commits detected by the hub's 2-second ref watcher, and clean GitHub skill auto-updates.
+- **What always waits for your own passkey tap:**
+  - Changing the list of trusted owner passkeys (`owner_keys`)
+  - Publishing a new `mixtaped` client binary digest (`client_builds`)
+  - Any update while background sync is paused
+  - Flagged, edited, or executable GitHub skill auto-updates (held in **Home → To review**)
+- **Failed git push:** if pushing to your git remote fails, Home displays a calm **Not synced yet** notice (never asking for a passkey) and retries on a doubling backoff from 30 seconds up to 15 minutes.
+
+### Pausing and resuming sync
+
+- **Pause sync:** click **Pause sync** under **Settings → Background sync** or run `mixtaped sync pause` from any workstation with a CLI token. Pausing immediately destroys the delegation key, advances the revocation epoch carried by the next update, and stays paused across future browser sign-ins until you explicitly resume it.
+- **Resume sync:** click **Resume sync** in **Settings → Background sync** and tap your passkey once. A CLI token can pause sync, but can never resume it or sign updates.
+
+## Signed self-updating `mixtaped`
+
+When you place newer `mixtaped` builds in `<state_dir>/dist/` on the hub and send an owner-signed update (**Settings → Updates → Send update**):
+
+1. The signed manifest records the SHA-256 digest of each platform's build (`client_builds`). Background sync carries those digests forward untouched and machines refuse any delegated update that attempts to change them.
+2. On its next pass, `mixtaped` downloads the matching binary, verifies its SHA-256 digest before making it executable, installs it under `~/.local/lib/mixtape/versions/`, swaps `~/.local/bin/mixtaped`, and runs the new build's first pass.
+3. If the new build fails its first pass, `mixtaped` automatically rolls back to the previous version.
+
+> [!NOTE]
+> Self-update applies to machines where `~/.local/bin/mixtaped` was installed by Mixtape's installer. Machines installed from a system package or build folder are upgraded manually.
+
+## Working offline
+
+Every paired machine keeps read-only local copies of its synced trees under `~/.local/share/mixtape/sources/`. If the hub is unreachable or your laptop is offline:
+
+- All installed agents keep using their linked skills, instructions, hooks, and local MCP servers without interruption.
+- `mixtaped` makes no changes and prints nothing once an outage has been reported.
+- Proposals made via Local Mixtape wait in `~/.local/state/mixtape-client/outbox/` and flush automatically when connectivity returns.
 
 ---
 

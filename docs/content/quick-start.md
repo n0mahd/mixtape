@@ -43,7 +43,7 @@ Open the setup link printed by the installer (or open your hub URL directly with
 2. Tap once more when prompted to sign in and authorise **Background sync**.
 3. Open **Settings → Passkeys** and add a second passkey (such as your phone) so losing one device does not lock you out.
 
-Once background sync is active, the top transport bar shows a green **Synced** indicator. Every save you make in the hub, from the CLI, or through the built-in MCP server commits to git and syncs to your machines on its own.
+Once background sync is active, the side banner shows a green **Synced** indicator. Every save you make in the hub, from the CLI, or through the built-in MCP server commits to git and syncs to your machines on its own.
 
 ## 3. Add your first machine
 

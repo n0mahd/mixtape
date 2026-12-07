@@ -10,37 +10,41 @@ hardware in both themes: an anodized dark chassis or warm paper with a micro-gra
 sheets, recessed wells, tactile hardware keys that press, and a sync LED (Synced / Syncing… / Paused). All of it is
 CSS gradients and shadows: no images, no `data:` URLs, no inline styles.
 
-Refinement (2026-12-05): **Top transport bar, hardware keys, and slab headers**. The dark side
-rail and the Home black billboard banner are retired in favour of a full-width top transport nav
-bar (brushed warm faceplate in light mode, dark studio plate in dark mode) with beveled hardware
-keys carrying glowing stripe lamps, a unified tactile keycap style across every button, and
-uppercase `Alfa Slab One` page headers.
+Refinement (2026-12-05): **Tactile hardware keys and slab headers**. The Home black billboard
+banner is retired in favour of beveled hardware keys carrying glowing stripe lamps, a unified
+tactile keycap style across every button, and uppercase `Alfa Slab One` page headers.
+
+Refinement (2026-12-06): **Left side banner and shifted stripes**. As optional sections
+(Cookies, Artifacts) grew, the top navigation bar became crowded; navigation moves to a sticky
+left side banner (`204px`, brushed warm faceplate in light mode, dark studio plate in dark
+mode) with full-width hardware keycaps, collapsing to a compact top bar on phones (`<= 720px`).
+Skills and Instructions share stripe 1 (red), Memory/Hooks/MCP shift up to orange/amber/green,
+and Cookies joins the primary striped section wearing stripe 5 (cyan).
 
 ## The five stripes
 
-Each stripe is one thing Mixtape syncs and protects. They always appear in this order, top to
-bottom, and these colours mean these things everywhere: logo, rail, tiles, page titles.
+The five cassette colours always run in this order on the brand trim and logo, and map to
+Mixtape's synced sections everywhere (rail, tiles, page titles, open rows):
 
-| Stripe | Colour | Thing |
+| Stripe | Colour | Section(s) |
 |---|---|---|
-| 1 | `#FF4436` red | Skills |
-| 2 | `#FF8A1F` orange | Instructions |
-| 3 | `#FFB800` amber | Memory |
-| 4 | `#3DBE7A` green | Hooks |
-| 5 | `#3EC6E0` cyan | MCP servers |
+| 1 | `#FF4436` red | Skills, Instructions |
+| 2 | `#FF8A1F` orange | Memory |
+| 3 | `#FFB800` amber | Hooks |
+| 4 | `#3DBE7A` green | MCP servers |
+| 5 | `#3EC6E0` cyan | Cookies (when enabled) |
 
-In the app a stripe shows as a short 12×4 px dash beside its section in the rail, a 28×4 px bar
-on top of its count tile, a 16×5 px dash before the page title, and a 3px bar down the left edge
-of an open row on its section's pages. All five run as a 3px trim along the top edge of every
-page. Stripes are decoration only:
-never the only way something is told apart, and never text colour.
+In the app a stripe shows as a short 12×4 px lamp beside its section in the side banner, a
+28×4 px bar on top of its count tile, a 16×6 px dash before the page title, and a 3px bar down
+the left edge of an open row on its section's pages. All five run as a 3px trim along the top
+edge of every page. Stripes are decoration only: never the only way something is told apart,
+and never text colour.
 
-The emblem and the nav keep exactly these five stripes, in this order. A section that isn't
-one of the five things Mixtape carries wears no stripe (`stripe: ""`): Machines, and the
-optional features **Cookies** and **Artifacts**, which appear only while switched on in
-Settings. They sit after the nav divider (Cookies, Machines, Artifacts), with no stripe lamp,
-and their Home tiles come after the five striped ones, unstriped. A new optional feature
-follows the same rule; it never adds a sixth stripe.
+The emblem and trim keep exactly these five colours, in this order. Sections that aren't one of
+the synced resource types wear no stripe (`stripe: ""`): **Machines**, and optional **Artifacts**
+(which appears only while switched on in Settings). They sit after the nav divider (Machines,
+Artifacts), wearing their monochrome icons instead of stripe lamps, and Artifacts' Home tile is
+unstriped.
 
 ## Tokens
 
@@ -54,8 +58,8 @@ follows the same rule; it never adds a sixth stripe.
 | sheet-shadow | bevel + `0 2px 8px` ink 6% | bevel + `0 6px 18px` black 48% | raised sheets |
 | well | `#EAE5DA` | `#09080C` | recessed: switch tracks, segmented controls, tabs, count pills |
 | well-shadow | `inset 0 1.5px 3px` ink 10% | `inset 0 1.5px 4px` black 70% | the well's inner shade and lower lip |
-| nav-plate | `#E8E6E0` | `#19191E` | top transport navigation bar |
-| nav-bezel | `#BDBAB2` | `#2F2E37` | top transport bar bottom bezel and key divider |
+| nav-plate | `#E8E6E0` | `#19191E` | left side banner faceplate |
+| nav-bezel | `#BDBAB2` | `#2F2E37` | side banner right bezel and section dividers |
 | key-bg | `#F8F7F4 → #E5E3DC` | `#2A2A32 → #1F1F26` | beveled tactile hardware keys and buttons |
 | key-border | `#B5B2AA` | `#383742` | hardware key border |
 | ink | `#17171A` | `#EDEAE4` | primary text |
@@ -87,13 +91,15 @@ app's icons (`/static/manifest.webmanifest`, theme `#121114`).
 ## Working principles
 Treat reading and attention as currency: show only what is needed to scan at a glance and tuck
 extra text behind an intentional expand or click.
-- Top transport bar (`nav.rail`): full-width sticky faceplate under the 3px stripe trim, with
-  the cassette mark and `MIXTAPE` slab wordmark on the left, beveled hardware keys for the five
-  stripe sections (each wearing its stripe lamp, lit when active) plus a divider and Machines,
-  and right-aligned sync key (LED and word, to Settings → Background sync), Settings / Sign out (or Sign in), and a recessed
-  System / Light / Dark switch. On phones (`<= 720px`) it compacts into an icon-first bar with
-  Settings holding the Appearance switch. In an installed PWA with Window Controls Overlay, the
-  bar blends into the window titlebar (`env(titlebar-area-*)`).
+- Left side banner (`nav.rail`): sticky `204px` brushed faceplate (`184px` below `1000px`)
+  under the 3px stripe trim, with the cassette mark and `MIXTAPE` slab wordmark at the top,
+  full-width beveled hardware keys for the striped sections (Skills, Instructions, Memory,
+  Hooks, MCP, and Cookies when enabled — each wearing its glowing stripe lamp) plus a
+  horizontal divider and unstriped icon keys for Machines (and Artifacts when enabled), and a
+  bottom-pinned footer holding the sync key (LED and word, to Settings → Background sync),
+  Settings / Sign out (or Sign in), and a full-width recessed System / Light / Dark switch. On
+  phones (`<= 720px`) it collapses into a compact horizontal icon-first top bar with Settings
+  holding the Appearance switch.
 - Home opens directly with working content (no billboard hero banner): on a new hub only, a Get
   started sheet (three numbered steps, done ones ticked and muted, one solid button; the
   passkey step's one check turns background sync on); then five count tiles in stripe
