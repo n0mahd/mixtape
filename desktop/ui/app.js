@@ -379,7 +379,7 @@
       cookieBusy = false;
       $("cookies-launch").classList.remove("busy");
       var l = $("cookies-launch").querySelector(".label-text");
-      if (l) text(l, "Open synced browser");
+      if (l) text(l, "Open browser");
       return refresh();
     });
   }
@@ -398,7 +398,7 @@
       cookieBusy = false;
       $("cookies-sync").classList.remove("busy");
       var l = $("cookies-sync").querySelector(".label-text");
-      if (l) text(l, "Sync cookies now");
+      if (l) text(l, "Sync now");
       return refresh();
     });
   }
@@ -461,6 +461,14 @@
     });
 
     listen("status-changed", refresh);
+    listen("focus-cookies", function () {
+      var card = $("browser-signins-card");
+      if (!card) return;
+      card.scrollIntoView({ behavior: "smooth", block: "center" });
+      card.classList.remove("focus-pulse");
+      void card.offsetWidth;
+      card.classList.add("focus-pulse");
+    });
     listen("sync-finished", function (event) {
       var r = event.payload;
       output($("sync-output-wrap"), $("sync-output"), r.ok ? "Last sync" : "Last sync failed", r);

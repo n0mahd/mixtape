@@ -480,13 +480,23 @@ pub(crate) fn answer(
 
 /// Keeps a domain (a rule that syncs it and its subdomains) or, with `cookie`, lets one
 /// revoked cookie sync again (keeping its domain too if it wasn't).
+///
+/// When keeping a website domain (`cookie.is_none()`), a leading `www.` is stripped when
+/// there is a parent domain behind it (`www.example.com` → `example.com`) so pasted URLs
+/// match cookies set on both `.example.com` and `www.example.com`.
 pub(crate) fn keep(
     idx: &mut Index,
     cx: &Ctx<'_>,
     domain: &str,
     cookie: Option<(String, String)>,
 ) -> Done<()> {
-    let domain = domain_of(domain)?;
+    let mut domain = domain_of(domain)?;
+    if cookie.is_none()
+        && let Some(rest) = domain.strip_prefix("www.")
+        && rest.contains('.')
+    {
+        domain = rest.to_owned();
+    }
     if hard_blocked(cx, &domain) {
         return Err(StoreError::Bad(
             "That is this hub's own address: its cookies never sync.".to_owned(),
@@ -1119,5 +1129,42 @@ mod tests {
         assert!(t.idx.domains.contains_key("linear.app"));
         assert!(t.idx.seen["github.com"].by.contains_key("phone"));
         assert!(t.idx.seen["linear.app"].by.contains_key("phone"));
+    }
+
+    #[test]
+    fn keep_strips_leading_www_so_apex_cookies_match() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        keep(&mut t.idx, &c, "https://www.example.com/account", None).unwrap();
+        assert_eq!(
+            t.idx.policy.domain_status("example.com", &c.hard),
+            Status::Kept
+        );
+        assert_eq!(
+            t.idx.policy.domain_status("www.example.com", &c.hard),
+            Status::Kept
+        );
+        assert!(
+            t.idx
+                .policy
+                .rules
+                .iter()
+                .any(|r| r.pattern == "example.com"),
+            "stored pattern strips leading www."
+        );
+        // Bare two-label www.com stays intact (no parent domain behind it).
+        keep(&mut t.idx, &c, "www.com", None).unwrap();
+        assert!(t.idx.policy.rules.iter().any(|r| r.pattern == "www.com"));
+        // Pre-existing exact www.* rules can still be removed by exact pattern.
+        set_rule(&mut t.idx, "www.legacy.example", Verdict::Keep);
+        let ((), changed) = remove(&mut t.idx, &c, "www.legacy.example").unwrap();
+        assert!(changed);
+        assert!(
+            !t.idx
+                .policy
+                .rules
+                .iter()
+                .any(|r| r.pattern == "www.legacy.example")
+        );
     }
 }

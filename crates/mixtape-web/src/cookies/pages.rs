@@ -158,21 +158,21 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
                     "Can't decrypt {} cookies: install libsecret (secret-tool) or kwallet-query, then run",
                     src.undecryptable
                 ),
-                "mixtaped cookies doctor",
+                "mxtp cookies doctor",
             ),
             KeyringIssue::Unavailable => (
                 format!(
                     "Can't decrypt {} cookies: unlock the login keyring and open the browser once, then run",
                     src.undecryptable
                 ),
-                "mixtaped cookies sync",
+                "mxtp cookies sync",
             ),
             KeyringIssue::KeychainDenied => (
                 format!(
                     "macOS Keychain access needed to decrypt {} cookies: run while unlocked and choose Allow",
                     src.undecryptable
                 ),
-                "mixtaped cookies doctor",
+                "mxtp cookies doctor",
             ),
         };
         return Some(MachineHint {
@@ -185,7 +185,7 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
         return Some(MachineHint {
             text: "No supported browser cookie store was found on this machine. Check with"
                 .to_owned(),
-            command: "mixtaped cookies doctor".to_owned(),
+            command: "mxtp cookies doctor".to_owned(),
             warn: true,
         });
     }
@@ -195,7 +195,7 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
                 "{} cookies couldn't be decrypted on this machine. Check with",
                 src.undecryptable
             ),
-            command: "mixtaped cookies doctor".to_owned(),
+            command: "mxtp cookies doctor".to_owned(),
             warn: true,
         });
     }
@@ -212,25 +212,27 @@ fn machine_hint(m: &super::MachineState) -> Option<MachineHint> {
     let need_sink = m.role.sinks() && !m.consent.sink;
     if need_source && need_sink {
         return Some(MachineHint {
-            text: "Waiting for local consent on this machine. Enable in Mixtape desktop or run"
+            text: "Waiting for local consent on this machine. Enable in This machine or run"
                 .to_owned(),
-            command: "mixtaped cookies enable --source --sink".to_owned(),
+            command: "mxtp cookies enable --source --sink".to_owned(),
             warn: false,
         });
     }
     if need_source {
         return Some(MachineHint {
-            text: "Waiting for this machine to agree to share. Enable Source in Mixtape desktop or run"
-                .to_owned(),
-            command: "mixtaped cookies enable --source".to_owned(),
+            text:
+                "Waiting for this machine to agree to share. Enable Source in This machine or run"
+                    .to_owned(),
+            command: "mxtp cookies enable --source".to_owned(),
             warn: false,
         });
     }
     if need_sink {
         return Some(MachineHint {
-            text: "Waiting for this machine to agree to receive. Enable Sink in Mixtape desktop or run"
-                .to_owned(),
-            command: "mixtaped cookies enable --sink".to_owned(),
+            text:
+                "Waiting for this machine to agree to receive. Enable Sink in This machine or run"
+                    .to_owned(),
+            command: "mxtp cookies enable --sink".to_owned(),
             warn: false,
         });
     }
@@ -247,17 +249,17 @@ fn machine_hint(m: &super::MachineState) -> Option<MachineHint> {
                 let port = sink.cdp_port.unwrap_or(9223);
                 return Some(MachineHint {
                     text: format!(
-                        "No Chromium browser listening on 127.0.0.1:{port}. Open one in Mixtape desktop or run"
+                        "No Chromium browser listening on 127.0.0.1:{port}. Open one in This machine or run"
                     ),
-                    command: "mixtaped cookies launch".to_owned(),
+                    command: "mxtp cookies launch".to_owned(),
                     warn: false,
                 });
             }
             None => {
                 return Some(MachineHint {
-                    text: "Ready to receive once a synced Chromium browser is open. Open one in Mixtape desktop or run"
+                    text: "Ready to receive once a synced Chromium browser is open. Open one in This machine or run"
                         .to_owned(),
-                    command: "mixtaped cookies launch".to_owned(),
+                    command: "mxtp cookies launch".to_owned(),
                     warn: false,
                 });
             }
@@ -1057,7 +1059,7 @@ mod tests {
             ..MachineState::default()
         };
         let h = machine_hint(&m).unwrap();
-        assert_eq!(h.command, "mixtaped cookies enable --source");
+        assert_eq!(h.command, "mxtp cookies enable --source");
         assert!(!h.warn);
 
         // Linux keyring tool missing.
@@ -1107,7 +1109,7 @@ mod tests {
             ..MachineState::default()
         };
         let h = machine_hint(&m).unwrap();
-        assert_eq!(h.command, "mixtaped cookies launch");
+        assert_eq!(h.command, "mxtp cookies launch");
         assert!(h.text.contains("9223"));
 
         // Sink consented and browser open -> quiet.

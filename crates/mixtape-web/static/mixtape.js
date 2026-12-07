@@ -21,8 +21,9 @@
     });
   }
 
-  // Apply the remembered theme state before first paint (this file loads in <head>).
+  // Apply the remembered theme state and desktop-app marker before first paint.
   applyTheme(currentTheme());
+  if (/\bMixtapeDesktop\//.test(navigator.userAgent)) root.classList.add("in-desktop-app");
 
   function setFold(section, folded) {
     if (folded) section.setAttribute("data-folded", "true");

@@ -6,7 +6,7 @@
 //! sends pages that need a tap there; it knows this window by [`USER_AGENT`].
 
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
 use crate::browser;
 
@@ -16,10 +16,20 @@ pub const LABEL: &str = "hub";
 pub const USER_AGENT: &str =
     "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1";
 
+/// Same-origin link rendered only inside this window (`html.in-desktop-app`) to bring up
+/// the local "This machine" dashboard without granting the hub page any Tauri capability.
+pub const THIS_MACHINE_PATH: &str = "/_desktop/this-machine";
+
 /// Whether `url` is on the hub at `origin` (`https://host[:port]`).
 #[must_use]
 pub fn on_hub(url: &Url, origin: &str) -> bool {
     Url::parse(origin).is_ok_and(|o| o.origin() == url.origin())
+}
+
+/// Whether `url` asks this desktop app to show the local "This machine" window.
+#[must_use]
+pub fn is_this_machine(url: &Url, origin: &str) -> bool {
+    on_hub(url, origin) && url.path() == THIS_MACHINE_PATH
 }
 
 /// Opens `url` in the system browser when it may be opened from here.
@@ -44,6 +54,9 @@ pub fn show(app: &AppHandle, origin: &str) -> tauri::Result<()> {
     }
     let url = Url::parse(origin).map_err(tauri::Error::InvalidUrl)?;
     let stay = origin.to_owned();
+    let stay_new = stay.clone();
+    let app_nav = app.clone();
+    let app_new = app.clone();
     WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
         .title("Mixtape")
         .inner_size(1240.0, 820.0)
@@ -51,13 +64,27 @@ pub fn show(app: &AppHandle, origin: &str) -> tauri::Result<()> {
         .center()
         .user_agent(USER_AGENT)
         .on_navigation(move |url| {
+            if is_this_machine(url, &stay) {
+                crate::app::show_window(&app_nav);
+                if url.fragment() == Some("browser-signins") {
+                    let _ = app_nav.emit("focus-cookies", ());
+                }
+                return false;
+            }
             if on_hub(url, &stay) || url.scheme() == "about" {
                 return true;
             }
             elsewhere(url);
             false
         })
-        .on_new_window(|url, _| {
+        .on_new_window(move |url, _| {
+            if is_this_machine(&url, &stay_new) {
+                crate::app::show_window(&app_new);
+                if url.fragment() == Some("browser-signins") {
+                    let _ = app_new.emit("focus-cookies", ());
+                }
+                return NewWindowResponse::Deny;
+            }
             elsewhere(&url);
             NewWindowResponse::Deny
         })
@@ -96,5 +123,23 @@ mod tests {
     fn the_hub_can_tell_this_window_apart() {
         // passkey.js: /\bMixtapeDesktop\//
         assert!(USER_AGENT.contains(" MixtapeDesktop/"));
+    }
+
+    #[test]
+    fn this_machine_link_only_matches_hub_origin() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+        assert!(is_this_machine(
+            &at("https://hub.example.ts.net:7443/_desktop/this-machine"),
+            hub
+        ));
+        assert!(!is_this_machine(
+            &at("https://hub.example.ts.net:7443/cookies"),
+            hub
+        ));
+        assert!(!is_this_machine(
+            &at("https://evil.example/_desktop/this-machine"),
+            hub
+        ));
     }
 }
