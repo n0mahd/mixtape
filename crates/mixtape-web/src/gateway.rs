@@ -283,8 +283,22 @@ pub(crate) async fn serve_builtin(
     crate::core_mcp::handle(&s, parts.method, parts.headers, body).await
 }
 
+/// `/gateway/all`: unified lazy MCP meta-endpoint (`search`, `describe`, `call`, `resume`).
+pub(crate) async fn serve_meta(
+    State(s): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match &s.gateway {
+        Some(gw) => gw.handle_meta(method, headers, body).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 /// `/gateway/<server>`: Streamable HTTP for agents, with their machine's gateway token.
-/// `/gateway/mixtape` serves the built-in Core Mixtape MCP server.
+/// `/gateway/mixtape` serves the built-in Core Mixtape MCP server; `/gateway/all` serves
+/// the unified lazy meta-endpoint.
 pub(crate) async fn serve(
     State(s): State<AppState>,
     Path(server): Path<String>,
@@ -294,6 +308,12 @@ pub(crate) async fn serve(
 ) -> Response {
     if server == mixtape_core::catalog::mcp::BUILTIN_SERVER {
         return crate::core_mcp::handle(&s, method, headers, body).await;
+    }
+    if server == mixtape_core::catalog::mcp::META_SERVER {
+        return match &s.gateway {
+            Some(gw) => gw.handle_meta(method, headers, body).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
     }
     match &s.gateway {
         Some(gw) => gw.handle(&server, method, headers, body).await,

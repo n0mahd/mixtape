@@ -64,6 +64,14 @@ fn note(gw: &Gateway, machine: &str, tool: &str, refused: Option<&str>) {
         allowed: refused.is_none(),
         reason: refused.unwrap_or_default().to_owned(),
         times: 1,
+        call_ref: log::new_call_ref(),
+        verdict: Some(if refused.is_none() {
+            log::Verdict::Allowed
+        } else {
+            log::Verdict::Denied
+        }),
+        duration_ms: None,
+        http_status: None,
     });
 }
 
@@ -287,6 +295,7 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
             let list = crate::proposal_review::listed(s);
             ToolOutcome::ok(serde_json::json!({ "count": list.len(), "proposals": list }))
         }
+        "request_secret_link" => request_secret_link(s, machine, &args),
         // Artifacts (decision 0111), as an agent: no tool changes who sees an artifact or
         // deletes one. While Artifacts is off each answers "artifacts off".
         "list_artifacts" => artifacts::list_artifacts(s, machine).await,
@@ -298,4 +307,67 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
         "reply_artifact_comment" => artifacts::reply_artifact_comment(s, machine, args).await,
         _ => ToolOutcome::Unknown,
     }
+}
+
+fn request_secret_link(s: &AppState, machine: &str, args: &Value) -> ToolOutcome {
+    let (Some(w), Some(gw)) = (&s.writer, &s.gateway) else {
+        return ToolOutcome::err("gateway off", "The hub's MCP gateway isn't enabled.");
+    };
+    let note = args
+        .get("note")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let kind = if let Some(key_name) = args
+        .get("key_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !mixtape_core::catalog::mcp_gateway::valid_key_name(key_name) {
+            return ToolOutcome::err(
+                "bad key_name",
+                "key_name must be lowercase letters, digits, '.', '-' or '_', up to 64 bytes.",
+            );
+        }
+        mixtape_gateway::oauth::ConnectKind::Secret {
+            key_name: key_name.to_owned(),
+        }
+    } else if let Some(server) = args
+        .get("oauth_server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !gw
+            .servers()
+            .get(server)
+            .is_some_and(mixtape_gateway::Server::is_oauth)
+        {
+            return ToolOutcome::err(
+                "not oauth server",
+                format!("No OAuth2 MCP server named {server:?} in the latest signed update."),
+            );
+        }
+        mixtape_gateway::oauth::ConnectKind::OAuth {
+            server: server.to_owned(),
+        }
+    } else {
+        return ToolOutcome::err(
+            "missing target",
+            "Pass either `key_name` (a keystore secret name) or `oauth_server` (an OAuth2 server slug).",
+        );
+    };
+    let link = gw.oauth.create_connect_link(kind, machine, note);
+    let url = format!(
+        "{}/mcp/connect/{}",
+        w.origin().trim_end_matches('/'),
+        link.id
+    );
+    ToolOutcome::ok(json!({
+        "link_id": link.id,
+        "connect_url": url,
+        "expires_at": link.expires_at,
+        "instructions": "Give connect_url to the owner so they can enter the secret or finish OAuth in their hub browser without pasting secrets into chat."
+    }))
 }

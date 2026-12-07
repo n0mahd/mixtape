@@ -7,7 +7,24 @@
     <li class="st warn">{{ v.st_warn|safe }}<span>Problem</span></li>
     <li class="st off">{{ v.st_off|safe }}<span>Not for this agent</span></li>
   </ul>
+  <a class="button-plain button-small" href="/mcp/activity">Activity log</a>
 </div>
+{% if !v.meta_url.is_empty() %}
+<p class="marginalia">Unified lazy MCP endpoint: <span class="mono">{{ v.meta_url }}</span> (<span class="mono">mixtaped mcp-proxy all</span> for stdio clients).</p>
+{% endif %}
+{% if !v.pending_approvals.is_empty() %}
+<section class="section" id="approvals">
+  <div class="section-head"><h2>Pending tool approvals</h2><span class="count">{{ v.pending_approvals.len() }}</span></div>
+  <ul class="rows">
+    {% for a in v.pending_approvals %}
+    <li><div class="row static">
+      <span class="row-main"><span class="row-name mono-name">{{ a.server }}.{{ a.tool }}</span><span class="row-desc">{{ a.machine }} · expires {{ a.expires }}</span></span>
+      <span class="row-actions"><a class="button-ink button-small" href="/mcp/approve/{{ a.id }}">Review</a></span>
+    </div></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% for p in v.problems %}<p class="marginalia warn-note">{{ p }}</p>{% endfor %}
 <div class="sections">
   <section class="section" id="keys">
@@ -163,7 +180,9 @@ tools = ["search"]</pre>
               <dt>{% if r.kind == "Hub" %}Runs{% else %}URL{% endif %}</dt><dd class="mono">{{ r.runs }}</dd>
               {% if !r.env.is_empty() %}<dt>Env</dt><dd><ul class="chips">{% for e in r.env %}<li class="chip"><span class="chip-name">{{ e.0 }} = {{ e.1 }}</span></li>{% endfor %}</ul></dd>{% endif %}
               {% if !r.keys.is_empty() %}<dt>Secrets</dt><dd><ul class="chips">{% for k in r.keys %}<li class="chip{% if !k.1 %} warn{% endif %}" title="{% if k.1 %}Set{% else %}Not set{% endif %}">{{ v.key|safe }}<span class="chip-name">{{ k.0 }}</span>{% if !k.1 %}<span class="sr"> (not set)</span>{% endif %}</li>{% endfor %}</ul></dd>{% endif %}
-              <dt>Tools</dt><dd>{{ r.tools }}</dd>
+              <dt>Tools</dt><dd>{{ r.tools }}{% if r.tool_count > 0 %} ({{ r.tool_count }} cached){% endif %}</dd>
+              {% if !r.approve.is_empty() %}<dt>Approvals</dt><dd>{{ r.approve }}</dd>{% endif %}
+              <dt>Health</dt><dd><span class="row-flag {{ r.health_class }}">{{ r.health_label }}</span></dd>
               <dt>Machines</dt><dd>{{ r.machines }}</dd>
               <dt>Agents</dt><dd>{% if r.mode == "all" %}Claude Code, OpenCode, Pi{% else %}<span class="except">{% if r.mode == "only" %}Only{% else %}All except{% endif %} {% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.name }}" title="{{ m.name }}">{{ m.icon|safe }}</span>{% endfor %}</span>{% endif %}</dd>
               <dt>File</dt><dd class="mono">mcp.toml · [servers.{{ r.name }}]</dd>
@@ -178,6 +197,18 @@ tools = ["search"]</pre>
             {% endif %}
             {% if page.signed_in %}
             <div class="drawer-foot">
+              <a class="button-plain button-small" href="/mcp/{{ r.name }}/tools">Tools &amp; Try</a>
+              <form method="post" action="/mcp/{{ r.name }}/probe" class="inline-form">
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="back" value="mcp">
+                <button class="button-plain button-small" type="submit">Test</button>
+              </form>
+              {% if r.is_oauth %}
+              <form method="post" action="/mcp/{{ r.name }}/oauth/start" class="inline-form">
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <button class="button-ink button-small" type="submit">Connect OAuth</button>
+              </form>
+              {% endif %}
               <span class="drawer-note">Edit in mcp.toml.</span>
               <details class="confirm-remove">
                 <summary class="button-plain button-small warn-btn">Remove</summary>

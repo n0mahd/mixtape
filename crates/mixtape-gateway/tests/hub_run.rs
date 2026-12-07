@@ -125,6 +125,8 @@ fn server(name: &str) -> Server {
             network: true,
         },
         tools: Some(["check_key", "crash", "flood"].map(str::to_owned).into()),
+        approve_tools: std::collections::BTreeSet::new(),
+        approve_destructive: false,
         machines: None,
         harnesses: None,
         description: None,

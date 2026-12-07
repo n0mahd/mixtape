@@ -15,6 +15,18 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/mixtape-keystore/src/secret.rs", 0, "defines it"),
     // The upstream request header (Bearer or named), the one exit for remote servers.
     ("crates/mixtape-gateway/src/lib.rs", 3, "key_header"),
+    // Response secret-masking: builds byte needles to scrub leaked secrets before returning.
+    (
+        "crates/mixtape-gateway/src/mask.rs",
+        1,
+        "MaskSet::from_secrets",
+    ),
+    // Hub-managed OAuth2: parse sealed token bundle and send optional client_secret to token URL.
+    (
+        "crates/mixtape-gateway/src/oauth.rs",
+        3,
+        "load_bundle, refresh_bundle, exchange_code",
+    ),
     // A hub-run server's environment, the one exit for hub servers.
     ("crates/mixtape-gateway/src/stdio.rs", 1, "command"),
     // Bring in: finding the key's value in the agent's old file, to keep a copy without it.

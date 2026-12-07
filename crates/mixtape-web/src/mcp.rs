@@ -141,11 +141,26 @@ pub(crate) struct GatewayRow {
     /// Key names and whether each is set.
     pub keys: Vec<(String, bool)>,
     pub tools: String,
+    pub approve: String,
+    pub is_oauth: bool,
+    pub health_label: &'static str,
+    pub health_class: &'static str,
+    pub tool_count: usize,
     pub machines: String,
     pub mode: &'static str,
     pub marks: Vec<Agent>,
     pub flag: String,
     pub grid: Vec<GridRow>,
+}
+
+/// One pending tool approval shown at the top of `/mcp`.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingApprovalRow {
+    pub id: String,
+    pub machine: String,
+    pub server: String,
+    pub tool: String,
+    pub expires: String,
 }
 
 /// A key in the hub's keystore, or one `mcp.toml` names that isn't set yet.
@@ -159,6 +174,8 @@ pub(crate) struct KeyRow {
 pub(crate) struct McpView {
     pub servers: Vec<ServerRow>,
     pub gateway: Vec<GatewayRow>,
+    pub pending_approvals: Vec<PendingApprovalRow>,
+    pub meta_url: String,
     pub keys: Vec<KeyRow>,
     /// The line after a key action.
     pub key_flash: String,
@@ -365,6 +382,7 @@ fn machine_count(clients: &[crate::clients::Client]) -> usize {
     m.len()
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn view(
     s: &AppState,
     snap: &crate::views::Snapshot,
@@ -452,9 +470,28 @@ pub(crate) fn view(
         .map(|p| p.message.clone())
         .collect();
     let machines = machine_count(&clients);
+    let pending_approvals: Vec<PendingApprovalRow> = s.gateway.as_ref().map_or_default(|gw| {
+        gw.approvals
+            .list_pending()
+            .into_iter()
+            .map(|r| PendingApprovalRow {
+                id: r.id,
+                machine: r.machine,
+                server: r.server,
+                tool: r.tool,
+                expires: crate::edit::when(r.expires_at),
+            })
+            .collect()
+    });
+    let meta_url = s
+        .writer
+        .as_ref()
+        .map_or_default(|w| format!("{}/gateway/all", w.origin().trim_end_matches('/')));
     McpView {
         servers,
         gateway,
+        pending_approvals,
+        meta_url,
         keys,
         key_flash: String::new(),
         outside,
@@ -475,6 +512,7 @@ pub(crate) fn view(
 
 /// The hub and remote servers, and every key: those in the keystore and those `mcp.toml`
 /// names. Names only; no key is read.
+#[allow(clippy::too_many_lines)]
 fn gateway_rows(
     s: &AppState,
     servers: &[GatewayServer],
@@ -545,6 +583,41 @@ fn gateway_rows(
                 .filter(|(_, set)| !set)
                 .map(|(k, _)| k.as_str())
                 .collect();
+            let approve = if sv.approve_destructive && !sv.approve_tools.is_empty() {
+                format!(
+                    "Destructive tools + {}",
+                    sv.approve_tools
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else if sv.approve_destructive {
+                "Destructive tools".to_owned()
+            } else if !sv.approve_tools.is_empty() {
+                sv.approve_tools
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                String::new()
+            };
+            let cached = s
+                .gateway
+                .as_ref()
+                .and_then(|gw| gw.catalog.snapshot(sv.name.as_str()));
+            let (health_label, health_class, tool_count) = match cached {
+                Some(c) => {
+                    let cls = match c.health.status {
+                        mixtape_gateway::catalog::HealthStatus::Healthy => "ok",
+                        mixtape_gateway::catalog::HealthStatus::Unknown => "quiet",
+                        _ => "warn",
+                    };
+                    (c.health.status.label(), cls, c.tools.len())
+                }
+                None => ("Not checked", "quiet", 0),
+            };
             GatewayRow {
                 name: sv.name.to_string(),
                 description: escaped(sv.description.as_deref().unwrap_or_default(), false),
@@ -553,6 +626,11 @@ fn gateway_rows(
                 runs,
                 env,
                 tools: list(&sv.tools, "All"),
+                approve,
+                is_oauth: sv.is_oauth(),
+                health_label,
+                health_class,
+                tool_count,
                 machines: list(&sv.machines, "All paired"),
                 mode,
                 marks,

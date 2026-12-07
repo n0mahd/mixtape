@@ -14,7 +14,7 @@ Mixtape manages your MCP servers in one file (`<knowledge>/mcp.toml`) and keeps 
 | `hub` | On the hub machine, walled off in a `bubblewrap` sandbox | Through the hub's Streamable HTTP gateway (`<hub>/gateway/<name>`) | Yes (`{secret:<name>}` in `env`) |
 | `remote` | External Streamable HTTP MCP server | Proxied through `<hub>/gateway/<name>` with the hub injecting the auth header | Yes (`key = "<name>"`) |
 
-Every paired machine also receives the built-in **`mixtape`** MCP server at `<hub>/gateway/mixtape`, which lets agents inspect and update your hub setup directly. See [Built-in MCP Server Reference](/mcp-tools/).
+Every paired machine also receives the built-in **`mixtape`** MCP server at `<hub>/gateway/mixtape`, which lets agents inspect and update your hub setup directly (see [Built-in MCP Server Reference](/mcp-tools/)), and can connect to **`<hub>/gateway/all`** for unified lazy tool discovery across every server authorized for that machine.
 
 ## Defining servers in `mcp.toml`
 
@@ -40,7 +40,16 @@ url = "https://mcp.example.com/mcp"
 key = "search"                                  # name stored in hub keystore
 header = "bearer"                               # optional: "bearer" (default) or a custom header name
 tools = ["search"]                              # optional: allowlist of callable tools
+approve_tools = ["delete_index"]                # optional: pause for passkey approval on the hub
+approve_destructive = true                      # optional: require approval for destructiveHint tools
 machines = ["laptop"]                           # optional: restrict to named machines
+
+# Remote MCP server with hub-managed OAuth2 (PKCE + automatic token refresh)
+[servers.linear]
+kind = "remote"
+url = "https://mcp.linear.app/mcp"
+auth = "oauth2"                                 # discovers OAuth metadata; stores tokens in keystore
+approve_destructive = true
 
 # Hub-run stdio server (runs sandboxed on the hub; bridged over Streamable HTTP)
 [servers.github]
@@ -99,17 +108,47 @@ Every `kind = "hub"` server runs inside a `bubblewrap` (`bwrap`) sandbox:
 | **Claude Code** | Yes (managed plugin `~/.claude/skills/mixtape-mcp`) | Yes (`headersHelper` reading private `headers.json`) |
 | **OpenCode** | Yes (`~/.config/opencode/opencode.jsonc`) | Yes (`{file:...}` token reference) |
 | **Pi** | Yes (`~/.pi/agent/mcp.json`) | Yes (`!cat` token file reference) |
-| **Codex** | Yes (`~/.codex/config.toml`) | Not yet (Codex does not read bearer tokens from a file) |
-| **Antigravity** | Yes (`~/.gemini/config/mcp_config.json`) | Not yet (Antigravity does not read bearer tokens from a file) |
+| **Codex** | Yes (`~/.codex/config.toml`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
+| **Antigravity** | Yes (`~/.gemini/config/mcp_config.json`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
+
+## Unified lazy endpoint (`/gateway/all`) and `mixtaped mcp-proxy`
+
+Instead of loading dozens of MCP servers and hundreds of tool schemas into every agent session upfront, point any MCP client at **`<hub>/gateway/all`** (or run `mixtaped mcp-proxy all` for stdio clients). It exposes four compact tools:
+
+- **`search`**: keyword search across every server authorized for that machine (returns `<server>.<tool>` paths, effect badges, and parameter names).
+- **`describe`**: load full JSON input schemas on demand for 1–20 `<server>.<tool>` paths.
+- **`call`**: invoke one tool or up to 10 independent calls concurrently through Mixtape's full allowlist, approval, and secret-injection pipeline.
+- **`resume`**: execute a paused tool call (`apr_...`) once the owner has approved it on the hub.
+
+## Tools Explorer, health checks, and Try tool
+
+Open any gateway server on **MCP** and click **Tools & Try** (`/mcp/<name>/tools`) or **Test**:
+
+- **Test connection & refresh tools** runs `initialize` + `tools/list` (never executing any tool), records live health status, and caches tool schemas with effect badges (**Reads only**, **Makes changes**, **Can delete**).
+- **Run tool** lets the signed-in owner test any discovered tool right in the hub UI with JSON arguments and see the masked result.
+
+## Human approvals for sensitive tools
+
+Set `approve_tools = ["..."]` or `approve_destructive = true` on any gateway server in `mcp.toml`:
+
+1. When an agent calls a matching tool, the gateway pauses the invocation in memory (15-minute TTL) and returns an `apr_...` ID and `<hub>/mcp/approve/<id>` URL.
+2. Open that URL (or **Pending tool approvals** at the top of `/mcp`), review the exact server, tool, machine, and arguments, and click **Approve once** or **Decline** with your passkey session.
+3. The originating machine calls `resume` on `/gateway/all` to execute the approved call once. Approvals are single-use and bound to the machine that requested them.
+
+## Hub-managed OAuth2 and browser connection links
+
+- **OAuth2 (`auth = "oauth2"`):** Click **Connect OAuth** on `/mcp` to complete PKCE sign-in in your browser. Mixtape discovers OAuth metadata (`/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`), encrypts the access and refresh tokens in the hub keystore, and refreshes expired tokens automatically.
+- **Browser connection links:** Agents can call `request_secret_link` on `/gateway/mixtape` to generate a single-use 30-minute link (`/mcp/connect/<id>`) so you can enter an API key or finish OAuth in the hub browser without pasting secrets into chat.
 
 > [!NOTE]
 > In Claude Code, Mixtape delivers MCP servers through a plugin in `~/.claude/skills/mixtape-mcp`, so tools appear as `mcp__plugin_mixtape-mcp_<server>__<tool>`. Mixtape never writes `~/.claude.json`; if you have the same server configured there by hand, remove your manual copy to avoid duplicates.
 
-## Gateway tokens, audit log, and revocation
+## Gateway tokens, response masking, activity log, and revocation
 
 Each paired machine gets its own gateway token stored in `~/.local/state/mixtape-client/gateway/` (mode `0600`).
 
-- **Use log:** **Settings → MCP gateway use** records timestamp, machine, server, tool name, and allow/deny verdict (last 500 entries) — never tool arguments or return payloads.
+- **Response secret-masking:** Whenever the gateway injects a keystore secret or OAuth token, it scrubs exact, base64, and URL-encoded occurrences (`[REDACTED]`) from upstream response headers, JSON-RPC errors, and response bodies up to 1 MiB before returning them to the agent.
+- **Activity log & `call_...` references:** Open **MCP → Activity log** (`/mcp/activity`) or run `mixtaped mcp activity` to search by `call_...` reference, server, machine, or verdict (`allowed`, `denied`, `approval_pending`, `approved`, `declined`, `error`) with round-trip latency. Never stores tool arguments, outputs, or secrets.
 - **Revoke a machine:** press **Revoke gateway** on the **Machines** page (requires a passkey tap) to cut off a machine's gateway access immediately until it is paired again.
 
 ## Importing existing MCP servers

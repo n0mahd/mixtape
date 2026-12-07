@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="sections">
+  <section class="section">
+    <div class="section-head">
+      <h2>Gateway activity</h2>
+      <span class="count">{{ rows.len() }}</span>
+      {% if pending_count > 0 %}<span class="row-flag warn">{{ pending_count }} waiting approval</span>{% endif %}
+    </div>
+    <div class="drawer">
+      <form method="get" action="/mcp/activity" class="key-form">
+        <label class="field">
+          <span>Search or paste call_… ref</span>
+          <input class="input-small mono" name="q" value="{{ q }}" placeholder="call_… or tool/server name">
+        </label>
+        <label class="field">
+          <span>Server</span>
+          <select class="input-small" name="server">
+            <option value="">All servers</option>
+            {% for sv in servers %}<option value="{{ sv }}"{% if sv.as_str() == server.as_str() %} selected{% endif %}>{{ sv }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span>Machine</span>
+          <select class="input-small" name="machine">
+            <option value="">All machines</option>
+            {% for mc in machines %}<option value="{{ mc }}"{% if mc.as_str() == machine.as_str() %} selected{% endif %}>{{ mc }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span>Verdict</span>
+          <select class="input-small" name="verdict">
+            <option value="">All verdicts</option>
+            <option value="allowed"{% if verdict == "allowed" %} selected{% endif %}>Allowed</option>
+            <option value="denied"{% if verdict == "denied" %} selected{% endif %}>Denied</option>
+            <option value="approval_pending"{% if verdict == "approval_pending" %} selected{% endif %}>Needs approval</option>
+            <option value="approved"{% if verdict == "approved" %} selected{% endif %}>Approved</option>
+            <option value="declined"{% if verdict == "declined" %} selected{% endif %}>Declined</option>
+            <option value="error"{% if verdict == "error" %} selected{% endif %}>Error</option>
+          </select>
+        </label>
+        <button class="button-ink button-small" type="submit">Filter</button>
+        {% if !q.is_empty() || !server.is_empty() || !machine.is_empty() || !verdict.is_empty() %}
+        <a class="button-plain button-small" href="/mcp/activity">Clear</a>
+        {% endif %}
+      </form>
+    </div>
+    {% if rows.is_empty() %}
+    <p class="empty">No matching gateway calls.</p>
+    {% else %}
+    <div class="grid-wrap">
+      <table class="mcp-grid">
+        <thead>
+          <tr>
+            <th scope="col">When</th>
+            <th scope="col">Ref</th>
+            <th scope="col">Machine</th>
+            <th scope="col">Server</th>
+            <th scope="col">Tool</th>
+            <th scope="col">Verdict</th>
+            <th scope="col">Duration</th>
+            <th scope="col">Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in rows %}
+          <tr>
+            <td>{{ r.when }}</td>
+            <td class="mono">{% if r.call_ref.is_empty() %}—{% else %}{{ r.call_ref }}{% endif %}</td>
+            <td>{{ r.machine }}</td>
+            <td class="mono">{{ r.server }}</td>
+            <td class="mono">{{ r.tool }}</td>
+            <td><span class="badge">{{ r.verdict_label }}</span></td>
+            <td class="mono">{{ r.duration }}</td>
+            <td>{{ r.reason }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

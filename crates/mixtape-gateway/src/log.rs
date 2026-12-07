@@ -23,6 +23,93 @@ pub const KEEP: usize = 500;
 /// Entries waiting for the writer at most; past it uses are only counted.
 pub const MAX_QUEUE: usize = 2 * KEEP;
 
+/// Crockford base32 alphabet (no ambiguous i/l/o/u) for short `call_...` references.
+const CALL_REF_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
+/// Generates a short unique call reference such as `call_9f2a7k3m1x4p8q`.
+#[must_use]
+pub fn new_call_ref() -> String {
+    let raw = *uuid::Uuid::new_v4().as_bytes();
+    let mut out = String::with_capacity(5 + 14);
+    out.push_str("call_");
+    for b in &raw[..14] {
+        out.push(char::from(CALL_REF_ALPHABET[usize::from(b & 31)]));
+    }
+    out
+}
+
+/// Whether `text` looks like an exact `call_...` reference.
+#[must_use]
+pub fn is_call_ref(text: &str) -> bool {
+    let Some(rest) = text.trim().strip_prefix("call_") else {
+        return false;
+    };
+    rest.len() == 14 && rest.bytes().all(|b| CALL_REF_ALPHABET.contains(&b))
+}
+
+/// Structured outcome for one gateway activity entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    #[default]
+    Allowed,
+    Denied,
+    ApprovalPending,
+    Approved,
+    Declined,
+    Error,
+}
+
+impl Verdict {
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Denied => "denied",
+            Self::ApprovalPending => "approval_pending",
+            Self::Approved => "approved",
+            Self::Declined => "declined",
+            Self::Error => "error",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "Allowed",
+            Self::Denied => "Denied",
+            Self::ApprovalPending => "Needs approval",
+            Self::Approved => "Approved",
+            Self::Declined => "Declined",
+            Self::Error => "Error",
+        }
+    }
+
+    #[must_use]
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s {
+            "allowed" => Some(Self::Allowed),
+            "denied" => Some(Self::Denied),
+            "approval_pending" => Some(Self::ApprovalPending),
+            "approved" => Some(Self::Approved),
+            "declined" => Some(Self::Declined),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Filter parameters for [`UseLog::query`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogFilter {
+    /// Substring query or exact `call_...` reference (exact ref ignores other filters).
+    pub q: Option<String>,
+    pub server: Option<String>,
+    pub machine: Option<String>,
+    pub verdict: Option<Verdict>,
+    pub limit: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     /// Unix seconds.
@@ -38,6 +125,30 @@ pub struct Entry {
     /// `at` is the last.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub times: u32,
+    /// Short call reference (`call_...`) returned on failures and approvals.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub call_ref: String,
+    /// Structured verdict (`allowed`, `denied`, `approval_pending`, `approved`, `declined`, `error`).
+    #[serde(default)]
+    pub verdict: Option<Verdict>,
+    /// Upstream round-trip duration in milliseconds, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Upstream HTTP status code, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+impl Entry {
+    /// Effective verdict, falling back cleanly for entries written before `verdict` existed.
+    #[must_use]
+    pub fn effective_verdict(&self) -> Verdict {
+        self.verdict.unwrap_or(if self.allowed {
+            Verdict::Allowed
+        } else {
+            Verdict::Denied
+        })
+    }
 }
 
 const fn one() -> u32 {
@@ -184,6 +295,66 @@ impl UseLog {
             .cloned()
             .collect()
     }
+
+    /// Queries entries newest first. An exact `call_...` reference ignores all other filters.
+    #[must_use]
+    pub fn query(&self, filter: &LogFilter) -> Vec<Entry> {
+        let limit = if filter.limit == 0 {
+            100
+        } else {
+            filter.limit.min(KEEP)
+        };
+        let q = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let state = self.inner.state();
+        if let Some(exact) = q.filter(|s| is_call_ref(s)) {
+            return state
+                .entries
+                .iter()
+                .rev()
+                .filter(|e| e.call_ref.eq_ignore_ascii_case(exact))
+                .take(limit)
+                .cloned()
+                .collect();
+        }
+        let q_lower = q.map(str::to_ascii_lowercase);
+        state
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                if let Some(sv) = filter.server.as_deref().filter(|s| !s.is_empty())
+                    && !e.server.eq_ignore_ascii_case(sv)
+                {
+                    return false;
+                }
+                if let Some(mc) = filter.machine.as_deref().filter(|s| !s.is_empty())
+                    && !e.machine.eq_ignore_ascii_case(mc)
+                {
+                    return false;
+                }
+                if let Some(v) = filter.verdict
+                    && e.effective_verdict() != v
+                {
+                    return false;
+                }
+                if let Some(needle) = &q_lower {
+                    let hay = [
+                        e.call_ref.as_str(),
+                        e.server.as_str(),
+                        e.tool.as_str(),
+                        e.machine.as_str(),
+                        e.reason.as_str(),
+                    ];
+                    if !hay.iter().any(|h| h.to_ascii_lowercase().contains(needle)) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(limit)
+            .cloned()
+            .collect()
+    }
 }
 
 impl Drop for UseLog {
@@ -219,6 +390,10 @@ impl Inner {
                         allowed: false,
                         reason: format!("{unwritten} uses not logged: the log fell behind"),
                         times: 1,
+                        call_ref: String::new(),
+                        verdict: Some(Verdict::Error),
+                        duration_ms: None,
+                        http_status: None,
                     };
                     batch.push(note.clone());
                     st.remember(note);
@@ -288,6 +463,10 @@ mod tests {
             allowed: true,
             reason: String::new(),
             times: 1,
+            call_ref: String::new(),
+            verdict: Some(Verdict::Allowed),
+            duration_ms: None,
+            http_status: None,
         }
     }
 

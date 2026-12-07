@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use super::mcp::{BUILTIN_SERVER, HarnessFilter, McpError, McpKind, filled_in};
+use super::mcp::{BUILTIN_SERVER, HarnessFilter, META_SERVER, McpError, McpKind, filled_in};
 use super::secret::{key_like_name, looks_secret, secret_env, secret_in_command};
 use crate::kernel::{HarnessKind, Slug};
 
@@ -68,6 +68,21 @@ pub struct GatewayDef {
     pub key: Option<String>,
     pub header: Option<String>,
     pub tools: Option<Vec<String>>,
+    /// Tools that pause for human passkey approval on the hub before running.
+    pub approve_tools: Option<Vec<String>>,
+    /// Require human passkey approval for any tool annotated as destructive.
+    #[serde(default)]
+    pub approve_destructive: bool,
+    /// Authentication mode for remote servers: omit for static `key`, or `"oauth2"`.
+    pub auth: Option<String>,
+    /// Optional `OAuth2` configuration for `auth = "oauth2"` remote servers.
+    #[serde(default)]
+    pub oauth_scopes: Vec<String>,
+    pub oauth_client_id: Option<String>,
+    /// Keystore secret name holding the `OAuth2` client secret (when not using public PKCE).
+    pub oauth_client_secret: Option<String>,
+    pub oauth_authorize_url: Option<String>,
+    pub oauth_token_url: Option<String>,
     pub machines: Option<Vec<String>>,
     pub harnesses: Option<HarnessFilter>,
     pub description: Option<String>,
@@ -92,6 +107,18 @@ pub enum EnvValue {
     Secret(String),
 }
 
+/// Hub-managed `OAuth2` configuration for a remote MCP server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthSpec {
+    /// Keystore name holding the sealed `OAuth2` token bundle JSON.
+    pub token_key: String,
+    pub scopes: Vec<String>,
+    pub client_id: Option<String>,
+    pub client_secret_key: Option<String>,
+    pub authorize_url: Option<String>,
+    pub token_url: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GatewayKind {
     /// A stdio command the hub runs.
@@ -107,6 +134,7 @@ pub enum GatewayKind {
         url: String,
         key: Option<String>,
         header: KeyHeader,
+        oauth: Option<Box<OAuthSpec>>,
     },
 }
 
@@ -117,6 +145,10 @@ pub struct GatewayServer {
     pub kind: GatewayKind,
     /// Only these tools, when set.
     pub tools: Option<BTreeSet<String>>,
+    /// Tools that require explicit human approval before executing.
+    pub approve_tools: BTreeSet<String>,
+    /// Require human approval for any tool annotated `destructiveHint: true` (and not read-only).
+    pub approve_destructive: bool,
     /// Only these machines (lowercase), when set.
     pub machines: Option<BTreeSet<String>>,
     pub harnesses: Option<HarnessFilter>,
@@ -284,9 +316,10 @@ impl GatewayServer {
                     .to_owned(),
             )
         })?;
-        if name.as_str() == BUILTIN_SERVER {
+        if name.as_str() == BUILTIN_SERVER || name.as_str() == META_SERVER {
             return Err(McpError::Invalid(format!(
-                "the name {BUILTIN_SERVER:?} is reserved for Mixtape's built-in MCP server"
+                "the name {:?} is reserved by Mixtape's MCP gateway",
+                name.as_str()
             )));
         }
         if looks_secret(name.as_str()) {
@@ -296,17 +329,26 @@ impl GatewayServer {
             return Err(McpError::Secret("its description".to_owned()));
         }
         let tools = names(def.tools.clone(), "tools", false)?;
+        let approve_tools =
+            names(def.approve_tools.clone(), "approve_tools", false)?.unwrap_or_default();
+        let approve_destructive = def.approve_destructive;
         let machines = names(def.machines.clone(), "machines", true)?;
         let kind = match def.kind {
             McpKind::Local => {
                 return Err(McpError::Invalid("not a hub or remote server".to_owned()));
             }
-            McpKind::Remote => remote(&def)?,
+            McpKind::Remote => remote(name.as_str(), &def)?,
             McpKind::Hub => {
                 for (field, set) in [
                     ("url", def.url.is_some()),
                     ("key", def.key.is_some()),
                     ("header", def.header.is_some()),
+                    ("auth", def.auth.is_some()),
+                    ("oauth_scopes", !def.oauth_scopes.is_empty()),
+                    ("oauth_client_id", def.oauth_client_id.is_some()),
+                    ("oauth_client_secret", def.oauth_client_secret.is_some()),
+                    ("oauth_authorize_url", def.oauth_authorize_url.is_some()),
+                    ("oauth_token_url", def.oauth_token_url.is_some()),
                 ] {
                     if set {
                         return Err(McpError::Invalid(format!(
@@ -342,6 +384,8 @@ impl GatewayServer {
             name,
             kind,
             tools,
+            approve_tools,
+            approve_destructive,
             machines,
             harnesses: def.harnesses,
             description: def.description,
@@ -351,6 +395,18 @@ impl GatewayServer {
     #[must_use]
     pub fn allows_tool(&self, tool: &str) -> bool {
         self.tools.as_ref().is_none_or(|t| t.contains(tool))
+    }
+
+    /// Whether calling `tool` must pause for explicit human approval on the hub.
+    #[must_use]
+    pub fn requires_approval(&self, tool: &str, is_destructive: bool) -> bool {
+        self.approve_tools.contains(tool) || (self.approve_destructive && is_destructive)
+    }
+
+    /// Whether this server uses hub-managed `OAuth2`.
+    #[must_use]
+    pub fn is_oauth(&self) -> bool {
+        matches!(&self.kind, GatewayKind::Remote { oauth: Some(_), .. })
     }
 
     #[must_use]
@@ -374,7 +430,16 @@ impl GatewayServer {
     #[must_use]
     pub fn key_names(&self) -> Vec<String> {
         let mut out: Vec<String> = match &self.kind {
-            GatewayKind::Remote { key, .. } => key.iter().cloned().collect(),
+            GatewayKind::Remote { key, oauth, .. } => {
+                let mut v: Vec<String> = key.iter().cloned().collect();
+                if let Some(o) = oauth {
+                    v.push(o.token_key.clone());
+                    if let Some(cs) = &o.client_secret_key {
+                        v.push(cs.clone());
+                    }
+                }
+                v
+            }
             GatewayKind::Hub { env, .. } => env
                 .values()
                 .filter_map(|v| match v {
@@ -390,7 +455,7 @@ impl GatewayServer {
 }
 
 /// A remote server's own fields.
-fn remote(def: &GatewayDef) -> Result<GatewayKind, McpError> {
+fn remote(server_name: &str, def: &GatewayDef) -> Result<GatewayKind, McpError> {
     for (field, set) in [
         ("command", def.command.is_some()),
         ("args", !def.args.is_empty()),
@@ -419,6 +484,31 @@ fn remote(def: &GatewayDef) -> Result<GatewayKind, McpError> {
     if def.key.as_deref().is_some_and(looks_secret) {
         return Err(McpError::Secret("`key`".to_owned()));
     }
+    let is_oauth = match def.auth.as_deref() {
+        None => false,
+        Some("oauth2") => true,
+        Some(_) => {
+            return Err(McpError::Invalid(
+                "`auth` must be \"oauth2\" (or omit it for a static `key`)".to_owned(),
+            ));
+        }
+    };
+    if is_oauth {
+        return remote_oauth(server_name, url, def);
+    }
+    for (field, set) in [
+        ("oauth_scopes", !def.oauth_scopes.is_empty()),
+        ("oauth_client_id", def.oauth_client_id.is_some()),
+        ("oauth_client_secret", def.oauth_client_secret.is_some()),
+        ("oauth_authorize_url", def.oauth_authorize_url.is_some()),
+        ("oauth_token_url", def.oauth_token_url.is_some()),
+    ] {
+        if set {
+            return Err(McpError::Invalid(format!(
+                "`{field}` requires `auth = \"oauth2\"`"
+            )));
+        }
+    }
     let header = match def.header.as_deref() {
         None | Some("bearer") => KeyHeader::Bearer,
         Some(h) if looks_secret(h) => return Err(McpError::Secret("`header`".to_owned())),
@@ -438,6 +528,69 @@ fn remote(def: &GatewayDef) -> Result<GatewayKind, McpError> {
         url,
         key: def.key.clone(),
         header,
+        oauth: None,
+    })
+}
+
+fn remote_oauth(server_name: &str, url: String, def: &GatewayDef) -> Result<GatewayKind, McpError> {
+    if def.header.is_some() {
+        return Err(McpError::Invalid(
+            "`header` isn't used with `auth = \"oauth2\"` (OAuth2 always sends Bearer)".to_owned(),
+        ));
+    }
+    let token_key = def
+        .key
+        .clone()
+        .unwrap_or_else(|| format!("oauth.{server_name}"));
+    if !valid_key_name(&token_key) {
+        return Err(McpError::Invalid(
+            "OAuth token key name is invalid; set `key` to a valid keystore name".to_owned(),
+        ));
+    }
+    if let Some(cid) = &def.oauth_client_id
+        && (cid.trim().is_empty() || cid.len() > 256 || looks_secret(cid))
+    {
+        return Err(McpError::Secret("`oauth_client_id`".to_owned()));
+    }
+    if let Some(cs) = &def.oauth_client_secret {
+        if !valid_key_name(cs) {
+            return Err(McpError::Invalid(
+                "`oauth_client_secret` must be a keystore name, never the secret itself".to_owned(),
+            ));
+        }
+        if looks_secret(cs) {
+            return Err(McpError::Secret("`oauth_client_secret`".to_owned()));
+        }
+    }
+    for s in &def.oauth_scopes {
+        if s.is_empty() || s.len() > 128 || s.contains(char::is_whitespace) || looks_secret(s) {
+            return Err(McpError::Invalid(
+                "`oauth_scopes` entries must be non-empty scope tokens".to_owned(),
+            ));
+        }
+    }
+    let authorize_url = def
+        .oauth_authorize_url
+        .as_deref()
+        .map(checked_url)
+        .transpose()?;
+    let token_url = def
+        .oauth_token_url
+        .as_deref()
+        .map(checked_url)
+        .transpose()?;
+    Ok(GatewayKind::Remote {
+        url,
+        key: None,
+        header: KeyHeader::Bearer,
+        oauth: Some(Box::new(OAuthSpec {
+            token_key,
+            scopes: def.oauth_scopes.clone(),
+            client_id: def.oauth_client_id.clone(),
+            client_secret_key: def.oauth_client_secret.clone(),
+            authorize_url,
+            token_url,
+        })),
     })
 }
 
@@ -527,11 +680,39 @@ mod tests {
             key: None,
             header: None,
             tools: None,
+            approve_tools: None,
+            approve_destructive: false,
+            auth: None,
+            oauth_scopes: Vec::new(),
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_authorize_url: None,
+            oauth_token_url: None,
             machines: None,
             harnesses: None,
             description: None,
             network: None,
         }
+    }
+
+    #[test]
+    fn oauth2_and_approval_rules_are_validated() {
+        let mut d = def(McpKind::Remote);
+        d.url = Some("https://mcp.linear.app/mcp".into());
+        d.auth = Some("oauth2".into());
+        d.approve_tools = Some(vec!["delete_issue".into()]);
+        d.approve_destructive = true;
+        let s = GatewayServer::new("linear", d).unwrap();
+        assert!(s.is_oauth());
+        assert_eq!(s.key_names(), ["oauth.linear"]);
+        assert!(s.requires_approval("delete_issue", false));
+        assert!(s.requires_approval("drop_team", true));
+        assert!(!s.requires_approval("list_issues", false));
+
+        // Reserved meta-server name "all" is rejected.
+        let mut bad = def(McpKind::Remote);
+        bad.url = Some("https://mcp.example.com/mcp".into());
+        assert!(GatewayServer::new("all", bad).is_err());
     }
 
     #[test]

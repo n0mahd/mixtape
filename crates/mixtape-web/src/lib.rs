@@ -36,6 +36,7 @@ mod library_pages;
 mod markdown;
 mod mcp;
 mod mcp_bring_key;
+mod mcp_gateway_ui;
 mod mcp_keys;
 mod memory_ops;
 mod proposal_review;
@@ -148,6 +149,7 @@ impl AppState {
                 .map_err(|e| tracing::warn!("the MCP gateway is off: {e}"))
                 .ok()
                 .map(|gw| {
+                    gw.set_hub_origin(&w.origin);
                     gw.set_guard(gateway::guard(Arc::clone(&sources)));
                     Arc::new(gw)
                 })
@@ -685,7 +687,29 @@ fn distribute_routes() -> Router<AppState> {
             any(gateway::serve_builtin)
                 .layer(axum::extract::DefaultBodyLimit::max(gateway::BUILTIN_BODY)),
         )
+        .route("/gateway/all", any(gateway::serve_meta))
         .route("/gateway/{server}", any(gateway::serve))
+        .route(
+            "/mcp/approve/{id}",
+            get(mcp_gateway_ui::approve_page).post(mcp_gateway_ui::approve_decide),
+        )
+        .route("/mcp/{name}/tools", get(mcp_gateway_ui::tools_page))
+        .route("/mcp/{name}/probe", post(mcp_gateway_ui::probe_server))
+        .route("/mcp/{name}/try", post(mcp_gateway_ui::try_tool))
+        .route("/mcp/{name}/oauth/start", post(mcp_gateway_ui::oauth_start))
+        .route(
+            "/mcp/{name}/oauth/callback",
+            get(mcp_gateway_ui::oauth_callback),
+        )
+        .route(
+            "/mcp/connect/{id}",
+            get(mcp_gateway_ui::connect_page).post(mcp_gateway_ui::connect_save),
+        )
+        .route("/mcp/activity", get(mcp_gateway_ui::activity_page))
+        .route(
+            "/api/admin/mcp/activity",
+            get(mcp_gateway_ui::api_admin_activity),
+        )
         .route("/api/gateway/token", post(gateway::api_token))
         .route("/install", get(install::script))
         .route("/install/{name}", get(install::binary))

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="sections">
+  <section class="section">
+    <div class="section-head"><h2>Connect credential</h2></div>
+    <div class="drawer">
+      {% if !flash.is_empty() %}<p class="key-flash" role="status">{{ flash }}</p>{% endif %}
+      {% if !error.is_empty() %}<p class="warn-note" role="alert">{{ error }}</p>{% endif %}
+      {% if !used %}
+      <dl class="facts">
+        <dt>Requested by</dt><dd>{{ requested_by }}</dd>
+        {% if !note.is_empty() %}<dt>Note</dt><dd>{{ note }}</dd>{% endif %}
+        {% if !secret_name.is_empty() %}<dt>Secret name</dt><dd class="mono">{{ secret_name }}</dd>{% endif %}
+        {% if !oauth_server.is_empty() %}<dt>Server</dt><dd class="mono">{{ oauth_server }}</dd>{% endif %}
+      </dl>
+      {% if !page.signed_in %}
+      <p class="warn-note">Sign in with your passkey on this hub to save this credential.</p>
+      {% else if !secret_name.is_empty() %}
+      <form method="post" action="/mcp/connect/{{ link_id }}" class="key-form">
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <label class="field">
+          <span>Value for {{ secret_name }}</span>
+          <input class="input-small" name="value" type="password" required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore>
+        </label>
+        <button class="button-ink button-small" type="submit">Save to hub keystore</button>
+      </form>
+      {% else if !oauth_server.is_empty() %}
+      <form method="post" action="/mcp/{{ oauth_server }}/oauth/start" class="inline-form">
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <button class="button-ink button-small" type="submit">Sign in with OAuth for {{ oauth_server }}</button>
+      </form>
+      {% endif %}
+      {% endif %}
+      <div class="drawer-foot">
+        <a class="button-plain button-small" href="/mcp">Back to MCP servers</a>
+      </div>
+    </div>
+  </section>
+</div>
+{% endblock %}

@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="sections">
+  <section class="section">
+    <div class="section-head">
+      <h2>{{ server }}</h2>
+      <span class="badge">{{ kind }}</span>
+      <span class="row-flag {{ health_class }}">{{ health_label }}</span>
+      <span class="count">{{ tools.len() }}</span>
+    </div>
+    <div class="drawer">
+      <dl class="facts">
+        <dt>Last checked</dt><dd>{{ checked_when }}</dd>
+        {% if !health_error.is_empty() %}<dt>Status detail</dt><dd class="warn-note">{{ health_error }}</dd>{% endif %}
+        {% if is_oauth %}<dt>OAuth2</dt><dd>{% if oauth_connected %}Connected{% else %}Not signed in yet{% endif %}</dd>{% endif %}
+      </dl>
+      {% if page.signed_in %}
+      <div class="row-actions">
+        <form method="post" action="/mcp/{{ server }}/probe" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <button class="button-ink button-small" type="submit">Test connection &amp; refresh tools</button>
+        </form>
+        {% if is_oauth %}
+        <form method="post" action="/mcp/{{ server }}/oauth/start" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <button class="button-plain button-small" type="submit">{% if oauth_connected %}Reconnect OAuth{% else %}Connect OAuth{% endif %}</button>
+        </form>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+  </section>
+
+  {% if !try_output.is_empty() || !try_error.is_empty() %}
+  <section class="section">
+    <div class="section-head"><h2>Tool result · {{ try_tool }}</h2></div>
+    <div class="drawer">
+      {% if !try_error.is_empty() %}<p class="warn-note" role="alert">{{ try_error }}</p>{% endif %}
+      {% if !try_output.is_empty() %}<pre class="ink-block" tabindex="0">{{ try_output }}</pre>{% endif %}
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="section">
+    <div class="section-head"><h2>Discovered tools</h2><span class="count">{{ tools.len() }}</span></div>
+    {% if tools.is_empty() %}
+    <p class="empty">No tools cached yet. Click <strong>Test connection &amp; refresh tools</strong> above to inspect this server.</p>
+    {% else %}
+    <ul class="rows">
+      {% for t in tools %}
+      <li>
+        <details class="row" data-key="tool-{{ t.name }}"{% if t.name == try_tool %} open{% endif %}>
+          <summary>
+            <span class="row-main">
+              <span class="row-name mono-name">{{ t.name }}</span>
+              {% if !t.description.is_empty() %}<span class="row-desc">{{ t.description }}</span>{% endif %}
+            </span>
+            {% if !t.effect_label.is_empty() %}<span class="badge">{{ t.effect_label }}</span>{% endif %}
+            {% if t.requires_approval %}<span class="row-flag warn">Approval required</span>{% endif %}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            {% if !t.params.is_empty() %}<dl class="facts"><dt>Parameters</dt><dd class="mono">{{ t.params }}</dd></dl>{% endif %}
+            <details class="panel-toggle">
+              <summary class="button-plain button-small">Input schema</summary>
+              <pre class="ink-block" tabindex="0">{{ t.schema_pretty }}</pre>
+            </details>
+            {% if page.signed_in %}
+            <form method="post" action="/mcp/{{ server }}/try" class="key-form">
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="tool" value="{{ t.name }}">
+              <label class="field">
+                <span>Arguments (JSON)</span>
+                <textarea class="input-small mono" name="arguments" rows="4" spellcheck="false">{% if t.name == try_tool && !try_input.is_empty() %}{{ try_input }}{% else %}{{ t.sample_json }}{% endif %}</textarea>
+              </label>
+              <button class="button-ink button-small" type="submit">Run tool</button>
+            </form>
+            {% endif %}
+          </div>
+        </details>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

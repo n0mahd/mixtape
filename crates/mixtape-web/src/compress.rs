@@ -49,7 +49,14 @@ const KINDS: &[&str] = &[
 /// `/static/` choose their own encoding and are marked [`NoCompress`]: nothing in them is
 /// secret, so any request may have them compressed.)
 fn never(path: &str) -> bool {
-    const PREFIXES: &[&str] = &["/gateway/", "/api/source/", "/install/", "/setup/"];
+    const PREFIXES: &[&str] = &[
+        "/gateway/",
+        "/api/source/",
+        "/install/",
+        "/setup/",
+        "/mcp/approve/",
+        "/mcp/connect/",
+    ];
     const EXACT: &[&str] = &[
         "/gateway",
         "/api/events",

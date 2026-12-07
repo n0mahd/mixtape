@@ -371,13 +371,14 @@ async fn initialize_ping_notifications_and_tools_list_follow_mcp_spec() {
         "set_skill_agents",
         "add_skill_from_github",
         "list_proposals",
+        "request_secret_link",
     ] {
         assert!(
             names.contains(&expected),
             "missing tool {expected}: {names:?}"
         );
     }
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 20);
     // An agent can't write a hook: a hook is a script every paired machine runs.
     assert!(!names.contains(&"upsert_hook"), "{names:?}");
 

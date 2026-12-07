@@ -102,6 +102,12 @@ Lists what paired machines proposed and is waiting for the owner on the hub (not
 
 - **Arguments:** none (`{}`).
 
+### `request_secret_link`
+
+Creates a single-use 30-minute browser link (`/mcp/connect/<id>`) on the hub so the owner can enter an MCP keystore secret or finish an MCP OAuth2 sign-in in their passkey-authenticated browser without pasting credentials into chat.
+
+- **Arguments:** `key_name` (keystore secret name) or `oauth_server` (slug of a remote server with `auth = "oauth2"`), plus optional `note`.
+
 ## Write tools
 
 All write tools perform atomic git commits on the hub. While background sync is enabled, changes distribute automatically; when paused, they wait for the owner on the hub.

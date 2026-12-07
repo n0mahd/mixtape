@@ -41,6 +41,8 @@ usage:
                                                   started (default: the service manager)
   mixtaped --version                                print this build's version
   mixtaped status                                   show the pairing and the pending plan
+  mixtaped mcp-proxy [server|all]                   stdio-to-HTTP MCP bridge to <hub>/gateway/<server>
+                                                  using this machine's gateway token (default: all)
   mixtaped sandbox-paths                            the ReadWritePaths= lines the Linux service
                                                   needs for folders outside the home
   mixtaped ui [--print]                             open Local Mixtape, this machine's page, in
@@ -114,6 +116,8 @@ fn main() -> ExitCode {
                 Ok(ExitCode::SUCCESS)
             }
             ["status"] => status(&paths),
+            ["mcp-proxy"] => mixtape_client::mcp_proxy::run(&paths, "all"),
+            ["mcp-proxy", server] => mixtape_client::mcp_proxy::run(&paths, server),
             ["sandbox-paths"] => sandbox_paths(&paths),
             ["ui"] => ui(&paths, mixtape_client::ui::Open::Browser),
             ["ui", "--print"] => ui(&paths, mixtape_client::ui::Open::Print),

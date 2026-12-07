@@ -30,6 +30,9 @@ pub const MCP_FILE: &str = "mcp.toml";
 /// The reserved server name for the hub's built-in Mixtape MCP server (`/gateway/mixtape`).
 pub const BUILTIN_SERVER: &str = "mixtape";
 
+/// The reserved server name for the hub's unified lazy MCP meta-endpoint (`/gateway/all`).
+pub const META_SERVER: &str = "all";
+
 /// The largest `mcp.toml` Mixtape reads, on the hub's check before sending and on every
 /// machine alike, so a machine never runs servers the owner wasn't shown.
 pub const MCP_MAX_BYTES: u64 = 256 * 1024;
@@ -187,6 +190,7 @@ impl LocalServer {
     /// The name isn't a slug, the kind isn't `local`, a value is empty or holds a NUL or
     /// a `{secret:...}` reference, an env name isn't a shell name, or a `requires` path
     /// isn't absolute or under the home.
+    #[allow(clippy::too_many_lines)]
     pub fn new(name: &str, def: McpServerDef) -> Result<Self, McpError> {
         // Errors name the field, never what it holds: a value may be a key.
         let name = Slug::new(name).map_err(|_| {
@@ -195,9 +199,10 @@ impl LocalServer {
                     .to_owned(),
             )
         })?;
-        if name.as_str() == BUILTIN_SERVER {
+        if matches!(name.as_str(), BUILTIN_SERVER | META_SERVER) {
             return Err(McpError::Invalid(format!(
-                "the name {BUILTIN_SERVER:?} is reserved for Mixtape's built-in MCP server"
+                "the name {:?} is reserved by Mixtape's MCP gateway",
+                name.as_str()
             )));
         }
         if looks_secret(name.as_str()) {

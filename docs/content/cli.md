@@ -95,9 +95,11 @@ mixtaped hooks remove <name> [--project P]
 ```sh
 mixtaped mcp list [--json]
 mixtaped mcp remove <name>
+mixtaped mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
 mixtaped mcp secrets list [--json]
 mixtaped mcp secrets set <name>      # reads value from stdin or hidden prompt, never an argument
 mixtaped mcp secrets remove <name>
+mixtaped mcp-proxy [server|all]      # stdio-to-HTTP bridge to <hub>/gateway/<server> (default: all)
 ```
 
 ### Proposals (`mixtaped proposals`)

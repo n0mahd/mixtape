@@ -56,6 +56,8 @@ pub const USAGE: &str = "\
   mixtaped hooks list [--json] | show <name> [--project P] [--json]
   mixtaped hooks remove <name> [--project P] | import [name | --all]
   mixtaped mcp list [--json] | remove <name>
+  mixtaped mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
+                                                  recent gateway activity (paste call_... to look up)
   mixtaped mcp secrets list [--json] | set <name> | remove <name>
                                                   set reads the key from stdin or a hidden
                                                   prompt, never from an argument
@@ -114,6 +116,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--label",
     "--expires",
     "--target",
+    "--q",
+    "--server",
+    "--machine",
+    "--verdict",
 ];
 
 /// One command's words: positional arguments, `--flag value` pairs and lone `--flags`.
@@ -262,6 +268,7 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
             change(io, &a, "DELETE", &format!("/api/admin/mcp/{name}"), None)
         }
         ("mcp", "secrets") => mcp_secrets(io, &a),
+        ("mcp", "activity") => mcp_activity(io, &a),
         ("proposals", "list" | "") => proposals_list(io, &a),
         ("proposals", "approve") => {
             let id = seg(need(&a, 1, "proposal id")?, "proposal")?;
@@ -922,6 +929,82 @@ fn mcp_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         io.say(&format!("{}  ({}){sent}", text(s, "name"), text(s, "kind")));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn mcp_activity(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--q", "--server", "--machine", "--verdict"])?;
+    let mut qs = Vec::new();
+    for (flag, key) in [
+        ("--q", "q"),
+        ("--server", "server"),
+        ("--machine", "machine"),
+        ("--verdict", "verdict"),
+    ] {
+        if let Some(val) = a.value(flag) {
+            qs.push(format!("{key}={}", pct_encode(val)));
+        }
+    }
+    let path = if qs.is_empty() {
+        "/api/admin/mcp/activity".to_owned()
+    } else {
+        format!("/api/admin/mcp/activity?{}", qs.join("&"))
+    };
+    let v = io.call("GET", &path, None)?;
+    if a.json() {
+        return print_json(io, &v);
+    }
+    let entries = v
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or_default(Vec::as_slice);
+    if entries.is_empty() {
+        io.say("No matching gateway activity.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for e in entries {
+        let call_ref = e.get("call_ref").and_then(Value::as_str).unwrap_or("-");
+        let machine = e.get("machine").and_then(Value::as_str).unwrap_or("-");
+        let server = e.get("server").and_then(Value::as_str).unwrap_or("-");
+        let tool = e
+            .get("tool")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-");
+        let verdict = e.get("verdict").and_then(Value::as_str).unwrap_or_else(|| {
+            if e.get("allowed").and_then(Value::as_bool).unwrap_or(false) {
+                "allowed"
+            } else {
+                "denied"
+            }
+        });
+        let dur = e
+            .get("duration_ms")
+            .and_then(Value::as_u64)
+            .map_or_else(String::new, |ms| format!(" ({ms}ms)"));
+        let reason = e.get("reason").and_then(Value::as_str).unwrap_or("");
+        if reason.is_empty() {
+            io.say(&format!(
+                "{call_ref}\t{machine}\t{server}.{tool}\t{verdict}{dur}"
+            ));
+        } else {
+            io.say(&format!(
+                "{call_ref}\t{machine}\t{server}.{tool}\t{verdict}{dur}\t{reason}"
+            ));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 fn mcp_secrets(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {

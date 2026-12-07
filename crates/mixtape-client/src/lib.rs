@@ -29,6 +29,7 @@ pub mod gateway;
 pub mod http;
 pub mod keep;
 pub mod last;
+pub mod mcp_proxy;
 pub mod memory_return;
 pub mod outbox;
 pub mod overrides;

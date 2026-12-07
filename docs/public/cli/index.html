@@ -142,9 +142,11 @@ mixtaped hooks remove &lt;name&gt; [--project P]</code></pre></div>
 <h3 id="mcp-servers-secrets-mixtaped-mcp">MCP servers &amp; secrets (<code>mixtaped mcp</code>)<a class="heading-anchor" href="#mcp-servers-secrets-mixtaped-mcp" aria-label="Link to MCP servers &amp; secrets (mixtaped mcp)">#</a></h3>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped mcp list [--json]
 mixtaped mcp remove &lt;name&gt;
+mixtaped mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
 mixtaped mcp secrets list [--json]
 mixtaped mcp secrets set &lt;name&gt;      # reads value from stdin or hidden prompt, never an argument
-mixtaped mcp secrets remove &lt;name&gt;</code></pre></div>
+mixtaped mcp secrets remove &lt;name&gt;
+mixtaped mcp-proxy [server|all]      # stdio-to-HTTP bridge to &lt;hub&gt;/gateway/&lt;server&gt; (default: all)</code></pre></div>
 <h3 id="proposals-mixtaped-proposals">Proposals (<code>mixtaped proposals</code>)<a class="heading-anchor" href="#proposals-mixtaped-proposals" aria-label="Link to Proposals (mixtaped proposals)">#</a></h3>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped proposals list [--json]
 mixtaped proposals approve &lt;id&gt;

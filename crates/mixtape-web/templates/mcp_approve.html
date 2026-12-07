@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="sections">
+  <section class="section">
+    <div class="section-head"><h2>Review tool request</h2></div>
+    <div class="drawer">
+      {% if !flash.is_empty() %}<p class="key-flash" role="status">{{ flash }}</p>{% endif %}
+      {% if !error.is_empty() %}<p class="warn-note" role="alert">{{ error }}</p>{% endif %}
+      {% if let Some(r) = req %}
+      <dl class="facts">
+        <dt>Request</dt><dd class="mono">{{ r.id }}</dd>
+        <dt>Call ref</dt><dd class="mono">{{ r.call_ref }}</dd>
+        <dt>Machine</dt><dd>{{ r.machine }}</dd>
+        <dt>Server</dt><dd class="mono">{{ r.server }}</dd>
+        <dt>Tool</dt><dd class="mono">{{ r.tool }}</dd>
+        <dt>Status</dt><dd>{{ r.state_label }}</dd>
+        <dt>Expires</dt><dd>{{ r.expires }}</dd>
+      </dl>
+      <h3>Arguments</h3>
+      <pre class="ink-block" tabindex="0">{{ r.arguments_pretty }}</pre>
+      {% if r.pending && page.signed_in %}
+      <div class="row-actions">
+        <form method="post" action="/mcp/approve/{{ r.id }}" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="decision" value="approve">
+          <button class="button-ink button-small" type="submit">Approve once</button>
+        </form>
+        <form method="post" action="/mcp/approve/{{ r.id }}" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="decision" value="decline">
+          <button class="button-plain button-small warn-btn" type="submit">Decline</button>
+        </form>
+      </div>
+      {% else if r.pending %}
+      <p class="warn-note">Sign in with your passkey to approve or decline this request.</p>
+      {% endif %}
+      {% endif %}
+      <div class="drawer-foot">
+        <a class="button-plain button-small" href="/mcp">Back to MCP servers</a>
+      </div>
+    </div>
+  </section>
+</div>
+{% endblock %}

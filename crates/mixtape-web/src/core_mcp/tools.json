@@ -395,5 +395,27 @@
       "properties": {},
       "additionalProperties": false
     }
+  },
+  {
+    "name": "request_secret_link",
+    "description": "Create a single-use 30-minute browser link on the hub so the owner can enter an MCP secret or finish an MCP OAuth2 sign-in without pasting credentials into chat.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "key_name": {
+          "type": "string",
+          "description": "Keystore secret name to set (lowercase letters, digits, '.', '-', '_'). Mutually exclusive with oauth_server."
+        },
+        "oauth_server": {
+          "type": "string",
+          "description": "Slug of a remote MCP server configured with auth = \"oauth2\". Mutually exclusive with key_name."
+        },
+        "note": {
+          "type": "string",
+          "description": "Short context shown to the owner on the connection page."
+        }
+      },
+      "additionalProperties": false
+    }
   }
 ]

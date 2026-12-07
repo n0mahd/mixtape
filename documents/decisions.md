@@ -3493,3 +3493,39 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   hub with one tap without disturbing previously pushed sites; no personal developer IDs or
   bundle IDs enter git; verified via Swift unit tests (`MixtapeTests`), Rust hub tests
   (`partial_push_keeps_other_domains_from_same_source`), and iOS Simulator UI testing.
+
+## 0114 · 2026-12-06 · MCP gateway v2: lazy meta-endpoint, passkey tool approvals, OAuth2, tools explorer, and response secret-masking
+- **Context.** As owners connect more MCP servers through Mixtape's gateway, five practical
+  gaps appear: loading every server's full tool schemas upfront bloats agent context;
+  allow/deny lists lack a human-in-the-loop gate for destructive tools; modern remote MCP
+  servers increasingly require OAuth2 rather than static API keys; owners cannot test
+  credentials or tools from `/mcp`; and an upstream server echoing a secret in an error body
+  could leak it back to an agent.
+- **Decision.**
+  - **Response secret-masking (`mixtape-gateway::mask`)** & **Rich Activity log (`log.rs`,
+    `/mcp/activity`, `/api/admin/mcp/activity`)**: scrub injected keystore keys and OAuth
+    tokens (raw, base64, URL-encoded) from upstream headers, JSON-RPC answers, and response
+    bodies up to 1 MiB; attach unique `call_...` reference IDs, structured verdicts, and
+    round-trip durations to every gateway call, with exact `call_...` lookup and filters.
+  - **Tools Explorer & health probes (`catalog.rs`, `/mcp/{name}/tools`, `/probe`, `/try`)**:
+    passively cache `tools/list` results and allow explicit `initialize` + `tools/list`
+    health probes (never calling a tool), displaying MCP `readOnlyHint`/`destructiveHint`
+    effect badges and an owner-only **Run tool** playground.
+  - **Passkey-backed human tool approvals (`approval.rs`, `/mcp/approve/{id}`)**: add
+    `approve_tools` and `approve_destructive` to `mcp.toml` gateway servers. Matching calls
+    pause in memory (15-minute TTL, single-use, machine-bound), return `apr_...` and an
+    approval URL on the hub, and execute once on `resume` after the owner approves with
+    their passkey session.
+  - **Unified lazy meta-endpoint (`/gateway/all`, `meta.rs`) & `mixtaped mcp-proxy`**:
+    reserve `"all"` alongside `"mixtape"`, expose `search`, `describe`, `call`, and `resume`
+    at `<hub>/gateway/all`, and ship a local stdio-to-Streamable-HTTP bridge (`mixtaped
+    mcp-proxy [server|all]`) that reads this machine's private gateway token file directly.
+  - **Hub-managed OAuth2 & browser connection links (`oauth.rs`, `/mcp/{name}/oauth/*`,
+    `/mcp/connect/{id}`, `request_secret_link`)**: support `auth = "oauth2"` on remote
+    servers with RFC 9728 / RFC 8414 discovery, PKCE S256, dynamic client registration,
+    encrypted keystore token storage, and automatic refresh; plus single-use 30-minute
+    browser links so agents never ask users to paste secrets into chat.
+- **Consequences.** Zero new crates added to `Cargo.lock`; every new `Secret::expose()` site
+  is explicitly audited in `crates/mixtape-gateway/tests/expose_sites.rs`; `/mcp/approve/`
+  and `/mcp/connect/` are excluded from HTTP compression (`compress.rs`); verified end to
+  end in `crates/mixtape-gateway/tests/executor_features.rs` and `crates/mixtape-web/tests/core_mcp.rs`.

@@ -261,6 +261,8 @@ fn server(name: &str, env: &[(&str, EnvValue)], args: &[String]) -> Server {
             network: true,
         },
         tools: None,
+        approve_tools: std::collections::BTreeSet::new(),
+        approve_destructive: false,
         machines: None,
         harnesses: None,
         description: None,
