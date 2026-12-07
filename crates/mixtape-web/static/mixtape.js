@@ -331,23 +331,29 @@
 // hub installable; the Install buttons show only when the browser offers to install it.
 // Only pages that link the manifest (the hub's, not Local Mixtape's) register it.
 (function () {
-  if ("serviceWorker" in navigator && window.isSecureContext && document.querySelector('link[rel="manifest"]')) {
+  var isDesktopApp = /\bMixtapeDesktop\//.test(navigator.userAgent);
+  if (!isDesktopApp && "serviceWorker" in navigator && window.isSecureContext && document.querySelector('link[rel="manifest"]')) {
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () { /* not installable here */ });
     });
   }
   var offer = null;
   function installed() {
-    return (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone === true;
+    return isDesktopApp || (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone === true;
   }
   function show(on) {
     document.querySelectorAll("[data-install]").forEach(function (b) { b.hidden = !on; });
   }
   function note() {
     if (!installed()) return;
-    document.querySelectorAll("[data-install-state]").forEach(function (el) { el.textContent = "Installed: you are in the app."; });
+    var row = document.getElementById("install");
+    if (row) row.hidden = true;
+    var section = document.getElementById("appearance");
+    if (section) section.setAttribute("data-app-installed", "");
+    show(false);
   }
   window.addEventListener("beforeinstallprompt", function (event) {
+    if (installed()) return;
     event.preventDefault();
     offer = event;
     show(true);
@@ -368,6 +374,22 @@
   });
   document.addEventListener("DOMContentLoaded", note);
 })();
+
+// Show more for long lists in Settings (capped at 10 rows initially).
+document.addEventListener("click", function (event) {
+  var button = event.target.closest("[data-show-more]");
+  if (!button) return;
+  var wrap = button.parentElement;
+  var prev = wrap && wrap.previousElementSibling;
+  var list = prev && (prev.matches("[data-capped]") ? prev : prev.querySelector("[data-capped]"));
+  if (!list) return;
+  var step = parseInt(button.getAttribute("data-show-more"), 10) || 10;
+  var hidden = Array.prototype.filter.call(list.children, function (el) { return el.hidden; });
+  for (var i = 0; i < step && i < hidden.length; i++) hidden[i].hidden = false;
+  var left = hidden.length - step;
+  if (left > 0) button.textContent = "Show more (" + left + " remaining)";
+  else wrap.remove();
+});
 
 // Drawers that wait until opened (decision "Immutable static assets, BREACH-gated
 // compression, SVG sprites, lazy drawers, and POST fragment settles"). A closed skill row on

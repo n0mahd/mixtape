@@ -1130,7 +1130,7 @@ When you sign in to the hub with your passkey (or complete first-run setup), tha
   - Any update while background sync is paused
   - Flagged, edited, or executable GitHub skill auto-updates (held in **Home → To review**)
 - **Failed git push:** if pushing to your git remote fails, Home displays a calm **Not synced yet** notice (never asking for a passkey) and retries on a doubling backoff from 30 seconds up to 15 minutes.
-- **Held changes (Not synced):** when background sync holds a change it may not sign on its own (with an older routine-only delegation, an agent's write, a hook or an MCP server change), the indicator reads **Not synced** and both **Home → To review** and **Settings → Updates** show **Send update**. One passkey tap sends everything waiting. Pausing and resuming sync once replaces a routine-only delegation with a full one, so these changes then sync on their own.
+- **Held changes (Not synced):** when background sync holds a change it may not sign on its own (with an older routine-only delegation, an agent's write, a hook or an MCP server change), the indicator reads **Not synced** and both **Home → To review** and **Settings → Updates** show **Send update**. One passkey tap sends everything waiting. Signing in again—or clicking **Upgrade sync** in **Settings → Background sync**—replaces an older routine-only delegation with full background sync, so these changes then sync on their own.
 
 ### Pausing and resuming sync
 

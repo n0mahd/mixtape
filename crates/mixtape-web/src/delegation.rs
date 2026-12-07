@@ -225,11 +225,12 @@ impl DelegationStore {
             .map(|a| a.scope)
     }
 
-    /// Whether signing in should also turn background sync on: no live delegation, and
-    /// the owner hasn't paused it.
+    /// Whether signing in should also turn background sync on (or upgrade an older
+    /// routine-only delegation to full scope): the owner hasn't paused sync, and there
+    /// isn't a live full-scope delegation yet.
     #[must_use]
     pub fn wants_activation(&self, now: u64) -> bool {
-        !self.is_active(now) && !self.is_paused()
+        !self.is_paused() && self.scope(now) != Some(DelegationScope::Full)
     }
 
     /// Current status at Unix time `now`. Automatically clears and removes an expired
@@ -721,6 +722,9 @@ pub(crate) struct SyncView {
     /// agent's commit under a routine-only delegation, a hook, an MCP server). Home and
     /// Settings then offer Send. (New mixtaped builds are told apart, on Home's To review.)
     pub needs_tap: Option<String>,
+    /// Live delegation is the older routine-only kind (from before decision 0108):
+    /// Settings offers a one-tap upgrade to full background sync without pausing first.
+    pub routine_only: bool,
 }
 
 /// The words for a round that couldn't send, as Home and Settings show them.
@@ -766,10 +770,13 @@ impl SyncView {
                 "Some changes need your passkey before they reach your machines.".to_owned()
             })
         };
+        let routine_only =
+            state.on() && w.delegation.scope(now) == Some(DelegationScope::RoutineOnly);
         Some(Self {
             state,
             problem,
             needs_tap,
+            routine_only,
         })
     }
 
@@ -1041,6 +1048,7 @@ mod tests {
             state,
             problem: None,
             needs_tap: needs_tap.map(str::to_owned),
+            routine_only: false,
         };
         assert!(!view(SyncState::Synced, None).offers_send());
         assert!(!view(SyncState::Held, None).offers_send());
@@ -1932,6 +1940,12 @@ mod tests {
         let (_, settings) = call(&hub.app, hub.get("/settings")).await;
         assert!(settings.contains("data-send-update"), "{settings}");
         assert!(settings.contains("data-sync-needs-tap"), "{settings}");
+        assert!(settings.contains("data-delegation-unlock"), "{settings}");
+        assert!(
+            hub.writer()
+                .delegation
+                .wants_activation(crate::clients::now())
+        );
         assert!(!settings.contains("requires a passkey tap"), "{settings}");
 
         // After an owner tap, an outside commit can't ride along either.

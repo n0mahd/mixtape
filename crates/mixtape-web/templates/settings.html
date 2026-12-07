@@ -36,6 +36,14 @@
       <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
     </div>
     {% endif %}
+    {% if sy.routine_only %}
+    <div class="setting-row" data-delegation>
+      <span class="led locked" aria-hidden="true"></span>
+      <span class="row-main"><span class="row-name">Older routine-only sync</span><span class="row-desc">Agent writes, hooks and MCP changes wait for Send update. One passkey tap upgrades to full background sync.</span></span>
+      <button class="button-ink" type="button" data-delegation-unlock>Upgrade sync</button>
+      <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
+    </div>
+    {% endif %}
     {% if let Some(p) = sy.problem %}<p class="marginalia warn-note" role="status" data-sync-problem>{{ p }}</p>{% endif %}
     {% if let Some(t) = sy.needs_tap %}<p class="marginalia warn-note" role="status" data-sync-needs-tap>{{ t }} <a class="link-cap" href="#updates">Send update</a></p>{% endif %}
     <form method="post" action="/skills/updates/auto" class="setting-row" data-send-on-save id="auto-update-all" data-optimistic>
@@ -83,18 +91,21 @@
     {% if !offers_send %}{% if let Some(b) = builds_waiting %}<p class="marginalia" data-builds-waiting>{{ b }}</p>{% endif %}{% endif %}
     <p class="marginalia warn-note" data-error hidden role="alert"></p>
     {% if !updates.is_empty() %}
-    <ul class="rows">
+    <ul class="rows" data-capped="10">
       {% for u in updates %}
-      <li><div class="row static"><span class="row-main"><span class="row-name plain">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}</span></span></div></li>
+      <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static"><span class="row-main"><span class="row-name plain">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}</span></span></div></li>
       {% endfor %}
     </ul>
+    {% if updates.len() > 10 %}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ updates.len() - 10 }} remaining)</button></div>
+    {% endif %}
     {% endif %}
   </section>
   <section class="section" id="passkeys" data-passkey data-confirm="enrol" data-next="/settings">
     <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}III{% else %}II{% endif %}</span><h2>Passkeys</h2><span class="count">{{ keys.len() }}</span></div>
-    <ul class="rows">
+    <ul class="rows" data-capped="10">
       {% for k in keys %}
-      <li><div class="row static">
+      <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static">
         <span class="row-main"><span class="row-name wrap">{{ k.name }}</span><span class="row-desc mono wrap">added {{ k.added }}{% if !k.added_by.is_empty() %} {{ k.added_by }}{% endif %} · last used {{ k.last_used }}</span></span>
         {% if keys.len() > 1 %}
         <form method="post" action="/settings/keys/{{ k.id }}/remove" data-confirm="remove_key:{{ k.id }}"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value=""><button class="icon-button" type="submit" title="Remove {{ k.name }}" aria-label="Remove {{ k.name }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button></form>
@@ -102,6 +113,9 @@
       </div></li>
       {% endfor %}
     </ul>
+    {% if keys.len() > 10 %}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ keys.len() - 10 }} remaining)</button></div>
+    {% endif %}
     {% if keys.len() < 2 %}<p class="marginalia">Add a second passkey, such as your phone or a security key, so losing one doesn't lock you out.</p>{% endif %}
     <div class="setting-row">
       <label class="field grow"><span class="sr">Name the new passkey</span><input class="search" name="name" placeholder="Name the new passkey" maxlength="60"></label>
@@ -131,14 +145,17 @@
     <p class="marginalia warn-note" role="alert">{{ token_error }}</p>
     {% endif %}
     {% if !tokens.is_empty() %}
-    <ul class="rows">
+    <ul class="rows" data-capped="10">
       {% for t in tokens %}
-      <li><div class="row static">
+      <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static">
         <span class="row-main"><span class="row-name wrap">{{ t.name }}</span><span class="row-desc mono wrap">created {{ t.created }} · last used {{ t.last_used }}</span></span>
         <form method="post" action="/settings/tokens/{{ t.id }}/remove"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button class="icon-button" type="submit" title="Revoke {{ t.name }}" aria-label="Revoke {{ t.name }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button></form>
       </div></li>
       {% endfor %}
     </ul>
+    {% if tokens.len() > 10 %}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ tokens.len() - 10 }} remaining)</button></div>
+    {% endif %}
     {% endif %}
     <form method="post" action="/settings/tokens" class="setting-row" data-confirm="create_token">
       <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value="">
@@ -177,13 +194,16 @@
       <table class="ledger-table">
         <caption class="sr">Tool calls through the hub's MCP gateway, newest first. Never what was sent or returned.</caption>
         <thead><tr><th scope="col">When</th><th scope="col">Machine</th><th scope="col">Server</th><th scope="col">Tool</th><th scope="col">Result</th></tr></thead>
-        <tbody>
+        <tbody data-capped="10">
           {% for e in gateway_log %}
-          <tr><td class="mono">{{ e.when }}</td><td>{{ e.machine }}</td><td class="mono">{{ e.server }}</td><td class="mono">{{ e.tool }}</td><td>{% if e.allowed %}<span class="ok">Allowed</span>{% else %}<span class="refused"><span class="row-flag-icon" role="img" aria-label="Refused: {{ e.reason }}" title="{{ e.reason }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>Refused</span>{% endif %}</td></tr>
+          <tr{% if loop.index0 >= 10 %} hidden{% endif %}><td class="mono">{{ e.when }}</td><td>{{ e.machine }}</td><td class="mono">{{ e.server }}</td><td class="mono">{{ e.tool }}</td><td>{% if e.allowed %}<span class="ok">Allowed</span>{% else %}<span class="refused"><span class="row-flag-icon" role="img" aria-label="Refused: {{ e.reason }}" title="{{ e.reason }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>Refused</span>{% endif %}</td></tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
+    {% if gateway_log.len() > 10 %}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ gateway_log.len() - 10 }} remaining)</button></div>
+    {% endif %}
     {% endif %}
   </section>
 </div>
