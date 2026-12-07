@@ -145,7 +145,7 @@ pub fn setup_link(output: &str, origin: &str) -> Option<String> {
 /// # Errors
 /// The hub isn't installed or configured, or printed no link for its own address.
 pub fn first_run_link(home: &Path) -> Result<String, String> {
-    let (hub, args): (PathBuf, &[&str]) = if let Some(h) = process::find_tool(home, "mixtape-hub") {
+    let (hub, args): (_, &[&str]) = if let Some(h) = process::find_tool(home, "mixtape-hub") {
         (h, &["setup"])
     } else if let Some(m) = process::find_tool(home, "mxtp") {
         (m, &["hub", "setup"])
