@@ -1286,18 +1286,18 @@ form.row.static { margin: 0; }
     top: env(titlebar-area-height, 3px);
     height: calc(100vh - env(titlebar-area-height, 3px));
   }
-  @media (max-width: 720px) {
-    body { padding-top: 0; }
-    body::before { display: none; }
-    .rail {
-      top: 0; height: auto;
-      padding-left: env(titlebar-area-x, 0px);
-      padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
-      min-height: env(titlebar-area-height, 44px);
-      -webkit-app-region: drag;
-    }
-    .rail a, .rail button, .rail input, .rail .theme-switch { -webkit-app-region: no-drag; }
+}
+@media (display-mode: window-controls-overlay) and (max-width: 720px) {
+  body { padding-top: 0; }
+  body::before { display: none; }
+  .rail {
+    top: 0; height: auto;
+    padding-left: env(titlebar-area-x, 0px);
+    padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
+    min-height: env(titlebar-area-height, 44px);
+    -webkit-app-region: drag;
   }
+  .rail a, .rail button, .rail input, .rail .theme-switch { -webkit-app-region: no-drag; }
 }
 
 /* Appearance in Settings: shown on phones, where the compact top bar has no room for it. */
