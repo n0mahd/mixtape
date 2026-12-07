@@ -19,9 +19,10 @@ hub's strict CSP. The code is `crates/mixtape-client/src/ui/`.
 
 No second front-end stack and no window wrapper. The system browser does the passkey tap
 well (WebKitGTK, which a Tauri window uses on Linux, does it badly), and the tap happens
-on the hub's page anyway. The desktop app (decision "Tauri v2 desktop onboarding and tray
-app") keeps it that way: its tray's "Open Local Mixtape" runs `mixtaped ui`, which opens
-these pages in the system browser, not in its window.
+on the hub's page anyway. The desktop app shows the hub's own pages in its main window
+(decision "The desktop app shows the hub itself and signs in through the browser"), but
+its passkey taps still happen in the system browser: it signs in through a browser
+hand-off, and opens there any page that needs a tap.
 
 ## Who can reach it
 - It listens on `127.0.0.1`, on a port the OS picks, and nowhere else. Browsers can't open

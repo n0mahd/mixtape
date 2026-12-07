@@ -499,6 +499,10 @@ pub(crate) async fn confirm_start(
             .iter()
             .any(|k| req.action == confirm_remove_key(&k.id))
         || crate::mcp_keys::known_action(&s, &req.action)
+        || req
+            .action
+            .strip_prefix("app_signin:")
+            .is_some_and(|id| w.auth.handoffs.waiting(id))
         || s.gateway.as_ref().is_some_and(|gw| {
             gw.tokens
                 .list()
@@ -2663,6 +2667,92 @@ mod tests {
                 .unwrap(),
         );
         assert!(restarted.session(&h).is_none());
+    }
+
+    /// The desktop app signs in through the owner's browser (decision "The desktop app shows the hub itself and signs in through the browser"): the browser
+    /// approves its code with a fresh tap, and only the app's poll secret gets the session.
+    #[tokio::test]
+    async fn the_desktop_app_signs_in_through_an_approving_browser() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(43, Kind::Es256, ORIGIN);
+        let owner = first_passkey(&hub, &mut laptop).await;
+        let app = Browser::default();
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/start",
+            &serde_json::json!({ "next": "/skills" }),
+            &app,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let (poll, code) = (v["poll"].as_str().unwrap(), v["code"].as_str().unwrap());
+        let approve = v["approve"].as_str().unwrap().strip_prefix(ORIGIN).unwrap();
+        let id = approve.rsplit('/').next().unwrap();
+        let poll_body = serde_json::json!({ "poll": poll });
+        let polled = || call_json(&hub, "/auth/app/poll", &poll_body, &app);
+        let (status, cookie, body) = polled().await;
+        assert_eq!((status, cookie), (StatusCode::OK, None), "{body}");
+        assert!(body.contains("waiting"));
+
+        // Signed out, the link leads to sign-in and back.
+        let (status, location, _) = page_as(&hub, approve, &Browser::default()).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(
+            location.starts_with("/signin?next=%2Fauth%2Fapp%2Fapprove%2F")
+                || location.starts_with("/signin?next=/auth/app/approve/"),
+            "{location}"
+        );
+        let (_, _, page) = page_as(&hub, approve, &owner).await;
+        assert!(
+            page.contains(code) && page.contains(&format!("data-confirm=\"app_signin:{id}\"")),
+            "{page}"
+        );
+
+        // Approving takes a fresh tap.
+        let (status, ..) = form_as(&hub, approve, &[("csrf", &owner.csrf)], &owner).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(polled().await.1, None, "still waiting");
+        assert_eq!(
+            confirm(&hub, &owner, &mut laptop, "app_signin:nope").await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let grant = confirm(&hub, &owner, &mut laptop, &format!("app_signin:{id}"))
+            .await
+            .unwrap();
+        let (status, _, page) = form_as(
+            &hub,
+            approve,
+            &[("csrf", &owner.csrf), ("grant", &grant)],
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Approved"), "{page}");
+
+        // The approval link gets nothing; the poll secret gets a session, once.
+        let (status, ..) = call_json(
+            &hub,
+            "/auth/app/poll",
+            &serde_json::json!({ "poll": id }),
+            &app,
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE);
+        let (status, cookie, body) = polled().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("/skills"));
+        let signed_in = with_csrf(&hub, cookie.unwrap()).await;
+        assert!(!signed_in.csrf.is_empty());
+        assert_eq!(polled().await.0, StatusCode::GONE, "used up");
+        let (status, ..) = call_json(
+            &hub,
+            "/auth/app/start",
+            &serde_json::json!({}),
+            &Browser::default(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

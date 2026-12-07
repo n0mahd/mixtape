@@ -16,6 +16,16 @@
     for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
     return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
+  // The desktop app's webview can't use passkeys (decision "The desktop app shows the hub itself and signs in through the browser"): it signs in through the
+  // owner's browser, and opens there any page that needs a tap. Its links that open a new
+  // window go to the system browser.
+  var inApp = /\bMixtapeDesktop\//.test(navigator.userAgent);
+  function canTap() { return !!window.PublicKeyCredential && !inApp; }
+  function noTap() {
+    if (!inApp) return "This browser can't use passkeys.";
+    window.open(location.href, "_blank");
+    return "Passkeys work in your browser, so this page just opened there. Finish it there.";
+  }
   function csrf() {
     var m = document.querySelector('meta[name="mixtape-csrf"]');
     return m ? m.content : "";
@@ -102,7 +112,41 @@
     return post("/auth/signin/finish", { flow: start.flow, credential: credential });
   }
 
+  // The app's sign-in: the owner approves its code with a passkey in their browser, and
+  // the app's page waits for the hub to say so.
+  async function handOff(box) {
+    var start = await post("/auth/app/start", { next: box.dataset.next || "/" });
+    var line = box.querySelector("[data-handoff]");
+    if (!line) {
+      line = document.createElement("p");
+      line.className = "signin-lede";
+      line.setAttribute("role", "status");
+      line.setAttribute("data-handoff", "");
+      box.insertBefore(line, box.querySelector("[data-error]"));
+    }
+    line.textContent = "Approve in your browser. It should show ";
+    var code = document.createElement("b");
+    code.className = "mono";
+    code.textContent = start.code;
+    var again = document.createElement("a");
+    again.href = start.approve;
+    again.target = "_blank";
+    again.rel = "noopener";
+    again.className = "link-cap";
+    again.textContent = "Open it again";
+    line.append(code, ". ", again);
+    window.open(start.approve, "_blank");
+    var until = Date.now() + 5 * 60 * 1000;
+    while (Date.now() < until) {
+      await new Promise(function (r) { setTimeout(r, 1500); });
+      var polled = await post("/auth/app/poll", { poll: start.poll });
+      if (polled.next) return location.assign(polled.next);
+    }
+    throw new Error("That sign-in expired. Try again.");
+  }
+
   async function signIn(box) {
+    if (inApp) return handOff(box);
     var done = await signInTo(box.dataset.next || "/");
     location.assign(done.next);
   }
@@ -189,7 +233,7 @@
       error.textContent = message;
       error.hidden = false;
     };
-    if (!window.PublicKeyCredential || !window.fetch) return fail("This browser can't use passkeys.");
+    if (!canTap() || !window.fetch) return fail(noTap());
     if (error) error.hidden = true;
     button.disabled = true;
     // The page then shows sync on, and anything waiting already on its way.
@@ -235,7 +279,7 @@
   // submit, which shows the error page.
   document.addEventListener("submit", function (event) {
     var form = event.target;
-    if (!form.matches("form[data-send-on-save]") || form.dataset.plain || !window.PublicKeyCredential || !window.fetch) return;
+    if (!form.matches("form[data-send-on-save]") || form.dataset.plain || !canTap() || !window.fetch) return;
     // A button that only shows something (the hook editor's Preview) posts the plain way.
     if (event.submitter && event.submitter.hasAttribute("data-no-send")) return;
     event.preventDefault();
@@ -287,8 +331,8 @@
     if (!form.matches("form[data-confirm]") || form.dataset.confirmed) return;
     event.preventDefault();
     var button = form.querySelector('[type="submit"]');
-    if (!window.PublicKeyCredential || !window.fetch) {
-      refused(form, button, "This browser can't use passkeys.");
+    if (!canTap() || !window.fetch) {
+      refused(form, button, noTap());
       return;
     }
     if (button) button.disabled = true;
@@ -301,20 +345,33 @@
     });
   });
 
+  // In the app, the sign-in button says where the tap happens.
+  function nameSignIn() {
+    if (!inApp) return;
+    document.querySelectorAll('[data-passkey] [data-action="signin"]').forEach(function (b) {
+      var icon = b.querySelector("svg");
+      b.textContent = "";
+      if (icon) b.append(icon, " ");
+      b.append("Sign in through your browser");
+    });
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", nameSignIn);
+  else nameSignIn();
+
   document.addEventListener("click", function (event) {
     var button = event.target.closest("[data-passkey] [data-action]");
     if (!button) return;
     event.preventDefault();
     var box = button.closest("[data-passkey]");
     var error = box.querySelector("[data-error]");
-    if (!window.PublicKeyCredential) {
-      error.textContent = "This browser can't use passkeys.";
+    var action = button.dataset.action;
+    if (!(action === "signin" && inApp) && !canTap()) {
+      error.textContent = noTap();
       error.hidden = false;
       return;
     }
     error.hidden = true;
     button.disabled = true;
-    var action = button.dataset.action;
     var run = action === "enrol" ? enrol : action === "send" ? sendButton : signIn;
     run(box).catch(function (e) {
       error.textContent = e && e.name === "NotAllowedError" ? "The passkey prompt was closed. Try again." : (e.message || String(e));

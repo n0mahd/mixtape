@@ -6,6 +6,7 @@
 //! ([`mixtape_tailscale::Serve`]). Changes also need a passkey session ([`edit`]).
 
 mod admin_api;
+mod app_signin;
 mod artifacts;
 mod artifacts_api;
 mod assets;
@@ -795,6 +796,12 @@ pub fn router(state: AppState, access: Access) -> Router {
         .route("/auth/signout", post(edit::signout))
         .route("/auth/confirm/start", post(edit::confirm_start))
         .route("/auth/confirm/finish", post(edit::confirm_finish))
+        .route("/auth/app/start", post(app_signin::start))
+        .route("/auth/app/poll", post(app_signin::poll))
+        .route(
+            "/auth/app/approve/{id}",
+            get(app_signin::approve_page).post(app_signin::approve),
+        )
         .route(
             "/settings/signout-everywhere",
             post(edit::signout_everywhere),

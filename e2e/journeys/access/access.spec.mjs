@@ -303,3 +303,39 @@ test("Sign out everywhere ends every session, this one too", async ({ owner, wor
   await owner.waitForURL((u) => !u.pathname.startsWith("/signin"));
   await expect(owner.locator('meta[name="mixtape-csrf"]')).toHaveCount(1);
 });
+
+test("the desktop app signs in with a code the browser approves with a tap", async ({ owner, world, browser }, testInfo) => {
+  // The desktop app's webview can't use passkeys; the hub knows it by its user agent.
+  const desktop = await browser.newContext({
+    ...testInfo.project.use,
+    baseURL: world.url,
+    userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1",
+  });
+  const app = await desktop.newPage();
+  await app.goto("/signin?next=%2Fskills");
+  // In the app this opens the system browser; here it is a popup, closed unused.
+  const opened = app.waitForEvent("popup");
+  await app.getByRole("button", { name: "Sign in through your browser" }).click();
+  await (await opened).close();
+  const line = app.locator("[data-handoff]");
+  await expect(line).toContainText("Approve in your browser");
+  const code = (await line.locator("b").textContent()).trim();
+  expect(code).toMatch(/^\d{3} \d{3}$/);
+  const approve = await line.getByRole("link", { name: "Open it again" }).getAttribute("href");
+  await shot(app, "desktop app waits for approval");
+
+  // The owner's browser, signed in, checks the code and approves with a fresh tap.
+  await owner.goto(approve);
+  await expect(owner.locator(".app-code")).toHaveText(code);
+  await shot(owner, "browser approves the desktop app");
+  await owner.getByRole("button", { name: "Approve with a passkey" }).click();
+  await expect(owner.locator(".signin-lede")).toContainText("Approved");
+
+  await app.waitForURL(/\/skills$/);
+  await expect(app.locator('meta[name="mixtape-csrf"]')).toHaveCount(1);
+
+  // Used once: the link now says so.
+  await owner.goto(approve);
+  await expect(owner.locator(".signin-lede")).toContainText("expired or was already used");
+  await desktop.close();
+});

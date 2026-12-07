@@ -12,7 +12,7 @@ when this page and the code disagree about which crates exist or which paths it 
 | What Mixtape protects and where that stops (keys, passkeys, agents, the hub machine) | `documents/security.md` (user-facing), then the decision records it names |
 | A page or form in the hub | `crates/mixtape-web/src/lib.rs` (routes), then the handler's module and `crates/mixtape-web/templates/` |
 | Saving an edit as a commit | `crates/mixtape-web/src/edit.rs` (locates the file, then the one pipeline), `crates/mixtape-fs/src/change.rs`, `crates/mixtape-git/src/lib.rs` |
-| Sign-in, sessions, passkeys | `crates/mixtape-web/src/auth.rs`, `crates/mixtape-signer/src/lib.rs`; who a request is from: `crates/mixtape-tailscale/src/lib.rs` |
+| Sign-in, sessions, passkeys | `crates/mixtape-web/src/auth.rs`, `crates/mixtape-signer/src/lib.rs`, the desktop app's browser hand-off in `crates/mixtape-web/src/app_signin.rs`; who a request is from: `crates/mixtape-tailscale/src/lib.rs` |
 | Sending an update | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/distribute/worker.rs` (background sync's rounds: check and sign under the lock, push, store; the watcher for outside commits), `crates/mixtape-web/src/delegation.rs` (background sync's full-scope delegation, pause and resume, the sync key's state), `crates/mixtape-web/src/release.rs`, `crates/mixtape-core/src/release.rs`, `crates/mixtape-fs/src/review.rs` (what an update changes, for the check before sending, routine delegation scope, and Local Mixtape), `crates/mixtape-fs/src/review/turn_on.rs` (when background sync may turn a skill on) |
 | Pairing and installing on a machine | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/qr.rs` (inline SVG pairing QR code for iPhone), `crates/mixtape-web/src/clients.rs` (who a paired machine is), `crates/mixtape-web/src/install.rs`, `crates/mixtape-client/src/ssh.rs` (`mixtaped machines add`) |
 | What mixtaped does on a machine | `crates/mixtape-client/src/pass.rs` (one run), `crates/mixtape-client/src/self_update.rs` (swapping in the mixtaped build the owner signed, with rollback), `crates/mixtape-client/src/scope.rs` (what a delegation's scope lets an update change), `crates/mixtape-client/src/clock.rs` (whether the clock can judge a delegation's expiry), `crates/mixtape-client/src/plan.rs`, `crates/mixtape-client/src/apply.rs`, `crates/mixtape-client/src/warm.rs` (what a long-lived mixtaped remembers between passes, in memory only), `crates/mixtape-client/src/daemon.rs` (`mixtaped daemon`: one pass at a time, every minute and when poked), `deploy/mixtaped-daemon.service` (opt-in) |
@@ -52,7 +52,7 @@ when this page and the code disagree about which crates exist or which paths it 
 | The hub from the terminal (`mixtaped skills …`, CLI tokens) | `crates/mixtape-web/src/admin_api.rs` (`/api/admin/*`: each route calls the same operation as its page), `crates/mixtape-web/src/change.rs` (`Actor`: who a change is from), `crates/mixtape-web/src/tokens.rs` (`CliAuth`), `crates/mixtape-client/src/cli/mod.rs` (the commands), `crates/mixtape-client/src/cli/io.rs` (hub, files, no-echo prompt) |
 | The built-in `mixtape` skill on machines | `crates/mixtape-client/assets/mixtape-skill/SKILL.md`, `crates/mixtape-client/src/builtin.rs` (written read-only, added to the plan unless the owner has one) |
 | Local Mixtape (`mixtaped ui`) | `documents/local-mixtape.md`, `crates/mixtape-client/src/ui/mod.rs` (server), `crates/mixtape-client/src/ui/gate.rs` (who may reach it), `crates/mixtape-client/templates/ui/` |
-| The desktop app (tray, first-run pairing, machine dashboard) | "Mixtape desktop" below, `desktop/src/app.rs` (commands, tray, close to tray), `desktop/src/status.rs` (what it reads, never the token), `desktop/src/pairing.rs` (the pasted install command), `desktop/tauri.conf.json` (CSP), `desktop/capabilities/default.json`, `desktop/ui/` |
+| The desktop app (the hub in its window, tray, first-run pairing, machine dashboard) | "Mixtape desktop" below, `desktop/src/hub_window.rs` (the hub's own pages, kept on its origin), `desktop/src/app.rs` (commands, tray, close to tray), `desktop/src/status.rs` (what it reads, never the token), `desktop/src/pairing.rs` (the pasted install command), `desktop/tauri.conf.json` (CSP), `desktop/capabilities/default.json`, `desktop/ui/` |
 | Cookie sync (decision 0110) | `crates/mixtape-core/src/cookies.rs` (pure rules: browsers, metadata, the policy and hard blocks; never a value), `crates/mixtape-keystore/src/vault.rs` (encrypted per-domain entries), `crates/mixtape-web/src/cookies/` (hub: `store.rs` operations with no axum types, `seal.rs` and `wire.rs`, the only files that read a value, `api.rs` for machines, `admin.rs` for the CLI, `pages.rs` for `/cookies` and the Settings switch), `crates/mixtape-client/src/cookies/` (mixtaped: `sqlite.rs` read-only SQLite + WAL, `chromium.rs`, `firefox.rs`, `keyring.rs`, `ws.rs` + `cdp.rs` + `owner.rs` for UID-checked DevTools on `127.0.0.1`, `sink_state.rs`, `cli.rs`) |
 | Artifacts (decision 0111) | `crates/mixtape-core/src/artifacts/` (pure: names, manifests, `config.rs`, `route.rs`, `dns.rs`, `policy.rs`, and `port.rs`, the `ArtifactStore` port), `crates/mixtape-fs/src/artifacts/` (`store.rs` on disk, `zip.rs` behind the `zip` feature), `crates/mixtape-web/src/artifacts/` (`pages.rs`, `serve.rs`, `gate.rs` headers and fetch-metadata gate, `public.rs` listener, `share.rs`, `domains.rs`, `settings.rs`), `crates/mixtape-web/src/artifacts_api.rs` (machines and the CLI), `crates/mixtape-web/src/core_mcp/artifacts.rs` (MCP tools), `crates/mixtape-client/src/cli/artifacts.rs` (`mixtaped artifacts`), `crates/mixtape-client/src/builtin_artifacts.rs` (built-in skill and nudge hook), `crates/mixtape-client/src/artifacts/` and `crates/mixtape-fs/src/artifact_mirror.rs` (the read-only mirror) |
 | Public documentation site (`docs.mixtapeai.dev`, human HTML + agent `llms.txt` / `.md`) | `docs/content/` (source Markdown), `docs/build.mjs` (zero-dependency builder and `--check` drift verifier), `docs/verify.mjs` (Playwright phone/tablet/desktop layout & visual verification), `docs/assets/` (`docs.css`, `docs.js`), `docs/wrangler.jsonc` (`mixtape-docs` Worker), `docs/public/` |
@@ -66,9 +66,10 @@ when this page and the code disagree about which crates exist or which paths it 
   verifies them, computes a plan, writes each harness's files, reports status.
 - **Local Mixtape**: `mixtaped ui`, a page mixtaped serves for its own login on `127.0.0.1`
   and opens in the system browser. See "Local Mixtape" below and `documents/local-mixtape.md`.
-- **Mixtape desktop**: an optional tray app (Tauri v2, in `desktop/`, outside the Rust
-  workspace) that pairs a machine on first run and shows how it syncs, by running the real
-  mixtaped. See "Mixtape desktop" below.
+- **Mixtape desktop**: an optional app (Tauri v2, in `desktop/`, outside the Rust
+  workspace) whose main window is the paired hub itself, with a tray and a "This machine"
+  window that pairs a machine and shows how it syncs, by running the real mixtaped. See
+  "Mixtape desktop" below.
 
 Clients store the hub's address at pairing time. No hostname appears in the code.
 
@@ -443,8 +444,15 @@ Built (Linux; macOS compiles from the same code but is not yet packaged):
   reads from `client.toml`, `state.json` and `last-update.json` (`desktop/src/status.rs`);
   the `Status` the window gets carries local cookie consent flags (`Status.cookies`) and has
   no field that could hold the token.
+- The main window, once paired, is the hub itself (`desktop/src/hub_window.rs`, decision
+  "The desktop app shows the hub itself and signs in through the browser"): the hub's
+  address from `client.toml`, no Tauri capability for the page, navigation kept on the
+  hub's origin, and other links and new windows sent to the system browser. Its user agent
+  carries `MixtapeDesktop/`, so the hub's `passkey.js` signs it in through the browser
+  hand-off (`crates/mixtape-web/src/app_signin.rs`) and opens pages that need a tap there.
 - The tray: a status line ("Synced · Update 14", "Not paired", "Attention · …"), Open
-  Mixtape in browser, Open companion, Sync now, Quit. It rereads the files every 15 seconds;
+  Mixtape (the hub window, or pairing when not paired), This machine, Open Mixtape in
+  browser, Sync now, Quit. It rereads the files every 15 seconds;
   the window asks for the full status every 15 seconds only while it is visible. Closing the
   window hides it to the tray.
 - First run (no `client.toml`): pair with an existing hub from the pasted install command
@@ -453,9 +461,8 @@ Built (Linux; macOS compiles from the same code but is not yet packaged):
   checks Tailscale, `mixtape-hub` and its service, shows the README's install line, and
   opens the one-time passkey link from `mixtape-hub setup` straight in the system browser
   (`desktop/src/setup.rs`); the window never sees the link.
-- The hub (including checked relative hub paths via `open_hub_path`, such as `/cookies`)
-  and every passkey open in the system browser, never in the window (WebKitGTK handles
-  passkeys badly). The desktop companion no longer launches Local Mixtape (`mixtaped ui`),
+- Every passkey tap happens in the system browser (WebKitGTK has no WebAuthn), and the
+  "This machine" window's hub links (`open_hub_path`, such as `/cookies`) open there too. The desktop companion no longer launches Local Mixtape (`mixtaped ui`),
   keeping the hub as the single web UI. The window's CSP allows only its own files and
   Tauri's IPC; its capability (`desktop/capabilities/default.json`) grants only the app's
   own commands and listening for events: no shell, file system or opener permission. The

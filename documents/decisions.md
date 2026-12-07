@@ -3664,3 +3664,40 @@ machine fault at all: a global skill whose only project has its own skill of tha
   `crates/mixtape-web/tests/core_mcp.rs`; the tool list in
   `initialize_ping_notifications_and_tools_list_follow_mcp_spec`; `node docs/build.mjs
   --check` for the reference page.
+
+## 00XX · 2026-12-06 · The desktop app shows the hub itself and signs in through the browser
+- **Context.** The desktop app (decisions 0099, 0116) was a small status window, and every
+  real task meant leaving it for the browser. The owner wants the app to do everything the
+  hub does. The obstacle is passkeys: WebKitGTK, the Linux webview a Tauri window uses, has
+  no WebAuthn, so the hub's sign-in and its passkey taps can't run inside the app.
+- **Decision.**
+  - Once the machine is paired, the app's main window is the hub, loaded from its own
+    address (`desktop/src/hub_window.rs`), as the iOS app's `HubWebView` already does.
+    The page gets no Tauri commands: only the local "This machine" window (pairing,
+    status, cookie consent) has a capability. The window stays on the hub's origin. A link
+    anywhere else, or one that opens a new window, goes to the system browser after the
+    same address checks as before (`browser.rs`). The tray gains "This machine".
+  - The app's sign-in hands off to the browser (`crates/mixtape-web/src/app_signin.rs`).
+    `POST /auth/app/start` returns a poll secret, a six-digit code and an approval link. The
+    app shows the code and opens the link in the system browser. There the signed-in owner
+    checks the code and approves with a fresh passkey tap, the confirm tap the hub already
+    asks for before anything that changes who can act. `POST /auth/app/poll` then answers
+    the app with its own session cookie. Hand-offs live in memory, last five minutes, are
+    used once, and at most 16 wait at once.
+  - The hub knows the app by `MixtapeDesktop/` in its user agent. There, `passkey.js` uses
+    the hand-off for sign-in. For any other tap (Send update, confirm, a new passkey,
+    resuming sync) it opens the same page in the browser. With background sync on, page
+    saves need no tap, so most work stays in the app.
+- **Consequences.**
+  - The approval link alone gets nothing. Only the poll secret, which never leaves the
+    app's page, receives the session. A phished approval still needs the owner's tap on a
+    page that shows the code and says to approve only a code their app shows. As with any
+    device-code flow, an owner who taps anyway signs in whoever started it. That person
+    must already be on the tailnet as an allowed login to reach the hub at all.
+  - The app's session is an ordinary one: 12 hours, tied to the approving passkey, and
+    ended by removing that passkey or by Sign out everywhere.
+  - This replaces 0099's "the window wraps none of the hub's pages". Passkeys still run
+    only in the system browser.
+- Tests: `the_desktop_app_signs_in_through_an_approving_browser` in
+  `crates/mixtape-web/src/edit.rs`, the hand-off store's tests in `app_signin.rs`, and
+  `desktop/src/hub_window.rs` (only the hub's own origin stays in the window).

@@ -231,7 +231,9 @@ Roadmap after that, in order:
 
 - **Desktop app: first slice built** (decision "Tauri v2 desktop onboarding and tray
   app"). A tray icon and one window in `desktop/` pair a machine on first run and show how
-  it syncs, by running mixtaped; Local Mixtape and the hub stay in the system browser.
+  it syncs, by running mixtaped. Its main window now shows the hub itself and signs in
+  through a browser hand-off (decision "The desktop app shows the hub itself and signs in
+  through the browser"); passkey taps stay in the system browser.
   Next: CI and release builds, a macOS bundle, start at login, and a `mixtaped status
   --json` so the desktop stops reading mixtaped's files itself.
 

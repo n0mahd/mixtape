@@ -21,14 +21,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "Mixtape",
+        "title": "Mixtape \u00b7 This machine",
         "width": 480,
         "height": 680,
         "minWidth": 420,
         "minHeight": 560,
         "resizable": true,
         "center": true,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {
@@ -48,6 +48,9 @@
   },
   "bundle": {
     "active": false,
-    "icon": ["icons/32x32.png", "../crates/mixtape-web/static/icon-512.png"]
+    "icon": [
+      "icons/32x32.png",
+      "../crates/mixtape-web/static/icon-512.png"
+    ]
   }
 }

@@ -11,7 +11,7 @@ Mixtape distributes instructions, skills, hooks, and MCP servers that shape what
 ## Two locks on the hub
 
 1. **Private Tailscale network (`allowed_logins` + `serve_uid`).** The hub never listens on a public network port. It binds a private Unix socket fronted by `tailscale serve` over Tailscale HTTPS. Only Tailscale logins listed in `allowed_logins` can read the hub; other logins and tagged devices receive `403`. The hub trusts the `Tailscale-User-Login` header **only** on connections whose kernel socket peer UID (`SO_PEERCRED`) matches `serve_uid` (`0` / root by default).
-2. **WebAuthn passkeys.** Every browser write requires an authenticated passkey session and a masked per-response CSRF token. Security-sensitive actions — adding or removing a passkey, creating a CLI token, setting or removing MCP secrets, revoking a machine's gateway token, or exporting keystore keys — require a **fresh passkey tap**.
+2. **WebAuthn passkeys.** Every browser write requires an authenticated passkey session and a masked per-response CSRF token. Security-sensitive actions — adding or removing a passkey, creating a CLI token, setting or removing MCP secrets, revoking a machine's gateway token, exporting keystore keys, or approving a desktop app sign-in — require a **fresh passkey tap**. The desktop app can't use passkeys itself: it signs in by showing a code that you approve with a passkey in your browser, and only the app that asked receives the session.
 
 ## Passkeys, background sync, and verified updates
 

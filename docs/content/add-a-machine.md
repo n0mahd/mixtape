@@ -101,7 +101,15 @@ It shuts down automatically after an hour of inactivity. Pass `--print` to print
 
 ## Desktop tray app
 
-The optional Tauri v2 desktop app (`desktop/`) provides a menu-bar / system-tray status indicator (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**), a first-run pairing window, and one-click local **Browser sign-ins** (cookie source/sink) opt-in toggles. It runs the real `mixtaped` binary for every action and opens the hub in your system browser so passkeys work cleanly.
+The optional Tauri v2 desktop app (`desktop/`) shows your hub in its main window once the machine is paired: the same pages as in a browser. Its tray icon shows this machine's state (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). **This machine** in the tray opens a small window for pairing, sync status and the local **Browser sign-ins** (cookie source/sink) toggles. It runs the real `mixtaped` binary for every action on this machine.
+
+Passkeys work in your system browser, not inside the app. To sign the app in:
+
+1. Choose **Sign in through your browser** in the app. It shows a six-digit code and opens your browser.
+2. In the browser, sign in to the hub if asked. Check that the code matches the app.
+3. Choose **Approve with a passkey** and tap your passkey. The app signs in a few seconds later.
+
+Only approve a code your own app is showing. Any other step that needs a passkey tap (**Send update**, adding a passkey, resuming sync) opens that page in your browser. With background sync on, ordinary saves need no tap, so most work stays in the app. Links to other sites open in your browser.
 
 ## Checking machine status
 

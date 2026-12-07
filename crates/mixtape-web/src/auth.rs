@@ -140,6 +140,8 @@ pub struct Auth {
     sessions: Mutex<HashMap<String, Session>>,
     flows: Mutex<HashMap<String, PendingFlow>>,
     grants: Mutex<HashMap<String, Grant>>,
+    /// Desktop app sign-ins waiting for the owner's browser (decision "The desktop app shows the hub itself and signs in through the browser").
+    pub handoffs: crate::app_signin::Handoffs,
     path: Option<PathBuf>,
 }
 
@@ -163,6 +165,7 @@ impl Auth {
             sessions: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
+            handoffs: crate::app_signin::Handoffs::default(),
             path: None,
         }
     }
@@ -182,6 +185,7 @@ impl Auth {
             sessions: Mutex::new(sessions),
             flows: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
+            handoffs: crate::app_signin::Handoffs::default(),
             path: Some(path),
         }
     }

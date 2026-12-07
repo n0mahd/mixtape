@@ -12,12 +12,12 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
 
-use crate::browser;
 use crate::pairing::{self, PairInput};
 use crate::process::{self, RunOutput};
 use crate::setup::{self, HubSetup};
 use crate::status::{self, Files, Snapshot, Status};
 use crate::{agents, services};
+use crate::{browser, hub_window};
 
 /// How long each mixtaped command may take.
 const PAIR_LIMIT: Duration = Duration::from_secs(60);
@@ -147,6 +147,9 @@ async fn pair_machine(
     .await;
     shared.syncing.store(false, Ordering::SeqCst);
     changed(&app);
+    if result.as_ref().is_ok_and(|r| r.pair.ok) {
+        show_hub(&app);
+    }
     result
 }
 
@@ -175,14 +178,14 @@ async fn cli_status(shared: State<'_, Handles>) -> Result<RunOutput, String> {
     blocking(move || s.run_mixtaped(&["status"], STATUS_LIMIT)).await
 }
 
+/// Shows the hub in its own window of this app.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
-fn open_hub(shared: State<'_, Handles>) -> Result<(), String> {
-    let url = shared
-        .snapshot()
-        .hub_url()
-        .ok_or("This machine isn't paired with a hub yet.")?;
-    browser::open(&url)
+async fn open_hub(app: AppHandle) -> Result<(), String> {
+    if show_hub(&app) {
+        Ok(())
+    } else {
+        Err("This machine isn't paired with a hub yet.".to_owned())
+    }
 }
 
 #[tauri::command]
@@ -267,6 +270,25 @@ fn changed(app: &AppHandle) {
     let _ = app.emit(STATUS_CHANGED, ());
 }
 
+/// Shows the hub window; false when there's no hub to show.
+fn show_hub(app: &AppHandle) -> bool {
+    let Some(url) = app.state::<Handles>().snapshot().hub_url() else {
+        return false;
+    };
+    if let Err(e) = hub_window::show(app, &url) {
+        eprintln!("mixtape: couldn't open the hub window: {e}");
+        return false;
+    }
+    true
+}
+
+/// The hub once paired, else the window that pairs this machine.
+fn show_mixtape(app: &AppHandle) {
+    if !show_hub(app) {
+        show_window(app);
+    }
+}
+
 fn show_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -311,7 +333,8 @@ fn refresh_tray(app: &AppHandle) {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Mixtape", false, None::<&str>)?;
     let hub = MenuItem::with_id(app, "hub", "Open Mixtape in browser", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open companion", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open Mixtape", true, None::<&str>)?;
+    let machine = MenuItem::with_id(app, "machine", "This machine", true, None::<&str>)?;
     let sync = MenuItem::with_id(app, "sync", "Sync now", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Mixtape", true, None::<&str>)?;
     let menu = Menu::with_items(
@@ -319,8 +342,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         &[
             &status,
             &PredefinedMenuItem::separator(app)?,
-            &hub,
             &open,
+            &machine,
+            &hub,
             &sync,
             &PredefinedMenuItem::separator(app)?,
             &quit,
@@ -333,7 +357,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("Mixtape")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => show_window(app),
+            "open" => show_mixtape(app),
+            "machine" => show_window(app),
             "hub" => {
                 let url = app.state::<Handles>().snapshot().hub_url();
                 if let Some(url) = url {
@@ -391,6 +416,7 @@ pub fn run() {
         ])
         .setup(|app| {
             build_tray(app.handle())?;
+            show_mixtape(app.handle());
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 loop {
