@@ -787,6 +787,7 @@ pub fn router(state: AppState, access: Access) -> Router {
         .merge(hook_routes())
         .route("/machines", get(machines))
         .route("/machines/list", get(machines_list))
+        .route("/_desktop/this-machine", get(desktop_this_machine))
         .route("/signin", get(edit::signin_page))
         .route("/setup/{token}", get(edit::setup_link))
         .route("/auth/enrol/start", post(edit::enrol_start))
@@ -1665,6 +1666,22 @@ async fn machines_data(
     };
     page.totals = format!("{count} · {reporting} reporting");
     Ok((page, machines))
+}
+
+#[derive(Template)]
+#[template(path = "desktop_this_machine.html")]
+struct DesktopThisMachinePage {
+    page: Page,
+}
+
+/// Fallback page if `/_desktop/this-machine` is opened outside `MixtapeDesktop/2+`.
+async fn desktop_this_machine(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let frame = s.frame().await?;
+    let page = s.page_frame(&headers, "/machines", "This machine", &frame);
+    Ok(Html(DesktopThisMachinePage { page }.render()?).into_response())
 }
 
 /// The Machines page; `view` carries any one-time pairing command or machine awaiting

@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section" aria-labelledby="this-machine-fallback">
+  <div class="section-head"><h2 id="this-machine-fallback">Open This machine</h2></div>
+  <div class="setting-row">
+    <span class="row-main">
+      <span class="row-name plain">Local consent lives on each machine</span>
+      <span class="row-desc">Click the <strong>Mixtape</strong> icon in your system tray and choose <strong>This machine</strong> (or update Mixtape desktop to open it straight from this button). You can also approve this machine from a terminal: <code class="mono">mxtp cookies enable --source</code> or <code class="mono">mxtp cookies enable --sink</code>.</span>
+    </span>
+    <a class="button-plain" href="/cookies">Back to Cookies</a>
+  </div>
+</section>
+{% endblock %}

@@ -307,11 +307,31 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(src.locator("a[href='/_desktop/this-machine#browser-signins']")).toBeHidden();
       await shot(owner, "readiness hints before local consent");
 
-      // Inside MixtapeDesktop/1, both sidebar "This machine" and inline "Enable on this machine" appear.
-      const desktopCtx = await browser.newContext({
+      // Older MixtapeDesktop/1 does not intercept /_desktop/this-machine, so links stay hidden.
+      const v1Ctx = await browser.newContext({
         baseURL: world.url,
         viewport: { width: 1366, height: 900 },
         userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1",
+      });
+      try {
+        await v1Ctx.addCookies(await owner.context().cookies());
+        const v1page = await v1Ctx.newPage();
+        await v1page.goto("/cookies");
+        await expect(v1page.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeHidden();
+        await expect(machineRow(v1page, "cookie-source").locator("a[href='/_desktop/this-machine#browser-signins']")).toBeHidden();
+        // Direct navigation to /_desktop/this-machine renders a helpful 200 fallback, never 404.
+        const fallback = await v1page.goto("/_desktop/this-machine");
+        expect(fallback?.status()).toBe(200);
+        await expect(v1page.getByText("Open This machine")).toBeVisible();
+      } finally {
+        await v1Ctx.close();
+      }
+
+      // Inside MixtapeDesktop/2, both sidebar "This machine" and inline "Enable on this machine" appear.
+      const desktopCtx = await browser.newContext({
+        baseURL: world.url,
+        viewport: { width: 1366, height: 900 },
+        userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
       });
       try {
         await desktopCtx.addCookies(await owner.context().cookies());

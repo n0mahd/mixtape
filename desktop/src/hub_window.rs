@@ -12,9 +12,10 @@ use crate::browser;
 
 pub const LABEL: &str = "hub";
 
-/// Ends with the token the hub's `passkey.js` looks for.
+/// Ends with the token the hub's `passkey.js` (`MixtapeDesktop/`) and `mixtape.js`
+/// (`MixtapeDesktop/2+` for `/_desktop/this-machine` interception) look for.
 pub const USER_AGENT: &str =
-    "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1";
+    "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2";
 
 /// Same-origin link rendered only inside this window (`html.in-desktop-app`) to bring up
 /// the local "This machine" dashboard without granting the hub page any Tauri capability.
@@ -121,8 +122,8 @@ mod tests {
 
     #[test]
     fn the_hub_can_tell_this_window_apart() {
-        // passkey.js: /\bMixtapeDesktop\//
-        assert!(USER_AGENT.contains(" MixtapeDesktop/"));
+        // passkey.js: /\bMixtapeDesktop\//; mixtape.js: /\bMixtapeDesktop\/([2-9]|\d{2,})\b/
+        assert!(USER_AGENT.contains(" MixtapeDesktop/2"));
     }
 
     #[test]

@@ -22,8 +22,10 @@
   }
 
   // Apply the remembered theme state and desktop-app marker before first paint.
+  // Only MixtapeDesktop/2+ intercepts /_desktop/this-machine locally, so older v1 desktop
+  // builds never see a link they can't handle.
   applyTheme(currentTheme());
-  if (/\bMixtapeDesktop\//.test(navigator.userAgent)) root.classList.add("in-desktop-app");
+  if (/\bMixtapeDesktop\/([2-9]|\d{2,})\b/.test(navigator.userAgent)) root.classList.add("in-desktop-app");
 
   function setFold(section, folded) {
     if (folded) section.setAttribute("data-folded", "true");
