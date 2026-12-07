@@ -72,7 +72,7 @@ mod tests {
         for needle in [
             "upsert_skill",
             "add_skill_from_github",
-            "mixtaped skills add",
+            "mxtp skills add",
             "{secret:",
         ] {
             assert!(SKILL_MD.contains(needle), "missing {needle}");
