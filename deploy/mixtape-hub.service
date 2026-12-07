@@ -32,10 +32,11 @@ RestrictRealtime=yes
 # also stop bwrap building a sandbox at all. crates/mixtape-hub/tests/service_unit.rs
 # keeps this list.
 # Hub-run MCP servers run in a bubblewrap sandbox, which needs the mount calls (@mount)
-# inside its own user namespace; the hub itself can't mount anything outside one. No
-# MemoryDenyWriteExecute: its children inherit it, and node's JIT (npx servers) can't run
-# under it.
-SystemCallFilter=@system-service @mount
+# inside its own user namespace; the hub itself can't mount anything outside one. @pkey
+# allows Memory Protection Keys (pkey_alloc/mprotect/free) used by V8/Deno JIT runtimes
+# inside hub-run servers. No MemoryDenyWriteExecute: its children inherit it, and node's
+# JIT (npx servers) can't run under it.
+SystemCallFilter=@system-service @mount @pkey
 SystemCallArchitectures=native
 # Hub-run MCP servers run inside this unit and share these limits: room for several node
 # servers alongside the hub.

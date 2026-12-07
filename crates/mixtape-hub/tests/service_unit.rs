@@ -42,7 +42,7 @@ fn the_hub_unit_keeps_its_hardening() {
         ("StateDirectoryMode", "0700"),
         ("RuntimeDirectoryMode", "0700"),
         ("SystemCallArchitectures", "native"),
-        ("SystemCallFilter", "@system-service @mount"),
+        ("SystemCallFilter", "@system-service @mount @pkey"),
         // A Unix socket for the web UI, INET for git; no raw sockets or netlink.
         ("RestrictAddressFamilies", "AF_UNIX AF_INET AF_INET6"),
     ] {
