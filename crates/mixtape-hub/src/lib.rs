@@ -343,7 +343,7 @@ fn log_filter(value: &str) -> Option<tracing_subscriber::filter::Targets> {
 }
 
 /// Runs the hub CLI or server with `args` (excluding `argv[0]` and any leading `hub`).
-pub fn run(args: Vec<String>) {
+pub fn run(args: &[String]) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -354,9 +354,9 @@ pub fn run(args: Vec<String>) {
 
 // Four workers serve the hub's pages and streams; blocking work (git, packs, the scanner)
 // runs on tokio's separate blocking pool, which is not capped by this.
-async fn run_async(args: Vec<String>) {
+async fn run_async(args: &[String]) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| fail("HOME is not set")));
-    if subcommand(&home, &args) {
+    if subcommand(&home, args) {
         return;
     }
 

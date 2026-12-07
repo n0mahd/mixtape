@@ -1,3 +1,4 @@
 fn main() {
-    mixtape_hub::run(std::env::args().skip(1).collect());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    mixtape_hub::run(&args);
 }

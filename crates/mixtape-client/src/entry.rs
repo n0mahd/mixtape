@@ -64,8 +64,7 @@ The hub, from the terminal (with the CLI token `login` saved; add --json for the
 ";
 
 /// Runs the client CLI with `prog` (`mxtp` or `mixtaped`, for `--version`) and `args`.
-#[must_use]
-pub fn run_cli(prog: &str, args: Vec<String>) -> ExitCode {
+pub fn run_cli(prog: &str, args: &[String]) -> ExitCode {
     // The built-in Artifacts hook: before anything that could fail, since it always exits 0.
     if args == ["artifacts", "nudge"] {
         crate::builtin_artifacts::nudge_stdin();

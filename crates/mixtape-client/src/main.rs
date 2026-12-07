@@ -1,3 +1,4 @@
 fn main() -> std::process::ExitCode {
-    mixtape_client::entry::run_cli("mixtaped", std::env::args().skip(1).collect())
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    mixtape_client::entry::run_cli("mixtaped", &args)
 }

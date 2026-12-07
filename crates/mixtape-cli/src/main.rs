@@ -13,7 +13,10 @@ use std::process::ExitCode;
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Hub(Vec<String>),
-    Client { prog: &'static str, args: Vec<String> },
+    Client {
+        prog: &'static str,
+        args: Vec<String>,
+    },
 }
 
 fn dispatch(argv0: Option<&str>, args: Vec<String>) -> Route {
@@ -36,13 +39,13 @@ fn dispatch(argv0: Option<&str>, args: Vec<String>) -> Route {
 }
 
 #[cfg(target_os = "linux")]
-fn run_hub(args: Vec<String>) -> ExitCode {
+fn run_hub(args: &[String]) -> ExitCode {
     mixtape_hub::run(args);
     ExitCode::SUCCESS
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_hub(_args: Vec<String>) -> ExitCode {
+fn run_hub(_args: &[String]) -> ExitCode {
     eprintln!(
         "The Mixtape hub runs on Linux only. Run `mxtp hub` commands on your Linux hub machine, or manage it remotely with `mxtp`."
     );
@@ -54,8 +57,8 @@ fn main() -> ExitCode {
     let argv0 = raw.next();
     let args: Vec<String> = raw.collect();
     match dispatch(argv0.as_deref(), args) {
-        Route::Hub(hub_args) => run_hub(hub_args),
-        Route::Client { prog, args } => mixtape_client::entry::run_cli(prog, args),
+        Route::Hub(hub_args) => run_hub(&hub_args),
+        Route::Client { prog, args } => mixtape_client::entry::run_cli(prog, &args),
     }
 }
 
