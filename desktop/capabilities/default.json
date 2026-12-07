@@ -12,7 +12,9 @@
     "allow-sync-now",
     "allow-cli-status",
     "allow-open-hub",
-    "allow-open-local-mixtape",
+    "allow-open-hub-path",
+    "allow-set-cookie-consent",
+    "allow-sync-cookies-now",
     "allow-hub-setup-checks",
     "allow-open-hub-first-run"
   ]

@@ -182,12 +182,8 @@
       </div>
 
       <div class="actions">
-        <button type="button" class="key" id="act-hub">
-          Open hub
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11"/></svg>
-        </button>
-        <button type="button" class="key" id="act-local">
-          Local Mixtape
+        <button type="button" class="key primary" id="act-hub">
+          Open Mixtape
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11"/></svg>
         </button>
         <button type="button" class="key" id="act-cli">CLI status</button>
@@ -196,6 +192,51 @@
         <summary>mixtaped status</summary>
         <pre id="cli-output"></pre>
       </details>
+
+      <div class="sheet">
+        <div class="sheet-head">
+          <h2>Browser sign-ins</h2>
+          <span class="pill" id="cookies-pill">Off</span>
+        </div>
+        <div class="sheet-body">
+          <p class="muted small">Let this machine share or receive kept browser sign-ins. Websites and roles are chosen in your hub.</p>
+          <div class="consent-rows">
+            <div class="consent-row">
+              <div class="consent-text">
+                <span class="consent-title">Share from this machine (Source)</span>
+                <span class="muted small">Reads kept sites from this machine's browser.</span>
+              </div>
+              <button type="button" class="toggle" id="cookie-source-toggle" role="switch" aria-checked="false" aria-label="Share browser sign-ins from this machine">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="toggle-state" id="cookie-source-state">Off</span>
+              </button>
+            </div>
+            <div class="consent-row">
+              <div class="consent-text">
+                <span class="consent-title">Receive on this machine (Sink)</span>
+                <span class="muted small" id="cookie-sink-desc">Injects kept sites into local Chromium (port 9223).</span>
+              </div>
+              <button type="button" class="toggle" id="cookie-sink-toggle" role="switch" aria-checked="false" aria-label="Receive browser sign-ins on this machine">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="toggle-state" id="cookie-sink-state">Off</span>
+              </button>
+            </div>
+          </div>
+          <div class="row-end">
+            <button type="button" class="key small" id="cookies-sync" disabled>
+              <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync cookies now</span>
+            </button>
+            <button type="button" class="key small" id="cookies-hub">
+              Manage sites on hub
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11"/></svg>
+            </button>
+          </div>
+          <details class="drawer" id="cookies-output-wrap" hidden>
+            <summary id="cookies-output-summary">Browser sign-ins</summary>
+            <pre id="cookies-output"></pre>
+          </details>
+        </div>
+      </div>
 
       <div class="sheet">
         <div class="sheet-head">

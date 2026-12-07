@@ -129,8 +129,20 @@
     var syncing = s.led === "syncing";
     busy($("sync-go"), syncing || !s.mixtaped_found, syncing ? "Syncing…" : "Sync now");
     $("act-hub").disabled = !s.hub_url;
-    $("act-local").disabled = !s.mixtaped_found;
     $("act-cli").disabled = !s.mixtaped_found;
+
+    var c = s.cookies || { source: false, sink: false, cdp_port: 9223 };
+    var pill = c.source && c.sink ? "Source + Sink" : (c.source ? "Source" : (c.sink ? "Sink" : "Off"));
+    text($("cookies-pill"), pill);
+    $("cookie-source-toggle").setAttribute("aria-checked", c.source ? "true" : "false");
+    text($("cookie-source-state"), c.source ? "On" : "Off");
+    $("cookie-source-toggle").disabled = !s.mixtaped_found || cookieBusy;
+    $("cookie-sink-toggle").setAttribute("aria-checked", c.sink ? "true" : "false");
+    text($("cookie-sink-state"), c.sink ? "On" : "Off");
+    $("cookie-sink-toggle").disabled = !s.mixtaped_found || cookieBusy;
+    text($("cookie-sink-desc"), "Injects kept sites into local Chromium (port " + (c.cdp_port || 9223) + ").");
+    $("cookies-sync").disabled = !s.mixtaped_found || cookieBusy || (!c.source && !c.sink);
+    $("cookies-hub").disabled = !s.hub_url;
 
     var list = $("problems");
     list.textContent = "";
@@ -333,6 +345,42 @@
     }, function (e) { toast(errorText(e)); }).then(refresh);
   }
 
+  var cookieBusy = false;
+  function toggleCookieRole(role) {
+    if (cookieBusy || !status) return;
+    var current = !!(status.cookies && status.cookies[role]);
+    cookieBusy = true;
+    $("cookie-source-toggle").disabled = true;
+    $("cookie-sink-toggle").disabled = true;
+    $("cookies-sync").disabled = true;
+    text($(role === "source" ? "cookie-source-state" : "cookie-sink-state"), "…");
+    invoke("set_cookie_consent", { role: role, enabled: !current }).then(function (r) {
+      output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Updated on this machine" : "Couldn't update", r);
+      if (!r.ok) $("cookies-output-wrap").open = true;
+    }, function (e) { toast(errorText(e)); }).then(function () {
+      cookieBusy = false;
+      return refresh();
+    });
+  }
+
+  function syncCookiesNow() {
+    if (cookieBusy) return;
+    cookieBusy = true;
+    busy($("cookies-sync"), true, "Syncing…");
+    $("cookie-source-toggle").disabled = true;
+    $("cookie-sink-toggle").disabled = true;
+    invoke("sync_cookies_now").then(function (r) {
+      output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Cookie sync" : "Cookie sync failed", r);
+      $("cookies-output-wrap").open = true;
+    }, function (e) { toast(errorText(e)); }).then(function () {
+      cookieBusy = false;
+      $("cookies-sync").classList.remove("busy");
+      var l = $("cookies-sync").querySelector(".label-text");
+      if (l) text(l, "Sync cookies now");
+      return refresh();
+    });
+  }
+
   function cliStatus() {
     var b = $("act-cli");
     b.disabled = true;
@@ -371,10 +419,13 @@
     $("act-hub").addEventListener("click", function () {
       invoke("open_hub").catch(function (e) { toast(errorText(e)); });
     });
-    $("act-local").addEventListener("click", function () {
-      invoke("open_local_mixtape").catch(function (e) { toast(errorText(e)); });
-    });
     $("act-cli").addEventListener("click", cliStatus);
+    $("cookie-source-toggle").addEventListener("click", function () { toggleCookieRole("source"); });
+    $("cookie-sink-toggle").addEventListener("click", function () { toggleCookieRole("sink"); });
+    $("cookies-sync").addEventListener("click", syncCookiesNow);
+    $("cookies-hub").addEventListener("click", function () {
+      invoke("open_hub_path", { path: "/cookies" }).catch(function (e) { toast(errorText(e)); });
+    });
     $("to-dashboard").addEventListener("click", function () {
       onboardingForced = false;
       choosePath(null);

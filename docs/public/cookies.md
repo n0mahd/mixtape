@@ -53,7 +53,7 @@ chromium --remote-debugging-port=9223
 
 Before sending any cookie, `mixtaped` checks that the browser listening on `127.0.0.1:<port>` runs as your own OS user. It never connects to any other address.
 
-The consent lives in `[cookies]` in `~/.config/mixtape/client.toml` (`source`, `sink`, `cdp-port`, `browsers`). Withdraw it with `mixtaped cookies disable` (both), `--source` or `--sink`. Disabling a sink first removes every cookie Mixtape put into its browser, while the browser is open.
+The consent lives in `[cookies]` in `~/.config/mixtape/client.toml` (`source`, `sink`, `cdp-port`, `browsers`). You can also toggle Source/Sink consent and trigger an immediate cookie sync directly from the **Browser sign-ins** card in the Mixtape desktop companion app. Withdraw consent with `mixtaped cookies disable` (both), `--source` or `--sink` (or flip the switch off in the desktop app). Disabling a sink first removes every cookie Mixtape put into its browser, while the browser is open.
 
 ## Supported browsers
 

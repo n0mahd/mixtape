@@ -439,21 +439,24 @@ Built (Linux; macOS compiles from the same code but is not yet packaged):
 - No Mixtape logic of its own. Everything that changes something runs the real mixtaped
   (`desktop/src/process.rs`: no shell, fixed arguments, a time limit, the token blanked
   out and terminal codes dropped from what it prints): `pair`, `run --summary`, `status`,
-  `ui`, `--version`. What it shows it reads from `client.toml`, `state.json` and
-  `last-update.json` (`desktop/src/status.rs`); the `Status` the window gets has no field
-  that could hold the token.
+  `cookies enable|disable --source|--sink`, `cookies sync`, `--version`. What it shows it
+  reads from `client.toml`, `state.json` and `last-update.json` (`desktop/src/status.rs`);
+  the `Status` the window gets carries local cookie consent flags (`Status.cookies`) and has
+  no field that could hold the token.
 - The tray: a status line ("Synced · Update 14", "Not paired", "Attention · …"), Open
-  dashboard, Open hub in browser, Open Local Mixtape, Sync now, Quit. It rereads the files
-  every 15 seconds; the window asks for the full status every 15 seconds only while it is
-  visible. Closing the window hides it to the tray.
+  Mixtape in browser, Open companion, Sync now, Quit. It rereads the files every 15 seconds;
+  the window asks for the full status every 15 seconds only while it is visible. Closing the
+  window hides it to the tray.
 - First run (no `client.toml`): pair with an existing hub from the pasted install command
   or an address and code (`desktop/src/pairing.rs` accepts only an `https` origin and a
   plain code, and refuses anything else a shell would run), or set up a new hub here: it
   checks Tailscale, `mixtape-hub` and its service, shows the README's install line, and
   opens the one-time passkey link from `mixtape-hub setup` straight in the system browser
   (`desktop/src/setup.rs`); the window never sees the link.
-- The hub, Local Mixtape and every passkey open in the system browser, never in the
-  window (WebKitGTK handles passkeys badly). The window's CSP allows only its own files and
+- The hub (including checked relative hub paths via `open_hub_path`, such as `/cookies`)
+  and every passkey open in the system browser, never in the window (WebKitGTK handles
+  passkeys badly). The desktop companion no longer launches Local Mixtape (`mixtaped ui`),
+  keeping the hub as the single web UI. The window's CSP allows only its own files and
   Tauri's IPC; its capability (`desktop/capabilities/default.json`) grants only the app's
   own commands and listening for events: no shell, file system or opener permission. The
   Rust side opens a checked `https://` or `http://127.0.0.1` address with the system's own

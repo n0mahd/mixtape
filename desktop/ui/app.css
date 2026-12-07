@@ -334,8 +334,36 @@ em { font-style: normal; font-weight: 400; }
 }
 .drawer.failed summary { color: var(--problem); }
 
-.actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.actions .key { padding: 0 8px; }
+.actions { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.actions .key { padding: 0 10px; }
+.actions .key.primary svg { color: currentColor; opacity: 0.85; }
+
+.consent-rows { display: flex; flex-direction: column; gap: 10px; }
+.consent-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; border-top: 1px solid var(--hair); }
+.consent-row:first-child { padding-top: 0; border-top: 0; }
+.consent-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.consent-title { font-weight: 550; font-size: 13px; }
+.toggle {
+  flex: none; display: inline-flex; align-items: center; gap: 7px;
+  min-height: 30px; padding: 0 10px 0 6px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--hair); border-radius: 999px;
+  box-shadow: inset 0 1px 0 var(--bevel), 0 1px 0 var(--plain-edge);
+  font: 500 12px/1 var(--ui); cursor: pointer;
+}
+.toggle:hover:not(:disabled) { border-color: var(--hair-strong); background: var(--surface-head); }
+.toggle:disabled { opacity: 0.5; cursor: not-allowed; }
+.switch-track {
+  position: relative; width: 28px; height: 16px; border-radius: 999px;
+  background: var(--well); box-shadow: var(--well-shadow); transition: background-color .15s;
+}
+.switch-track::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--surface); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28); transition: transform .15s var(--spring);
+}
+.toggle[aria-checked="true"] .switch-track { background: var(--accent); box-shadow: none; }
+.toggle[aria-checked="true"] .switch-track::after { transform: translateX(12px); }
+.toggle-state { min-width: 20px; text-align: left; color: var(--muted); }
+.toggle[aria-checked="true"] .toggle-state { color: var(--ink); }
 
 .attention { border-color: color-mix(in srgb, var(--problem) 35%, var(--hair)); }
 .problems { list-style: none; }

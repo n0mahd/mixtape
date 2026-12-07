@@ -54,6 +54,64 @@ impl fmt::Debug for Token {
     }
 }
 
+/// Default `DevTools` port for cookie injection, matching `mixtape_client::config::DEFAULT_CDP_PORT`.
+const DEFAULT_CDP_PORT: u16 = 9223;
+
+const fn default_cdp_port() -> u16 {
+    DEFAULT_CDP_PORT
+}
+
+/// `[cookies]` in `client.toml` (kebab-case on disk).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CookiesFile {
+    #[serde(default)]
+    pub source: bool,
+    #[serde(default)]
+    pub sink: bool,
+    #[serde(default = "default_cdp_port")]
+    pub cdp_port: u16,
+    #[serde(default)]
+    pub browsers: Vec<String>,
+}
+
+impl Default for CookiesFile {
+    fn default() -> Self {
+        Self {
+            source: false,
+            sink: false,
+            cdp_port: DEFAULT_CDP_PORT,
+            browsers: Vec::new(),
+        }
+    }
+}
+
+/// What the window sees for local browser sign-in consent (`snake_case` JSON, never any token).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CookiesConsent {
+    pub source: bool,
+    pub sink: bool,
+    pub cdp_port: u16,
+    pub browsers: Vec<String>,
+}
+
+impl Default for CookiesConsent {
+    fn default() -> Self {
+        Self::from(&CookiesFile::default())
+    }
+}
+
+impl From<&CookiesFile> for CookiesConsent {
+    fn from(f: &CookiesFile) -> Self {
+        Self {
+            source: f.source,
+            sink: f.sink,
+            cdp_port: f.cdp_port,
+            browsers: f.browsers.clone(),
+        }
+    }
+}
+
 /// The fields of `client.toml` the desktop reads; serde skips the rest.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Pairing {
@@ -61,6 +119,8 @@ pub struct Pairing {
     pub machine: String,
     #[serde(default)]
     pub token: Token,
+    #[serde(default)]
+    pub cookies: CookiesFile,
 }
 
 /// The fields of `state.json` the desktop reads, under mixtaped's own names.
@@ -143,6 +203,7 @@ pub struct Status {
     pub mixtaped_version: Option<String>,
     pub mixtaped_found: bool,
     pub services: Services,
+    pub cookies: CookiesConsent,
     /// A file that exists but couldn't be read.
     pub read_error: Option<String>,
 }
@@ -301,6 +362,10 @@ impl Snapshot {
             mixtaped_version,
             mixtaped_found,
             services,
+            cookies: self
+                .pairing
+                .as_ref()
+                .map_or_default(|p| CookiesConsent::from(&p.cookies)),
             read_error: self.read_error.clone(),
         }
     }
@@ -384,6 +449,65 @@ project_roots = ["~/Projects"]
         assert_eq!(s.led(false), Led::NotPaired);
         assert_eq!(s.headline(false), "Not paired");
         assert_eq!(s.problems(), Vec::<Problem>::new());
+    }
+
+    #[test]
+    fn reads_cookies_consent_from_client_toml() {
+        let home = tempfile::tempdir().unwrap();
+        let f = files(home.path());
+        write(
+            &f.config,
+            &format!(
+                "{CLIENT}\n[cookies]\nsource = true\nsink = false\ncdp-port = 9333\nbrowsers = [\"chrome\"]\n"
+            ),
+        );
+        let s = Snapshot::read(&f);
+        let st = s.status(false, Vec::new(), None, true, Services::default());
+        assert!(st.cookies.source);
+        assert!(!st.cookies.sink);
+        assert_eq!(st.cookies.cdp_port, 9333);
+        assert_eq!(st.cookies.browsers, vec!["chrome".to_owned()]);
+        let json = status_json(&s);
+        assert!(json.contains("\"cdp_port\":9333"), "{json}");
+        assert!(!json.contains("\"cdp-port\""), "{json}");
+    }
+
+    #[test]
+    fn every_command_is_registered_in_build_rs_and_capabilities() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let app_rs = std::fs::read_to_string(root.join("src/app.rs")).unwrap();
+        let build_rs = std::fs::read_to_string(root.join("build.rs")).unwrap();
+        let cap_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("capabilities/default.json")).unwrap(),
+        )
+        .unwrap();
+        let perms: Vec<&str> = cap_json["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+
+        let start =
+            app_rs.find("tauri::generate_handler![").unwrap() + "tauri::generate_handler![".len();
+        let end = app_rs[start..].find("])").unwrap() + start;
+        let commands: Vec<&str> = app_rs[start..end]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_ne!(commands, Vec::<&str>::new());
+        for cmd in &commands {
+            assert!(
+                build_rs.contains(&format!("\"{cmd}\"")),
+                "command `{cmd}` missing from desktop/build.rs"
+            );
+            let perm = format!("allow-{}", cmd.replace('_', "-"));
+            assert!(
+                perms.contains(&perm.as_str()),
+                "permission `{perm}` missing from desktop/capabilities/default.json"
+            );
+        }
     }
 
     #[test]

@@ -186,39 +186,66 @@ fn open_hub(shared: State<'_, Handles>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn open_local_mixtape(shared: State<'_, Handles>) -> Result<(), String> {
-    let s = Arc::clone(&shared);
-    blocking(move || local_mixtape(&s)).await?
+#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
+fn open_hub_path(shared: State<'_, Handles>, path: String) -> Result<(), String> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
+    {
+        return Err("Invalid hub path.".to_owned());
+    }
+    let url = shared
+        .snapshot()
+        .hub_url()
+        .ok_or("This machine isn't paired with a hub yet.")?;
+    browser::open(&format!("{url}{path}"))
 }
 
-/// Starts `mixtaped ui`, which opens Local Mixtape in the system browser and serves it for
-/// up to an hour. Waits a moment only to report a quick failure.
-fn local_mixtape(shared: &Shared) -> Result<(), String> {
-    let bin = shared
-        .mixtaped()
-        .ok_or("mixtaped isn't installed for this login.")?;
-    let token = shared.snapshot().token().unwrap_or_default().to_owned();
-    let mut child = std::process::Command::new(bin)
-        .arg("ui")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Couldn't start mixtaped ui: {e}"))?;
-    let stderr = child.stderr.take();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut e) = stderr {
-            let _ = std::io::Read::read_to_string(&mut e, &mut text);
-        }
-        let ok = child.wait().is_ok_and(|s| s.success());
-        let _ = tx.send((ok, text));
-    });
-    match rx.recv_timeout(Duration::from_millis(1500)) {
-        Ok((false, text)) => Err(process::clean(text.trim(), &[&token])),
-        _ => Ok(()),
+fn friendly_cookie_output(out: RunOutput) -> RunOutput {
+    if !out.ok
+        && (out.text.contains("cli.toml")
+            || out.text.contains("unknown: mixtaped cookies")
+            || out.text.contains("isn't a mixtaped command"))
+    {
+        return RunOutput::failed(
+            "This machine's mixtaped is too old for local cookie sync. Send a passkey-signed update from your hub's Settings → Updates to upgrade mixtaped, then try again.",
+        );
     }
+    out
+}
+
+#[tauri::command]
+async fn set_cookie_consent(
+    app: AppHandle,
+    shared: State<'_, Handles>,
+    role: String,
+    enabled: bool,
+) -> Result<RunOutput, String> {
+    let flag = match role.as_str() {
+        "source" => "--source",
+        "sink" => "--sink",
+        _ => return Err("Role must be source or sink.".to_owned()),
+    };
+    let verb = if enabled { "enable" } else { "disable" };
+    let s = Arc::clone(&shared);
+    let out = blocking(move || {
+        friendly_cookie_output(s.run_mixtaped(&["cookies", verb, flag], PAIR_LIMIT))
+    })
+    .await?;
+    changed(&app);
+    Ok(out)
+}
+
+#[tauri::command]
+async fn sync_cookies_now(app: AppHandle, shared: State<'_, Handles>) -> Result<RunOutput, String> {
+    let s = Arc::clone(&shared);
+    let out =
+        blocking(move || friendly_cookie_output(s.run_mixtaped(&["cookies", "sync"], RUN_LIMIT)))
+            .await?;
+    changed(&app);
+    Ok(out)
 }
 
 #[tauri::command]
@@ -283,9 +310,8 @@ fn refresh_tray(app: &AppHandle) {
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Mixtape", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open dashboard", true, None::<&str>)?;
-    let hub = MenuItem::with_id(app, "hub", "Open hub in browser", false, None::<&str>)?;
-    let local = MenuItem::with_id(app, "local", "Open Local Mixtape", true, None::<&str>)?;
+    let hub = MenuItem::with_id(app, "hub", "Open Mixtape in browser", false, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open companion", true, None::<&str>)?;
     let sync = MenuItem::with_id(app, "sync", "Sync now", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Mixtape", true, None::<&str>)?;
     let menu = Menu::with_items(
@@ -293,9 +319,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         &[
             &status,
             &PredefinedMenuItem::separator(app)?,
-            &open,
             &hub,
-            &local,
+            &open,
             &sync,
             &PredefinedMenuItem::separator(app)?,
             &quit,
@@ -314,12 +339,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 if let Some(url) = url {
                     let _ = browser::open(&url);
                 }
-            }
-            "local" => {
-                let shared = app.state::<Handles>().inner().clone();
-                std::thread::spawn(move || {
-                    let _ = local_mixtape(&shared);
-                });
             }
             "sync" => {
                 let app = app.clone();
@@ -364,7 +383,9 @@ pub fn run() {
             sync_now,
             cli_status,
             open_hub,
-            open_local_mixtape,
+            open_hub_path,
+            set_cookie_consent,
+            sync_cookies_now,
             hub_setup_checks,
             open_hub_first_run,
         ])

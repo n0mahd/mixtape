@@ -3553,3 +3553,23 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   to a 3-column grid when 6+ tiles are visible; `documents/design.md`, `docs/assets/docs.css`,
   `crates/mixtape-web/tests/cookies.rs`, and `e2e/journeys/cookies/cookies.spec.mjs` updated
   in lockstep.
+
+## 0116 · 2026-12-06 · Desktop companion consolidates on the Hub UI and adds local cookie consent
+
+- **Context.** Launching a look-alike Local Mixtape (`127.0.0.1`) web UI beside the Hub web UI
+  from the desktop companion created confusion over which UI manages hub-wide features like
+  Cookies, while opting a machine into cookie sync (`mixtaped cookies enable --source|--sink`)
+  still required a terminal command.
+- **Decision.**
+  - Remove the **Local Mixtape** button and tray item from `desktop/`, keeping the Hub web UI
+    as the single browser interface (**Open Mixtape** in the companion and tray).
+  - Surface local **Browser sign-ins** consent toggles (Source and Sink) and **Sync cookies now**
+    directly in the desktop companion (`desktop/src/app.rs`, `desktop/src/status.rs`, `desktop/ui/`),
+    delegating to `mixtaped cookies enable|disable` and `mixtaped cookies sync` while linking
+    **Manage sites on hub** to `<hub>/cookies` via `open_hub_path`.
+  - Split `CookiesFile` (kebab-case `client.toml`) from `CookiesConsent` (snake_case window JSON)
+    and add a unit test verifying every `#[tauri::command]` in `generate_handler!` is registered
+    in both `desktop/build.rs` and `desktop/capabilities/default.json`.
+- **Consequences.** Users manage everything in one web UI (the Hub) from every device, while the
+  desktop companion handles per-machine pairing, sync status, and local cookie opt-in without
+  touching `client.toml` directly or weakening the machine-token security boundary.
