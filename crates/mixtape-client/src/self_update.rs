@@ -98,7 +98,7 @@ impl Layout {
     pub fn new(home: &Path) -> Self {
         Self {
             lib: home.join(".local/lib/mixtape"),
-            bin_link: home.join(".local/bin/mixtaped"),
+            bin_link: home.join(".local/bin/mxtp"),
             state: home.join(".local/state/mixtape-client/update-state.json"),
         }
     }
@@ -121,7 +121,7 @@ impl Layout {
     /// The binary of the build whose SHA-256 starts with `prefix`.
     #[must_use]
     pub fn binary(&self, prefix: &str) -> PathBuf {
-        self.versions().join(prefix).join("mixtaped")
+        self.versions().join(prefix).join("mxtp")
     }
 }
 
@@ -463,39 +463,18 @@ fn settle(layout: &Layout, mut r: UpdateState) -> Result<(), String> {
     Ok(())
 }
 
-/// The sibling `~/.local/bin/mxtp` path when `bin_link` is `~/.local/bin/mixtaped`.
-fn mxtp_link(layout: &Layout) -> Option<PathBuf> {
-    (layout.bin_link.file_name() == Some(std::ffi::OsStr::new("mixtaped")))
-        .then(|| layout.bin_link.with_file_name("mxtp"))
-}
-
-/// The installed build, resolved, when this layout put it there: a plain binary at
-/// `~/.local/bin/mxtp` or `~/.local/bin/mixtaped` that the install script writes, or a
-/// build under `versions/` that it leads to.
+/// The installed `mxtp`, resolved, when this layout put it there: the plain
+/// `~/.local/bin/mxtp` the install script writes, or a build under `versions/` that it
+/// leads to. The service runs it, so it is the running build on any machine set up by the
+/// install script.
 fn installed(layout: &Layout) -> Option<PathBuf> {
-    let versions = fs::canonicalize(layout.versions()).ok();
-    let check = |link: &Path| -> Option<PathBuf> {
-        let meta = fs::symlink_metadata(link).ok()?;
-        if meta.is_file() {
-            return fs::canonicalize(link).ok();
-        }
-        let target = fs::canonicalize(link).ok()?;
-        if !meta.is_symlink() || !target.is_file() {
-            return None;
-        }
-        if versions.as_ref().is_some_and(|v| target.starts_with(v)) {
-            return Some(target);
-        }
-        // `mixtaped -> mxtp` installed by the hub's install script.
-        let sibling = mxtp_link(layout)?;
-        let sibling_canon = fs::canonicalize(&sibling).ok()?;
-        (target == sibling_canon && fs::symlink_metadata(&sibling).ok()?.is_file())
-            .then_some(target)
-    };
-    mxtp_link(layout)
-        .as_deref()
-        .and_then(check)
-        .or_else(|| check(&layout.bin_link))
+    let meta = fs::symlink_metadata(&layout.bin_link).ok()?;
+    if meta.is_file() {
+        return fs::canonicalize(&layout.bin_link).ok();
+    }
+    let target = fs::canonicalize(&layout.bin_link).ok()?;
+    let versions = fs::canonicalize(layout.versions()).ok()?;
+    (meta.is_symlink() && target.starts_with(versions) && target.is_file()).then_some(target)
 }
 
 /// The running build's SHA-256, remembered in memory for as long as its file keeps the
@@ -580,7 +559,7 @@ enum Install {
 /// A folder holding a build whose binary is in place and checked.
 fn complete(layout: &Layout, sha: &str) -> bool {
     let dir = layout.versions().join(prefix(sha));
-    dir.join(COMPLETE).is_file() && sha256_file(&dir.join("mixtaped")).is_ok_and(|got| got == sha)
+    dir.join(COMPLETE).is_file() && sha256_file(&dir.join("mxtp")).is_ok_and(|got| got == sha)
 }
 
 /// Writes through to the file while hashing what passes.
@@ -656,7 +635,7 @@ fn install(
     Ok(bin)
 }
 
-/// Moves a checked binary at `tmp` into `dir` as `mixtaped` (0755), then writes the marker.
+/// Moves a checked binary at `tmp` into `dir` as `mxtp` (0755), then writes the marker.
 fn place(layout: &Layout, tmp: &Path, dir: &Path, sha: &str) -> io::Result<()> {
     fs::set_permissions(tmp, fs::Permissions::from_mode(0o755))?;
     if fs::symlink_metadata(dir).is_ok() {
@@ -664,7 +643,7 @@ fn place(layout: &Layout, tmp: &Path, dir: &Path, sha: &str) -> io::Result<()> {
     }
     fs::create_dir_all(layout.versions())?;
     fs::create_dir(dir)?;
-    fs::rename(tmp, dir.join("mixtaped"))?;
+    fs::rename(tmp, dir.join("mxtp"))?;
     fsx::write_atomic(
         &dir.join(COMPLETE),
         format!("{sha}\n").as_bytes(),
@@ -700,8 +679,8 @@ fn probe(bin: &Path) -> Result<(), String> {
     if !status.success() {
         return Err(format!("`mixtaped --version` ended with {status}"));
     }
-    if !out.starts_with("mxtp ") && !out.starts_with("mixtaped ") {
-        return Err("`mxtp --version` didn't say it is mxtp or mixtaped".to_owned());
+    if !out.starts_with("mxtp ") {
+        return Err("`mxtp --version` didn't say it is mxtp".to_owned());
     }
     Ok(())
 }
@@ -731,22 +710,17 @@ fn keep_running(layout: &Layout, running: &Path, sha: &str) -> io::Result<PathBu
     Ok(bin)
 }
 
-/// `previous` to the old build, `current` to the new one, and `~/.local/bin/mixtaped`
-/// (plus `~/.local/bin/mxtp`) to `current`, each link replaced in one step.
+/// `previous` to the old build, `current` to the new one, and `~/.local/bin/mxtp` to
+/// `current`, each link replaced in one step.
 fn point(layout: &Layout, old: &str, new: &str) -> io::Result<()> {
     fsx::replace_link(&layout.previous(), &relative(old))?;
     point_current(layout, new)?;
     let current = layout.current();
-    if let Some(dir) = layout.bin_link.parent() {
-        fs::create_dir_all(dir)?;
-    }
     if fs::read_link(&layout.bin_link).ok().as_deref() != Some(current.as_path()) {
+        if let Some(dir) = layout.bin_link.parent() {
+            fs::create_dir_all(dir)?;
+        }
         fsx::replace_link(&layout.bin_link, &current)?;
-    }
-    if let Some(mxtp) = mxtp_link(layout)
-        && fs::read_link(&mxtp).ok().as_deref() != Some(current.as_path())
-    {
-        fsx::replace_link(&mxtp, &current)?;
     }
     Ok(())
 }
@@ -757,7 +731,7 @@ fn point_current(layout: &Layout, prefix: &str) -> io::Result<()> {
 
 /// A build's binary as `current` and `previous` name it, inside the layout's folder.
 fn relative(prefix: &str) -> PathBuf {
-    Path::new("versions").join(prefix).join("mixtaped")
+    Path::new("versions").join(prefix).join("mxtp")
 }
 
 /// The build folder a link in the layout leads to.

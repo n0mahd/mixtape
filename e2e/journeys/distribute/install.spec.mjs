@@ -32,10 +32,10 @@ test("the script carries the hub's address and the build's checksum", async ({ w
   expect(script).toContain(fs.readFileSync(path.join(REPO, "deploy/mixtaped.service"), "utf8"));
   expect(script).toContain(fs.readFileSync(path.join(REPO, "deploy/mixtaped-wake.service"), "utf8"));
 
-  const bin = await fetch(`${world.url}/install/mixtaped-linux-${arch}`);
+  const bin = await fetch(`${world.url}/install/mxtp-linux-${arch}`);
   expect(bin.status).toBe(200);
   expect(sha256(Buffer.from(await bin.arrayBuffer()))).toBe(sha256(fs.readFileSync(file)));
-  expect((await fetch(`${world.url}/install/mixtaped-linux-sparc`)).status).toBe(404);
+  expect((await fetch(`${world.url}/install/mxtp-linux-sparc`)).status).toBe(404);
   expect((await fetch(`${world.url}/install/passkeys.json`)).status).toBe(404);
   expect((await rawRequest(world, { path: "/install" })).status, "only the owner's tailnet login").toBe(403);
 });

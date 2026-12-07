@@ -3751,20 +3751,16 @@ machine fault at all: a global skill whose only project has its own skill of tha
   between two downloads on Linux, and download a separate binary to move their hub to
   another Linux machine.
 - **Decision.**
-  - Add `crates/mixtape-cli` building a single release binary named `mxtp`. It compiles in
-    `mixtape-client` on every supported OS and (on Linux only) `mixtape-hub` under
-    `mxtp hub [serve|setup|pair-code|token|keystore]`.
-  - Keep `mixtape-client` and `mixtape-hub` as separate library/binary crates so
-    `mixtape-client` stays free of hub/keystore/age dependencies (`cargo tree -i age -p
-    mixtape-client` remains empty) and existing integration tests keep working unchanged.
-  - Dispatch on `argv[0]`: invoking `mxtp` through a `mixtape-hub` symlink runs hub mode;
-    invoking it through a `mixtaped` symlink runs client mode and prints `mixtaped <ver>`
-    for `--version` so existing paired machines self-update seamlessly.
-  - Hub `dist/` lookup (`release::dist_build_path`), `/install/<name>`, and client
-    `self_update` / `http::client_build` accept both `mxtp-<os>-<arch>` and legacy
-    `mixtaped-<os>-<arch>`, and `deploy/install.sh` + `/install` install `~/.local/bin/mxtp`
-    with `mixtaped` (and on hubs, `mixtape-hub`) symlinks.
+  - Add `crates/mixtape-cli` building `mxtp` as the single binary and source of truth. It
+    compiles in `mixtape-client` on every supported OS and (on Linux only) `mixtape-hub`
+    under `mxtp hub [serve|setup|pair-code|token|keystore]`.
+  - Keep `mixtape-client` and `mixtape-hub` as separate library crates so `mixtape-client`
+    stays free of hub/keystore/age dependencies (`cargo tree -i age -p mixtape-client`
+    remains empty) while `mxtp` composes them.
+  - No `mixtape-hub` or `mixtaped` symlinks or `argv[0]` shims: systemd units, `launchd`
+    plists, `mcp-proxy` harness entries, artifact hook wrappers, `deploy/install.sh`,
+    `/install`, `dist/mxtp-<os>-<arch>`, `self_update` (`~/.local/bin/mxtp`), and
+    `desktop/` all invoke `mxtp` directly.
 - **Consequences.** One download per platform (`mxtp-linux-x86_64`, `mxtp-linux-aarch64`,
-  `mxtp-macos-aarch64`, `mxtp-macos-x86_64`), one CLI (`mxtp`), effortless hub migration
-  between Linux machines, and zero breakage for existing systemd units, `launchd` plists,
-  or harness configs.
+  `mxtp-macos-aarch64`, `mxtp-macos-x86_64`), one CLI (`mxtp`), no compatibility symlinks
+  or dual-name code paths, and effortless hub migration between Linux machines.

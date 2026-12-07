@@ -2031,7 +2031,7 @@ pub(crate) mod tests {
             enrol(&state_dir);
             // One mixtaped build to hand out, or the page offers no install command.
             std::fs::create_dir_all(state_dir.join("dist")).unwrap();
-            std::fs::write(state_dir.join("dist/mixtaped-linux-x86_64"), b"build").unwrap();
+            std::fs::write(state_dir.join("dist/mxtp-linux-x86_64"), b"build").unwrap();
             let writer =
                 crate::Writer::open(ORIGIN, &state_dir, std::time::Duration::ZERO).unwrap();
             let cookie = writer.auth.sign_in("test-key", None);
@@ -2781,8 +2781,8 @@ pub(crate) mod tests {
         assert!(super::builds_waiting(&hub.state).await.is_none());
 
         let dist = hub.home.join("state/dist");
-        std::fs::write(dist.join("mixtaped-linux-x86_64"), b"build two").unwrap();
-        std::fs::write(dist.join("mixtaped-macos-aarch64"), b"mac").unwrap();
+        std::fs::write(dist.join("mxtp-linux-x86_64"), b"build two").unwrap();
+        std::fs::write(dist.join("mxtp-macos-aarch64"), b"mac").unwrap();
         let note = "New mixtaped builds for linux-x86_64, macos-aarch64 are ready. They go out with your next passkey-signed update.";
         assert_eq!(
             super::builds_waiting(&hub.state).await.as_deref(),

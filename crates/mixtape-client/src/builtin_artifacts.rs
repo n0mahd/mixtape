@@ -63,11 +63,11 @@ pub fn wrapper(builtin_hooks: &Path) -> PathBuf {
     builtin_hooks.join("artifacts/run.sh")
 }
 
-/// The mixtaped the wrapper runs: the installed link (`~/.local/bin/mixtaped`, which a
-/// signed self-update repoints) when there is one, else this very binary.
+/// The `mxtp` binary the wrapper runs: the installed `~/.local/bin/mxtp` (which a signed
+/// self-update repoints) when there is one, else this very binary.
 #[must_use]
 pub fn mixtaped(home: &Path) -> Option<PathBuf> {
-    let installed = home.join(".local/bin/mixtaped");
+    let installed = home.join(".local/bin/mxtp");
     if installed.exists() {
         return Some(installed);
     }

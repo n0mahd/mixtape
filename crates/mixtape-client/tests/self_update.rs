@@ -55,7 +55,7 @@ fn program(name: &str, version: &str, mark: &Path, exit: u8) -> Vec<u8> {
 }
 
 fn answers() -> &'static str {
-    "echo 'mixtaped 9.9.9'; exit 0"
+    "echo 'mxtp 9.9.9'; exit 0"
 }
 
 /// A hub serving `bytes` as the build, counting downloads.
@@ -192,11 +192,11 @@ fn a_signed_build_is_swapped_in_kept_beside_the_old_one_and_older_ones_pruned() 
     }
     assert_eq!(
         fs::read_link(m.layout.current()).unwrap(),
-        Path::new("versions").join(prefix(&b)).join("mixtaped")
+        Path::new("versions").join(prefix(&b)).join("mxtp")
     );
     assert_eq!(
         fs::read_link(m.layout.previous()).unwrap(),
-        Path::new("versions").join(&sha(&a)[..16]).join("mixtaped")
+        Path::new("versions").join(&sha(&a)[..16]).join("mxtp")
     );
     assert_eq!(
         fs::read_link(&m.layout.bin_link).unwrap(),
@@ -416,7 +416,7 @@ fn mixtaped_says_its_version() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        format!("mixtaped {}\n", env!("CARGO_PKG_VERSION"))
+        format!("mxtp {}\n", env!("CARGO_PKG_VERSION"))
     );
 }
 

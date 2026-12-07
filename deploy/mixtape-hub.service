@@ -8,7 +8,7 @@
 Description=Mixtape hub (web UI over a Unix socket for tailscale serve)
 
 [Service]
-ExecStart=%h/.local/bin/mixtape-hub
+ExecStart=%h/.local/bin/mxtp hub
 Restart=on-failure
 RuntimeDirectory=mixtape
 RuntimeDirectoryMode=0700

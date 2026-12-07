@@ -46,7 +46,7 @@ test("a hub with a build for another architecture only says so, and spends nothi
   // The owner has published only the other architecture's build.
   const dist = path.join(world.state, "dist");
   fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
-  fs.copyFileSync(path.join(BIN, "mixtaped"), path.join(dist, `mixtaped-linux-${OTHER}`));
+  fs.copyFileSync(path.join(BIN, "mxtp"), path.join(dist, `mxtp-linux-${OTHER}`));
   const fake = writeFakeBin(world.root);
   const m = machine(world, "otherarch");
   installHarnesses(m, ["claude"]);
@@ -80,7 +80,7 @@ test("the script refuses a tampered mixtaped download and leaves the machine and
   // its own name.
   const marker = path.join(m.home, "attacker-ran");
   const evil = `#!/bin/sh\necho owned > "${marker}"\nexit 0\n`;
-  const download = `/install/mixtaped-linux-${ARCH}`;
+  const download = `/install/mxtp-linux-${ARCH}`;
   const served = [];
   const restore = overrideResponse(world, download, (req, res) => {
     served.push(req.url);

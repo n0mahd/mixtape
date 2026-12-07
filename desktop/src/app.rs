@@ -43,7 +43,6 @@ impl Shared {
 
     fn mixtaped(&self) -> Option<PathBuf> {
         process::find_tool(&self.home, "mxtp")
-            .or_else(|| process::find_tool(&self.home, "mixtaped"))
     }
 
     fn status(&self) -> Status {

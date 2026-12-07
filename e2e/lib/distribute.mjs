@@ -160,7 +160,7 @@ export function publishBuild(world) {
   const arch = { x64: "x86_64", arm64: "aarch64" }[os.arch()] ?? os.arch();
   const dist = path.join(world.state, "dist");
   fs.mkdirSync(dist, { recursive: true });
-  const file = path.join(dist, `mixtaped-linux-${arch}`);
+  const file = path.join(dist, `mxtp-linux-${arch}`);
   fs.copyFileSync(path.join(BIN, "mixtaped"), file);
   return { arch, file };
 }

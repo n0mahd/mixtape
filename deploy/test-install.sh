@@ -337,7 +337,7 @@ out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
   bash "$clone/deploy/install.sh" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
 check "succeeds on matching tag without cargo" test "$status" -eq 0
 check "did not build" no_build
-check "hub binary installed" test -x "$home/.local/bin/mixtape-hub"
+check "hub binary installed" test -x "$home/.local/bin/mxtp"
 check "all four mxtp builds installed" test \
   -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" \
   -a -x "$w/state/mixtape-hub/dist/mxtp-linux-aarch64" \
@@ -367,7 +367,7 @@ check "did not build" no_build
 check "resolves latest tag once" test "$(grep -c '/releases/latest' "$log")" -eq 1
 check "uses resolved tag URL for downloads" grep -q '/releases/download/v0.1.0/SHA256SUMS' "$log"
 check "all curl calls enforce https/tls1.2" all_curl_https
-check "hub binary installed" test -x "$home/.local/bin/mixtape-hub"
+check "hub binary installed" test -x "$home/.local/bin/mxtp"
 check "all four mxtp builds installed" test \
   -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" \
   -a -x "$w/state/mixtape-hub/dist/mxtp-linux-aarch64" \
@@ -392,7 +392,7 @@ printf 'tampered\n' >>"$rel/mxtp-linux-$(uname -m)"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "reports checksum mismatch" says "Checksum mismatch"
-check "hub not installed" test ! -e "$home/.local/bin/mixtape-hub"
+check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 check "config not written" test ! -e "$home/.config/mixtape/hub.toml"
 check "knowledge repo not created" test ! -e "$home/Knowledge"
 check "dist not populated" test ! -e "$w/state/mixtape-hub/dist"
@@ -406,7 +406,7 @@ printf 'tampered\n' >>"$rel/mxtp-macos-aarch64"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "reports checksum mismatch" says "Checksum mismatch"
-check "hub not installed when mixtaped fails" test ! -e "$home/.local/bin/mixtape-hub"
+check "hub not installed when mixtaped fails" test ! -e "$home/.local/bin/mxtp"
 check "dist not populated" test ! -e "$w/state/mixtape-hub/dist"
 check "service not written" test ! -e "$home/.config/systemd/user/mixtape-hub.service"
 
@@ -418,7 +418,7 @@ make_release "$rel"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry"
-check "hub not installed" test ! -e "$home/.local/bin/mixtape-hub"
+check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=missing-hub-line-sha256sums
 world "$case_name" cargo
@@ -429,7 +429,7 @@ mv "$rel/SHA256SUMS.new" "$rel/SHA256SUMS"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "says SHA256SUMS has no entry for hub" says "SHA256SUMS has no entry for mxtp-linux-$(uname -m)"
-check "hub not installed" test ! -e "$home/.local/bin/mixtape-hub"
+check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=non-https-release-url-install
 world "$case_name" cargo
@@ -447,7 +447,7 @@ check "succeeds without a clone or cargo" test "$status" -eq 0
 check "resolves latest release only once across get.sh and install.sh" test "$(grep -c '/releases/latest' "$log")" -eq 1
 check "uses resolved tag URL for archive and binaries" grep -q '/releases/download/v0.1.0/mixtape-deploy.tar.gz' "$log"
 check "all curl calls enforce https/tls1.2" all_curl_https
-check "hub binary installed" test -x "$home/.local/bin/mixtape-hub"
+check "hub binary installed" test -x "$home/.local/bin/mxtp"
 check "all four mxtp builds installed" test \
   -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" \
   -a -x "$w/state/mixtape-hub/dist/mxtp-linux-aarch64" \
@@ -462,7 +462,7 @@ run_get
 check "exits non-zero" failed
 check "says no release published yet" says "No Mixtape release has been published yet"
 check "tells user to run deploy/install.sh --build" says "deploy/install.sh --build"
-check "hub not installed" test ! -e "$home/.local/bin/mixtape-hub"
+check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=get-sh-bad-checksum
 world "$case_name" cargo
@@ -472,7 +472,7 @@ printf 'tampered\n' >>"$rel/mixtape-deploy.tar.gz"
 run_get STUB_RELEASE_DIR="$rel"
 check "exits non-zero" failed
 check "reports checksum mismatch" says "Checksum mismatch"
-check "hub not installed" test ! -e "$home/.local/bin/mixtape-hub"
+check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 check "config not written" test ! -e "$home/.config/mixtape/hub.toml"
 
 case_name=get-sh-empty-sha256sums
@@ -483,7 +483,7 @@ make_release "$rel"
 run_get STUB_RELEASE_DIR="$rel"
 check "exits non-zero" failed
 check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry for mixtape-deploy.tar.gz"
-check "hub not installed" test ! -e "$home/.local/bin/mixtape-hub"
+check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=get-sh-missing-archive-line
 world "$case_name" cargo
@@ -494,7 +494,7 @@ mv "$rel/SHA256SUMS.new" "$rel/SHA256SUMS"
 run_get STUB_RELEASE_DIR="$rel"
 check "exits non-zero" failed
 check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry for mixtape-deploy.tar.gz"
-check "hub not installed" test ! -e "$home/.local/bin/mixtape-hub"
+check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=non-https-release-url-get
 world "$case_name" cargo
@@ -516,7 +516,7 @@ if mawk_path="$(command -v mawk 2>/dev/null)"; then
   make_release "$rel"
   run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
   check "get.sh + install.sh succeed under mawk" test "$status" -eq 0
-  check "hub installed under mawk" test -x "$home/.local/bin/mixtape-hub"
+  check "hub installed under mawk" test -x "$home/.local/bin/mxtp"
   check "all four mixtaped builds installed under mawk" test \
     -x "$w/state/mixtape-hub/dist/mixtaped-linux-x86_64" \
     -a -x "$w/state/mixtape-hub/dist/mixtaped-linux-aarch64" \
@@ -533,7 +533,7 @@ if dash_path="$(command -v dash 2>/dev/null)"; then
   make_release "$rel"
   run_get --sh "$dash_path" STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
   check "get.sh succeeds under dash" test "$status" -eq 0
-  check "hub installed under dash" test -x "$home/.local/bin/mixtape-hub"
+  check "hub installed under dash" test -x "$home/.local/bin/mxtp"
 fi
 
 if busybox_path="$(command -v busybox 2>/dev/null)"; then
@@ -546,7 +546,7 @@ if busybox_path="$(command -v busybox 2>/dev/null)"; then
     make_release "$rel"
     run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
     check "get.sh + install.sh succeed under busybox awk" test "$status" -eq 0
-    check "hub installed under busybox awk" test -x "$home/.local/bin/mixtape-hub"
+    check "hub installed under busybox awk" test -x "$home/.local/bin/mxtp"
   fi
   if "$busybox_path" sh -c 'exit 0' 2>/dev/null; then
     tested_interpreters+=("busybox-sh=$busybox_path")
@@ -556,7 +556,7 @@ if busybox_path="$(command -v busybox 2>/dev/null)"; then
     make_release "$rel"
     run_get --sh "$busybox_path sh" STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
     check "get.sh succeeds under busybox sh" test "$status" -eq 0
-    check "hub installed under busybox sh" test -x "$home/.local/bin/mixtape-hub"
+    check "hub installed under busybox sh" test -x "$home/.local/bin/mxtp"
   fi
 fi
 

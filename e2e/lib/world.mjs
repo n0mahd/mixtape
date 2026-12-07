@@ -144,7 +144,7 @@ export function publishDebugBuild(world) {
   const dist = path.join(world.state, "dist");
   // The hub keeps its state closed to others (0700); create it that way before it does.
   fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
-  const file = path.join(dist, `mixtaped-linux-${arch}`);
+  const file = path.join(dist, `mxtp-linux-${arch}`);
   fs.copyFileSync(path.join(BIN, "mixtaped"), file);
   return { arch, file };
 }

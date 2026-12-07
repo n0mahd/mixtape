@@ -24,7 +24,7 @@ WantedBy=default.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/mixtaped daemon
+ExecStart=%h/.local/bin/mxtp daemon
 Restart=always
 RestartSec=5
 UMask=0077

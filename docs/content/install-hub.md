@@ -132,7 +132,7 @@ If Tailscale reports insufficient permissions, run with `sudo`.
 
 ## Providing `mxtp` builds to hand out
 
-Machines download `mxtp` directly from your hub during pairing and self-updates. The hub serves builds placed in `~/.local/state/mixtape-hub/dist/` (or `<state_dir>/dist/`), preferring `mxtp-*` and falling back to legacy `mixtaped-*`:
+Machines download `mxtp` directly from your hub during pairing and self-updates. The hub serves builds placed in `~/.local/state/mixtape-hub/dist/` (or `<state_dir>/dist/`):
 
 - `mxtp-linux-x86_64`
 - `mxtp-linux-aarch64`

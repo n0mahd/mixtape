@@ -555,9 +555,9 @@ fn append_gateway_entries(
     }
 }
 
-/// Path to this login's installed `mixtaped` binary for `mcp-proxy`, when present.
+/// Path to this login's installed `mxtp` binary for `mcp-proxy`, when present.
 fn proxy_command(home: &Path) -> Option<String> {
-    let bin = home.join(".local/bin/mixtaped");
+    let bin = home.join(".local/bin/mxtp");
     bin.is_file().then(|| bin.to_string_lossy().into_owned())
 }
 
@@ -604,7 +604,7 @@ mod unified_tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         fs::create_dir_all(home.join(".local/bin")).unwrap();
-        let bin = home.join(".local/bin/mixtaped");
+        let bin = home.join(".local/bin/mxtp");
         fs::write(&bin, b"#!/bin/sh\n").unwrap();
         let refs: Vec<&Layout> = mixtape_harness::layouts()
             .iter()

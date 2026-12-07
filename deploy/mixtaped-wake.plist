@@ -11,7 +11,7 @@
   <string>dev.mixtapeai.mixtaped-wake</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__HOME__/.local/bin/mixtaped</string>
+    <string>__HOME__/.local/bin/mxtp</string>
     <string>wake</string>
     <string>--trigger=launchd</string>
   </array>

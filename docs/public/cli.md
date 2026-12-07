@@ -4,7 +4,7 @@
 
 Source: https://docs.mixtapeai.dev/cli/
 
-Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …` (with `mixtaped` and `mixtape-hub` kept as compatibility symlinks). Add `--json` to hub read commands for structured output suitable for scripts and agents.
+Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …`. Add `--json` to hub read commands for structured output suitable for scripts and agents.
 
 ## `mxtp` — local machine commands
 
@@ -176,7 +176,7 @@ mxtp artifacts restore <slug>
 
 ## `mxtp hub` — hub server commands (Linux)
 
-Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`; legacy `mixtape-hub <cmd>` symlink also works):
+Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`):
 
 | Command | Description |
 |---|---|

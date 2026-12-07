@@ -66,7 +66,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/m
 
 The installer:
 
-1. Downloads the latest GitHub release of `mxtp` for all four targets (`mxtp-linux-x86_64`, `mxtp-linux-aarch64`, `mxtp-macos-x86_64`, `mxtp-macos-aarch64`), verifies each against `SHA256SUMS`, and installs `~/.local/bin/mxtp` (with `mixtape-hub` and `mixtaped` compatibility links).
+1. Downloads the latest GitHub release of `mxtp` for all four targets (`mxtp-linux-x86_64`, `mxtp-linux-aarch64`, `mxtp-macos-x86_64`, `mxtp-macos-aarch64`), verifies each against `SHA256SUMS`, and installs `~/.local/bin/mxtp`.
 2. Creates a starter knowledge repo at `~/Knowledge` if one does not exist.
 3. Writes `~/.config/mixtape/hub.toml` allowing your current Tailscale login.
 4. Installs and starts the `mixtape-hub` systemd user service (with linger enabled so it stays up after you log out).
@@ -261,7 +261,7 @@ If Tailscale reports insufficient permissions, run with `sudo`.
 
 ## Providing `mxtp` builds to hand out
 
-Machines download `mxtp` directly from your hub during pairing and self-updates. The hub serves builds placed in `~/.local/state/mixtape-hub/dist/` (or `<state_dir>/dist/`), preferring `mxtp-*` and falling back to legacy `mixtaped-*`:
+Machines download `mxtp` directly from your hub during pairing and self-updates. The hub serves builds placed in `~/.local/state/mixtape-hub/dist/` (or `<state_dir>/dist/`):
 
 - `mxtp-linux-x86_64`
 - `mxtp-linux-aarch64`
@@ -1758,7 +1758,7 @@ Replies to a comment on an artifact, such as "Fixed in v4". Only the owner resol
 
 Source: https://docs.mixtapeai.dev/cli/
 
-Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …` (with `mixtaped` and `mixtape-hub` kept as compatibility symlinks). Add `--json` to hub read commands for structured output suitable for scripts and agents.
+Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …`. Add `--json` to hub read commands for structured output suitable for scripts and agents.
 
 ## `mxtp` — local machine commands
 
@@ -1930,7 +1930,7 @@ mxtp artifacts restore <slug>
 
 ## `mxtp hub` — hub server commands (Linux)
 
-Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`; legacy `mixtape-hub <cmd>` symlink also works):
+Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`):
 
 | Command | Description |
 |---|---|

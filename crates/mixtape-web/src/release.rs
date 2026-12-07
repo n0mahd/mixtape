@@ -202,17 +202,13 @@ pub fn client_builds_shown(dist: &Path) -> BTreeMap<String, ClientBuild> {
     })
 }
 
-/// The build file for `target` in `dist`, preferring `mxtp-<target>` and falling back to
-/// the legacy `mixtaped-<target>` name.
+/// The build file for `target` in `dist` (`mxtp-<target>`).
 #[must_use]
 pub fn dist_build_path(dist: &Path, target: &str) -> Option<PathBuf> {
-    for prefix in ["mxtp", "mixtaped"] {
-        let path = dist.join(format!("{prefix}-{target}"));
-        if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-            return Some(path);
-        }
-    }
-    None
+    let path = dist.join(format!("mxtp-{target}"));
+    std::fs::metadata(&path)
+        .is_ok_and(|m| m.is_file())
+        .then_some(path)
 }
 
 fn builds(

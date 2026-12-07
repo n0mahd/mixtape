@@ -200,9 +200,8 @@ else
 fi
 mkdir -p "$HOME/.local/bin"
 install -m 755 "$tmp" "$HOME/.local/bin/mxtp"
-ln -sf mxtp "$HOME/.local/bin/mixtaped"
 
-"$HOME/.local/bin/mixtaped" pair "$hub" "$code"
+"$HOME/.local/bin/mxtp" pair "$hub" "$code"
 {stop_earlier}{first_pass}"#
     )
 }
@@ -284,7 +283,7 @@ fn first_pass() -> String {
 # What the first pass will change, before it changes anything.
 echo
 echo "What mixtaped will change on this machine:"
-if ! "$HOME/.local/bin/mixtaped" run --dry-run; then
+if ! "$HOME/.local/bin/mxtp" run --dry-run; then
   echo "The plan had problems (above)." >&2
 fi
 echo
@@ -304,7 +303,7 @@ fi
 if [ "$start" = yes ]; then
   # The first pass, here, so its summary shows; then the timer or agent takes over.
   echo
-  if ! "$HOME/.local/bin/mixtaped" run --summary; then
+  if ! "$HOME/.local/bin/mxtp" run --summary; then
     echo "The first run had problems (above). mixtaped tries again within a minute." >&2
   fi
   echo
@@ -317,7 +316,7 @@ cat > "$units/mixtaped.service" <<'UNIT'
 # Folders outside the home that mixtaped writes to (project_roots in client.toml) stay
 # read-only under the unit's ProtectSystem=strict unless it names them. mixtaped prints
 # one ReadWritePaths= line per folder; only plain absolute paths are let through.
-"$HOME/.local/bin/mixtaped" sandbox-paths | grep -E '^ReadWritePaths=-/[^[:space:][:cntrl:]"\\%]+$' >> "$units/mixtaped.service" || true
+"$HOME/.local/bin/mxtp" sandbox-paths | grep -E '^ReadWritePaths=-/[^[:space:][:cntrl:]"\\%]+$' >> "$units/mixtaped.service" || true
 cat > "$units/mixtaped.timer" <<'UNIT'
 {TIMER}UNIT
 cat > "$units/mixtaped-wake.service" <<'UNIT'
@@ -326,7 +325,7 @@ systemctl --user daemon-reload
 if [ "$start" = no ]; then
   finished=yes
   echo "Nothing was changed. mixtaped is paired but doesn't run on its own yet. When you're ready:"
-  echo "  ~/.local/bin/mixtaped run --summary && systemctl --user enable --now mixtaped.timer mixtaped-wake.service"
+  echo "  ~/.local/bin/mxtp run --summary && systemctl --user enable --now mixtaped.timer mixtaped-wake.service"
   exit 0
 fi
 systemctl --user enable --now mixtaped.timer
@@ -384,7 +383,7 @@ fn macos_agents() -> String {
     rm -f "$agents/mixtaped.plist" "$agents/mixtaped-wake.plist"
     finished=yes
     echo "Nothing was changed. mixtaped is paired but doesn't run on its own yet. When you're ready:"
-    echo "  ~/.local/bin/mixtaped run --summary && mkdir -p ~/Library/LaunchAgents && mv ~/.local/share/mixtape/mixtaped.plist ~/.local/share/mixtape/mixtaped-wake.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$uid ~/Library/LaunchAgents/mixtaped.plist && launchctl bootstrap gui/$uid ~/Library/LaunchAgents/mixtaped-wake.plist"
+    echo "  ~/.local/bin/mxtp run --summary && mkdir -p ~/Library/LaunchAgents && mv ~/.local/share/mixtape/mixtaped.plist ~/.local/share/mixtape/mixtaped-wake.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$uid ~/Library/LaunchAgents/mixtaped.plist && launchctl bootstrap gui/$uid ~/Library/LaunchAgents/mixtaped-wake.plist"
     exit 0
   fi
   launchctl bootout "gui/$uid/dev.mixtapeai.mixtaped" 2>/dev/null || launchctl bootout "user/$uid/dev.mixtapeai.mixtaped" 2>/dev/null || true
@@ -452,16 +451,12 @@ fi
         .to_owned()
 }
 
-/// A client build, by operating system and architecture. Accepts both `mxtp-<os>-<arch>`
-/// and the legacy `mixtaped-<os>-<arch>` path so older machines self-update seamlessly.
+/// A `mxtp` build, by operating system and architecture (`mxtp-<os>-<arch>`).
 pub(crate) async fn binary(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Response, AppError> {
-    let target = name
-        .strip_prefix("mxtp-")
-        .or_else(|| name.strip_prefix("mixtaped-"))
-        .ok_or(AppError::NotFound)?;
+    let target = name.strip_prefix("mxtp-").ok_or(AppError::NotFound)?;
     let known = OSES
         .iter()
         .any(|os| ARCHES.iter().any(|arch| target == format!("{os}-{arch}")));
@@ -566,8 +561,8 @@ mod tests {
         let check = at(&text, "systemctl --user show-environment");
         let launchd = at(&text, "launchctl print \"user/$uid\"");
         let download = at(&text, "curl -sSL");
-        let pair = at(&text, "mixtaped\" pair \"$hub\" \"$code\"");
-        let run = at(&text, "mixtaped\" run --summary");
+        let pair = at(&text, "mxtp\" pair \"$hub\" \"$code\"");
+        let run = at(&text, "mxtp\" run --summary");
         let timer = at(
             &text,
             "systemctl --user enable --now mixtaped.timer\n# mixtaped wake",
@@ -587,11 +582,11 @@ mod tests {
     #[test]
     fn shows_the_plan_and_asks_once_before_the_first_pass() {
         let text = script();
-        let pair = at(&text, "mixtaped\" pair \"$hub\" \"$code\"");
-        let plan = at(&text, "mixtaped\" run --dry-run");
+        let pair = at(&text, "mxtp\" pair \"$hub\" \"$code\"");
+        let plan = at(&text, "mxtp\" run --dry-run");
         let ask = at(&text, "if (: </dev/tty) 2>/dev/null; then");
         let read = at(&text, "read -r answer </dev/tty");
-        let run = at(&text, "mixtaped\" run --summary");
+        let run = at(&text, "mxtp\" run --summary");
         assert!(
             pair < plan && plan < ask && ask < read && read < run,
             "{text}"
@@ -677,8 +672,8 @@ mod tests {
     #[test]
     fn stops_an_earlier_timer_after_pairing_and_asks_only_with_a_terminal() {
         let text = script();
-        let pair = at(&text, "mixtaped\" pair \"$hub\" \"$code\"");
-        let plan = at(&text, "mixtaped\" run --dry-run");
+        let pair = at(&text, "mxtp\" pair \"$hub\" \"$code\"");
+        let plan = at(&text, "mxtp\" run --dry-run");
         let timer = at(&text, "systemctl --user disable --now mixtaped.timer");
         let agent = at(
             &text,
@@ -870,9 +865,7 @@ mod tests {
     #[test]
     fn starts_the_wake_listener_after_the_timer_and_survives_without_it() {
         let text = script();
-        assert!(
-            text.contains(WAKE_SERVICE) && text.contains("ExecStart=%h/.local/bin/mixtaped wake")
-        );
+        assert!(text.contains(WAKE_SERVICE) && text.contains("ExecStart=%h/.local/bin/mxtp wake"));
         let written = at(&text, "cat > \"$units/mixtaped-wake.service\" <<'UNIT'");
         let reload = at(&text, "systemctl --user daemon-reload");
         let timer = at(
@@ -972,7 +965,7 @@ mod tests {
         let start = at(&text, "uid=\"$(id -u)\"");
         let git = at(&text, "command -v git");
         let download = at(&text, "echo \"Downloading mixtaped");
-        let pair = at(&text, "mixtaped\" pair \"$hub\" \"$code\"");
+        let pair = at(&text, "mxtp\" pair \"$hub\" \"$code\"");
         assert!(start < git && git < download && download < pair);
         let preflight = &text[start..download];
         let home = tempfile::tempdir().unwrap();
@@ -1099,7 +1092,7 @@ mod tests {
         std::fs::create_dir_all(home.path().join(".local/bin")).unwrap();
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let m = home.path().join(".local/bin/mixtaped");
+            let m = home.path().join(".local/bin/mxtp");
             std::fs::write(
                 &m,
                 format!("#!/bin/sh\n[ \"$1\" = sandbox-paths ] || exit 9\n{fake}\n"),

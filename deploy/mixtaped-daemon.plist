@@ -14,7 +14,7 @@
   <string>dev.mixtapeai.mixtaped-daemon</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__HOME__/.local/bin/mixtaped</string>
+    <string>__HOME__/.local/bin/mxtp</string>
     <string>daemon</string>
   </array>
   <key>EnvironmentVariables</key>

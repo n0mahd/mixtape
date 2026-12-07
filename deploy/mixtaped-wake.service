@@ -12,7 +12,7 @@
 Description=Mixtape client: apply a new update as soon as the hub has it
 
 [Service]
-ExecStart=%h/.local/bin/mixtaped wake --trigger=systemd
+ExecStart=%h/.local/bin/mxtp wake --trigger=systemd
 Restart=always
 RestartSec=5
 UMask=0077

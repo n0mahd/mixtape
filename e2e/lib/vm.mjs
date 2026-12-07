@@ -114,7 +114,7 @@ export const guestMixtaped = () => process.env.MIXTAPE_VM_MIXTAPED ?? MUSL_MIXTA
 export function publishGuestBuild(world) {
   const dist = path.join(world.state, "dist");
   fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
-  const file = path.join(dist, "mixtaped-linux-x86_64");
+  const file = path.join(dist, "mxtp-linux-x86_64");
   fs.copyFileSync(guestMixtaped(), file);
   fs.chmodSync(file, 0o755);
   const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");

@@ -11,7 +11,7 @@ Description=Mixtape client: apply the latest signed update
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/mixtaped run
+ExecStart=%h/.local/bin/mxtp run
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

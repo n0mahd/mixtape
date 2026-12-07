@@ -116,8 +116,6 @@ fi
 config="$HOME/.config/mixtape/hub.toml"
 unit="$HOME/.config/systemd/user/mixtape-hub.service"
 bin="$HOME/.local/bin/mxtp"
-hub_link="$HOME/.local/bin/mixtape-hub"
-client_link="$HOME/.local/bin/mixtaped"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/mixtape-hub"
 
 # A plain `key = "value"` from the existing hub.toml, with ~/ expanded.
@@ -276,9 +274,9 @@ fi
 
 say "This will:"
 if ((use_download)); then
-  say "  - download mxtp ($arch) from GitHub release ${release_tag:-$release_url}, verify its SHA-256, and install it as $bin (with mixtape-hub and mixtaped links)"
+  say "  - download mxtp ($arch) from GitHub release ${release_tag:-$release_url}, verify its SHA-256, and install it as $bin"
 else
-  say "  - build mxtp and install it as $bin (with mixtape-hub and mixtaped links)"
+  say "  - build mxtp and install it as $bin"
 fi
 if ((write_config)); then
   say "  - write $config, letting in the Tailscale login $login"
@@ -357,8 +355,6 @@ fi
 # --- Install -------------------------------------------------------------------------
 
 install -Dm755 "$hub_bin" "$bin"
-ln -sf mxtp "$hub_link"
-ln -sf mxtp "$client_link"
 if ((use_download)); then
   if ((${#client_assets[@]})); then
     # The service wants its state folder closed to others (StateDirectoryMode=0700).

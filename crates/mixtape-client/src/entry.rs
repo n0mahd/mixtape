@@ -63,8 +63,8 @@ usage:
 The hub, from the terminal (with the CLI token `login` saved; add --json for the hub's answer):
 ";
 
-/// Runs the client CLI with `prog` (`mxtp` or `mixtaped`, for `--version`) and `args`.
-pub fn run_cli(prog: &str, args: &[String]) -> ExitCode {
+/// Runs the client CLI with `args` (excluding `argv[0]`).
+pub fn run_cli(args: &[String]) -> ExitCode {
     // The built-in Artifacts hook: before anything that could fail, since it always exits 0.
     if args == ["artifacts", "nudge"] {
         crate::builtin_artifacts::nudge_stdin();
@@ -113,7 +113,7 @@ pub fn run_cli(prog: &str, args: &[String]) -> ExitCode {
                 None => Err(USAGE.to_owned()),
             },
             ["--version" | "-V"] => {
-                println!("{prog} {}", env!("CARGO_PKG_VERSION"));
+                println!("mxtp {}", env!("CARGO_PKG_VERSION"));
                 Ok(ExitCode::SUCCESS)
             }
             ["status"] => status(&paths),

@@ -1820,8 +1820,8 @@ mod tests {
         let _ = unlock(&hub).await;
 
         let dist = hub.home.join("state/dist");
-        std::fs::write(dist.join("mixtaped-linux-x86_64"), b"a newer build").unwrap();
-        std::fs::write(dist.join("mixtaped-macos-aarch64"), b"a mac build").unwrap();
+        std::fs::write(dist.join("mxtp-linux-x86_64"), b"a newer build").unwrap();
+        std::fs::write(dist.join("mxtp-macos-aarch64"), b"a mac build").unwrap();
         std::fs::write(hub.knowledge.join("AGENTS.md"), "# Routine change\n").unwrap();
         git(&hub.knowledge, &["add", "AGENTS.md"]);
         git(
