@@ -3701,3 +3701,23 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - Tests: `the_desktop_app_signs_in_through_an_approving_browser` in
   `crates/mixtape-web/src/edit.rs`, the hand-off store's tests in `app_signin.rs`, and
   `desktop/src/hub_window.rs` (only the hub's own origin stays in the window).
+
+## 0120 · 2026-12-07 · Unified gateway mode in `mcp.toml` (`gateway_mode = "unified"`)
+
+- **Context.** Even with `/gateway/all` and `mixtaped mcp-proxy` live (`0114`), `mixtaped`
+  still wired one separate entry per hub/remote server into Claude Code, OpenCode, and Pi,
+  and left Codex and Antigravity without gateway access because they cannot read a token
+  from a file.
+- **Decision.**
+  - Add an optional top-level `gateway_mode = "unified"` (default `"per-server"`) in
+    `mcp.toml` (`mixtape-core::catalog::mcp::GatewayMode`, `mixtape-fs::mcp::parse_mcp`).
+  - When `gateway_mode = "unified"`, `mixtaped` (`crates/mixtape-client/src/plan/mcp.rs`)
+    collapses all allowed hub/remote servers into a single `mixtape-gateway` entry pointing
+    to `<hub>/gateway/all` (alongside the built-in `mixtape` server) for token-file
+    harnesses (Claude Code, OpenCode, Pi), and automatically wires `mixtaped mcp-proxy`
+    stdio entries (`mixtape` and `mixtape-gateway`) for Codex and Antigravity whenever
+    `~/.local/bin/mixtaped` is present — keeping gateway tokens strictly in 0600 files.
+- **Consequences.** Backwards compatible (`"per-server"` remains the default); switching
+  `mcp.toml` to `gateway_mode = "unified"` lets `mixtaped` automatically replace old
+  per-server gateway entries with the single lazy `/gateway/all` gateway across every
+  supported harness.

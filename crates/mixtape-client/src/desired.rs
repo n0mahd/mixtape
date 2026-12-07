@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mixtape_core::catalog::hook_command::{self, PathAt};
-use mixtape_core::catalog::mcp::LocalServer;
+use mixtape_core::catalog::mcp::{GatewayMode, LocalServer};
 use mixtape_core::catalog::mcp_gateway::GatewayServer;
 use mixtape_core::catalog::{
     ClaudeAgentsMd, DefKind, Definition, HookManifest, MCP_FILE, PLACEMENTS_FILE, Placement,
@@ -23,6 +23,8 @@ const MAX_HOOK_TOML: u64 = 64 * 1024;
 /// The servers in `mcp.toml`.
 #[derive(Clone, Debug, Default)]
 pub struct McpDesired {
+    /// How gateway servers are wired into harnesses (`per-server` or `unified`).
+    pub gateway_mode: GatewayMode,
     pub servers: Vec<LocalServer>,
     /// Hub and remote servers, reached through the hub's gateway.
     pub gateway: Vec<GatewayServer>,
@@ -616,6 +618,7 @@ fn mcp(knowledge: &Path, committed: &Committed, problems: &mut Vec<String>) -> O
                 problems.push(format!("MCP server {name} skipped: {message}"));
             }
             Some(McpDesired {
+                gateway_mode: list.gateway_mode,
                 servers: list.servers,
                 gateway: list.gateway,
                 skipped: list.skipped,

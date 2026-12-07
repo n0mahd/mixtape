@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use mixtape_core::release::remote_key;
 
-use mixtape_core::catalog::mcp::{LocalServer, MCP_VERSION, McpError, McpServerDef};
+use mixtape_core::catalog::mcp::{GatewayMode, LocalServer, MCP_VERSION, McpError, McpServerDef};
 use mixtape_core::catalog::mcp_gateway::{GatewayDef, GatewayServer};
 use mixtape_core::catalog::secret::looks_secret;
 
@@ -83,6 +83,8 @@ fn shown_name(name: &str) -> String {
 /// What `mcp.toml` gave.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct McpList {
+    /// How `mixtaped` exposes gateway servers to harnesses (`per-server` or `unified`).
+    pub gateway_mode: GatewayMode,
     /// Local servers: each machine starts them itself.
     pub servers: Vec<LocalServer>,
     /// Hub and remote servers: agents reach them through the hub's gateway.
@@ -107,9 +109,12 @@ pub struct McpFileError(pub String);
 pub fn parse_mcp(text: &str) -> Result<McpList, McpFileError> {
     let table: toml::Table =
         toml::from_str(text).map_err(|e| McpFileError(at_line(text, e.span())))?;
-    if let Some(key) = table.keys().find(|k| *k != "version" && *k != "servers") {
+    if let Some(key) = table
+        .keys()
+        .find(|k| *k != "version" && *k != "servers" && *k != "gateway_mode")
+    {
         return Err(McpFileError(format!(
-            "unknown key `{}`; expected `version` and `servers`",
+            "unknown key `{}`; expected `version`, `gateway_mode` and `servers`",
             shown_name(key)
         )));
     }
@@ -122,12 +127,25 @@ pub fn parse_mcp(text: &str) -> Result<McpList, McpFileError> {
         }
         None => return Err(McpFileError("`version = 1` is missing".to_owned())),
     }
+    let gateway_mode = match table.get("gateway_mode") {
+        None => GatewayMode::PerServer,
+        Some(toml::Value::String(s)) if s == "per-server" => GatewayMode::PerServer,
+        Some(toml::Value::String(s)) if s == "unified" => GatewayMode::Unified,
+        Some(_) => {
+            return Err(McpFileError(
+                "`gateway_mode` must be `\"per-server\"` or `\"unified\"`".to_owned(),
+            ));
+        }
+    };
+    let mut out = McpList {
+        gateway_mode,
+        ..McpList::default()
+    };
     let servers = match table.get("servers") {
-        None => return Ok(McpList::default()),
+        None => return Ok(out),
         Some(toml::Value::Table(t)) => t,
         Some(_) => return Err(McpFileError("`servers` must be a table".to_owned())),
     };
-    let mut out = McpList::default();
     for (name, value) in servers {
         match server(name, value) {
             Ok(Server::Local(s)) => out.servers.push(s),
@@ -974,6 +992,27 @@ mod edit_tests {
                 .unwrap_err()
                 .0
                 .contains(fake)
+        );
+    }
+
+    #[test]
+    fn gateway_mode_parses_and_survives_edits() {
+        let unified = parse_mcp("version = 1\ngateway_mode = \"unified\"\n").unwrap();
+        assert_eq!(unified.gateway_mode, GatewayMode::Unified);
+        let default = parse_mcp("version = 1\n").unwrap();
+        assert_eq!(default.gateway_mode, GatewayMode::PerServer);
+        assert!(parse_mcp("version = 1\ngateway_mode = \"bogus\"\n").is_err());
+
+        let edited = set_server(
+            "version = 1\ngateway_mode = \"unified\"\n",
+            None,
+            "browser",
+            &input("playwright-mcp"),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_mcp(&edited).unwrap().gateway_mode,
+            GatewayMode::Unified
         );
     }
 }

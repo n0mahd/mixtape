@@ -33,6 +33,9 @@ pub const BUILTIN_SERVER: &str = "mixtape";
 /// The reserved server name for the hub's unified lazy MCP meta-endpoint (`/gateway/all`).
 pub const META_SERVER: &str = "all";
 
+/// The harness entry name written for `/gateway/all` when `gateway_mode = "unified"`.
+pub const UNIFIED_GATEWAY_ENTRY: &str = "mixtape-gateway";
+
 /// The largest `mcp.toml` Mixtape reads, on the hub's check before sending and on every
 /// machine alike, so a machine never runs servers the owner wasn't shown.
 pub const MCP_MAX_BYTES: u64 = 256 * 1024;
@@ -51,6 +54,18 @@ pub enum McpKind {
     Hub,
     /// A remote server reached through the gateway.
     Remote,
+}
+
+/// How `mixtaped` wires gateway (`hub` and `remote`) servers into each harness.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GatewayMode {
+    /// One entry per gateway server (default).
+    #[default]
+    PerServer,
+    /// One unified lazy entry (`mixtape-gateway` → `/gateway/all`) for all gateway servers,
+    /// plus `mixtaped mcp-proxy` stdio entries for harnesses that can't read token files.
+    Unified,
 }
 
 /// Which harnesses get a server.

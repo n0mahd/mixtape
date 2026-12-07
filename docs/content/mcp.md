@@ -116,7 +116,19 @@ Every `kind = "hub"` server runs inside a `bubblewrap` (`bwrap`) sandbox:
 
 ## Unified lazy endpoint (`/gateway/all`) and `mixtaped mcp-proxy`
 
-Instead of loading dozens of MCP servers and hundreds of tool schemas into every agent session upfront, point any MCP client at **`<hub>/gateway/all`** (or run `mixtaped mcp-proxy all` for stdio clients). It exposes four compact tools:
+Instead of loading dozens of MCP servers and hundreds of tool schemas into every agent session upfront, set **`gateway_mode = "unified"`** at the top of `mcp.toml` (default is `"per-server"`):
+
+```toml
+version = 1
+gateway_mode = "unified"
+```
+
+When enabled, `mixtaped` replaces per-server gateway entries with a single **`mixtape-gateway`** entry pointing at **`<hub>/gateway/all`** (alongside the built-in `mixtape` server):
+
+- **Claude Code, OpenCode, Pi:** native HTTP endpoint with private token-file auth.
+- **Codex, Antigravity:** automatic stdio bridge via `~/.local/bin/mixtaped mcp-proxy all` (and `mixtaped mcp-proxy mixtape`) reading the 0600 gateway token directly from disk, so zero secrets ever touch agent configs.
+
+`/gateway/all` exposes four compact tools:
 
 - **`search`**: keyword search across every server authorized for that machine (returns `<server>.<tool>` paths, effect badges, and parameter names).
 - **`describe`**: load full JSON input schemas on demand for 1–20 `<server>.<tool>` paths.

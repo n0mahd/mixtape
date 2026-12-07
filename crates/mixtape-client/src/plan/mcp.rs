@@ -8,8 +8,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use mixtape_core::catalog::mcp::{LocalServer, expand_home, paths_named};
-use mixtape_core::kernel::HarnessKind;
+use mixtape_core::catalog::mcp::{GatewayMode, LocalServer, expand_home, paths_named};
+use mixtape_core::catalog::mcp_gateway::GatewayServer;
+use mixtape_core::kernel::{HarnessKind, Slug};
 use mixtape_harness::mcp::{
     CLAUDE_PLUGIN_DIR, ClaudePlugin, Known, McpEntry, PLUGIN_FILES, claude_plugin,
     claude_user_servers, fingerprint, is_mixtape_plugin, managed_servers, mcp_config,
@@ -204,24 +205,7 @@ pub(super) fn plan(
             .filter(|s| s.wants(kind))
             .map(|s| resolve(s, &home_str))
             .collect();
-        // Built-in Core Mixtape MCP server plus hub and remote servers: only the gateway's
-        // address and a reference to this login's token files, for the agents that read a
-        // token from a file (Claude Code, OpenCode, Pi).
-        if reads_token_file(kind)
-            && let Some(access) = &desired.access
-        {
-            let builtin = mixtape_core::catalog::mcp::BUILTIN_SERVER;
-            if !entries.iter().any(|e| e.name.as_str() == builtin) {
-                entries.push(McpEntry::builtin_mixtape(access.reference(builtin)));
-            }
-            entries.extend(
-                desired
-                    .gateway
-                    .iter()
-                    .filter(|s| s.wants(kind) && s.allows_machine(&desired.machine))
-                    .map(|s| McpEntry::gateway(s.name.clone(), access.reference(s.name.as_str()))),
-            );
-        }
+        append_gateway_entries(home, kind, desired, &mut entries);
         if kind == HarnessKind::ClaudeCode {
             claude(plan, home, &entries);
         } else {
@@ -230,6 +214,7 @@ pub(super) fn plan(
             let mut leave = desired.skipped.clone();
             if desired.access.is_none() {
                 leave.insert(mixtape_core::catalog::mcp::BUILTIN_SERVER.to_owned());
+                leave.insert(mixtape_core::catalog::mcp::UNIFIED_GATEWAY_ENTRY.to_owned());
                 leave.extend(desired.gateway.iter().map(|s| s.name.to_string()));
             }
             let (step, p) = harness_step(plan, home, kind, &path, entries, &leave);
@@ -516,4 +501,182 @@ fn remove_plugin(plan: &mut Plan, dir: PathBuf, manifest: Option<&[u8]>, servers
         why,
     });
     plan.actions.push(Action::RemoveDir { path: dir, why });
+}
+
+/// Appends built-in `mixtape` and hub/remote gateway entries for `kind`.
+fn append_gateway_entries(
+    home: &Path,
+    kind: HarnessKind,
+    desired: &McpDesired,
+    entries: &mut Vec<McpEntry>,
+) {
+    let Some(access) = &desired.access else {
+        return;
+    };
+    let allowed_gateway: Vec<&GatewayServer> = desired
+        .gateway
+        .iter()
+        .filter(|s| s.wants(kind) && s.allows_machine(&desired.machine))
+        .collect();
+    let builtin = mixtape_core::catalog::mcp::BUILTIN_SERVER;
+    let unified = mixtape_core::catalog::mcp::UNIFIED_GATEWAY_ENTRY;
+    let meta = mixtape_core::catalog::mcp::META_SERVER;
+    if reads_token_file(kind) {
+        if !entries.iter().any(|e| e.name.as_str() == builtin) {
+            entries.push(McpEntry::builtin_mixtape(access.reference(builtin)));
+        }
+        match desired.gateway_mode {
+            GatewayMode::PerServer => {
+                entries.extend(
+                    allowed_gateway.iter().map(|s| {
+                        McpEntry::gateway(s.name.clone(), access.reference(s.name.as_str()))
+                    }),
+                );
+            }
+            GatewayMode::Unified => {
+                if !allowed_gateway.is_empty()
+                    && !entries.iter().any(|e| e.name.as_str() == unified)
+                {
+                    let slug =
+                        Slug::new(unified).expect("unified gateway entry name is a valid slug");
+                    entries.push(McpEntry::gateway(slug, access.reference(meta)));
+                }
+            }
+        }
+    } else if desired.gateway_mode == GatewayMode::Unified
+        && let Some(proxy_bin) = proxy_command(home)
+    {
+        if !entries.iter().any(|e| e.name.as_str() == builtin) {
+            entries.push(proxy_entry(builtin, builtin, &proxy_bin));
+        }
+        if !allowed_gateway.is_empty() && !entries.iter().any(|e| e.name.as_str() == unified) {
+            entries.push(proxy_entry(unified, meta, &proxy_bin));
+        }
+    }
+}
+
+/// Path to this login's installed `mixtaped` binary for `mcp-proxy`, when present.
+fn proxy_command(home: &Path) -> Option<String> {
+    let bin = home.join(".local/bin/mixtaped");
+    bin.is_file().then(|| bin.to_string_lossy().into_owned())
+}
+
+/// A stdio MCP entry bridging a harness without token-file support to `<hub>/gateway/<target>`.
+fn proxy_entry(name: &str, target: &str, proxy_bin: &str) -> McpEntry {
+    McpEntry {
+        name: Slug::new(name).expect("proxy entry name is a valid slug"),
+        command: proxy_bin.to_owned(),
+        args: vec!["mcp-proxy".to_owned(), target.to_owned()],
+        env: BTreeMap::new(),
+        gateway: None,
+    }
+}
+
+#[cfg(test)]
+mod unified_tests {
+    use super::*;
+    use crate::desired::McpDesired;
+    use crate::gateway::Access;
+    use mixtape_core::catalog::mcp_gateway::GatewayServer;
+    use mixtape_harness::Layout;
+
+    fn remote(name: &str) -> GatewayServer {
+        let toml = format!(
+            "version = 1\n[servers.{name}]\nkind = \"remote\"\nurl = \"https://example.invalid/mcp\"\nkey = \"{name}\"\n"
+        );
+        mixtape_fs::mcp::parse_mcp(&toml)
+            .unwrap()
+            .gateway
+            .pop()
+            .unwrap()
+    }
+
+    fn render_text(steps: &BTreeMap<PathBuf, Step>, path: &Path) -> String {
+        let step = steps.get(path).expect("step for harness");
+        match (step.render)(None).expect("render") {
+            Change::Write(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            other => panic!("expected Change::Write, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unified_mode_wires_single_gateway_all_and_proxy_for_codex_and_antigravity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let bin = home.join(".local/bin/mixtaped");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let refs: Vec<&Layout> = mixtape_harness::layouts()
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l.kind,
+                    HarnessKind::ClaudeCode
+                        | HarnessKind::Pi
+                        | HarnessKind::Codex
+                        | HarnessKind::Antigravity
+                )
+            })
+            .collect();
+        let desired = McpDesired {
+            gateway_mode: GatewayMode::Unified,
+            servers: Vec::new(),
+            gateway: vec![remote("email"), remote("fantasy")],
+            skipped: BTreeSet::new(),
+            access: Some(Access {
+                base: "https://hub.example/gateway/".to_owned(),
+                dir: home.join(".local/state/mixtape-client/gateway"),
+            }),
+            machine: "laptop".to_owned(),
+        };
+        let mut p = Plan::default();
+        let (steps, _) = super::plan(
+            &mut p,
+            home,
+            &refs,
+            &desired,
+            &mixtape_fs::mcp::Unpinned::default(),
+        );
+        // Claude plugin writes mixtape + mixtape-gateway (/gateway/all), NOT individual servers.
+        let claude_bytes = p
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::WriteFile { path, bytes, .. } if path.ends_with(".mcp.json") => {
+                    Some(String::from_utf8_lossy(bytes).into_owned())
+                }
+                _ => None,
+            })
+            .expect("claude .mcp.json");
+        assert!(claude_bytes.contains("/gateway/mixtape"), "{claude_bytes}");
+        assert!(claude_bytes.contains("/gateway/all"), "{claude_bytes}");
+        assert!(!claude_bytes.contains("/gateway/email"), "{claude_bytes}");
+        assert!(!claude_bytes.contains("/gateway/fantasy"), "{claude_bytes}");
+
+        // Pi gets mixtape + mixtape-gateway (/gateway/all).
+        let pi_bytes = render_text(&steps, &home.join(".pi/agent/mcp.json"));
+        assert!(pi_bytes.contains("/gateway/all"), "{pi_bytes}");
+        assert!(!pi_bytes.contains("/gateway/email"), "{pi_bytes}");
+
+        // Codex gets stdio mixtaped mcp-proxy mixtape + mixtaped mcp-proxy all.
+        let codex_bytes = render_text(&steps, &home.join(".codex/config.toml"));
+        assert!(
+            codex_bytes.contains("[mcp_servers.mixtape]"),
+            "{codex_bytes}"
+        );
+        assert!(
+            codex_bytes.contains("[mcp_servers.mixtape-gateway]"),
+            "{codex_bytes}"
+        );
+        assert!(
+            codex_bytes.contains("\"mcp-proxy\", \"all\""),
+            "{codex_bytes}"
+        );
+
+        // Antigravity gets stdio mixtaped mcp-proxy mixtape + mixtaped mcp-proxy all.
+        let ag_bytes = render_text(&steps, &home.join(".gemini/config/mcp_config.json"));
+        assert!(ag_bytes.contains("\"mixtape-gateway\""), "{ag_bytes}");
+        assert!(ag_bytes.contains("\"mcp-proxy\""), "{ag_bytes}");
+        assert!(ag_bytes.contains("\"all\""), "{ag_bytes}");
+    }
 }
