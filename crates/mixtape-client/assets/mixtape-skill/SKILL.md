@@ -1,6 +1,6 @@
 ---
 name: mixtape
-description: Manage the user's shared Mixtape setup — add or update skills, instructions, memory notes, hooks, MCP servers, and check synced machines directly on the Mixtape hub rather than editing local read-only copies.
+description: Manage the user's shared Mixtape setup — add or update skills, instructions, memory notes, hooks, MCP servers, check synced machines, fix what the hub flags (duplicate MCP servers, hooks that run scripts outside Mixtape, machine faults) and bring in skills, MCP servers, hooks and notes found outside Mixtape, directly on the Mixtape hub rather than editing local read-only copies.
 ---
 
 # Mixtape
@@ -27,6 +27,7 @@ Every paired machine has a `mixtape` MCP server. Read before you write:
 - `mixtape_status`, `list_machines`: the hub, its counts and the synced machines
 - `list_skills`, `read_skill`; `list_instructions`, `read_instruction`; `list_memory`,
   `read_memory`; `list_hooks`, `read_hook`; `list_mcp_servers`; `list_proposals`
+- `list_review_items`: everything the hub flags, each with its fix (see section 3)
 
 Write (each call is one git commit on the hub):
 
@@ -38,47 +39,52 @@ Write (each call is one git commit on the hub):
   `agent`, `on`). Limit to projects: `set_skill_placement` with `only_projects`
 - Memory note: `upsert_memory` (`name` such as `deploy-notes`, full `content`)
 - Instructions: `upsert_instruction` (`scope` `global` or a project, `file`, `content`)
-- Hooks are the owner's: a hook is a script every machine runs, so the MCP server can't
-  write one. Ask the user to add or change it on the hub's Hooks page.
+- Hooks: you can't write one (every machine runs it). `bring_in` those the hub found
+  outside Mixtape (section 3); for a new one, send the user to the hub's Hooks page.
 - The hub refuses a write holding a secret or text its content scanner flags (overriding
   instructions, sending secrets out, download-and-run, hidden characters), and files you
-  write are never executable. Report the refusal; the user can make that change themselves.
+  write are never executable. Report the refusal, never work around it locally.
 
-## 3. The `mixtaped` CLI
+## 3. Fix what the hub flags; fold in what's outside Mixtape
 
-Use it when the user wants terminal commands or a script. It needs a CLI token saved
-once with `mixtaped login <hub-url>`. Add `--json` to read commands for machine output.
+For "fix my Mixtape issues", onboarding a machine, duplicate MCP servers or hooks pointing
+outside Mixtape: call `list_review_items`, act on each item's `fix`, report, list again.
+- `bring_in`: call `bring_in` with the `id`s (or `all: true`). The hub copies what it
+  found itself, byte for byte, never what you send; `left` says why anything stayed.
+- `on_machine`: do `how` on the machine named, such as removing a hand-made duplicate MCP
+  entry (back up first; Claude Code: `claude mcp remove <name> -s user`). Never remove
+  an entry marked `mixtape`. If that machine isn't yours, tell the user which and where.
+- `tool`: fix it with the write tools above. `owner`: give the user `how`; keys move into
+  Secrets only through the owner's own Import.
+
+## 4. The `mixtaped` CLI
+
+For terminal commands or scripts, after `mixtaped login <hub-url>` once (`--json` to parse):
 
     mixtaped skills list --json
     mixtaped skills add ./my-skill            # or: mixtaped skills add owner/repo --name pdf
-    mixtaped skills edit pdf --file SKILL.md
     mixtaped skills toggle pdf --agent codex --off
     mixtaped memory set deploy-notes --file notes.md
     mixtaped instructions set global --file AGENTS.md
     mixtaped mcp secrets set search-api-key   # reads the value from stdin or a hidden prompt
-    mixtaped proposals list
     mixtaped sync status
     mixtaped status                           # this machine: pairing and pending changes
 
-## 4. Security and sync
+## 5. Security and sync
 
-- Your MCP writes and CLI changes are committed on the hub and **sync to the owner's
-  machines in the background** once the owner has turned background sync on with their
-  passkey (the write's answer says `"syncing": true`). Tell the user plainly: "Saved to
-  your Mixtape hub; it syncs to your machines on its own." If sync is paused, the answer
-  says so: tell the user to resume it on the hub's Settings.
+- Your writes commit on the hub and **sync to the owner's machines in the background**
+  once the owner turns background sync on (the answer says `"syncing": true`): "Saved to
+  your Mixtape hub; it syncs to your machines on its own." Paused: resume it on Settings.
 - A new passkey list or a new `mixtaped` build always waits for the owner's own passkey.
 - Never put an API key or token in `mcp.toml`, a skill, a hook or git. Ask the user to
   store it under **MCP → Secrets** on the hub (or `mixtaped mcp secrets set <name>`) and
   reference it as `{secret:<name>}`. Never ask the user to paste a secret into chat.
-- If the hub refuses a write, report its reason; don't work around it locally.
 - Cookies (when on): `mixtaped cookies status|doctor` here; never read or print cookie
   values. Turning it on, Keep and Revoke all are the owner's, on the hub.
 - Artifacts (when on): publish a page with `publish_artifact` or `mixtaped artifacts
   publish`, then give the user the hub link; on a public or shared one it lands in preview.
 
-## 5. Full documentation
+## 6. Full documentation
 
-When you need full setup steps, MCP tool schemas, CLI flags, harness paths or
-troubleshooting, fetch plain Markdown from `https://docs.mixtapeai.dev/llms.txt` (or
-`/mcp-tools.md`, `/cli.md`, `/harnesses.md`, `/cookies.md`, `/artifacts.md`, `/llms-full.txt`).
+For setup, tool schemas, CLI flags, harness paths or troubleshooting, fetch Markdown from
+`https://docs.mixtapeai.dev/llms.txt` (or `/mcp-tools.md`, `/cli.md`, `/llms-full.txt`).

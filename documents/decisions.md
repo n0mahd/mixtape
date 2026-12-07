@@ -3613,3 +3613,54 @@ machine fault at all: a global skill whose only project has its own skill of tha
   `a_projects_own_skill_shadows_a_global_one_and_the_report_says_so_by_kind` in
   `crates/mixtape-client/tests/projects.rs`; the kinds in
   `crates/mixtape-client/tests/self_update.rs`.
+
+## 00XX · 2026-12-06 · Agents fold in what the hub finds
+- **Context.** The owner asked whether an agent given `/mixtape` could act on "remove any
+  duplicate MCPs, and fix references to files outside Mixtape". It couldn't: the built-in
+  MCP server showed problems only as counts and sentences, had no tool for MCP servers,
+  hooks, notes or subagents found outside Mixtape, and since decision 0109 wrote no hooks.
+  Onboarding a machine meant the owner pressing every Bring in by hand. Asked whether
+  code (MCP servers, hooks) folded in by an agent should wait for a tap, the owner chose
+  that agents do everything, syncing at once like the rest.
+- **Decision.**
+  - `list_review_items` (`crates/mixtape-web/src/core_mcp/review.rs`) lists everything
+    the hub flags, each with `fix`: `bring_in` (with an `id`), `on_machine` (what to do by
+    hand on the machine named, such as taking a hand-made duplicate MCP entry out of an
+    agent's own config, with Claude Code's `claude mcp remove`), `tool` (a store problem
+    another write tool fixes) or `owner` (a hub link and why). It covers Home's problems
+    and notices, outside skills, notes, hooks, subagents and MCP servers on the hub's
+    machine, hooks whose `run.sh` calls a script outside Mixtape, duplicate MCP servers on
+    the hub's machine (its files) and on others (their reports' `mcp_by_hand`), machines'
+    faults and machines' proposals.
+  - `bring_in` takes those ids (or `all: true`) and runs the owner's planners as
+    `Actor::Agent`: `import::plan_bring_skills|notes|hooks`,
+    `hook_repair::plan_bring_script` or `plan_this_machine`, `subagent_ops::plan_bring_in`,
+    `mcp::outside_input` (split out of the page's Import, so both check a server the same
+    way) and `proposal_review::approve_as`. One commit for the knowledge repo's files, one
+    for `mcp.toml`, one per subagent and proposal. Copies of one server in several agents
+    must agree, or the owner picks.
+  - What stays the owner's: an agent names items only by id and the hub reads them again
+    from its own scan, so nothing the agent sends is copied; an item with a key-shaped line
+    or text the content scanner flags is left (`left` says why); a server whose config
+    holds a key moves only through the owner's confirmed Import with its tap; a remote
+    server without one stays by hand. Mixtape itself still never edits an entry it didn't
+    write in a harness's config: the agent takes out duplicates by hand, on its machine.
+  - The built-in `mixtape` skill gains "Fix what the hub flags": list, bring in, fix
+    `on_machine` items, hand `owner` items over, list again.
+- **Consequences.**
+  - Trade-off, accepted by the owner: decision 0109's wall is lower. A prompt-injected
+    agent that can write one machine's agent config (a hook in `~/.claude/settings.json`,
+    an MCP server in `~/.claude.json`) on the hub's machine, and then call `bring_in`, gets
+    that code onto every machine at the next sync. What still bounds it: only what sits on
+    the hub's own machine comes in; scanner-flagged text and keys stay; every commit says
+    `Mixtape-Change: mcp`; Pause sync holds it; Settings lists every update.
+  - Outside items on machines other than the hub's are seen only through their reports
+    and proposals; a skill or hook outside Mixtape there isn't listed until that machine
+    proposes it.
+  - Executable files come in with their execute bits (a hook's carried script, a skill's
+    script), as the owner's Bring in does.
+- Tests: `an_agent_lists_what_the_hub_flags_and_brings_in_what_it_can` and
+  `an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside` in
+  `crates/mixtape-web/tests/core_mcp.rs`; the tool list in
+  `initialize_ping_notifications_and_tools_list_follow_mcp_spec`; `node docs/build.mjs
+  --check` for the reference page.

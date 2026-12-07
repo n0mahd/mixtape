@@ -172,6 +172,37 @@
     }
   },
   {
+    "name": "list_review_items",
+    "description": "Everything the hub flags, each with its fix: Home's To review (store problems, notices), what sits outside Mixtape on the hub's machine (skills, notes, hooks, subagents, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Each item has `fix`: \"bring_in\" (call bring_in with its `id`), \"on_machine\" (do what `how` says on the machine named, e.g. remove a hand-made duplicate MCP entry), \"tool\" (fix it with the other Mixtape tools) or \"owner\" (give the owner `how`, a hub link). Never file contents or key values.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "bring_in",
+    "description": "Fold items from list_review_items into Mixtape by id (or all: true for every item whose fix is \"bring_in\"): outside skills, notes, hooks, subagents and local MCP servers, a hook's outside script, and machines' proposals. The hub reads each again from its own scan, so it comes in byte for byte; it commits on the hub and background sync sends it to every machine. An item whose text the content scanner flags or that holds a key is left for the owner; `left` says why for each.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 200,
+          "description": "Ids from list_review_items, such as \"mcp:browser\", \"skill:pdf\", \"hook-script:guard\"."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Bring in every item list_review_items offers to bring in."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "upsert_skill",
     "description": "Create or update a skill's SKILL.md and optional supporting text files in one git commit. Files are written without execute bits, and text the content scanner flags (instruction overrides, sending secrets out, download-and-run, hidden characters, script markup) or a secret is refused. Background sync carries the change to the owner's machines.",
     "inputSchema": {

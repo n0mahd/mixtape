@@ -11,12 +11,15 @@
 //! passkey signed (decision 0108); while it is paused, they wait for the owner to resume.
 //!
 //! Because an agent can be steered by text it reads, this surface is narrower than the
-//! owner's (decision 0109): it writes no hooks (no `upsert_hook`: a hook is a script every
-//! paired machine runs), never sets an execute bit, and refuses a secret or any text the
-//! content scanner ([`mixtape_core::scan`]) flags in what it writes.
+//! owner's (decision 0109): it writes no hook of its own (no `upsert_hook`: a hook is a
+//! script every paired machine runs), never sets an execute bit on what it sends, and
+//! refuses a secret or any text the content scanner ([`mixtape_core::scan`]) flags in what
+//! it writes. `bring_in` (`review`) folds in what the hub itself found outside Mixtape,
+//! named by id and copied as it is, leaving anything flagged or keyed for the owner.
 
 mod artifacts;
 pub(crate) mod read;
+mod review;
 mod schema;
 pub(crate) mod write;
 
@@ -276,6 +279,8 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
         "read_memory" => read::read_memory(s, args).await,
         "list_mcp_servers" => read::list_mcp_servers(s).await,
         "list_machines" => read::list_machines(s),
+        "list_review_items" => review::list_review_items(s).await,
+        "bring_in" => review::bring_in(s, machine, args).await,
         "upsert_skill" => write::into_tool(s, write::upsert_skill(s, agent, args).await),
         "delete_skill" => write::into_tool(s, write::delete_skill(s, agent, args).await),
         "set_skill_placement" => {

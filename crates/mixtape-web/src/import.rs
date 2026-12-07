@@ -201,7 +201,7 @@ pub(crate) fn query(s: &str) -> String {
 }
 
 /// Whether a skill row is for Bring all in: importable, not left outside, no clash.
-fn plain_import(item: &OutsideSkill) -> bool {
+pub(crate) fn plain_import(item: &OutsideSkill) -> bool {
     !item.kept && item.blocked().is_none() && item.clash.is_none()
 }
 
@@ -397,7 +397,7 @@ pub struct HooksOutside {
 /// Why a hook can't come in: [`OutsideHook::blocked`] (which counts a secret in its
 /// command), or it can run on this machine only and `machine` (this machine's paired name)
 /// is unknown.
-fn hook_blocked(h: &OutsideHook, machine: &Result<String, String>) -> Option<String> {
+pub(crate) fn hook_blocked(h: &OutsideHook, machine: &Result<String, String>) -> Option<String> {
     h.blocked().or_else(|| {
         h.carry
             .machine_only

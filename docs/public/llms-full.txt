@@ -1374,8 +1374,8 @@ Reading those files is fine. Editing them locally will be set aside or overwritt
 
 Every paired machine has access to the `mixtape` MCP server (via `<hub>/gateway/mixtape` for Claude Code, OpenCode, and Pi). Always **read before you write** so you preserve existing formatting and context:
 
-1. Inspect state with `mixtape_status`, `list_machines`, `list_skills`, `read_skill`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_hooks`, `read_hook`, `list_mcp_servers`, and `list_proposals`.
-2. Apply changes with `upsert_skill`, `delete_skill`, `set_skill_agents`, `set_skill_placement`, `add_skill_from_github`, `upsert_instruction`, `upsert_memory`, `upsert_hook`.
+1. Inspect state with `mixtape_status`, `list_machines`, `list_skills`, `read_skill`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_hooks`, `read_hook`, `list_mcp_servers`, `list_proposals` and `list_review_items` (everything the hub flags, each with its fix).
+2. Apply changes with `upsert_skill`, `delete_skill`, `set_skill_agents`, `set_skill_placement`, `add_skill_from_github`, `upsert_instruction`, `upsert_memory`, and `bring_in` (fold in what `list_review_items` found outside Mixtape, by id).
 3. Every write tool creates a single git commit on the hub tagged `Mixtape-Change: mcp`.
 4. When the owner has turned on [Artifacts](/artifacts/), seven more tools appear for publishing pages: `list_artifacts`, `read_artifact`, `read_artifact_file`, `publish_artifact`, `promote_artifact`, `list_artifact_comments` and `reply_artifact_comment`. They don't commit to git. See [Artifacts](#artifacts) below.
 
@@ -1525,6 +1525,17 @@ Lists configured MCP servers (`local`, `hub`, `remote`, and the built-in `mixtap
 
 - **Arguments:** none (`{}`).
 
+### `list_review_items`
+
+Lists everything the hub flags, each item with its fix: Home's To review (store problems, notices), what sits outside Mixtape on the hub's machine (skills, Claude Code notes, hooks, subagents, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Never file contents or key values.
+
+- **Arguments:** none (`{}`).
+- **Each item:** `id` (set only when `bring_in` can fix it), `kind`, `title`, `fix` and `how`, plus `machine`, `agent`, `file` or `path` where they apply. `fix` is one of:
+  - `"bring_in"`: call `bring_in` with the item's `id`.
+  - `"on_machine"`: do what `how` says on the machine named, by hand. A `mcp-duplicate` (a server in Mixtape that an agent's own config also holds) is fixed by removing the hand-made entry there; Mixtape writes its own copy.
+  - `"tool"`: fix it with the other write tools (a store problem at `path`).
+  - `"owner"`: pass `how` (a hub link and why) to the owner: a server whose config holds a key, a skill that clashes with Mixtape's, anything the content scanner flags.
+
 ### `list_proposals`
 
 Lists what paired machines proposed and is waiting for the owner on the hub (notes, skills, hooks, edits): id, kind, machine, destination, and scanner flags. Never returns raw file contents; the owner reviews and imports or declines them on the hub.
@@ -1613,21 +1624,16 @@ Creates or updates a store memory note under `memory/` in the Knowledge repo in 
 | `name` | `string` | Yes | Note slug (e.g. `"deploy-notes"` → `memory/deploy-notes.md`) or relative path under `memory/`. |
 | `content` | `string` | Yes | Full markdown content (with optional YAML frontmatter). |
 
-### `upsert_hook`
+### `bring_in`
 
-Creates or updates a Global hook (`hook.toml`, `run.sh`, and executable carried script) in `hooks/<name>/` in one git commit. Runs the exact same validation and secret checks as the hub UI.
+Folds items from `list_review_items` into Mixtape by id: outside skills, notes, hooks, subagents and local MCP servers, a hook's outside script (copied into its folder, or the hook limited to the hub's machine when it can't be), and machines' proposals. The hub reads each item again from its own scan, so it comes in byte for byte, never from what the agent sends. One commit for the knowledge repo's files, one for `mcp.toml`, one per subagent and per proposal; background sync sends them to every machine.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `name` | `string` | Yes | Hook slug (lowercase `a-z`, `0-9`, single hyphens). |
-| `event` | `string` | Yes | One of `"session-start"`, `"user-prompt"`, `"pre-tool-use"`, `"post-tool-use"`, `"stop"`. |
-| `script_filename` | `string` | Yes | Plain filename for the carried script inside `hooks/<name>/` (must not be `hook.toml` or `run.sh`). |
-| `script_content` | `string` | Yes | Executable script text (must include a `#!` shebang; secrets refused). |
-| `description` | `string` | No | One-line description for `hook.toml`. |
-| `matcher` | `string \| null` | No | Optional tool matcher for tool events (`pre-tool-use`, `post-tool-use`). |
-| `timeout` | `integer \| null` | No | Optional timeout in seconds. |
-| `harnesses` | `string[] \| null` | No | Optional list of supporting harness IDs (omit for all supporting harnesses). |
-| `machines` | `string[] \| null` | No | Optional list of machine names to restrict the hook to. |
+| `ids` | `string[]` | One of | Ids from `list_review_items`, such as `"mcp:browser"`, `"skill:pdf"`, `"note:shop/deploy.md"`, `"hook-script:guard"` (at most 200). |
+| `all` | `boolean` | One of | `true` brings in every item whose `fix` is `"bring_in"`. |
+
+Answers `brought_in` (ids), `left` (`{ id, why }` for each item that stayed: gone, flagged by the content scanner, holding a key, or refused), `commits` and `syncing`. Hooks are written only this way: an agent can't write a hook's script of its own (decision 0109).
 
 ## Artifact tools
 

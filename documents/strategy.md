@@ -94,11 +94,15 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   on. Enforced by `the_hub_runs_a_command_only_from_the_signed_update` in
   `crates/mixtape-web/src/gateway.rs`, `crates/mixtape-web/tests/core_mcp.rs` and
   `crates/mixtape-web/src/delegation.rs`.
-- An agent writes less than the owner (decision 0109): `/gateway/mixtape` offers no hook
-  writes, never sets or keeps an execute bit, and refuses a secret or any text the content
-  scanner flags in a skill, instruction file or memory note. Enforced by
-  `crates/mixtape-web/tests/core_mcp.rs` and the `core_mcp::write` and `core_mcp::schema`
-  tests in `crates/mixtape-web/src/core_mcp/`.
+- An agent writes less than the owner (decision 0109): `/gateway/mixtape` writes no hook
+  or script of its own, never sets or keeps an execute bit on what it sends, and refuses a
+  secret or any text the content scanner flags in a skill, instruction file or memory
+  note. What its `bring_in` folds in (decision "Agents fold in what the hub finds") is
+  named by id and copied from the hub's own scan, byte for byte with its execute bits,
+  through the owner's Bring in planners; an item holding a key-shaped line or text the
+  scanner flags is left for the owner, and a key moves only through the owner's Import.
+  Enforced by `crates/mixtape-web/tests/core_mcp.rs` and the `core_mcp::write` and
+  `core_mcp::schema` tests in `crates/mixtape-web/src/core_mcp/`.
 - A CLI token is never a passkey: through `/api/admin/*` it commits (`Mixtape-Change:
   cli`), sets MCP keys write-only and can pause background sync, and its changes go out
   only under a delegation the owner's passkey already signed; it can't turn sync on or
@@ -118,8 +122,12 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   Enforced by tests in `crates/mixtape-web`.
 - Every front end that writes hooks refuses the same ones: the hub's editor and the CLI
   check a hook through `hook_ops::checked` (`hook_files::manifest_text`, `check_script`,
-  the secret check); the built-in MCP server writes none (decision 0109). Enforced by the
-  `core_mcp::write` tests in `crates/mixtape-web/src/core_mcp/write.rs`.
+  the secret check); the built-in MCP server writes none of its own (decision 0109), and
+  brings in only hooks found outside Mixtape, through `import::plan_bring_hooks` and
+  `hook_repair` like the owner's Bring in. Enforced by the `core_mcp::write` tests in
+  `crates/mixtape-web/src/core_mcp/write.rs` and
+  `an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside` in
+  `crates/mixtape-web/tests/core_mcp.rs`.
 - Every state-changing route checks the passkey session and CSRF token (or, on
   `/api/admin/*`, a CLI token) before its handler runs, through the `change::Owner` and
   `admin_api` `Cli` extractors; the passkey ceremonies and the editor's save check by

@@ -1055,6 +1055,50 @@ pub(crate) fn home_relative(value: &str, home: &str) -> String {
     value.split('=').map(one).collect::<Vec<_>>().join("=")
 }
 
+/// What bringing outside server `o` into `mcp.toml` would write: its command, arguments and
+/// environment with the home folder written `~`, after the checks the page's Save runs.
+/// The page's Import and an agent's `bring_in` both use it.
+///
+/// # Errors
+/// Its config holds a key (that moves only through its own confirmed step), it is remote,
+/// it fails `check_server`, or it runs a file from the knowledge repo.
+pub(crate) fn outside_input(
+    s: &AppState,
+    o: &mixtape_fs::mcp::OutsideServer,
+) -> Result<ServerInput, String> {
+    if o.found.key_held {
+        // A key moves only through its own confirmed step (`mcp_bring_key`).
+        return Err(mixtape_core::catalog::secret::REFUSAL.to_owned());
+    }
+    if o.found.remote {
+        return Err(REMOTE_BY_HAND.to_owned());
+    }
+    let home = s.sources.home.to_string_lossy().into_owned();
+    let input = ServerInput {
+        description: String::new(),
+        command: home_relative(&o.found.command, &home),
+        args: o
+            .found
+            .args
+            .iter()
+            .map(|a| home_relative(a, &home))
+            .collect(),
+        env: o
+            .found
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), home_relative(v, &home)))
+            .collect(),
+        requires: Vec::new(),
+        harnesses: None,
+    };
+    mixtape_fs::mcp::check_server(&o.found.name, &input).map_err(|e| e.0)?;
+    if runs_from_repo(s, &o.found.name, &input) {
+        return Err(FROM_REPO.to_owned());
+    }
+    Ok(input)
+}
+
 /// Copies a server an agent has outside Mixtape into `mcp.toml`. The server is read again
 /// from the agent's file here; nothing the browser sends but its name and where it is.
 pub(crate) async fn bring_in(
@@ -1078,38 +1122,10 @@ pub(crate) async fn bring_in(
             "That server is no longer in the agent's config. Reload the page.",
         ));
     };
-    if o.found.key_held {
-        // A key moves only through its own confirmed step (`mcp_bring_key`).
-        return Ok(refuse(mixtape_core::catalog::secret::REFUSAL));
-    }
-    if o.found.remote {
-        return Ok(refuse(REMOTE_BY_HAND));
-    }
-    let home = s.sources.home.to_string_lossy().into_owned();
-    let input = ServerInput {
-        description: String::new(),
-        command: home_relative(&o.found.command, &home),
-        args: o
-            .found
-            .args
-            .iter()
-            .map(|a| home_relative(a, &home))
-            .collect(),
-        env: o
-            .found
-            .env
-            .iter()
-            .map(|(k, v)| (k.clone(), home_relative(v, &home)))
-            .collect(),
-        requires: Vec::new(),
-        harnesses: None,
+    let input = match outside_input(&s, &o) {
+        Ok(input) => input,
+        Err(why) => return Ok(refuse(&why)),
     };
-    if let Err(e) = mixtape_fs::mcp::check_server(name, &input) {
-        return Ok(refuse(&e.0));
-    }
-    if runs_from_repo(&s, name, &input) {
-        return Ok(refuse(FROM_REPO));
-    }
     let new_name = name.to_owned();
     let outcome = change_file(
         &s,

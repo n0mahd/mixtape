@@ -253,8 +253,9 @@ pub(crate) enum Actor<'a> {
     /// gateway token. Commits carry `Mixtape-Change: mcp` and never push a project repo.
     /// While background sync is on it sends them like any other save under the owner's
     /// signed delegation (decision 0108); paused, they wait for the owner to resume. What an
-    /// agent may write is narrower than the owner's: no hooks, no execute bits, nothing the
-    /// content scanner flags (decision 0109, `core_mcp::write`).
+    /// agent may write is narrower than the owner's: no hook or execute bit of its own,
+    /// nothing the content scanner flags (decision 0109, `core_mcp::write`). It may bring in
+    /// what the hub found outside Mixtape, by id, as it is (`core_mcp::review`).
     Agent { machine: &'a str },
 }
 

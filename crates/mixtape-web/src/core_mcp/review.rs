@@ -1,0 +1,903 @@
+//! What the hub flags, for an agent: `list_review_items` names every item on Home's To
+//! review, everything outside Mixtape on the hub's machine, machines' faults and MCP
+//! servers set up twice, each with its fix; `bring_in` folds in the ones the hub can bring
+//! in itself, by the ids the list gave (decision "Agents fold in what the hub finds").
+//!
+//! An agent names items only by id: what comes in is read again from the hub's own scan,
+//! byte for byte, never from the agent. It goes through the same planners as the owner's
+//! Bring in buttons (`import`, `hook_repair`, `subagent_ops`, `mcp::outside_input`,
+//! `proposal_review::approve_as`) and commits as `Actor::Agent`. An item whose text the
+//! content scanner flags, or that holds a key, is left for the owner.
+
+use std::collections::BTreeMap;
+
+use mixtape_core::kernel::Scope;
+use mixtape_fs::library::Tree;
+use mixtape_fs::outside::NoteState;
+use mixtape_fs::subagents::{self, OutsideAgent, State as DefState};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::AppState;
+use crate::change::{self, Actor, ChangeError, Outcome};
+use crate::import::{self, Plan, Write};
+use crate::views::{self, ClientMessage};
+
+use super::ToolOutcome;
+
+/// What fixes an item, as `fix` in the list.
+const BRING_IN: &str = "bring_in";
+/// The owner, on the hub's page `href`.
+const OWNER: &str = "owner";
+/// An agent or the owner on the machine named, by hand: `how` says what to do.
+const ON_MACHINE: &str = "on_machine";
+/// Another Mixtape tool, named in `how`.
+const TOOL: &str = "tool";
+
+/// The most ids one `bring_in` takes.
+const MAX_IDS: usize = 200;
+
+fn hub_url(s: &AppState) -> String {
+    s.writer
+        .as_ref()
+        .map_or_else(String::new, |w| w.origin().to_owned())
+}
+
+fn item(id: Option<String>, kind: &str, title: String, fix: &str, how: String) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("id".into(), id.map_or(Value::Null, Value::String));
+    m.insert("kind".into(), Value::String(kind.to_owned()));
+    m.insert("title".into(), Value::String(title));
+    m.insert("fix".into(), Value::String(fix.to_owned()));
+    m.insert("how".into(), Value::String(how));
+    Value::Object(m)
+}
+
+/// `href` on the hub, as a full link when the hub knows its address.
+fn link(s: &AppState, href: &str) -> String {
+    format!("{}{href}", hub_url(s))
+}
+
+// ---------------------------------------------------------------- the list
+
+/// Local servers outside Mixtape on the hub's machine, by name, with every copy found.
+fn outside_servers(s: &AppState) -> BTreeMap<String, Vec<mixtape_fs::mcp::OutsideServer>> {
+    let mut by_name: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    for o in mixtape_fs::mcp::scan_outside(&s.sources.home) {
+        by_name.entry(o.found.name.clone()).or_default().push(o);
+    }
+    by_name
+}
+
+/// The names `mcp.toml` holds (local and gateway servers).
+fn mixtape_servers(snap: &views::Snapshot) -> Vec<String> {
+    snap.catalog
+        .mcp_servers
+        .iter()
+        .map(|sv| sv.name.to_string())
+        .chain(snap.catalog.mcp_gateway.iter().map(|g| g.name.to_string()))
+        .collect()
+}
+
+/// How to take a hand-made copy of `name` out of `agent`'s own config, by hand.
+fn remove_by_hand(agent: mixtape_core::kernel::HarnessKind, file: &str, name: &str) -> String {
+    if agent == mixtape_core::kernel::HarnessKind::ClaudeCode {
+        format!(
+            "Run `claude mcp remove {name} -s user` (or remove `{name}` under `mcpServers` in {file}). Mixtape adds its own copy through its plugin, so Claude Code keeps the server."
+        )
+    } else {
+        format!(
+            "Remove the `{name}` entry you added by hand in {file}, keeping a backup of the file. Leave entries Mixtape wrote (marked `mixtape`) alone; Mixtape keeps its own copy there."
+        )
+    }
+}
+
+fn mcp_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
+    let in_mixtape = mixtape_servers(snap);
+    let mut out = Vec::new();
+    for (name, copies) in outside_servers(s) {
+        if in_mixtape.contains(&name) {
+            for o in &copies {
+                let mut v = item(
+                    None,
+                    "mcp-duplicate",
+                    format!(
+                        "{name} is in Mixtape and also set up by hand in {} on {hub}",
+                        o.kind
+                    ),
+                    ON_MACHINE,
+                    remove_by_hand(o.kind, &o.file, &name),
+                );
+                v["machine"] = json!(hub);
+                v["agent"] = json!(o.kind.id());
+                v["file"] = json!(o.file);
+                out.push(v);
+            }
+            continue;
+        }
+        let found_in: Vec<String> = copies
+            .iter()
+            .map(|o| format!("{} ({})", o.kind, o.file))
+            .collect();
+        let title = format!(
+            "MCP server {name} is outside Mixtape on {hub}, in {}",
+            found_in.join(", ")
+        );
+        let first = &copies[0];
+        let (fix, how) = if first.found.key_held {
+            (
+                OWNER,
+                format!(
+                    "Its config holds a key, which moves into the hub's Secrets only through the owner's confirmed Import: {}",
+                    link(
+                        s,
+                        &format!(
+                            "/mcp/bring-in/key?{}",
+                            form_urlencoded::Serializer::new(String::new())
+                                .append_pair("agent", first.kind.id())
+                                .append_pair("file", &first.file)
+                                .append_pair("name", &name)
+                                .finish()
+                        )
+                    )
+                ),
+            )
+        } else {
+            match server_input(s, &copies) {
+                Ok(_) => (
+                    BRING_IN,
+                    "bring_in adds it to mcp.toml; every machine's agents get it. Then take the hand-made copies out (they show up as mcp-duplicate items).".to_owned(),
+                ),
+                Err(why) => (OWNER, why),
+            }
+        };
+        let id = (fix == BRING_IN).then(|| format!("mcp:{name}"));
+        let mut v = item(id, "mcp-outside", title, fix, how);
+        v["machine"] = json!(hub);
+        out.push(v);
+    }
+    // Machines that report a server of Mixtape's also set up by hand. The hub's own
+    // machine was read above, file by file.
+    let clients = s
+        .writer
+        .as_ref()
+        .map_or_else(Vec::new, |w| w.clients.list());
+    for c in clients.iter().filter(|c| c.machine != hub) {
+        let Some(r) = &c.report else { continue };
+        for h in &r.harnesses {
+            for name in &h.mcp_by_hand {
+                let file = mixtape_harness::mcp::OUTSIDE_FILES
+                    .iter()
+                    .find(|(k, _)| *k == h.kind)
+                    .map_or_else(|| "its MCP config".to_owned(), |(_, f)| format!("~/{f}"));
+                let mut v = item(
+                    None,
+                    "mcp-duplicate",
+                    format!(
+                        "{name} is in Mixtape and also set up by hand in {} on {}",
+                        h.kind, c.machine
+                    ),
+                    ON_MACHINE,
+                    remove_by_hand(h.kind, &file, name),
+                );
+                v["machine"] = json!(c.machine);
+                v["agent"] = json!(h.kind.id());
+                v["file"] = json!(file);
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn skill_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
+    snap.outside
+        .skills
+        .iter()
+        .filter(|i| import::actionable(i))
+        .map(|i| {
+            let title = format!("Skill {} is outside Mixtape on {hub}, at {}", i.name, i.shown_real);
+            if import::plain_import(i) {
+                item(
+                    Some(format!("skill:{}", i.name)),
+                    "skill-outside",
+                    title,
+                    BRING_IN,
+                    "bring_in copies it into Global; mixtaped links it into every agent on every machine.".to_owned(),
+                )
+            } else {
+                let why = i.blocked().unwrap_or_else(|| {
+                    "Mixtape has a skill of that name already; the owner compares the two".to_owned()
+                });
+                item(
+                    None,
+                    "skill-outside",
+                    title,
+                    OWNER,
+                    format!("{why}: {}", link(s, "/skills?outside=1")),
+                )
+            }
+        })
+        .collect()
+}
+
+fn note_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for group in &snap.outside.memory {
+        for n in group
+            .notes
+            .iter()
+            .filter(|n| !n.kept && n.state == NoteState::New)
+        {
+            out.push(item(
+                Some(format!("note:{}/{}", group.project, n.file)),
+                "note-outside",
+                format!(
+                    "Claude Code note {} on {} is outside Mixtape on {hub}",
+                    n.file, group.project
+                ),
+                BRING_IN,
+                "bring_in copies it into the project's memory in Mixtape.".to_owned(),
+            ));
+        }
+    }
+    for stray in &snap.outside.stray_memory {
+        out.push(item(
+            None,
+            "notes-unknown-project",
+            format!(
+                "{} Claude Code notes in ~/.claude/projects/{} on {hub} belong to a repo Mixtape doesn't know",
+                stray.notes, stray.key
+            ),
+            OWNER,
+            format!(
+                "Register the repo as a project on the hub, then its notes can come in: {}",
+                link(s, "/memory")
+            ),
+        ));
+    }
+    out
+}
+
+fn hook_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
+    let machine = s.this_machine();
+    let mut out: Vec<Value> = snap
+        .outside
+        .hooks
+        .iter()
+        .filter(|h| !h.kept)
+        .map(|h| {
+            let title = format!(
+                "Hook on {} in {} ({}) is outside Mixtape on {hub}",
+                h.event, h.kind, h.config
+            );
+            match import::hook_blocked(h, &machine) {
+                None => item(
+                    Some(format!("hook:{}", h.name)),
+                    "hook-outside",
+                    title,
+                    BRING_IN,
+                    format!(
+                        "bring_in adds it as hooks/{}, carrying the script it runs; every machine runs it.",
+                        h.name
+                    ),
+                ),
+                Some(why) => item(None, "hook-outside", title, OWNER, format!("{why}: {}", link(s, "/hooks"))),
+            }
+        })
+        .collect();
+    for r in crate::hook_repair::rows(&snap.outside, &machine) {
+        let title = format!(
+            "Hook {} runs {}, which is outside Mixtape, so machines without it skip the hook",
+            r.name, r.script
+        );
+        out.push(match r.action {
+            "script" => item(
+                Some(format!("hook-script:{}", r.name)),
+                "hook-runs-outside",
+                title,
+                BRING_IN,
+                "bring_in copies the script into the hook's folder and has run.sh call the copy, so every machine can run it.".to_owned(),
+            ),
+            "machine" => item(
+                Some(format!("hook-script:{}", r.name)),
+                "hook-runs-outside",
+                title,
+                BRING_IN,
+                format!(
+                    "The script can't be brought in ({}); bring_in limits the hook to {hub}, the one machine that has it.",
+                    r.why
+                ),
+            ),
+            _ => item(None, "hook-runs-outside", title, OWNER, r.why),
+        });
+    }
+    out
+}
+
+fn subagent_items(s: &AppState, hub: &str) -> Vec<Value> {
+    outside_defs(s)
+        .into_iter()
+        .filter(|o| !o.kept && o.state != DefState::Same)
+        .map(|o| {
+            let title = format!("Subagent {} is outside Mixtape on {hub}, at {}", o.name, o.shown);
+            match &o.state {
+                DefState::New => item(
+                    Some(format!("subagent:{}", o.name)),
+                    "subagent-outside",
+                    title,
+                    BRING_IN,
+                    "bring_in copies it into Mixtape for every agent that has subagents.".to_owned(),
+                ),
+                DefState::Differs => item(
+                    None,
+                    "subagent-outside",
+                    title,
+                    OWNER,
+                    format!(
+                        "Mixtape has a subagent of that name with other text; the owner compares them: {}",
+                        link(s, &format!("/subagents/{}", o.name))
+                    ),
+                ),
+                DefState::Blocked(why) => item(None, "subagent-outside", title, OWNER, why.clone()),
+                // Left out above: mixtaped links Mixtape's copy in its place.
+                DefState::Same => item(None, "subagent-outside", title, OWNER, String::new()),
+            }
+        })
+        .collect()
+}
+
+fn outside_defs(s: &AppState) -> Vec<OutsideAgent> {
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    subagents::outside(&s.sources.home, &s.sources.knowledge, &keep)
+}
+
+fn proposal_items(s: &AppState) -> Vec<Value> {
+    crate::proposal_review::listed(s)
+        .into_iter()
+        .map(|p| {
+            let id = p["id"].as_str().unwrap_or_default().to_owned();
+            let flagged = p["flags"].as_array().is_some_and(|f| !f.is_empty());
+            let blocked = p["blocked"].as_str().filter(|b| !b.is_empty());
+            let title = format!(
+                "{} {} from {}, waiting to come into Mixtape",
+                p["kind"].as_str().unwrap_or("item"),
+                p["title"].as_str().unwrap_or_default(),
+                p["machine"].as_str().unwrap_or("a machine"),
+            );
+            let mut v = match (blocked, flagged) {
+                (Some(why), _) => item(None, "proposal", title, OWNER, why.to_owned()),
+                (None, true) => item(
+                    None,
+                    "proposal",
+                    title,
+                    OWNER,
+                    format!(
+                        "The content scanner flags it, so only the owner brings it in: {}",
+                        link(s, "/")
+                    ),
+                ),
+                (None, false) => item(
+                    Some(format!("proposal:{id}")),
+                    "proposal",
+                    title,
+                    BRING_IN,
+                    "bring_in brings it into Mixtape.".to_owned(),
+                ),
+            };
+            v["machine"] = p["machine"].clone();
+            v
+        })
+        .collect()
+}
+
+fn problem_items(s: &AppState, snap: &views::Snapshot) -> Vec<Value> {
+    let paired = s.paired_machines();
+    let this_machine = s.this_machine();
+    let clients = s
+        .writer
+        .as_ref()
+        .map_or_else(Vec::new, |w| w.clients.list());
+    let overview = views::overview(
+        snap,
+        &paired,
+        &this_machine,
+        false,
+        &s.hub,
+        &clients,
+        &crate::proposal_review::returning(s),
+    );
+    let mut out: Vec<Value> = overview
+        .problems
+        .iter()
+        .map(|p| {
+            let mut v = item(
+                None,
+                "store-problem",
+                p.message.clone(),
+                TOOL,
+                format!(
+                    "Fix it at {} with the skill, instruction or memory tools (or ask the owner to on the hub).",
+                    p.path
+                ),
+            );
+            v["path"] = json!(p.path);
+            v
+        })
+        .collect();
+    out.extend(
+        overview
+            .notices
+            .iter()
+            .map(|n| item(None, "notice", n.text.clone(), OWNER, link(s, &n.href))),
+    );
+    for c in &clients {
+        let Some(r) = &c.report else { continue };
+        for line in views::reported_lines(r) {
+            if line.message != ClientMessage::Fault {
+                continue;
+            }
+            let mut v = item(
+                None,
+                "machine-fault",
+                line.text.to_owned(),
+                ON_MACHINE,
+                format!(
+                    "On {}: run `mixtaped status` and fix what it names; `mixtaped sync` tries again.",
+                    c.machine
+                ),
+            );
+            v["machine"] = json!(c.machine);
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn tidy_items(s: &AppState, snap: &views::Snapshot) -> Vec<Value> {
+    let o = &snap.outside;
+    let href = link(s, "/skills/tidy");
+    let mut out = Vec::new();
+    for d in &o.duplicates {
+        out.push(item(
+            None,
+            "skill-in-two-places",
+            format!(
+                "Project {} has its own {} skill, and Mixtape has a Global one of that name{}",
+                d.project,
+                d.name,
+                if d.same { " with the same files" } else { "" }
+            ),
+            OWNER,
+            format!("Keep one with Tidy up ({href}), or delete one with delete_skill."),
+        ));
+    }
+    for c in &o.claude_only {
+        out.push(item(
+            None,
+            "skill-claude-only",
+            format!(
+                "Project {}'s skill {} is in .claude/skills, which only Claude-style agents read",
+                c.project, c.name
+            ),
+            OWNER,
+            format!("Tidy up moves it to .agents/skills: {href}"),
+        ));
+    }
+    out
+}
+
+/// `list_review_items`: every item the hub flags, with its fix.
+pub(crate) async fn list_review_items(s: &AppState) -> ToolOutcome {
+    let Ok(snap) = s.snapshot().await else {
+        return ToolOutcome::err("store unreadable", "Couldn't read the store.");
+    };
+    let hub = s.hub.to_string();
+    let mut items = Vec::new();
+    items.extend(mcp_items(s, &snap, &hub));
+    items.extend(skill_items(s, &snap, &hub));
+    items.extend(hook_items(s, &snap, &hub));
+    items.extend(note_items(s, &snap, &hub));
+    items.extend(subagent_items(s, &hub));
+    items.extend(proposal_items(s));
+    items.extend(problem_items(s, &snap));
+    items.extend(tidy_items(s, &snap));
+    let can_bring_in = items.iter().filter(|v| v["fix"] == BRING_IN).count();
+    ToolOutcome::ok(json!({
+        "hub": hub,
+        "count": items.len(),
+        "can_bring_in": can_bring_in,
+        "items": items,
+        "next_step": if can_bring_in > 0 {
+            "Call bring_in with the ids you want (or all: true) to fold them in. Fix on_machine items on the machine named, and pass owner items to the owner with their link."
+        } else {
+            "Nothing here can be brought in by an agent; fix on_machine items on the machine named, and pass owner items to the owner with their link."
+        },
+    }))
+}
+
+// ---------------------------------------------------------------- bring_in
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BringInArgs {
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+/// The first line of `text` the content scanner flags, or a key-shaped line, in words.
+fn flag_in(label: &str, text: &str) -> Option<String> {
+    if let Some(line) = mixtape_core::catalog::secret::secret_line(text) {
+        return Some(format!("{label} line {line} looks like a secret"));
+    }
+    mixtape_core::scan::scan(text, mixtape_core::scan::Format::of(label))
+        .first()
+        .map(|f| format!("{label} line {}: {}", f.line, f.label))
+}
+
+fn flag_in_tree(base: &str, tree: &Tree) -> Option<String> {
+    tree.files.iter().find_map(|f| {
+        let text = std::str::from_utf8(&f.bytes).ok()?;
+        flag_in(&format!("{base}/{}", f.rel.display()), text)
+    })
+}
+
+/// Whether anything a plan writes is flagged, so an agent leaves it for the owner.
+fn flag_in_plan(plan: &Plan) -> Option<String> {
+    plan.writes.iter().find_map(|w| match w {
+        Write::Tree { rel, tree, .. } => flag_in_tree(rel, tree),
+        Write::File { rel, bytes } | Write::FileMode { rel, bytes, .. } => {
+            flag_in(rel, std::str::from_utf8(bytes).ok()?)
+        }
+        _ => None,
+    })
+}
+
+/// The one input every copy of an outside server agrees on.
+fn server_input(
+    s: &AppState,
+    copies: &[mixtape_fs::mcp::OutsideServer],
+) -> Result<mixtape_fs::mcp::ServerInput, String> {
+    let mut inputs = copies.iter().map(|o| crate::mcp::outside_input(s, o));
+    let first = inputs.next().ok_or_else(|| "It is gone.".to_owned())??;
+    for next in inputs {
+        let next = next?;
+        if next.command != first.command || next.args != first.args || next.env != first.env {
+            return Err(
+                "Its copies in different agents differ, so the owner picks one on the hub's MCP page."
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(first)
+}
+
+/// One planned item: the knowledge-repo plan it adds to, or a change of its own.
+enum Planned {
+    Knowledge(Plan),
+    Subagent(OutsideAgent),
+    Server(String, mixtape_fs::mcp::ServerInput),
+    Proposal(String),
+}
+
+/// Plans item `id` against a fresh scan, or says why it stays.
+fn plan_item(
+    s: &AppState,
+    snap: &views::Snapshot,
+    servers: &BTreeMap<String, Vec<mixtape_fs::mcp::OutsideServer>>,
+    defs: &[OutsideAgent],
+    id: &str,
+) -> Result<Planned, String> {
+    let (kind, rest) = id
+        .split_once(':')
+        .ok_or_else(|| format!("{id} isn't an id list_review_items gave."))?;
+    let gone = || format!("{id} isn't outside Mixtape any more, or can't come in plainly.");
+    let knowledge = |p: Option<Plan>| -> Result<Planned, String> {
+        let plan = p.ok_or_else(gone)?;
+        match flag_in_plan(&plan) {
+            Some(why) => Err(format!(
+                "{why}, so an agent can't bring it in; the owner can on the hub."
+            )),
+            None => Ok(Planned::Knowledge(plan)),
+        }
+    };
+    match kind {
+        "skill" => knowledge(import::plan_bring_skills(s, snap, Some(rest))?.map(|(p, _)| p)),
+        "note" => knowledge(import::plan_bring_notes(
+            s,
+            snap,
+            &Scope::Global,
+            Some(rest),
+        )?),
+        "hook" => knowledge(import::plan_bring_hooks(s, snap, Some(rest))?),
+        "hook-script" => {
+            let machine = s.this_machine();
+            let row = crate::hook_repair::rows(&snap.outside, &machine)
+                .into_iter()
+                .find(|r| r.name == rest)
+                .ok_or_else(gone)?;
+            let k = &s.sources.knowledge;
+            let plan = match row.action {
+                "script" => crate::hook_repair::plan_bring_script(
+                    k,
+                    &snap.outside,
+                    &snap.catalog,
+                    rest,
+                    &machine,
+                )?,
+                "machine" => crate::hook_repair::plan_this_machine(
+                    k,
+                    &snap.outside,
+                    &snap.catalog,
+                    rest,
+                    &machine,
+                )?,
+                _ => return Err(row.why),
+            };
+            knowledge(Some(plan))
+        }
+        "subagent" => {
+            let item = defs
+                .iter()
+                .find(|o| o.name == rest && !o.kept && o.state == DefState::New)
+                .ok_or_else(gone)?;
+            let text = subagents::outside_text(item)?;
+            if let Some(why) = flag_in(&item.shown, &text) {
+                return Err(format!(
+                    "{why}, so an agent can't bring it in; the owner can on the hub."
+                ));
+            }
+            Ok(Planned::Subagent(item.clone()))
+        }
+        "mcp" => {
+            if mixtape_servers(snap).iter().any(|n| n == rest) {
+                return Err(format!("{rest} is in Mixtape already."));
+            }
+            let copies = servers.get(rest).ok_or_else(gone)?;
+            Ok(Planned::Server(rest.to_owned(), server_input(s, copies)?))
+        }
+        "proposal" => Ok(Planned::Proposal(rest.to_owned())),
+        _ => Err(format!("{id} isn't an id list_review_items gave.")),
+    }
+}
+
+/// Every id `list_review_items` would offer to bring in now.
+async fn every_id(s: &AppState) -> Vec<String> {
+    match list_review_items(s).await {
+        ToolOutcome::Ok(v) => v["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["fix"] == BRING_IN)
+            .filter_map(|i| i["id"].as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn sha_of(o: &Outcome) -> Option<String> {
+    match o {
+        Outcome::Committed { sha, .. } => Some(sha.clone()),
+        Outcome::Unchanged => None,
+    }
+}
+
+fn refusal(e: ChangeError) -> String {
+    super::write::change_refusal(e).message
+}
+
+/// What one `bring_in` did, item by item.
+#[derive(Default)]
+struct Tally {
+    brought: Vec<String>,
+    left: Vec<Value>,
+    commits: Vec<String>,
+}
+
+impl Tally {
+    fn leave(&mut self, id: &str, why: &str) {
+        self.left.push(json!({ "id": id, "why": why }));
+    }
+
+    /// Records one commit's outcome for the items it carried.
+    fn record(&mut self, ids: Vec<String>, outcome: Result<Outcome, ChangeError>) {
+        match outcome {
+            Ok(o) => {
+                self.commits.extend(sha_of(&o));
+                self.brought.extend(ids);
+            }
+            Err(e) => {
+                let why = refusal(e);
+                for id in &ids {
+                    self.leave(id, &why);
+                }
+            }
+        }
+    }
+}
+
+/// The ids an agent asked for, checked.
+async fn asked_ids(s: &AppState, args: Value) -> Result<Vec<String>, ToolOutcome> {
+    let args: BringInArgs = serde_json::from_value(args)
+        .map_err(|e| ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")))?;
+    let ids = if args.all {
+        every_id(s).await
+    } else {
+        args.ids
+    };
+    if ids.is_empty() {
+        return Err(ToolOutcome::err(
+            "invalid arguments",
+            "Name ids from list_review_items, or pass all: true.",
+        ));
+    }
+    if ids.len() > MAX_IDS {
+        return Err(ToolOutcome::err(
+            "invalid arguments",
+            format!("At most {MAX_IDS} ids at once."),
+        ));
+    }
+    Ok(ids)
+}
+
+/// The knowledge repo's files from every item that writes there, as one commit.
+async fn commit_knowledge(
+    s: &AppState,
+    actor: Actor<'_>,
+    items: Vec<(String, Plan)>,
+    t: &mut Tally,
+) {
+    let mut writes: Vec<Write> = Vec::new();
+    let mut ids = Vec::new();
+    for (id, plan) in items {
+        if plan
+            .writes
+            .iter()
+            .any(|w| writes.iter().any(|x| x.rel() == w.rel()))
+        {
+            t.leave(
+                &id,
+                "Another item in this call writes the same place; bring it in on its own.",
+            );
+            continue;
+        }
+        writes.extend(plan.writes);
+        ids.push(id);
+    }
+    if writes.is_empty() {
+        return;
+    }
+    let plan = Plan {
+        kind: mixtape_core::catalog::edit::RepoKind::Knowledge,
+        root: s.sources.knowledge.clone(),
+        writes,
+        message: format!(
+            "Bring {} into Mixtape",
+            import::plural(
+                ids.len(),
+                "item from this machine",
+                "items from this machine"
+            )
+        ),
+    };
+    let (repos, apply) = import::to_change(vec![plan]);
+    t.record(ids, change::commit_as(s, actor, repos, apply).await);
+}
+
+/// Every server into `mcp.toml`, as one commit.
+async fn commit_servers(
+    s: &AppState,
+    actor: Actor<'_>,
+    items: Vec<(String, String, mixtape_fs::mcp::ServerInput)>,
+    t: &mut Tally,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let names: Vec<String> = items.iter().map(|(_, n, _)| n.clone()).collect();
+    let (ids, adds): (Vec<String>, Vec<_>) = items
+        .into_iter()
+        .map(|(id, n, input)| (id, (n, input)))
+        .unzip();
+    let (_, base) = crate::mcp::current(s);
+    let outcome = crate::mcp::change_file(
+        s,
+        actor,
+        &base,
+        format!(
+            "Bring the MCP server{} {} into Mixtape",
+            if names.len() == 1 { "" } else { "s" },
+            names.join(", ")
+        ),
+        Box::new(move |text| {
+            let mut text = text.to_owned();
+            for (name, input) in &adds {
+                text = mixtape_fs::mcp::set_server(&text, None, name, input).map_err(|e| e.0)?;
+            }
+            Ok(text)
+        }),
+    )
+    .await;
+    t.record(ids, outcome);
+}
+
+fn answer(s: &AppState, t: &Tally) -> ToolOutcome {
+    let syncing = s
+        .writer
+        .as_ref()
+        .is_some_and(|w| w.delegation.is_active(crate::clients::now()));
+    if syncing && !t.commits.is_empty() {
+        crate::distribute::worker::nudge(s);
+    }
+    let next_step = if t.brought.is_empty() {
+        "Nothing came in; `left` says why for each.".to_owned()
+    } else if syncing {
+        "Committed on the hub; background sync sends it to the owner's machines. Run list_review_items again: a brought-in MCP server's hand-made copies now show as mcp-duplicate items to remove on each machine.".to_owned()
+    } else {
+        format!(
+            "Committed on the hub. Background sync is paused, so it reaches machines once the owner resumes it at {}.",
+            link(s, "/settings#sync")
+        )
+    };
+    ToolOutcome::ok(json!({
+        "brought_in": t.brought,
+        "left": t.left,
+        "commits": t.commits,
+        "syncing": syncing,
+        "next_step": next_step,
+    }))
+}
+
+/// `bring_in`: folds the named items (or every one that can come in) into Mixtape as an
+/// agent, in as few commits as it can: one for the knowledge repo's files, one for
+/// `mcp.toml`, one per subagent and per machine's proposal.
+pub(crate) async fn bring_in(s: &AppState, machine: &str, args: Value) -> ToolOutcome {
+    let actor = Actor::Agent { machine };
+    if let Err(e) = actor.authorise(s) {
+        return ToolOutcome::err("refused", refusal(e));
+    }
+    let ids = match asked_ids(s, args).await {
+        Ok(ids) => ids,
+        Err(refused) => return refused,
+    };
+    let Ok(snap) = import::fresh(s).await else {
+        return ToolOutcome::err("store unreadable", "Couldn't read the store.");
+    };
+    let servers = outside_servers(s);
+    let defs = outside_defs(s);
+
+    let mut t = Tally::default();
+    let (mut knowledge, mut adds, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen = std::collections::BTreeSet::new();
+    for id in ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        match plan_item(s, &snap, &servers, &defs, &id) {
+            Err(why) => t.leave(&id, &why),
+            Ok(Planned::Knowledge(plan)) => knowledge.push((id, plan)),
+            Ok(Planned::Server(name, input)) => adds.push((id, name, input)),
+            Ok(other) => rest.push((id, other)),
+        }
+    }
+    commit_knowledge(s, actor, knowledge, &mut t).await;
+    commit_servers(s, actor, adds, &mut t).await;
+    for (id, p) in rest {
+        let outcome = match p {
+            Planned::Subagent(item) => {
+                match crate::subagent_ops::plan_bring_in(&s.sources.knowledge, &item, false) {
+                    Ok(Some((repos, apply))) => change::commit_as(s, actor, repos, apply).await,
+                    Ok(None) => Ok(Outcome::Unchanged),
+                    Err(why) => Err(ChangeError::Refused(why)),
+                }
+            }
+            Planned::Proposal(pid) => crate::proposal_review::approve_as(s, actor, &pid).await,
+            Planned::Knowledge(_) | Planned::Server(..) => continue,
+        };
+        t.record(vec![id], outcome);
+    }
+    answer(s, &t)
+}

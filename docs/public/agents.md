@@ -31,8 +31,8 @@ Reading those files is fine. Editing them locally will be set aside or overwritt
 
 Every paired machine has access to the `mixtape` MCP server (via `<hub>/gateway/mixtape` for Claude Code, OpenCode, and Pi). Always **read before you write** so you preserve existing formatting and context:
 
-1. Inspect state with `mixtape_status`, `list_machines`, `list_skills`, `read_skill`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_hooks`, `read_hook`, `list_mcp_servers`, and `list_proposals`.
-2. Apply changes with `upsert_skill`, `delete_skill`, `set_skill_agents`, `set_skill_placement`, `add_skill_from_github`, `upsert_instruction`, `upsert_memory`, `upsert_hook`.
+1. Inspect state with `mixtape_status`, `list_machines`, `list_skills`, `read_skill`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_hooks`, `read_hook`, `list_mcp_servers`, `list_proposals` and `list_review_items` (everything the hub flags, each with its fix).
+2. Apply changes with `upsert_skill`, `delete_skill`, `set_skill_agents`, `set_skill_placement`, `add_skill_from_github`, `upsert_instruction`, `upsert_memory`, and `bring_in` (fold in what `list_review_items` found outside Mixtape, by id).
 3. Every write tool creates a single git commit on the hub tagged `Mixtape-Change: mcp`.
 4. When the owner has turned on [Artifacts](/artifacts/), seven more tools appear for publishing pages: `list_artifacts`, `read_artifact`, `read_artifact_file`, `publish_artifact`, `promote_artifact`, `list_artifact_comments` and `reply_artifact_comment`. They don't commit to git. See [Artifacts](#artifacts) below.
 
