@@ -97,7 +97,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - An agent writes less than the owner (decision 0109): `/gateway/mixtape` writes no hook
   or script of its own, never sets or keeps an execute bit on what it sends, and refuses a
   secret or any text the content scanner flags in a skill, instruction file or memory
-  note. What its `bring_in` folds in (decision "Agents fold in what the hub finds") is
+  note. What its `bring_in` folds in (decision 0118) is
   named by id and copied from the hub's own scan, byte for byte with its execute bits,
   through the owner's Bring in planners; an item holding a key-shaped line or text the
   scanner flags is left for the owner, and a key moves only through the owner's Import.

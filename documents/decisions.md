@@ -3574,7 +3574,7 @@ D-Bus stack. This decision removes all of that without changing what any page sh
   desktop companion handles per-machine pairing, sync status, and local cookie opt-in without
   touching `client.toml` directly or weakening the machine-token security boundary.
 
-## 00XX · 2026-12-05 · Machine faults in a few words; skill problems leave Machines
+## 0117 · 2026-12-05 · Machine faults in a few words; skill problems leave Machines
 
 A Machines card printed each fault as the whole sentence mixtaped wrote, paths, hashes and
 remedy included; two of them filled a card and nobody read them. One of the two wasn't a
@@ -3614,7 +3614,7 @@ machine fault at all: a global skill whose only project has its own skill of tha
   `crates/mixtape-client/tests/projects.rs`; the kinds in
   `crates/mixtape-client/tests/self_update.rs`.
 
-## 00XX · 2026-12-06 · Agents fold in what the hub finds
+## 0118 · 2026-12-06 · Agents fold in what the hub finds
 - **Context.** The owner asked whether an agent given `/mixtape` could act on "remove any
   duplicate MCPs, and fix references to files outside Mixtape". It couldn't: the built-in
   MCP server showed problems only as counts and sentences, had no tool for MCP servers,

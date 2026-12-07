@@ -1,7 +1,7 @@
 //! What the hub flags, for an agent: `list_review_items` names every item on Home's To
 //! review, everything outside Mixtape on the hub's machine, machines' faults and MCP
 //! servers set up twice, each with its fix; `bring_in` folds in the ones the hub can bring
-//! in itself, by the ids the list gave (decision "Agents fold in what the hub finds").
+//! in itself, by the ids the list gave (decision 0118).
 //!
 //! An agent names items only by id: what comes in is read again from the hub's own scan,
 //! byte for byte, never from the agent. It goes through the same planners as the owner's
