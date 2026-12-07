@@ -593,7 +593,7 @@ mixtaped skills scope deploy --global
 
 ## Adding skills from GitHub and auto-updates
 
-You can import skills directly from public GitHub repositories via **Skills → Add from GitHub**, `mixtaped skills add owner/repo`, or the MCP tool `add_skill_from_github`:
+You can import skills directly from public GitHub repositories, specific skill folders (`/tree/<ref>/<folder>`), or direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`) via **Skills → Add from GitHub**, `mxtp skills add owner/repo`, or the MCP tool `add_skill_from_github`:
 
 ```sh
 mixtaped skills add owner/repo --name pdf

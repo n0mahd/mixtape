@@ -18,6 +18,9 @@ use serde::Deserialize;
 
 /// The real API. Tests point the hub at a stand-in on 127.0.0.1 instead.
 pub(crate) const API: &str = "https://api.github.com";
+/// Raw file host for public repositories. Every response is checked against its git blob
+/// SHA before use, and any miss or mismatch falls back to the REST blob endpoint.
+const RAW_API: &str = "https://raw.githubusercontent.com";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest tree listing read (GitHub caps a recursive listing near 7 MB).
 const MAX_TREE_BYTES: usize = 10 * 1024 * 1024;
@@ -99,6 +102,8 @@ struct Blob {
 pub(crate) struct GitHub {
     client: Option<reqwest::Client>,
     api: String,
+    raw_client: Option<reqwest::Client>,
+    raw_api: Option<String>,
     paused_until: Mutex<Option<SystemTime>>,
     blobs: Mutex<BlobCache>,
 }
@@ -138,27 +143,48 @@ fn same_origin(base: Option<&reqwest::Url>, next: &reqwest::Url) -> bool {
         && base.port_or_known_default() == next.port_or_known_default()
 }
 
+/// Percent-encodes each path segment while preserving `/` separators.
+fn encode_path(path: &str) -> String {
+    path.split('/').map(segment).collect::<Vec<_>>().join("/")
+}
+
+/// Builds a client whose redirects never leave `origin`.
+fn build_origin_client(origin: &str) -> Option<reqwest::Client> {
+    let base = reqwest::Url::parse(origin).ok();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if same_origin(base.as_ref(), attempt.url()) && attempt.previous().len() < 3 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .connect_timeout(TIMEOUT)
+        .redirect(policy)
+        .user_agent("mixtape-hub-skill-updates")
+        .build()
+        .map_err(|e| tracing::warn!("no HTTP client for skill updates: {e}"))
+        .ok()
+}
+
 impl GitHub {
     pub(crate) fn new(api: &str) -> Self {
-        let base = reqwest::Url::parse(api).ok();
-        let policy = reqwest::redirect::Policy::custom(move |attempt| {
-            if same_origin(base.as_ref(), attempt.url()) && attempt.previous().len() < 3 {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        });
-        let client = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .connect_timeout(TIMEOUT)
-            .redirect(policy)
-            .user_agent("mixtape-hub-skill-updates")
-            .build()
-            .map_err(|e| tracing::warn!("no HTTP client for skill updates: {e}"))
-            .ok();
+        let trimmed = api.trim_end_matches('/');
+        let raw_api = (trimmed == API).then_some(RAW_API);
+        Self::new_with_raw(trimmed, raw_api)
+    }
+
+    pub(crate) fn new_with_raw(api: &str, raw_api: Option<&str>) -> Self {
+        let api = api.trim_end_matches('/').to_owned();
+        let client = build_origin_client(&api);
+        let raw_api = raw_api.map(|s| s.trim_end_matches('/').to_owned());
+        let raw_client = raw_api.as_deref().and_then(build_origin_client);
         Self {
             client,
-            api: api.trim_end_matches('/').to_owned(),
+            api,
+            raw_client,
+            raw_api,
             paused_until: Mutex::new(None),
             blobs: Mutex::new(BlobCache::default()),
         }
@@ -330,6 +356,69 @@ impl GitHub {
         Ok(bytes)
     }
 
+    /// Fetches raw file bytes from `raw.githubusercontent.com` and accepts them only if
+    /// their git blob SHA matches `sha`. Returns `None` on any miss, error, or mismatch
+    /// so the caller can fall back to the SHA-addressed REST blob endpoint.
+    async fn raw_blob(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+        repo_path: &str,
+        sha: &str,
+    ) -> Option<Arc<[u8]>> {
+        let (client, raw_api) = (self.raw_client.as_ref()?, self.raw_api.as_deref()?);
+        let ref_path = encode_path(git_ref.unwrap_or("HEAD"));
+        let file_path = encode_path(repo_path);
+        let url = format!("{raw_api}/{owner}/{repo}/{ref_path}/{file_path}");
+        let mut res = client.get(url).send().await.ok()?;
+        if res.status().as_u16() != 200 {
+            return None;
+        }
+        if res
+            .content_length()
+            .is_some_and(|n| n > MAX_BLOB_BYTES as u64)
+        {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await.ok()? {
+            if body.len() + chunk.len() > MAX_BLOB_BYTES {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if git_blob_sha(&body) != sha {
+            return None;
+        }
+        Some(body.into())
+    }
+
+    /// A file's bytes at `repo_path` on `git_ref`, verified against `sha`. Tries the raw
+    /// host first (when configured) so discovering multi-skill repositories does not burn
+    /// the 60/hr unauthenticated REST API quota on individual blobs; falls back to
+    /// [`Self::blob`] on any miss or SHA mismatch.
+    pub(crate) async fn blob_at(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+        repo_path: &str,
+        sha: &str,
+    ) -> Result<Arc<[u8]>, Problem> {
+        if !is_sha(sha) {
+            return Err(Problem::NotFound);
+        }
+        if let Some(b) = self.cached(sha) {
+            return Ok(b);
+        }
+        if let Some(bytes) = self.raw_blob(owner, repo, git_ref, repo_path, sha).await {
+            self.remember(sha, &bytes);
+            return Ok(bytes);
+        }
+        self.blob(owner, repo, sha).await
+    }
+
     /// Keeps bytes known to have this SHA (the owner's own copy of a file, say), so a
     /// later step never fetches them.
     pub(crate) fn remember(&self, sha: &str, bytes: &Arc<[u8]>) {
@@ -420,5 +509,96 @@ mod tests {
             + Duration::from_hours(498_816)
             + Duration::from_mins(14 * 60 + 5);
         assert_eq!(clock(t), "14:05");
+    }
+
+    #[tokio::test]
+    async fn blob_at_prefers_raw_host_and_falls_back_on_sha_mismatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Router, routing::get};
+
+        let good = b"---\nname: good\ndescription: ok\n---\nbody\n";
+        let good_sha = git_blob_sha(good);
+        let stale = b"---\nname: stale\ndescription: moved\n---\nnew body\n";
+        let stale_sha = git_blob_sha(stale);
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let api_hits_route = Arc::clone(&api_hits);
+        let stale_b64 = base64::engine::general_purpose::STANDARD.encode(stale);
+        let stale_sha_route = stale_sha.clone();
+
+        let app = Router::new()
+            .route(
+                "/raw/acme/skills/main/skills/good/SKILL.md",
+                get(move || async move { good.as_slice() }),
+            )
+            .route(
+                "/raw/acme/skills/main/skills/stale/SKILL.md",
+                get(|| async { b"stale-cdn-bytes".as_slice() }),
+            )
+            .route(
+                "/repos/acme/skills/git/blobs/{sha}",
+                get(
+                    move |axum::extract::Path(sha): axum::extract::Path<String>| {
+                        let api_hits_route = Arc::clone(&api_hits_route);
+                        let stale_b64 = stale_b64.clone();
+                        let stale_sha_route = stale_sha_route.clone();
+                        async move {
+                            api_hits_route.fetch_add(1, Ordering::SeqCst);
+                            if sha == stale_sha_route {
+                                axum::Json(serde_json::json!({
+                                    "content": stale_b64,
+                                    "encoding": "base64",
+                                }))
+                            } else {
+                                axum::Json(serde_json::json!({
+                                    "content": "",
+                                    "encoding": "base64",
+                                }))
+                            }
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let raw = format!("http://{addr}/raw");
+        let gh = GitHub::new_with_raw(&base, Some(&raw));
+
+        // Raw hit with matching SHA skips the REST API blob endpoint completely.
+        let got = gh
+            .blob_at(
+                "acme",
+                "skills",
+                Some("main"),
+                "skills/good/SKILL.md",
+                &good_sha,
+            )
+            .await
+            .unwrap();
+        assert_eq!(&got[..], good);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 0);
+
+        // Raw response with mismatched SHA is rejected and falls back to REST blob API.
+        let got_stale = gh
+            .blob_at(
+                "acme",
+                "skills",
+                Some("main"),
+                "skills/stale/SKILL.md",
+                &stale_sha,
+            )
+            .await
+            .unwrap();
+        assert_eq!(&got_stale[..], stale);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

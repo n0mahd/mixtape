@@ -6,7 +6,7 @@
     {% if !error.is_empty() %}<p class="marginalia warn-note" role="alert">{{ error }}</p>{% endif %}
     <form class="find-form" method="post" action="/skills/add-github/discover" data-busy="Looking…">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <label class="field grow">Repository<input class="search mono" type="text" name="repo" value="{{ repo_input }}" placeholder="owner/repo or a GitHub URL" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label class="field grow">Repository<input class="search mono" type="text" name="repo" value="{{ repo_input }}" placeholder="owner/repo, GitHub URL, or folder/SKILL.md URL" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <label class="field ref">Branch or tag<input class="search mono" type="text" name="git_ref" value="{{ git_ref }}" placeholder="default branch" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <label class="field ref">Add to
         <select class="select" name="target">
@@ -34,9 +34,9 @@
       </span>
       {% endif %}
     </div>
-    <p class="section-note">From <span class="mono">{{ discovered_repo }}</span>{% if !discovered_ref.is_empty() %} at <span class="mono">{{ discovered_ref }}</span>{% endif %}.{% if truncated %} GitHub cut the listing short, so each skill folder was checked on its own.{% endif %}</p>
+    <p class="section-note">From <span class="mono">{{ discovered_repo }}</span>{% if !discovered_ref.is_empty() %} at <span class="mono">{{ discovered_ref }}</span>{% endif %}{% if !discovered_subpath.is_empty() %} in <span class="mono">{{ discovered_subpath }}</span>{% endif %}.{% if truncated %} GitHub cut the listing short, so each skill folder was checked on its own.{% endif %}</p>
     {% if skills.is_empty() %}
-    <p class="empty">No skills this hub can add were found in this repo.</p>
+    <p class="empty">No skills this hub can add were found in this {% if !discovered_subpath.is_empty() %}folder{% else %}repo{% endif %}.</p>
     {% else %}
     <form id="add-github-install" method="post" action="/skills/add-github/install"{% if send_on_save %} data-send-on-save{% endif %}>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">

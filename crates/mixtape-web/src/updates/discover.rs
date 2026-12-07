@@ -28,6 +28,10 @@ pub(crate) struct GitHubRepoSpec {
     pub owner: String,
     pub repo: String,
     pub git_ref: Option<String>,
+    /// Optional repository-relative folder prefix from a `/tree/<ref>/<path>` or
+    /// `/blob/<ref>/<path>/SKILL.md` URL. `Some("")` scopes to the repository root skill
+    /// alone; `None` discovers skills across the whole repository.
+    pub subpath: Option<String>,
 }
 
 impl GitHubRepoSpec {
@@ -39,12 +43,14 @@ impl GitHubRepoSpec {
 /// Parses user input for **Add from GitHub**:
 /// - `owner/repo` (with optional `.git`)
 /// - `https://github.com/owner/repo` (with optional `.git` or trailing `/`)
-/// - `https://github.com/owner/repo/tree/<ref>`
-/// - Optional separate `ref_override` (overrides any `/tree/<ref>` in the URL).
+/// - `https://github.com/owner/repo/tree/<ref>[/<folder>]`
+/// - `https://github.com/owner/repo/blob/<ref>[/<folder>]/SKILL.md`
+/// - Optional separate `ref_override` (overrides the branch/tag while keeping any folder
+///   prefix from the URL).
 ///
 /// Strictly rejects non-GitHub URLs, HTTP, credentials/userinfo, query strings, fragments,
-/// traversal, control characters, CLI option-like leading `-`, and invalid owner/repo/ref
-/// names.
+/// traversal, control characters, CLI option-like leading `-`, and invalid owner/repo/ref/
+/// folder names.
 pub(crate) fn parse_github_input(
     input: &str,
     ref_override: Option<&str>,
@@ -62,8 +68,11 @@ pub(crate) fn parse_github_input(
         return Err("That doesn't look like a valid GitHub repository.".to_owned());
     }
 
-    let (owner, repo_raw, url_ref) = if raw.contains("://") || raw.starts_with("git@") {
-        // Strictly require https://github.com/<owner>/<repo>[/tree/<ref>].
+    let (owner, repo_raw, url_tail, is_blob): (&str, &str, Option<Vec<&str>>, bool) = if raw
+        .contains("://")
+        || raw.starts_with("git@")
+    {
+        // Strictly require https://github.com/<owner>/<repo>[/(tree|blob)/...].
         let prefix = "https://github.com/";
         if raw.len() < prefix.len() || !raw[..prefix.len()].eq_ignore_ascii_case(prefix) {
             return Err(
@@ -76,13 +85,22 @@ pub(crate) fn parse_github_input(
         }
         let parts: Vec<&str> = rest.split('/').collect();
         match parts.as_slice() {
-            [owner, repo] => (*owner, *repo, None),
-            [owner, repo, "tree", rest @ ..] if !rest.is_empty() => {
-                (*owner, *repo, Some(rest.join("/")))
+            [owner, repo] => (*owner, *repo, None, false),
+            [owner, repo, "tree", tail @ ..] if !tail.is_empty() => {
+                (*owner, *repo, Some(tail.to_vec()), false)
+            }
+            [owner, repo, "blob", tail @ ..] if tail.len() >= 2 => {
+                if !tail[tail.len() - 1].eq_ignore_ascii_case("skill.md") {
+                    return Err(
+                        "Link to a repository, a folder (/tree/…), or a SKILL.md file (/blob/…/SKILL.md)."
+                            .to_owned(),
+                    );
+                }
+                (*owner, *repo, Some(tail[..tail.len() - 1].to_vec()), true)
             }
             _ => {
                 return Err(
-                    "Use https://github.com/owner/repo or https://github.com/owner/repo/tree/<ref>."
+                    "Use https://github.com/owner/repo, a /tree/… folder URL, or a /blob/…/SKILL.md URL."
                         .to_owned(),
                 );
             }
@@ -91,7 +109,7 @@ pub(crate) fn parse_github_input(
         let trimmed = raw.trim_end_matches('/');
         let parts: Vec<&str> = trimmed.split('/').collect();
         match parts.as_slice() {
-            [owner, repo] => (*owner, *repo, None),
+            [owner, repo] => (*owner, *repo, None, false),
             _ => {
                 return Err("Use owner/repo or https://github.com/owner/repo.".to_owned());
             }
@@ -104,21 +122,56 @@ pub(crate) fn parse_github_input(
         return Err("Invalid GitHub owner or repository name.".to_owned());
     }
 
-    let chosen_ref = match ref_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => Some(r.to_owned()),
-        None => url_ref,
-    };
+    let override_ref = ref_override.map(str::trim).filter(|s| !s.is_empty());
+    let (chosen_ref, subpath) = split_ref_and_subpath(url_tail.as_deref(), is_blob, override_ref);
     if let Some(r) = &chosen_ref
         && !lock::is_ref(r)
     {
         return Err("Invalid git ref (branch or tag name).".to_owned());
+    }
+    if let Some(sub) = &subpath
+        && !sub.is_empty()
+        && !lock::is_safe_rel(sub)
+    {
+        return Err("Invalid skill folder path in URL.".to_owned());
     }
 
     Ok(GitHubRepoSpec {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
         git_ref: chosen_ref,
+        subpath,
     })
+}
+
+fn split_ref_and_subpath(
+    url_tail: Option<&[&str]>,
+    is_blob: bool,
+    override_ref: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(tail) = url_tail.filter(|t| !t.is_empty()) else {
+        return (override_ref.map(str::to_owned), None);
+    };
+    let root_if_blob = || is_blob.then(String::new);
+    if let Some(ov) = override_ref {
+        let joined = tail.join("/");
+        let sub = if joined == ov {
+            root_if_blob()
+        } else if let Some(rest) = joined.strip_prefix(&format!("{ov}/")) {
+            Some(rest.to_owned())
+        } else if tail.len() > 1 {
+            Some(tail[1..].join("/"))
+        } else {
+            root_if_blob()
+        };
+        return (Some(ov.to_owned()), sub);
+    }
+    let sub = if tail.len() > 1 {
+        Some(tail[1..].join("/"))
+    } else {
+        root_if_blob()
+    };
+    (Some(tail[0].to_owned()), sub)
 }
 
 /// One valid skill discovered in a GitHub repository, ready for preview and installation.
@@ -154,6 +207,8 @@ pub(crate) struct DiscoveryResult {
     pub skills: Vec<DiscoveredSkill>,
     pub rejected: Vec<RejectedSkill>,
     pub truncated: bool,
+    pub resolved_ref: Option<String>,
+    pub resolved_subpath: Option<String>,
 }
 
 async fn resolve_candidate_upstream(
@@ -201,9 +256,41 @@ async fn resolve_candidate_upstream(
     Ok(plan::upstream_of(&tree.tree, folder, &sha))
 }
 
+async fn fetch_candidate_files(
+    github: &GitHub,
+    spec: &GitHubRepoSpec,
+    resolved_ref: Option<&str>,
+    folder: &str,
+    up: &plan::Upstream,
+) -> Result<BTreeMap<String, (Arc<[u8]>, bool)>, String> {
+    let mut fetched: BTreeMap<String, (Arc<[u8]>, bool)> = BTreeMap::new();
+    let mut total_bytes = 0_u64;
+    for (rel, f) in &up.files {
+        if lock::is_unhashed_path(rel) {
+            continue;
+        }
+        let repo_path = if folder.is_empty() {
+            rel.clone()
+        } else {
+            format!("{folder}/{rel}")
+        };
+        let bytes = github
+            .blob_at(&spec.owner, &spec.repo, resolved_ref, &repo_path, &f.sha)
+            .await
+            .map_err(|p| p.sentence())?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_BYTES {
+            return Err("Skill exceeds the 20 MB size limit.".to_owned());
+        }
+        fetched.insert(rel.clone(), (bytes, f.executable));
+    }
+    Ok(fetched)
+}
+
 async fn inspect_candidate(
     github: &GitHub,
     spec: &GitHubRepoSpec,
+    resolved_ref: Option<&str>,
     tree: &crate::updates::github::RepoTree,
     folder: &str,
     existing: &BTreeSet<Slug>,
@@ -234,22 +321,7 @@ async fn inspect_candidate(
         ));
     }
 
-    let mut fetched: BTreeMap<String, (Arc<[u8]>, bool)> = BTreeMap::new();
-    let mut total_bytes = 0_u64;
-    for (rel, f) in &up.files {
-        if lock::is_unhashed_path(rel) {
-            continue;
-        }
-        let bytes = github
-            .blob(&spec.owner, &spec.repo, &f.sha)
-            .await
-            .map_err(|p| p.sentence())?;
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        if total_bytes > MAX_BYTES {
-            return Err("Skill exceeds the 20 MB size limit.".to_owned());
-        }
-        fetched.insert(rel.clone(), (bytes, f.executable));
-    }
+    let fetched = fetch_candidate_files(github, spec, resolved_ref, folder, &up).await?;
 
     let skill_md_bytes = fetched
         .get(&skill_md_key)
@@ -325,16 +397,76 @@ pub(crate) async fn discover_skills(
     discover_folders(github, spec, existing, None).await
 }
 
+/// Fetches the tree for `spec`. If a `/tree/<ref>/<subpath>` URL's first segment wasn't a
+/// branch on its own (for example a slash-containing branch like `release/v1`), shifts up
+/// to three path segments onto `git_ref` on `NotFound` before failing.
+async fn resolve_tree_for_spec(
+    github: &GitHub,
+    spec: &GitHubRepoSpec,
+    allow_slash_ref_fallback: bool,
+) -> Result<
+    (
+        crate::updates::github::RepoTree,
+        Option<String>,
+        Option<String>,
+    ),
+    String,
+> {
+    let mut cur_ref = spec.git_ref.clone();
+    let mut cur_sub = spec.subpath.clone();
+    for attempt in 0..=3 {
+        match github
+            .list_tree(&spec.owner, &spec.repo, cur_ref.as_deref())
+            .await
+        {
+            Ok(tree) => return Ok((tree, cur_ref, cur_sub)),
+            Err(crate::updates::github::Problem::NotFound)
+                if allow_slash_ref_fallback && attempt < 3 =>
+            {
+                let (Some(r), Some(sub)) = (cur_ref.as_deref(), cur_sub.as_deref()) else {
+                    return Err(crate::updates::github::Problem::NotFound.sentence());
+                };
+                if sub.is_empty() {
+                    return Err(crate::updates::github::Problem::NotFound.sentence());
+                }
+                let (head, tail) = match sub.split_once('/') {
+                    Some((h, t)) => (h, Some(t.to_owned())),
+                    None => (sub, None),
+                };
+                let next_ref = format!("{r}/{head}");
+                if !lock::is_ref(&next_ref) {
+                    return Err(crate::updates::github::Problem::NotFound.sentence());
+                }
+                cur_ref = Some(next_ref);
+                cur_sub = tail;
+            }
+            Err(p) => return Err(p.sentence()),
+        }
+    }
+    Err(crate::updates::github::Problem::NotFound.sentence())
+}
+
+fn folder_matches_subpath(folder: &str, subpath: Option<&str>) -> bool {
+    match subpath {
+        None => true,
+        Some("") => folder.is_empty(),
+        Some(prefix) => {
+            folder == prefix
+                || folder
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
+}
+
 async fn discover_folders(
     github: &GitHub,
     spec: &GitHubRepoSpec,
     existing: &BTreeSet<Slug>,
     only_folders: Option<&BTreeSet<&str>>,
 ) -> Result<DiscoveryResult, String> {
-    let tree = github
-        .list_tree(&spec.owner, &spec.repo, spec.git_ref.as_deref())
-        .await
-        .map_err(|p| p.sentence())?;
+    let (tree, resolved_ref, resolved_subpath) =
+        resolve_tree_for_spec(github, spec, only_folders.is_none()).await?;
 
     let mut folders: BTreeSet<String> = BTreeSet::new();
     for e in &tree.tree {
@@ -346,9 +478,11 @@ async fn discover_folders(
             None if e.path.eq_ignore_ascii_case("skill.md") => String::new(),
             _ => continue,
         };
-        if let Some(wanted) = only_folders
-            && !wanted.contains(folder.as_str())
-        {
+        if let Some(wanted) = only_folders {
+            if !wanted.contains(folder.as_str()) {
+                continue;
+            }
+        } else if !folder_matches_subpath(&folder, resolved_subpath.as_deref()) {
             continue;
         }
         folders.insert(folder);
@@ -363,7 +497,17 @@ async fn discover_folders(
         } else {
             folder.clone()
         };
-        match inspect_candidate(github, spec, &tree, &folder, existing, &mut seen_slugs).await {
+        match inspect_candidate(
+            github,
+            spec,
+            resolved_ref.as_deref(),
+            &tree,
+            &folder,
+            existing,
+            &mut seen_slugs,
+        )
+        .await
+        {
             Ok(skill) => skills.push(skill),
             Err(reason) => rejected.push(RejectedSkill {
                 folder: shown,
@@ -376,6 +520,8 @@ async fn discover_folders(
         skills,
         rejected,
         truncated: tree.truncated,
+        resolved_ref,
+        resolved_subpath,
     })
 }
 
@@ -724,7 +870,13 @@ pub(crate) async fn install_named(
         .map(|k| (k.folder.clone(), k.tree_sha.clone()))
         .collect();
     let files = picked.iter().map(|k| k.slug.to_string()).collect();
-    let outcome = install_selected(s, actor, &spec, target, &folders, &pins).await?;
+    let resolved_spec = GitHubRepoSpec {
+        owner: spec.owner,
+        repo: spec.repo,
+        git_ref: found.resolved_ref,
+        subpath: found.resolved_subpath,
+    };
+    let outcome = install_selected(s, actor, &resolved_spec, target, &folders, &pins).await?;
     Ok((outcome, files))
 }
 
@@ -740,6 +892,7 @@ mod tests {
                 owner: "janestreet".to_owned(),
                 repo: "agent_skills".to_owned(),
                 git_ref: None,
+                subpath: None,
             }
         );
         assert_eq!(
@@ -748,6 +901,7 @@ mod tests {
                 owner: "acme".to_owned(),
                 repo: "skills".to_owned(),
                 git_ref: None,
+                subpath: None,
             }
         );
         assert_eq!(
@@ -756,14 +910,53 @@ mod tests {
                 owner: "acme".to_owned(),
                 repo: "skills".to_owned(),
                 git_ref: None,
+                subpath: None,
             }
         );
+        // Folder URLs split the branch/tag from the repository-relative subfolder.
         assert_eq!(
-            parse_github_input("https://github.com/acme/skills/tree/v1.2/sub", None).unwrap(),
+            parse_github_input(
+                "https://github.com/cursor/plugins/tree/main/harness/pstack/claude-code/skills/create-verification-skill",
+                None,
+            )
+            .unwrap(),
+            GitHubRepoSpec {
+                owner: "cursor".to_owned(),
+                repo: "plugins".to_owned(),
+                git_ref: Some("main".to_owned()),
+                subpath: Some(
+                    "harness/pstack/claude-code/skills/create-verification-skill".to_owned()
+                ),
+            }
+        );
+        // Typing the branch in "Branch or tag" keeps the subfolder from the URL.
+        assert_eq!(
+            parse_github_input(
+                "https://github.com/cursor/plugins/tree/main/harness/pstack/claude-code/skills/create-verification-skill",
+                Some("main"),
+            )
+            .unwrap(),
+            GitHubRepoSpec {
+                owner: "cursor".to_owned(),
+                repo: "plugins".to_owned(),
+                git_ref: Some("main".to_owned()),
+                subpath: Some(
+                    "harness/pstack/claude-code/skills/create-verification-skill".to_owned()
+                ),
+            }
+        );
+        // Slash-containing branch override strips the full branch prefix from the URL.
+        assert_eq!(
+            parse_github_input(
+                "https://github.com/acme/skills/tree/release/v1/skills/foo",
+                Some("release/v1"),
+            )
+            .unwrap(),
             GitHubRepoSpec {
                 owner: "acme".to_owned(),
                 repo: "skills".to_owned(),
-                git_ref: Some("v1.2/sub".to_owned()),
+                git_ref: Some("release/v1".to_owned()),
+                subpath: Some("skills/foo".to_owned()),
             }
         );
         // Separate git_ref overrides URL ref.
@@ -774,9 +967,40 @@ mod tests {
                 owner: "acme".to_owned(),
                 repo: "skills".to_owned(),
                 git_ref: Some("release-2".to_owned()),
+                subpath: None,
             }
         );
+    }
 
+    #[test]
+    fn parses_blob_skill_md_urls() {
+        // Direct SKILL.md /blob/ URLs resolve to their containing folder (or root).
+        assert_eq!(
+            parse_github_input(
+                "https://github.com/acme/skills/blob/main/skills/pdf/SKILL.md",
+                None,
+            )
+            .unwrap(),
+            GitHubRepoSpec {
+                owner: "acme".to_owned(),
+                repo: "skills".to_owned(),
+                git_ref: Some("main".to_owned()),
+                subpath: Some("skills/pdf".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse_github_input("https://github.com/acme/skills/blob/main/SKILL.md", None).unwrap(),
+            GitHubRepoSpec {
+                owner: "acme".to_owned(),
+                repo: "skills".to_owned(),
+                git_ref: Some("main".to_owned()),
+                subpath: Some(String::new()),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_github_inputs() {
         for bad in [
             "",
             "   ",
@@ -795,8 +1019,9 @@ mod tests {
             "acme/skills?foo=1",
             "acme/skills#frag",
             "acme/skills\nnewline",
-            "https://github.com/acme/skills/blob/main/SKILL.md",
+            "https://github.com/acme/skills/blob/main/README.md",
             "https://github.com/acme/skills/tree/../escape",
+            "https://github.com/acme/skills/tree/main/../escape",
             "https://github.com/acme/skills/tree/-badref",
         ] {
             assert!(

@@ -1845,6 +1845,7 @@ struct AddGitHubPage {
     error: String,
     discovered_repo: String,
     discovered_ref: String,
+    discovered_subpath: String,
     skills: Vec<DiscoveredView>,
     rejected: Vec<RejectedView>,
     truncated: bool,
@@ -1907,6 +1908,7 @@ pub(crate) async fn add_github_form(
             error: String::new(),
             discovered_repo: String::new(),
             discovered_ref: String::new(),
+            discovered_subpath: String::new(),
             skills: Vec::new(),
             rejected: Vec::new(),
             truncated: false,
@@ -1947,6 +1949,7 @@ fn render_add_github_error(
         error,
         discovered_repo: String::new(),
         discovered_ref: String::new(),
+        discovered_subpath: String::new(),
         skills: Vec::new(),
         rejected: Vec::new(),
         truncated: false,
@@ -2053,17 +2056,20 @@ pub(crate) async fn add_github_discover(
             );
         }
     };
+    let resolved_ref = result.resolved_ref.clone().unwrap_or_default();
+    let resolved_subpath = result.resolved_subpath.clone().unwrap_or_default();
     let (skills, rejected, truncated) = to_discovered_views(result);
     Ok(Html(
         AddGitHubPage {
             page,
             repo_input: form.repo,
-            git_ref: spec.git_ref.clone().unwrap_or_default(),
+            git_ref: resolved_ref.clone(),
             target: target_str,
             targets: target_choices(&s),
             error: String::new(),
             discovered_repo: spec.slug(),
-            discovered_ref: spec.git_ref.unwrap_or_default(),
+            discovered_ref: resolved_ref,
+            discovered_subpath: resolved_subpath,
             skills,
             rejected,
             truncated,

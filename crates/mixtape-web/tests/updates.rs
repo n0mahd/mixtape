@@ -1944,6 +1944,136 @@ async fn add_from_github_discovers_validates_and_installs_global_and_project() {
     assert_eq!(lock_val["skills"]["solo-skill"]["skillPath"], "SKILL.md");
 }
 
+/// Subfolder (`/tree/<ref>/<folder>`) and direct `SKILL.md` (`/blob/<ref>/<folder>/SKILL.md`)
+/// URLs discover only the requested folder instead of scanning every sibling skill in the
+/// repository, while slash-containing branch URLs (`/tree/release/v1`) still resolve.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn add_from_github_scopes_discovery_to_subfolder_and_skill_md_urls() {
+    let target_md = "---\nname: target-skill\ndescription: Wanted skill.\n---\nTarget.\n";
+    let sibling_md = "---\nname: sibling-skill\ndescription: Unrelated skill.\n---\nSibling.\n";
+    let branch_md = "---\nname: branch-skill\ndescription: On slash branch.\n---\nBranch.\n";
+
+    let (_, mono_body) = listing(&[
+        ("harness/pstack/skills/target/SKILL.md", target_md, false),
+        ("other/sibling/SKILL.md", sibling_md, false),
+    ]);
+    let (_, branch_body) = listing(&[("skills/branch/SKILL.md", branch_md, false)]);
+
+    let mut canned = Canned::default();
+    canned.json(
+        "/repos/acme/monorepo/git/trees/main?recursive=1",
+        &mono_body,
+    );
+    // Deliberately only serve the target skill's blob: if discovery tried to fetch sibling
+    // skills, it would fail or hit the API unnecessarily.
+    canned.blobs(
+        "acme/monorepo",
+        &[("harness/pstack/skills/target/SKILL.md", target_md, false)],
+    );
+    canned.json(
+        "/repos/acme/slashbranch/git/trees/release%2Fv1?recursive=1",
+        &branch_body,
+    );
+    canned.blobs(
+        "acme/slashbranch",
+        &[("skills/branch/SKILL.md", branch_md, false)],
+    );
+
+    let (api, served) = stand_in(canned).await;
+    let hub = hub(
+        &api,
+        |home| home.join(".agents/.skill-lock.json"),
+        |_, _| {},
+    );
+
+    // 1. Folder URL without Branch or tag field.
+    let (status, _, page) = hub
+        .post(
+            "/skills/add-github/discover",
+            &[
+                (
+                    "repo",
+                    "https://github.com/acme/monorepo/tree/main/harness/pstack/skills/target",
+                ),
+                ("target", "global"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("target-skill"), "{page}");
+    assert!(page.contains("1 found"), "{page}");
+    assert!(
+        page.contains(r#"in <span class="mono">harness/pstack/skills/target</span>"#),
+        "{page}"
+    );
+    assert!(!page.contains("sibling-skill"), "{page}");
+    assert!(!page.contains("Refused folders"), "{page}");
+
+    // 2. Folder URL WITH explicit `git_ref = main` preserves the subfolder.
+    let (status, _, page_with_ref) = hub
+        .post(
+            "/skills/add-github/discover",
+            &[
+                (
+                    "repo",
+                    "https://github.com/acme/monorepo/tree/main/harness/pstack/skills/target",
+                ),
+                ("git_ref", "main"),
+                ("target", "global"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page_with_ref}");
+    assert!(page_with_ref.contains("target-skill"), "{page_with_ref}");
+    assert!(!page_with_ref.contains("sibling-skill"), "{page_with_ref}");
+
+    // 3. Direct SKILL.md `/blob/` URL resolves to its folder.
+    let (status, _, blob_page) = hub
+        .post(
+            "/skills/add-github/discover",
+            &[
+                (
+                    "repo",
+                    "https://github.com/acme/monorepo/blob/main/harness/pstack/skills/target/SKILL.md",
+                ),
+                ("target", "global"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{blob_page}");
+    assert!(blob_page.contains("target-skill"), "{blob_page}");
+    assert!(!blob_page.contains("sibling-skill"), "{blob_page}");
+
+    // 4. Slash-containing branch URL (`/tree/release/v1`) falls back cleanly on 404.
+    let (status, _, slash_page) = hub
+        .post(
+            "/skills/add-github/discover",
+            &[
+                (
+                    "repo",
+                    "https://github.com/acme/slashbranch/tree/release/v1",
+                ),
+                ("target", "global"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{slash_page}");
+    assert!(slash_page.contains("branch-skill"), "{slash_page}");
+    assert!(
+        slash_page.contains(r#"name="git_ref" value="release/v1""#),
+        "{slash_page}"
+    );
+
+    // Confirm sibling blob was never requested.
+    let sibling_sha = git_blob_sha(sibling_md.as_bytes());
+    let hits = served.hits.lock().unwrap().clone();
+    assert!(
+        !hits.keys().any(|h| h.contains(&sibling_sha)),
+        "sibling skill blob should never have been fetched: {hits:?}"
+    );
+}
+
 /// Auto-update respects GitHub's rate-limit reset window, and every new route requires a
 /// passkey session and CSRF token.
 #[tokio::test]
