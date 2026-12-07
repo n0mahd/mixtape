@@ -113,7 +113,8 @@ pub fn check(home: &Path) -> HubSetup {
         tailscale_name,
         install_command: install_command(suggested_url.as_deref()),
         suggested_url,
-        hub_installed: process::find_tool(home, "mixtape-hub").is_some(),
+        hub_installed: process::find_tool(home, "mixtape-hub").is_some()
+            || process::find_tool(home, "mxtp").is_some(),
         hub_url,
         hub_service,
     }
@@ -144,15 +145,20 @@ pub fn setup_link(output: &str, origin: &str) -> Option<String> {
 /// # Errors
 /// The hub isn't installed or configured, or printed no link for its own address.
 pub fn first_run_link(home: &Path) -> Result<String, String> {
-    let hub = process::find_tool(home, "mixtape-hub")
-        .ok_or("mixtape-hub isn't installed yet. Run the install command first.")?;
+    let (hub, args): (PathBuf, &[&str]) = if let Some(h) = process::find_tool(home, "mixtape-hub") {
+        (h, &["setup"])
+    } else if let Some(m) = process::find_tool(home, "mxtp") {
+        (m, &["hub", "setup"])
+    } else {
+        return Err("mxtp (mixtape-hub) isn't installed yet. Run the install command first.".to_owned());
+    };
     let origin = std::fs::read_to_string(home.join(".config/mixtape/hub.toml"))
         .ok()
         .and_then(|t| read_public_url(&t))
         .ok_or(
             "The hub has no public_url in ~/.config/mixtape/hub.toml, so it can't make passkeys.",
         )?;
-    let out = process::run(&hub, &["setup"], Duration::from_secs(30), &[]);
+    let out = process::run(&hub, args, Duration::from_secs(30), &[]);
     if !out.ok {
         return Err(
             "mixtape-hub setup didn't make a link. Run it in a terminal to see why.".to_owned(),

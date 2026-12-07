@@ -40,10 +40,10 @@ pub fn parse_command(line: &str) -> Result<PairInput, String> {
         ));
     }
     let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.first() == Some(&"mixtaped") {
+    if matches!(tokens.first(), Some(&"mxtp" | &"mixtaped")) {
         return match tokens.as_slice() {
-            ["mixtaped", "pair", hub, code] => pair_input(hub, code),
-            _ => Err("Expected `mixtaped pair <hub address> <code>`.".to_owned()),
+            ["mxtp" | "mixtaped", "pair", hub, code] => pair_input(hub, code),
+            _ => Err("Expected `mxtp pair <hub address> <code>`.".to_owned()),
         };
     }
     let pipes = tokens.iter().filter(|t| **t == "|").count();

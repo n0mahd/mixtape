@@ -25,7 +25,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/m
 
 The installer:
 
-1. Downloads the latest GitHub release of `mixtape-hub` and all four `mixtaped` client builds (`linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`) and checks each against `SHA256SUMS`.
+1. Downloads the latest GitHub release of `mxtp` for all four targets (`mxtp-linux-x86_64`, `mxtp-linux-aarch64`, `mxtp-macos-x86_64`, `mxtp-macos-aarch64`), verifies each against `SHA256SUMS`, and installs `~/.local/bin/mxtp` (with `mixtape-hub` and `mixtaped` compatibility links).
 2. Creates a starter knowledge repo at `~/Knowledge` if one does not exist.
 3. Writes `~/.config/mixtape/hub.toml` allowing your current Tailscale login.
 4. Installs and starts the `mixtape-hub` systemd user service (with linger enabled so it stays up after you log out).

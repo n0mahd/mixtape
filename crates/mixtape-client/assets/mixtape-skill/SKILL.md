@@ -18,7 +18,7 @@ sync, and never reaches the user's other machines:
   and other agents' skill, hook and instruction files
 - `~/.local/share/mixtape/` (the synced sources and this skill)
 
-Read them freely. To change them, use the `mixtape` MCP server or the `mixtaped` CLI.
+Read them freely. To change them, use the `mixtape` MCP server or the `mxtp` CLI.
 
 ## 2. The `mixtape` MCP server (preferred)
 
@@ -57,31 +57,31 @@ outside Mixtape: call `list_review_items`, act on each item's `fix`, report, lis
 - `tool`: fix it with the write tools above. `owner`: give the user `how`; keys move into
   Secrets only through the owner's own Import.
 
-## 4. The `mixtaped` CLI
+## 4. The `mxtp` CLI
 
-For terminal commands or scripts, after `mixtaped login <hub-url>` once (`--json` to parse):
+For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to parse):
 
-    mixtaped skills list --json
-    mixtaped skills add ./my-skill            # or: mixtaped skills add owner/repo --name pdf
-    mixtaped skills toggle pdf --agent codex --off
-    mixtaped memory set deploy-notes --file notes.md
-    mixtaped instructions set global --file AGENTS.md
-    mixtaped mcp secrets set search-api-key   # reads the value from stdin or a hidden prompt
-    mixtaped sync status
-    mixtaped status                           # this machine: pairing and pending changes
+    mxtp skills list --json
+    mxtp skills add ./my-skill            # or: mxtp skills add owner/repo --name pdf
+    mxtp skills toggle pdf --agent codex --off
+    mxtp memory set deploy-notes --file notes.md
+    mxtp instructions set global --file AGENTS.md
+    mxtp mcp secrets set search-api-key   # reads the value from stdin or a hidden prompt
+    mxtp sync status
+    mxtp status                           # this machine: pairing and pending changes
 
 ## 5. Security and sync
 
 - Your writes commit on the hub and **sync to the owner's machines in the background**
   once the owner turns background sync on (the answer says `"syncing": true`): "Saved to
   your Mixtape hub; it syncs to your machines on its own." Paused: resume it on Settings.
-- A new passkey list or a new `mixtaped` build always waits for the owner's own passkey.
+- A new passkey list or a new `mxtp` build always waits for the owner's own passkey.
 - Never put an API key or token in `mcp.toml`, a skill, a hook or git. Ask the user to
-  store it under **MCP → Secrets** on the hub (or `mixtaped mcp secrets set <name>`) and
+  store it under **MCP → Secrets** on the hub (or `mxtp mcp secrets set <name>`) and
   reference it as `{secret:<name>}`. Never ask the user to paste a secret into chat.
-- Cookies (when on): `mixtaped cookies status|doctor|launch` here; never read or print cookie
+- Cookies (when on): `mxtp cookies status|doctor|launch` here; never read or print cookie
   values. Turning it on, Keep and Revoke all are the owner's, on the hub.
-- Artifacts (when on): publish a page with `publish_artifact` or `mixtaped artifacts
+- Artifacts (when on): publish a page with `publish_artifact` or `mxtp artifacts
   publish`, then give the user the hub link; on a public or shared one it lands in preview.
 
 ## 6. Full documentation

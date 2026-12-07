@@ -465,10 +465,16 @@ pub fn client_build(
         .timeout(Duration::from_mins(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(format!("{hub}/install/mixtaped-{target}"))
+    let mut resp = client
+        .get(format!("{hub}/install/mxtp-{target}"))
         .send()
         .map_err(|e| e.to_string())?;
+    if resp.status() == StatusCode::NOT_FOUND {
+        resp = client
+            .get(format!("{hub}/install/mixtaped-{target}"))
+            .send()
+            .map_err(|e| e.to_string())?;
+    }
     if resp.status() != StatusCode::OK {
         return Err(refused(resp));
     }

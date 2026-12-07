@@ -24,6 +24,7 @@ pub mod cookies;
 pub mod daemon;
 pub mod defs;
 pub mod desired;
+pub mod entry;
 mod fsx;
 pub mod gateway;
 pub mod http;

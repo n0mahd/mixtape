@@ -3743,3 +3743,28 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** Skills that wrap machine-specific CLIs never clutter harnesses on
   machines lacking that binary, and Mixtape stays focused on agent config rather than
   managing OS packages.
+
+## 0122 · 2026-12-07 · Single `mxtp` binary for client and hub
+
+- **Context.** Shipping separate `mixtape-hub` and `mixtaped` binaries meant users had to
+  learn two CLI names (`mixtaped` sounded like a Unix daemon rather than a daily CLI), pick
+  between two downloads on Linux, and download a separate binary to move their hub to
+  another Linux machine.
+- **Decision.**
+  - Add `crates/mixtape-cli` building a single release binary named `mxtp`. It compiles in
+    `mixtape-client` on every supported OS and (on Linux only) `mixtape-hub` under
+    `mxtp hub [serve|setup|pair-code|token|keystore]`.
+  - Keep `mixtape-client` and `mixtape-hub` as separate library/binary crates so
+    `mixtape-client` stays free of hub/keystore/age dependencies (`cargo tree -i age -p
+    mixtape-client` remains empty) and existing integration tests keep working unchanged.
+  - Dispatch on `argv[0]`: invoking `mxtp` through a `mixtape-hub` symlink runs hub mode;
+    invoking it through a `mixtaped` symlink runs client mode and prints `mixtaped <ver>`
+    for `--version` so existing paired machines self-update seamlessly.
+  - Hub `dist/` lookup (`release::dist_build_path`), `/install/<name>`, and client
+    `self_update` / `http::client_build` accept both `mxtp-<os>-<arch>` and legacy
+    `mixtaped-<os>-<arch>`, and `deploy/install.sh` + `/install` install `~/.local/bin/mxtp`
+    with `mixtaped` (and on hubs, `mixtape-hub`) symlinks.
+- **Consequences.** One download per platform (`mxtp-linux-x86_64`, `mxtp-linux-aarch64`,
+  `mxtp-macos-aarch64`, `mxtp-macos-x86_64`), one CLI (`mxtp`), effortless hub migration
+  between Linux machines, and zero breakage for existing systemd units, `launchd` plists,
+  or harness configs.

@@ -130,14 +130,14 @@ tailscale serve --bg --https=7443 "unix:$XDG_RUNTIME_DIR/mixtape/hub.sock"
 
 If Tailscale reports insufficient permissions, run with `sudo`.
 
-## Providing `mixtaped` builds to hand out
+## Providing `mxtp` builds to hand out
 
-Machines download `mixtaped` directly from your hub during pairing and self-updates. The hub serves builds placed in `~/.local/state/mixtape-hub/dist/` (or `<state_dir>/dist/`):
+Machines download `mxtp` directly from your hub during pairing and self-updates. The hub serves builds placed in `~/.local/state/mixtape-hub/dist/` (or `<state_dir>/dist/`), preferring `mxtp-*` and falling back to legacy `mixtaped-*`:
 
-- `mixtaped-linux-x86_64`
-- `mixtaped-linux-aarch64`
-- `mixtaped-macos-x86_64`
-- `mixtaped-macos-aarch64`
+- `mxtp-linux-x86_64`
+- `mxtp-linux-aarch64`
+- `mxtp-macos-x86_64`
+- `mxtp-macos-aarch64`
 
 When installing via `deploy/get.sh` or `deploy/install.sh --download`, all four builds are downloaded and checksum-verified automatically.
 
@@ -147,17 +147,17 @@ To cross-build static Linux builds from source using [cargo-zigbuild](https://gi
 cargo install cargo-zigbuild
 rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 for arch in x86_64 aarch64; do
-  cargo zigbuild --release -p mixtape-client --target "$arch-unknown-linux-musl"
-  install -Dm755 "target/$arch-unknown-linux-musl/release/mixtaped" \
-    "$HOME/.local/state/mixtape-hub/dist/mixtaped-linux-$arch"
+  cargo zigbuild --release -p mixtape-cli --target "$arch-unknown-linux-musl"
+  install -Dm755 "target/$arch-unknown-linux-musl/release/mxtp" \
+    "$HOME/.local/state/mixtape-hub/dist/mxtp-linux-$arch"
 done
 ```
 
 macOS builds link Apple's Security framework and must be built on macOS (`x86_64` or `aarch64`) and copied to `<state_dir>/dist/` on the hub:
 
 ```sh
-cargo build --release -p mixtape-client
-scp target/release/mixtaped <hub>:.local/state/mixtape-hub/dist/mixtaped-macos-aarch64
+cargo build --release -p mixtape-cli
+scp target/release/mxtp <hub>:.local/state/mixtape-hub/dist/mxtp-macos-aarch64
 ```
 
 When you drop newer builds into `dist/`, an owner-signed update carries their SHA-256 digests so paired machines self-update safely with automatic rollback. See [Background Sync & Updates](/sync-and-updates/#signed-self-updating-mixtaped).

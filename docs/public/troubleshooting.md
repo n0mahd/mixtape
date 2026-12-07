@@ -45,7 +45,7 @@ The hub only answers logins listed in `allowed_logins`. Run `tailscale status` o
 
 ### `curl: (22) … error: 400` or "This hub has no mixtaped build for …"
 
-The hub's `<state_dir>/dist/` folder does not have a `mixtaped-<os>-<cpu>` build for this machine. Re-run `deploy/get.sh` on the hub to download all four platform builds, or build the missing target manually ([Installing the Hub](/install-hub/#providing-mixtaped-builds-to-hand-out)).
+The hub's `<state_dir>/dist/` folder does not have a `mixtaped-<os>-<cpu>` build for this machine. Re-run `deploy/get.sh` on the hub to download all four platform builds, or build the missing target manually ([Installing the Hub](/install-hub/#providing-mxtp-builds-to-hand-out)).
 
 ### "That pairing code is wrong, has expired or was already used"
 

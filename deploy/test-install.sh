@@ -14,7 +14,7 @@ real_git="$(command -v git)"
 failures=0
 
 # Host tools the script may use; everything else is a stub or missing.
-host_tools=(bash sh env dirname id cat sed awk grep head tail mkdir touch rm install
+host_tools=(bash sh env dirname id cat sed awk grep head tail mkdir touch rm ln install
   cp chmod mktemp sleep git ls sha256sum tar gzip)
 
 stub() { # name body
@@ -28,15 +28,13 @@ make_release() {
   local dir="$1" arch
   arch="$(uname -m)"
   mkdir -p "$dir"
-  printf '#!/usr/bin/env bash\necho "Open this link to add a passkey (works once, for 15 minutes):"\necho\necho "  https://hub.example.ts.net:7443/setup/0123abcd"\n' >"$dir/mixtape-hub-linux-$arch"
-  chmod +x "$dir/mixtape-hub-linux-$arch"
   local f
-  for f in mixtaped-linux-x86_64 mixtaped-linux-aarch64 mixtaped-macos-x86_64 mixtaped-macos-aarch64; do
-    printf 'prebuilt %s\n' "$f" >"$dir/$f"
+  for f in mxtp-linux-x86_64 mxtp-linux-aarch64 mxtp-macos-x86_64 mxtp-macos-aarch64; do
+    printf '#!/usr/bin/env bash\n# prebuilt %s\necho "Open this link to add a passkey (works once, for 15 minutes):"\necho\necho "  https://hub.example.ts.net:7443/setup/0123abcd"\n' "$f" >"$dir/$f"
     chmod +x "$dir/$f"
   done
   tar -C "$repo" -czf "$dir/mixtape-deploy.tar.gz" deploy/install.sh deploy/mixtape-hub.service deploy/hub.example.toml
-  (cd "$dir" && LC_ALL=C sha256sum mixtape-deploy.tar.gz "mixtape-hub-linux-$arch" mixtaped-linux-x86_64 mixtaped-linux-aarch64 mixtaped-macos-x86_64 mixtaped-macos-aarch64 >SHA256SUMS)
+  (cd "$dir" && LC_ALL=C sha256sum mixtape-deploy.tar.gz mxtp-linux-x86_64 mxtp-linux-aarch64 mxtp-macos-x86_64 mxtp-macos-aarch64 >SHA256SUMS)
 }
 
 # A fresh world: $home, $bin, $log. Pass tool names to leave out.
@@ -100,12 +98,14 @@ esac'
 t=""; p=""; while (($#)); do case "$1" in --target) t="$2/"; shift ;; -p) p="$2" ;; esac; shift; done
 [[ -n "$t" && -n "${STUB_MUSL_FAILS:-}" ]] && { echo "error: linking with cc failed" >&2; exit 101; }
 d="$CARGO_TARGET_DIR/${t}release"; mkdir -p "$d"
-if [[ "$p" == mixtape-hub ]]; then
+if [[ "$p" == mixtape-cli ]]; then
+  printf "#!/usr/bin/env bash\n# mxtp %s\necho \"Open this link to add a passkey (works once, for 15 minutes):\"\necho\necho \"  https://hub.example.ts.net:7443/setup/0123abcd\"\n" "${t:-native}" >"$d/mxtp"
+elif [[ "$p" == mixtape-hub ]]; then
   printf "#!/usr/bin/env bash\necho \"Open this link to add a passkey (works once, for 15 minutes):\"\necho\necho \"  https://hub.example.ts.net:7443/setup/0123abcd\"\n" >"$d/mixtape-hub"
 else
   echo "mixtaped ${t:-native}" >"$d/mixtaped"
 fi
-chmod +x "$d/mixtape-hub" "$d/mixtaped" 2>/dev/null || true'
+chmod +x "$d/mxtp" "$d/mixtape-hub" "$d/mixtaped" 2>/dev/null || true'
   for t in "$@"; do rm -f "$bin/$t"; done
 }
 
@@ -178,7 +178,7 @@ check "says the machine's own login is let in" says "can open the hub through th
 check "config has no public_skills" bash -c "! grep -q public_skills '$home/.config/mixtape/hub.toml'"
 check "config has no projects_dir" bash -c "! grep -q projects_dir '$home/.config/mixtape/hub.toml'"
 check "unit is a copy, not a link" test -f "$home/.config/systemd/user/mixtape-hub.service" -a ! -L "$home/.config/systemd/user/mixtape-hub.service"
-check "mixtaped build is where the hub serves it" test -x "$w/state/mixtape-hub/dist/mixtaped-linux-$(uname -m)"
+check "mxtp build is where the hub serves it" test -x "$w/state/mixtape-hub/dist/mxtp-linux-$(uname -m)"
 check "says a native mixtaped suits similar systems" says "similar or newer Linux"
 check "shows tailscale serve's output" says "Available within your tailnet"
 check "prints the setup link" says "/setup/0123abcd"
@@ -254,13 +254,13 @@ run STUB_MUSL=1 STUB_MUSL_FAILS=1
 check "succeeds" test "$status" -eq 0
 check "tried the static build" grep -q -- '--target .*-unknown-linux-musl' "$log"
 check "falls back to a native build" says "static build didn't link"
-check "native build is served" grep -q native "$w/state/mixtape-hub/dist/mixtaped-linux-$(uname -m)"
+check "native build is served" grep -q native "$w/state/mixtape-hub/dist/mxtp-linux-$(uname -m)"
 
 case_name=musl-works
 world "$case_name"
 run STUB_MUSL=1
 check "succeeds" test "$status" -eq 0
-check "static build is served" grep -q musl "$w/state/mixtape-hub/dist/mixtaped-linux-$(uname -m)"
+check "static build is served" grep -q musl "$w/state/mixtape-hub/dist/mxtp-linux-$(uname -m)"
 
 case_name=bad-url
 world "$case_name"
@@ -338,11 +338,11 @@ out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
 check "succeeds on matching tag without cargo" test "$status" -eq 0
 check "did not build" no_build
 check "hub binary installed" test -x "$home/.local/bin/mixtape-hub"
-check "all four mixtaped builds installed" test \
-  -x "$w/state/mixtape-hub/dist/mixtaped-linux-x86_64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-linux-aarch64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-macos-x86_64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-macos-aarch64"
+check "all four mxtp builds installed" test \
+  -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-linux-aarch64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-macos-x86_64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-macos-aarch64"
 
 case_name=clone-matching-tag-falls-back
 world "$case_name"
@@ -368,11 +368,11 @@ check "resolves latest tag once" test "$(grep -c '/releases/latest' "$log")" -eq
 check "uses resolved tag URL for downloads" grep -q '/releases/download/v0.1.0/SHA256SUMS' "$log"
 check "all curl calls enforce https/tls1.2" all_curl_https
 check "hub binary installed" test -x "$home/.local/bin/mixtape-hub"
-check "all four mixtaped builds installed" test \
-  -x "$w/state/mixtape-hub/dist/mixtaped-linux-x86_64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-linux-aarch64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-macos-x86_64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-macos-aarch64"
+check "all four mxtp builds installed" test \
+  -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-linux-aarch64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-macos-x86_64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-macos-aarch64"
 check "prints the setup link" says "/setup/0123abcd"
 
 case_name=build-flag-ignores-release
@@ -388,7 +388,7 @@ case_name=download-bad-hub-checksum
 world "$case_name" cargo
 rel="$w/release"
 make_release "$rel"
-printf 'tampered\n' >>"$rel/mixtape-hub-linux-$(uname -m)"
+printf 'tampered\n' >>"$rel/mxtp-linux-$(uname -m)"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "reports checksum mismatch" says "Checksum mismatch"
@@ -402,7 +402,7 @@ case_name=download-bad-mixtaped-checksum
 world "$case_name" cargo
 rel="$w/release"
 make_release "$rel"
-printf 'tampered\n' >>"$rel/mixtaped-macos-aarch64"
+printf 'tampered\n' >>"$rel/mxtp-macos-aarch64"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "reports checksum mismatch" says "Checksum mismatch"
@@ -424,11 +424,11 @@ case_name=missing-hub-line-sha256sums
 world "$case_name" cargo
 rel="$w/release"
 make_release "$rel"
-grep -v "mixtape-hub-linux-$(uname -m)" "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
+grep -v "mxtp-linux-$(uname -m)" "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
 mv "$rel/SHA256SUMS.new" "$rel/SHA256SUMS"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
-check "says SHA256SUMS has no entry for hub" says "SHA256SUMS has no entry for mixtape-hub-linux-$(uname -m)"
+check "says SHA256SUMS has no entry for hub" says "SHA256SUMS has no entry for mxtp-linux-$(uname -m)"
 check "hub not installed" test ! -e "$home/.local/bin/mixtape-hub"
 
 case_name=non-https-release-url-install
@@ -448,11 +448,11 @@ check "resolves latest release only once across get.sh and install.sh" test "$(g
 check "uses resolved tag URL for archive and binaries" grep -q '/releases/download/v0.1.0/mixtape-deploy.tar.gz' "$log"
 check "all curl calls enforce https/tls1.2" all_curl_https
 check "hub binary installed" test -x "$home/.local/bin/mixtape-hub"
-check "all four mixtaped builds installed" test \
-  -x "$w/state/mixtape-hub/dist/mixtaped-linux-x86_64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-linux-aarch64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-macos-x86_64" \
-  -a -x "$w/state/mixtape-hub/dist/mixtaped-macos-aarch64"
+check "all four mxtp builds installed" test \
+  -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-linux-aarch64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-macos-x86_64" \
+  -a -x "$w/state/mixtape-hub/dist/mxtp-macos-aarch64"
 check "unit installed" test -f "$home/.config/systemd/user/mixtape-hub.service"
 check "prints the setup link" says "/setup/0123abcd"
 

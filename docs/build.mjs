@@ -699,7 +699,7 @@ function buildFiles(pages) {
     "",
     "> Self-hosted git hub for your AI agents' skills, instructions, memory, hooks, and MCP servers. Passkey-signed updates, written to each agent's own files.",
     "",
-    "Mixtape runs a private web hub (`mixtape-hub`) over Tailscale and a lightweight client (`mixtaped`) on each Linux or macOS machine. Every edit is a git commit; agents can read and update the setup through the built-in `mixtape` MCP server or the `mixtaped` CLI.",
+    "Mixtape runs as a single binary (`mxtp`): a private web hub (`mxtp hub`) over Tailscale on Linux and a lightweight client (`mxtp`, also symlinked as `mixtaped`) on each Linux or macOS machine. Every edit is a git commit; agents can read and update the setup through the built-in `mixtape` MCP server or the `mxtp` CLI.",
     "",
     `- Full documentation in one file: ${BASE_URL}/llms-full.txt`,
     `- Landing page: ${SITE_URL}/`,
@@ -851,8 +851,8 @@ function verifyCodeParity(pages) {
     if (nounsMatch) {
       const nouns = [...nounsMatch[1].matchAll(/"([a-z-]+)"/g)].map((m) => m[1]);
       for (const noun of nouns) {
-        if (!cliPage.body.includes(`mixtaped ${noun}`)) {
-          errors.push(`docs/content/cli.md is missing CLI command group \`mixtaped ${noun}\``);
+        if (!cliPage.body.includes(`mxtp ${noun}`) && !cliPage.body.includes(`mixtaped ${noun}`)) {
+          errors.push(`docs/content/cli.md is missing CLI command group \`mxtp ${noun}\``);
         }
       }
     }

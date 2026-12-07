@@ -115,7 +115,9 @@ fi
 
 config="$HOME/.config/mixtape/hub.toml"
 unit="$HOME/.config/systemd/user/mixtape-hub.service"
-bin="$HOME/.local/bin/mixtape-hub"
+bin="$HOME/.local/bin/mxtp"
+hub_link="$HOME/.local/bin/mixtape-hub"
+client_link="$HOME/.local/bin/mixtaped"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/mixtape-hub"
 
 # A plain `key = "value"` from the existing hub.toml, with ~/ expanded.
@@ -147,7 +149,7 @@ if ((starter)); then
 fi
 
 arch="$(uname -m)"
-dist="$state/dist/mixtaped-linux-$arch"
+dist="$state/dist/mxtp-linux-$arch"
 [[ "$arch" == x86_64 || "$arch" == aarch64 ]] || dist=""
 
 have_sha256() {
@@ -198,7 +200,7 @@ verify_sha256() {
 }
 
 use_download=0
-hub_asset="mixtape-hub-linux-$arch"
+hub_asset="mxtp-linux-$arch"
 client_assets=()
 
 if [[ "$mode" == build ]]; then
@@ -265,7 +267,7 @@ else
 fi
 
 if ((use_download)); then
-  for name in mixtaped-linux-x86_64 mixtaped-linux-aarch64 mixtaped-macos-x86_64 mixtaped-macos-aarch64; do
+  for name in mxtp-linux-x86_64 mxtp-linux-aarch64 mxtp-macos-x86_64 mxtp-macos-aarch64; do
     [[ -n "$(expected_sum "$name")" ]] && client_assets+=("$name")
   done
 fi
@@ -274,9 +276,9 @@ fi
 
 say "This will:"
 if ((use_download)); then
-  say "  - download the hub ($arch) from GitHub release ${release_tag:-$release_url}, verify its SHA-256, and install it as $bin"
+  say "  - download mxtp ($arch) from GitHub release ${release_tag:-$release_url}, verify its SHA-256, and install it as $bin (with mixtape-hub and mixtaped links)"
 else
-  say "  - build the hub and install it as $bin"
+  say "  - build mxtp and install it as $bin (with mixtape-hub and mixtaped links)"
 fi
 if ((write_config)); then
   say "  - write $config, letting in the Tailscale login $login"
@@ -287,14 +289,14 @@ fi
 say "  - install the user service $unit, start it, and keep it running after you log out"
 if ((use_download)); then
   if ((${#client_assets[@]})); then
-    say "  - download mixtaped builds (${client_assets[*]}) into $state/dist, verified by SHA-256, for the hub to hand out"
+    say "  - download mxtp builds (${client_assets[*]}) into $state/dist, verified by SHA-256, for the hub to hand out"
   else
-    say "  - skip mixtaped: the release lists no mixtaped builds in SHA256SUMS"
+    say "  - skip client builds: the release lists no mxtp builds in SHA256SUMS"
   fi
 elif [[ -n "$dist" ]]; then
-  say "  - build mixtaped for $arch machines and put it in $dist, for the hub to hand out"
+  say "  - put mxtp for $arch machines in $dist, for the hub to hand out"
 else
-  say "  - skip building mixtaped: the hub hands out builds for x86_64 and aarch64 only, not $arch"
+  say "  - skip dist copy: the hub hands out builds for x86_64 and aarch64 only, not $arch"
 fi
 say "  - serve the hub on your Tailscale network at $url (tailscale serve, port $port)"
 if [[ -t 0 ]]; then
@@ -323,38 +325,40 @@ if ((use_download)); then
   hub_bin="$tmp/$hub_asset"
   if ((${#client_assets[@]})); then
     for name in "${client_assets[@]}"; do
+      [[ "$name" == "$hub_asset" ]] && continue
       download_and_verify "$name"
     done
   fi
 else
-  say "Building the hub (this takes a few minutes the first time)…"
-  cargo build --release -p mixtape-hub
-  hub_bin="$target/release/mixtape-hub"
-
   # Prefers a static musl build, which runs on any Linux machine of that CPU.
-  if [[ -n "$dist" ]]; then
-    musl="$arch-unknown-linux-musl"
-    targets="$(rustup target list --installed 2>/dev/null)" || true
-    if grep -qx "$musl" <<<"$targets"; then
-      say "Building mixtaped (static, $musl)…"
-      if command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null; then
-        cargo zigbuild --release -p mixtape-client --target "$musl" && built_mixtaped="$target/$musl/release/mixtaped"
-      elif cargo build --release -p mixtape-client --target "$musl"; then
-        built_mixtaped="$target/$musl/release/mixtaped"
-      fi
-      [[ -n "$built_mixtaped" ]] || say "The static build didn't link, so mixtaped is built for this system instead."
+  musl="$arch-unknown-linux-musl"
+  targets="$(rustup target list --installed 2>/dev/null)" || true
+  if [[ -n "$dist" ]] && grep -qx "$musl" <<<"$targets"; then
+    say "Building mxtp (static, $musl)…"
+    if command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null; then
+      cargo zigbuild --release -p mixtape-cli --target "$musl" && hub_bin="$target/$musl/release/mxtp"
+    elif cargo build --release -p mixtape-cli --target "$musl"; then
+      hub_bin="$target/$musl/release/mxtp"
     fi
-    if [[ -z "$built_mixtaped" ]]; then
-      say "Building mixtaped for this system. It will suit only $arch machines with a similar or newer Linux; see the guide for builds that run anywhere."
-      cargo build --release -p mixtape-client
-      built_mixtaped="$target/release/mixtaped"
-    fi
+    [[ -n "$hub_bin" ]] || say "The static build didn't link, so mxtp is built for this system instead."
   fi
+  if [[ -z "$hub_bin" ]]; then
+    if [[ -n "$dist" ]]; then
+      say "Building mxtp for this system. It will suit only $arch machines with a similar or newer Linux; see the guide for builds that run anywhere."
+    else
+      say "Building mxtp (this takes a few minutes the first time)…"
+    fi
+    cargo build --release -p mixtape-cli
+    hub_bin="$target/release/mxtp"
+  fi
+  built_mixtaped="$hub_bin"
 fi
 
 # --- Install -------------------------------------------------------------------------
 
 install -Dm755 "$hub_bin" "$bin"
+ln -sf mxtp "$hub_link"
+ln -sf mxtp "$client_link"
 if ((use_download)); then
   if ((${#client_assets[@]})); then
     # The service wants its state folder closed to others (StateDirectoryMode=0700).
@@ -438,7 +442,7 @@ elif [[ -d "$knowledge/.git" ]] && [[ -n "$(git -C "$knowledge" remote)" ]] \
 fi
 
 say
-setup="$(STATE_DIRECTORY="$state" "$bin" setup)"
+setup="$(STATE_DIRECTORY="$state" "$bin" hub setup)"
 printf '%s\n' "$setup"
 link="$(grep -o 'https://[^ ]*/setup/[0-9a-f]*' <<<"$setup" | head -1)" || true
 if [[ -n "$link" ]] && command -v xdg-open >/dev/null && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then

@@ -131,7 +131,7 @@ mixtaped cookies sync          # run one sync now
 
 `mixtaped cookies doctor` prints counts only, never a cookie's name or value. It shows this machine's consent, the hub's role for it, each browser profile found and how many of its cookies decrypt, and whether a browser answers on the DevTools port. See [Troubleshooting](/troubleshooting/#cookie-sync) for what its lines mean.
 
-From any machine with a CLI token, you can also manage the hub's side: see [`mixtaped cookies`](/cli/#cookie-sync-mixtaped-cookies).
+From any machine with a CLI token, you can also manage the hub's side: see [`mixtaped cookies`](/cli/#cookie-sync-mxtp-cookies).
 
 ## What it costs
 

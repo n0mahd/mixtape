@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Download Mixtape — Linux, macOS &amp; Windows</title>
-<meta name="description" content="Download Mixtape for your machine: Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (via WSL 2). Static builds with SHA-256 checksums.">
+<title>Download Mixtape (mxtp) — Linux, macOS &amp; Windows</title>
+<meta name="description" content="Download mxtp, the single Mixtape binary for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (via WSL 2). Static builds with SHA-256 checksums.">
 <meta name="theme-color" content="#0A0A0C">
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -12,8 +12,8 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mixtape">
 <meta property="og:url" content="https://mixtapeai.dev/download/">
-<meta property="og:title" content="Download Mixtape — Linux, macOS &amp; Windows">
-<meta property="og:description" content="Download Mixtape for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (via WSL 2).">
+<meta property="og:title" content="Download Mixtape (mxtp) — Linux, macOS &amp; Windows">
+<meta property="og:description" content="Download mxtp, the single Mixtape binary for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (via WSL 2).">
 <meta property="og:image" content="https://mixtapeai.dev/logo-512.png">
 <meta property="og:image:width" content="512">
 <meta property="og:image:height" content="512">
@@ -66,7 +66,7 @@ button { font: inherit; }
 .eyebrow { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
 .eyebrow::before { content: ""; width: 28px; height: 4px; border-radius: 1px; background: var(--stripes); flex: none; }
 h1 { margin: 0; font-size: 44px; line-height: 1.08; letter-spacing: -.026em; font-weight: 750; color: var(--cream); text-wrap: balance; }
-.sub { margin: 12px 0 0; font-size: 17px; color: var(--soft); max-width: 38em; text-wrap: pretty; }
+.sub { margin: 12px 0 0; font-size: 17px; color: var(--soft); max-width: 40em; text-wrap: pretty; }
 
 .spotlight { margin-top: 28px; padding: 26px 28px; border: 1px solid var(--hair-strong); border-radius: 12px; background: rgba(24, 23, 27, .94); box-shadow: 0 14px 40px rgba(0, 0, 0, .35); }
 .spot-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
@@ -161,8 +161,8 @@ td a { color: var(--cream); text-decoration: underline; text-underline-offset: 3
 <section class="dl-hero">
   <div class="wrap">
     <p class="eyebrow">DOWNLOAD MIXTAPE</p>
-    <h1>Download for your machine.</h1>
-    <p class="sub">Static binaries with SHA-256 checksums and GitHub build provenance.</p>
+    <h1>One binary: <code>mxtp</code>.</h1>
+    <p class="sub">Sync your agents on any machine with <code>mxtp</code>, and run your hub on any Linux machine with <code>mxtp hub</code>. Verified with SHA-256 checksums and GitHub build provenance.</p>
 
     <div class="spotlight" id="spotlight">
       <div class="spot-head">
@@ -172,16 +172,15 @@ td a { color: var(--cream); text-decoration: underline; text-underline-offset: 3
         </div>
         <span class="arch-tag" id="spot-tag">Intel / AMD 64-bit · static</span>
       </div>
-      <p class="spot-desc" id="spot-desc">Download the client (<code>mixtaped</code>) for this machine, or install the hub (<code>mixtape-hub</code>) on a Linux host with systemd and Tailscale.</p>
+      <p class="spot-desc" id="spot-desc">Single static binary for Linux x86_64 — includes both the client (mxtp) and the hub (mxtp hub).</p>
       <div class="spot-actions" id="spot-actions">
-        <a class="btn btn-primary" href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtaped-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download mixtaped</a>
-        <a class="btn btn-ghost" href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-hub-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download mixtape-hub</a>
+        <a class="btn btn-primary" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download mxtp for Linux x86_64</a>
       </div>
       <div class="cmd-box" id="spot-cmd">
         <pre><code id="spot-cmd-code">curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s -- https://&lt;your-hub&gt;.&lt;tailnet&gt;.ts.net:7443</code></pre>
         <button class="copy-btn" type="button" id="spot-cmd-copy" data-copy="curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s -- https://<your-hub>.<tailnet>.ts.net:7443">Copy</button>
       </div>
-      <p class="spot-note" id="spot-note">Target: x86_64-unknown-linux-musl · Verified via SHA256SUMS</p>
+      <p class="spot-note" id="spot-note">Target: x86_64-unknown-linux-musl · Client + Hub · Verified via SHA256SUMS</p>
     </div>
 
     <p class="spot-other">Downloading for another machine or architecture? <a href="#all-platforms">See all platforms &amp; builds ↓</a></p>
@@ -192,20 +191,20 @@ td a { color: var(--cream); text-decoration: underline; text-underline-offset: 3
   <div class="wrap">
     <section class="section" id="all-platforms">
       <h2>All platforms &amp; builds</h2>
-      <p class="lede">Every tagged release on <a href="https://github.com/n0mahd/mixtape/releases">GitHub Releases</a> publishes the complete matrix below alongside <code>SHA256SUMS</code> and GitHub build-provenance attestations.</p>
+      <p class="lede">Every tagged release on <a href="https://github.com/n0mahd/mixtape/releases">GitHub Releases</a> publishes one <code>mxtp</code> binary per platform alongside <code>SHA256SUMS</code> and GitHub build-provenance attestations.</p>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th scope="col">Platform</th><th scope="col">Architecture</th><th scope="col">Component</th><th scope="col">Status</th><th scope="col">Download</th></tr>
+            <tr><th scope="col">Platform</th><th scope="col">Architecture</th><th scope="col">Includes</th><th scope="col">Status</th><th scope="col">Download</th></tr>
           </thead>
           <tbody>
-            <tr data-row="linux-x86_64"><td>Linux</td><td>x86_64 (Intel / AMD)</td><td>Hub &amp; Client</td><td><span class="status-ok">Native (static)</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtaped-linux-x86_64"><code>mixtaped-linux-x86_64</code></a> · <a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-hub-linux-x86_64"><code>mixtape-hub-linux-x86_64</code></a></td></tr>
-            <tr data-row="linux-aarch64"><td>Linux</td><td>ARM64 (aarch64)</td><td>Hub &amp; Client</td><td><span class="status-ok">Native (static)</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtaped-linux-aarch64"><code>mixtaped-linux-aarch64</code></a> · <a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-hub-linux-aarch64"><code>mixtape-hub-linux-aarch64</code></a></td></tr>
-            <tr data-row="macos-aarch64"><td>macOS</td><td>Apple Silicon (arm64)</td><td>Client</td><td><span class="status-ok">Native</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtaped-macos-aarch64"><code>mixtaped-macos-aarch64</code></a></td></tr>
-            <tr data-row="macos-x86_64"><td>macOS</td><td>Intel (x86_64)</td><td>Client</td><td><span class="status-ok">Native</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtaped-macos-x86_64"><code>mixtaped-macos-x86_64</code></a></td></tr>
-            <tr data-row="windows-x86_64"><td>Windows</td><td>x64 (via WSL 2)</td><td>Client</td><td><span class="status-wsl">WSL 2</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtaped-linux-x86_64"><code>mixtaped-linux-x86_64</code></a> (inside WSL 2 with systemd)</td></tr>
-            <tr data-row="windows-aarch64"><td>Windows</td><td>ARM64 (via WSL 2)</td><td>Client</td><td><span class="status-wsl">WSL 2</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtaped-linux-aarch64"><code>mixtaped-linux-aarch64</code></a> (inside WSL 2 with systemd)</td></tr>
-            <tr><td>Linux</td><td>Any</td><td>Hub deploy bundle</td><td><span class="status-ok">Installer + unit</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-deploy.tar.gz"><code>mixtape-deploy.tar.gz</code></a></td></tr>
+            <tr data-row="linux-x86_64"><td>Linux</td><td>x86_64 (Intel / AMD)</td><td>Client + Hub (<code>mxtp hub</code>)</td><td><span class="status-ok">Native (static)</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><code>mxtp-linux-x86_64</code></a></td></tr>
+            <tr data-row="linux-aarch64"><td>Linux</td><td>ARM64 (aarch64)</td><td>Client + Hub (<code>mxtp hub</code>)</td><td><span class="status-ok">Native (static)</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><code>mxtp-linux-aarch64</code></a></td></tr>
+            <tr data-row="macos-aarch64"><td>macOS</td><td>Apple Silicon (arm64)</td><td>Client</td><td><span class="status-ok">Native</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><code>mxtp-macos-aarch64</code></a></td></tr>
+            <tr data-row="macos-x86_64"><td>macOS</td><td>Intel (x86_64)</td><td>Client</td><td><span class="status-ok">Native</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-x86_64"><code>mxtp-macos-x86_64</code></a></td></tr>
+            <tr data-row="windows-x86_64"><td>Windows</td><td>x64 (via WSL 2)</td><td>Client</td><td><span class="status-wsl">WSL 2</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><code>mxtp-linux-x86_64</code></a> (inside WSL 2 with systemd)</td></tr>
+            <tr data-row="windows-aarch64"><td>Windows</td><td>ARM64 (via WSL 2)</td><td>Client</td><td><span class="status-wsl">WSL 2</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><code>mxtp-linux-aarch64</code></a> (inside WSL 2 with systemd)</td></tr>
+            <tr><td>Linux</td><td>Any</td><td>Hub installer + systemd unit</td><td><span class="status-ok">Archive</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-deploy.tar.gz"><code>mixtape-deploy.tar.gz</code></a></td></tr>
             <tr><td>All</td><td>All</td><td>Checksums</td><td><span class="status-ok">SHA-256</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td></tr>
           </tbody>
         </table>
@@ -246,53 +245,51 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
     "linux-x86_64": {
       heading: "Linux x86_64",
       tag: "Intel / AMD 64-bit · static",
-      desc: "Static musl builds for your Linux x86_64 machine. Install mixtaped to sync this machine, or install mixtape-hub if this box is your hub.",
+      desc: "Single static binary for Linux x86_64 — includes both the client (mxtp) and the hub (mxtp hub). Or run the one-line hub installer below.",
       buttons: [
-        { label: "Download mixtaped", href: BASE + "mixtaped-linux-x86_64", primary: true },
-        { label: "Download mixtape-hub", href: BASE + "mixtape-hub-linux-x86_64", primary: false }
+        { label: "Download mxtp for Linux x86_64", href: BASE + "mxtp-linux-x86_64", primary: true }
       ],
       cmd: HUB_CMD,
-      note: "Target: x86_64-unknown-linux-musl · Verified via SHA256SUMS"
+      note: "Target: x86_64-unknown-linux-musl · Client + Hub · Verified via SHA256SUMS"
     },
     "linux-aarch64": {
       heading: "Linux ARM64",
       tag: "aarch64 · static",
-      desc: "Static musl builds for your Linux ARM64 machine (Asahi / Omarchy, Raspberry Pi, ARM servers). Install mixtaped to sync this machine, or mixtape-hub to host your hub here.",
+      desc: "Single static binary for Linux ARM64 (Asahi / Omarchy, Raspberry Pi, ARM servers) — includes both the client (mxtp) and the hub (mxtp hub).",
       buttons: [
-        { label: "Download mixtaped", href: BASE + "mixtaped-linux-aarch64", primary: true },
-        { label: "Download mixtape-hub", href: BASE + "mixtape-hub-linux-aarch64", primary: false }
+        { label: "Download mxtp for Linux ARM64", href: BASE + "mxtp-linux-aarch64", primary: true }
       ],
       cmd: HUB_CMD,
-      note: "Target: aarch64-unknown-linux-musl · Verified via SHA256SUMS"
+      note: "Target: aarch64-unknown-linux-musl · Client + Hub · Verified via SHA256SUMS"
     },
     "macos-aarch64": {
       heading: "macOS · Apple Silicon",
       tag: "M1 / M2 / M3 / M4 (arm64)",
-      desc: "Native Apple Silicon build of mixtaped. Once your Linux hub is running, Machines → Add a machine also gives a one-line command that installs and configures launchd automatically.",
+      desc: "Native Apple Silicon binary of mxtp. Once your Linux hub is running, Machines → Add a machine also gives a one-line command that installs and configures launchd automatically.",
       buttons: [
-        { label: "Download mixtaped (Apple Silicon)", href: BASE + "mixtaped-macos-aarch64", primary: true },
-        { label: "Need Intel instead?", href: BASE + "mixtaped-macos-x86_64", primary: false }
+        { label: "Download mxtp (Apple Silicon)", href: BASE + "mxtp-macos-aarch64", primary: true },
+        { label: "Need Intel instead?", href: BASE + "mxtp-macos-x86_64", primary: false }
       ],
       cmd: null,
-      note: "Target: aarch64-apple-darwin · Hub runs on Linux"
+      note: "Target: aarch64-apple-darwin · Client · Hub runs on Linux"
     },
     "macos-x86_64": {
       heading: "macOS · Intel",
       tag: "x86_64",
-      desc: "Native Intel build of mixtaped. Once your Linux hub is running, Machines → Add a machine also gives a one-line command that installs and configures launchd automatically.",
+      desc: "Native Intel binary of mxtp. Once your Linux hub is running, Machines → Add a machine also gives a one-line command that installs and configures launchd automatically.",
       buttons: [
-        { label: "Download mixtaped (Intel)", href: BASE + "mixtaped-macos-x86_64", primary: true },
-        { label: "Need Apple Silicon?", href: BASE + "mixtaped-macos-aarch64", primary: false }
+        { label: "Download mxtp (Intel)", href: BASE + "mxtp-macos-x86_64", primary: true },
+        { label: "Need Apple Silicon?", href: BASE + "mxtp-macos-aarch64", primary: false }
       ],
       cmd: null,
-      note: "Target: x86_64-apple-darwin · Hub runs on Linux"
+      note: "Target: x86_64-apple-darwin · Client · Hub runs on Linux"
     },
     "windows-x86_64": {
       heading: "Windows x64 (via WSL 2)",
       tag: "Intel / AMD · WSL 2",
-      desc: "Native Windows builds aren't shipped yet. Run Mixtape inside WSL 2 (with systemd=true in /etc/wsl.conf) using the static Linux x86_64 build below.",
+      desc: "Native Windows builds aren't shipped yet. Run mxtp inside WSL 2 (with systemd=true in /etc/wsl.conf) using the static Linux x86_64 build below.",
       buttons: [
-        { label: "Download mixtaped for WSL 2 (x86_64)", href: BASE + "mixtaped-linux-x86_64", primary: true }
+        { label: "Download mxtp for WSL 2 (x86_64)", href: BASE + "mxtp-linux-x86_64", primary: true }
       ],
       cmd: null,
       note: "Runs inside WSL 2 · Native Windows support tracked on GitHub",
@@ -301,9 +298,9 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
     "windows-aarch64": {
       heading: "Windows ARM64 (via WSL 2)",
       tag: "Snapdragon / ARM64 · WSL 2",
-      desc: "Native Windows builds aren't shipped yet. Run Mixtape inside WSL 2 (with systemd=true in /etc/wsl.conf) using the static Linux ARM64 build below.",
+      desc: "Native Windows builds aren't shipped yet. Run mxtp inside WSL 2 (with systemd=true in /etc/wsl.conf) using the static Linux ARM64 build below.",
       buttons: [
-        { label: "Download mixtaped for WSL 2 (ARM64)", href: BASE + "mixtaped-linux-aarch64", primary: true }
+        { label: "Download mxtp for WSL 2 (ARM64)", href: BASE + "mxtp-linux-aarch64", primary: true }
       ],
       cmd: null,
       note: "Runs inside WSL 2 · Native Windows support tracked on GitHub",
@@ -354,7 +351,6 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
   function applyArch(archName) {
     var arm = /arm|aarch64/i.test(archName || "");
     if (os === "macos") {
-      // Modern macOS browsers hide CPU arch; default to Apple Silicon while keeping Intel one click away.
       render(archName ? (arm ? "macos-aarch64" : "macos-x86_64") : "macos-aarch64");
     } else if (os === "windows") {
       render(arm ? "windows-aarch64" : "windows-x86_64");

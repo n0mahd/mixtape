@@ -56,14 +56,15 @@ fn dist(s: &AppState) -> Result<std::path::PathBuf, AppError> {
         .join("dist"))
 }
 
-/// Whether `<state_dir>/dist` holds at least one mixtaped build the script hands out.
+/// Whether `<state_dir>/dist` holds at least one client build (`mxtp-*` or legacy
+/// `mixtaped-*`) the script hands out.
 #[must_use]
 pub fn has_builds(state_dir: &std::path::Path) -> bool {
     let dir = state_dir.join("dist");
     OSES.iter().any(|os| {
         ARCHES
             .iter()
-            .any(|arch| dir.join(format!("mixtaped-{os}-{arch}")).is_file())
+            .any(|arch| crate::release::dist_build_path(&dir, &format!("{os}-{arch}")).is_some())
     })
 }
 
@@ -98,7 +99,9 @@ pub(crate) async fn script(State(s): State<AppState>) -> Result<Response, AppErr
     let mut sums = String::new();
     for os in OSES {
         for arch in ARCHES {
-            if let Ok(bytes) = tokio::fs::read(dir.join(format!("mixtaped-{os}-{arch}"))).await {
+            if let Some(path) = crate::release::dist_build_path(&dir, &format!("{os}-{arch}"))
+                && let Ok(bytes) = tokio::fs::read(path).await
+            {
                 use std::fmt::Write as _;
                 let _ = writeln!(sums, "  {os}-{arch}) sum={} ;;", sha256_hex(&bytes));
             }
@@ -179,7 +182,7 @@ echo "Downloading mixtaped for $os on $arch…"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 # Not curl -f, which hides why: show the hub's own message when it refuses.
-status="$(curl -sSL -w '%{{http_code}}' -o "$tmp" "$hub/install/mixtaped-$os-$arch")" || {{
+status="$(curl -sSL -w '%{{http_code}}' -o "$tmp" "$hub/install/mxtp-$os-$arch")" || {{
   echo "Couldn't download mixtaped from $hub. Nothing was installed or paired." >&2
   exit 1
 }}
@@ -196,7 +199,8 @@ else
   echo "$sum  $tmp" | shasum -a 256 -c --quiet -
 fi
 mkdir -p "$HOME/.local/bin"
-install -m 755 "$tmp" "$HOME/.local/bin/mixtaped"
+install -m 755 "$tmp" "$HOME/.local/bin/mxtp"
+ln -sf mxtp "$HOME/.local/bin/mixtaped"
 
 "$HOME/.local/bin/mixtaped" pair "$hub" "$code"
 {stop_earlier}{first_pass}"#
@@ -448,20 +452,24 @@ fi
         .to_owned()
 }
 
-/// A client build, by operating system and architecture.
+/// A client build, by operating system and architecture. Accepts both `mxtp-<os>-<arch>`
+/// and the legacy `mixtaped-<os>-<arch>` path so older machines self-update seamlessly.
 pub(crate) async fn binary(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Response, AppError> {
-    let known = OSES.iter().any(|os| {
-        ARCHES
-            .iter()
-            .any(|arch| name == format!("mixtaped-{os}-{arch}"))
-    });
+    let target = name
+        .strip_prefix("mxtp-")
+        .or_else(|| name.strip_prefix("mixtaped-"))
+        .ok_or(AppError::NotFound)?;
+    let known = OSES
+        .iter()
+        .any(|os| ARCHES.iter().any(|arch| target == format!("{os}-{arch}")));
     if !known {
         return Err(AppError::NotFound);
     }
-    let bytes = tokio::fs::read(dist(&s)?.join(&name))
+    let path = crate::release::dist_build_path(&dist(&s)?, target).ok_or(AppError::NotFound)?;
+    let bytes = tokio::fs::read(path)
         .await
         .map_err(|_| AppError::NotFound)?;
     Ok((

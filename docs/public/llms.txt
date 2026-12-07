@@ -2,7 +2,7 @@
 
 > Self-hosted git hub for your AI agents' skills, instructions, memory, hooks, and MCP servers. Passkey-signed updates, written to each agent's own files.
 
-Mixtape runs a private web hub (`mixtape-hub`) over Tailscale and a lightweight client (`mixtaped`) on each Linux or macOS machine. Every edit is a git commit; agents can read and update the setup through the built-in `mixtape` MCP server or the `mixtaped` CLI.
+Mixtape runs as a single binary (`mxtp`): a private web hub (`mxtp hub`) over Tailscale on Linux and a lightweight client (`mxtp`, also symlinked as `mixtaped`) on each Linux or macOS machine. Every edit is a git commit; agents can read and update the setup through the built-in `mixtape` MCP server or the `mxtp` CLI.
 
 - Full documentation in one file: https://docs.mixtapeai.dev/llms-full.txt
 - Landing page: https://mixtapeai.dev/
@@ -33,7 +33,7 @@ Mixtape runs a private web hub (`mixtape-hub`) over Tailscale and a lightweight 
 
 ## Reference
 
-- [CLI Reference](https://docs.mixtapeai.dev/cli.md): Complete command reference for mixtaped (local sync, Local Mixtape, and remote hub management) and mixtape-hub.
+- [CLI Reference](https://docs.mixtapeai.dev/cli.md): Complete command reference for mxtp (local sync, Local Mixtape, remote hub management, and hub server commands).
 - [Supported Agents & File Paths](https://docs.mixtapeai.dev/harnesses.md): Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.
 - [Security & Trust Model](https://docs.mixtapeai.dev/security.md): How Mixtape protects your agents, passkeys, git repos, MCP secrets, and client machines — and what its boundaries are.
 - [Troubleshooting](https://docs.mixtapeai.dev/troubleshooting.md): Practical fixes for hub installation, pairing errors, passkey issues, sync delays, saving refusals, and MCP sandbox problems.

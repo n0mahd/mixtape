@@ -1,4 +1,4 @@
-# Builds static Linux musl binaries (mixtape-hub and mixtaped) and macOS mixtaped binaries,
+# Builds static Linux musl `mxtp` binaries (client + hub) and macOS `mxtp` binaries (client),
 # writes SHA256SUMS and build-provenance attestations, and attaches them to a draft
 # GitHub release on v* tags. Actions are pinned by commit.
 name: release
@@ -41,13 +41,12 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add "${{ matrix.target }}"
-      - name: Build mixtape-hub and mixtaped
-        run: cargo build --release --locked -p mixtape-hub -p mixtape-client --target "${{ matrix.target }}"
-      - name: Stage binaries
+      - name: Build mxtp
+        run: cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
+      - name: Stage binary
         run: |
           mkdir -p out
-          cp "target/${{ matrix.target }}/release/mixtape-hub" "out/mixtape-hub-linux-${{ matrix.arch }}"
-          cp "target/${{ matrix.target }}/release/mixtaped" "out/mixtaped-linux-${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/mxtp" "out/mxtp-linux-${{ matrix.arch }}"
           chmod 755 out/*
           file out/*
       - name: Upload binaries
@@ -80,12 +79,12 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add "${{ matrix.target }}"
-      - name: Build mixtaped
-        run: cargo build --release --locked -p mixtape-client --target "${{ matrix.target }}"
+      - name: Build mxtp
+        run: cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
       - name: Stage binary
         run: |
           mkdir -p out
-          cp "target/${{ matrix.target }}/release/mixtaped" "out/mixtaped-macos-${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/mxtp" "out/mxtp-macos-${{ matrix.arch }}"
           chmod 755 out/*
           file out/*
       - name: Upload binary
@@ -113,12 +112,10 @@ jobs:
           merge-multiple: true
       - name: Package deploy archive and verify Linux binaries are static
         run: |
-          chmod 755 dist/mixtape-hub-linux-* dist/mixtaped-*
+          chmod 755 dist/mxtp-*
           for bin in \
-            dist/mixtape-hub-linux-x86_64 \
-            dist/mixtape-hub-linux-aarch64 \
-            dist/mixtaped-linux-x86_64 \
-            dist/mixtaped-linux-aarch64; do
+            dist/mxtp-linux-x86_64 \
+            dist/mxtp-linux-aarch64; do
             info="$(file "$bin")"
             echo "$info"
             echo "$info" | grep -Eq 'statically linked|static-pie linked'
@@ -132,12 +129,10 @@ jobs:
             cd dist
             LC_ALL=C sha256sum \
               mixtape-deploy.tar.gz \
-              mixtape-hub-linux-aarch64 \
-              mixtape-hub-linux-x86_64 \
-              mixtaped-linux-aarch64 \
-              mixtaped-linux-x86_64 \
-              mixtaped-macos-aarch64 \
-              mixtaped-macos-x86_64 > SHA256SUMS
+              mxtp-linux-aarch64 \
+              mxtp-linux-x86_64 \
+              mxtp-macos-aarch64 \
+              mxtp-macos-x86_64 > SHA256SUMS
           )
           cat dist/SHA256SUMS
       - name: Upload release artifact
