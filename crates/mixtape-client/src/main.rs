@@ -580,9 +580,9 @@ fn run_in(
         // A swap that failed or stands refused is a fault on this machine.
         if let Some(p) = &swap_problem {
             if first {
-                pass.add_problem(ProblemKind::Other, p.clone());
+                pass.add_problem(p.kind.clone(), p.text.clone());
             } else {
-                pass.report_problem(ProblemKind::Other, p.clone());
+                pass.report_problem(p.kind.clone(), p.text.clone());
             }
         }
         // Said once, and in whichever pass's report goes to the hub.

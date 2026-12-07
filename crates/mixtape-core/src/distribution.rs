@@ -272,6 +272,14 @@ pub enum ProblemKind {
     SkillSkipped { name: String },
     /// A planned write failed.
     WriteFailed,
+    /// A project has its own skill of the name of a global skill placed there, so the
+    /// global one isn't linked in it.
+    SkillShadowed { name: String, project: String },
+    /// The hub served a mixtaped build that isn't the one the owner's passkey signed, so
+    /// this machine kept its own. Expected while the hub holds a build no update names yet.
+    BuildRefused,
+    /// The signed mixtaped build failed here, so this machine went back to its old one.
+    BuildRolledBack,
     /// Any other fault, including a kind a newer client names.
     #[serde(other)]
     Other,
@@ -279,9 +287,18 @@ pub enum ProblemKind {
 
 impl ProblemKind {
     /// Whether it is a fault to fix on that machine, the only kind Machines shows in red.
+    /// A skill the store holds that machines skip or that a project's own skill shadows is
+    /// the store's to fix, and the hub finds it in the store itself (Home's To review, the
+    /// Skills page), so it is never a machine's fault.
     #[must_use]
     pub const fn is_fault(&self) -> bool {
-        !matches!(self, Self::NotesToBringIn { .. } | Self::HookSkipped { .. })
+        !matches!(
+            self,
+            Self::NotesToBringIn { .. }
+                | Self::HookSkipped { .. }
+                | Self::SkillSkipped { .. }
+                | Self::SkillShadowed { .. }
+        )
     }
 }
 
@@ -551,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn only_notes_and_skipped_hooks_are_not_faults() {
+    fn only_machine_faults_are_faults() {
         assert!(
             !ProblemKind::NotesToBringIn {
                 count: 1,
@@ -565,6 +582,17 @@ mod tests {
             }
             .is_fault()
         );
+        for store in [
+            ProblemKind::SkillSkipped {
+                name: "x".to_owned(),
+            },
+            ProblemKind::SkillShadowed {
+                name: "x".to_owned(),
+                project: "app".to_owned(),
+            },
+        ] {
+            assert!(!store.is_fault(), "{store:?}");
+        }
         for fault in [
             ProblemKind::HubUnreachable {
                 cause: NetErrorKind::Dns,
@@ -572,10 +600,9 @@ mod tests {
             ProblemKind::AuthRevoked,
             ProblemKind::DelegationRefused,
             ProblemKind::ClockUntrusted,
-            ProblemKind::SkillSkipped {
-                name: "x".to_owned(),
-            },
             ProblemKind::WriteFailed,
+            ProblemKind::BuildRefused,
+            ProblemKind::BuildRolledBack,
             ProblemKind::Other,
         ] {
             assert!(fault.is_fault(), "{fault:?}");

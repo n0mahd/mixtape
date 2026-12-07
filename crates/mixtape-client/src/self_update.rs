@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mixtape_core::distribution::{ProblemKind, ReportedProblem};
 use mixtape_core::release::{ClientBuild, SignedRelease};
 use mixtape_fs::read_cache::{ReadCache, StatKey};
 use mixtape_verify::{ApplicableRelease, TrustLevel};
@@ -185,6 +186,20 @@ impl UpdateState {
             Status::Pending | Status::Ok => None,
         }
     }
+
+    /// [`Self::said`] with its kind, for the report.
+    #[must_use]
+    pub fn problem(&self) -> Option<ReportedProblem> {
+        let kind = match self.status {
+            Status::RolledBack => ProblemKind::BuildRolledBack,
+            Status::Refused => ProblemKind::BuildRefused,
+            Status::Pending | Status::Ok => return None,
+        };
+        Some(ReportedProblem {
+            kind,
+            text: self.said()?,
+        })
+    }
 }
 
 /// The first 8 hex digits, as builds are shown.
@@ -238,7 +253,17 @@ pub enum Outcome {
     Updated,
     /// A fault for this pass to report: a failed or refused swap (with anything live put
     /// back), or one recorded earlier that still stands.
-    Problem(String),
+    Problem(ReportedProblem),
+}
+
+impl Outcome {
+    /// A fault with no kind of its own.
+    fn fault(text: String) -> Self {
+        Self::Problem(ReportedProblem {
+            kind: ProblemKind::Other,
+            text,
+        })
+    }
 }
 
 /// What one swap needs.
@@ -313,7 +338,7 @@ pub fn update(req: &Request, source: &dyn Source) -> Outcome {
             }
             Status::Pending | Status::Ok => false,
         };
-        if wait && let Some(said) = r.said() {
+        if wait && let Some(said) = r.problem() {
             return Outcome::Problem(said);
         }
     }
@@ -321,7 +346,7 @@ pub fn update(req: &Request, source: &dyn Source) -> Outcome {
         Ok(Some(lock)) => lock,
         // Another mixtaped is swapping builds right now.
         Ok(None) => return Outcome::Idle,
-        Err(e) => return Outcome::Problem(e),
+        Err(e) => return Outcome::fault(e),
     };
     swap(req, source, &running, &running_sha)
 }
@@ -339,7 +364,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
     let new_bin = match install(layout, source, req.target, expected) {
         Ok(bin) => bin,
         Err(Install::Failed(e)) => {
-            return Outcome::Problem(format!(
+            return Outcome::fault(format!(
                 "couldn't get the mixtaped build {} your passkey signed: {e}; this machine stays at build {}",
                 short(expected),
                 short(running_sha)
@@ -372,7 +397,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
     let old_bin = match keep_running(layout, running, running_sha) {
         Ok(bin) => bin,
         Err(e) => {
-            return Outcome::Problem(format!(
+            return Outcome::fault(format!(
                 "couldn't keep the installed mixtaped build {} before replacing it: {e}; nothing was changed",
                 short(running_sha)
             ));
@@ -380,7 +405,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
     };
     if let Err(e) = point(layout, prefix(running_sha), prefix(expected)) {
         let _ = point_current(layout, prefix(running_sha));
-        return Outcome::Problem(format!(
+        return Outcome::fault(format!(
             "couldn't swap in the mixtaped build {}: {e}; this machine stays at build {}",
             short(expected),
             short(running_sha)
@@ -388,7 +413,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
     }
     if let Err(e) = record(Status::Pending, None, None).save(&layout.state) {
         let _ = point_current(layout, prefix(running_sha));
-        return Outcome::Problem(e);
+        return Outcome::fault(e);
     }
     let ran = Command::new(&new_bin)
         .args(req.child_args)
@@ -405,7 +430,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
                 Err(e) => format!("its first run couldn't start: {e}"),
             };
             if let Err(e) = point_current(layout, prefix(running_sha)) {
-                return Outcome::Problem(format!(
+                return Outcome::fault(format!(
                     "the mixtaped build {} failed its first run here ({detail}) and putting back build {} failed too ({e}); run {} by hand to fix it",
                     short(expected),
                     short(running_sha),
@@ -420,11 +445,13 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
 
 /// Records `r` and says it.
 fn problem(layout: &Layout, r: &UpdateState) -> Outcome {
-    let said = r.said().unwrap_or_default();
-    match r.save(&layout.state) {
-        Ok(()) => Outcome::Problem(said),
-        Err(e) => Outcome::Problem(format!("{said} ({e})")),
+    let Some(mut said) = r.problem() else {
+        return Outcome::fault(String::new());
+    };
+    if let Err(e) = r.save(&layout.state) {
+        said.text = format!("{} ({e})", said.text);
     }
+    Outcome::Problem(said)
 }
 
 /// The swap held: recorded, and builds other than `current` and `previous` go.

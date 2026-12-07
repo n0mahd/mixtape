@@ -137,8 +137,59 @@ pub fn load_catalog_with(sources: &Sources, cache: Option<&ReadCache>) -> Catalo
     }
 
     r.flag_all();
+    shadowed(&mut r.catalog);
     r.catalog.sort();
     r.catalog
+}
+
+/// A global skill limited to projects that hold their own skill of its name: in each of
+/// them the project's copy wins and mixtaped doesn't link the global one, so the owner
+/// sees it here, on the skill (the Skills page's reasons, Home's To review), rather than
+/// as a machine's fault.
+fn shadowed(catalog: &mut Catalog) {
+    let mut found = Vec::new();
+    for skill in &catalog.skills {
+        if !matches!(skill.home, SkillHome::Private | SkillHome::Public) {
+            continue;
+        }
+        let Some(only) = &catalog
+            .placements
+            .of(&skill.home, &skill.name)
+            .only_projects
+        else {
+            continue;
+        };
+        let own: Vec<&Slug> = only
+            .iter()
+            .filter(|p| {
+                catalog
+                    .skills
+                    .iter()
+                    .any(|s| s.name == skill.name && s.home == SkillHome::Project((*p).clone()))
+            })
+            .collect();
+        let message = match own.as_slice() {
+            [] => continue,
+            [one] if only.len() == 1 => format!(
+                "{one} has its own {} skill, so this global one is used nowhere",
+                skill.name
+            ),
+            many => format!(
+                "{} {} their own {} skill, so this global one isn't used there",
+                many.iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if many.len() == 1 { "has" } else { "have" },
+                skill.name
+            ),
+        };
+        found.push(Problem {
+            path: skill.path.trim_end_matches("/SKILL.md").to_owned(),
+            message,
+        });
+    }
+    catalog.problems.extend(found);
 }
 
 /// One piece of a catalog item's flags, worked out after every file is read.

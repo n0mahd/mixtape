@@ -127,15 +127,19 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - The `Tailscale-User-Login` header counts only on connections from tailscaled's user id.
   Enforced by `crates/mixtape-web/tests/peer.rs` and `e2e/journeys/security/socket.spec.mjs`.
 - A red line on a Machines card is a fault to fix on that machine, nothing else: notes to
-  bring in go to Home's To review, and hooks skipped where their script isn't go nowhere
-  (decision 0089), routed by each problem's kind when mixtaped sends kinds and by its
-  words only for older builds; a machine merely quiet reads as asleep or offline, in muted
+  bring in go to Home's To review, hooks skipped where their script isn't go nowhere
+  (decision 0089), and a store-side skill problem (a skill skipped, a global skill a
+  project's own copy shadows) goes to Home and the Skills tab, where the hub finds it in
+  its own catalog; routed by each problem's kind when mixtaped sends kinds and by its
+  words for older builds and untyped `other` lines; a machine merely quiet reads as asleep or offline, in muted
   text (decision "Client versions, typed problem reports, and honest machine contact
   state"). Enforced by
   `machines_page_shows_only_machine_faults_never_imports_or_skipped_hooks`,
   `typed_problems_are_routed_by_their_kind_not_their_words` and
   `a_quiet_machine_is_asleep_unless_its_last_report_says_it_was_failing` in
-  `crates/mixtape-web/src/views.rs`, and
+  `crates/mixtape-web/src/views.rs`,
+  `a_global_skill_its_only_project_shadows_shows_on_home_and_skills_not_machines` in
+  `crates/mixtape-web/tests/library.rs`, and
   `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs`.
 - `mixtape-core` stays pure. Enforced by
   `crates/mixtape-core/tests/dependency_allowlist.rs`.

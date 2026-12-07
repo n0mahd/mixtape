@@ -878,6 +878,27 @@ async fn the_list_groups_marks_conflicts_and_filters_what_needs_attention() {
     assert!(!searched.body.contains("value=\"private/pdf\""));
 }
 
+#[tokio::test]
+async fn a_global_skill_its_only_project_shadows_shows_on_home_and_skills_not_machines() {
+    let hub = hub();
+    write(
+        &hub.shop.join(".agents/skills/c/SKILL.md"),
+        "---\ndescription: The shop's own C\n---\n",
+    );
+    write(
+        &hub.knowledge.join("mixtape/placements.toml"),
+        "[global.c]\nonly-projects = [\"shop\"]\n",
+    );
+    let said = "shop has its own c skill, so this global one is used nowhere";
+    let home = get(&hub, "/").await;
+    assert!(home.body.contains(said), "{}", home.body);
+    let attention = get(&hub, "/skills?attention=1&open=private/c").await;
+    assert!(attention.body.contains(said), "{}", attention.body);
+    let machines = get(&hub, "/machines").await;
+    assert_eq!(machines.status, StatusCode::OK);
+    assert!(!machines.body.contains("has its own"), "{}", machines.body);
+}
+
 /// Links Knowledge's `name` into Claude Code's skills folder, as mixtaped would, and makes
 /// Codex's folder, so both agents are set up on the hub's machine.
 fn claude_has(hub: &Hub, name: &str) {

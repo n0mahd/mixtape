@@ -2028,6 +2028,15 @@ pub fn reported_lines(report: &Report) -> Vec<ReportedLine<'_>> {
                         (ClientMessage::NotesToBringIn(*count), *folders)
                     }
                     k if !k.is_fault() => (ClientMessage::NotAFault, 0),
+                    // No kind of its own (a mixtaped that predates its kind, or a fault
+                    // with none): its words, as for an older build.
+                    ProblemKind::Other => {
+                        let m = classify_client_message(&p.text);
+                        (
+                            m,
+                            usize::from(matches!(m, ClientMessage::NotesToBringIn(_))),
+                        )
+                    }
                     _ => (ClientMessage::Fault, 0),
                 };
                 ReportedLine {
@@ -2064,7 +2073,11 @@ pub fn classify_client_message(text: &str) -> ClientMessage {
     }
     let skipped_here = text.starts_with("hook ") && text.contains(" skipped here: ");
     let not_yet = text.contains("isn't in Mixtape yet") || text.contains("aren't in Mixtape yet");
-    if skipped_here || not_yet {
+    // The store's to fix, and the hub finds it there (`ProblemKind::is_fault`).
+    let skill_skipped = text.starts_with("skill ") && text.contains(" skipped: ");
+    let shadowed = text.contains(" has its own skill ")
+        && text.ends_with("the global skill of that name isn't linked there");
+    if skipped_here || not_yet || skill_skipped || shadowed {
         return ClientMessage::NotAFault;
     }
     ClientMessage::Fault
@@ -2080,25 +2093,105 @@ fn pending_notes(text: &str) -> Option<usize> {
     known.then_some(n)
 }
 
-/// One fault a paired machine reported, on the Machines page in problem red.
+/// One fault a paired machine reported, on the Machines page in problem red: a few words
+/// to scan, and the sentence mixtaped wrote behind them for whoever opens it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientNote {
+    /// The fault in a few words, the only part shown until it is opened.
+    pub headline: String,
+    /// The sentence mixtaped wrote.
     pub text: String,
-    /// How to fix it, after `text`; empty when the line says it already.
-    pub hint: &'static str,
+    /// The headline is the whole sentence, so there is nothing to open.
+    pub whole: bool,
 }
 
 impl ClientNote {
-    fn fault(text: String) -> Self {
-        // `mixtape_fs::library::installable_folder` never follows a link out of the
-        // repository, so the skill isn't linked on that machine.
-        let hint = if text.contains("(external symlink)") {
-            "Its symlink points outside the repository, so Mixtape won't follow it."
-        } else {
-            ""
-        };
-        Self { text, hint }
+    fn fault(text: String, kind: Option<&ProblemKind>) -> Self {
+        let (headline, whole) = headline(kind, &text);
+        Self {
+            headline,
+            text,
+            whole,
+        }
     }
+
+    /// What the line opens to: mixtaped's sentence.
+    #[must_use]
+    pub fn detail(&self) -> String {
+        let mut chars = self.text.chars();
+        let mut out: String = chars
+            .next()
+            .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect());
+        if !out.ends_with(['.', '!', '?']) {
+            out.push('.');
+        }
+        out
+    }
+}
+
+/// A fault in a few words, and whether they are the whole sentence: by its kind when
+/// mixtaped gave one that says enough, else the sentence's first clause, with home
+/// folders written `~`.
+fn headline(kind: Option<&ProblemKind>, text: &str) -> (String, bool) {
+    let by_kind = match kind {
+        Some(ProblemKind::BuildRefused) => Some("Didn't take the hub's mixtaped build".to_owned()),
+        Some(ProblemKind::BuildRolledBack) => Some("New mixtaped build failed here".to_owned()),
+        Some(ProblemKind::HubUnreachable { cause }) => {
+            Some(format!("Can't reach the hub ({})", cause.label()))
+        }
+        _ => None,
+    };
+    if let Some(words) = by_kind {
+        return (words, false);
+    }
+    let short = home_as_tilde(text);
+    let whole = short.chars().count() <= HEADLINE_FITS;
+    let first = if whole {
+        short.as_str()
+    } else {
+        // The earliest break that leaves a clause worth reading on its own.
+        [", so ", "; ", ": ", " ("]
+            .iter()
+            .filter_map(|sep| short.find(sep))
+            .filter(|&at| at >= 12)
+            .min()
+            .map_or(short.as_str(), |at| &short[..at])
+    };
+    let mut chars = first.chars();
+    let words = chars.next().map_or_else(String::new, |c| {
+        c.to_uppercase().chain(chars).collect::<String>()
+    });
+    (words, whole)
+}
+
+/// A headline this long or shorter is the whole sentence.
+const HEADLINE_FITS: usize = 64;
+
+/// `text` with each `/home/<user>/` or `/Users/<user>/` written `~/`.
+fn home_as_tilde(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = ["/home/", "/Users/"]
+        .iter()
+        .filter_map(|p| rest.find(p).map(|i| (i, p.len())))
+        .min()
+    {
+        let (i, len) = at;
+        let after = &rest[i + len..];
+        match after.find('/') {
+            Some(slash) if slash > 0 && !after[..slash].contains(char::is_whitespace) => {
+                out.push_str(&rest[..i]);
+                out.push('~');
+                rest = &after[slash..];
+            }
+            _ => {
+                out.push_str(&rest[..i + len]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[derive(Debug)]
@@ -2226,7 +2319,7 @@ pub fn machines(
     hub: &str,
     others: &[String],
     clients: &[crate::clients::Client],
-    latest: Option<u64>,
+    (latest, unsigned_builds): (Option<u64>, bool),
 ) -> Vec<Machine> {
     let hub_applied = clients
         .iter()
@@ -2258,7 +2351,7 @@ pub fn machines(
         m.clients = clients
             .iter()
             .filter(|c| c.machine.eq_ignore_ascii_case(&m.name))
-            .map(|c| paired(c, latest))
+            .map(|c| paired(c, latest, unsigned_builds))
             .collect();
         if !m.hub {
             if let Some(report) = clients
@@ -2348,7 +2441,10 @@ fn version_line(c: &crate::clients::Client) -> String {
     }
 }
 
-fn paired(c: &crate::clients::Client, latest: Option<u64>) -> PairedClient {
+/// `unsigned_builds`: the hub's `dist` holds a mixtaped build the latest update doesn't
+/// name ([`crate::distribute::builds_waiting`]), which every machine refuses until the
+/// owner's passkey signs it; that is the owner's next Send, not a fault on the machine.
+fn paired(c: &crate::clients::Client, latest: Option<u64>, unsigned_builds: bool) -> PairedClient {
     let now = crate::clients::now();
     let applied = c.report.as_ref().and_then(|r| r.release);
     let (status, class) = match (applied, latest) {
@@ -2382,7 +2478,12 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>) -> PairedClient {
                 && (l.text.contains("passkey") || l.text.contains("delegat"))
         }
     });
+    let waits_for_build =
+        |l: &ReportedLine| unsigned_builds && matches!(l.kind, Some(ProblemKind::BuildRefused));
     let next = match (behind, needs_tap, checking) {
+        (false, ..) if lines.iter().any(waits_for_build) => {
+            "Gets the new mixtaped build with your next passkey-signed update"
+        }
         (false, ..) => "",
         (true, true, _) => "Needs an update signed with your passkey: Send update in Settings",
         (true, false, true) => "Applies at the next check, within a minute",
@@ -2397,8 +2498,8 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>) -> PairedClient {
         class,
         problems: lines
             .iter()
-            .filter(|l| l.message == ClientMessage::Fault)
-            .map(|l| ClientNote::fault(l.text.to_owned()))
+            .filter(|l| l.message == ClientMessage::Fault && !waits_for_build(l))
+            .map(|l| ClientNote::fault(l.text.to_owned(), l.kind))
             .collect(),
         kept_edits: c
             .report
@@ -2607,21 +2708,24 @@ mod tests {
             .unwrap()
         };
         let soon = "Applies at the next check, within a minute";
-        assert_eq!(paired(&client(Some(2), Some(30)), Some(3)).next, soon);
-        assert_eq!(paired(&client(None, Some(30)), Some(3)).next, soon);
-        assert_eq!(paired(&client(Some(3), Some(30)), Some(3)).next, "");
         assert_eq!(
-            paired(&client(None, Some(30)), None).next,
+            paired(&client(Some(2), Some(30)), Some(3), false).next,
+            soon
+        );
+        assert_eq!(paired(&client(None, Some(30)), Some(3), false).next, soon);
+        assert_eq!(paired(&client(Some(3), Some(30)), Some(3), false).next, "");
+        assert_eq!(
+            paired(&client(None, Some(30)), None, false).next,
             "",
             "no update at all"
         );
         assert_eq!(
-            paired(&client(Some(2), Some(3600)), Some(3)).next,
+            paired(&client(Some(2), Some(3600)), Some(3), false).next,
             "Applies when this machine next checks in",
             "a machine that has gone quiet isn't promised a minute"
         );
         assert_eq!(
-            paired(&client(None, None), Some(3)).next,
+            paired(&client(None, None), Some(3), false).next,
             "Applies when this machine next checks in"
         );
     }
@@ -2645,15 +2749,24 @@ mod tests {
             "refused update 9: its signature was refused: the delegation has expired",
             "refused update 9: this machine's clock is not synchronized yet, so it can't judge when the delegation expires; waiting for NTP or an owner-signed update",
         ] {
-            assert_eq!(paired(&client(refused), Some(9)).next, tap, "{refused}");
+            assert_eq!(
+                paired(&client(refused), Some(9), false).next,
+                tap,
+                "{refused}"
+            );
         }
         assert_eq!(
-            paired(&client("refused update 9: the hub didn't answer"), Some(9)).next,
+            paired(
+                &client("refused update 9: the hub didn't answer"),
+                Some(9),
+                false
+            )
+            .next,
             "Applies at the next check, within a minute",
             "a refusal a passkey tap doesn't fix"
         );
         assert_eq!(
-            paired(&client("hook guard skipped here: missing"), Some(9)).next,
+            paired(&client("hook guard skipped here: missing"), Some(9), false).next,
             "Applies at the next check, within a minute"
         );
     }
@@ -2751,6 +2864,9 @@ mod tests {
         "2 notes in ~/.claude/projects/-home-u-Projects-shop/memory aren't in Mixtape yet, so the folder stays; bring them in from the hub's Memory page",
         "hook guard skipped here: ~/.claude/hooks/guard.py is not on this machine",
         "hook legacy skipped here: ~/.claude/hooks/legacy.sh can't run here",
+        // The store's to fix: the Skills page and Home's To review show it.
+        "skill scratch skipped: SKILL.md (external symlink)",
+        "/home/u/Projects/app has its own skill deploy, so the global skill of that name isn't linked there",
     ];
 
     /// Faults to fix on that machine, in the words `mixtape-client` writes them.
@@ -2762,7 +2878,6 @@ mod tests {
         "~/.claude/skills/deploy is your own folder or file, so Mixtape didn't link its skill deploy there",
         "~/.codex/AGENTS.md links to ~/old/AGENTS.md, which Mixtape doesn't manage, so it was left alone",
         "couldn't fetch knowledge: the hub didn't answer",
-        "skill scratch skipped: SKILL.md (external symlink)",
         "hook broken skipped: hook.toml can't be read",
     ];
 
@@ -2780,7 +2895,7 @@ mod tests {
             "hub",
             &[],
             std::slice::from_ref(&laptop),
-            Some(4),
+            (Some(4), false),
         );
         let card = shown.iter().find(|m| m.name == "laptop").unwrap();
         assert!(
@@ -2796,7 +2911,7 @@ mod tests {
             "hub",
             &[],
             std::slice::from_ref(&broken),
-            Some(4),
+            (Some(4), false),
         );
         let card = shown.iter().find(|m| m.name == "box").unwrap();
         let texts: Vec<&str> = card.clients[0]
@@ -2805,11 +2920,6 @@ mod tests {
             .map(|p| p.text.as_str())
             .collect();
         assert_eq!(texts, FAULTS, "every fault shows");
-        let symlink = &card.clients[0].problems[7];
-        assert_eq!(
-            symlink.hint,
-            "Its symlink points outside the repository, so Mixtape won't follow it."
-        );
         for f in FAULTS {
             assert_eq!(classify_client_message(f), ClientMessage::Fault, "{f}");
         }
@@ -2853,10 +2963,96 @@ mod tests {
                 "\"{n} notes in {shown} aren't in Mixtape yet,",
             ),
             ("desired.rs", desired, "\"hook {} skipped here: {why}\""),
+            ("desired.rs", desired, "\"skill {name} skipped: {why}\""),
+            (
+                "project.rs",
+                project,
+                "has its own skill {name}, so the global skill of that name isn't linked there\"",
+            ),
             ("gateway.rs", gateway, FAULTS[2]),
         ] {
             assert!(text.contains(wording), "{file} no longer says {wording}");
         }
+    }
+
+    /// A fault reads in a few words, with the sentence mixtaped wrote one click away. The
+    /// inputs are real reports from the owner's machines (2026-12-05), as an older mixtaped
+    /// sent them (kind `other`) and as a current one does (typed).
+    #[test]
+    fn a_fault_is_a_few_words_that_open_to_the_whole_sentence() {
+        use super::{ClientNote, ProblemKind};
+        let shadowed = "/home/me/Projects/shop has its own skill shop-books, so the global skill of that name isn't linked there";
+        let refused = "the hub's mixtaped build isn't the one your passkey signed (it has SHA-256 2c85a6a3…, not 2ade8c76…), so this machine stays at build 2c85a6a3; put the signed build back in the hub's dist folder, or send an update to sign the new one";
+        let cases: [(&str, Option<ProblemKind>, &str); 5] = [
+            (
+                shadowed,
+                None,
+                "~/Projects/shop has its own skill shop-books",
+            ),
+            (
+                refused,
+                None,
+                "The hub's mixtaped build isn't the one your passkey signed",
+            ),
+            (
+                refused,
+                Some(ProblemKind::BuildRefused),
+                "Didn't take the hub's mixtaped build",
+            ),
+            (
+                "can't write /home/u/.config/mixtape/client.toml: Read-only file system (os error 30)",
+                Some(ProblemKind::WriteFailed),
+                "Can't write ~/.config/mixtape/client.toml",
+            ),
+            (
+                "couldn't fetch knowledge: the hub didn't answer",
+                None,
+                "Couldn't fetch knowledge: the hub didn't answer",
+            ),
+        ];
+        for (text, kind, words) in cases {
+            let note = ClientNote::fault(text.to_owned(), kind.as_ref());
+            assert_eq!(note.headline, words);
+            assert!(note.headline.chars().count() <= 64, "{}", note.headline);
+            assert_eq!(note.text, text, "the whole sentence is kept for the drawer");
+        }
+        let short = ClientNote::fault(
+            "couldn't fetch knowledge: the hub didn't answer".to_owned(),
+            None,
+        );
+        assert!(short.whole, "nothing to open when the headline says it all");
+        let long = ClientNote::fault(refused.to_owned(), None);
+        assert!(!long.whole);
+        assert!(long.detail().starts_with("The hub's mixtaped build"));
+        assert!(long.detail().ends_with("sign the new one."));
+    }
+
+    /// While the hub holds a mixtaped build no update names yet, every machine refuses it:
+    /// that waits on the owner's next Send, so it reads as a calm next step, not a red
+    /// fault on each card. With no such build on the hub, a refusal is a fault.
+    #[test]
+    fn a_refused_build_waits_calmly_while_the_hub_holds_an_unsigned_one() {
+        use super::paired;
+        let client: crate::clients::Client = serde_json::from_value(serde_json::json!({
+            "id": "c-mac", "machine": "mac", "user": "me", "token_hash": "x",
+            "paired": 0, "last_seen": crate::clients::now(),
+            "report": { "release": 14, "at": 0, "harnesses": [], "problems": ["refused"],
+                        "problem_items": [{"kind": "build-refused", "text": "refused"}],
+                        "protocol_version": 2 },
+        }))
+        .unwrap();
+        let waiting = paired(&client, Some(14), true);
+        assert!(waiting.problems.is_empty(), "{:?}", waiting.problems);
+        assert_eq!(
+            waiting.next,
+            "Gets the new mixtaped build with your next passkey-signed update"
+        );
+        let fault = paired(&client, Some(14), false);
+        assert_eq!(fault.next, "");
+        assert_eq!(
+            fault.problems[0].headline,
+            "Didn't take the hub's mixtaped build"
+        );
     }
 
     /// A current mixtaped sends each problem's kind, and the hub routes by it, never by
@@ -2914,7 +3110,7 @@ mod tests {
             "hub",
             &[],
             std::slice::from_ref(&laptop),
-            Some(4),
+            (Some(4), false),
         );
         let card = shown.iter().find(|m| m.name == "laptop").unwrap();
         let red: Vec<&str> = card.clients[0]
@@ -2922,10 +3118,10 @@ mod tests {
             .iter()
             .map(|p| p.text.as_str())
             .collect();
-        assert_eq!(red, texts[2..], "only faults, an unknown kind among them");
         assert_eq!(
-            card.clients[0].problems[1].hint,
-            "Its symlink points outside the repository, so Mixtape won't follow it."
+            red,
+            [texts[2], texts[4], texts[5], texts[6]],
+            "only faults, an unknown kind among them; a skipped skill is the store's"
         );
         let home = overview(
             &snap,
@@ -2951,7 +3147,7 @@ mod tests {
         );
     }
 
-    /// A delegated update refused, by kind: Machines points at Send now whatever the words.
+    /// A delegated update refused, by kind: Machines points at Send update whatever the words.
     #[test]
     fn a_typed_refusal_waits_for_the_passkey() {
         let client = |kind: &str| {
@@ -2964,10 +3160,13 @@ mod tests {
             .unwrap()
         };
         let tap = "Needs an update signed with your passkey: Send update in Settings";
-        assert_eq!(paired(&client("delegation-refused"), Some(9)).next, tap);
-        assert_eq!(paired(&client("clock-untrusted"), Some(9)).next, tap);
         assert_eq!(
-            paired(&client("write-failed"), Some(9)).next,
+            paired(&client("delegation-refused"), Some(9), false).next,
+            tap
+        );
+        assert_eq!(paired(&client("clock-untrusted"), Some(9), false).next, tap);
+        assert_eq!(
+            paired(&client("write-failed"), Some(9), false).next,
             "Applies at the next check, within a minute"
         );
     }
@@ -2988,19 +3187,27 @@ mod tests {
             }))
             .unwrap()
         };
-        let recent = paired(&client(Some(30), serde_json::Value::Null), Some(3));
+        let recent = paired(&client(Some(30), serde_json::Value::Null), Some(3), false);
         assert_eq!(recent.status, "Update 3, up to date · seen just now");
         assert_eq!(recent.class, "ok");
         assert_eq!(recent.version, "mixtaped 0.1.0");
 
-        let asleep = paired(&client(Some(3 * 3600), serde_json::Value::Null), Some(3));
+        let asleep = paired(
+            &client(Some(3 * 3600), serde_json::Value::Null),
+            Some(3),
+            false,
+        );
         assert_eq!(
             asleep.status,
             "Update 3, up to date · asleep or offline for 3 h"
         );
         assert_eq!(asleep.class, "muted", "calm, never red");
         assert_eq!(asleep.problems, Vec::new());
-        let behind = paired(&client(Some(20 * 60), serde_json::Value::Null), Some(5));
+        let behind = paired(
+            &client(Some(20 * 60), serde_json::Value::Null),
+            Some(5),
+            false,
+        );
         assert_eq!(
             behind.status,
             "Update 3, 2 behind · asleep or offline for 20 min"
@@ -3009,17 +3216,17 @@ mod tests {
         assert_eq!(behind.next, "Applies when this machine next checks in");
 
         let tls = serde_json::json!({"at": now - 4 * 3600, "kind": "tls"});
-        let failing = paired(&client(Some(3 * 3600), tls.clone()), Some(3));
+        let failing = paired(&client(Some(3 * 3600), tls.clone()), Some(3), false);
         assert_eq!(
             failing.status,
             "Update 3, up to date · can't reach the hub (TLS) · last seen 3 h ago"
         );
         assert_eq!(failing.class, "warn");
         // Back in touch: what it said about the outage no longer colours the line.
-        let back = paired(&client(Some(30), tls), Some(3));
+        let back = paired(&client(Some(30), tls), Some(3), false);
         assert_eq!(back.class, "ok");
 
-        let never = paired(&client(None, serde_json::Value::Null), Some(3));
+        let never = paired(&client(None, serde_json::Value::Null), Some(3), false);
         assert!(never.status.ends_with("never seen"), "{}", never.status);
     }
 
@@ -3036,15 +3243,18 @@ mod tests {
             serde_json::from_value::<crate::clients::Client>(c).unwrap()
         };
         let current = client(serde_json::json!({"client_version": "0.1.0", "protocol_version": 2}));
-        assert_eq!(paired(&current, None).version, "mixtaped 0.1.0");
+        assert_eq!(paired(&current, None, false).version, "mixtaped 0.1.0");
         let older = client(serde_json::json!({"client_version": "0.0.9"}));
-        assert_eq!(paired(&older, None).version, "mixtaped 0.0.9 (older)");
         assert_eq!(
-            paired(&client(serde_json::json!({})), None).version,
+            paired(&older, None, false).version,
+            "mixtaped 0.0.9 (older)"
+        );
+        assert_eq!(
+            paired(&client(serde_json::json!({})), None, false).version,
             "mixtaped (older build)"
         );
         let silent = client(serde_json::json!({"last_seen": null}));
-        assert_eq!(paired(&silent, None).version, "");
+        assert_eq!(paired(&silent, None, false).version, "");
     }
 
     #[test]

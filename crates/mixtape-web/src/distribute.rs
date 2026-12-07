@@ -1817,7 +1817,7 @@ pub(crate) mod tests {
         let (_, html) = call(&app, page()).await;
         assert!(html.contains("2 machines · 2 reporting"), "{html}");
         assert!(
-            html.contains("3 skills from Mixtape") && html.contains("one thing failed"),
+            html.contains("3 skills from Mixtape") && html.contains("One thing failed"),
             "{html}"
         );
         assert!(!html.contains("local edit"), "{html}");

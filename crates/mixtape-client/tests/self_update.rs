@@ -243,7 +243,15 @@ fn a_download_that_isnt_the_signed_build_is_refused_and_nothing_runs_or_changes(
     let Outcome::Problem(p) = m.update(&b, &hub, NOW) else {
         panic!("refused")
     };
-    assert!(p.contains("isn't the one your passkey signed"), "{p}");
+    assert!(
+        p.text.contains("isn't the one your passkey signed"),
+        "{}",
+        p.text
+    );
+    assert_eq!(
+        p.kind,
+        mixtape_core::distribution::ProblemKind::BuildRefused
+    );
     assert_eq!(m.ran(), "", "nothing it sent ever ran");
     assert!(!m.layout.versions().join(prefix(&b)).exists());
     assert!(
@@ -279,9 +287,14 @@ fn a_build_that_wont_start_is_never_swapped_in_and_not_tried_again() {
     let b = build(&broken);
     let hub = Serves::new(&broken);
 
-    let Outcome::Problem(p) = m.update(&b, &hub, NOW) else {
+    let Outcome::Problem(problem) = m.update(&b, &hub, NOW) else {
         panic!("refused")
     };
+    assert_eq!(
+        problem.kind,
+        mixtape_core::distribution::ProblemKind::BuildRolledBack
+    );
+    let p = &problem.text;
     assert!(
         p.contains("didn't work here") && p.contains("didn't start"),
         "{p}"
@@ -296,7 +309,10 @@ fn a_build_that_wont_start_is_never_swapped_in_and_not_tried_again() {
     assert_eq!(m.record().status, Status::RolledBack);
 
     let after = m.footprint();
-    assert_eq!(m.update(&b, &hub, NOW + 86_400), Outcome::Problem(p));
+    assert_eq!(
+        m.update(&b, &hub, NOW + 86_400),
+        Outcome::Problem(problem.clone())
+    );
     assert_eq!(hub.asked.get(), 1, "a broken build is tried once");
     assert_eq!(m.footprint(), after);
 }
@@ -313,9 +329,10 @@ fn a_build_whose_first_run_fails_is_rolled_back_to_the_previous_one() {
     let c_bytes = program("C", answers(), &m.mark, 3);
     let c = build(&c_bytes);
     let hub = Serves::new(&c_bytes);
-    let Outcome::Problem(p) = m.update(&c, &hub, NOW) else {
+    let Outcome::Problem(problem) = m.update(&c, &hub, NOW) else {
         panic!("rolled back")
     };
+    let p = &problem.text;
     assert!(
         p.contains(&c.sha256[..8]) && p.contains("went back to build"),
         "{p}"
@@ -342,7 +359,10 @@ fn a_build_whose_first_run_fails_is_rolled_back_to_the_previous_one() {
 
     // The next pass runs B, still named C: no download, no run, nothing written.
     let after = m.footprint();
-    assert_eq!(m.update(&c, &hub, NOW + 60), Outcome::Problem(p));
+    assert_eq!(
+        m.update(&c, &hub, NOW + 60),
+        Outcome::Problem(problem.clone())
+    );
     assert_eq!(hub.asked.get(), 1);
     assert_eq!(m.footprint(), after);
     // A newer signed build is tried.

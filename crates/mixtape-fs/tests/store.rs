@@ -145,6 +145,46 @@ fn an_invalid_placements_file_is_a_problem_and_says_why() {
     assert_eq!(c.placements, mixtape_core::catalog::Placements::default());
 }
 
+/// A global skill limited to a project that has its own skill of that name is linked
+/// nowhere: mixtaped keeps the project's copy. The store says so on the global skill,
+/// which is where the Skills page and Home's To review read it (never as a machine's
+/// fault).
+#[test]
+fn a_global_skill_only_for_a_project_with_its_own_copy_is_a_problem_on_the_skill() {
+    let (_tmp, sources) = fixture();
+    write(
+        &sources.projects[0]
+            .root
+            .join(".agents/skills/deploy/SKILL.md"),
+        "---\ndescription: The shop's own deploy\n---\n",
+    );
+    write(
+        &sources.knowledge.join("mixtape/placements.toml"),
+        "[global.deploy]\nonly-projects = [\"shop\"]\n",
+    );
+    let problems = load_catalog(&sources).problems;
+    let shadowed: Vec<(&str, &str)> = problems
+        .iter()
+        .filter(|p| p.message.contains("has its own"))
+        .map(|p| (p.path.as_str(), p.message.as_str()))
+        .collect();
+    assert_eq!(
+        shadowed,
+        [(
+            "~/Knowledge/skills/deploy",
+            "shop has its own deploy skill, so this global one is used nowhere"
+        )]
+    );
+
+    // Used everywhere, the global copy serves every other project: nothing to say.
+    write(&sources.knowledge.join("mixtape/placements.toml"), "");
+    let problems = load_catalog(&sources).problems;
+    assert!(
+        !problems.iter().any(|p| p.message.contains("has its own")),
+        "{problems:#?}"
+    );
+}
+
 #[test]
 fn reads_memory_instructions_and_hooks() {
     let (_tmp, sources) = fixture();

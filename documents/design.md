@@ -124,7 +124,8 @@ extra text behind an intentional expand or click.
   first check). No durations, no Send on save, no Lock.
 - One word for bringing something into Mixtape: **Import** (and **Import all**), with the
   item named in the button's accessible name. Sensitive MCP values are **Secrets**.
-- Conflicts and problems use a red circle-exclamation icon (`!`) and terse copy.
+- Conflicts and problems use a red circle-exclamation icon (`!`) and terse copy. A fault a
+  machine reports reads in a few words; it opens to the full sentence.
 - Red means "needs your attention". On Machines, a card's red lines are only faults the
   owner has to fix on that machine (decision 0089). Things to bring in, such as Claude Code
   notes not in Mixtape yet, go to Home's To review; a choice working as meant (a hook

@@ -3573,3 +3573,43 @@ D-Bus stack. This decision removes all of that without changing what any page sh
 - **Consequences.** Users manage everything in one web UI (the Hub) from every device, while the
   desktop companion handles per-machine pairing, sync status, and local cookie opt-in without
   touching `client.toml` directly or weakening the machine-token security boundary.
+
+## 00XX · 2026-12-05 · Machine faults in a few words; skill problems leave Machines
+
+A Machines card printed each fault as the whole sentence mixtaped wrote, paths, hashes and
+remedy included; two of them filled a card and nobody read them. One of the two wasn't a
+machine fault at all: a global skill whose only project has its own skill of that name.
+
+- **A few words, the sentence one click away.** Each fault on a card is one red line with
+  the problem icon (`views::ClientNote::headline`); a `<details>` opens to the sentence
+  mixtaped wrote. The words come from the problem's kind when that says enough, else from
+  the sentence's first clause (cut at `, so `, `; `, `: ` or ` (`), with `/home/<user>/`
+  and `/Users/<user>/` written `~/`. A sentence of 64 characters or fewer is shown whole,
+  with nothing to open. An open fault stays open across the list's 10-second poll
+  (`data-key`).
+- **Machines shows only machine faults.** Red lines are about setting up, reaching and
+  configuring that machine. A skill skipped for its contents and a global skill shadowed
+  by a project's own copy are problems in the store, the same on every machine: they are
+  not faults (`is_fault`), the card drops them, and the hub reports them itself from its
+  catalog (`mixtape_fs::catalog`, `shadowed`) as a problem on the global skill's folder,
+  so they show on Home's To review and in the Skills tab's Needs attention. Untyped
+  `other` lines go through the word classifier too, so an older client's wording routes
+  the same way.
+- **New kinds.** mixtaped reports `skill-shadowed` (with the skill and project),
+  `build-refused` and `build-rolled-back` (`self_update`). The two build kinds are faults.
+  An older hub reads all three as `other`.
+- **A refused build waits on Send, not on the machine.** While the hub's `dist` holds a
+  mixtaped build the latest update doesn't name (`distribute::builds_waiting`), every
+  machine refuses it until the owner's passkey signs one. A `build-refused` report then
+  shows as the client's muted next step ("Gets the new mixtaped build with your next
+  passkey-signed update"), not red. With no such build on the hub it stays a red fault.
+- Tests: `a_fault_is_a_few_words_that_open_to_the_whole_sentence` (golden, from the
+  owner's real reports) and `a_refused_build_waits_calmly_while_the_hub_holds_an_unsigned_one`
+  in `crates/mixtape-web/src/views.rs`;
+  `a_global_skill_its_only_project_shadows_shows_on_home_and_skills_not_machines` in
+  `crates/mixtape-web/tests/library.rs`;
+  `a_global_skill_only_for_a_project_with_its_own_copy_is_a_problem_on_the_skill` in
+  `crates/mixtape-fs/tests/store.rs`;
+  `a_projects_own_skill_shadows_a_global_one_and_the_report_says_so_by_kind` in
+  `crates/mixtape-client/tests/projects.rs`; the kinds in
+  `crates/mixtape-client/tests/self_update.rs`.

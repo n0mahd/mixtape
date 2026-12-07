@@ -648,7 +648,14 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 .ledger.unpaired h2 { color: var(--muted); }
 .ledger-note { margin: 0; padding: 8px 14px; font-size: 12.5px; color: var(--muted); border-top: 1px solid var(--hair); }
 .client-row { border-bottom: 1px solid var(--hair); background: var(--accent-soft); align-items: flex-start; flex-wrap: wrap; }
-.client-row:has(.row-desc.warn) { background: var(--problem-soft); }
+.client-row:has(.row-desc.warn, .fault) { background: var(--problem-soft); }
+/* A machine's fault: a few words in red that open to the sentence mixtaped wrote. */
+.client-row .fault { margin: 4px 0 0; }
+.fault > summary { list-style: none; cursor: pointer; width: fit-content; }
+.fault > summary::-webkit-details-marker { display: none; }
+.fault > summary .chev { align-self: center; color: var(--problem); }
+.fault > summary:hover > span:not(.chev) { text-decoration: underline; text-underline-offset: 2px; }
+.fault-detail { margin: 4px 0 2px 22px; font-size: 12.5px; line-height: 1.45; color: var(--ink-soft); overflow-wrap: anywhere; max-width: 72ch; }
 .client-row > .row-main { flex: 1 1 240px; }
 .ledger > .client-row:last-child { border-bottom: 0; }
 .client-row .row-desc { white-space: normal; overflow-wrap: anywhere; }

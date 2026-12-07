@@ -1619,12 +1619,13 @@ async fn machines_data(
         |w| (w.clients.list(), w.releases.numbers().last().copied()),
     );
     let others = s.known_machines();
+    let unsigned_builds = distribute::builds_waiting(s).await.is_some();
     let mut machines = views::machines(
         (&facts.harnesses, facts.outside_skills),
         &s.hub,
         &others,
         &clients,
-        latest,
+        (latest, unsigned_builds),
     );
     for c in machines.iter_mut().flat_map(|m| m.clients.iter_mut()) {
         (c.gateway, c.gateway_live) = gateway::token_line(s.gateway.as_ref(), &c.id);

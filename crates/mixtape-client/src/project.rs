@@ -31,7 +31,8 @@ pub(crate) const OWN: &str = ".agents/skills";
 /// Where one checkout's skills go.
 pub(crate) struct Placed {
     pub placed: place::Placed,
-    pub conflicts: Vec<String>,
+    /// What couldn't be placed, with its kind.
+    pub conflicts: Vec<ReportedProblem>,
 }
 
 /// Folders inside the repo that show `name` to their readers whatever Mixtape does: the
@@ -55,7 +56,7 @@ pub(crate) fn place(harnesses: &[&'static Layout], desired: &Desired, co: &Check
     let mut placer = Placer::new(harnesses, Reach::Project, &co.root);
     let mut skipped = Vec::new();
     let own_skills = desired::skills_in(&co.root.join(OWN), &co.root, &mut skipped);
-    let mut conflicts: Vec<String> = skipped.into_iter().map(|p| p.text).collect();
+    let mut conflicts = skipped;
     let home = SkillHome::Project(co.project.clone());
     for (name, source) in &own_skills {
         let off = Slug::new(name.as_str()).map_or_else(
@@ -70,10 +71,16 @@ pub(crate) fn place(harnesses: &[&'static Layout], desired: &Desired, co: &Check
             continue;
         }
         if own_skills.contains_key(name) {
-            conflicts.push(format!(
-                "{} has its own skill {name}, so the global skill of that name isn't linked there",
-                co.root.display()
-            ));
+            conflicts.push(ReportedProblem {
+                kind: ProblemKind::SkillShadowed {
+                    name: name.clone(),
+                    project: co.project.to_string(),
+                },
+                text: format!(
+                    "{} has its own skill {name}, so the global skill of that name isn't linked there",
+                    co.root.display()
+                ),
+            });
             continue;
         }
         placer.add(name, source, &placement.off, &[]);
@@ -189,7 +196,9 @@ pub(crate) fn links(
     digests: &mut Digests,
 ) {
     let shown = display(home, &co.root);
-    plan.conflicts.extend(placed.conflicts.iter().cloned());
+    plan.conflicts
+        .extend(placed.conflicts.iter().map(|p| p.text.clone()));
+    plan.typed.extend(placed.conflicts.iter().cloned());
     plan.conflicts
         .extend(placed.placed.stuck.iter().map(|s| format!("{shown}: {s}")));
     let tracked = match &co.tracked {

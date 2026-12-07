@@ -103,6 +103,48 @@ fn a_global_skill_used_only_in_a_project_is_linked_there_and_nowhere_else() {
     assert_eq!(status(&shop), "");
 }
 
+/// A project's own skill wins over a global one of its name placed there, and the report
+/// says so by kind, so the hub can name it in a few words.
+#[test]
+fn a_projects_own_skill_shadows_a_global_one_and_the_report_says_so_by_kind() {
+    let key = Key::new(1, "Laptop");
+    let mut w = World::with(
+        &key,
+        &[(
+            "mixtape/placements.toml",
+            "[global.gamma]\nonly-projects = [\"shop\"]\n",
+        )],
+    );
+    let shop = w.checkout(
+        "shop",
+        "shop",
+        &[(
+            ".agents/skills/gamma/SKILL.md",
+            "---\nname: gamma\n---\nthe shop's own\n",
+        )],
+    );
+
+    let pass = w.apply(1, &key);
+    assert_ne!(
+        link(&shop.join(".claude/skills/gamma")),
+        w.copy("knowledge/skills/gamma"),
+        "the global copy isn't linked over the project's own"
+    );
+    let item = pass
+        .report
+        .problem_items
+        .iter()
+        .find(|p| p.text.contains("has its own skill gamma"))
+        .unwrap();
+    assert_eq!(
+        item.kind,
+        mixtape_core::distribution::ProblemKind::SkillShadowed {
+            name: "gamma".to_owned(),
+            project: "shop".to_owned()
+        }
+    );
+}
+
 #[test]
 fn a_path_git_tracks_is_never_written() {
     let key = Key::new(1, "Laptop");
