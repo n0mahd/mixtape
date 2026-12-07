@@ -82,7 +82,8 @@ list or mixtaped build waits. The UI says "update", never "release".
 
 ## How to get to it (owner's view)
 Any edit page → Save (background sync sends it). Settings → Background sync → Pause /
-Resume. While paused: Settings → Updates → Send update.
+Resume. While paused, or when background sync holds a change for a tap (the key reads
+Not synced): Settings → Updates → Send update, or Home → To review → Send update.
 
 ## Journeys
 - `e2e/journeys/distribute/review.spec.mjs`: a hook can't be sent without its check page having been shown (no challenge from `/send/start` until the page was served); a hook pushed after the page was opened is not in what machines receive, and gets its own check next time.

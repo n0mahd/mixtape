@@ -37,6 +37,7 @@
     </div>
     {% endif %}
     {% if let Some(p) = sy.problem %}<p class="marginalia warn-note" role="status" data-sync-problem>{{ p }}</p>{% endif %}
+    {% if let Some(t) = sy.needs_tap %}<p class="marginalia warn-note" role="status" data-sync-needs-tap>{{ t }} <a class="link-cap" href="#updates">Send update</a></p>{% endif %}
     <form method="post" action="/skills/updates/auto" class="setting-row" data-send-on-save id="auto-update-all" data-optimistic>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="scope" value="all">

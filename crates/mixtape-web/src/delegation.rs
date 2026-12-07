@@ -717,7 +717,9 @@ pub(crate) struct SyncView {
     /// reach); never a request to tap a passkey.
     pub problem: Option<String>,
     /// What waits for the owner's own passkey: the trusted passkeys changed since the
-    /// last update. (New mixtaped builds are told apart, on Home's To review.)
+    /// last update, or background sync held changes it may not sign on its own (an
+    /// agent's commit under a routine-only delegation, a hook, an MCP server). Home and
+    /// Settings then offer Send. (New mixtaped builds are told apart, on Home's To review.)
     pub needs_tap: Option<String>,
 }
 
@@ -731,9 +733,6 @@ fn calm(outcome: &AutoReleaseOutcome) -> Option<String> {
         AutoReleaseOutcome::Failed(e) => Some(format!(
             "Background sync couldn't send your latest changes yet: {e}"
         )),
-        AutoReleaseOutcome::NeedsPasskey(reasons) if !reasons.iter().any(|r| r.contains("owner passkeys")) => {
-            Some(format!("Background sync is holding your latest changes: {}.", reasons.join("; ")))
-        }
         _ => None,
     }
 }
@@ -759,9 +758,14 @@ impl SyncView {
             .latest()
             .and_then(|r| crate::distribute::decode_manifest(&r))
             .is_some_and(|m| m.owner_keys != keys);
-        let needs_tap = keys_changed.then(|| {
-            "Your passkeys changed. Machines take a new passkey list only from an update your passkey signs.".to_owned()
-        });
+        let held = state.on() && matches!(last, Some(AutoReleaseOutcome::NeedsPasskey(_)));
+        let needs_tap = if keys_changed {
+            Some("Your passkeys changed. Machines take a new passkey list only from an update your passkey signs.".to_owned())
+        } else {
+            held.then(|| {
+                "Some changes need your passkey before they reach your machines.".to_owned()
+            })
+        };
         Some(Self {
             state,
             problem,
@@ -1915,6 +1919,20 @@ mod tests {
             "an agent commit can't ride along: {outcome:?}"
         );
         assert_eq!(hub.writer().releases.numbers(), vec![1]);
+        // What background sync held, Home and Settings offer to send with one tap, in a
+        // few words rather than the checker's reasons.
+        let held = crate::distribute::worker::flush(&hub.state).await;
+        assert!(
+            matches!(held, AutoReleaseOutcome::NeedsPasskey(_)),
+            "{held:?}"
+        );
+        let (_, home) = call(&hub.app, hub.get("/")).await;
+        assert!(home.contains(r#"data-sync-notice="needs-tap""#), "{home}");
+        assert!(!home.contains("requires a passkey tap"), "{home}");
+        let (_, settings) = call(&hub.app, hub.get("/settings")).await;
+        assert!(settings.contains("data-send-update"), "{settings}");
+        assert!(settings.contains("data-sync-needs-tap"), "{settings}");
+        assert!(!settings.contains("requires a passkey tap"), "{settings}");
 
         // After an owner tap, an outside commit can't ride along either.
         hub.send_all().await;
