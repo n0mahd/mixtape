@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mixtape_core::cookies::{
-    Browser, Consent, CookieMeta, Policy, PolicyAnswer, Role, SinkStatus, Tombstone,
+    Browser, Consent, CookieMeta, Policy, PolicyAnswer, Role, SinkStatus, SourceStatus, Tombstone,
 };
 use mixtape_keystore::{Keystore, Vault};
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,8 @@ pub(crate) struct MachineState {
     pub applied: u64,
     #[serde(default)]
     pub sink: Option<SinkStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceStatus>,
 }
 
 /// One domain in the vault.

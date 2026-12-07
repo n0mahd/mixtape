@@ -15,6 +15,7 @@
     "allow-open-hub-path",
     "allow-set-cookie-consent",
     "allow-sync-cookies-now",
+    "allow-launch-cookie-browser",
     "allow-hub-setup-checks",
     "allow-open-hub-first-run"
   ]

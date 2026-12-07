@@ -141,6 +141,7 @@
     text($("cookie-sink-state"), c.sink ? "On" : "Off");
     $("cookie-sink-toggle").disabled = !s.mixtaped_found || cookieBusy;
     text($("cookie-sink-desc"), "Injects kept sites into local Chromium (port " + (c.cdp_port || 9223) + ").");
+    $("cookies-launch").disabled = !s.mixtaped_found || cookieBusy || !c.sink;
     $("cookies-sync").disabled = !s.mixtaped_found || cookieBusy || (!c.source && !c.sink);
     $("cookies-hub").disabled = !s.hub_url;
 
@@ -352,13 +353,33 @@
     cookieBusy = true;
     $("cookie-source-toggle").disabled = true;
     $("cookie-sink-toggle").disabled = true;
+    $("cookies-launch").disabled = true;
     $("cookies-sync").disabled = true;
     text($(role === "source" ? "cookie-source-state" : "cookie-sink-state"), "…");
     invoke("set_cookie_consent", { role: role, enabled: !current }).then(function (r) {
       output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Updated on this machine" : "Couldn't update", r);
-      if (!r.ok) $("cookies-output-wrap").open = true;
+      if (!r.ok || (r.text && r.text.indexOf("Note:") !== -1)) $("cookies-output-wrap").open = true;
     }, function (e) { toast(errorText(e)); }).then(function () {
       cookieBusy = false;
+      return refresh();
+    });
+  }
+
+  function launchCookieBrowser() {
+    if (cookieBusy) return;
+    cookieBusy = true;
+    busy($("cookies-launch"), true, "Opening…");
+    $("cookie-source-toggle").disabled = true;
+    $("cookie-sink-toggle").disabled = true;
+    $("cookies-sync").disabled = true;
+    invoke("launch_cookie_browser").then(function (r) {
+      output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Synced browser" : "Couldn't open browser", r);
+      $("cookies-output-wrap").open = true;
+    }, function (e) { toast(errorText(e)); }).then(function () {
+      cookieBusy = false;
+      $("cookies-launch").classList.remove("busy");
+      var l = $("cookies-launch").querySelector(".label-text");
+      if (l) text(l, "Open synced browser");
       return refresh();
     });
   }
@@ -369,6 +390,7 @@
     busy($("cookies-sync"), true, "Syncing…");
     $("cookie-source-toggle").disabled = true;
     $("cookie-sink-toggle").disabled = true;
+    $("cookies-launch").disabled = true;
     invoke("sync_cookies_now").then(function (r) {
       output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Cookie sync" : "Cookie sync failed", r);
       $("cookies-output-wrap").open = true;
@@ -422,6 +444,7 @@
     $("act-cli").addEventListener("click", cliStatus);
     $("cookie-source-toggle").addEventListener("click", function () { toggleCookieRole("source"); });
     $("cookie-sink-toggle").addEventListener("click", function () { toggleCookieRole("sink"); });
+    $("cookies-launch").addEventListener("click", launchCookieBrowser);
     $("cookies-sync").addEventListener("click", syncCookiesNow);
     $("cookies-hub").addEventListener("click", function () {
       invoke("open_hub_path", { path: "/cookies" }).catch(function (e) { toast(errorText(e)); });

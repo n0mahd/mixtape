@@ -79,7 +79,7 @@ For terminal commands or scripts, after `mixtaped login <hub-url>` once (`--json
 - Never put an API key or token in `mcp.toml`, a skill, a hook or git. Ask the user to
   store it under **MCP → Secrets** on the hub (or `mixtaped mcp secrets set <name>`) and
   reference it as `{secret:<name>}`. Never ask the user to paste a secret into chat.
-- Cookies (when on): `mixtaped cookies status|doctor` here; never read or print cookie
+- Cookies (when on): `mixtaped cookies status|doctor|launch` here; never read or print cookie
   values. Turning it on, Keep and Revoke all are the owner's, on the hub.
 - Artifacts (when on): publish a page with `publish_artifact` or `mixtaped artifacts
   publish`, then give the user the hub link; on a public or shared one it lands in preview.

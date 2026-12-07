@@ -32,11 +32,12 @@ impl Os {
 /// Where a Chromium browser's Safe Storage password is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Keyring {
-    /// macOS Keychain service and account.
-    pub service: &'static str,
-    pub account: &'static str,
+    /// Candidate macOS Keychain `(service, account)` pairs tried in order.
+    pub macos: &'static [(&'static str, &'static str)],
     /// Candidate `application` attributes `secret-tool` tries in order on Linux.
     pub linux_apps: &'static [&'static str],
+    /// Candidate KDE `KWallet` `(folder, entry)` pairs tried in order on Linux.
+    pub kwallet: &'static [(&'static str, &'static str)],
 }
 
 /// The folders (relative to the home) a browser's profiles may live in, on `os`.
@@ -78,30 +79,52 @@ pub fn roots(browser: Browser, os: Os) -> &'static [&'static str] {
 pub const fn keyring(browser: Browser) -> Option<Keyring> {
     use Browser as B;
     const fn k(
-        service: &'static str,
-        account: &'static str,
+        macos: &'static [(&'static str, &'static str)],
         linux_apps: &'static [&'static str],
+        kwallet: &'static [(&'static str, &'static str)],
     ) -> Keyring {
         Keyring {
-            service,
-            account,
+            macos,
             linux_apps,
+            kwallet,
         }
     }
     match browser {
-        B::Chrome => Some(k("Chrome Safe Storage", "Chrome", &["chrome"])),
-        B::Chromium => Some(k("Chromium Safe Storage", "Chromium", &["chromium"])),
-        B::Brave => Some(k("Brave Safe Storage", "Brave", &["brave"])),
-        B::Edge => Some(k(
-            "Microsoft Edge Safe Storage",
-            "Microsoft Edge",
-            &["edge"],
+        B::Chrome => Some(k(
+            &[("Chrome Safe Storage", "Chrome")],
+            &["chrome"],
+            &[("Chrome Keys", "Chrome Safe Storage")],
         )),
-        B::Arc => Some(k("Arc Safe Storage", "Arc", &[])),
-        B::Dia => Some(k("Dia Safe Storage", "Dia", &[])),
-        // Ardia embeds Chromium on Linux and uses Chromium's Secret Service entry unless it
-        // registers its own "ardia" entry.
-        B::Ardia => Some(k("Ardia Safe Storage", "Ardia", &["ardia", "chromium"])),
+        B::Chromium => Some(k(
+            &[("Chromium Safe Storage", "Chromium")],
+            &["chromium"],
+            &[("Chromium Keys", "Chromium Safe Storage")],
+        )),
+        B::Brave => Some(k(
+            &[("Brave Safe Storage", "Brave")],
+            &["brave"],
+            &[("Brave Keys", "Brave Safe Storage")],
+        )),
+        B::Edge => Some(k(
+            &[("Microsoft Edge Safe Storage", "Microsoft Edge")],
+            &["edge"],
+            &[("Microsoft Edge Keys", "Microsoft Edge Safe Storage")],
+        )),
+        B::Arc => Some(k(&[("Arc Safe Storage", "Arc")], &[], &[])),
+        B::Dia => Some(k(&[("Dia Safe Storage", "Dia")], &[], &[])),
+        // Ardia embeds Chromium and may store its Safe Storage password under either
+        // its own name or Chromium's.
+        B::Ardia => Some(k(
+            &[
+                ("Ardia Safe Storage", "Ardia"),
+                ("Chromium Safe Storage", "Chromium"),
+            ],
+            &["ardia", "chromium"],
+            &[
+                ("Ardia Keys", "Ardia Safe Storage"),
+                ("Chromium Keys", "Chromium Safe Storage"),
+            ],
+        )),
         B::Firefox | B::Zen | B::LibreWolf | B::Floorp | B::Safari => None,
     }
 }
@@ -431,7 +454,7 @@ mod tests {
             }
         }
         assert_eq!(
-            keyring(Browser::Chrome).unwrap().service,
+            keyring(Browser::Chrome).unwrap().macos[0].0,
             "Chrome Safe Storage"
         );
     }

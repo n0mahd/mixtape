@@ -13,6 +13,7 @@ fn main() {
             "open_hub_path",
             "set_cookie_consent",
             "sync_cookies_now",
+            "launch_cookie_browser",
             "hub_setup_checks",
             "open_hub_first_run",
         ]),

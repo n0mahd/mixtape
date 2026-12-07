@@ -13,7 +13,7 @@ use askama::Template;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use mixtape_core::cookies::{Browser, CookieMeta, Mode, Role, Status};
+use mixtape_core::cookies::{Browser, CookieMeta, KeyringIssue, Mode, Role, Status};
 use serde::Deserialize;
 
 use super::{CookieHub, Index, entry_name, store};
@@ -57,6 +57,15 @@ fn ago(at: Option<i64>) -> String {
     })
 }
 
+/// Actionable readiness hint for a machine configured as a source or sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MachineHint {
+    pub text: String,
+    pub command: String,
+    /// True when the machine hit a read/decrypt issue rather than just waiting.
+    pub warn: bool,
+}
+
 /// One paired client on the Machines sheet.
 #[derive(Debug, Clone)]
 pub(crate) struct MachineRow {
@@ -68,6 +77,8 @@ pub(crate) struct MachineRow {
     pub browsers: Vec<Choice>,
     /// "Injected 4 min ago · Chrome", "Browser not open", or "".
     pub sink_line: String,
+    /// Actionable next step when the machine is configured but not yet ready to sync.
+    pub hint: Option<MachineHint>,
 }
 
 impl MachineRow {
@@ -112,6 +123,9 @@ pub(crate) struct CookiesView {
     pub rows: Vec<DomainRow>,
     pub q: String,
     pub shows: Vec<Choice>,
+    /// True when at least one source machine is configured on the hub but still has a
+    /// readiness hint (e.g. waiting for local consent or keyring access).
+    pub sources_waiting: bool,
 }
 
 fn machine_name(clients: &[crate::clients::Client], id: &str) -> String {
@@ -132,6 +146,125 @@ fn sink_line(m: &super::MachineState) -> String {
         Some(t) => format!("Injected {} · {}", ago(Some(t)), sink.browser.name()),
         None => format!("Waiting to inject · {}", sink.browser.name()),
     }
+}
+
+fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> {
+    if let Some(issue) = src.keyring_issue
+        && src.undecryptable > 0
+    {
+        let (text, command) = match issue {
+            KeyringIssue::ToolMissing => (
+                format!(
+                    "Can't decrypt {} cookies: install libsecret (secret-tool) or kwallet-query, then run",
+                    src.undecryptable
+                ),
+                "mixtaped cookies doctor",
+            ),
+            KeyringIssue::Unavailable => (
+                format!(
+                    "Can't decrypt {} cookies: unlock the login keyring and open the browser once, then run",
+                    src.undecryptable
+                ),
+                "mixtaped cookies sync",
+            ),
+            KeyringIssue::KeychainDenied => (
+                format!(
+                    "macOS Keychain access needed to decrypt {} cookies: run while unlocked and choose Allow",
+                    src.undecryptable
+                ),
+                "mixtaped cookies doctor",
+            ),
+        };
+        return Some(MachineHint {
+            text,
+            command: command.to_owned(),
+            warn: true,
+        });
+    }
+    if src.no_browsers {
+        return Some(MachineHint {
+            text: "No supported browser cookie store was found on this machine. Check with"
+                .to_owned(),
+            command: "mixtaped cookies doctor".to_owned(),
+            warn: true,
+        });
+    }
+    if src.undecryptable > 0 {
+        return Some(MachineHint {
+            text: format!(
+                "{} cookies couldn't be decrypted on this machine. Check with",
+                src.undecryptable
+            ),
+            command: "mixtaped cookies doctor".to_owned(),
+            warn: true,
+        });
+    }
+    None
+}
+
+/// Actionable readiness hint when a configured source or sink machine is blocked on local
+/// consent, keyring decryption, missing browsers, or an unreachable sink CDP port.
+fn machine_hint(m: &super::MachineState) -> Option<MachineHint> {
+    if m.role == Role::Off {
+        return None;
+    }
+    let need_source = m.role.sources() && !m.consent.source;
+    let need_sink = m.role.sinks() && !m.consent.sink;
+    if need_source && need_sink {
+        return Some(MachineHint {
+            text: "Waiting for local consent on this machine. Enable in Mixtape desktop or run"
+                .to_owned(),
+            command: "mixtaped cookies enable --source --sink".to_owned(),
+            warn: false,
+        });
+    }
+    if need_source {
+        return Some(MachineHint {
+            text: "Waiting for this machine to agree to share. Enable Source in Mixtape desktop or run"
+                .to_owned(),
+            command: "mixtaped cookies enable --source".to_owned(),
+            warn: false,
+        });
+    }
+    if need_sink {
+        return Some(MachineHint {
+            text: "Waiting for this machine to agree to receive. Enable Sink in Mixtape desktop or run"
+                .to_owned(),
+            command: "mixtaped cookies enable --sink".to_owned(),
+            warn: false,
+        });
+    }
+    if m.role.sources()
+        && m.consent.source
+        && let Some(src) = m.source
+        && let Some(hint) = source_hint(src)
+    {
+        return Some(hint);
+    }
+    if m.role.sinks() && m.consent.sink {
+        match m.sink {
+            Some(sink) if !sink.open => {
+                let port = sink.cdp_port.unwrap_or(9223);
+                return Some(MachineHint {
+                    text: format!(
+                        "No Chromium browser listening on 127.0.0.1:{port}. Open one in Mixtape desktop or run"
+                    ),
+                    command: "mixtaped cookies launch".to_owned(),
+                    warn: false,
+                });
+            }
+            None => {
+                return Some(MachineHint {
+                    text: "Ready to receive once a synced Chromium browser is open. Open one in Mixtape desktop or run"
+                        .to_owned(),
+                    command: "mixtaped cookies launch".to_owned(),
+                    warn: false,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    None
 }
 
 /// The Machines sheet: one row per paired client.
@@ -175,6 +308,7 @@ fn machine_rows(idx: &Index, clients: &[crate::clients::Client]) -> Vec<MachineR
                 } else {
                     String::new()
                 },
+                hint: machine_hint(&m),
             }
         })
         .collect()
@@ -303,6 +437,9 @@ pub(crate) fn view(
         });
     }
     let machines = machine_rows(idx, clients);
+    let sources_waiting = machines
+        .iter()
+        .any(|m| (m.role == "source" || m.role == "both") && m.hint.is_some());
     let shows = show_choices(show);
     CookiesView {
         domains_kept,
@@ -314,6 +451,7 @@ pub(crate) fn view(
         rows,
         q,
         shows,
+        sources_waiting,
     }
 }
 
@@ -903,5 +1041,85 @@ mod tests {
         assert_eq!(expiry(&m, 0).0, "in 3 h");
         m.expires = Some(5);
         assert_eq!(expiry(&m, 10), ("Expired".to_owned(), true));
+    }
+
+    #[test]
+    fn machine_hint_explains_each_blocking_state() {
+        use super::super::MachineState;
+        use mixtape_core::cookies::{Consent, SinkStatus, SourceStatus};
+
+        // Off never shows a hint.
+        assert!(machine_hint(&MachineState::default()).is_none());
+
+        // Missing local consent.
+        let m = MachineState {
+            role: Role::Source,
+            ..MachineState::default()
+        };
+        let h = machine_hint(&m).unwrap();
+        assert_eq!(h.command, "mixtaped cookies enable --source");
+        assert!(!h.warn);
+
+        // Linux keyring tool missing.
+        let m = MachineState {
+            role: Role::Source,
+            consent: Consent {
+                source: true,
+                sink: false,
+            },
+            source: Some(SourceStatus {
+                no_browsers: false,
+                undecryptable: 16,
+                keyring_issue: Some(KeyringIssue::ToolMissing),
+                read_at: Some(100),
+            }),
+            ..MachineState::default()
+        };
+        let h = machine_hint(&m).unwrap();
+        assert!(h.warn && h.text.contains("secret-tool") && h.text.contains("16"));
+
+        // macOS Keychain denied.
+        let m = MachineState {
+            source: Some(SourceStatus {
+                no_browsers: false,
+                undecryptable: 4,
+                keyring_issue: Some(KeyringIssue::KeychainDenied),
+                read_at: Some(100),
+            }),
+            ..m
+        };
+        let h = machine_hint(&m).unwrap();
+        assert!(h.warn && h.text.contains("Keychain"));
+
+        // Sink consented, browser not open.
+        let m = MachineState {
+            role: Role::Sink,
+            consent: Consent {
+                source: false,
+                sink: true,
+            },
+            sink: Some(SinkStatus {
+                browser: Browser::Chromium,
+                open: false,
+                injected_at: None,
+                cdp_port: Some(9223),
+            }),
+            ..MachineState::default()
+        };
+        let h = machine_hint(&m).unwrap();
+        assert_eq!(h.command, "mixtaped cookies launch");
+        assert!(h.text.contains("9223"));
+
+        // Sink consented and browser open -> quiet.
+        let m = MachineState {
+            sink: Some(SinkStatus {
+                browser: Browser::Chromium,
+                open: true,
+                injected_at: Some(100),
+                cdp_port: Some(9223),
+            }),
+            ..m
+        };
+        assert!(machine_hint(&m).is_none());
     }
 }

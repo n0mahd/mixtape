@@ -4,7 +4,8 @@
 //! when dropped; an answer's values are read straight into `Secret`s.
 
 use mixtape_core::cookies::{
-    Browser, Consent, CookieMeta, PolicyAnswer, Role, SeenDomain, SinkStatus, Tombstone,
+    Browser, Consent, CookieMeta, PolicyAnswer, Role, SeenDomain, SinkStatus, SourceStatus,
+    Tombstone,
 };
 use mixtape_keystore::Secret;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -43,6 +44,8 @@ pub struct SyncRequest<'a> {
     pub cookies: Option<&'a [Cookie]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sink: Option<SinkStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceStatus>,
 }
 
 impl SyncRequest<'_> {

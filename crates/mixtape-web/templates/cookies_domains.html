@@ -9,7 +9,7 @@
   </form>
   {% endif %}
   {% if v.rows.is_empty() %}
-  <p class="empty">{% if v.q.is_empty() && show == "all" %}No domains yet. Add a website above, or make a machine a source so the sites its browser is signed in to appear here for you to keep.{% else %}No domains match.{% endif %}</p>
+  <p class="empty">{% if v.q.is_empty() && show == "all" %}{% if v.sources_waiting %}No domains synced yet. Finish the setup step shown under Machines above (or add a website above) so signed-in sites appear here.{% else %}No domains yet. Add a website above, or make a machine a source so the sites its browser is signed in to appear here for you to keep.{% endif %}{% else %}No domains match.{% endif %}</p>
   {% else %}
   <ul class="rows">
     {% for r in v.rows %}

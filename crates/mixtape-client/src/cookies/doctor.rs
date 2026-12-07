@@ -63,6 +63,9 @@ pub fn report(paths: &Paths, config: Option<&Config>, os: Os) -> Vec<String> {
                     h.cookies.len(),
                     chromium::kinds_label(&h.kinds, os)
                 ));
+                if let Some(issue) = h.keyring_issue {
+                    out.push(format!("  hint: {}.", super::keyring::hint(issue)));
+                }
             }
             Err(e) => out.push(format!("{} ({shown}): can't be read: {e}.", p.spec())),
         }
@@ -86,7 +89,7 @@ pub fn report(paths: &Paths, config: Option<&Config>, os: Os) -> Vec<String> {
             local.cdp_port, v.browser
         )),
         Err(e) => out.push(format!(
-            "CDP on 127.0.0.1:{}: {e}. A sink needs its Chromium browser started with --remote-debugging-port={}.",
+            "CDP on 127.0.0.1:{}: {e}. Run `mixtaped cookies launch` (or start Chromium with --remote-debugging-port={} and a separate --user-data-dir).",
             local.cdp_port, local.cdp_port
         )),
     }

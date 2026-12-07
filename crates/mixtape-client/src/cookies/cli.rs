@@ -1,7 +1,8 @@
 //! `mixtaped cookies …` on this machine, with no CLI token: this machine's consent in
-//! `client.toml` (`enable`, `disable`), what it holds (`status`, `doctor`) and one sync now
-//! (`sync`). The hub's own cookie commands (`list`, `revoke`, `off`, `revoke-all`) go
-//! through the CLI token (`crate::cli`).
+//! `client.toml` (`enable`, `disable`), what it holds (`status`, `doctor`), launching a
+//! dedicated Chromium browser for sink injection (`launch`), and one sync now (`sync`).
+//! The hub's own cookie commands (`list`, `revoke`, `off`, `revoke-all`) go through the
+//! CLI token (`crate::cli`).
 
 use std::process::ExitCode;
 
@@ -14,7 +15,7 @@ use super::discover::Os;
 use super::sink_state::{self, SinkState};
 
 /// The verbs handled here; the rest go to the hub.
-pub const LOCAL: &[&str] = &["enable", "disable", "status", "doctor", "sync"];
+pub const LOCAL: &[&str] = &["enable", "disable", "status", "doctor", "sync", "launch"];
 
 /// Whether `args` (after `cookies`) is a local command.
 #[must_use]
@@ -106,6 +107,7 @@ pub fn run(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
                 ExitCode::FAILURE
             })
         }
+        "launch" => launch(paths, rest),
         other => Err(format!("unknown: mixtaped cookies {other}")),
     }
 }
@@ -147,17 +149,48 @@ fn enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
             c.cdp_port = p;
         }
     })?;
+    let os = Os::here();
+    let source_status = if source {
+        if os == Os::MacOs {
+            println!(
+                "Checking browser keyring (if macOS asks for Keychain access to Safe Storage, choose Allow — not Always Allow)..."
+            );
+        }
+        Some(super::probe_source(paths, &c, os))
+    } else {
+        None
+    };
     if let Ok(updated) = Config::load(&paths.config) {
-        super::report_consent(&updated);
+        super::report_consent(paths, &updated, source_status);
     }
     if source {
         println!(
             "This machine may now send its browser's cookies to the hub, once the owner makes it a source there; only cookies the owner's policy keeps leave it."
         );
+        if let Some(st) = source_status {
+            if st.no_browsers {
+                println!(
+                    "Note: no supported browser cookie store was found yet. Run `mixtaped cookies doctor` after signing into a browser."
+                );
+            } else if st.undecryptable > 0 {
+                if let Some(issue) = st.keyring_issue {
+                    println!(
+                        "Note: {} cookies couldn't be decrypted yet ({}).",
+                        st.undecryptable,
+                        super::keyring::hint(issue)
+                    );
+                } else {
+                    println!(
+                        "Note: {} cookies couldn't be decrypted yet. Run `mixtaped cookies doctor` for details.",
+                        st.undecryptable
+                    );
+                }
+            }
+        }
     }
     if sink {
         println!(
-            "This machine may now have kept cookies injected into its browser, once the owner makes it a sink there. Start a Chromium browser with --remote-debugging-port={}.",
+            "This machine may now have kept cookies injected into its browser, once the owner makes it a sink there. Run `mixtaped cookies launch` to open a synced Chromium browser on port {}.",
             c.cdp_port
         );
     }
@@ -194,10 +227,14 @@ fn disable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
             c.sink = false;
         }
     })?;
-    super::report_consent(&Config {
-        cookies: after.clone(),
-        ..before
-    });
+    super::report_consent(
+        paths,
+        &Config {
+            cookies: after.clone(),
+            ..before
+        },
+        None,
+    );
     println!(
         "Cookie sync on this machine: source {}, sink {}.",
         if after.source { "on" } else { "off" },
@@ -254,6 +291,55 @@ fn status(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
             sink.injected.len(),
             sink.applied_gen
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn launch(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
+    only(args, &["--browser", "--port", "--url"])?;
+    let config = Config::load(&paths.config).ok();
+    let local = config.as_ref().map_or_default(|c| c.cookies.clone());
+    let preferred = value(args, "--browser")?
+        .map(|raw| {
+            let slug = raw.to_ascii_lowercase();
+            Browser::from_slug(&slug)
+                .ok_or_else(|| format!("{raw:?} isn't a browser mixtaped knows"))
+        })
+        .transpose()?;
+    let port = match value(args, "--port")? {
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| format!("--port takes a port number, not {p:?}"))?,
+        None => local.cdp_port,
+    };
+    let url = value(args, "--url")?;
+    let opened = super::launch::open(paths, port, Os::here(), preferred, &local.browsers, url)?;
+    if opened.already_running {
+        println!(
+            "Already running: {} on 127.0.0.1:{}.",
+            opened.browser, opened.port
+        );
+    } else {
+        println!(
+            "Opened {} on 127.0.0.1:{} (profile {}).",
+            opened.browser,
+            opened.port,
+            crate::display(&paths.home, &opened.profile_dir)
+        );
+    }
+    if let Some(mut cfg) = config
+        && cfg.cookies.sink
+    {
+        cfg.cookies.cdp_port = opened.port;
+        let t = super::tick(paths, &cfg, &mut super::Engine::default());
+        for l in &t.lines {
+            println!("{l}");
+        }
+        for p in &t.problems {
+            eprintln!("problem: {p}");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

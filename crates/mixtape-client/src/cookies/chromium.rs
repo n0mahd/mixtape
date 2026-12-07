@@ -17,7 +17,7 @@ use std::path::Path;
 
 use aws_lc_rs::cipher::{AES_128, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey};
 use aws_lc_rs::iv::FixedLength;
-use mixtape_core::cookies::{Browser, CookieMeta, SameSite};
+use mixtape_core::cookies::{Browser, CookieMeta, KeyringIssue, SameSite};
 use mixtape_keystore::Secret;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
@@ -97,7 +97,7 @@ impl Kind {
 /// A key, before and after it was looked up.
 enum Slot {
     Unasked,
-    Missing,
+    Missing(Option<KeyringIssue>),
     Found(Key),
 }
 
@@ -105,15 +105,22 @@ impl Slot {
     fn of(key: Option<Key>) -> Self {
         match key {
             Some(k) => Self::Found(k),
-            None => Self::Missing,
+            None => Self::Missing(None),
         }
     }
 
     const fn known(&self) -> &'static str {
         match self {
             Self::Unasked => "unasked",
-            Self::Missing => "missing",
+            Self::Missing(_) => "missing",
             Self::Found(_) => "found",
+        }
+    }
+
+    const fn issue(&self) -> Option<KeyringIssue> {
+        match self {
+            Self::Missing(i) => *i,
+            Self::Unasked | Self::Found(_) => None,
         }
     }
 }
@@ -160,19 +167,51 @@ impl Keys {
         }
     }
 
-    fn lookup(&self, kind: Kind) -> Option<Key> {
+    fn lookup(&self, kind: Kind) -> Slot {
         match (kind, self.os) {
-            (Kind::V10, Os::Linux) => Some(derive(&Secret::new(LINUX_V10_PASSWORD.to_owned()), 1)),
+            (Kind::V10, Os::Linux) => {
+                Slot::Found(derive(&Secret::new(LINUX_V10_PASSWORD.to_owned()), 1))
+            }
             (Kind::V11, Os::Linux) => {
-                let pw = super::keyring::password(self.keyring.as_ref()?, Os::Linux)?;
-                Some(derive(&pw, 1))
+                let Some(kr) = self.keyring.as_ref() else {
+                    return Slot::Missing(None);
+                };
+                match super::keyring::lookup(kr, Os::Linux) {
+                    super::keyring::Lookup::Found(pw) => Slot::Found(derive(&pw, 1)),
+                    super::keyring::Lookup::Issue(i) => Slot::Missing(Some(i)),
+                }
             }
             (Kind::V10, Os::MacOs) => {
-                let pw = super::keyring::password(self.keyring.as_ref()?, Os::MacOs)?;
-                Some(derive(&pw, 1003))
+                let Some(kr) = self.keyring.as_ref() else {
+                    return Slot::Missing(None);
+                };
+                match super::keyring::lookup(kr, Os::MacOs) {
+                    super::keyring::Lookup::Found(pw) => Slot::Found(derive(&pw, 1003)),
+                    super::keyring::Lookup::Issue(i) => Slot::Missing(Some(i)),
+                }
             }
-            _ => None,
+            _ => Slot::Missing(None),
         }
+    }
+
+    /// Resets any failed lookup slots so a subsequent pass can retry once the keyring
+    /// is unlocked or installed, while keeping already-derived keys in memory.
+    pub fn clear_missing(&mut self) {
+        if matches!(self.v10, Slot::Missing(_)) {
+            self.v10 = Slot::Unasked;
+        }
+        if matches!(self.v11, Slot::Missing(_)) {
+            self.v11 = Slot::Unasked;
+        }
+    }
+
+    /// The keyring issue recorded by a failed lookup, if any.
+    #[must_use]
+    pub const fn issue(&self) -> Option<KeyringIssue> {
+        if let Some(i) = self.v11.issue() {
+            return Some(i);
+        }
+        self.v10.issue()
     }
 
     /// The key for `kind`, looked up once.
@@ -189,7 +228,7 @@ impl Keys {
             Slot::Unasked
         );
         if unasked {
-            let found = Slot::of(self.lookup(kind));
+            let found = self.lookup(kind);
             if kind == Kind::V10 {
                 self.v10 = found;
             } else {
@@ -357,6 +396,9 @@ pub fn read(path: &Path, keys: &mut Keys) -> Result<Harvest, String> {
             Some(c) => out.cookies.push(c),
             None => out.skipped += 1,
         }
+    }
+    if out.undecryptable > 0 {
+        out.keyring_issue = keys.issue();
     }
     Ok(out)
 }

@@ -46,7 +46,8 @@
 //! `generation` as its next `since`. `enabled: false` always comes with `delete: ["all"]`.
 
 use mixtape_core::cookies::{
-    Browser, Consent, CookieMeta, PolicyAnswer, Role, SeenDomain, SinkStatus, Tombstone,
+    Browser, Consent, CookieMeta, PolicyAnswer, Role, SeenDomain, SinkStatus, SourceStatus,
+    Tombstone,
 };
 use mixtape_keystore::Secret;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -90,6 +91,8 @@ pub(crate) struct SyncRequest {
     pub partial: bool,
     #[serde(default)]
     pub sink: Option<SinkStatus>,
+    #[serde(default)]
+    pub source: Option<SourceStatus>,
 }
 
 impl SyncRequest {

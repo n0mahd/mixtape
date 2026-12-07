@@ -17,8 +17,9 @@
         <span class="segmented four" role="group" aria-label="Sync role for {{ m.name }}">{% for (value, label, pressed) in m.roles() %}<button type="submit" name="role" value="{{ value }}" aria-pressed="{{ pressed }}">{{ label }}</button>{% endfor %}</span>
         <label class="sr" for="signin-browser-{{ m.id }}">Browser to read on {{ m.name }}</label>
         <select id="signin-browser-{{ m.id }}" class="select" name="browser" data-autosubmit>{% for b in m.browsers %}<option value="{{ b.value }}"{% if b.checked %} selected{% endif %}>{{ b.label }}</option>{% endfor %}</select>
+        {% if let Some(h) = m.hint %}<p class="signin-hint{% if h.warn %} warn{% endif %}"><span>{{ h.text }}</span> <code class="mono">{{ h.command }}</code></p>{% endif %}
         <p class="marginalia warn-note" data-error hidden role="alert"></p>
-        </form>{% else %}<span class="chip"><span class="chip-name">{{ m.role }}</span></span></div>{% endif %}
+        </form>{% else %}<span class="chip"><span class="chip-name">{{ m.role }}</span></span>{% if let Some(h) = m.hint %}<p class="signin-hint{% if h.warn %} warn{% endif %}"><span>{{ h.text }}</span> <code class="mono">{{ h.command }}</code></p>{% endif %}</div>{% endif %}
       </li>
       {% endfor %}
     </ul>

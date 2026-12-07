@@ -252,6 +252,20 @@ async fn sync_cookies_now(app: AppHandle, shared: State<'_, Handles>) -> Result<
 }
 
 #[tauri::command]
+async fn launch_cookie_browser(
+    app: AppHandle,
+    shared: State<'_, Handles>,
+) -> Result<RunOutput, String> {
+    let s = Arc::clone(&shared);
+    let out = blocking(move || {
+        friendly_cookie_output(s.run_mixtaped(&["cookies", "launch"], PAIR_LIMIT))
+    })
+    .await?;
+    changed(&app);
+    Ok(out)
+}
+
+#[tauri::command]
 async fn hub_setup_checks(shared: State<'_, Handles>) -> Result<HubSetup, String> {
     let s = Arc::clone(&shared);
     blocking(move || setup::check(&s.home)).await
@@ -411,6 +425,7 @@ pub fn run() {
             open_hub_path,
             set_cookie_consent,
             sync_cookies_now,
+            launch_cookie_browser,
             hub_setup_checks,
             open_hub_first_run,
         ])

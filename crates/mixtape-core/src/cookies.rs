@@ -330,6 +330,36 @@ pub struct SeenDomain {
     pub cookies: u32,
 }
 
+/// Why a Chromium browser's OS keyring password couldn't be read on a source machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyringIssue {
+    /// Linux: neither `secret-tool` nor `kwallet-query` is installed.
+    ToolMissing,
+    /// Linux: keyring tool ran but found no unlocked Safe Storage password.
+    Unavailable,
+    /// macOS: Keychain lookup was denied or timed out.
+    KeychainDenied,
+}
+
+/// What a source machine says about reading its browser, for the Cookies page.
+/// Counts and safe enums only — never a domain, cookie name, path or value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceStatus {
+    /// No supported browser with a cookie store was found for the selected browser(s).
+    #[serde(default)]
+    pub no_browsers: bool,
+    /// How many encrypted cookies couldn't be decrypted with the available keyring keys.
+    #[serde(default)]
+    pub undecryptable: u32,
+    /// Why a Chromium keyring password couldn't be read, if any lookup failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_issue: Option<KeyringIssue>,
+    /// Unix seconds of the last successful read from a browser profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<i64>,
+}
+
 /// What a sink machine says about its browser, for the Cookies page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SinkStatus {
@@ -340,6 +370,9 @@ pub struct SinkStatus {
     /// Unix seconds of the last injection.
     #[serde(default)]
     pub injected_at: Option<i64>,
+    /// The loopback CDP port this sink checks (default 9223 when omitted by older clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_port: Option<u16>,
 }
 
 /// What `GET /api/cookies/policy` answers a machine (and `POST /api/cookies/sync`

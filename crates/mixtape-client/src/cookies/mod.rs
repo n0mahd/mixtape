@@ -28,6 +28,7 @@ pub mod discover;
 pub mod doctor;
 pub mod firefox;
 pub mod keyring;
+pub mod launch;
 pub mod owner;
 pub mod sink_state;
 pub mod sqlite;
@@ -39,8 +40,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use mixtape_core::cookies::{
-    Browser, BrowserFamily, CookieKey, CookieMeta, PolicyAnswer, SeenDomain, SinkStatus, Tombstone,
-    Verdict,
+    Browser, BrowserFamily, CookieKey, CookieMeta, KeyringIssue, PolicyAnswer, SeenDomain,
+    SinkStatus, SourceStatus, Tombstone, Verdict,
 };
 use mixtape_keystore::Secret;
 use sha2::{Digest as _, Sha256};
@@ -98,6 +99,8 @@ pub struct Harvest {
     pub skipped: usize,
     /// Values no key here decrypts.
     pub undecryptable: usize,
+    /// Why a Chromium keyring lookup failed during this read, if any.
+    pub keyring_issue: Option<KeyringIssue>,
     /// Chromium's `meta.version`; Firefox's `user_version`.
     pub schema: i64,
     /// How many values of each kind it holds.
@@ -142,6 +145,7 @@ pub struct Engine {
     sent: BTreeMap<String, [u8; 32]>,
     sent_policy: Option<u64>,
     pushed_once: bool,
+    source_status: Option<SourceStatus>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -171,6 +175,7 @@ impl Engine {
             sent: BTreeMap::new(),
             sent_policy: None,
             pushed_once: false,
+            source_status: None,
         }
     }
 
@@ -254,6 +259,12 @@ fn prepare(
 ) -> Result<Option<Prepared>, String> {
     let profiles = discover::select(home, engine.os, &local.browsers, policy.browser)?;
     if profiles.is_empty() {
+        engine.source_status = Some(SourceStatus {
+            no_browsers: true,
+            undecryptable: 0,
+            keyring_issue: None,
+            read_at: Some(now),
+        });
         return Err("no browser with a cookie store was found on this machine".to_owned());
     }
     let now_stamps = stamps(&profiles);
@@ -264,14 +275,27 @@ fn prepare(
         return Ok(None);
     }
     let mut all: BTreeMap<(CookieKey, bool), Cookie> = BTreeMap::new();
+    let mut undecryptable: usize = 0;
+    let mut keyring_issue: Option<KeyringIssue> = None;
     for p in &profiles {
         let keys = engine.keys_for(p.browser);
+        keys.clear_missing();
         let harvest = read_profile(p, keys).map_err(|e| format!("{}: {e}", p.spec()))?;
+        undecryptable = undecryptable.saturating_add(harvest.undecryptable);
+        if keyring_issue.is_none() {
+            keyring_issue = harvest.keyring_issue;
+        }
         for c in harvest.cookies {
             all.entry((c.meta.key.clone(), c.meta.host_only))
                 .or_insert(c);
         }
     }
+    engine.source_status = Some(SourceStatus {
+        no_browsers: false,
+        undecryptable: u32::try_from(undecryptable).unwrap_or(u32::MAX),
+        keyring_issue,
+        read_at: Some(now),
+    });
     let (hosts, names) = hard_lists(policy, hub);
     let (hosts, names) = (strs(&hosts), strs(&names));
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();
@@ -366,6 +390,7 @@ fn request<'a>(
     os: Os,
     sink: &SinkState,
     prepared: Option<&'a Prepared>,
+    source_status: Option<SourceStatus>,
 ) -> SyncRequest<'a> {
     let status = local.sink.then(|| {
         let v = cdp::version(local.cdp_port).ok();
@@ -373,6 +398,7 @@ fn request<'a>(
             browser: sink_browser(local, v.as_ref().map(|v| v.browser.as_str()), home, os),
             open: v.is_some(),
             injected_at: sink.injected_at,
+            cdp_port: Some(local.cdp_port),
         }
     });
     SyncRequest {
@@ -386,6 +412,7 @@ fn request<'a>(
         seen: prepared.map_or_default(|p| p.seen.clone()),
         cookies: prepared.map(|p| p.cookies.as_slice()),
         sink: status,
+        source: local.source.then_some(source_status).flatten(),
     }
 }
 
@@ -419,7 +446,19 @@ pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
     let mut prepared = None;
     if capture && let Some(policy) = engine.policy.clone() {
         match prepare(&paths.home, &config.hub, local, engine, &policy, now) {
-            Ok(p) => prepared = p,
+            Ok(p) => {
+                if let Some(st) = engine.source_status
+                    && st.undecryptable > 0
+                    && let Some(issue) = st.keyring_issue
+                {
+                    t.problems.push(format!(
+                        "{} cookies couldn't be decrypted: {}",
+                        st.undecryptable,
+                        keyring::hint(issue)
+                    ));
+                }
+                prepared = p;
+            }
             Err(e) => t.problems.push(format!("cookies weren't read: {e}")),
         }
     }
@@ -430,7 +469,14 @@ pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
     } else {
         SinkState::default()
     };
-    let req = request(&paths.home, local, engine.os, &sink, prepared.as_ref());
+    let req = request(
+        &paths.home,
+        local,
+        engine.os,
+        &sink,
+        prepared.as_ref(),
+        engine.source_status,
+    );
     let Some(body) = req.to_json() else {
         t.problems
             .push("the cookie sync request couldn't be written".to_owned());
@@ -574,7 +620,7 @@ fn apply(
         Ok(c) => c,
         Err(e) => {
             t.problems.push(format!(
-                "cookies weren't injected: {e}. Start the browser with --remote-debugging-port={}",
+                "cookies weren't injected: {e}. Run `mixtaped cookies launch` (or start Chromium with --remote-debugging-port={})",
                 local.cdp_port
             ));
             return;
@@ -628,18 +674,50 @@ pub fn remove_injected(paths: &Paths, port: u16) -> Result<usize, String> {
     Ok(keys.len())
 }
 
-/// Tells the hub this machine's consent now (after `mixtaped cookies disable`), with
-/// nothing pushed and nothing asked for. Best effort.
-pub fn report_consent(config: &Config) {
-    let req = SyncRequest {
-        protocol: mixtape_core::cookies::PROTOCOL,
-        consent: config.cookies.consent(),
-        browsers: Vec::new(),
-        since: 0,
-        seen: Vec::new(),
-        cookies: None,
-        sink: None,
-    };
+/// Probes this machine's discovered source browser stores once, warming up the OS
+/// keyring (and triggering any macOS Keychain access prompt interactively) and returning
+/// a safe [`SourceStatus`] summary.
+#[must_use]
+pub fn probe_source(paths: &Paths, local: &CookiesConfig, os: Os) -> SourceStatus {
+    let now = now();
+    let profiles = discover::select(&paths.home, os, &local.browsers, None)
+        .unwrap_or_else(|_| discover::all(&paths.home, os));
+    if profiles.is_empty() {
+        return SourceStatus {
+            no_browsers: true,
+            undecryptable: 0,
+            keyring_issue: None,
+            read_at: Some(now),
+        };
+    }
+    let mut engine = Engine::new(os);
+    let mut undecryptable: usize = 0;
+    let mut keyring_issue: Option<KeyringIssue> = None;
+    for p in &profiles {
+        let keys = engine.keys_for(p.browser);
+        if let Ok(h) = read_profile(p, keys) {
+            undecryptable = undecryptable.saturating_add(h.undecryptable);
+            if keyring_issue.is_none() {
+                keyring_issue = h.keyring_issue;
+            }
+        }
+    }
+    SourceStatus {
+        no_browsers: false,
+        undecryptable: u32::try_from(undecryptable).unwrap_or(u32::MAX),
+        keyring_issue,
+        read_at: Some(now),
+    }
+}
+
+/// Tells the hub this machine's consent and current browser readiness (after
+/// `mixtaped cookies enable` or `disable`), with nothing pushed and nothing asked for.
+/// Best effort.
+pub fn report_consent(paths: &Paths, config: &Config, source_status: Option<SourceStatus>) {
+    let os = Os::here();
+    let local = &config.cookies;
+    let sink = SinkState::load(&sink_state::path(paths));
+    let req = request(&paths.home, local, os, &sink, None, source_status);
     if let Some(body) = req.to_json() {
         let _ = crate::http::cookie_sync(&config.hub, &config.token, body);
     }

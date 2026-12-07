@@ -72,6 +72,8 @@ pub const USAGE: &str = "\
   mixtaped cookies disable [--source | --sink]     withdraw it; --sink first removes what was
                                                   injected, when the browser is open
   mixtaped cookies status [--json] | doctor | sync this machine's side; sync runs one now
+  mixtaped cookies launch [--browser B] [--port N] [--url U]
+                                                  open a Chromium browser for sink injection
   mixtaped cookies list [--domain D] [--json]      what the hub keeps (metadata only)
   mixtaped cookies revoke <domain> [--name N --path P]
   mixtaped cookies off                             turn cookie sync off and empty the vault

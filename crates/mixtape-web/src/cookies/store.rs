@@ -273,8 +273,19 @@ pub(crate) fn push(
     let mut persist = m.consent != req.consent || m.browsers != browsers;
     m.consent = req.consent;
     m.browsers = browsers;
-    if req.sink.is_some() {
+    if !req.consent.sink && m.sink.is_some() {
+        m.sink = None;
+        persist = true;
+    } else if req.sink.is_some() && m.sink != req.sink {
         m.sink = req.sink;
+        persist = true;
+    }
+    if !req.consent.source && m.source.is_some() {
+        m.source = None;
+        persist = true;
+    } else if req.source.is_some() && m.source != req.source {
+        m.source = req.source;
+        persist = true;
     }
     let capture = m.role.sources() && req.consent.source;
     let Some(cookies) = req.cookies.take() else {
@@ -729,6 +740,7 @@ mod tests {
             cookies: Some(cookies),
             partial: false,
             sink: None,
+            source: None,
         }
     }
 

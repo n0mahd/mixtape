@@ -150,9 +150,9 @@ Start with `mixtaped cookies doctor` on the machine. It prints counts only, neve
 
 Both keys must agree. The doctor's first lines show this machine's consent (`source on/off, sink on/off`) and the role the hub gave it. If the consent is off, run `mixtaped cookies enable --source` or `--sink`. If the role is off, set it on the hub's **Cookies** page. In **Allowlist** mode, nothing syncs until you **Keep** at least one site.
 
-### "CDP on 127.0.0.1:9223: … A sink needs its Chromium browser started with --remote-debugging-port=9223"
+### "CDP on 127.0.0.1:9223: … Run `mixtaped cookies launch` …"
 
-No browser answers on the sink's DevTools port. Start the agent machine's Chromium with `--remote-debugging-port=9223` (or the port you set with `mixtaped cookies enable --sink --cdp-port N`). Firefox-family browsers can't be sinks.
+No browser answers on the sink's DevTools port. Run `mixtaped cookies launch` (or click **Open synced browser** in Mixtape desktop) to open a dedicated Chromium profile listening on `127.0.0.1:9223` — note that Chrome/Chromium 136+ ignores `--remote-debugging-port` on the default profile directory unless a separate `--user-data-dir` is passed. Firefox-family browsers can't be sinks.
 
 ### "refusing CDP port …: owned by another user"
 
@@ -160,7 +160,7 @@ The browser listening on that port runs as a different OS user, so `mixtaped` wo
 
 ### "… can't be decrypted here"
 
-A Chromium browser's cookies are encrypted with a key from the OS keyring. On macOS, choose **Allow** when the Keychain asks for the browser's Safe Storage after `mixtaped` starts (not **Always Allow**, which lets any program read that key without asking). On Linux, the key comes from the Secret Service through `secret-tool` when it is installed; check that your keyring is unlocked.
+A Chromium browser's cookies are encrypted with a key from the OS keyring. On macOS, choose **Allow** when the Keychain asks for the browser's Safe Storage after `mixtaped` starts (not **Always Allow**, which lets any program read that key without asking). On Linux, `mixtaped` reads the Secret Service through `secret-tool` (`libsecret`) and falls back to KDE KWallet (`kwallet-query`); check that one of those tools is installed and your login keyring is unlocked.
 
 ### Revoked, but still signed in
 
