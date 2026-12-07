@@ -825,22 +825,18 @@ async fn commit_servers(
 }
 
 fn answer(s: &AppState, t: &Tally) -> ToolOutcome {
-    let syncing = s
-        .writer
-        .as_ref()
-        .is_some_and(|w| w.delegation.is_active(crate::clients::now()));
-    if syncing && !t.commits.is_empty() {
-        crate::distribute::worker::nudge(s);
-    }
+    let reach = super::Reach::of(s);
+    let syncing = !t.commits.is_empty() && reach.sends(s);
+    let again = "Run list_review_items again: a brought-in MCP server's hand-made copies now show as mcp-duplicate items to remove on each machine.";
     let next_step = if t.brought.is_empty() {
         "Nothing came in; `left` says why for each.".to_owned()
-    } else if syncing {
-        "Committed on the hub; background sync sends it to the owner's machines. Run list_review_items again: a brought-in MCP server's hand-made copies now show as mcp-duplicate items to remove on each machine.".to_owned()
     } else {
-        format!(
-            "Committed on the hub. Background sync is paused, so it reaches machines once the owner resumes it at {}.",
-            link(s, "/settings#sync")
-        )
+        match reach.waiting(&hub_url(s)) {
+            None => format!(
+                "Committed on the hub; background sync sends it to the owner's machines. {again}"
+            ),
+            Some(why) => format!("Committed on the hub. {why} {again}"),
+        }
     };
     ToolOutcome::ok(json!({
         "brought_in": t.brought,

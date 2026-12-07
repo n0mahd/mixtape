@@ -35,6 +35,53 @@ use crate::AppState;
 /// Default MCP protocol version when the client doesn't specify one.
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 
+/// How an agent's commit reaches the owner's machines. A full delegation (decision 0108)
+/// sends it in the background; a routine-only one from before (decision 0081) leaves every
+/// agent commit for the owner's tap; without one, sync is paused or off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Sends,
+    NeedsTap,
+    Paused,
+}
+
+impl Reach {
+    pub(crate) fn of(s: &AppState) -> Self {
+        use mixtape_core::release::DelegationScope;
+        match s
+            .writer
+            .as_ref()
+            .and_then(|w| w.delegation.scope(crate::clients::now()))
+        {
+            Some(DelegationScope::Full) => Self::Sends,
+            Some(DelegationScope::RoutineOnly) => Self::NeedsTap,
+            None => Self::Paused,
+        }
+    }
+
+    /// Whether background sync sends what an agent commits; nudges it when it does.
+    pub(super) fn sends(self, s: &AppState) -> bool {
+        if self == Self::Sends {
+            crate::distribute::worker::nudge(s);
+        }
+        self == Self::Sends
+    }
+
+    /// What happens to a commit that isn't sent at once, with the hub's address (`origin`,
+    /// no trailing slash). `None` when background sync sends it.
+    pub(crate) fn waiting(self, origin: &str) -> Option<String> {
+        match self {
+            Self::Sends => None,
+            Self::NeedsTap => Some(format!(
+                "It waits for the owner's passkey: this hub's background sync is the older routine-only kind, which leaves an agent's changes for the owner. They press Send update at {origin}/send/review, or pause and resume sync once at {origin}/settings#sync so background sync sends agents' changes from then on."
+            )),
+            Self::Paused => Some(format!(
+                "Background sync is paused, so it reaches machines once the owner resumes sync at {origin}/settings#sync."
+            )),
+        }
+    }
+}
+
 pub(crate) enum ToolOutcome {
     Ok(Value),
     Err {

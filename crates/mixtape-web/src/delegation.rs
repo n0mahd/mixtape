@@ -1168,6 +1168,31 @@ mod tests {
         assert!(hub.writer().delegation.is_active(now));
     }
 
+    /// An agent's write answer says how it reaches machines: a full delegation sends it, a
+    /// routine-only one from before leaves it for the owner's Send update, none means paused.
+    #[test]
+    fn an_agent_hears_whether_its_commit_waits_for_a_tap() {
+        use crate::core_mcp::Reach;
+        let hub = SendHub::new();
+        assert_eq!(Reach::of(&hub.state), Reach::Paused);
+        assert!(
+            Reach::of(&hub.state)
+                .waiting(ORIGIN)
+                .unwrap()
+                .contains("resumes sync")
+        );
+        install(&hub, DelegationScope::RoutineOnly, None);
+        assert_eq!(Reach::of(&hub.state), Reach::NeedsTap);
+        let why = Reach::of(&hub.state).waiting(ORIGIN).unwrap();
+        assert!(
+            why.contains("Send update") && why.contains(&format!("{ORIGIN}/send/review")),
+            "{why}"
+        );
+        install(&hub, DelegationScope::Full, None);
+        assert_eq!(Reach::of(&hub.state), Reach::Sends);
+        assert_eq!(Reach::of(&hub.state).waiting(ORIGIN), None);
+    }
+
     #[tokio::test]
     async fn delegation_lifecycle_security_persistence_and_pause() {
         let hub = SendHub::new();

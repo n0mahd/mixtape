@@ -121,18 +121,12 @@ pub(super) fn into_tool(s: &AppState, result: WriteResult) -> ToolOutcome {
             } else {
                 kinds.iter().map(repo_label).collect()
             };
-            let syncing = s
-                .writer
-                .as_ref()
-                .is_some_and(|w| w.delegation.is_active(crate::clients::now()));
-            let next_step = if syncing {
-                crate::distribute::worker::nudge(s);
-                "Committed to git on the hub. Background sync sends it to the owner's machines in the background; nothing else to do.".to_owned()
-            } else {
-                format!(
-                    "Committed to git on the hub. Background sync is paused, so it reaches machines once the owner resumes sync at {hub_url}settings#sync (review endpoint: {review_url})."
-                )
-            };
+            let reach = super::Reach::of(s);
+            let syncing = reach.sends(s);
+            let next_step = reach.waiting(&origin).map_or_else(
+                || "Committed to git on the hub. Background sync sends it to the owner's machines in the background; nothing else to do.".to_owned(),
+                |why| format!("Committed to git on the hub. {why}"),
+            );
             ToolOutcome::ok(json!({
                 "committed": true,
                 "repo": w.repo,

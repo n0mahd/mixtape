@@ -142,14 +142,10 @@ pub(crate) async fn mixtape_status(s: &AppState) -> ToolOutcome {
     let pending_review = review_summary(s, &snap);
 
     let origin = hub_url(s);
-    let syncing = s
-        .writer
-        .as_ref()
-        .is_some_and(|w| w.delegation.is_active(crate::clients::now()));
-    let next_step = if can_send && !origin.is_empty() && !syncing {
-        Some(format!(
-            "Unsent changes are waiting on the hub: background sync is paused. The owner resumes it at {origin}/settings#sync."
-        ))
+    let next_step = if can_send && !origin.is_empty() {
+        super::Reach::of(s)
+            .waiting(&origin)
+            .map(|why| format!("Unsent changes are waiting on the hub. {why}"))
     } else {
         None
     };
