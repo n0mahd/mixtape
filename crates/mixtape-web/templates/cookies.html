@@ -1,22 +1,22 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="sections cookies">
-  <section class="section" id="machines" aria-labelledby="cookie-machines">
-    <div class="section-head"><h2 id="cookie-machines">Machines<span class="info-wrap"><button type="button" class="info-btn" aria-label="About cookie roles" aria-expanded="false" aria-controls="info-cookie-roles">i</button><span class="info-pop" role="tooltip" id="info-cookie-roles">A source's browser is read; a sink's browser gets the cookies you keep. Nothing happens on a machine until it also agrees there (<span class="mono">mixtaped cookies enable</span>): its two marks show what it agreed to.</span></span></h2><span class="count">{{ v.machines.len() }}</span></div>
+<div class="sections browser-signins">
+  <section class="section" id="machines" aria-labelledby="signin-machines">
+    <div class="section-head"><h2 id="signin-machines">Machines<span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in roles" aria-expanded="false" aria-controls="info-signin-roles">i</button><span class="info-pop" role="tooltip" id="info-signin-roles">A source's browser is read; a sink's browser gets the cookies you keep. Nothing happens on a machine until it also agrees there (<span class="mono">mixtaped cookies enable</span>): its two marks show what it agreed to.</span></span></h2><span class="count">{{ v.machines.len() }}</span></div>
     {% if v.machines.is_empty() %}
     <p class="empty">No machines paired yet. <a href="/machines">Pair one</a> first.</p>
     {% else %}
     <ul class="rows">
       {% for m in v.machines %}
-      <li id="cookie-machine-{{ m.id }}">
-        {% if page.signed_in %}<form class="row static cookie-machine" method="post" action="/cookies/machines/{{ m.id }}/role" data-optimistic data-refresh="cookie-machine-{{ m.id }} cookie-domains">
+      <li id="signin-machine-{{ m.id }}">
+        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="signin-machine-{{ m.id }} signin-domains">
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
-        <input type="hidden" name="current" value="{{ m.role }}">{% else %}<div class="row static cookie-machine">{% endif %}
+        <input type="hidden" name="current" value="{{ m.role }}">{% else %}<div class="row static signin-machine">{% endif %}
         <span class="row-main"><span class="row-name plain">{{ m.name }}</span><span class="row-desc consent"><span class="consent-mark" title="{% if m.consent_source %}Agreed on this machine to be read{% else %}Hasn't agreed on this machine to be read{% endif %}">Source {% if m.consent_source %}✓{% else %}—{% endif %}</span> <span class="consent-mark" title="{% if m.consent_sink %}Agreed on this machine to receive cookies{% else %}Hasn't agreed on this machine to receive cookies{% endif %}">Sink {% if m.consent_sink %}✓{% else %}—{% endif %}</span>{% if !m.sink_line.is_empty() %} · <span data-sink-status>{{ m.sink_line }}</span>{% endif %}</span></span>
         {% if page.signed_in %}
-        <span class="segmented four" role="group" aria-label="Cookie role for {{ m.name }}">{% for (value, label, pressed) in m.roles() %}<button type="submit" name="role" value="{{ value }}" aria-pressed="{{ pressed }}">{{ label }}</button>{% endfor %}</span>
-        <label class="sr" for="cookie-browser-{{ m.id }}">Browser to read on {{ m.name }}</label>
-        <select id="cookie-browser-{{ m.id }}" class="select" name="browser" data-autosubmit>{% for b in m.browsers %}<option value="{{ b.value }}"{% if b.checked %} selected{% endif %}>{{ b.label }}</option>{% endfor %}</select>
+        <span class="segmented four" role="group" aria-label="Sync role for {{ m.name }}">{% for (value, label, pressed) in m.roles() %}<button type="submit" name="role" value="{{ value }}" aria-pressed="{{ pressed }}">{{ label }}</button>{% endfor %}</span>
+        <label class="sr" for="signin-browser-{{ m.id }}">Browser to read on {{ m.name }}</label>
+        <select id="signin-browser-{{ m.id }}" class="select" name="browser" data-autosubmit>{% for b in m.browsers %}<option value="{{ b.value }}"{% if b.checked %} selected{% endif %}>{{ b.label }}</option>{% endfor %}</select>
         <p class="marginalia warn-note" data-error hidden role="alert"></p>
         </form>{% else %}<span class="chip"><span class="chip-name">{{ m.role }}</span></span></div>{% endif %}
       </li>
@@ -25,37 +25,37 @@
     {% endif %}
   </section>
 
-  <section class="section" id="policy" aria-labelledby="cookie-policy">
-    <div class="section-head"><h2 id="cookie-policy">Policy</h2></div>
-    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/cookies/policy" data-optimistic data-refresh="policy cookie-domains">
-      <input type="hidden" name="csrf" value="{{ page.csrf }}">{% else %}<form class="setting-row" method="post" action="/cookies/policy" data-confirm="cookies_blocklist">
+  <section class="section" id="policy" aria-labelledby="signin-policy">
+    <div class="section-head"><h2 id="signin-policy">Policy</h2></div>
+    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/browser-signins/policy" data-optimistic data-refresh="policy signin-domains">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">{% else %}<form class="setting-row" method="post" action="/browser-signins/policy" data-confirm="cookies_blocklist">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="mode" value="blocklist">
       <input type="hidden" name="grant" value="">{% endif %}
-      <span class="row-main"><span class="row-name">Sites that sync<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Allowlist and Blocklist" aria-expanded="false" aria-controls="info-cookie-mode">i</button><span class="info-pop" role="tooltip" id="info-cookie-mode">Allowlist: only the sites you keep sync, so nothing does until you keep one. Blocklist: every site syncs except those you revoke.</span></span></span></span>
+      <span class="row-main"><span class="row-name">Sites that sync<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Allowlist and Blocklist" aria-expanded="false" aria-controls="info-signin-mode">i</button><span class="info-pop" role="tooltip" id="info-signin-mode">Allowlist: only the sites you keep sync, so nothing does until you keep one. Blocklist: every site syncs except those you revoke.</span></span></span></span>
       {% if page.signed_in && !v.blocklist %}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="button" aria-pressed="true">Allowlist</button><button type="submit" aria-pressed="false" title="Syncs every site: confirm with your passkey">Blocklist</button></span>{% else %}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="submit" name="mode" value="allowlist" aria-pressed="{{ !v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Allowlist</button><button type="submit" name="mode" value="blocklist" aria-pressed="{{ v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Blocklist</button></span>{% endif %}
       {% if page.signed_in %}<p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>{% else %}</div>{% endif %}
     {% if !v.hub_host.is_empty() %}
     <div class="setting-row">
-      <span class="row-main"><span class="row-name">Never synced<span class="info-wrap"><button type="button" class="info-btn" aria-label="About what never syncs" aria-expanded="false" aria-controls="info-cookie-locked">i</button><span class="info-pop" role="tooltip" id="info-cookie-locked">This hub's own address and its sign-in cookie never sync, in either mode, so no machine can carry your hub session.</span></span></span></span>
+      <span class="row-main"><span class="row-name">Never synced<span class="info-wrap"><button type="button" class="info-btn" aria-label="About what never syncs" aria-expanded="false" aria-controls="info-signin-locked">i</button><span class="info-pop" role="tooltip" id="info-signin-locked">This hub's own address and its sign-in cookie never sync, in either mode, so no machine can carry your hub session.</span></span></span></span>
       <span class="chip locked" title="Locked"><svg class="chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span class="chip-name">{{ v.hub_host }}</span></span>
     </div>
     {% endif %}
     {% if page.signed_in %}
-    <form class="setting-row" method="post" action="/cookies/revoke-all" data-confirm="cookies_revoke_all">
+    <form class="setting-row" method="post" action="/browser-signins/revoke-all" data-confirm="cookies_revoke_all">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="grant" value="">
-      <span class="row-main"><span class="row-name">Revoke all<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Revoke all" aria-expanded="false" aria-controls="info-cookie-revoke-all">i</button><span class="info-pop" role="tooltip" id="info-cookie-revoke-all">Empties the hub's cookie vault, turns every kept site into a revoked one, and tells your agent machines to remove every cookie they were given. Sessions stay valid at each site until you sign out there.</span></span></span></span>
+      <span class="row-main"><span class="row-name">Revoke all<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Revoke all" aria-expanded="false" aria-controls="info-signin-revoke-all">i</button><span class="info-pop" role="tooltip" id="info-signin-revoke-all">Empties the hub's cookie vault, turns every kept site into a revoked one, and tells your agent machines to remove every cookie they were given. Sessions stay valid at each site until you sign out there.</span></span></span></span>
       <button class="button-plain danger" type="submit">Revoke all…</button>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
     {% endif %}
   </section>
 
-  <form class="toolbar" method="get" action="/cookies" role="search" data-live="#cookie-domains">
-    <label class="sr" for="cookie-search">Filter domains and cookie names</label>
-    <input id="cookie-search" class="search" type="search" name="q" value="{{ v.q }}" placeholder="Filter domains or cookie names…" autocomplete="off" spellcheck="false">
+  <form class="toolbar" method="get" action="/cookies" role="search" data-live="#signin-domains">
+    <label class="sr" for="signin-search">Filter domains and cookie names</label>
+    <input id="signin-search" class="search" type="search" name="q" value="{{ v.q }}" placeholder="Filter domains or cookie names…" autocomplete="off" spellcheck="false">
     <fieldset class="tabs">
       <legend class="sr">Show</legend>
       {% for c in v.shows %}<label class="tab"><input type="radio" name="show" value="{{ c.value }}"{% if c.checked %} checked{% endif %}><span>{{ c.label }}</span></label>{% endfor %}

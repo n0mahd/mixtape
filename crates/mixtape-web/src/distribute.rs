@@ -1246,11 +1246,13 @@ pub(crate) async fn pair_code(
         return crate::machines_page(&s, &headers, crate::MachinesView::default()).await;
     }
     let code = issue_pairing_code(&w)?;
+    let pair_qr_svg = crate::qr::svg(&crate::qr::pair_uri(w.origin(), &code));
     crate::machines_page(
         &s,
         &headers,
         crate::MachinesView {
             pair_command: Some(install_command(w.origin(), &code)),
+            pair_qr_svg,
             ..Default::default()
         },
     )

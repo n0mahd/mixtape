@@ -35,5 +35,27 @@ struct ContentView: View {
                 Task { await state.refreshStatus() }
             }
         }
+        .onOpenURL { url in
+            Task {
+                await state.handleIncomingURL(url)
+            }
+        }
+        .alert(
+            "Replace hub pairing?",
+            isPresented: Binding(
+                get: { state.pendingRePair != nil },
+                set: { if !$0 { state.pendingRePair = nil } }
+            ),
+            presenting: state.pendingRePair
+        ) { _ in
+            Button("Pair with new hub", role: .destructive) {
+                Task { await state.confirmPendingRePair() }
+            }
+            Button("Cancel", role: .cancel) {
+                state.pendingRePair = nil
+            }
+        } message: { input in
+            Text("This iPhone is already paired. Switch to \(input.hubURL)?")
+        }
     }
 }

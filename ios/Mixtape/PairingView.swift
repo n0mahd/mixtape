@@ -14,6 +14,7 @@ struct PairingView: View {
     @State private var hubURL: String = ""
     @State private var pairingCode: String = ""
     @State private var deviceName: String = ""
+    @State private var showingScanner: Bool = false
 
     var body: some View {
         ZStack {
@@ -27,6 +28,30 @@ struct PairingView: View {
                         header
 
                         StudioSheet(title: "Pair this iPhone", pill: "Step 1 of 2") {
+                            Button {
+                                showingScanner = true
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "qrcode.viewfinder")
+                                    Text("Scan QR Code")
+                                }
+                            }
+                            .buttonStyle(PrimaryHardwareButtonStyle())
+                            .disabled(state.isBusy)
+
+                            HStack(spacing: 10) {
+                                Rectangle()
+                                    .fill(StudioColor.hair)
+                                    .frame(height: 1)
+                                Text("or enter manually")
+                                    .font(.caption)
+                                    .foregroundStyle(StudioColor.muted)
+                                Rectangle()
+                                    .fill(StudioColor.hair)
+                                    .frame(height: 1)
+                            }
+                            .padding(.vertical, 2)
+
                             Picker("Pairing mode", selection: $mode) {
                                 ForEach(EntryMode.allCases) { entry in
                                     Text(entry.rawValue).tag(entry)
@@ -152,11 +177,11 @@ struct PairingView: View {
                             )
                             stepRow(
                                 number: "2",
-                                text: "Open your hub on any device, go to Machines, and tap Pair a machine."
+                                text: "Open your hub on any device, go to Machines, and tap Add a machine."
                             )
                             stepRow(
                                 number: "3",
-                                text: "Copy the pairing command and paste it above."
+                                text: "Tap Scan QR Code above (or scan it with the iPhone Camera app)."
                             )
                         }
                     }
@@ -168,6 +193,13 @@ struct PairingView: View {
         .onAppear {
             if deviceName.isEmpty {
                 deviceName = state.defaultDeviceName
+            }
+        }
+        .sheet(isPresented: $showingScanner) {
+            QRScannerSheet { scanned in
+                Task {
+                    await state.pair(usingCommand: scanned, machineName: deviceName)
+                }
             }
         }
     }

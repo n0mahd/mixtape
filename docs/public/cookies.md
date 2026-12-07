@@ -69,7 +69,7 @@ Sinks are Chromium only, because injection uses the Chrome DevTools Protocol. De
 
 Sign in normally in real iOS Safari (with Face ID, passkeys, 1Password, or SMS codes), then send that site's cookies to your hub with one tap:
 
-1. Install the **Mixtape** iOS app (`ios/`), make sure Tailscale is on, and paste a pairing command from your hub's **Machines** page.
+1. Install the **Mixtape** iOS app (`ios/`), make sure Tailscale is on, open **Machines → Add a machine** on your hub, and scan the pairing QR code (with either the Mixtape app's **Scan QR Code** button or the iPhone Camera app — or paste the pairing command).
 2. On the hub's **Cookies** page (`/cookies`), set your iPhone's role to **Source** and **Keep** the sites you want to share (or add them with **Add website**).
 3. In iOS **Settings → Apps → Safari → Extensions → Mixtape**, turn on **Allow Extension**.
 4. Open a website in Safari, sign in, tap the extensions button in the address bar, choose **Mixtape**, and tap **Sync**.

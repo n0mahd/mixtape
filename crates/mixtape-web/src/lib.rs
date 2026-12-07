@@ -41,6 +41,7 @@ mod mcp_keys;
 mod memory_ops;
 mod proposal_review;
 mod proposals;
+mod qr;
 pub mod release;
 mod snapshot;
 // What an update changes, read from its pinned commits; shared with Local Mixtape.
@@ -521,17 +522,36 @@ impl AppState {
 }
 
 /// Cookie sync's pages and forms, the machines' routes and the CLI's (decision 0110).
+/// Form actions also live under `/browser-signins/*` and `/settings/browser-signins` so
+/// generic browser cookie-banner blockers don't hide Mixtape's own controls.
 fn cookie_routes() -> Router<AppState> {
     Router::new()
         .route("/cookies", get(cookies::pages::page))
         .route("/cookies/d/{domain}/drawer", get(cookies::pages::drawer))
+        .route(
+            "/browser-signins/d/{domain}/drawer",
+            get(cookies::pages::drawer),
+        )
         .route("/settings/cookies", post(cookies::pages::toggle))
+        .route("/settings/browser-signins", post(cookies::pages::toggle))
         .route("/cookies/keep", post(cookies::pages::keep))
+        .route("/browser-signins/keep", post(cookies::pages::keep))
         .route("/cookies/remove", post(cookies::pages::remove))
+        .route("/browser-signins/remove", post(cookies::pages::remove))
         .route("/cookies/revoke", post(cookies::pages::revoke))
+        .route("/browser-signins/revoke", post(cookies::pages::revoke))
         .route("/cookies/revoke-all", post(cookies::pages::revoke_all))
+        .route(
+            "/browser-signins/revoke-all",
+            post(cookies::pages::revoke_all),
+        )
         .route("/cookies/policy", post(cookies::pages::policy))
+        .route("/browser-signins/policy", post(cookies::pages::policy))
         .route("/cookies/machines/{id}/role", post(cookies::pages::role))
+        .route(
+            "/browser-signins/machines/{id}/role",
+            post(cookies::pages::role),
+        )
         .route("/api/cookies/policy", get(cookies::api::policy))
         .route(
             "/api/cookies/sync",
@@ -1095,6 +1115,7 @@ struct MachinesPage {
     page: Page,
     machines: Vec<views::Machine>,
     pair_command: Option<String>,
+    pair_qr_svg: Option<String>,
     /// The machine whose inline forget confirmation is open (empty when none).
     confirm_forget: String,
     /// The hub has mixtaped builds to hand out; without them there is no install command.
@@ -1114,6 +1135,7 @@ struct MachinesList {
 #[derive(Default)]
 pub(crate) struct MachinesView {
     pub pair_command: Option<String>,
+    pub pair_qr_svg: Option<String>,
     pub confirm_forget: Option<String>,
     /// A line for the top of the page, such as "Gateway token revoked."
     pub flash: &'static str,
@@ -1289,11 +1311,10 @@ async fn overview(
             action: "Send",
         });
     }
-    // Cookie sync's tile (no stripe: it isn't one of the five things Mixtape carries) and
-    // the domains sources saw that wait for a decision.
+    // Cookie sync's tile (5th stripe: cyan) and the domains sources saw that wait for a decision.
     if let Some(c) = cookies::pages::home(&s).await {
         v.tiles.push(views::Tile {
-            stripe: "",
+            stripe: views::stripe("/cookies"),
             label: "Cookies",
             count: c.cookies,
             detail: c.detail,
@@ -1636,6 +1657,7 @@ pub(crate) async fn machines_page(
             page,
             machines,
             pair_command: view.pair_command,
+            pair_qr_svg: view.pair_qr_svg,
             confirm_forget,
             builds: has_builds(s),
         }

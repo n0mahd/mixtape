@@ -2995,7 +2995,7 @@ mod tests {
             .unwrap();
         let (status, location, body) = post(on(&grant)).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
-        assert_eq!(location, "/settings#cookies");
+        assert_eq!(location, "/settings#browser-signins");
         assert!(is_on());
         let (_, _, page) = page_as(&hub, "/", &owner).await;
         assert!(

@@ -91,7 +91,8 @@ pub(crate) fn join_names(kinds: &[HarnessKind]) -> String {
 // ---------------------------------------------------------------- page chrome
 
 /// The brand stripe a section wears, one per thing Mixtape carries, in the logo's order
-/// (`documents/design.md`). Sections that carry nothing, like Machines, have none.
+/// (`documents/design.md`). Skills and Instructions share red; Memory, Hooks, MCP shift up;
+/// Cookies takes the 5th stripe (cyan). Sections like Machines and Artifacts have none.
 #[must_use]
 pub fn stripe(section: &str) -> &'static str {
     match section {
@@ -100,6 +101,7 @@ pub fn stripe(section: &str) -> &'static str {
         "/memory" => "memory",
         "/hooks" => "hooks",
         "/mcp" => "mcp",
+        "/cookies" => "cookies",
         _ => "",
     }
 }
@@ -371,8 +373,8 @@ impl AgentState {
 }
 
 impl Page {
-    /// Adds Cookies after the divider, before Machines, while cookie sync is on. It wears
-    /// no stripe: the five stripes are the five things Mixtape carries (`design.md`).
+    /// Adds Cookies to the primary striped section (right after MCP, before the divider and
+    /// Machines) while cookie sync is on, wearing the 5th stripe (cyan; `design.md`).
     pub fn with_cookies(&mut self, enabled: bool) {
         if !enabled || self.nav.iter().any(|n| n.href == "/cookies") {
             return;
@@ -382,19 +384,16 @@ impl Page {
             .iter()
             .position(|n| n.href == "/machines")
             .unwrap_or(self.nav.len());
-        for n in &mut self.nav {
-            n.sep = false;
-        }
         let active = self.section == "/cookies";
         self.nav.insert(
             at,
             NavItem {
-                stripe: "",
+                stripe: stripe("/cookies"),
                 icon: icons::section("Cookies"),
                 label: "Cookies",
                 href: "/cookies".to_owned(),
                 active,
-                sep: true,
+                sep: false,
             },
         );
         if active && self.title != "Cookies" {

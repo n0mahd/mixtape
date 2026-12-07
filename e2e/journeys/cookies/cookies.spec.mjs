@@ -192,7 +192,7 @@ function filesHolding(dir, needles, skip) {
 }
 
 /** The `/cookies` row of one domain. */
-const domainRow = (page, domain) => page.locator("#cookie-domains li[data-row]", { has: page.locator(".row-name", { hasText: new RegExp(`^${domain.replace(/\./g, "\\.")}$`) }) });
+const domainRow = (page, domain) => page.locator("#signin-domains li[data-row]", { has: page.locator(".row-name", { hasText: new RegExp(`^${domain.replace(/\./g, "\\.")}$`) }) });
 /** The Machines row of one paired machine. */
 const machineRow = (page, name) => page.locator("li[id^='cookie-machine-']", { has: page.locator(".row-name", { hasText: name }) });
 
@@ -243,7 +243,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(owner.locator(".tiles a.tile[href='/cookies']")).toHaveCount(0);
       await owner.goto("/cookies");
       await expect(owner.getByRole("heading", { name: "Cookies are off", level: 2 })).toBeVisible();
-      await expect(owner.locator("#cookie-domains")).toHaveCount(0);
+      await expect(owner.locator("#signin-domains")).toHaveCount(0);
       await expect(owner.getByRole("button", { name: "Turn on…" })).toBeVisible();
       await shot(owner, "cookies are off");
     });
@@ -335,7 +335,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await shot(owner, "home: new domains to review");
       await owner.locator("a[href='/cookies?show=new']").click();
       await owner.waitForURL(/\/cookies\?show=new/);
-      await expect(owner.locator("#cookie-domains li[data-row]")).toHaveCount(2);
+      await expect(owner.locator("#signin-domains li[data-row]")).toHaveCount(2);
     });
 
     await test.step("the hub's own host can't be kept", async () => {
@@ -411,7 +411,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
 
     await test.step("the live filter: q and show", async () => {
       await owner.goto("/cookies");
-      const rows = owner.locator("#cookie-domains li[data-row]");
+      const rows = owner.locator("#signin-domains li[data-row]");
       await expect(rows).toHaveCount(2);
       await owner.locator("#cookie-search").fill("example-canary");
       await expect(rows).toHaveCount(1);
@@ -425,7 +425,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(owner).toHaveURL(/show=kept/);
       await owner.locator("fieldset.tabs label.tab", { hasText: "Revoked" }).click();
       await expect(rows).toHaveCount(0);
-      await expect(owner.locator("#cookie-domains .empty")).toHaveText("No domains match.");
+      await expect(owner.locator("#signin-domains .empty")).toHaveText("No domains match.");
       await expect(owner).toHaveURL(/show=revoked/);
       await owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" }).click();
       await expect(rows).toHaveCount(1);
@@ -457,7 +457,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
             await page.goto("/cookies");
             await page.evaluate(() => document.fonts.ready);
             await openDomain(page, SITE);
-            await expect(page.locator("#cookie-domains table.cookie-table")).toBeVisible();
+            await expect(page.locator("#signin-domains table.signin-table")).toBeVisible();
             const file = path.join(SHOTS, `cookies-${label}-${scheme}.png`);
             await page.screenshot({ path: file, fullPage: true });
             await info.attach(`cookies ${label} ${scheme}`, { path: file, contentType: "image/png" });
@@ -496,7 +496,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       expect((await sinkCookies()).map((c) => c.name), "session_canary was deleted from the real browser").toEqual([]);
       await run(source, ["cookies", "sync"]);
       await owner.goto("/cookies?show=revoked");
-      await expect(owner.locator("#cookie-domains li[data-row]")).toHaveCount(1);
+      await expect(owner.locator("#signin-domains li[data-row]")).toHaveCount(1);
     });
 
     await test.step("Keep again, then Revoke all with a fresh tap (cookies_revoke_all)", async () => {
@@ -525,7 +525,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
 
     await test.step("add a website by URL directly on /cookies, then remove it cleanly", async () => {
       await owner.goto("/cookies");
-      const addForm = owner.locator("#cookie-domains form.cookie-add");
+      const addForm = owner.locator("#signin-domains form.signin-add");
       await addForm.locator("input[name='domain']").fill("https://Linear.App/team/inbox");
       await addForm.getByRole("button", { name: "Add website" }).click();
       await expect(domainRow(owner, "linear.app").locator(".chip.status")).toHaveText("Kept");
@@ -554,11 +554,11 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       owner.on("request", (r) => {
         if (r.url().includes("/auth/confirm/")) asked = true;
       });
-      await owner.goto("/settings#cookies");
-      const toggle = owner.locator("#cookies").getByRole("switch", { name: /Sync browser sign-ins/ });
+      await owner.goto("/settings#browser-signins");
+      const toggle = owner.locator("#browser-signins").getByRole("switch", { name: /Sync browser sign-ins/ });
       await expect(toggle).toHaveAttribute("aria-checked", "true");
       await toggle.click();
-      await expect(owner.locator("#cookies").getByRole("switch", { name: /Sync browser sign-ins/ })).toHaveAttribute("aria-checked", "false");
+      await expect(owner.locator("#browser-signins").getByRole("switch", { name: /Sync browser sign-ins/ })).toHaveAttribute("aria-checked", "false");
       expect(asked, "no passkey ceremony to turn off").toBe(false);
       await auth.refuse(false);
 

@@ -11,6 +11,7 @@ final class AppState: ObservableObject {
     @Published var errorMessage: String?
     @Published var selectedTab: AppTab = .safariSync
     @Published var requestedHubPath: String?
+    @Published var pendingRePair: PairingInput?
 
     enum AppTab: Hashable {
         case safariSync
@@ -49,6 +50,26 @@ final class AppState: ObservableObject {
         case .failure(let err):
             errorMessage = err.localizedDescription
         }
+    }
+
+    func handleIncomingURL(_ url: URL) async {
+        errorMessage = nil
+        switch PairingParser.parseURL(url) {
+        case .success(let input):
+            if pairedHub == nil {
+                await performPair(input: input, machineName: defaultDeviceName)
+            } else {
+                pendingRePair = input
+            }
+        case .failure(let err):
+            errorMessage = err.localizedDescription
+        }
+    }
+
+    func confirmPendingRePair() async {
+        guard let input = pendingRePair else { return }
+        pendingRePair = nil
+        await performPair(input: input, machineName: pairedHub?.machine ?? defaultDeviceName)
     }
 
     private func performPair(input: PairingInput, machineName: String) async {

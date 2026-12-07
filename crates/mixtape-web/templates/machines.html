@@ -16,6 +16,15 @@
       <pre class="ink-block wrap">{{ cmd }}</pre>
       <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ cmd }}">Copy</button>
     </div>
+    {% if let Some(qr) = pair_qr_svg %}
+    <div class="pair-qr-row">
+      <div class="pair-qr-frame">{{ qr|safe }}</div>
+      <div class="pair-qr-copy">
+        <p class="row-name">Or pair an iPhone</p>
+        <p class="editor-note">Scan with your iPhone's Camera or the Mixtape app's QR scanner. Tailscale must be on so the phone can reach this hub.</p>
+      </div>
+    </div>
+    {% endif %}
     <p class="editor-note">Single-use, valid for 15 minutes. Appears below once it finishes.</p>
   </section>
   {% else %}

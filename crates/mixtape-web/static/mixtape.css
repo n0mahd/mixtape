@@ -1279,8 +1279,8 @@ form.row.static { margin: 0; }
 .tile.unstriped { padding-top: 18px; }
 .segmented.two { grid-template-columns: repeat(2, auto); }
 .segmented.four { grid-template-columns: repeat(4, auto); }
-.cookie-machine { flex-wrap: wrap; gap: 8px 12px; }
-.cookie-machine .select { min-width: 0; max-width: 12em; }
+.signin-machine { flex-wrap: wrap; gap: 8px 12px; }
+.signin-machine .select { min-width: 0; max-width: 12em; }
 .consent { color: var(--muted); }
 .consent-mark { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
 .chip.locked { color: var(--muted); }
@@ -1290,14 +1290,28 @@ form.row.static { margin: 0; }
 .chip.status-kept .chip-name { color: var(--accent); }
 .chip.status-not, .chip.status-revoked { border-style: dashed; }
 .chip.status-not .chip-name, .chip.status-revoked .chip-name { color: var(--muted); }
-.cookie-table td { vertical-align: middle; }
-.cookie-table .chips { gap: 4px; }
-.cookie-table form { display: flex; justify-content: flex-end; }
-.cookie-actions { border-left-color: var(--hair); }
+.signin-table td { vertical-align: middle; }
+.signin-table .chips { gap: 4px; }
+.signin-table form { display: flex; justify-content: flex-end; }
+.signin-actions { border-left-color: var(--hair); }
+.pair-qr-row {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  margin: 12px 14px 10px; padding: 12px;
+  border: 1px solid var(--hair); border-radius: var(--rad-sm);
+  background: var(--surface-head);
+}
+.pair-qr-frame {
+  flex: none; width: 156px; height: 156px; padding: 4px;
+  background: #fff; border: 1px solid var(--hair); border-radius: var(--rad-xs);
+  box-shadow: var(--well-shadow);
+}
+.pair-qr { display: block; width: 100%; height: 100%; }
+.pair-qr-copy { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.pair-qr-copy .row-name, .pair-qr-copy .editor-note { margin: 0; white-space: normal; }
 @media (max-width: 720px) {
   .segmented.four { width: 100%; grid-template-columns: repeat(4, 1fr); }
   .segmented.four button { justify-content: center; padding: 0 6px; }
-  .cookie-machine .select { max-width: none; width: 100%; }
+  .signin-machine .select { max-width: none; width: 100%; }
 }
 
 /* ------------------------------------------------------------ MCP servers */

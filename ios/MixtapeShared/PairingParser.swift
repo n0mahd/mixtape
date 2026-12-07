@@ -36,11 +36,33 @@ public enum PairingParseError: LocalizedError, Equatable {
 }
 
 public enum PairingParser {
-    /// Parses a pasted `mixtaped pair <url> <code>` command (or `<url> <code>`).
+    /// Parses a `mixtape://pair?hub=<url>&code=<code>` deep-link URL (from a QR code).
+    public static func parseURL(_ url: URL) -> Result<PairingInput, PairingParseError> {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "mixtape"
+        else {
+            return .failure(.invalidHubURL)
+        }
+        let host = components.host?.lowercased() ?? ""
+        let path = components.path.lowercased()
+        guard host == "pair" || path == "/pair" || path == "pair" else {
+            return .failure(.invalidHubURL)
+        }
+        let items = components.queryItems ?? []
+        let hub = items.first(where: { $0.name == "hub" })?.value ?? ""
+        let code = items.first(where: { $0.name == "code" })?.value ?? ""
+        return parse(hubURL: hub, code: code)
+    }
+
+    /// Parses a pasted `mixtaped pair <url> <code>` command, `<url> <code>`, or `mixtape://pair?...` URI.
     public static func parseCommand(_ raw: String) -> Result<PairingInput, PairingParseError> {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
             return .failure(.emptyInput)
+        }
+
+        if cleaned.lowercased().hasPrefix("mixtape://"), let url = URL(string: cleaned) {
+            return parseURL(url)
         }
 
         let tokens = cleaned

@@ -647,7 +647,7 @@ pub(crate) async fn toggle(
 ) -> Result<Response, AppError> {
     let hub = Arc::clone(hub_of(&s)?);
     let next = if f.next.is_empty() {
-        "/settings#cookies".to_owned()
+        "/settings#browser-signins".to_owned()
     } else {
         next_of(&f.next)
     };

@@ -14,6 +14,7 @@
 		AA0100010001000100000005 /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000005 /* PairingView.swift */; };
 		AA0100010001000100000006 /* SafariSyncView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000006 /* SafariSyncView.swift */; };
 		AA0100010001000100000007 /* HubWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000007 /* HubWebView.swift */; };
+		AA0100010001000100000015 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000012 /* QRScannerView.swift */; };
 		AA0100010001000100000008 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000008 /* Assets.xcassets */; };
 		AA0100010001000100000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000009 /* PrivacyInfo.xcprivacy */; };
 		AA0100010001000100000010 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0200010001000100000001 /* KeychainStore.swift */; };
@@ -78,6 +79,7 @@
 		BB0100010001000100000005 /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
 		BB0100010001000100000006 /* SafariSyncView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariSyncView.swift; sourceTree = "<group>"; };
 		BB0100010001000100000007 /* HubWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubWebView.swift; sourceTree = "<group>"; };
+		BB0100010001000100000012 /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
 		BB0100010001000100000008 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BB0100010001000100000009 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BB0100010001000100000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -159,6 +161,7 @@
 				BB0100010001000100000005 /* PairingView.swift */,
 				BB0100010001000100000006 /* SafariSyncView.swift */,
 				BB0100010001000100000007 /* HubWebView.swift */,
+				BB0100010001000100000012 /* QRScannerView.swift */,
 				BB0100010001000100000008 /* Assets.xcassets */,
 				BB0100010001000100000009 /* PrivacyInfo.xcprivacy */,
 				BB0100010001000100000010 /* Info.plist */,
@@ -365,6 +368,7 @@
 				AA0100010001000100000005 /* PairingView.swift in Sources */,
 				AA0100010001000100000006 /* SafariSyncView.swift in Sources */,
 				AA0100010001000100000007 /* HubWebView.swift in Sources */,
+				AA0100010001000100000015 /* QRScannerView.swift in Sources */,
 				AA0100010001000100000010 /* KeychainStore.swift in Sources */,
 				AA0100010001000100000011 /* PairingParser.swift in Sources */,
 				AA0100010001000100000012 /* CookieFilter.swift in Sources */,

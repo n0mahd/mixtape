@@ -45,4 +45,25 @@ final class PairingParserTests: XCTestCase {
         let result = PairingParser.parse(hubURL: "https://hub.example.ts.net:7443", code: "AB!@#")
         XCTAssertEqual(result, .failure(.invalidCode))
     }
+
+    func testParsesMixtapeDeepLinkURL() {
+        let url = URL(string: "mixtape://pair?hub=https%3A%2F%2Fhub.example.ts.net%3A7443&code=ab12cd")!
+        XCTAssertEqual(
+            PairingParser.parseURL(url),
+            .success(PairingInput(hubURL: "https://hub.example.ts.net:7443", code: "AB12CD"))
+        )
+    }
+
+    func testParsesMixtapeDeepLinkViaParseCommand() {
+        let result = PairingParser.parseCommand("mixtape://pair?hub=https%3A%2F%2Fhub.example.ts.net%3A7443&code=xy99za")
+        XCTAssertEqual(
+            result,
+            .success(PairingInput(hubURL: "https://hub.example.ts.net:7443", code: "XY99ZA"))
+        )
+    }
+
+    func testRejectsNonPairMixtapeURL() {
+        let url = URL(string: "mixtape://settings?hub=https%3A%2F%2Fhub.example.ts.net%3A7443&code=AB12CD")!
+        XCTAssertEqual(PairingParser.parseURL(url), .failure(.invalidHubURL))
+    }
 }
