@@ -407,14 +407,22 @@ pub fn is_fault(text: &str) -> bool {
     let notes = text.contains("in Mixtape yet") && text.contains("bring");
     let hook_skipped = text.starts_with("hook ")
         && (text.contains(" skipped here") || text.contains(" skipped: "));
-    let skill_skipped = text.starts_with("skill ") && text.contains(" skipped: ");
+    let skill_skipped = (text.starts_with("skill ")
+        || text.starts_with("command ")
+        || text.starts_with("subagent "))
+        && (text.contains(" skipped: ")
+            || text.contains(" is in both the knowledge repo and the public skills repo"));
     let shadowed = text.contains(" has its own skill ")
         && text.ends_with("the global skill of that name isn't linked there");
     let unmanaged_link = text.contains(" links to ")
         && text.ends_with(", which Mixtape doesn't manage, so it was left alone");
     let own_folder = text.contains(" is your own folder or file, so Mixtape didn't link ");
     let unmanaged_file = text.ends_with(" isn't a file Mixtape made, so it was left alone");
-    let mcp_by_hand = (text.starts_with("MCP server ") && text.contains(" is set up by hand in "))
+    let mcp_notice = (text.starts_with("MCP server ")
+        && (text.contains(" is set up by hand in ")
+            || text.contains(" isn't set up on this machine")
+            || text.contains(" skipped: ")
+            || text.contains(" refused: ")))
         || text.contains(" is also set up by hand in ");
     !(notes
         || hook_skipped
@@ -423,7 +431,7 @@ pub fn is_fault(text: &str) -> bool {
         || unmanaged_link
         || own_folder
         || unmanaged_file
-        || mcp_by_hand)
+        || mcp_notice)
 }
 
 #[cfg(test)]

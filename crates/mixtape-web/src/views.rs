@@ -2076,14 +2076,22 @@ pub fn classify_client_message(text: &str) -> ClientMessage {
     let not_yet = text.contains("isn't in Mixtape yet") || text.contains("aren't in Mixtape yet");
     // Skill, instruction, subagent, hook and MCP config conflicts belong on Home or their
     // own section, never as red machine faults on the Machines tab.
-    let skill_skipped = text.starts_with("skill ") && text.contains(" skipped: ");
+    let skill_skipped = (text.starts_with("skill ")
+        || text.starts_with("command ")
+        || text.starts_with("subagent "))
+        && (text.contains(" skipped: ")
+            || text.contains(" is in both the knowledge repo and the public skills repo"));
     let shadowed = text.contains(" has its own skill ")
         && text.ends_with("the global skill of that name isn't linked there");
     let unmanaged_link = text.contains(" links to ")
         && text.ends_with(", which Mixtape doesn't manage, so it was left alone");
     let own_folder = text.contains(" is your own folder or file, so Mixtape didn't link ");
     let unmanaged_file = text.ends_with(" isn't a file Mixtape made, so it was left alone");
-    let mcp_by_hand = (text.starts_with("MCP server ") && text.contains(" is set up by hand in "))
+    let mcp_notice = (text.starts_with("MCP server ")
+        && (text.contains(" is set up by hand in ")
+            || text.contains(" isn't set up on this machine")
+            || text.contains(" skipped: ")
+            || text.contains(" refused: ")))
         || text.contains(" is also set up by hand in ");
     if hook_skipped
         || not_yet
@@ -2092,7 +2100,7 @@ pub fn classify_client_message(text: &str) -> ClientMessage {
         || unmanaged_link
         || own_folder
         || unmanaged_file
-        || mcp_by_hand
+        || mcp_notice
     {
         return ClientMessage::NotAFault;
     }
@@ -2891,6 +2899,9 @@ mod tests {
         "~/.claude/commands/review.md isn't a file Mixtape made, so it was left alone",
         "cua-driver is also set up by hand in Claude Code; remove it there to avoid duplicates",
         "MCP server cua-driver is set up by hand in ~/.gemini/config/mcp_config.json, so Mixtape left it alone; remove it there to let Mixtape manage it",
+        "MCP server browser isn't set up on this machine: a path it requires is missing",
+        "MCP server docs skipped: `url` is only for servers reached by URL",
+        "MCP server local refused: it runs files from a repo, which machines don't run MCP servers from yet; install them on the machine and point to them there",
     ];
 
     /// Machine-level sync, trust, or I/O faults to fix on that machine, in the words
@@ -3008,6 +3019,21 @@ mod tests {
                 "plan/mcp.rs",
                 plan_mcp,
                 "MCP server {name} is set up by hand in {shown}",
+            ),
+            (
+                "plan/mcp.rs",
+                plan_mcp,
+                "MCP server {} isn't set up on this machine: a path it requires is missing",
+            ),
+            (
+                "plan/mcp.rs",
+                plan_mcp,
+                "MCP server {} refused: it runs files from a repo",
+            ),
+            (
+                "desired.rs",
+                desired,
+                "MCP server {name} skipped: {message}",
             ),
             (
                 "plan/mcp.rs",
