@@ -2743,7 +2743,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.contains("/skills"));
         let signed_in = with_csrf(&hub, cookie.unwrap()).await;
-        assert!(!signed_in.csrf.is_empty());
+        assert_ne!(signed_in.csrf, "");
         assert_eq!(polled().await.0, StatusCode::GONE, "used up");
         let (status, ..) = call_json(
             &hub,
