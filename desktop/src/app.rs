@@ -178,10 +178,14 @@ async fn cli_status(shared: State<'_, Handles>) -> Result<RunOutput, String> {
     blocking(move || s.run_mixtaped(&["status"], STATUS_LIMIT)).await
 }
 
-/// Shows the hub in its own window of this app.
+/// Shows the hub in its own window of this app and hides "This machine" so returning
+/// works cleanly on Wayland/tiling window managers where cross-window focus is ignored.
 #[tauri::command]
 async fn open_hub(app: AppHandle) -> Result<(), String> {
     if show_hub(&app) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.hide();
+        }
         Ok(())
     } else {
         Err("This machine isn't paired with a hub yet.".to_owned())
@@ -298,7 +302,11 @@ fn show_hub(app: &AppHandle) -> bool {
 
 /// The hub once paired, else the window that pairs this machine.
 fn show_mixtape(app: &AppHandle) {
-    if !show_hub(app) {
+    if show_hub(app) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.hide();
+        }
+    } else {
         show_window(app);
     }
 }
@@ -308,6 +316,9 @@ pub(crate) fn show_window(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    }
+    if let Some(h) = app.get_webview_window(hub_window::LABEL) {
+        let _ = h.hide();
     }
 }
 

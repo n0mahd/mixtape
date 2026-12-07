@@ -101,6 +101,7 @@
       : "This machine");
 
     var onboarding = !s.paired || onboardingForced;
+    show($("back-hub"), !onboarding && !!s.hub_url);
     show($("onboarding"), onboarding);
     show($("dashboard"), !onboarding);
     show($("no-mixtaped"), !s.mixtaped_found);
@@ -438,6 +439,9 @@
       invoke("open_hub_first_run").catch(function (e) { toast(errorText(e)); });
     });
     $("sync-go").addEventListener("click", syncNow);
+    $("back-hub").addEventListener("click", function () {
+      invoke("open_hub").catch(function (e) { toast(errorText(e)); });
+    });
     $("act-hub").addEventListener("click", function () {
       invoke("open_hub").catch(function (e) { toast(errorText(e)); });
     });
