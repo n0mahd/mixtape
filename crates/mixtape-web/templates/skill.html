@@ -10,6 +10,8 @@
     <dl class="facts">
       <dt>Lives in</dt><dd>{{ v.lives_in }}</dd>
       <dt>File</dt><dd class="mono">{{ crate::views::breakable(v.path)|safe }}</dd>
+      {% if !v.requires.is_empty() %}<dt>Needs</dt><dd class="mono">{{ v.requires|join(", ") }}</dd>{% endif %}
+      {% if !v.skipped_machines.is_empty() %}<dt>Skipped on</dt><dd class="muted">{{ v.skipped_machines|join(", ") }} (not installed)</dd>{% endif %}
       {% if let Some(d) = v.declared_name %}<dt>Named</dt><dd class="warn">“{{ d }}” in the skill's header</dd>{% endif %}
     </dl>
     <h2 class="aside-head">Who gets it</h2>

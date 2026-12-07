@@ -23,7 +23,7 @@ Cookie values never go in git, a signed update, a hub page, the CLI's output or 
 2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Source**, **Sink** or **Both**. For a source, pick which browser to read.
 3. On each machine, give that machine's own consent (below).
 
-A machine does nothing until **both keys** agree: the role you gave it on the hub, and its own consent in `client.toml`. Either one alone does nothing. The **Machines** list shows a mark for each consent a machine has given.
+A machine does nothing until **both keys** agree: the role you gave it on the hub, and its own consent in `client.toml`. Either one alone does nothing. The **Machines** list on `/cookies` shows each consent mark and prints an inline next-step hint whenever a configured machine is still waiting for consent, missing a keyring tool/unlock, or needs a Chromium browser opened on its DevTools port.
 
 ### On a source machine
 
@@ -45,15 +45,18 @@ mixtaped cookies enable --sink                  # uses DevTools port 9223
 mixtaped cookies enable --sink --cdp-port 9300  # or pick another port
 ```
 
-Then start the agent machine's Chromium browser with the DevTools port on, for example:
+Then open a dedicated Chromium browser with its local DevTools port on:
 
 ```sh
-chromium --remote-debugging-port=9223
+mixtaped cookies launch                         # opens Chrome/Chromium/Brave/Edge on port 9223 with its own profile
+mixtaped cookies launch --browser chromium --port 9300
 ```
+
+`mixtaped cookies launch` (or **Open synced browser** in the Mixtape desktop app) starts an installed Chromium browser bound to `127.0.0.1` with a dedicated `--user-data-dir` under Mixtape's state folder (required by Chrome/Chromium 136+, which ignores `--remote-debugging-port` on the default profile) and injects kept cookies immediately.
 
 Before sending any cookie, `mixtaped` checks that the browser listening on `127.0.0.1:<port>` runs as your own OS user. It never connects to any other address.
 
-The consent lives in `[cookies]` in `~/.config/mixtape/client.toml` (`source`, `sink`, `cdp-port`, `browsers`). You can also toggle Source/Sink consent and trigger an immediate cookie sync directly from the **Browser sign-ins** card in the Mixtape desktop companion app. Withdraw consent with `mixtaped cookies disable` (both), `--source` or `--sink` (or flip the switch off in the desktop app). Disabling a sink first removes every cookie Mixtape put into its browser, while the browser is open.
+The consent lives in `[cookies]` in `~/.config/mixtape/client.toml` (`source`, `sink`, `cdp-port`, `browsers`). You can also toggle Source/Sink consent, open a synced browser, and trigger an immediate cookie sync directly from the **Browser sign-ins** card in the Mixtape desktop companion app. Withdraw consent with `mixtaped cookies disable` (both), `--source` or `--sink` (or flip the switch off in the desktop app). Disabling a sink first removes every cookie Mixtape put into its browser, while the browser is open.
 
 ## Supported browsers
 

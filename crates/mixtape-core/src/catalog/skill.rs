@@ -57,6 +57,8 @@ pub struct Skill {
     pub files: Vec<String>,
     /// Those of `files` with an execute bit set (a skill's helper scripts).
     pub executables: Vec<String>,
+    /// Commands or paths that must exist on a machine for this skill to install there.
+    pub requires: Vec<String>,
     /// Why machines won't install it, in mixtaped's words, when the folder breaks the rule
     /// for what Mixtape installs (a link leading out of the skill's own folder).
     pub skipped: Option<String>,
@@ -72,4 +74,34 @@ pub struct SkillFrontmatter {
     pub name: Option<String>,
     #[serde(default)]
     pub description: String,
+    /// Optional commands or paths required on a machine (`requires: [ardia]` or `requires: ardia`).
+    #[serde(default, deserialize_with = "deserialize_requires")]
+    pub requires: Vec<String>,
+}
+
+/// Accepts either a single string or a list of strings in YAML frontmatter, trimming and
+/// deduplicating while preserving order.
+fn deserialize_requires<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let raw = match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(s)) => vec![s],
+        Some(OneOrMany::Many(v)) => v,
+    };
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
 }

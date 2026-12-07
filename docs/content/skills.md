@@ -45,6 +45,22 @@ description: Structured code review checklist focusing on correctness, invariant
 
 You can edit `SKILL.md` as well as any supporting UTF-8 text file (up to 256 KiB) directly inside the hub UI, via the CLI (`mixtaped skills edit`), or through the built-in `mixtape` MCP server (`upsert_skill`).
 
+### Requiring local CLIs or paths (`requires`)
+
+When a skill depends on a local CLI tool or path that isn't installed on every machine (for example, `ardia` or `cua-driver`), list it in `SKILL.md` frontmatter:
+
+```yaml
+---
+name: ardia
+description: Drive the user's Ardia browser with `ardia browse`.
+requires: [ardia]
+---
+```
+
+- Bare names (like `ardia`) are checked as executables on `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`.
+- Entries containing `/` (like `~/.local/bin/cua-driver`) are checked as paths (expanding leading `~/` or `$HOME/`).
+- On machines where a requirement is missing, `mixtaped` skips linking the skill cleanly and reports it as a non-fault note shown on the **Skills** page (never turning **Machines** red).
+
 > [!NOTE]
 > A skill folder that bundles its own plugin manifest, MCP config, or hooks file is flagged and skipped by `mixtaped` rather than installed blindly. Links inside a skill folder are followed only to plain files inside the same repository (never hidden paths like `.env` or `.git`).
 

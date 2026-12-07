@@ -218,6 +218,7 @@ pub(crate) async fn list_skills(s: &AppState, args: Value) -> ToolOutcome {
                 "path": sk.path,
                 "files": sk.files,
                 "executables": sk.executables,
+                "requires": sk.requires,
                 "placement": {
                     "agents_off": p.off.iter().map(|k| k.id()).collect::<Vec<_>>(),
                     "only_projects": p.only_projects.as_ref().map(|set| {

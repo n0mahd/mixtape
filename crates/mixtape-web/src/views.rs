@@ -706,6 +706,10 @@ pub struct SkillRow {
     pub conflict: bool,
     /// Why it needs attention, in plain words; empty when it doesn't.
     pub reasons: Vec<String>,
+    /// Commands or paths required on a machine (`requires` in frontmatter).
+    pub requires: Vec<String>,
+    /// Paired machines that skipped this skill because a required CLI/path wasn't installed.
+    pub skipped_machines: Vec<String>,
     /// What the content scanner found; empty when nothing.
     pub risk: Risk,
 }
@@ -879,6 +883,8 @@ fn global_row(snap: &Snapshot, skill: &Skill, present: &[HarnessKind]) -> SkillR
         path: skill.path.clone(),
         files: skill.files.len(),
         also_global: false,
+        requires: skill.requires.clone(),
+        skipped_machines: Vec::new(),
     }
 }
 
@@ -947,6 +953,8 @@ fn project_section(snap: &Snapshot, view: &ProjectView, present: &[HarnessKind])
                     .skills
                     .iter()
                     .any(|g| g.home.scope() == Scope::Global && g.name == s.name),
+                requires: s.requires.clone(),
+                skipped_machines: Vec::new(),
             }
         })
         .collect();
@@ -1094,9 +1102,62 @@ pub struct SkillDetail {
     pub lives_in: String,
     pub path: String,
     pub files: Vec<String>,
+    pub requires: Vec<String>,
+    pub skipped_machines: Vec<String>,
     pub agents: Vec<AgentState>,
     pub body_html: String,
     pub risk: Risk,
+}
+
+/// Paired machines whose latest report skipped `skill_name` because a `requires` CLI/path
+/// wasn't installed there.
+#[must_use]
+pub fn skipped_machines_for_skill(
+    clients: &[crate::clients::Client],
+    skill_name: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in clients {
+        let Some(rep) = &c.report else { continue };
+        let skipped = rep.problem_items.iter().any(|p| {
+            matches!(&p.kind, mixtape_core::distribution::ProblemKind::SkillSkipped { name } if name == skill_name)
+                && p.text.contains("skipped here: requires ")
+        });
+        if skipped
+            && !out
+                .iter()
+                .any(|m: &String| m.eq_ignore_ascii_case(&c.machine))
+        {
+            out.push(c.machine.clone());
+        }
+    }
+    out
+}
+
+/// Populates per-machine `skipped_machines` on each row of a [`SkillsList`] from the
+/// hub's paired clients. When the hub machine itself skipped a skill due to a missing
+/// `requires` CLI, clears any `"Not in ..."` missing-agent flag so it isn't shown red.
+pub fn annotate_skill_skips(list: &mut SkillsList, clients: &[crate::clients::Client], hub: &str) {
+    let apply = |row: &mut SkillRow| {
+        if row.requires.is_empty() {
+            return;
+        }
+        let skipped = skipped_machines_for_skill(clients, &row.name);
+        if skipped.iter().any(|m| m.eq_ignore_ascii_case(hub)) && row.flag.starts_with("Not in ") {
+            row.flag.clear();
+        }
+        row.skipped_machines = skipped;
+    };
+    for sec in &mut list.sections {
+        for r in &mut sec.rows {
+            apply(r);
+        }
+        for g in &mut sec.groups {
+            for r in &mut g.rows {
+                apply(r);
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -1126,6 +1187,8 @@ pub fn skill_detail(snap: &Snapshot, home: &str, name: &str) -> Option<SkillDeta
         },
         path: skill.path.clone(),
         files: skill.files.clone(),
+        requires: skill.requires.clone(),
+        skipped_machines: Vec::new(),
         agents,
         body_html: markdown::render(&skill.body, &memory_names(&snap.catalog)),
         risk: Risk::of(&skill.flags),

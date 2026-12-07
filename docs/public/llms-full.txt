@@ -549,6 +549,22 @@ description: Structured code review checklist focusing on correctness, invariant
 
 You can edit `SKILL.md` as well as any supporting UTF-8 text file (up to 256 KiB) directly inside the hub UI, via the CLI (`mixtaped skills edit`), or through the built-in `mixtape` MCP server (`upsert_skill`).
 
+### Requiring local CLIs or paths (`requires`)
+
+When a skill depends on a local CLI tool or path that isn't installed on every machine (for example, `ardia` or `cua-driver`), list it in `SKILL.md` frontmatter:
+
+```yaml
+---
+name: ardia
+description: Drive the user's Ardia browser with `ardia browse`.
+requires: [ardia]
+---
+```
+
+- Bare names (like `ardia`) are checked as executables on `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`.
+- Entries containing `/` (like `~/.local/bin/cua-driver`) are checked as paths (expanding leading `~/` or `$HOME/`).
+- On machines where a requirement is missing, `mixtaped` skips linking the skill cleanly and reports it as a non-fault note shown on the **Skills** page (never turning **Machines** red).
+
 > [!NOTE]
 > A skill folder that bundles its own plugin manifest, MCP config, or hooks file is flagged and skipped by `mixtaped` rather than installed blindly. Links inside a skill folder are followed only to plain files inside the same repository (never hidden paths like `.env` or `.git`).
 
@@ -1003,7 +1019,7 @@ Cookie values never go in git, a signed update, a hub page, the CLI's output or 
 2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Source**, **Sink** or **Both**. For a source, pick which browser to read.
 3. On each machine, give that machine's own consent (below).
 
-A machine does nothing until **both keys** agree: the role you gave it on the hub, and its own consent in `client.toml`. Either one alone does nothing. The **Machines** list shows a mark for each consent a machine has given.
+A machine does nothing until **both keys** agree: the role you gave it on the hub, and its own consent in `client.toml`. Either one alone does nothing. The **Machines** list on `/cookies` shows each consent mark and prints an inline next-step hint whenever a configured machine is still waiting for consent, missing a keyring tool/unlock, or needs a Chromium browser opened on its DevTools port.
 
 ### On a source machine
 
@@ -1025,15 +1041,18 @@ mixtaped cookies enable --sink                  # uses DevTools port 9223
 mixtaped cookies enable --sink --cdp-port 9300  # or pick another port
 ```
 
-Then start the agent machine's Chromium browser with the DevTools port on, for example:
+Then open a dedicated Chromium browser with its local DevTools port on:
 
 ```sh
-chromium --remote-debugging-port=9223
+mixtaped cookies launch                         # opens Chrome/Chromium/Brave/Edge on port 9223 with its own profile
+mixtaped cookies launch --browser chromium --port 9300
 ```
+
+`mixtaped cookies launch` (or **Open synced browser** in the Mixtape desktop app) starts an installed Chromium browser bound to `127.0.0.1` with a dedicated `--user-data-dir` under Mixtape's state folder (required by Chrome/Chromium 136+, which ignores `--remote-debugging-port` on the default profile) and injects kept cookies immediately.
 
 Before sending any cookie, `mixtaped` checks that the browser listening on `127.0.0.1:<port>` runs as your own OS user. It never connects to any other address.
 
-The consent lives in `[cookies]` in `~/.config/mixtape/client.toml` (`source`, `sink`, `cdp-port`, `browsers`). You can also toggle Source/Sink consent and trigger an immediate cookie sync directly from the **Browser sign-ins** card in the Mixtape desktop companion app. Withdraw consent with `mixtaped cookies disable` (both), `--source` or `--sink` (or flip the switch off in the desktop app). Disabling a sink first removes every cookie Mixtape put into its browser, while the browser is open.
+The consent lives in `[cookies]` in `~/.config/mixtape/client.toml` (`source`, `sink`, `cdp-port`, `browsers`). You can also toggle Source/Sink consent, open a synced browser, and trigger an immediate cookie sync directly from the **Browser sign-ins** card in the Mixtape desktop companion app. Withdraw consent with `mixtaped cookies disable` (both), `--source` or `--sink` (or flip the switch off in the desktop app). Disabling a sink first removes every cookie Mixtape put into its browser, while the browser is open.
 
 ## Supported browsers
 
@@ -1864,6 +1883,7 @@ mixtaped cookies disable [--source | --sink]    # withdraw consent; --sink first
 mixtaped cookies status [--json]                # consent, hub role, injected count
 mixtaped cookies doctor                         # browsers, decryption, DevTools port (counts only)
 mixtaped cookies sync                           # run one sync now
+mixtaped cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection
 ```
 
 These manage the hub's side and use your CLI token. They show metadata only, never values, and can only take away:
@@ -2250,9 +2270,9 @@ Start with `mixtaped cookies doctor` on the machine. It prints counts only, neve
 
 Both keys must agree. The doctor's first lines show this machine's consent (`source on/off, sink on/off`) and the role the hub gave it. If the consent is off, run `mixtaped cookies enable --source` or `--sink`. If the role is off, set it on the hub's **Cookies** page. In **Allowlist** mode, nothing syncs until you **Keep** at least one site.
 
-### "CDP on 127.0.0.1:9223: … A sink needs its Chromium browser started with --remote-debugging-port=9223"
+### "CDP on 127.0.0.1:9223: … Run `mixtaped cookies launch` …"
 
-No browser answers on the sink's DevTools port. Start the agent machine's Chromium with `--remote-debugging-port=9223` (or the port you set with `mixtaped cookies enable --sink --cdp-port N`). Firefox-family browsers can't be sinks.
+No browser answers on the sink's DevTools port. Run `mixtaped cookies launch` (or click **Open synced browser** in Mixtape desktop) to open a dedicated Chromium profile listening on `127.0.0.1:9223` — note that Chrome/Chromium 136+ ignores `--remote-debugging-port` on the default profile directory unless a separate `--user-data-dir` is passed. Firefox-family browsers can't be sinks.
 
 ### "refusing CDP port …: owned by another user"
 
@@ -2260,7 +2280,7 @@ The browser listening on that port runs as a different OS user, so `mixtaped` wo
 
 ### "… can't be decrypted here"
 
-A Chromium browser's cookies are encrypted with a key from the OS keyring. On macOS, choose **Allow** when the Keychain asks for the browser's Safe Storage after `mixtaped` starts (not **Always Allow**, which lets any program read that key without asking). On Linux, the key comes from the Secret Service through `secret-tool` when it is installed; check that your keyring is unlocked.
+A Chromium browser's cookies are encrypted with a key from the OS keyring. On macOS, choose **Allow** when the Keychain asks for the browser's Safe Storage after `mixtaped` starts (not **Always Allow**, which lets any program read that key without asking). On Linux, `mixtaped` reads the Secret Service through `secret-tool` (`libsecret`) and falls back to KDE KWallet (`kwallet-query`); check that one of those tools is installed and your login keyring is unlocked.
 
 ### Revoked, but still signed in
 

@@ -164,7 +164,8 @@ mixtaped cookies enable --sink [--cdp-port N]                       # this machi
 mixtaped cookies disable [--source | --sink]    # withdraw consent; --sink first removes what was injected
 mixtaped cookies status [--json]                # consent, hub role, injected count
 mixtaped cookies doctor                         # browsers, decryption, DevTools port (counts only)
-mixtaped cookies sync                           # run one sync now</code></pre></div>
+mixtaped cookies sync                           # run one sync now
+mixtaped cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection</code></pre></div>
 <p>These manage the hub's side and use your CLI token. They show metadata only, never values, and can only take away:</p>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped cookies list [--domain D] [--json]     # what the hub keeps
 mixtaped cookies revoke &lt;domain&gt; [--name N --path P]

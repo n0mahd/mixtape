@@ -140,11 +140,10 @@ impl Desired {
         )
     }
 
-    /// Keeps only the hooks that can run on this machine (`machine`, the name it was
-    /// paired under). A hook limited to other machines goes silently. One whose wrapper
-    /// runs a file that is missing or can't run here goes with a line saying so (returned);
-    /// so does a hook meant for every machine whose line names a path missing here, or
-    /// names paths Mixtape can't read for sure.
+    /// Keeps only the hooks and skills that can run on this machine (`machine`, the name
+    /// it was paired under). A hook limited to other machines goes silently. A hook whose
+    /// wrapper runs a missing file, or a skill whose `requires` CLI/path is missing here,
+    /// goes with a non-fault line saying so (returned).
     pub fn keep_what_runs_here(&mut self, home: &Path, machine: &str) -> Vec<ReportedProblem> {
         let mut skipped = Vec::new();
         self.hooks.retain(|h| {
@@ -167,6 +166,22 @@ impl Desired {
                 }
             }
         });
+        let path_env = std::env::var_os("PATH");
+        self.skills.retain(|name, dir| {
+            let missing = missing_skill_requires(home, dir, path_env.as_deref());
+            if missing.is_empty() {
+                true
+            } else {
+                skipped.push(ReportedProblem {
+                    kind: ProblemKind::SkillSkipped { name: name.clone() },
+                    text: format!(
+                        "skill {name} skipped here: requires {} (not installed)",
+                        missing.join(", ")
+                    ),
+                });
+                false
+            }
+        });
         skipped
     }
 
@@ -179,6 +194,58 @@ impl Desired {
             .map(|h| h.hook.clone())
             .collect()
     }
+}
+
+const MAX_SKILL_MD: u64 = 256 * 1024;
+
+/// Any `requires` entries in `skill_dir/SKILL.md` that aren't present on this machine.
+fn missing_skill_requires(
+    home: &Path,
+    skill_dir: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Vec<String> {
+    let md = skill_dir.join("SKILL.md");
+    let Ok(meta) = fs::metadata(&md) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_SKILL_MD {
+        return Vec::new();
+    }
+    let Ok(text) = fs::read_to_string(&md) else {
+        return Vec::new();
+    };
+    let Ok(fm) = mixtape_fs::parse_skill_frontmatter(&text) else {
+        return Vec::new();
+    };
+    fm.requires
+        .into_iter()
+        .filter(|req| !has_requirement(req, home, path_env))
+        .collect()
+}
+
+/// Whether one skill requirement is satisfied on this machine.
+///
+/// Entries containing `/` are checked as paths (expanding leading `~/` or `$HOME/`); bare
+/// names (such as `ardia`) are looked up as executables on `PATH` plus common user/Homebrew
+/// bin folders that systemd timers and launchd agents omit from `PATH`.
+fn has_requirement(req: &str, home: &Path, path_env: Option<&std::ffi::OsStr>) -> bool {
+    if req.contains('/') {
+        let home_str = home.to_string_lossy();
+        let expanded = mixtape_core::catalog::mcp::expand_home(req, &home_str);
+        return crate::fsx::missing_here(Path::new(&expanded), crate::fsx::Need::Exists).is_none();
+    }
+    let mut dirs: Vec<PathBuf> = path_env.map_or_default(|p| std::env::split_paths(p).collect());
+    for extra in [
+        home.join(".local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ] {
+        if !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    dirs.into_iter()
+        .any(|dir| crate::fsx::missing_here(&dir.join(req), crate::fsx::Need::Runnable).is_none())
 }
 
 /// Folders under `dir` (in the repo or checkout at `repo`) that hold a `SKILL.md`, by
@@ -863,6 +930,58 @@ mod tests {
             committed
                 .check("hooks/guard/run.sh", &bytes, 1 << 20)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn skill_requires_keeps_present_cli_and_skips_missing_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let present = bin.join("ardia-test-cli");
+        fs::write(&present, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&present, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let present_dir = tmp.path().join("skills/ardia");
+        fs::create_dir_all(&present_dir).unwrap();
+        fs::write(
+            present_dir.join("SKILL.md"),
+            "---\nname: ardia\ndescription: Browser\nrequires:\n  - ardia-test-cli\n---\nBody\n",
+        )
+        .unwrap();
+
+        let missing_dir = tmp.path().join("skills/missing-tool");
+        fs::create_dir_all(&missing_dir).unwrap();
+        fs::write(
+            missing_dir.join("SKILL.md"),
+            "---\nname: missing-tool\ndescription: Missing\nrequires: nonexistent-cli-xyz-999\n---\nBody\n",
+        )
+        .unwrap();
+
+        let mut d = Desired::default();
+        d.skills.insert("ardia".into(), present_dir);
+        d.skills.insert("missing-tool".into(), missing_dir);
+
+        let skipped = d.keep_what_runs_here(&home, "laptop");
+        assert!(d.skills.contains_key("ardia"));
+        assert!(!d.skills.contains_key("missing-tool"));
+        assert_eq!(skipped.len(), 1);
+        assert!(!skipped[0].kind.is_fault());
+        assert_eq!(
+            skipped[0].kind,
+            ProblemKind::SkillSkipped {
+                name: "missing-tool".into()
+            }
+        );
+        assert!(
+            skipped[0]
+                .text
+                .contains("requires nonexistent-cli-xyz-999 (not installed)"),
+            "{}",
+            skipped[0].text
         );
     }
 }

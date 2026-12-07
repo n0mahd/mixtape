@@ -129,6 +129,7 @@ mixtaped cookies disable [--source | --sink]    # withdraw consent; --sink first
 mixtaped cookies status [--json]                # consent, hub role, injected count
 mixtaped cookies doctor                         # browsers, decryption, DevTools port (counts only)
 mixtaped cookies sync                           # run one sync now
+mixtaped cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection
 ```
 
 These manage the hub's side and use your CLI token. They show metadata only, never values, and can only take away:

@@ -1359,13 +1359,18 @@ async fn skills(
 ) -> PageResult {
     let snap = s.snapshot().await?;
     let scope = views::resolve_scope(&snap, &q.scope);
-    let v = views::skills_library(
+    let mut v = views::skills_library(
         &snap,
         &scope,
         &q.q,
         q.attention.is_some(),
         q.select.is_some(),
     );
+    let clients = s
+        .writer
+        .as_ref()
+        .map_or_else(Vec::new, |w| w.clients.list());
+    views::annotate_skill_skips(&mut v, &clients, &s.hub);
     let mut page = s.page(&headers, "/skills", "Skills", &snap, &scope, true);
     page.totals = format!("{} skills", v.total);
     q.apply(&mut page, &s);
@@ -1423,6 +1428,11 @@ async fn skill_drawer(
     let key = format!("{home}/{name}");
     // The list narrowed to this name, so only its rows are built.
     let mut v = views::skills_library(&snap, &scope, &name, q.attention.is_some(), false);
+    let clients = s
+        .writer
+        .as_ref()
+        .map_or_else(Vec::new, |w| w.clients.list());
+    views::annotate_skill_skips(&mut v, &clients, &s.hub);
     let r = v
         .sections
         .iter_mut()
@@ -1456,7 +1466,14 @@ async fn skill_detail(
     Query(q): Query<ListQuery>,
 ) -> PageResult {
     let snap = s.snapshot().await?;
-    let v = views::skill_detail(&snap, &home, &name).ok_or(AppError::NotFound)?;
+    let mut v = views::skill_detail(&snap, &home, &name).ok_or(AppError::NotFound)?;
+    if !v.requires.is_empty() {
+        let clients = s
+            .writer
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.clients.list());
+        v.skipped_machines = views::skipped_machines_for_skill(&clients, &name);
+    }
     let skill = snap
         .catalog
         .skills

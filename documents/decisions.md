@@ -3721,3 +3721,25 @@ machine fault at all: a global skill whose only project has its own skill of tha
   `mcp.toml` to `gateway_mode = "unified"` lets `mixtaped` automatically replace old
   per-server gateway entries with the single lazy `/gateway/all` gateway across every
   supported harness.
+
+## 0121 · 2026-12-07 · Optional `requires` field on skills for machine-local CLIs
+
+- **Context.** Adding a dedicated "CLIs" section to Mixtape would duplicate OS package
+  managers and grow without bound, since agents can run any CLI on `PATH`. Skills already
+  capture the agent-facing instructions for CLIs like `ardia` or `cua-driver`, and local
+  MCP servers already use `requires` to skip cleanly on machines missing a binary.
+- **Decision.**
+  - Support optional `requires` (string or string list) in `SKILL.md` YAML frontmatter
+    (`mixtape-core::catalog::skill::SkillFrontmatter` and `Skill.requires`, read in
+    `mixtape-fs::catalog`).
+  - In `mixtape-client` (`Desired::keep_what_runs_here`), verify each entry on the target
+    machine: paths containing `/` expand `~/` or `$HOME/` and check existence; bare CLI
+    names look for a runnable binary across `PATH` plus `~/.local/bin`,
+    `/opt/homebrew/bin`, and `/usr/local/bin`. If any requirement is missing, skip linking
+    the skill on that machine and report a non-fault `ProblemKind::SkillSkipped` line.
+  - Surface `Needs` and muted per-machine `Skipped on` status on the **Skills** list and
+    detail pages (`mixtape-web`) and expose `requires` in `list_skills` (`core_mcp`),
+    keeping **Machines** free of non-fault notices (decisions 0089, 0117).
+- **Consequences.** Skills that wrap machine-specific CLIs never clutter harnesses on
+  machines lacking that binary, and Mixtape stays focused on agent config rather than
+  managing OS packages.

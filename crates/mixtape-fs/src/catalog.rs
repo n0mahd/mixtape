@@ -563,6 +563,7 @@ impl Reader<'_> {
                 path: self.sources.display(&skill_md),
                 files,
                 executables,
+                requires: fm.requires,
                 skipped,
                 body: Untrusted::new(Markdown(body)),
                 flags: Vec::new(),
