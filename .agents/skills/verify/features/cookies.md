@@ -8,19 +8,22 @@ or in a log line.
 
 ## Routes
 - `GET /cookies`
-- `GET /cookies/d/{domain}/drawer`
-- `POST /settings/cookies`
-- `POST /cookies/keep`
-- `POST /cookies/remove`
-- `POST /cookies/revoke`
-- `POST /cookies/revoke-all`
-- `POST /cookies/policy`
-- `POST /cookies/machines/{id}/role`
+- `GET /cookies/d/{domain}/drawer` (alias: `GET /browser-signins/d/{domain}/drawer`)
+- `POST /settings/cookies` (alias: `POST /settings/browser-signins`)
+- `POST /cookies/keep` (alias: `POST /browser-signins/keep`)
+- `POST /cookies/remove` (alias: `POST /browser-signins/remove`)
+- `POST /cookies/revoke` (alias: `POST /browser-signins/revoke`)
+- `POST /cookies/revoke-all` (alias: `POST /browser-signins/revoke-all`)
+- `POST /cookies/policy` (alias: `POST /browser-signins/policy`)
+- `POST /cookies/machines/{id}/role` (alias: `POST /browser-signins/machines/{id}/role`)
 - `GET /api/cookies/policy`
 - `POST /api/cookies/sync`
 - `GET /api/admin/cookies`
 - `POST /api/admin/cookies/revoke`
 - `POST /api/admin/cookies/off`
+
+The `/browser-signins/*` and `/settings/browser-signins` aliases are what the rendered HTML
+forms and drawers target so browser cookie-banner blockers don't hide Mixtape's own controls.
 
 ## Sub-features
 - **Off by default**: Settings → Cookies switch. On needs a fresh passkey tap
