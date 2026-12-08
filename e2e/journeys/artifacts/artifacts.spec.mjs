@@ -253,11 +253,14 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       await run(m, ["pair", world.url, code, "--machine", m.name]);
     }
 
-    await test.step("off by default: no nav item, no Home tile, every route 404", async () => {
+    await test.step("off by default: no nav item, no Home tile, friendly off-state on /artifacts, subroutes/API 404", async () => {
       await owner.goto("/");
       expect(await navHrefs(owner)).not.toContain("/artifacts");
       await expect(owner.locator(".tiles a.tile[href='/artifacts']")).toHaveCount(0);
-      for (const p of ["/artifacts", "/artifacts/domains", `/a/${SLUG}/`, "/api/artifacts/index"]) {
+      await owner.goto("/artifacts");
+      await expect(owner.getByRole("heading", { name: "Artifacts are off", level: 2 })).toBeVisible();
+      await expect(owner.getByRole("link", { name: "Open Settings" })).toHaveAttribute("href", "/settings#artifacts");
+      for (const p of ["/artifacts/domains", `/a/${SLUG}/`, "/api/artifacts/index"]) {
         expect((await owner.request.get(p)).status(), `${p} while off`).toBe(404);
       }
       expect((await publicGet(pubPort, "/")).status, "the public listener while off").toBe(404);
@@ -288,7 +291,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       await expect(tile.locator(".stripe-bar")).toHaveCount(0);
       await expect(tile.locator(".label")).toHaveText("Artifacts");
       await expect(tile.locator(".count")).toHaveText("0");
-      await expect(tile.locator(".detail")).toHaveText("0 public");
+      await expect(tile.locator(".detail")).toHaveText("None yet");
       await shot(owner, "home with the artifacts tile");
       // The switch travels to the machines in the signed update.
       await sendNow(owner);

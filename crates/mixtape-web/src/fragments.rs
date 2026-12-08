@@ -80,14 +80,16 @@ pub(crate) async fn render(s: &AppState, headers: &HeaderMap) -> Option<BTreeMap
         .route("/skills", get(crate::skills))
         .route("/skills/updates", get(crate::updates::list))
         .route("/skills/{home}/{name}", get(crate::skill_detail))
+        .route("/cookies", get(crate::cookies::pages::page))
+        .route("/browser-signins", get(crate::cookies::pages::page))
         .with_state(s.clone());
     let mut req = Request::builder()
         .method(Method::GET)
         .uri(&page)
         .body(Body::empty())
         .ok()?;
-    // The same reader: the session cookie and the login header, nothing else.
-    for name in [header::COOKIE, header::HOST] {
+    // The same reader: the session cookie, host, user agent and login header, nothing else.
+    for name in [header::COOKIE, header::HOST, header::USER_AGENT] {
         if let Some(v) = headers.get(&name) {
             req.headers_mut().insert(name, v.clone());
         }

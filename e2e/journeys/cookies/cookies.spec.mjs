@@ -724,11 +724,13 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await addForm.locator("input[name='domain']").fill("https://www.Linear.App/team/inbox");
       await addForm.getByRole("button", { name: "Add website" }).click();
       await expect(domainRow(owner, "linear.app").locator(".chip.status")).toHaveText("Kept");
+      await expect(owner.locator("#page-totals")).toHaveText("1 domain · 0 cookies");
       await expect(domainRow(owner, "linear.app")).toContainText("Waiting for source browser to sync");
       await expect(addForm.locator("input[name='domain']")).toHaveValue("");
       const row = await openDomain(owner, "linear.app");
       await row.getByRole("button", { name: "Remove linear.app" }).click();
       await expect(domainRow(owner, "linear.app")).toHaveCount(0);
+      await expect(owner.locator("#page-totals")).toHaveText("0 domains · 0 cookies");
     });
 
     await test.step("turning off needs no tap, empties the vault and the sink's browser", async () => {

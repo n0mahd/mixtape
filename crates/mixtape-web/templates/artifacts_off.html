@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section" aria-labelledby="artifacts-off">
+  <div class="section-head"><h2 id="artifacts-off">Artifacts are off<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Artifacts" aria-expanded="false" aria-controls="info-artifacts-off">i</button><span class="info-pop" role="tooltip" id="info-artifacts-off">Publish HTML and Markdown pages from the hub, keep their versions, and share them. Off hides every artifact page and stops serving them; nothing is deleted.</span></span></h2></div>
+  {% if page.signed_in %}
+  <div class="setting-row">
+    <span class="row-main"><span class="row-name plain">Nothing is served until you turn it on</span><span class="row-desc">Turn on Artifacts in Settings to publish, preview, and share pages. Turning it off never deletes anything.</span></span>
+    <a class="button-ink" href="/settings#artifacts">Open Settings</a>
+  </div>
+  {% else %}
+  <p class="empty"><a href="/signin?next=/artifacts">Sign in</a> to turn Artifacts on in <a href="/settings#artifacts">Settings</a>.</p>
+  {% endif %}
+</section>
+{% endblock %}

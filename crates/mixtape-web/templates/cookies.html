@@ -9,14 +9,19 @@
     <ul class="rows">
       {% for m in v.machines %}
       <li id="signin-machine-{{ m.id }}">
-        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="signin-machine-{{ m.id }} signin-tabs signin-domains">
+        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="page-totals signin-machine-{{ m.id }} signin-tabs signin-domains">
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
         <input type="hidden" name="current" value="{{ m.role }}">{% else %}<div class="row static signin-machine">{% endif %}
         <span class="row-main"><span class="row-name plain">{{ m.name }}</span>{% if m.is_source() || m.is_sink() %}<span class="row-desc consent">{% if m.is_source() %}<span class="consent-mark" title="{% if m.consent_source %}Agreed on this machine to be read{% else %}Hasn't agreed on this machine to be read{% endif %}">Source {% if m.consent_source %}✓{% else %}—{% endif %}</span>{% endif %}{% if m.is_sink() %}{% if m.is_source() %} {% endif %}<span class="consent-mark" title="Hub-controlled sink: receives kept cookies when a synced Chromium browser is open">Sink active</span>{% if !m.sink_line.is_empty() %} · <span data-sink-status>{{ m.sink_line }}</span>{% endif %}{% endif %}</span>{% endif %}</span>
         {% if page.signed_in %}
         <span class="segmented four" role="group" aria-label="Sync role for {{ m.name }}">{% for (value, label, pressed) in m.roles() %}<button type="submit" name="role" value="{{ value }}" aria-pressed="{{ pressed }}">{{ label }}</button>{% endfor %}</span>
+        {% if m.is_source() && m.browsers.len() > 1 %}
         <label class="sr" for="signin-browser-{{ m.id }}">Browser to read on {{ m.name }}</label>
         <select id="signin-browser-{{ m.id }}" class="select" name="browser" data-autosubmit>{% for b in m.browsers %}<option value="{{ b.value }}"{% if b.checked %} selected{% endif %}>{{ b.label }}</option>{% endfor %}</select>
+        {% else %}
+        <input type="hidden" name="browser" value="{{ m.selected_browser() }}">
+        {% if m.is_source() %}<span class="row-meta">Any browser</span>{% endif %}
+        {% endif %}
         {% if let Some(h) = m.hint %}<p class="signin-hint{% if h.warn %} warn{% endif %}"><span>{{ h.text }}</span> <code class="mono">{{ h.command }}</code>{% if !h.suffix.is_empty() %} <span>{{ h.suffix }}</span>{% endif %} <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ h.command }}">Copy</button>{% if h.enable_here %} <a class="button-plain button-sm desktop-only" href="/_desktop/this-machine#browser-signins">Enable on this machine</a>{% endif %}</p>{% endif %}
         <p class="marginalia warn-note" data-error hidden role="alert"></p>
         </form>{% else %}<span class="chip"><span class="chip-name">{{ m.role }}</span></span>{% if let Some(h) = m.hint %}<p class="signin-hint{% if h.warn %} warn{% endif %}"><span>{{ h.text }}</span> <code class="mono">{{ h.command }}</code>{% if !h.suffix.is_empty() %} <span>{{ h.suffix }}</span>{% endif %} <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ h.command }}">Copy</button>{% if h.enable_here %} <a class="button-plain button-sm desktop-only" href="/_desktop/this-machine#browser-signins">Enable on this machine</a>{% endif %}</p>{% endif %}</div>{% endif %}
@@ -28,7 +33,7 @@
 
   <section class="section" id="policy" aria-labelledby="signin-policy">
     <div class="section-head"><h2 id="signin-policy">Policy</h2></div>
-    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/browser-signins/policy" data-optimistic data-refresh="policy signin-tabs signin-domains">
+    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/browser-signins/policy" data-optimistic data-refresh="page-totals policy signin-tabs signin-domains">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">{% else %}<form class="setting-row" method="post" action="/browser-signins/policy" data-confirm="cookies_blocklist">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="mode" value="blocklist">

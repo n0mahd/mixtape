@@ -260,12 +260,14 @@ test("a refused change goes back and says why", async ({ owner, world }) => {
 test("Settings switches save as they change, with no reload", async ({ owner }) => {
   await owner.goto("/settings");
   await owner.evaluate(() => { window.__noReload = true; });
-  const push = owner.getByRole("checkbox", { name: /Push project repos/ });
+  const push = owner.getByRole("switch", { name: /Push project repos/ });
   const pushed = await push.isChecked();
-  await owner.locator("label.switch", { hasText: "Push project repos" }).click();
+  await owner.locator("label.toggle", { hasText: "Push project repos" }).click();
   await expect(push).toBeChecked({ checked: !pushed });
+  await expect(owner.locator("label.toggle", { hasText: "Push project repos" })).toContainText(!pushed ? "On" : "Off");
   await settled(owner);
   await expect(savedStatus(owner)).toContainText("Saved");
+  await expect(savedStatus(owner).getByRole("button", { name: "Dismiss" })).toBeVisible();
 
   const auto = owner.getByRole("switch", { name: "Auto-update tracked skills" });
   const was = await checked(auto);
@@ -282,7 +284,7 @@ test("Settings switches save as they change, with no reload", async ({ owner }) 
   await expect(push).toBeChecked({ checked: !pushed });
   await expect(owner.getByRole("switch", { name: "Auto-update tracked skills" })).toHaveAttribute("aria-checked", was === "true" ? "false" : "true");
   // Put pushing back for the rest of the day.
-  await owner.locator("label.switch", { hasText: "Push project repos" }).click();
+  await owner.locator("label.toggle", { hasText: "Push project repos" }).click();
   await settled(owner);
   await owner.reload();
   await expect(push).toBeChecked({ checked: pushed });

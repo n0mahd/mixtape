@@ -292,12 +292,14 @@ fn activate(hub: &Hub, name: &str, target: DomainTarget) -> String {
 #[tokio::test]
 async fn off_everything_answers_404_and_nothing_is_lost() {
     let hub = hub();
-    for path in [
-        "/artifacts",
-        "/artifacts/domains",
-        "/a/site/",
-        "/artifacts/site",
-    ] {
+    let off = send(&hub.app, get(&hub, "/artifacts")).await;
+    assert_eq!(off.status, StatusCode::OK);
+    assert!(
+        off.text().contains("Artifacts are off") && off.text().contains("/settings#artifacts"),
+        "{}",
+        off.text()
+    );
+    for path in ["/artifacts/domains", "/a/site/", "/artifacts/site"] {
         assert_eq!(
             send(&hub.app, get(&hub, path)).await.status,
             StatusCode::NOT_FOUND,
@@ -334,7 +336,7 @@ async fn off_everything_answers_404_and_nothing_is_lost() {
     activate(&hub, "docs.test", DomainTarget::AllPublic);
     let home = send(&hub.app, get(&hub, "/")).await.text();
     assert!(home.contains("href=\"/artifacts\""), "nav item while on");
-    assert!(home.contains("1 public"), "Home tile: {home}");
+    assert!(home.contains("All public"), "Home tile: {home}");
     assert_eq!(
         send(&hub.public, public_get("docs.test", "/site/"))
             .await
@@ -348,9 +350,12 @@ async fn off_everything_answers_404_and_nothing_is_lost() {
     )
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
-    assert_eq!(
-        send(&hub.app, get(&hub, "/artifacts")).await.status,
-        StatusCode::NOT_FOUND
+    let off_again = send(&hub.app, get(&hub, "/artifacts")).await;
+    assert_eq!(off_again.status, StatusCode::OK);
+    let off_html = off_again.text();
+    assert!(
+        off_html.contains("Artifacts are off") && !off_html.contains("/artifacts/site"),
+        "{off_html}"
     );
     assert_eq!(
         send(&hub.app, get(&hub, "/a/site/")).await.status,

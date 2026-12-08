@@ -95,6 +95,14 @@ impl MachineRow {
         matches!(self.role, "sink" | "both")
     }
 
+    /// The currently selected browser slug, or `""` for Any browser.
+    pub(crate) fn selected_browser(&self) -> &str {
+        self.browsers
+            .iter()
+            .find(|b| b.checked)
+            .map_or("", |b| b.value.as_str())
+    }
+
     /// The segmented control's keys: value, label, pressed.
     pub(crate) fn roles(&self) -> Vec<(&'static str, &'static str, bool)> {
         [
@@ -845,9 +853,11 @@ fn next_of(next: &str) -> String {
     }
 }
 
-fn done(headers: &HeaderMap, next: &str) -> Response {
+async fn done(s: &AppState, headers: &HeaderMap, next: &str) -> Response {
     if wants_json(headers) {
-        return axum::Json(Done::saved(next.to_owned())).into_response();
+        let mut out = Done::saved(next.to_owned());
+        out.fragments = crate::fragments::render(s, headers).await;
+        return axum::Json(out).into_response();
     }
     Redirect::to(next).into_response()
 }
@@ -961,7 +971,7 @@ pub(crate) async fn toggle(
     }
     let mut settings = w.settings();
     if settings.cookies == turn_on {
-        return Ok(done(&headers, &next));
+        return Ok(done(&s, &headers, &next).await);
     }
     settings.cookies = turn_on;
     if turn_on {
@@ -982,7 +992,7 @@ pub(crate) async fn toggle(
         }
         tracing::warn!("cookie sync turned off; the vault was emptied");
     }
-    Ok(done(&headers, &next))
+    Ok(done(&s, &headers, &next).await)
 }
 
 fn cookie_of(f: &DomainForm) -> Option<(String, String)> {
@@ -1010,7 +1020,7 @@ pub(crate) async fn keep(
         .run(move |idx, cx| store::keep(idx, cx, &domain, cookie))
         .await
     {
-        Ok(()) => Ok(done(&headers, &next_of(&f.next))),
+        Ok(()) => Ok(done(&s, &headers, &next_of(&f.next)).await),
         Err(e) => Ok(failed(&headers, &e)),
     }
 }
@@ -1027,7 +1037,7 @@ pub(crate) async fn remove(
         .run(move |idx, cx| store::remove(idx, cx, &domain))
         .await
     {
-        Ok(()) => Ok(done(&headers, &next_of(&f.next))),
+        Ok(()) => Ok(done(&s, &headers, &next_of(&f.next)).await),
         Err(e) => Ok(failed(&headers, &e)),
     }
 }
@@ -1045,7 +1055,7 @@ pub(crate) async fn revoke(
         .run(move |idx, cx| store::revoke(idx, cx, &domain, cookie))
         .await
     {
-        Ok(()) => Ok(done(&headers, &next_of(&f.next))),
+        Ok(()) => Ok(done(&s, &headers, &next_of(&f.next)).await),
         Err(e) => Ok(failed(&headers, &e)),
     }
 }
@@ -1074,7 +1084,7 @@ pub(crate) async fn revoke_all(
     match hub.run(store::revoke_all).await {
         Ok(n) => {
             tracing::warn!("every synced cookie revoked ({n} domains)");
-            Ok(done(&headers, "/cookies"))
+            Ok(done(&s, &headers, "/cookies").await)
         }
         Err(e) => Ok(failed(&headers, &e)),
     }
@@ -1118,7 +1128,7 @@ pub(crate) async fn policy(
         tracing::warn!("cookie policy widened to a blocklist");
     }
     match hub.run(move |idx, cx| store::set_mode(idx, cx, mode)).await {
-        Ok(()) => Ok(done(&headers, "/cookies#policy")),
+        Ok(()) => Ok(done(&s, &headers, "/cookies#policy").await),
         Err(e) => Ok(failed(&headers, &e)),
     }
 }
@@ -1167,7 +1177,7 @@ pub(crate) async fn role(
         .run(move |idx, cx| store::set_role(idx, cx, &id, role, browser))
         .await
     {
-        Ok(()) => Ok(done(&headers, "/cookies#machines")),
+        Ok(()) => Ok(done(&s, &headers, "/cookies#machines").await),
         Err(e) => Ok(failed(&headers, &e)),
     }
 }

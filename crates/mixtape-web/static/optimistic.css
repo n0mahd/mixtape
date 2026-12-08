@@ -14,7 +14,16 @@
 .opt-status[data-state="error"] { border-color: var(--problem); color: var(--problem); }
 .opt-status[data-state="error"] .opt-dot { background: var(--problem); }
 .opt-status .opt-text { overflow-wrap: anywhere; }
-.opt-status button { min-height: 26px; padding: 0 10px; }
+.opt-status button[hidden] { display: none; }
+.opt-status .opt-action { min-height: 26px; padding: 0 10px; }
+.opt-status .opt-dismiss {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; min-height: 22px; padding: 0; margin: -2px -4px -2px 0;
+  border: 0; border-radius: 999px; background: transparent; color: var(--muted);
+  font-size: 16px; line-height: 1; cursor: pointer;
+  transition: color 0.12s, background-color 0.12s;
+}
+.opt-status .opt-dismiss:hover { color: var(--ink); background: var(--well); }
 .opt-pending { opacity: 0.85; }
 @keyframes opt-pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) {

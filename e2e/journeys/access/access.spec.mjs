@@ -203,12 +203,12 @@ test("the settings switches save and change what Save does", async ({ owner }) =
   await owner.goto("/settings");
   // Send on save is gone (decision 0108): every save syncs in the background.
   await expect(owner.getByRole("checkbox", { name: /Send on save/ })).toHaveCount(0);
-  const push = owner.getByRole("checkbox", { name: /Push project repos/ });
+  const push = owner.getByRole("switch", { name: /Push project repos/ });
   await expect(push).not.toBeChecked();
 
   await expect(owner.locator("#updates").getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
   const saveOn = owner.waitForResponse((r) => new URL(r.url()).pathname === "/settings" && r.request().method() === "POST" && r.ok());
-  await owner.locator("label.switch", { hasText: "Push project repos" }).click();
+  await owner.locator("label.toggle", { hasText: "Push project repos" }).click();
   await expect(push).toBeChecked();
   await saveOn;
   await owner.reload();
@@ -224,7 +224,7 @@ test("the settings switches save and change what Save does", async ({ owner }) =
 
   await owner.goto("/settings");
   const saveOff = owner.waitForResponse((r) => new URL(r.url()).pathname === "/settings" && r.request().method() === "POST" && r.ok());
-  await owner.locator("label.switch", { hasText: "Push project repos" }).click();
+  await owner.locator("label.toggle", { hasText: "Push project repos" }).click();
   await saveOff;
   await expect(push).not.toBeChecked();
 });

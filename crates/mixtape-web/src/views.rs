@@ -413,7 +413,10 @@ impl Page {
     /// wears it as its left edge.
     #[must_use]
     pub fn page_stripe(&self) -> &'static str {
-        self.nav.iter().find(|n| n.active).map_or("", |n| n.stripe)
+        self.nav
+            .iter()
+            .find(|n| n.active)
+            .map_or_else(|| stripe(self.section), |n| n.stripe)
     }
 
     /// The stripe before the title: only on a section's own page, not its sub-pages.
@@ -422,10 +425,13 @@ impl Page {
         if self.back_href.is_some() {
             return "";
         }
-        self.nav
-            .iter()
-            .find(|n| n.active && n.label == self.title)
-            .map_or("", |n| n.stripe)
+        if let Some(n) = self.nav.iter().find(|n| n.active && n.label == self.title) {
+            return n.stripe;
+        }
+        if self.section == "/cookies" && self.title == "Cookies" {
+            return stripe("/cookies");
+        }
+        ""
     }
 }
 

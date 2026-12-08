@@ -1109,4 +1109,44 @@ async fn ux_slice_3_settings_noscript_and_muted_machine_context() {
         ),
         "Push project repos Save button is noscript-only"
     );
+    assert!(
+        settings.body.contains(r#"class="toggle"><input type="checkbox" name="push_after_save" value="1" role="switch""#)
+            && settings.body.contains(r#"<span class="toggle-label">Push project repos</span>"#),
+        "Push project repos uses the same .toggle switch frame as sibling settings"
+    );
+
+    let subagents = get(&hub, "/subagents").await;
+    assert_eq!(subagents.status, StatusCode::OK);
+    assert!(
+        subagents.body.contains("~/.claude/agents") && subagents.body.contains("~/.codex/agents"),
+        "Subagents subtitle mentions both Claude Code and Codex paths"
+    );
+
+    write(&hub.home.join("state/dist/mxtp-linux-x86_64"), "build");
+    let machines = get(&hub, "/machines").await;
+    assert_eq!(machines.status, StatusCode::OK);
+    assert!(
+        machines.body.contains(
+            "<section class=\"section\">\n    <form method=\"post\" action=\"/machines/pair\""
+        ),
+        "Add a machine form sits inside a .section sheet: {}",
+        machines.body
+    );
+
+    let activity_empty = get(&hub, "/mcp/activity").await;
+    assert_eq!(activity_empty.status, StatusCode::OK);
+    assert!(
+        activity_empty
+            .body
+            .contains("No gateway calls recorded yet."),
+        "unfiltered empty activity page uses 'No gateway calls recorded yet.'"
+    );
+    let activity_filtered = get(&hub, "/mcp/activity?q=missing").await;
+    assert_eq!(activity_filtered.status, StatusCode::OK);
+    assert!(
+        activity_filtered
+            .body
+            .contains("No matching gateway calls."),
+        "filtered empty activity page uses 'No matching gateway calls.'"
+    );
 }

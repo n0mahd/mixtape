@@ -39,11 +39,10 @@ const ZIP_BODY: usize = 101 << 20;
 /// Versions the Versions tab lists, newest first.
 const VERSIONS_SHOWN: u32 = 50;
 
-/// The Artifacts routes. All but the Settings switch answer 404 while Artifacts is off,
-/// before any extractor reads a body or a session.
+/// The Artifacts routes. All but the list off-state page and the Settings switch answer
+/// 404 while Artifacts is off, before any extractor reads a body or a session.
 pub(crate) fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
-        .route("/artifacts", get(list))
         .route("/artifacts/domains", get(domains_page).post(domain_add))
         .route("/artifacts/domains/check", post(domain_check))
         .route("/artifacts/domains/attach", post(domain_attach))
@@ -75,6 +74,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/a/{site}/", get(preview))
         .route("/a/{site}/{*path}", get(preview))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), only_on))
+        .route("/artifacts", get(list))
         .route("/settings/artifacts", post(settings_save))
 }
 
@@ -283,6 +283,12 @@ struct FilterLink {
 }
 
 #[derive(Template)]
+#[template(path = "artifacts_off.html")]
+struct OffPage {
+    page: Page,
+}
+
+#[derive(Template)]
 #[template(path = "artifacts.html")]
 struct ListPage {
     page: Page,
@@ -309,7 +315,10 @@ async fn list(
     headers: HeaderMap,
     Query(q): Query<ListQuery>,
 ) -> Result<Response, AppError> {
-    let st = store(&s)?;
+    let Some(st) = active(&s) else {
+        let page = frame(&s, &headers, "Artifacts").await?;
+        return Ok(Html(OffPage { page }.render()?).into_response());
+    };
     let st2 = Arc::clone(&st);
     let (all, counts) = blocking(move || {
         let all = st2.list(true)?;
