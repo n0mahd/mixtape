@@ -340,10 +340,10 @@ pub(crate) async fn builds_waiting(s: &AppState) -> Option<String> {
     match targets.as_slice() {
         [] => None,
         [one] => Some(format!(
-            "A new mixtaped build for {one} is ready. It goes out with your next passkey-signed update."
+            "A new mxtp build for {one} is ready. It goes out with your next passkey-signed update."
         )),
         many => Some(format!(
-            "New mixtaped builds for {} are ready. They go out with your next passkey-signed update.",
+            "New mxtp builds for {} are ready. They go out with your next passkey-signed update.",
             many.join(", ")
         )),
     }
@@ -1865,7 +1865,7 @@ pub(crate) mod tests {
         let (_, html) = call(&app, page()).await;
         assert!(
             html.contains(
-                r#"<span class="row-desc muted client-version">mixtaped (older build)</span>"#
+                r#"<span class="row-desc muted client-version">mxtp (older build)</span>"#
             ),
             "a build that never named itself is an older one: {html}"
         );
@@ -1876,7 +1876,7 @@ pub(crate) mod tests {
             StatusCode::NO_CONTENT
         );
         let (_, html) = call(&app, page()).await;
-        assert!(html.contains(">mixtaped 0.0.9 (older)</span>"), "{html}");
+        assert!(html.contains(">mxtp 0.0.9 (older)</span>"), "{html}");
 
         // A current one says its protocol in its report too, and stops counting as older.
         let report = r#"{"release":null,"at":2,"harnesses":[],"problems":[],"protocol_version":2,"client_version":"0.1.0"}"#;
@@ -1886,7 +1886,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(call(&app, post).await.0, StatusCode::NO_CONTENT);
         let (_, html) = call(&app, page()).await;
-        assert!(html.contains(">mixtaped 0.1.0</span>"), "{html}");
+        assert!(html.contains(">mxtp 0.1.0</span>"), "{html}");
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state.join("clients.json")).unwrap()).unwrap();
         assert_eq!(saved[0]["client_version"], "0.1.0");
@@ -2402,10 +2402,10 @@ pub(crate) mod tests {
         let (status, page) = call(&hub.app, hub.get("/machines")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            page.contains("No mixtaped builds to hand out yet"),
+            page.contains("No mxtp builds to hand out yet"),
             "{page}"
         );
-        assert!(page.contains("Give the hub mixtaped builds to hand out"));
+        assert!(page.contains("Give the hub mxtp builds to hand out"));
         for absent in [
             "action=\"/machines/pair\"",
             "action=\"/machines/pair/ssh\"",
@@ -2420,7 +2420,7 @@ pub(crate) mod tests {
         let (status, page) = call(&hub.app, post_form(&hub, "/machines/pair", body)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!page.contains("/install | sh"), "no code issued");
-        assert!(page.contains("No mixtaped builds to hand out yet"));
+        assert!(page.contains("No mxtp builds to hand out yet"));
 
         let req = admin_req(Request::post("/api/admin/pair-code"), &cli_token)
             .body(Body::empty())
@@ -2485,7 +2485,7 @@ pub(crate) mod tests {
             "{page}"
         );
         assert!(
-            page.contains(r#"data-copy="mixtaped machines add you@machine""#),
+            page.contains(r#"data-copy="mxtp machines add you@machine""#),
             "{page}"
         );
         for absent in [
@@ -2783,7 +2783,7 @@ pub(crate) mod tests {
         let dist = hub.home.join("state/dist");
         std::fs::write(dist.join("mxtp-linux-x86_64"), b"build two").unwrap();
         std::fs::write(dist.join("mxtp-macos-aarch64"), b"mac").unwrap();
-        let note = "New mixtaped builds for linux-x86_64, macos-aarch64 are ready. They go out with your next passkey-signed update.";
+        let note = "New mxtp builds for linux-x86_64, macos-aarch64 are ready. They go out with your next passkey-signed update.";
         assert_eq!(
             super::builds_waiting(&hub.state).await.as_deref(),
             Some(note)
@@ -3666,7 +3666,7 @@ pub(crate) mod tests {
             page.contains(r#"<details class="row other-ways">"#),
             "{page}"
         );
-        assert!(page.contains("mixtaped machines add you@machine"), "{page}");
+        assert!(page.contains("mxtp machines add you@machine"), "{page}");
 
         // Adding another machine pluralises the running head.
         hub.writer().machines.add("laptop").unwrap();

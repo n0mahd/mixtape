@@ -25,7 +25,7 @@
       </fieldset>
       {% endif %}
       {% if !f.note.is_empty() %}<p class="empty">{{ f.note }}</p>{% endif %}
-      {% if !f.lines.is_empty() %}<pre class="ink-block diff" aria-label="Changes to {{ f.path }}">{% for l in f.lines %}<span class="{{ l.class }}">{{ l.text }}</span>{% endfor %}</pre>{% endif %}
+      {% if !f.lines.is_empty() %}<pre class="ink-block diff" role="region" tabindex="0" aria-label="Changes to {{ f.path }}">{% for l in f.lines %}<span class="{{ l.class }}">{{ l.text }}</span>{% endfor %}</pre>{% endif %}
     </li>
     {% endfor %}
   </ol>

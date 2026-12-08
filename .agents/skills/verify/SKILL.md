@@ -36,6 +36,7 @@ Start an isolated Mixtape world from an empty data directory (builds `target/deb
 ```
 
 Flags:
+- `--browser ardia` (with optional `--ardia-port 9222`, default `ARDIA_PORT` or `9222`) — connects to the local Ardia browser over CDP in an isolated incognito context (closing only that context on cleanup so existing Ardia tabs stay untouched). Default is `--browser playwright` for headless/CI portability.
 - `--no-build` — skip `cargo build -p mixtape-cli --bin mxtp` when `target/debug/mxtp` is already current.
 - `--signed-out` — skip first-run passkey enrolment (to verify first-run or signed-out behavior).
 - `--read-only` — omit `public_url` from `hub.toml` (read-only hub mode).

@@ -16,14 +16,14 @@ test.use({ worldOptions: { purpose: "visual", seedWith: screensSeed } });
 const SANS = (s) => /^"?Inter\b/.test(s.fontFamily) && !/Alfa Slab/.test(s.fontFamily);
 const SLAB = (s) => /Alfa Slab One/.test(s.fontFamily);
 const ALWAYS = [
-  { sel: ".rail", check: (s) => parseFloat(s.width) >= 1000 && parseFloat(s.height) <= 64, what: "nav is a full-width top transport bar" },
-  { sel: ".rail", check: (s) => s.backgroundColor === "rgb(232, 230, 224)", what: "top transport bar is brushed plate (#E8E6E0)" },
+  { sel: ".rail", check: (s) => parseFloat(s.width) >= 180 && parseFloat(s.width) <= 220 && parseFloat(s.height) >= 700, what: "nav is a 204px sticky left side banner" },
+  { sel: ".rail", check: (s) => s.backgroundColor === "rgb(232, 230, 224)", what: "left side banner is brushed plate (#E8E6E0)" },
   { sel: "body", check: (s) => s.backgroundColor === "rgb(245, 242, 235)", what: "body is the warm paper ground (#F5F2EB)" },
   { sel: "body", check: (s) => /radial-gradient/.test(s.backgroundImage) && !/url\(/.test(s.backgroundImage), what: "the ground's micro-grain is gradients only, no image or data: URL" },
   { sel: "body", check: SANS, what: "the working UI is sans-serif" },
-  { sel: ".theme-switch", check: (s) => s.display === "grid", what: "the System / Light / Dark switch is in the top bar" },
+  { sel: ".theme-switch", check: (s) => s.display === "grid", what: "the System / Light / Dark switch is in the side banner" },
   { sel: ".nav a", check: (s) => /flex/.test(s.display) && s.textTransform === "none" && /linear-gradient/.test(s.backgroundImage), what: "nav links are beveled hardware keys" },
-  { sel: ".nav .stripe-skills", check: (s) => s.width === "10px" && s.display === "block", what: "section keys carry their 10px stripe lamp" },
+  { sel: ".nav .stripe-skills", check: (s) => s.width === "12px" && s.display === "block", what: "section keys carry their 12px stripe lamp" },
   { sel: ".brand-word", check: (s) => SLAB(s) && s.color === "rgb(22, 22, 26)", what: "the brand wordmark is the ink slab on light plate" },
 ];
 const WHEN_PRESENT = [
@@ -33,7 +33,7 @@ const WHEN_PRESENT = [
   { sel: ".section", check: (s) => s.borderTopLeftRadius === "8px" && s.borderTopStyle === "solid" && s.borderTopWidth === "1px", what: "sections are 8px rounded sheets with a 1px border" },
   { sel: ".section", check: (s) => /inset/.test(s.boxShadow), what: "sheets carry a top bevel and depth" },
   { sel: ".section-head .count", check: (s) => s.backgroundColor === "rgb(234, 229, 218)" && /inset/.test(s.boxShadow), what: "header counts sit in a recessed well" },
-  { sel: ".live-pill", check: (s) => /flex/.test(s.display), what: "the top bar shows the Live / Locked LED key" },
+  { sel: ".live-pill", check: (s) => /flex/.test(s.display), what: "the side banner shows the Sync LED key" },
   { sel: ".section-head .num", check: (s) => s.display === "none", what: "no numerals on section heads" },
   { sel: "h2", check: (s) => SANS(s) && s.textTransform === "none" && s.fontStyle === "normal", what: "section heads are plain sans" },
   { sel: ".button-ink:not(.danger)", check: (s) => /linear-gradient/.test(s.backgroundImage) && s.color === "rgb(255, 244, 220)" && s.borderTopStyle === "solid", what: "primary buttons are dark hardware keys on cream" },

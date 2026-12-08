@@ -128,7 +128,7 @@ fn caller(s: &AppState, headers: &HeaderMap) -> Result<Publisher, Refused> {
     }
     Err(Box::new(error(
         StatusCode::UNAUTHORIZED,
-        "Send your CLI token (`mixtaped login`) or this machine's client token as a Bearer token.",
+        "Send your CLI token (`mxtp login`) or this machine's client token as a Bearer token.",
     )))
 }
 

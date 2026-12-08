@@ -2237,7 +2237,7 @@ impl ClientNote {
 fn headline(kind: Option<&ProblemKind>, text: &str) -> (String, bool) {
     let by_kind = match kind {
         Some(ProblemKind::BuildRefused) => Some("Didn't take the hub's mixtaped build".to_owned()),
-        Some(ProblemKind::BuildRolledBack) => Some("New mixtaped build failed here".to_owned()),
+        Some(ProblemKind::BuildRolledBack) => Some("New mxtp build failed here".to_owned()),
         Some(ProblemKind::HubUnreachable { cause }) => {
             Some(format!("Can't reach the hub ({})", cause.label()))
         }
@@ -2528,7 +2528,7 @@ fn contact(c: &crate::clients::Client, now: u64) -> Option<(String, &'static str
     })
 }
 
-/// "mixtaped 0.1.0", "mixtaped 0.0.9 (older)" or "mixtaped (older build)"; empty for a
+/// "mxtp 0.1.0", "mxtp 0.0.9 (older)" or "mxtp (older build)"; empty for a
 /// machine that has never been in touch.
 fn version_line(c: &crate::clients::Client) -> String {
     let older = if c.needs_newer_client() {
@@ -2537,8 +2537,8 @@ fn version_line(c: &crate::clients::Client) -> String {
         ""
     };
     match (&c.client_version, c.last_seen) {
-        (Some(v), _) => format!("mixtaped {v}{older}"),
-        (None, Some(_)) => "mixtaped (older build)".to_owned(),
+        (Some(v), _) => format!("mxtp {v}{older}"),
+        (None, Some(_)) => "mxtp (older build)".to_owned(),
         (None, None) => String::new(),
     }
 }
@@ -3339,7 +3339,7 @@ mod tests {
         let recent = paired(&client(Some(30), serde_json::Value::Null), Some(3), false);
         assert_eq!(recent.status, "Update 3, up to date · seen just now");
         assert_eq!(recent.class, "ok");
-        assert_eq!(recent.version, "mixtaped 0.1.0");
+        assert_eq!(recent.version, "mxtp 0.1.0");
 
         let asleep = paired(
             &client(Some(3 * 3600), serde_json::Value::Null),
@@ -3392,15 +3392,12 @@ mod tests {
             serde_json::from_value::<crate::clients::Client>(c).unwrap()
         };
         let current = client(serde_json::json!({"client_version": "0.1.0", "protocol_version": 2}));
-        assert_eq!(paired(&current, None, false).version, "mixtaped 0.1.0");
+        assert_eq!(paired(&current, None, false).version, "mxtp 0.1.0");
         let older = client(serde_json::json!({"client_version": "0.0.9"}));
-        assert_eq!(
-            paired(&older, None, false).version,
-            "mixtaped 0.0.9 (older)"
-        );
+        assert_eq!(paired(&older, None, false).version, "mxtp 0.0.9 (older)");
         assert_eq!(
             paired(&client(serde_json::json!({})), None, false).version,
-            "mixtaped (older build)"
+            "mxtp (older build)"
         );
         let silent = client(serde_json::json!({"last_seen": null}));
         assert_eq!(paired(&silent, None, false).version, "");

@@ -93,7 +93,7 @@ test("a machine on the signed build writes nothing", async ({ owner, world }) =>
 
 test("a new build is shown before the tap, then swapped in on the machine", async ({ owner }) => {
   writeExecutable(dist, B);
-  const ready = `A new mixtaped build for ${TARGET} is ready. It goes out with your next passkey-signed update.`;
+  const ready = `A new mxtp build for ${TARGET} is ready. It goes out with your next passkey-signed update.`;
   await owner.goto("/");
   await expect(owner.getByText(ready)).toBeVisible();
   await noSideScroll(owner);

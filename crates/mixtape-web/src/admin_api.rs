@@ -127,7 +127,7 @@ impl FromRequestParts<AppState> for Cli {
                 .ok_or_else(|| {
                     error(
                         StatusCode::UNAUTHORIZED,
-                        "Invalid or missing CLI token. Create one in Settings → CLI tokens, then run `mixtaped login <hub-url>`.",
+                        "Invalid or missing CLI token. Create one in Settings → CLI tokens, then run `mxtp login <hub-url>`.",
                     )
                 }),
         };
@@ -611,7 +611,7 @@ async fn updates_apply(
     if !preview.checked {
         return error(
             StatusCode::CONFLICT,
-            "Check for updates first (`mixtaped skills updates check`).",
+            "Check for updates first (`mxtp skills updates check`).",
         );
     }
     // The same fields Update all's form sends: each row with its two pins.
@@ -1257,7 +1257,7 @@ mod tests {
         assert!(hub.writer().tokens.remove(&id).unwrap());
         let (status, body) = call(&hub.app, get(Some(&raw))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked");
-        assert!(body.contains("mixtaped login"), "{body}");
+        assert!(body.contains("mxtp login"), "{body}");
 
         let read_only = crate::AppState::new((*hub.state.sources).clone(), "hub", Vec::new(), None);
         let app = crate::test_router(read_only, &[LOGIN]);

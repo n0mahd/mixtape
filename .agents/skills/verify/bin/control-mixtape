@@ -54,6 +54,7 @@ function sandboxEnv(home, extra = {}) {
   return {
     PATH: process.env.PATH,
     LANG: "C.UTF-8",
+    USER: "verify",
     HOME: home,
     XDG_CONFIG_HOME: path.join(home, ".config"),
     XDG_DATA_HOME: path.join(home, ".local/share"),
@@ -174,6 +175,8 @@ async function cmdLaunch(runIdArg, argv) {
   const daemonArgs = [DAEMON, "--run-dir", runDir, "--run-id", runId];
   if (flags["signed-out"]) daemonArgs.push("--signed-out");
   if (flags["read-only"]) daemonArgs.push("--read-only");
+  if (flags.browser) daemonArgs.push("--browser", flags.browser);
+  if (flags["ardia-port"]) daemonArgs.push("--ardia-port", flags["ardia-port"]);
 
   const child = spawn(process.execPath, daemonArgs, {
     cwd: REPO,
@@ -197,6 +200,8 @@ async function cmdLaunch(runIdArg, argv) {
                 runId: st.runId,
                 url: st.url,
                 buildRev: st.buildRev,
+                browser: st.browser,
+                ardiaPort: st.ardiaPort,
                 hubPid: st.hubPid,
                 daemonPid: st.daemonPid,
                 signedIn: st.signedIn,
@@ -579,15 +584,30 @@ async function cmdCleanup(runId) {
   if (!evidenceExists) process.exit(1);
 }
 
+async function cmdArdia(runId, argv) {
+  const args = argv[0] === "--" ? argv.slice(1) : argv;
+  let port = Number(process.env.ARDIA_PORT ?? 9222);
+  try {
+    const st = loadState(runId);
+    if (st.ardiaPort) port = st.ardiaPort;
+  } catch {}
+  const r = await runSubprocess("ardia", ["browse", "--port", String(port), ...args], process.env, REPO);
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.stderr) process.stderr.write(r.stderr);
+  process.exit(r.code);
+}
+
 function usage() {
   console.log(`Usage: control-mixtape [--run-id <id>] <command> [options]
 
 Commands:
-  launch [--no-build] [--signed-out] [--read-only]   Start an isolated Mixtape world
+  launch [--browser playwright|ardia] [--ardia-port 9222] [--no-build] [--signed-out] [--read-only]
+                                                     Start an isolated Mixtape world
   doctor                                             Verify instance health, auth gate, screens, build
   browser goto|click|fill|select|check|uncheck|wait|snapshot|screenshot|text|errors
+  ardia -- <ardia-browse-args...>                    Run \`ardia browse --port <port>\` against Ardia
   hub-cli -- <mxtp-hub-args...>                      Run mxtp hub subcommands in this world
-  pair [machine]                                     Pair a fake client machine and run mxtp run
+  pair [machine] [--bare]                            Pair a fake client machine and run mxtp run
   mxtp <machine> -- <args...>                        Run mxtp inside a fake client machine's HOME
   git <knowledge|public-skills|shop> -- <args...>    Inspect git state inside the world's repos
   cleanup                                            Stop this run's PIDs & remove world (keeps evidence/)`);
@@ -606,6 +626,9 @@ switch (cmd) {
     break;
   case "browser":
     await cmdBrowser(runId, sub);
+    break;
+  case "ardia":
+    await cmdArdia(runId, sub);
     break;
   case "hub-cli":
     await cmdHubCli(runId, sub);

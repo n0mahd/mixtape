@@ -34,9 +34,9 @@ test("Add a machine shows one install command that works once", async ({ owner, 
   await expect(other.locator("pre.ink-block").first()).toBeHidden();
   await shot(owner, "pairing command");
   await other.locator("summary").click();
-  await expect(other.locator("pre.ink-block")).toHaveText([`ssh you@machine '${command}'`, "mixtaped machines add you@machine"]);
+  await expect(other.locator("pre.ink-block")).toHaveText([`ssh you@machine '${command}'`, "mxtp machines add you@machine"]);
   await expect(other.locator(".copy-btn").first()).toHaveAttribute("data-copy", `ssh you@machine '${command}'`);
-  await expect(other.locator(".copy-btn").nth(1)).toHaveAttribute("data-copy", "mixtaped machines add you@machine");
+  await expect(other.locator(".copy-btn").nth(1)).toHaveAttribute("data-copy", "mxtp machines add you@machine");
   await expect(other.locator("form")).toHaveCount(0);
   await shot(owner, "pairing command, other ways open");
 
@@ -91,9 +91,9 @@ test("Unpair a client: its token stops working", async ({ owner, world }) => {
   await owner.goto("/machines");
   const ledger = ledgerOf(owner, "spare");
   await expect(ledger.locator(".client-row")).toContainText("up to date");
-  // Each machine names the mixtaped it runs, calmly: never in red.
+  // Each machine names the mxtp it runs, calmly: never in red.
   const version = ledger.locator(".client-version");
-  await expect(version).toHaveText(/^mixtaped \d+\.\d+\.\d+$/);
+  await expect(version).toHaveText(/^mxtp \d+\.\d+\.\d+$/);
   await expect(version).toHaveClass(/\bmuted\b/);
   await expect(version).not.toHaveClass(/\bwarn\b/);
   await shot(owner, "spare paired and reporting");

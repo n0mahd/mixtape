@@ -22,16 +22,26 @@ const { chromium } = require("@playwright/test");
 const { seed } = await import(pathToFileURL(path.join(E2E_DIR, "lib/seed.mjs")).href);
 
 function parseArgs(argv) {
-  const opts = { signedOut: false, readOnly: false };
+  const opts = {
+    signedOut: false,
+    readOnly: false,
+    browser: "playwright",
+    ardiaPort: Number(process.env.ARDIA_PORT ?? 9222),
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--run-dir") opts.runDir = argv[++i];
     else if (a === "--run-id") opts.runId = argv[++i];
     else if (a === "--signed-out") opts.signedOut = true;
     else if (a === "--read-only") opts.readOnly = true;
+    else if (a === "--browser") opts.browser = argv[++i];
+    else if (a === "--ardia-port") opts.ardiaPort = Number(argv[++i]);
   }
   if (!opts.runDir || !opts.runId) {
     throw new Error("daemon requires --run-dir and --run-id");
+  }
+  if (opts.browser !== "playwright" && opts.browser !== "ardia") {
+    throw new Error(`unsupported --browser "${opts.browser}" (expected playwright or ardia)`);
   }
   return opts;
 }
@@ -217,11 +227,18 @@ async function main() {
     }
   }, "hub HTTP 200");
 
-  const launchOpts = { headless: true };
-  if (process.env.MIXTAPE_VERIFY_CHROMIUM) {
-    launchOpts.executablePath = process.env.MIXTAPE_VERIFY_CHROMIUM;
+  let browser;
+  let ownsBrowser = true;
+  if (opts.browser === "ardia") {
+    browser = await chromium.connectOverCDP(`http://127.0.0.1:${opts.ardiaPort}`);
+    ownsBrowser = false;
+  } else {
+    const launchOpts = { headless: true };
+    if (process.env.MIXTAPE_VERIFY_CHROMIUM) {
+      launchOpts.executablePath = process.env.MIXTAPE_VERIFY_CHROMIUM;
+    }
+    browser = await chromium.launch(launchOpts);
   }
-  const browser = await chromium.launch(launchOpts);
   const context = await browser.newContext({
     baseURL: world.url,
     viewport: { width: 1366, height: 900 },
@@ -266,8 +283,13 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
-      await browser.close();
+      await context.close();
     } catch {}
+    if (ownsBrowser) {
+      try {
+        await browser.close();
+      } catch {}
+    }
     await new Promise((r) => proxy.close(r));
     if (hub.exitCode === null) {
       await new Promise((resolve) => {
@@ -429,6 +451,8 @@ async function main() {
     daemonPid: process.pid,
     bin: BIN,
     buildRev: buildRev(),
+    browser: opts.browser,
+    ardiaPort: opts.browser === "ardia" ? opts.ardiaPort : null,
     signedIn,
     readOnly: opts.readOnly,
     startedAt: new Date().toISOString(),

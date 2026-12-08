@@ -6,7 +6,7 @@
   {% endif %}
   {% if page.signed_in %}
   {% if !builds %}
-  <p class="marginalia warn-note" role="status">No mixtaped builds to hand out yet, so there is no install command. Add one with “Give the hub mixtaped builds to hand out” in the hub guide, <span class="mono">documents/guide/install-hub.md</span>.</p>
+  <p class="marginalia warn-note" role="status">No mxtp builds to hand out yet, so there is no install command. Add one with “Give the hub mxtp builds to hand out” in the hub guide, <span class="mono">documents/guide/install-hub.md</span>.</p>
   {% else %}
   {% if let Some(cmd) = pair_command %}
   <section class="section">
@@ -30,7 +30,7 @@
   {% else %}
   <form method="post" action="/machines/pair" class="setting-row">
     <input type="hidden" name="csrf" value="{{ page.csrf }}">
-    <span class="row-main"><span class="row-name">Add a machine</span><span class="row-desc">Gives you one command to paste on it. It installs mixtaped and pairs it.</span></span>
+    <span class="row-main"><span class="row-name">Add a machine</span><span class="row-desc">Gives you one command to paste on it. It installs mxtp and pairs it.</span></span>
     <button class="button-ink" type="submit">Add a machine</button>
   </form>
   {% endif %}
@@ -46,10 +46,10 @@
         <pre class="ink-block wrap">ssh you@machine '{{ cmd }}'</pre>
         <button class="button-plain button-sm copy-btn" type="button" data-copy="ssh you@machine '{{ cmd }}'">Copy</button>
       </div>
-      <p class="editor-note">Or, on a computer where mixtaped has a CLI token (<span class="mono">mixtaped login</span>), let it get its own code and install for you:</p>
+      <p class="editor-note">Or, on a computer where mxtp has a CLI token (<span class="mono">mxtp login</span>), let it get its own code and install for you:</p>
       <div class="code-row">
-        <pre class="ink-block wrap">mixtaped machines add you@machine</pre>
-        <button class="button-plain button-sm copy-btn" type="button" data-copy="mixtaped machines add you@machine">Copy</button>
+        <pre class="ink-block wrap">mxtp machines add you@machine</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp machines add you@machine">Copy</button>
       </div>
     </div>
   </details>

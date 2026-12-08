@@ -372,6 +372,11 @@
   }
   function show(on) {
     document.querySelectorAll("[data-install]").forEach(function (b) { b.hidden = !on; });
+    var section = document.getElementById("appearance");
+    if (section) {
+      if (on) section.setAttribute("data-can-install", "");
+      else section.removeAttribute("data-can-install");
+    }
   }
   function note() {
     if (!installed()) return;

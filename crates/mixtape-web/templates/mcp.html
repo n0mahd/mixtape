@@ -10,7 +10,7 @@
   <a class="button-plain button-small" href="/mcp/activity">Activity log</a>
 </div>
 {% if !v.meta_url.is_empty() %}
-<p class="marginalia">Unified lazy MCP endpoint: <span class="mono">{{ v.meta_url }}</span> (<span class="mono">mixtaped mcp-proxy all</span> for stdio clients).</p>
+<p class="marginalia">Unified lazy MCP endpoint: <span class="mono">{{ v.meta_url }}</span> (<span class="mono">mxtp mcp-proxy all</span> for stdio clients).</p>
 {% endif %}
 {% if !v.pending_approvals.is_empty() %}
 <section class="section" id="approvals">
@@ -28,10 +28,8 @@
 {% for p in v.problems %}<p class="marginalia warn-note">{{ p }}</p>{% endfor %}
 <div class="sections">
   <section class="section" id="keys">
-    <div class="section-head"><h2>Secrets</h2><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Secrets" aria-expanded="false" aria-controls="info-secrets">i</button><span class="info-pop" role="tooltip" id="info-secrets">Encrypted on the hub and never committed to git. Store API keys, tokens or sensitive env vars here, then reference one as <code>{secret:name}</code>. Plain non-secret env vars go directly in a server's Env field.</span></span><span class="count">{{ v.keys.len() }}</span></div>
-    {% if !v.key_flash.is_empty() %}<p class="key-flash" role="status">{{ v.key_flash }}</p>{% endif %}
-    {% if page.signed_in %}
-    <div class="section-actions">
+    <div class="section-head with-panel"><h2>Secrets</h2><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Secrets" aria-expanded="false" aria-controls="info-secrets">i</button><span class="info-pop" role="tooltip" id="info-secrets">Encrypted on the hub and never committed to git. Store API keys, tokens or sensitive env vars here, then reference one as <code>{secret:name}</code>. Plain non-secret env vars go directly in a server's Env field.</span></span><span class="count">{{ v.keys.len() }}</span>
+      {% if page.signed_in %}
       <details class="panel-toggle" data-key="key-add">
         <summary class="button-ink button-small">Add secret</summary>
         <form method="post" action="/mcp/keys" class="key-form" data-confirm="set_key">
@@ -42,8 +40,9 @@
           <p class="warn-note" data-error hidden role="alert"></p>
         </form>
       </details>
+      {% endif %}
     </div>
-    {% endif %}
+    {% if !v.key_flash.is_empty() %}<p class="key-flash" role="status">{{ v.key_flash }}</p>{% endif %}
     {% if v.keys.is_empty() %}
     <p class="empty">No secrets yet.</p>
     {% else %}
@@ -95,7 +94,7 @@
       <summary><span class="row-main"><span class="row-name">No MCP servers in Mixtape yet</span><span class="row-desc">How to add one</span></span><span class="chev" aria-hidden="true"></span></summary>
       <div class="drawer">
         <p class="drawer-desc">Add one here, import one from below, or write it in <span class="mono">mcp.toml</span> in your knowledge repo:</p>
-        <pre class="ink-block" tabindex="0" aria-label="An example mcp.toml">mcp.toml
+        <pre class="ink-block" role="region" tabindex="0" aria-label="An example mcp.toml">mcp.toml
 version = 1
 [servers.browser]
 description = "Playwright over CDP"

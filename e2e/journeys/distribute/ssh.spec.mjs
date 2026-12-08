@@ -47,7 +47,7 @@ test("The Machines page offers SSH commands and the hub runs none", async ({ own
   await owner.locator("details.other-ways summary").click();
   const other = owner.locator("details.other-ways");
   await expect(other.locator("pre.ink-block").first()).toHaveText(`ssh you@machine '${command}'`);
-  await expect(other.locator("pre.ink-block").nth(1)).toHaveText("mixtaped machines add you@machine");
+  await expect(other.locator("pre.ink-block").nth(1)).toHaveText("mxtp machines add you@machine");
   await expect(other.locator("form")).toHaveCount(0);
   await shot(owner, "other ways: commands only");
 
