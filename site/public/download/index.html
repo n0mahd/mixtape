@@ -159,8 +159,8 @@ button { font: inherit; color: inherit; }
 .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; color: var(--nav-ink); flex: none; }
 .brand svg { width: 30px; height: 30px; flex: none; }
 .brand span { font-family: var(--display); font-size: 20px; letter-spacing: .5px; line-height: 1; }
-.nav { display: flex; align-items: center; gap: 22px; margin-left: auto; }
-.nav a { font-size: 14px; font-weight: 500; color: var(--nav-soft); text-decoration: none; white-space: nowrap; }
+.nav { display: flex; align-items: center; gap: 24px; margin-left: auto; }
+.nav a { display: inline-flex; align-items: center; min-height: 36px; font-size: 14px; font-weight: 500; color: var(--nav-soft); text-decoration: none; white-space: nowrap; }
 .nav a:hover, .nav a[aria-current="page"] { color: var(--nav-ink); }
 .nav a[aria-current="page"] { font-weight: 650; }
 .pill {
@@ -433,8 +433,8 @@ td a:hover { text-decoration: underline; text-underline-offset: 3px; }
 /* footer */
 .foot { border-top: 1px solid var(--hair-strong); background: var(--nav-plate); padding: 32px 0; }
 .foot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 24px; }
-.foot-links { margin: 0; font-size: 14px; color: var(--muted); }
-.foot-links a { color: var(--nav-soft); text-decoration: none; }
+.foot-links { margin: 0; font-size: 14px; line-height: 1.75; color: var(--muted); }
+.foot-links a { color: var(--nav-soft); text-decoration: none; white-space: nowrap; }
 .foot-links a:hover { color: var(--nav-ink); text-decoration: underline; text-underline-offset: 3px; }
 
 @media (max-width: 900px) {
@@ -446,13 +446,14 @@ td a:hover { text-decoration: underline; text-underline-offset: 3px; }
 
 @media (max-width: 680px) {
   :root { --gutter: 16px; }
-  .bar { gap: 10px; }
-  .brand { gap: 8px; }
-  .brand svg { width: 26px; height: 26px; }
-  .brand span { font-size: 18px; }
+  .bar { gap: 10px; height: 54px; }
+  .brand { gap: 7px; }
+  .brand svg { width: 24px; height: 24px; }
+  .brand span { font-size: 16px; letter-spacing: .3px; }
   .nav { gap: 12px; }
-  .nav a.hide-sm { display: none; }
-  .pill { padding: 0 10px; font-size: 13px; }
+  .nav a { font-size: 13.5px; padding: 0 2px; }
+  .pill { height: 32px; padding: 0 9px; gap: 6px; font-size: 13px; }
+  .pill svg { width: 14px; height: 14px; }
   .hero { padding: 36px 0 36px; }
   .hero-sub { font-size: 16px; }
   .os-well { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -469,6 +470,16 @@ td a:hover { text-decoration: underline; text-underline-offset: 3px; }
   .copy-btn { align-self: flex-end; }
   .main { padding: 40px 0 64px; }
   .section { margin-top: 48px; }
+}
+
+@media (max-width: 400px) {
+  .bar { gap: 8px; }
+  .brand { gap: 6px; }
+  .brand svg { width: 22px; height: 22px; }
+  .brand span { font-size: 15px; }
+  .nav { gap: 10px; }
+  .nav a { font-size: 13px; }
+  .pill { padding: 0 8px; gap: 5px; font-size: 12.5px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -499,9 +510,7 @@ td a:hover { text-decoration: underline; text-underline-offset: 3px; }
   <div class="wrap bar">
     <a class="brand" href="/" aria-label="Mixtape home"><svg aria-hidden="true"><use href="#mark"/></svg><span>MIXTAPE</span></a>
     <nav class="nav" aria-label="Site">
-      <a class="hide-sm" href="/#how">How it works</a>
-      <a class="hide-sm" href="/#the-hub">The Hub</a>
-      <a class="hide-sm" href="/download/" aria-current="page">Download</a>
+      <a href="/download/" aria-current="page">Download</a>
       <a href="https://docs.mixtapeai.dev/">Docs</a>
     </nav>
     <a class="pill" href="https://github.com/n0mahd/mixtape"><svg aria-hidden="true"><use href="#gh"/></svg>GitHub</a>
@@ -782,7 +791,7 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
 <footer class="foot">
   <div class="wrap foot-row">
     <a class="brand" href="/" aria-label="Mixtape home"><svg aria-hidden="true"><use href="#mark"/></svg><span>MIXTAPE</span></a>
-    <p class="foot-links">Open source under the MIT licence &middot; <a href="/download/">Download</a> &middot; <a href="https://docs.mixtapeai.dev/">Docs</a> &middot; <a href="https://github.com/n0mahd/mixtape">Source on GitHub</a></p>
+    <p class="foot-links">Open source under the MIT licence &middot; <a href="/">Home</a> &middot; <a href="/download/">Download</a> &middot; <a href="https://docs.mixtapeai.dev/">Docs</a> &middot; <a href="https://github.com/n0mahd/mixtape">GitHub</a></p>
   </div>
 </footer>
 

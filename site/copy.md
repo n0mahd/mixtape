@@ -13,7 +13,7 @@ supercharge, unlock, effortless, magic*), no exclamation marks. A light music no
 of saying what something does.
 
 The retro style lives in the hero (emblem, `MIXTAPE` wordmark in Alfa Slab One, the red
-tagline, faint scanlines), the five scroll-linked cassette ribbons, and the rotating `mixtape-hub`
+tagline, faint scanlines), the five scroll-linked cassette ribbons, and the rotating `mxtp hub`
 core in the footer. Everything else is calm Inter and IBM Plex Mono on a dark ground. All caps
 only for the wordmark and the tagline.
 
@@ -28,7 +28,7 @@ only for the wordmark and the tagline.
 
 ## 1. Hero (Act 1 · Record)
 
-- **Header:** cassette mark + `MIXTAPE` wordmark · links `How it works`, `Drift`, `The Hub`, `Download` (`/download/`), `Docs` (`https://docs.mixtapeai.dev/`), `GitHub`
+- **Header:** cassette mark + `MIXTAPE` wordmark (`/`) · links `Download` (`/download/`), `Docs` (`https://docs.mixtapeai.dev/`), `GitHub` (all visible on mobile and desktop)
 - **Tagline:** `RECORD ONCE · PLAY EVERYWHERE`
 - **Heading:** `One setup for every AI agent, on every machine.`
 - **Subhead:** `One git repo on your own hub, written into each agent's own files.`
@@ -87,14 +87,14 @@ only for the wordmark and the tagline.
 
 - **Brand sign-off:** cassette mark, `MIXTAPE`, `RECORD ONCE · PLAY EVERYWHERE`,
   `One tape loop keeps every machine current while keys never leave the hub.`
-- **Rotating hub core:** `mixtape-hub` · `commit · sign · sync`
-- **Footer:** `Open source under the MIT licence · Download · Docs · Source on GitHub`
+- **Rotating hub core:** `mxtp hub` · `commit · sign · sync`
+- **Footer:** `Open source under the MIT licence · Home · Download · Docs · GitHub`
 
 ---
 
 ## 6. Download page (`/download/`)
 
-Target: `https://mixtapeai.dev/download/` (`site/public/download/index.html`). Plain-English, consumer-friendly entry point following Tactile Studio in both light and dark themes (`prefers-color-scheme`). Uses `mxtp` exclusively in technical disclosures; never legacy binary names.
+Target: `https://mixtapeai.dev/download/` (`site/public/download/index.html`). Plain-English, consumer-friendly entry point following Tactile Studio in both light and dark themes (`prefers-color-scheme`). Uses `mxtp` exclusively in technical disclosures; never legacy binary names. Shares the same top header (`MIXTAPE` → `/`, `Download`, `Docs`, `GitHub` visible on mobile and desktop) and footer (`Home · Download · Docs · GitHub`).
 
 - **Hero:** `Get Mixtape on your devices.` with an interactive OS switcher (`macOS`, `Linux`, `iPhone & iPad`, `Windows`) that auto-detects the visitor's OS and architecture, highlights the best action for the current device, degrades cleanly with no JavaScript, and sits above a multi-device reassurance strip.
 - **Every device in your setup:** two primary computer cards (`macOS` Apple Silicon/Intel, `Linux` x86_64/ARM64) above three ecosystem cards (`Self-hosted Hub`, `iPhone & iPad` Safari web + Xcode source, `Windows` honest WSL 2 status) plus a quiet note on browser PWA / `desktop/` tray app source.
