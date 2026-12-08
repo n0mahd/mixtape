@@ -15,10 +15,6 @@
 - `POST /auth/app/poll`
 - `GET /auth/app/approve/{id}`
 - `POST /auth/app/approve/{id}`
-- `POST /auth/app/confirm/start` (desktop app fresh-tap confirmation through the browser)
-- `POST /auth/app/confirm/poll`
-- `GET /auth/app/confirm/{id}`
-- `POST /auth/app/confirm/{id}`
 - `GET /settings`
 - `POST /settings`
 - `POST /settings/keys/{id}/remove`
@@ -47,12 +43,11 @@
   authenticator), remove one (not the last: no button, plus a nudge to add a second); a
   removed passkey can't sign in; the two switches (send on save, push project repos) save
   and change the editor's note and send behaviour.
-- Desktop app sign-in & browser confirmation: in a webview whose user agent carries
-  `MixtapeDesktop/`, Sign in shows a six-digit code and opens `/auth/app/approve/{id}` in
-  the system browser; actions needing a fresh passkey tap call `/auth/app/confirm/start`
-  and poll `/auth/app/confirm/poll` until the owner approves `/auth/app/confirm/{id}` in
-  their browser, returning a session-bound grant. Links work once and expire after five
-  minutes.
+- Desktop app sign-in: in a webview whose user agent carries `MixtapeDesktop/`, Sign in
+  shows a six-digit code and opens `/auth/app/approve/{id}` in the system browser; the
+  signed-in owner sees the same code there and approves with a fresh tap; the app then
+  lands on `next` signed in. The link works once and expires after five minutes; other taps
+  in the app open their page in the browser.
 - CLI tokens: create (shown once as `mxtp login <hub>` and the token beside it, each with
   a Copy button; the token is pasted at the hidden prompt, never put on a command line), listed
   after reload without the secret, works on `/api/admin/machines`, revoke → 401; a blank
