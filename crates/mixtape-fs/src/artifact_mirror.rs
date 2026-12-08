@@ -278,9 +278,11 @@ impl Mirror {
         }
         let text = serde_json::to_vec_pretty(m).map_err(io::Error::other)?;
         write_new(&self.dir, &manifest_rel(slug, m.version), &text, 0o444)?;
-        seal(&self.dir, &tmp)?;
-        self.dir
-            .rename(&tmp, &self.dir, version_dir(slug, m.version))
+        // Rename while the staging folder is still writable (macOS APFS refuses renaming a
+        // 0555 directory with EACCES), then seal every folder in the finished version to 0555.
+        let dst = version_dir(slug, m.version);
+        self.dir.rename(&tmp, &self.dir, &dst)?;
+        seal(&self.dir, &dst)
     }
 
     /// Points `<slug>/<name>` at `v<n>`, or removes it for no version.

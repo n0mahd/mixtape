@@ -251,3 +251,57 @@ fn a_link_swapped_in_never_leads_a_write_outside() {
         "nothing written outside"
     );
 }
+
+#[test]
+fn a_stale_sealed_staging_folder_and_nested_sealed_edit_are_handled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("artifacts");
+    let keep = tmp.path().join("keep");
+    let m = Mirror::open(&root).unwrap();
+    let (one, two) = (manifest("site", 1, V1), manifest("site", 2, V2));
+    let all = stock(&m, &[(&one, V1)]);
+
+    // Simulate an interrupted run that left a sealed staging folder behind.
+    let stale_nested = root.join("site/.v1.tmp/css");
+    fs::create_dir_all(&stale_nested).unwrap();
+    fs::write(stale_nested.join("old.css"), "body{}").unwrap();
+    fs::set_permissions(&stale_nested, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(root.join("site/.v1.tmp"), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let done = m
+        .apply(&[want("site", Some(1), None)], &all, u64::MAX, &keep)
+        .unwrap();
+    assert_eq!(done.added, ["site--v1"]);
+    for d in ["site/v1", "site/v1/css"] {
+        assert_eq!(
+            fs::metadata(root.join(d)).unwrap().mode() & 0o777,
+            0o555,
+            "{d}"
+        );
+    }
+
+    // An owner edit inside a nested folder that is then re-sealed is kept before v1 goes.
+    let css = root.join("site/v1/css");
+    fs::set_permissions(&css, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(css.join("extra.css"), "p{}").unwrap();
+    fs::set_permissions(&css, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let all = stock(&m, &[(&two, V2)]);
+    let done = m
+        .apply(&[want("site", Some(2), None)], &all, u64::MAX, &keep)
+        .unwrap();
+    assert_eq!(done.added, ["site--v2"]);
+    assert_eq!(done.removed, ["site--v1"]);
+    assert_eq!(
+        fs::read_to_string(keep.join("site/v1/css/extra.css")).unwrap(),
+        "p{}"
+    );
+    assert!(!root.join("site/v1").exists());
+    for d in ["site/v2", "site/v2/css"] {
+        assert_eq!(
+            fs::metadata(root.join(d)).unwrap().mode() & 0o777,
+            0o555,
+            "{d}"
+        );
+    }
+}
