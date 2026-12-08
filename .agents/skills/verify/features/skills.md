@@ -67,12 +67,26 @@
   whose SKILL.md declares hooks, the confirmation says the change shows on the check before
   sending, and it does.
 
+- **Optional `requires` on skills** (decision 0121): `SKILL.md` YAML frontmatter accepts `requires: [ardia]` or `requires: ardia` (also accepts `requires: [bin1, bin2]`). Each machine checks every entry on `PATH` (plus `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) or as an absolute/`~/` path; missing binaries skip the skill cleanly as a non-fault `SkillSkipped` report, shown muted as `<machine> skipped` on `/skills` and **Needs** on `/skills/{home}/{name}` (never red).
 - Toolbar (signed in): **Updates** (`/skills/updates`) and **Add from GitHub** (keeps
   `?scope=<project>`). A tracked skill's drawer has its Auto-update switch (see `updates.md`).
 
-## How to get to it (owner's view)
-Front page → rail **Skills** (or the Skills tile) → expand a row → **Read the skill** →
-pencil (**Edit <name>**) → edit → **Save**.
+## How to get to it (user POV)
+- Left side banner → **Skills** (or the red-striped Skills tile on Home).
+- Expand a skill row → **Read the skill** → pencil (**Edit <name>**) → edit → **Save**.
+- Toolbar → **New skill** (`/skills/new`), **Select** (bulk bar), **Updates** (`/skills/updates`), or **Add from GitHub** (`/skills/add-github`).
+- Terminal: `mxtp skills list|show|add|delete`.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id skills-check`) and `control-mixtape doctor --run-id skills-check` passed.
+
+- **Open Skills and create a skill.** Run `control-mixtape browser --run-id skills-check goto /skills`, `control-mixtape browser --run-id skills-check click --role link --name "New skill"`, `control-mixtape browser --run-id skills-check fill --label "Name" --value "smoke-skill"`, `control-mixtape browser --run-id skills-check fill --label "One-line description" --value "Verify Mixtape end to end."`, and `control-mixtape browser --run-id skills-check click --role button --name "Create" --exact --wait-nav`. The browser lands on `/skills/private/smoke-skill`.
+- **Confirm persistence from a second view.** Run `control-mixtape browser --run-id skills-check goto /skills` and `control-mixtape browser --run-id skills-check snapshot --aria --path skills/list.aria.txt`. `smoke-skill` appears under Global skills.
+- **Confirm git & client sync side effects.** Run `control-mixtape git --run-id skills-check knowledge -- log -1 --stat` (shows `skills/smoke-skill/SKILL.md`), then `control-mixtape pair --run-id skills-check laptop` and `control-mixtape mxtp --run-id skills-check laptop -- status`. The paired machine applies the update and links `~/.agents/skills/smoke-skill`.
+- **Capture visual proof.** Run `control-mixtape browser --run-id skills-check screenshot --path skills/list-desktop.png --viewport desktop` and `--path skills/list-phone.png --viewport phone` (`horizontalOverflow: false`, `errors: []`).
 
 ## Journeys
 `e2e/journeys/catalog/skills.spec.mjs`:

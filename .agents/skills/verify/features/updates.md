@@ -27,11 +27,7 @@ GitHub source and updated in place (documents/skills.md).
   Strictly commits only unedited, clean, unflagged, non-executable updates with trailer
   `Mixtape-Change: auto-update`; edited, clashing, flagged or executable updates are held
   for owner review in Home's **To review**.
-- **Add from GitHub** (`/skills/add-github`): parses `owner/repo` or `https://github.com/...`
-  (with optional `/tree/<ref>`), discovers skills via `GitHub::list_tree`, refuses symlinks,
-  submodules, unsafe slugs and oversized folders, runs the content scanner before adding,
-  and installs into Global or a registered project in one atomic commit with v1.7.0 lock
-  records.
+- **Add from GitHub** (`/skills/add-github`): parses `owner/repo`, `https://github.com/owner/repo`, subfolder URLs (`/tree/<ref>/<folder>`), and direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`), preserving any subfolder when **Branch or tag** is filled in and falling back cleanly for slash-containing branch names (`release/v1`). Discovers skills via `GitHub::list_tree`, fetches public file blobs from `raw.githubusercontent.com` verified against each file's exact `git_blob_sha` (with REST blob API fallback so large repos use 1 REST API request), refuses symlinks, submodules, unsafe slugs and oversized folders, runs the content scanner before adding, offers **Select all** / **Select none** with a live `N selected` counter in Step 2 (skipping disabled "Already in Mixtape" rows; flagged skills start unticked), and installs into Global or a registered project in one atomic commit with v1.7.0 lock records.
 - Project locks are written in the same project commit; the hub's global `.skill-lock.json`
   is updated atomically on disk after commit (creating parent `0700` dir, refusing symlinks).
 - Rate limits say when to try again; redirects stay on the API's origin; a folder hash
@@ -43,8 +39,20 @@ GitHub source and updated in place (documents/skills.md).
 - Home's To review lists each update the auto-update loop held ("Skill update X waits for
   you", the reason, **Review** to its update page).
 
-## How to get to it (owner's view)
-Skills → **Check for updates** → a skill with an update → **Update**.
+## How to get to it (user POV)
+- Left side banner → **Skills** → **Updates** (`/skills/updates`) → **Check for updates** → a skill with an update → **Update** (or **Update all**).
+- Left side banner → **Skills** → **Add from GitHub** (`/skills/add-github`) → paste `owner/repo`, a `/tree/<ref>/<folder>` URL, or a `/blob/<ref>/<folder>/SKILL.md` URL → **Discover skills** → **Select all** / **Select none** or tick rows → **Add selected**.
+- Terminal: `mxtp skills add <owner/repo-or-url>`, `mxtp skills updates check`, `mxtp skills updates apply --all`.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id updates-check`) and `control-mixtape doctor --run-id updates-check` passed.
+
+- **Open Add from GitHub and verify invalid URL rejection.** Run `control-mixtape browser --run-id updates-check goto /skills/add-github`, `control-mixtape browser --run-id updates-check fill --label "Repository" --value "https://gitlab.com/acme/extras"`, and `control-mixtape browser --run-id updates-check click --role button --name "Discover skills"`. An alert reading `Only https://github.com/owner/repo URLs (or owner/repo) are supported.` appears without making any network request.
+- **Inspect Updates page.** Run `control-mixtape browser --run-id updates-check goto /skills/updates`, `control-mixtape browser --run-id updates-check snapshot --aria --path updates/list.aria.txt`, and `control-mixtape browser --run-id updates-check screenshot --path updates/list-desktop.png --viewport desktop`.
+- **Full GitHub stand-in verification.** Run `cd e2e && npx playwright test journeys/day-in-the-life/updates-fringe-cases.spec.mjs` to exercise Check for updates, Update all, clashes, Select all/none, and stale-pin refusal against the sandboxed fake GitHub server (`e2e/lib/github.mjs`).
 
 ## Journeys
 Driven by HTTP tests through the router against a stand-in GitHub API with real git

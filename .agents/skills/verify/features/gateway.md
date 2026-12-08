@@ -24,17 +24,6 @@ signed update's `mcp.toml`.
 - `GET /mcp/{name}/tools`
 - `POST /mcp/{name}/probe`
 - `POST /mcp/{name}/try`
-- `GET /mcp/activity`
-- `GET /api/admin/mcp/activity`
-- `GET /mcp/approve/{id}`
-- `POST /mcp/approve/{id}`
-- `GET /mcp/connect/{id}`
-- `POST /mcp/connect/{id}`
-- `POST /mcp/{name}/oauth/start`
-- `GET /mcp/{name}/oauth/callback`
-- `GET /mcp/{name}/tools`
-- `POST /mcp/{name}/probe`
-- `POST /mcp/{name}/try`
 
 ## Sub-features
 - **Tokens**: mixtaped asks `POST /api/gateway/token` with its client token and gets an
@@ -62,15 +51,27 @@ signed update's `mcp.toml`.
 - **Secrets on the MCP page**: Secrets section, Add secret (name + write-only field) and per key Set/Replace and Remove, each behind a fresh passkey tap (`set_key`, `drop_key:<name>`). The answer is a redirect; the page never holds a key, not even as a value attribute.
 - **Import (with its key)**: Outside Mixtape, a server whose Pi, Antigravity or Codex config holds one key gets "Import (with its key)"; the confirmation page names each step (store the key, add to mcp.toml, remove the entry from the agent's file, keep a copy without the key) and a fresh tap (`bring_in_key`) does them. The agent's file must hold the bytes the page was made from, checked before anything moves and again before it is rewritten. Claude Code's `~/.claude.json` is never edited.
 - **Built-in Mixtape MCP server (`/gateway/mixtape`)**: Streamable HTTP JSON-RPC endpoint authenticated strictly by each machine's `atg_…` gateway token, reserving the server name `"mixtape"`. Exposes read tools (`mixtape_status`, `list_skills`, `read_skill`, `list_hooks`, `read_hook`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_mcp_servers`, `list_machines`, `list_review_items`), write/propose tools (`upsert_skill`, `delete_skill`, `set_skill_placement`, `upsert_instruction`, `upsert_memory`, `set_skill_agents`, `add_skill_from_github`, `bring_in`), and `request_secret_link` (creates a 30-minute single-use `/mcp/connect/{id}` URL so agents never ask users to paste secrets into chat). Inputs are validated (secrets refused; for an agent, text the content scanner flags refused and no file written executable; no `upsert_hook`: hooks are the owner's, decision 0109), committed atomically via `mixtape-web::change` with `Mixtape-Change: mcp`, logged without arguments/results, and never sign or store a release without a passkey tap. `mixtaped` auto-wires `"mixtape"` into Claude Code, OpenCode, and Pi when a paired machine has a gateway token.
-- **Unified lazy meta-endpoint (`/gateway/all`) & stdio proxy (`mixtaped mcp-proxy`)**: reserves `"all"` alongside `"mixtape"`, exposing `search`, `describe`, `call`, and `resume` across every gateway server permitted to the calling machine (decision 0114). `mixtaped mcp-proxy [server|all]` bridges stdio-only harnesses to `<hub>/gateway/<server>` using the machine's local gateway token file.
+- **Unified lazy meta-endpoint (`/gateway/all`) & stdio proxy (`mxtp mcp-proxy`)**: reserves `"all"` alongside `"mixtape"`, exposing `search`, `describe`, `call`, and `resume` across every gateway server permitted to the calling machine (decision 0114). Setting `gateway_mode = "unified"` in `mcp.toml` (decision 0120) wires only `"mixtape"` + `"mixtape-gateway"` into Claude Code, OpenCode, Pi (native HTTP + token file) and Codex / Antigravity (via stdio `mxtp mcp-proxy`).
 - **Passkey-backed human tool approvals (`/mcp/approve/{id}`)**: `approve_tools` globs and `approve_destructive = true` pause matching calls in memory (15-min TTL, single-use, machine-bound `apr_…`), returning the approval URL; after the owner approves in the hub UI, the agent resumes once via `resume` or `_mixtape_approval_id`.
 - **Hub-managed OAuth2 & browser connect links (`/mcp/{name}/oauth/*`, `/mcp/connect/{id}`)**: remote servers with `auth = "oauth2"` run RFC 9728/8414 discovery, RFC 7591 dynamic client registration, PKCE S256, keystore token storage, and automatic refresh. `/mcp/connect/{id}` and `/mcp/approve/{id}` are excluded from HTTP compression.
 - **Tools Explorer, probes & Try tool (`/mcp/{name}/tools`, `/probe`, `/try`)**: passive `tools/list` cache plus explicit `initialize` + `tools/list` reachability/credential probes, effect badges (`Reads only`, `Makes changes`, `Can delete`), and an owner-only Try tool form.
-- **Response secret-masking & Activity log (`/mcp/activity`, `/api/admin/mcp/activity`)**: `MaskSet` scrubs raw, base64, and URL-encoded keystore/OAuth secrets from upstream headers, JSON-RPC answers/errors, and bodies up to 1 MiB; every call records a `call_…` reference, verdict, duration, and status, filterable in the UI and via `mixtaped mcp activity`.
-- **CLI**: `mixtape-hub keystore list|set|remove|export|restore`, `mixtaped mcp-proxy [server|all]`, `mixtaped mcp activity`.
+- **Response secret-masking & Activity log (`/mcp/activity`, `/api/admin/mcp/activity`)**: `MaskSet` scrubs raw, base64, and URL-encoded keystore/OAuth secrets from upstream headers, JSON-RPC answers/errors, and bodies up to 1 MiB; every call records a `call_…` reference, verdict, duration, and status, filterable in the UI and via `mxtp mcp activity`.
+- **CLI**: `mxtp hub keystore list|set|remove|export|restore`, `mxtp mcp-proxy [server|all]`, `mxtp mcp activity`.
 
-## How to get to it (owner's view)
-Machines → a paired client's "Gateway:" line; Settings → MCP gateway use.
+## How to get to it (user POV)
+- Left side banner → **MCP** (gateway servers, secrets, **Tools** explorer, **Activity** log).
+- Left side banner → **Machines** → a paired client's **Gateway** line (**Revoke gateway**).
+- Terminal: `mxtp hub keystore list`, `mxtp mcp activity`, `mxtp mcp-proxy all`.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id gw-check`) and `control-mixtape doctor --run-id gw-check` passed.
+
+- **Inspect MCP page and Activity log.** Run `control-mixtape browser --run-id gw-check goto /mcp`, `control-mixtape browser --run-id gw-check screenshot --path gateway/mcp.png --viewport desktop`, then `control-mixtape browser --run-id gw-check goto /mcp/activity` and `control-mixtape browser --run-id gw-check snapshot --aria --path gateway/activity.aria.txt`. Both render `200` with zero console errors.
+- **Check keystore via CLI.** Run `control-mixtape hub-cli --run-id gw-check -- keystore list`. Exits `0` without printing any secret value.
+- **Pair a machine and verify gateway token issuance.** Run `control-mixtape pair --run-id gw-check laptop` and `control-mixtape mxtp --run-id gw-check laptop -- status`. Machine applies the signed update and reports `Last applied update: 1`.
 
 ## Journeys
 `e2e/journeys/distribute/gateway.spec.mjs`: a key set with the CLI, a remote server sent in an update, an agent calling it with its gateway token, the use log in Settings and revoking with a tap, at 1280, 390 and 320 wide · mixtaped replaces a token the hub no longer holds on its next run, and after a revoke fetches none and reports it.
@@ -85,7 +86,7 @@ tools, secret refusal, git commits, no-release invariant, audit log), `crates/mi
 Screenshots of Machines with a gateway line and the revoke tap, and of Settings' use log.
 
 ## Gaps
-- The MCP page doesn't yet list gateway servers or set keys (phase 2 of the slice).
+- Browser E2E journeys for `/mcp/approve/{id}` passkey approval resume, `/mcp/{name}/tools` Try tool, and OAuth2 `/mcp/connect/{id}` currently rely on Rust integration tests (`crates/mixtape-gateway/tests/executor_features.rs` and `crates/mixtape-web/tests/core_mcp.rs`) rather than Playwright specs.
 
 ## Gotchas
 - The gateway serves nothing until an update is signed after `mcp.toml` gains a hub or

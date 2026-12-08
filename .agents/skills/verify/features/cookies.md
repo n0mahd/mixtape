@@ -50,3 +50,32 @@ forms and drawers target so browser cookie-banner blockers don't hide Mixtape's 
 - **CLI**: list (metadata only), revoke, off. No keep, turn-on or revoke-all with a CLI
   token.
 - **Home**: "N new domains seen on <machine>" in To review → `/cookies?show=new`.
+
+## How to get to it (user POV)
+- Left side banner → **Settings** → **Cookies** switch (turn on with a fresh passkey tap).
+- Once enabled: left side banner → **Cookies** (5th stripe, cyan, right after MCP) or the cyan-striped **Cookies** tile on Home.
+- Terminal: `mxtp cookies status|list|sync|revoke|off`.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id cookies-check`) and `control-mixtape doctor --run-id cookies-check` passed.
+
+- **Confirm off-by-default state.** Run `control-mixtape browser --run-id cookies-check goto /cookies` and `control-mixtape browser --run-id cookies-check snapshot --aria --path cookies/off.aria.txt`. The page renders a single "Cookies are off" sheet with a **Turn on…** control; the side banner hides Cookies.
+- **Capture proof.** Run `control-mixtape browser --run-id cookies-check screenshot --path cookies/off-desktop.png --viewport desktop` and `--viewport phone` (`horizontalOverflow: false`, `errors: []`).
+- **Full capture/vault/injection verification.** Run `cd e2e && npx playwright test journeys/cookies/cookies.spec.mjs` to exercise passkey enablement, source upload, vault encryption, real Chromium sink injection, revoke, and disable.
+
+## Journeys
+`e2e/journeys/cookies/cookies.spec.mjs`:
+- `cookies: off by default, turned on with a passkey, kept, injected into a real Chromium, revoked, off again`
+
+## Evidence
+Screenshots of `/cookies` (off, on, kept domains, machine roles, drawer, revoked) at desktop and phone widths; encrypted vault files under `<state>/cookies/vault/*.age` (verified never plaintext); real Chromium sink cookie jar before and after injection/revocation; zero cookie values in HTML, CLI JSON, `index.json`, or `hub.log`.
+
+## Gaps
+- iOS Safari Web Extension sync (`ios/MixtapeExtension/`) is verified via Xcode unit tests (`ios/MixtapeTests/`) rather than Linux Playwright.
+
+## Gotchas
+- Rendered HTML forms target `/browser-signins/*` and `/settings/browser-signins` aliases so browser cookie-banner blockers don't hide Mixtape's controls.
+- Turning Cookies off empties `<state>/cookies/vault/` and resets every machine role to Off; re-enabling requires a fresh passkey tap (`cookies_on`).

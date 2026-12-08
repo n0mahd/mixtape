@@ -104,3 +104,31 @@ repo turns it on from Settings; off, every route here answers 404 and nothing is
   `~/.local/state/mixtape-client/replaced/<date>/`. `[artifacts] mirror = false` or
   `max_mb` in `client.toml` turns it off or caps it (newest kept). Off on the hub, the
   hook and skill are removed on the next pass.
+
+## How to get to it (user POV)
+- Left side banner → **Settings** → **Artifacts** switch (turns on `mixtape/artifacts.toml`).
+- Once enabled: left side banner → **Artifacts** (unstriped, below Machines) or the unstriped **Artifacts** tile on Home.
+- Terminal: `mxtp settings artifacts on|off`, `mxtp artifacts publish <dir>`, `mxtp artifacts list`.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id artifacts-check`) and `control-mixtape doctor --run-id artifacts-check` passed.
+
+- **Confirm off-by-default gate.** Run `control-mixtape browser --run-id artifacts-check goto /artifacts`. Answers `404` while Artifacts is off in Settings.
+- **Full end-to-end Artifacts verification.** Run `cd e2e && npx playwright test journeys/artifacts/artifacts.spec.mjs` to exercise enabling in Settings, folder/zip publish, sandboxed preview CSP (`sandbox` without `allow-same-origin`), versions/promote, comments, password-protected share links, custom domains, and client machine mirror.
+
+## Journeys
+`e2e/journeys/artifacts/artifacts.spec.mjs`:
+- `artifacts: off by default, on in Settings, sandboxed preview, versions, comments, share link, domains, mirror`
+
+## Evidence
+Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/desktop widths), versions, comments, share links, and domains; HTTP CSP header assertions on `/a/<slug>` and non-artifact routes; read-only mirror permissions (`0444`/`0555`) under `world/machines/<name>/.local/share/mixtape/artifacts/`.
+
+## Gaps
+- Real public DNS TXT propagation and Caddy on-demand TLS against external networks are mocked at the DNS/probe boundary in `artifacts.spec.mjs`.
+
+## Gotchas
+- Only the artifact viewer page adds `frame-src 'self'` to its CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.
+- Turning Artifacts off answers `404` on all `/artifacts*` and `/a/*` routes without deleting stored versions on disk.

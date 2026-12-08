@@ -1,0 +1,628 @@
+#!/usr/bin/env node
+// Interactive verification control harness for Mixtape (`control-mixtape`).
+// Manages isolated Mixtape worlds (mxtp hub + Tailscale-identity proxy + Chromium with
+// virtual WebAuthn passkey + fake client machines) so agents can launch, doctor, drive,
+// capture evidence, and clean up without touching the owner's real home or live hub.
+
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+
+const REPO = path.resolve(import.meta.dirname, "../../../..");
+const VERIFY_ROOT = path.join(REPO, "target/verify");
+const BIN = path.join(REPO, "target/debug/mxtp");
+const DAEMON = path.join(import.meta.dirname, "daemon.mjs");
+
+const DOCTOR_SCREENS = [
+  "/",
+  "/skills",
+  "/instructions",
+  "/memory",
+  "/hooks",
+  "/mcp",
+  "/cookies",
+  "/machines",
+  "/settings",
+  "/skills/updates",
+  "/skills/add-github",
+];
+
+function die(msg, code = 1) {
+  process.stderr.write(`control-mixtape: ${msg}\n`);
+  process.exit(code);
+}
+
+function validateRunId(id) {
+  if (!/^[a-zA-Z0-9._-]+$/.test(id) || id === "." || id === "..") {
+    die(`invalid --run-id "${id}" (use letters, digits, ., _, -)`);
+  }
+  return id;
+}
+
+function pidAlive(pid) {
+  if (!pid || !Number.isInteger(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sandboxEnv(home, extra = {}) {
+  return {
+    PATH: process.env.PATH,
+    LANG: "C.UTF-8",
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_DATA_HOME: path.join(home, ".local/share"),
+    XDG_STATE_HOME: path.join(home, ".local/state"),
+    XDG_CACHE_HOME: path.join(home, ".cache"),
+    GIT_CONFIG_GLOBAL: path.join(home, ".gitconfig"),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    ...extra,
+  };
+}
+
+function runDirFor(runId) {
+  if (runId) return path.join(VERIFY_ROOT, validateRunId(runId));
+  const latest = path.join(VERIFY_ROOT, "latest-control");
+  if (!fs.existsSync(latest)) {
+    die("no active run found; pass --run-id <id> or run `control-mixtape launch` first");
+  }
+  return fs.realpathSync(latest);
+}
+
+function loadState(runId) {
+  const dir = runDirFor(runId);
+  const p = path.join(dir, "state.json");
+  if (!fs.existsSync(p)) die(`missing state file ${p}`);
+  return JSON.parse(fs.readFileSync(p, "utf8"));
+}
+
+async function controlCall(state, endpoint, body = null) {
+  const res = await fetch(`http://127.0.0.1:${state.controlPort}${endpoint}`, {
+    method: body === null ? "GET" : "POST",
+    headers: {
+      "x-control-token": state.controlToken,
+      ...(body !== null ? { "content-type": "application/json" } : {}),
+    },
+    ...(body !== null ? { body: JSON.stringify(body) } : {}),
+  });
+  const data = await res.json();
+  if (!res.ok) die(data.error ?? `control call ${endpoint} failed (${res.status})`);
+  return data;
+}
+
+function rawSocketGet(socketPath, urlPath) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath, path: urlPath, method: "GET" }, (res) => {
+      let data = "";
+      res.on("data", (c) => (data += c));
+      res.on("end", () => resolve({ status: res.statusCode, body: data }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function extractGlobalOpts(argv) {
+  let runId = null;
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--run-id") {
+      runId = argv[++i];
+    } else if (argv[i] === "--") {
+      rest.push(...argv.slice(i));
+      break;
+    } else {
+      rest.push(argv[i]);
+    }
+  }
+  return { runId, rest };
+}
+
+function parseFlags(argv) {
+  const flags = {};
+  const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      pos.push(...argv.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      if (["exact", "wait-nav", "aria", "full-page", "clear", "no-build", "signed-out", "read-only"].includes(key)) {
+        flags[key] = true;
+      } else {
+        flags[key] = argv[++i];
+      }
+    } else {
+      pos.push(a);
+    }
+  }
+  return { flags, pos };
+}
+
+async function cmdLaunch(runIdArg, argv) {
+  const { flags } = parseFlags(argv);
+  const runId = validateRunId(
+    runIdArg ?? `ctrl-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}`,
+  );
+  const runDir = path.join(VERIFY_ROOT, runId);
+  const statePath = path.join(runDir, "state.json");
+  if (fs.existsSync(statePath)) {
+    const prev = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (pidAlive(prev.daemonPid) || pidAlive(prev.hubPid)) {
+      die(`run "${runId}" is already running (hubPid=${prev.hubPid}, daemonPid=${prev.daemonPid})`);
+    }
+  }
+
+  if (!flags["no-build"] || !fs.existsSync(BIN)) {
+    execFileSync("cargo", ["build", "-q", "-p", "mixtape-cli", "--bin", "mxtp"], {
+      cwd: REPO,
+      stdio: "inherit",
+    });
+  }
+
+  fs.mkdirSync(runDir, { recursive: true });
+  const daemonLog = path.join(runDir, "daemon.log");
+  const logFd = fs.openSync(daemonLog, "a");
+  const daemonArgs = [DAEMON, "--run-dir", runDir, "--run-id", runId];
+  if (flags["signed-out"]) daemonArgs.push("--signed-out");
+  if (flags["read-only"]) daemonArgs.push("--read-only");
+
+  const child = spawn(process.execPath, daemonArgs, {
+    cwd: REPO,
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+  });
+  child.unref();
+
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(statePath)) {
+      try {
+        const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        if (st.ready && st.daemonPid === child.pid) {
+          const link = path.join(VERIFY_ROOT, "latest-control");
+          fs.rmSync(link, { force: true });
+          fs.symlinkSync(runDir, link);
+          console.log(
+            JSON.stringify(
+              {
+                runId: st.runId,
+                url: st.url,
+                buildRev: st.buildRev,
+                hubPid: st.hubPid,
+                daemonPid: st.daemonPid,
+                signedIn: st.signedIn,
+                evidenceDir: st.evidenceDir,
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+      } catch {}
+    }
+    if (!pidAlive(child.pid)) {
+      const log = fs.existsSync(daemonLog) ? fs.readFileSync(daemonLog, "utf8") : "";
+      die(`daemon exited early:\n${log}`);
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const log = fs.existsSync(daemonLog) ? fs.readFileSync(daemonLog, "utf8") : "";
+  die(`timed out waiting for launch:\n${log}`);
+}
+
+async function cmdDoctor(runId) {
+  const state = loadState(runId);
+  const checks = [];
+  let ok = true;
+  const record = (name, pass, detail) => {
+    checks.push({ name, pass, detail });
+    if (!pass) ok = false;
+  };
+
+  record("daemon_alive", pidAlive(state.daemonPid), `pid=${state.daemonPid}`);
+  record("hub_alive", pidAlive(state.hubPid), `pid=${state.hubPid}`);
+
+  const headRev = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+    cwd: REPO,
+    encoding: "utf8",
+  }).trim();
+  record(
+    "build_revision",
+    state.buildRev === headRev,
+    `launched=${state.buildRev} head=${headRev}`,
+  );
+
+  let health = null;
+  try {
+    health = await controlCall(state, "/health");
+    record("control_health", Boolean(health.ok), `url=${health.url} signedIn=${health.signedIn}`);
+    record(
+      "browser_errors",
+      health.errors.length === 0,
+      health.errors.length === 0 ? "0 errors" : health.errors.join("; "),
+    );
+  } catch (e) {
+    record("control_health", false, String(e));
+  }
+
+  // Raw socket without Tailscale-User-Login must return 403.
+  try {
+    const raw = await rawSocketGet(state.socket, "/");
+    record("auth_gate_403", raw.status === 403, `raw_socket_status=${raw.status}`);
+  } catch (e) {
+    record("auth_gate_403", false, String(e));
+  }
+
+  // Core screens via proxy must return 200.
+  const failedScreens = [];
+  for (const p of DOCTOR_SCREENS) {
+    if (state.readOnly && (p === "/settings" || p === "/skills/add-github")) continue;
+    try {
+      const r = await fetch(`${state.url}${p}`);
+      if (r.status !== 200) failedScreens.push(`${p}:${r.status}`);
+    } catch (e) {
+      failedScreens.push(`${p}:err`);
+    }
+  }
+  record(
+    "core_screens",
+    failedScreens.length === 0,
+    failedScreens.length === 0 ? `${DOCTOR_SCREENS.length} screens 200` : failedScreens.join(", "),
+  );
+
+  // Isolated repos inside runDir.
+  const isolated =
+    state.knowledge.startsWith(state.worldRoot) &&
+    fs.existsSync(path.join(state.knowledge, ".git")) &&
+    fs.existsSync(path.join(state.projectsDir, "shop/.git"));
+  record("isolated_repos", isolated, state.knowledge);
+
+  console.log(JSON.stringify({ ok, runId: state.runId, url: state.url, checks }, null, 2));
+  if (!ok) {
+    if (fs.existsSync(state.hubLog)) {
+      const lines = fs.readFileSync(state.hubLog, "utf8").trim().split("\n").slice(-20);
+      process.stderr.write(`--- tail ${state.hubLog} ---\n${lines.join("\n")}\n`);
+    }
+    process.exit(1);
+  }
+}
+
+async function cmdBrowser(runId, argv) {
+  const state = loadState(runId);
+  const action = argv[0];
+  if (!action) die("browser requires a subcommand: goto|click|fill|select|check|uncheck|wait|snapshot|screenshot|text|errors");
+  const { flags, pos } = parseFlags(argv.slice(1));
+
+  const mapPath = (p) => {
+    if (!p) return undefined;
+    return path.isAbsolute(p) ? p : path.join(state.evidenceDir, p);
+  };
+
+  let res;
+  if (action === "goto") {
+    if (!pos[0]) die("browser goto requires a path or URL");
+    res = await controlCall(state, "/browser/goto", { target: pos[0] });
+  } else if (action === "click") {
+    res = await controlCall(state, "/browser/click", {
+      role: flags.role,
+      name: flags.name,
+      exact: Boolean(flags.exact),
+      label: flags.label,
+      text: flags.text,
+      selector: flags.selector,
+      nth: flags.nth,
+      waitNav: Boolean(flags["wait-nav"]),
+      timeout: flags.timeout ? Number(flags.timeout) : undefined,
+    });
+  } else if (action === "fill") {
+    res = await controlCall(state, "/browser/fill", {
+      role: flags.role,
+      name: flags.name,
+      exact: Boolean(flags.exact),
+      label: flags.label,
+      placeholder: flags.placeholder,
+      selector: flags.selector,
+      nth: flags.nth,
+      value: flags.value ?? "",
+    });
+  } else if (action === "select") {
+    res = await controlCall(state, "/browser/select", {
+      label: flags.label,
+      selector: flags.selector,
+      value: flags.value,
+    });
+  } else if (action === "check" || action === "uncheck") {
+    res = await controlCall(state, `/browser/${action}`, {
+      role: flags.role,
+      name: flags.name,
+      exact: Boolean(flags.exact),
+      label: flags.label,
+      selector: flags.selector,
+      nth: flags.nth,
+    });
+  } else if (action === "wait") {
+    res = await controlCall(state, "/browser/wait", {
+      url: flags.url,
+      text: flags.text,
+      role: flags.role,
+      name: flags.name,
+      selector: flags.selector,
+      timeout: flags.timeout ? Number(flags.timeout) : undefined,
+    });
+  } else if (action === "snapshot") {
+    res = await controlCall(state, "/browser/snapshot", {
+      selector: flags.selector,
+      path: mapPath(flags.path),
+    });
+    if (flags.path) {
+      console.log(JSON.stringify({ url: res.url, path: res.path }, null, 2));
+    } else {
+      console.log(res.aria);
+    }
+    return;
+  } else if (action === "screenshot") {
+    if (!flags.path) die("browser screenshot requires --path <file>");
+    res = await controlCall(state, "/browser/screenshot", {
+      path: mapPath(flags.path),
+      viewport: flags.viewport,
+      fullPage: flags["full-page"] !== undefined ? Boolean(flags["full-page"]) : true,
+    });
+  } else if (action === "text") {
+    res = await controlCall(state, "/browser/text", { selector: flags.selector });
+    console.log(res.text);
+    return;
+  } else if (action === "errors") {
+    res = await controlCall(state, "/browser/errors", { clear: Boolean(flags.clear) });
+  } else {
+    die(`unknown browser subcommand "${action}"`);
+  }
+  console.log(JSON.stringify(res, null, 2));
+}
+
+function runSubprocess(bin, args, env, cwd) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+  });
+}
+
+async function cmdHubCli(runId, argv) {
+  const state = loadState(runId);
+  const args = argv[0] === "--" ? argv.slice(1) : argv;
+  const r = await runSubprocess(
+    state.bin,
+    ["hub", ...args],
+    sandboxEnv(state.home, { MIXTAPE_HUB_CONFIG: state.hubConfig }),
+    state.worldRoot,
+  );
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.stderr) process.stderr.write(r.stderr);
+  process.exit(r.code);
+}
+
+function ensureMachineHome(state, name) {
+  if (!/^[a-zA-Z0-9._-]+$/.test(name)) die(`invalid machine name "${name}"`);
+  const home = path.join(state.worldRoot, "machines", name);
+  fs.mkdirSync(home, { recursive: true });
+  const gitcfg = path.join(home, ".gitconfig");
+  if (!fs.existsSync(gitcfg)) {
+    fs.writeFileSync(
+      gitcfg,
+      "[user]\n\tname = Mixtape Verify\n\temail = verify@example.invalid\n",
+    );
+  }
+  return home;
+}
+
+async function cmdMxtp(runId, argv) {
+  const state = loadState(runId);
+  const machine = argv[0];
+  if (!machine) die("mxtp requires <machine> -- <args...>");
+  const rest = argv[1] === "--" ? argv.slice(2) : argv.slice(1);
+  const home = ensureMachineHome(state, machine);
+  const r = await runSubprocess(state.bin, rest, sandboxEnv(home), home);
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.stderr) process.stderr.write(r.stderr);
+  process.exit(r.code);
+}
+
+async function cmdPair(runId, argv) {
+  const state = loadState(runId);
+  const bare = argv.includes("--bare");
+  const pos = argv.filter((a) => !a.startsWith("--"));
+  const machine = pos[0] ?? "laptop";
+  const home = ensureMachineHome(state, machine);
+  if (!bare) {
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+  }
+  const codeOut = await runSubprocess(
+    state.bin,
+    ["hub", "pair-code"],
+    sandboxEnv(state.home, { MIXTAPE_HUB_CONFIG: state.hubConfig }),
+    state.worldRoot,
+  );
+  if (codeOut.code !== 0) die(`pair-code failed: ${codeOut.stderr || codeOut.stdout}`);
+  // Extract code from `... | sh -s -- <CODE>` or `mxtp pair <url> <CODE>`.
+  const shMatch = codeOut.stdout.match(/sh\s+-s\s+--\s+([A-Za-z0-9-]+)/);
+  const pairMatch = codeOut.stdout.match(/pair\s+\S+\s+([A-Za-z0-9-]+)/);
+  const code = shMatch?.[1] ?? pairMatch?.[1];
+  if (!code) die(`could not parse pair code from:\n${codeOut.stdout}`);
+
+  const paired = await runSubprocess(
+    state.bin,
+    ["pair", state.url, code, "--machine", machine],
+    sandboxEnv(home),
+    home,
+  );
+  if (paired.code !== 0) die(`mxtp pair failed:\n${paired.stdout}\n${paired.stderr}`);
+
+  const applied = await runSubprocess(state.bin, ["run"], sandboxEnv(home), home);
+  console.log(
+    JSON.stringify(
+      {
+        machine,
+        home,
+        pairExit: paired.code,
+        runExit: applied.code,
+        runOut: (applied.stdout + applied.stderr).trim(),
+      },
+      null,
+      2,
+    ),
+  );
+  if (applied.code !== 0) process.exit(applied.code);
+}
+
+async function cmdGit(runId, argv) {
+  const state = loadState(runId);
+  const which = argv[0];
+  const rest = argv[1] === "--" ? argv.slice(2) : argv.slice(1);
+  const map = {
+    knowledge: state.knowledge,
+    "public-skills": state.publicSkills,
+    shop: path.join(state.projectsDir, "shop"),
+  };
+  const dir = map[which];
+  if (!dir) die(`git target must be knowledge, public-skills, or shop (got "${which}")`);
+  const r = await runSubprocess("git", rest, sandboxEnv(state.home), dir);
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.stderr) process.stderr.write(r.stderr);
+  process.exit(r.code);
+}
+
+function makeWritable(dir) {
+  if (!fs.existsSync(dir)) return;
+  let st;
+  try {
+    st = fs.lstatSync(dir);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    try {
+      fs.chmodSync(dir, st.mode | 0o700);
+    } catch {}
+    for (const entry of fs.readdirSync(dir)) {
+      makeWritable(path.join(dir, entry));
+    }
+  } else {
+    try {
+      fs.chmodSync(dir, st.mode | 0o600);
+    } catch {}
+  }
+}
+
+async function cmdCleanup(runId) {
+  const state = loadState(runId);
+  try {
+    await controlCall(state, "/shutdown", {});
+  } catch {}
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && (pidAlive(state.daemonPid) || pidAlive(state.hubPid))) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  for (const pid of [state.hubPid, state.daemonPid]) {
+    if (pidAlive(pid)) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  for (const pid of [state.hubPid, state.daemonPid]) {
+    if (pidAlive(pid)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {}
+    }
+  }
+  if (state.runtime) fs.rmSync(state.runtime, { recursive: true, force: true });
+  // Remove scratch world state (mxtp makes source trees read-only), NEVER evidence/ or hub.log.
+  makeWritable(state.worldRoot);
+  fs.rmSync(state.worldRoot, { recursive: true, force: true });
+  const cleaned = { ...state, ready: false, cleanedUp: true, cleanedUpAt: new Date().toISOString() };
+  fs.writeFileSync(path.join(state.runDir, "state.json"), `${JSON.stringify(cleaned, null, 2)}\n`, {
+    mode: 0o600,
+  });
+  const evidenceExists = fs.existsSync(state.evidenceDir);
+  console.log(
+    JSON.stringify(
+      {
+        runId: state.runId,
+        hubStopped: !pidAlive(state.hubPid),
+        daemonStopped: !pidAlive(state.daemonPid),
+        worldRemoved: !fs.existsSync(state.worldRoot),
+        evidencePreserved: evidenceExists,
+        evidenceDir: state.evidenceDir,
+      },
+      null,
+      2,
+    ),
+  );
+  if (!evidenceExists) process.exit(1);
+}
+
+function usage() {
+  console.log(`Usage: control-mixtape [--run-id <id>] <command> [options]
+
+Commands:
+  launch [--no-build] [--signed-out] [--read-only]   Start an isolated Mixtape world
+  doctor                                             Verify instance health, auth gate, screens, build
+  browser goto|click|fill|select|check|uncheck|wait|snapshot|screenshot|text|errors
+  hub-cli -- <mxtp-hub-args...>                      Run mxtp hub subcommands in this world
+  pair [machine]                                     Pair a fake client machine and run mxtp run
+  mxtp <machine> -- <args...>                        Run mxtp inside a fake client machine's HOME
+  git <knowledge|public-skills|shop> -- <args...>    Inspect git state inside the world's repos
+  cleanup                                            Stop this run's PIDs & remove world (keeps evidence/)`);
+}
+
+const { runId, rest } = extractGlobalOpts(process.argv.slice(2));
+const cmd = rest[0];
+const sub = rest.slice(1);
+
+switch (cmd) {
+  case "launch":
+    await cmdLaunch(runId, sub);
+    break;
+  case "doctor":
+    await cmdDoctor(runId);
+    break;
+  case "browser":
+    await cmdBrowser(runId, sub);
+    break;
+  case "hub-cli":
+    await cmdHubCli(runId, sub);
+    break;
+  case "pair":
+    await cmdPair(runId, sub);
+    break;
+  case "mxtp":
+    await cmdMxtp(runId, sub);
+    break;
+  case "git":
+    await cmdGit(runId, sub);
+    break;
+  case "cleanup":
+    await cmdCleanup(runId);
+    break;
+  default:
+    usage();
+    process.exit(cmd ? 1 : 0);
+}

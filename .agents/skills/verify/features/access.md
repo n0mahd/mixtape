@@ -15,6 +15,10 @@
 - `POST /auth/app/poll`
 - `GET /auth/app/approve/{id}`
 - `POST /auth/app/approve/{id}`
+- `POST /auth/app/confirm/start` (desktop app fresh-tap confirmation through the browser)
+- `POST /auth/app/confirm/poll`
+- `GET /auth/app/confirm/{id}`
+- `POST /auth/app/confirm/{id}`
 - `GET /settings`
 - `POST /settings`
 - `POST /settings/keys/{id}/remove`
@@ -43,19 +47,31 @@
   authenticator), remove one (not the last: no button, plus a nudge to add a second); a
   removed passkey can't sign in; the two switches (send on save, push project repos) save
   and change the editor's note and send behaviour.
-- Desktop app sign-in: in a webview whose user agent carries `MixtapeDesktop/`, Sign in
-  shows a six-digit code and opens the approval link in the browser; the signed-in owner
-  sees the same code there and approves with a fresh tap; the app then lands on `next`
-  signed in. The link works once and expires after five minutes; other taps in the app
-  open their page in the browser.
-- CLI tokens: create (shown once as `mixtaped login <hub>` and the token beside it, each with
+- Desktop app sign-in & browser confirmation: in a webview whose user agent carries
+  `MixtapeDesktop/`, Sign in shows a six-digit code and opens `/auth/app/approve/{id}` in
+  the system browser; actions needing a fresh passkey tap call `/auth/app/confirm/start`
+  and poll `/auth/app/confirm/poll` until the owner approves `/auth/app/confirm/{id}` in
+  their browser, returning a session-bound grant. Links work once and expire after five
+  minutes.
+- CLI tokens: create (shown once as `mxtp login <hub>` and the token beside it, each with
   a Copy button; the token is pasted at the hidden prompt, never put on a command line), listed
   after reload without the secret, works on `/api/admin/machines`, revoke → 401; a blank
   name is refused with a reason.
 
-## How to get to it (owner's view)
-Rail foot: **Sign in to edit** / **Settings** / **Sign out**; on a phone the same three
-as icons in the top bar (named by their titles). Setup link from `mixtape-hub setup` on the hub.
+## How to get to it (user POV)
+Left side banner footer: **Sign in to edit** / **Settings** / **Sign out**; on a phone the
+same three appear as icons in the top bar. Setup link from `mxtp hub setup` on the hub.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Run `control-mixtape launch --run-id access-check` and `control-mixtape doctor --run-id access-check` (enrols the first passkey and lands signed in).
+
+- **Confirm Settings & passkey state.** Run `control-mixtape browser --run-id access-check goto /settings` and `control-mixtape browser --run-id access-check snapshot --aria --path access/settings.aria.txt`. The page shows the enrolled `Verify passkey` entry and **Background sync** in the `Synced` state.
+- **Sign out and verify read-only gate.** Run `control-mixtape browser --run-id access-check click --role button --name "Sign out" --exact`, then `control-mixtape browser --run-id access-check goto /settings`. The browser redirects to `/signin?next=%2Fsettings`.
+- **Verify CLI token via `mxtp hub`.** Run `control-mixtape hub-cli --run-id access-check -- setup` to verify a one-time setup URL is printed cleanly.
+- **Proof.** Capture desktop and phone screenshots via `control-mixtape browser --run-id access-check screenshot --path access/signin-desktop.png --viewport desktop` and `--viewport phone` (`horizontalOverflow: false`, `errors: []`).
 
 ## Journeys
 `e2e/journeys/access/access.spec.mjs` (serial, one hub with no passkey at start):

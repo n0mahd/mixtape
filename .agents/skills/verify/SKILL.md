@@ -1,216 +1,169 @@
 ---
 name: verify
-description: Verify Mixtape end to end, every feature, and look at it. Starts a throwaway hub and client machines, drives the real UI in Chromium with a real (virtual) passkey, runs real mixtaped and real harness binaries, checks security, visuals, accessibility and speed, and leaves screenshots, video and a report. Use after any change to Mixtape before saying it works, when asked to verify, test end to end, QA, check visually, or "make sure everything still works", and to keep the feature map current (see Maintain).
+description: Verify Mixtape end to end across its web hub, mxtp CLI/client, MCP gateway, synced harness files, and visual/security boundaries. Provides an executable control-mixtape harness (launch, doctor, browser, hub-cli, pair, mxtp, git, cleanup) plus the Playwright E2E, VM, and Rust model suites, with a route-checked feature map. Use after any change to Mixtape before saying it works, when asked to verify, test end to end, QA, check visually, reproduce a bug, or keep the verification map current.
 ---
 
 # Verify Mixtape
 
-Proof that Mixtape works is what the owner would see and what lands on their machines, not
-green unit tests. This skill runs the product for real, in a sandbox, and makes you look
-at it.
+Proof that Mixtape works is what the owner sees in the browser and what lands on their machines — not green unit tests alone. This skill drives the real single `mxtp` binary (`mxtp hub` + `mxtp` client), real Chromium with a CDP virtual WebAuthn passkey, real git repos and bare remotes, and real installed harness binaries inside a disposable sandbox, and preserves proof artifacts across teardown.
 
-Code: `e2e/` (Playwright, Node). Feature map: `features/` next to this file. Evidence:
-`target/verify/<run>/` (`target/verify/latest` points at the newest).
+- **Control CLI:** `.agents/skills/verify/bin/control-mixtape` (interactive launch/doctor/drive/cleanup for cold mid-task verification)
+- **Automated suite:** `e2e/` (Playwright journeys at desktop `1366×900` and phone `Pixel 7` widths)
+- **Feature map:** `.agents/skills/verify/features/README.md` (every hub route is enforced by `cargo test -p mixtape-web --test feature_map`)
+- **Evidence:** `target/verify/<run-id>/evidence/` (interactive runs) and `target/verify/<timestamp>/` (`target/verify/latest` for Playwright runs)
 
-## What a run does
+## Surfaces & isolation
 
-Each spec file gets its own **world** (`e2e/lib/world.mjs`), built from scratch under
-`target/verify/<run>/worlds/`:
-
-- Knowledge, public Skills and a `shop` project as git repos with local bare remotes
-  (`e2e/lib/seed.mjs`), so saves commit and Send pushes exactly as with GitHub.
-- A real `mixtape-hub` on its own Unix socket, with `HOME`, `XDG_*` and `GIT_CONFIG_GLOBAL`
-  inside the world. It never sees the real home folder, Knowledge or harness configs.
-- A proxy on `http://localhost:<port>` that adds `Tailscale-User-Login`, as
-  `tailscale serve` does (and strips one a client sends). It runs as this user, so each
-  world's `hub.toml` names this user's id as `serve_uid` (tailscaled's user, root on a
-  real hub); `tailscaledUid: null` keeps the hub's default.
-- The owner: Chromium with a CDP virtual authenticator, so first-run enrolment, sign-in
-  and signing an update are the real WebAuthn ceremonies (`e2e/lib/owner.mjs`).
-- Client machines (`machine(world, name)`): fake homes where the real `mixtaped` pairs,
-  pulls the signed update and writes every harness's files.
-- Where a journey needs GitHub (Check for updates), a stand-in (`e2e/lib/github.mjs`):
-  the hub's `HTTPS_PROXY` points at it and it answers only `api.github.com`, from a git
-  repo in the world, with a throwaway CA the hub trusts. Nothing reaches the network.
-
-Every journey runs at desktop (1366×900) and phone (Pixel 7) widths, fails on any console
-error or CSP violation, and records a screenshot per meaningful step, a video and a trace.
-
-## Levels
-
-| Level | When | Command (from `e2e/`) |
-|---|---|---|
-| Doctor | Before anything else; after changing `e2e/lib` | `npx playwright test journeys/doctor.spec.mjs` |
-| Touched | After a change: the features it touches (find them in `features/`) | `npx playwright test journeys/<area>` |
-| Full | Before merging to `main` or rolling out | `npm run verify`, then `npm run perf` (alone: timings next to other workers are noise), plus the Rust checks below |
-| Live | After a deploy: a read-only look at the real hub | `MIXTAPE_VERIFY_LIVE=<hub address> npx playwright test journeys/live` |
-| VM | After changing the install script, the systemd units, lingering, the desktop launcher, `mixtaped machines add` or anything clock- or OS-dependent in mixtaped | `npm run vm:bake` (once), then `npm run verify:vm`; on a Mac, `e2e/vm/macos-apfs.sh` (see "VMs") |
-| Nightly | Unattended, on a worker machine | See "Nightly" |
-
-Rust checks that belong to a full run:
-
-- `cargo test -p mixtape-web --test feature_map`: every hub route is in the feature map, and
-  the map lists no dead routes.
-- `cargo test -p mixtape-client --test model`: a bounded model check of how mixtaped accepts
-  updates. It covers every sequence of up to 4 answers from a possibly compromised hub, and
-  checks that no unsigned, older or re-numbered update is ever accepted and no attacker key
-  ever becomes trusted.
+- **Primary surfaces:**
+  1. **Hub web UI** (`mxtp hub` on a Unix socket behind a localhost Tailscale-identity proxy)
+  2. **`mxtp` CLI & client sync** (`mxtp pair`, `mxtp run`, `mxtp status`, `mxtp mcp-proxy`, `mxtp hub …`)
+  3. **MCP gateway** (`/gateway/{server}`, `/gateway/mixtape`, `/gateway/all`)
+- **Secondary surfaces:** Local Mixtape (`mxtp ui`), Desktop app (`desktop/`), iOS Safari extension (`ios/`), public docs (`docs/` — verified with `node docs/build.mjs --check` and `node docs/verify.mjs`).
+- **Isolation:** Every run gets its own directory under `target/verify/<run-id>/`, its own `HOME`, `XDG_*`, `GIT_CONFIG_GLOBAL`, Unix socket under `/tmp/mxtp-v-*`, and free localhost port. Multiple runs can run side by side with distinct `--run-id` values, and `control-mixtape launch` refuses to collide with an already-running `--run-id`. Nothing ever reads or writes the owner's real `~`, `~/Knowledge`, or live hub (except the strictly read-only `journeys/live` check when `MIXTAPE_VERIFY_LIVE` is explicitly set).
 
 ## Launch
 
-1. `cd e2e && npm ci` (first time), then `npx playwright install chromium` if Playwright
-   asks for it.
-2. The first run builds `mixtape-hub` and `mixtaped` (`cargo build`, global setup). A build
-   error stops the run. Fix it first.
-3. Use at most 4 workers (`MIXTAPE_VERIFY_WORKERS`, default 4). Use 2 when other agents
-   share the machine. See the worker limit in the global instructions.
+One-time setup (if `e2e/node_modules` is missing):
+
+```sh
+cd e2e && npm ci && npx playwright install chromium
+```
+
+Start an isolated Mixtape world from an empty data directory (builds `target/debug/mxtp`, seeds `Knowledge`, `Skills`, and `Projects/shop` with local bare remotes, publishes `mxtp-linux-<arch>` to `<state>/dist/`, starts `mxtp hub` + proxy + Chromium with a CDP virtual passkey, waits for Unix socket + HTTP `200` on `/`, and completes first-run passkey enrolment so background sync is active):
+
+```sh
+.agents/skills/verify/bin/control-mixtape launch --run-id <run-id>
+```
+
+Flags:
+- `--no-build` — skip `cargo build -p mixtape-cli --bin mxtp` when `target/debug/mxtp` is already current.
+- `--signed-out` — skip first-run passkey enrolment (to verify first-run or signed-out behavior).
+- `--read-only` — omit `public_url` from `hub.toml` (read-only hub mode).
+
+Output is JSON containing `runId`, `url`, `buildRev`, `hubPid`, `daemonPid`, `signedIn`, and `evidenceDir`. Readiness means HTTP `200` is served and (unless `--signed-out`/`--read-only`) the virtual passkey session is active — never assume readiness from PID or socket existence alone.
 
 ## Doctor
 
-The doctor spec must pass before the rest means anything: every screen returns 200 and
-renders for the owner, and a request with no identity is refused. If it fails, read
-`target/verify/latest/worlds/*/hub.log` first: a hub that didn't start shows why there.
+Run this read-only check before driving anything, and first whenever anything looks off:
+
+```sh
+.agents/skills/verify/bin/control-mixtape doctor --run-id <run-id>
+```
+
+Doctor verifies and prints JSON for all 8 checks (exiting non-zero + tailing `hub.log` on failure):
+1. `daemon_alive` and `hub_alive` (PIDs owned by this run)
+2. `build_revision` (`state.buildRev` matches `git rev-parse --short HEAD`)
+3. `control_health` (supervisor healthy, expected URL and sign-in state)
+4. `browser_errors` (0 console errors / page errors / CSP violations)
+5. `auth_gate_403` (raw Unix socket GET `/` without `Tailscale-User-Login` returns `403`)
+6. `core_screens` (HTTP `200` on `/`, `/skills`, `/skills/updates`, `/skills/add-github`, `/instructions`, `/memory`, `/hooks`, `/mcp`, `/mcp/activity`, `/cookies`, `/machines`, `/settings`)
+7. `isolated_repos` (`Knowledge` and `Projects/shop` are valid git checkouts inside `target/verify/<run-id>/world/`)
+
+For the Playwright suite's doctor check (both desktop and phone widths, plus horizontal overflow checks):
+
+```sh
+cd e2e && npx playwright test journeys/doctor.spec.mjs
+```
 
 ## Drive
 
-- Go through the owner's real path: click and type in the UI, and run `mixtaped` and
-  `mixtape-hub` subcommands as the owner would. Never use internal setters, test-only
-  endpoints, or hand-edits to hub state to fake progress. The only exception is the
-  security specs, which play an attacker and say which one.
-- Use stable handles: roles, labels, visible text, `data-*` attributes. Read the template in
-  `crates/mixtape-web/templates/` before writing a selector.
-- Never weaken a journey to make it pass. If Mixtape is wrong, keep the right assertion and
-  mark the test `test.fail()` with a `bug` annotation, so it flips to an error the day it
-  is fixed. Report it, and write it in the feature's Gaps if it can't be driven.
+Read the feature map first (`.agents/skills/verify/features/README.md`) and open the matching feature file. Drive through the real user path — click and type in the browser, run `mxtp` and `mxtp hub` subcommands, never call internal setters or hand-edit hub state to fake progress (except security tests explicitly playing an attacker).
+
+### Interactive driving (`control-mixtape`)
+
+Prefer ARIA roles, accessible names, labels, and `data-*` attributes over CSS selectors or coordinates:
+
+```sh
+# Navigate and inspect accessible structure
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> goto /skills
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> snapshot --aria --path skills/list.aria.txt
+
+# Act via accessible locators
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> click --role link --name "New skill"
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> fill --label "Name" --value "smoke-skill"
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> fill --label "One-line description" --value "Verify Mixtape end to end."
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> click --role button --name "Create" --exact --wait-nav
+
+# Capture desktop and phone visual proof (reports horizontalOverflow + console errors)
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> screenshot --path skills/after-desktop.png --viewport desktop
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> screenshot --path skills/after-phone.png --viewport phone
+
+# Verify git, hub CLI, and real client machine sync side effects
+.agents/skills/verify/bin/control-mixtape git --run-id <id> knowledge -- log -1 --stat
+.agents/skills/verify/bin/control-mixtape hub-cli --run-id <id> -- keystore list
+.agents/skills/verify/bin/control-mixtape pair --run-id <id> laptop
+.agents/skills/verify/bin/control-mixtape mxtp --run-id <id> laptop -- status
+```
+
+### Automated suite levels
+
+| Level | When | Command |
+|---|---|---|
+| Doctor | Before anything else; after editing `e2e/lib` | `cd e2e && npx playwright test journeys/doctor.spec.mjs` |
+| Touched | After any change (check `features/README.md` for its spec) | `cd e2e && npx playwright test journeys/<area>` |
+| Route map | Every commit touching hub routes or `features/` | `cargo test -p mixtape-web --test feature_map` |
+| Security model | Changes to `mixtape-client` update acceptance or signing | `cargo test -p mixtape-client --test model` |
+| Full | Before merging to `main` or deploying | `cd e2e && npm run verify && npm run perf`, plus `feature_map` and `model` |
+| Live (read-only) | After deploy (GET-only, never signs in) | `MIXTAPE_VERIFY_LIVE=<hub-url> cd e2e && npx playwright test journeys/live` |
+| VM | Changes to install script, systemd units, lingering, SSH pairing | `cd e2e && npm run vm:bake` (once), then `npm run verify:vm` |
+
+Worker cap: use at most 4 Playwright workers (`MIXTAPE_VERIFY_WORKERS`, default 4; use `2` when sharing the machine). Never weaken a journey to make it pass — if Mixtape is wrong, keep the right assertion, mark `test.fail()` with a `bug` annotation, and record it in the feature's `Gaps`/`Gotchas`.
 
 ## Evidence
 
-A run isn't verified until you have **looked** at it:
+Every verification proof must live under `target/verify/<run-id>/evidence/<feature>/` (interactive) or `target/verify/latest/results/` (Playwright) and meet these standards:
 
-1. Read the per-step screenshots in `target/verify/latest/results/<test>/NN-<step>.png`
-   for every feature the change touches, at both widths. Look for clipped or overlapping
-   text, horizontal scroll on phone, broken dark mode, and anything off the design
-   direction in `documents/design.md` (a quiet working interface; the cassette emblem, slab
-   wordmark and scanline banner only on Home).
-2. Check side effects, not just screens. The journeys assert commits in the world's repos,
-   pushes to its bare remotes, and the files mixtaped wrote under `worlds/*/machines/<name>/`.
-   Open them when a result surprises you.
-3. Visual baselines (`e2e/baselines/`) fail on any unintended change: the screenshots are
-   compared pixel for pixel (no tolerance; rendering is stable run to run), and each screen's
-   words are a text baseline beside them (`<screen>.txt`), because a changed sentence moves
-   only a few hundred pixels of a full page. When a change is intended, update them with
-   `--update-snapshots`, look at every updated image and read every updated text diff, and
-   commit them with the change.
-4. For a second opinion on looks, give the screenshots to a Gemini sub-agent through the
-   owner's subscription (T3 `delegate_task`, provider `antigravity`, `gemini-4-neon`)
-   together with `documents/design.md`. Never use OpenRouter for this.
-5. Report: what ran, pass/fail per feature, bugs (with screenshot paths), visual findings,
-   and the gaps that are still open. The HTML report is `target/verify/latest/report`
-   (`npm run report`). To show it to the owner, serve it on this machine's Tailscale
-   address and check that URL works before sharing it.
+1. **Action + resulting state:** capture both the action and its observable result, not just a landing page.
+2. **UI proof:** ARIA snapshot (`.aria.txt`) + full-page PNG screenshots at **both** desktop (`1366×900`) and phone (`390×844`) widths with `horizontalOverflow: false` and `errors: []`. Open and visually inspect every screenshot against `documents/design.md` (Tactile Studio left side banner, five-stripe palette, no clipped/overlapping text, clean dark mode and phone wrap).
+3. **Mutation proof:** confirm persistence from a **second read-only view** (reload/reopen from the list) AND verify the underlying side effect (`git log -1 --stat` in the world's repo, bare remote ref, `mxtp` symlinks/files under `world/machines/<name>/`, or HTTP status code).
+4. **CLI proof:** record the exact command, stdout, stderr, and exit code.
+5. **Dry-run / safe-mode honesty:** when verifying a dry-run (`mxtp run --dry-run`), observe files, git refs, and network logs to prove what was actually skipped rather than trusting the flag name.
+6. **Visual baselines (`e2e/baselines/`):** pixel-for-pixel PNG + text baselines. When a visual change is intentional, update with `--update-snapshots`, inspect every updated desktop and phone image and text diff, and note who looked in the commit message.
+7. **Live hub memory check (after deploy):** report both unit memory (`systemctl --user show mixtape-hub -p MemoryCurrent -p MemoryPeak`) and hub RSS (`ps -o rss= -p "$(systemctl --user show -p MainPID --value mixtape-hub)"`), and confirm `MALLOC_ARENA_MAX`, `GLIBC_TUNABLES`, and `MemoryTHP=disable` are present in `systemctl --user cat mixtape-hub`.
 
-## Live
+## Stand-in vs real target delta
 
-`journeys/live` checks a deployed hub without touching it: it never signs in, and the
-browser aborts (and the journey fails on) anything but GET. Pass the hub's address in
-`MIXTAPE_VERIFY_LIVE` (never in the repo); without it the journey skips. Its screenshots hold
-the owner's real data, so they stay in `target/verify/` and are never committed or shared.
+`control-mixtape` and the local Playwright suite prove the real `mxtp` binary, real Chromium WebAuthn, real git repos, and real harness configs, with these explicit stand-ins that stay unverified until a VM or live run covers them:
 
-Also check the live hub's memory on its own machine, after the change is deployed and the
-hub has served a few pages: `systemctl --user show mixtape-hub -p MemoryCurrent -p
-MemoryPeak` for the unit (hub-run MCP servers included), and `ps -o rss= -p "$(systemctl
---user show -p MainPID --value mixtape-hub)"` for the hub alone, in KiB. Report both with
-the run; a resident size well above the last report's is a finding, as is a unit missing
-`MALLOC_ARENA_MAX`, `GLIBC_TUNABLES` or `MemoryTHP=disable` (`systemctl --user cat
-mixtape-hub`).
-
-## VMs
-
-The main suite's machines are fake homes on this machine, with `systemctl` and `loginctl`
-shimmed. The VM level runs the same owner (a throwaway hub, Chromium, a virtual passkey)
-against real machines: stock Ubuntu 24.04, Debian 12 and Arch Linux under KVM
-(`e2e/lib/vm.mjs`, journeys in `e2e/vm/journeys/`). They run the hub's real install
-script and the static musl mixtaped it hands out, with real `systemd --user` timers,
-lingering across a real reboot, real sshd for `mixtaped machines add`, and their own clocks.
-
-- **Bake** once: `cd e2e && npm run vm:bake` (or `bash vm/bake.sh --distro ubuntu`).
-  It needs `/dev/kvm`, `qemu-system-x86_64`, `qemu-img` and `cloud-localds` (or
-  genisoimage/xorriso), downloads the stock cloud images (checked against their published
-  checksums), runs each one's cloud-init from `e2e/vm/cloud-init/` and keeps an 8G golden
-  qcow2 per distribution plus a throwaway SSH key in `~/.cache/mixtape-vm/` (about 4.5 GB).
-- **Run**: `npm run verify:vm` (one worker; about 20 minutes, mostly waiting on the
-  machines' own minute timers). Global setup builds the static guest mixtaped (`cargo
-  zigbuild`, or `cargo build` with musl-tools) and says how to set up whatever is missing.
-- Each VM boots from a copy-on-write overlay in its world (`worlds/*/vms/<name>/`, with its
-  serial console log), so golden images are never written. The guest reaches the hub at
-  the browser's own `http://localhost:<port>` through an SSH reverse forward held as root;
-  `vm.disconnectHub()` drops it to take the machine offline.
-- **Mac**: `e2e/vm/macos-apfs.sh` on an Apple Silicon Mac (CI runs it on `macos-15`):
-  the served install script under macOS's `/bin/sh` (bash 3.2), the Mac crates' tests on
-  APFS, and mixtaped against an empty home. It runs in a `mktemp -d` home with a fake
-  `launchctl` and checks the real `~/Library/LaunchAgents` is untouched.
-
-## Real harnesses
-
-The journeys in `journeys/harnesses/` run the installed harness binaries (Claude Code,
-Codex, OpenCode, Pi and the rest) against a machine's fake home. They use only offline
-commands that list what each harness loaded, so the check is that the harness itself sees
-the skill, obeys the switch and finds the instructions. Files that merely look right on disk
-don't count. They never copy the owner's logins into a world: OAuth refresh tokens rotate,
-and a copy breaks the real login. A harness without an offline probe is listed as a gap in
-`features/harnesses.md`. A harness that isn't installed is skipped, with the reason given.
+- **Tailscale identity & TLS:** a localhost HTTP proxy injects `Tailscale-User-Login` with `serve_uid = <current uid>` instead of `tailscale serve` over HTTPS/ts.net as `root`.
+- **Passkey hardware:** Chromium's CDP virtual CTAP2 authenticator stands in for a physical platform passkey.
+- **Git remotes & GitHub:** local bare git repos stand in for GitHub remotes; `e2e/lib/github.mjs` with a throwaway CA stands in for `api.github.com` in Playwright tests.
+- **Service manager & OS timers:** fake machine homes shim `systemctl`/`launchctl`; real `systemd --user` timers, lingering across reboot, `mxtp machines add` over SSH, and APFS macOS behavior are verified by `npm run verify:vm` and `e2e/vm/macos-apfs.sh`.
 
 ## Cleanup
 
-Each world's fixture teardown stops only the processes that world started (its hub and
-proxy; Playwright closes its browsers). Nothing is ever killed by process name. After an
-aborted run, stop leftover hubs with `kill $(cat target/verify/<run>/worlds/*/hub.pid)`, not by name.
-The VM level's `fleet` fixture powers off every VM it started; after an aborted run, stop
-leftovers with `kill $(cat target/verify/<run>/worlds/*/vms/*/qemu.pid)`. Delete the baked
-images and key with `e2e/vm/bake.sh --clean` (or `rm -rf ~/.cache/mixtape-vm`). Every file in `target/verify/<run>/` stays as
-evidence until the next run. Keep only the last two runs: after the report is written and
-leftovers are stopped, delete older ones, newest kept by time, never by name pattern alone:
-`ls -1dt target/verify/2*/ | tail -n +3 | xargs -r rm -rf`. A world's repos, machines and VM
-overlays (`worlds/`) are the bulk of a run; once the report is read, delete the previous
-run's `worlds/` too (`rm -rf target/verify/<previous run>/worlds`), keeping its report,
-screenshots and video.
+Always clean up after every run — including failed runs — so processes, sockets, and ports are never stranded:
+
+```sh
+.agents/skills/verify/bin/control-mixtape cleanup --run-id <run-id>
+```
+
+Cleanup:
+- Sends `/shutdown` to the run's supervisor and kills **only** `hubPid` and `daemonPid` from `state.json` (never kills by process name).
+- Deletes `/tmp/mxtp-v-*` runtime sockets and `target/verify/<run-id>/world/`.
+- **Preserves** `target/verify/<run-id>/evidence/`, `hub.log`, and `state.json` — verify `evidencePreserved: true` in its JSON output and confirm the proof files still exist on disk after cleanup.
+
+After an aborted Playwright or VM run, stop leftovers strictly by saved PID files:
+- `kill $(cat target/verify/<run>/worlds/*/hub.pid)`
+- `kill $(cat target/verify/<run>/worlds/*/vms/*/qemu.pid)`
+
+Prune old runs keeping the newest two:
+- `ls -1dt target/verify/2*/ | tail -n +3 | xargs -r rm -rf`
+
+## Helpers
+
+All helper scripts ship executable inside `.agents/skills/verify/bin/`:
+
+- `.agents/skills/verify/bin/control-mixtape` — main CLI (`launch`, `doctor`, `browser`, `hub-cli`, `pair`, `mxtp`, `git`, `cleanup`). Run without arguments for usage.
+- `.agents/skills/verify/bin/daemon.mjs` — detached world supervisor started automatically by `control-mixtape launch` (do not invoke directly).
 
 ## Maintain
 
-The feature map is how coverage is judged, so keep it true in the same commit as the
-change:
+Keep the feature map honest in the same commit as every behavior change:
 
-- **New or changed route, screen or behaviour**: add or update its feature file (Routes,
-  Sub-features, How to get to it, Journeys, Evidence, Gaps, Gotchas) and its journeys.
-  `feature_map.rs` fails if a route is missing from the map.
-- **Re-recorded baselines**: a baseline records whatever is on screen, broken or not, so a
-  re-record is a review, not a formality. Before committing, a person or an agent opens
-  every re-recorded image at desktop *and* phone width and confirms that the screen looks
-  as `documents/design.md` intends. Say who looked in the commit message. Never re-record
-  just to make a red run green. New screens also get a structural style check in
-  `journeys/visual/` (a known control's computed style at desktop width), because an
-  unclosed `@media` block can leave a screen unstyled on desktop while every other test
-  passes.
-- **Removed feature**: delete its journeys and its feature-file entries. The test also
-  fails on routes the hub no longer serves.
-- **Something tripped you up** (a flaky wait, a selector that moved, a sandbox leak): write
-  it in that feature's Gotchas.
-- **A gap was closed**: remove it from Gaps. A gap that stays open is debt. Add it to the
-  debt register in `documents/strategy.md` if it matters.
-- **Update logic changed** (`mixtape-client/src/release.rs`, `pass.rs`, signing): extend the
-  model in `crates/mixtape-client/tests/model.rs` to cover the new rule.
-
-## Nightly
-
-`.github/workflows/nightly.yml` runs every journey at both widths, `npm run perf` and the
-VM level on GitHub's runners each night (and by hand); `ci.yml` runs the desktop journeys
-in three shards on every push. Both skip the pixel and text baselines
-(`--ignore-snapshots`): they are recorded on the owner's machine and fonts differ on the
-runners, so they stay part of the full local run.
-
-Run the full level unattended on a worker machine: a separate checkout of the pushed
-branch, with Chromium and the harness binaries installed and no access to the owner's real
-home folder or logins. Browser runs are heavy, so give it the machine to itself. The
-worker runs this skill at the Full level, commits nothing, and ends with the report from
-Evidence step 5 (failures first). How a given owner starts such a worker is kept in their
-own notes, not in this repo.
+- **New or changed route, screen, CLI command, or behavior:** update its feature file in `.agents/skills/verify/features/` (`Routes`, `Sub-features`, `How to get to it (user POV)`, `Driving it with control-mixtape`, `Journeys`, `Evidence`, `Gaps`, `Gotchas`) and add/update its journey. `cargo test -p mixtape-web --test feature_map` enforces route parity on every push.
+- **Removed feature:** remove its journeys and feature-map entries (`feature_map` fails on dead routes too).
+- **Traps & flaky waits:** record anything that tripped you up in that feature's `Gotchas`.
+- **Closed gaps:** remove closed items from `Gaps`; promote persistent gaps to `documents/strategy.md`'s debt register.
+- **Update/signing logic changed:** extend the bounded model test in `crates/mixtape-client/tests/model.rs`.
+- **Regular maintenance:** run `/maintain-verification-skill` periodically to audit routes, driving recipes, baselines, and open gaps across all feature files.
