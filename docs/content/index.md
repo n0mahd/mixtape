@@ -89,7 +89,7 @@ Two optional features build on the hub. Both are off until you turn them on in *
 
 ## For AI agents reading these docs
 
-Every page on `docs.mixtapeai.dev` is also served as clean Markdown:
+Every page on `docs.mxtp.dev` is also served as clean Markdown:
 
 - **Index for agents:** [`/llms.txt`](/llms.txt)
 - **Complete docs in one file:** [`/llms-full.txt`](/llms-full.txt)

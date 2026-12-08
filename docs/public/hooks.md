@@ -2,7 +2,7 @@
 
 > Define event-driven agent hooks once, carry their executable scripts safely across machines, and keep every front end under the same validation rules.
 
-Source: https://docs.mixtapeai.dev/hooks/
+Source: https://docs.mxtp.dev/hooks/
 
 Hooks run shell commands or scripts in response to agent lifecycle events — for example, blocking dangerous shell commands before a tool runs, formatting files after an edit, or loading session context on startup.
 

@@ -2,7 +2,7 @@
 
 > Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, subagents, and slash commands.
 
-Source: https://docs.mixtapeai.dev/skills/
+Source: https://docs.mxtp.dev/skills/
 
 Skills are reusable instruction folders containing a `SKILL.md` file (with YAML frontmatter and markdown instructions) plus any supporting reference files or scripts. Mixtape keeps each skill once in git and links it into every agent's own skill folder on every paired machine.
 

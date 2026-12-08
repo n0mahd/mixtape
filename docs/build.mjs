@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Build and verify the Mixtape documentation site (https://docs.mixtapeai.dev/).
+// Build and verify the Mixtape documentation site (https://docs.mxtp.dev/).
 // Zero external dependencies: uses only Node.js built-ins.
 //
 // Usage:
@@ -19,8 +19,8 @@ const ASSETS_DIR = path.join(__dirname, "assets");
 const SITE_PUBLIC = path.join(REPO_ROOT, "site", "public");
 const OUT_DIR = path.join(__dirname, "public");
 
-const BASE_URL = "https://docs.mixtapeai.dev";
-const SITE_URL = "https://mixtapeai.dev";
+const BASE_URL = "https://docs.mxtp.dev";
+const SITE_URL = "https://mxtp.dev";
 const GITHUB_URL = "https://github.com/n0mahd/mixtape";
 
 const SECTION_ORDER = [
@@ -467,7 +467,7 @@ function renderSidebar(pages, currentUrl) {
       <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
     </div>
     <div class="sidebar-ext-links">
-      <a class="key" href="${SITE_URL}/">mixtapeai.dev</a>
+      <a class="key" href="${SITE_URL}/">mxtp.dev</a>
       <a class="key" href="${GITHUB_URL}" target="_blank" rel="noopener">GitHub</a>
     </div>
   </div>`;
@@ -569,7 +569,7 @@ ${mdAlt}
     </button>
     <div class="topbar-right">
       <a class="key hide-md" href="/llms.txt">llms.txt</a>
-      <a class="key hide-md" href="${SITE_URL}/">mixtapeai.dev</a>
+      <a class="key hide-md" href="${SITE_URL}/">mxtp.dev</a>
       <a class="key hide-md" href="${GITHUB_URL}" target="_blank" rel="noopener">GitHub</a>
       <div class="theme-switch" role="group" aria-label="Theme">
         <button type="button" data-theme-set="system" aria-pressed="true">System</button>
@@ -603,7 +603,7 @@ ${mdAlt}
     </article>
     ${pagerHtml}
     <footer class="site-footer">
-      <span>Mixtape · Open source under MIT · <a href="${SITE_URL}/">mixtapeai.dev</a> · <a href="${GITHUB_URL}" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Mixtape · Open source under MIT · <a href="${SITE_URL}/">mxtp.dev</a> · <a href="${GITHUB_URL}" target="_blank" rel="noopener">GitHub</a></span>
       <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
     </footer>
   </main>

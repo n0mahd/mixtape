@@ -2,7 +2,7 @@
 
 > Set up a Mixtape hub on Linux, enrol your passkey, pair your first machine, and verify your first synced update.
 
-Source: https://docs.mixtapeai.dev/quick-start/
+Source: https://docs.mxtp.dev/quick-start/
 
 Mixtape takes about five minutes to set up. You install the hub once on a Linux machine that stays on, then pair each laptop, desktop, or server you use.
 

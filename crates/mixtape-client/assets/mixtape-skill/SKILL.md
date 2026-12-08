@@ -87,4 +87,4 @@ For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to
 ## 6. Full documentation
 
 For setup, tool schemas, CLI flags, harness paths or troubleshooting, fetch Markdown from
-`https://docs.mixtapeai.dev/llms.txt` (or `/mcp-tools.md`, `/cli.md`, `/llms-full.txt`).
+`https://docs.mxtp.dev/llms.txt` (or `/mcp-tools.md`, `/cli.md`, `/llms-full.txt`).

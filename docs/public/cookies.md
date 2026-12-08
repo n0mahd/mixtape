@@ -2,7 +2,7 @@
 
 > Carry browser sign-ins from the machine you browse on to your agent machines' Chromium, one site at a time, with values encrypted on the hub.
 
-Source: https://docs.mixtapeai.dev/cookies/
+Source: https://docs.mxtp.dev/cookies/
 
 Cookie sync copies the sign-in cookies of sites you choose from one machine's browser (a **source**) to the Chromium browser on your agent machines (a **sink**), over your Tailscale network. Your agents can then use sites you are already signed in to, without you signing in again on every machine.
 

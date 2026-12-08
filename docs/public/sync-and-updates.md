@@ -2,7 +2,7 @@
 
 > How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mxtp.
 
-Source: https://docs.mixtapeai.dev/sync-and-updates/
+Source: https://docs.mxtp.dev/sync-and-updates/
 
 Every edit in Mixtape travels through a verifiable pipeline: **commit → sign → fetch pinned trees → plan → atomic apply → report**.
 

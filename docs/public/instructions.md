@@ -2,7 +2,7 @@
 
 > Maintain one global AGENTS.md and per-project instruction files linked to each agent's native path without overwriting hand edits.
 
-Source: https://docs.mixtapeai.dev/instructions/
+Source: https://docs.mxtp.dev/instructions/
 
 Instruction files tell your agents how to behave globally (coding style, preferences, tool habits) and inside specific repositories. Instead of maintaining separate copies of `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `copilot-instructions.md` across every laptop and server, you maintain one global file in your knowledge repo and Mixtape connects every installed agent to it.
 

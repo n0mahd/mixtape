@@ -2,7 +2,7 @@
 
 > Complete input schemas and behaviour for every tool on Mixtape's built-in MCP server (/gateway/mixtape).
 
-Source: https://docs.mixtapeai.dev/mcp-tools/
+Source: https://docs.mxtp.dev/mcp-tools/
 
 Every Mixtape hub exposes a built-in Streamable HTTP MCP server at `<hub>/gateway/mixtape`. Paired machines authenticate with their per-machine gateway token. Every write tool commits to git on the hub (`Mixtape-Change: mcp`) and syncs automatically while background sync is on. The [artifact tools](#artifact-tools) are the exception: artifacts live on the hub outside git.
 

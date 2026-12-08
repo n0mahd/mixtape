@@ -1,4 +1,4 @@
-# Mixtape documentation site (`docs.mixtapeai.dev`)
+# Mixtape documentation site (`docs.mxtp.dev`)
 
 Static documentation site for people and AI agents, served by Cloudflare Workers Static Assets (`wrangler.jsonc`, Worker `mixtape-docs`).
 
@@ -7,7 +7,7 @@ Static documentation site for people and AI agents, served by Cloudflare Workers
 - `docs/content/*.md` — Markdown source pages with YAML frontmatter (`title`, `nav_title`, `description`, `section`, `order`, optional `stripe`).
 - `docs/assets/` — Stylesheet (`docs.css`, matching `documents/design.md`) and client script (`docs.js`, theme toggle, copy buttons, instant search, TOC scroll-spy).
 - `docs/build.mjs` — Zero-dependency Node.js generator and verifier.
-- `docs/public/` — Generated output deployed to `https://docs.mixtapeai.dev/` (HTML pages, raw `<slug>.md` files, `llms.txt`, `llms-full.txt`, `search-index.json`, `sitemap.xml`, `robots.txt`, shared fonts and marks copied from `site/public/`).
+- `docs/public/` — Generated output deployed to `https://docs.mxtp.dev/` (HTML pages, raw `<slug>.md` files, `llms.txt`, `llms-full.txt`, `search-index.json`, `sitemap.xml`, `robots.txt`, shared fonts and marks copied from `site/public/`).
 
 ## Build and verify
 

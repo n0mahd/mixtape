@@ -2,7 +2,7 @@
 
 > Pair Linux and macOS machines with your hub, configure client.toml and local overrides, run Local Mixtape, and uninstall cleanly.
 
-Source: https://docs.mixtapeai.dev/add-a-machine/
+Source: https://docs.mxtp.dev/add-a-machine/
 
 Every machine and user account whose agents Mixtape should manage runs `mixtaped` — including the hub's own machine if you use agents there. `mixtaped` always runs as your normal user account, never as root.
 

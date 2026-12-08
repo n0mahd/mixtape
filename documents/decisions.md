@@ -3950,3 +3950,24 @@ machine fault at all: a global skill whose only project has its own skill of tha
   provides both a self-hostable relay and the building block for a hosted consumer relay.
   Verified by unit and end-to-end integration tests in `crates/mixtape-hub/tests/init_and_relay.rs`
   and `crates/mixtape-cli/tests/hub_init_cli.rs`.
+
+## 00XX · 2026-12-08 · Primary domain moves to mxtp.dev and docs.mxtp.dev
+
+- **Context.** Mixtape moved to a single `mxtp` binary and shorter primary brand domain
+  (`mxtp.dev` and `docs.mxtp.dev`), superseding `mixtapeai.dev` (decision 0065) and
+  `docs.mixtapeai.dev` (decision 0112) while keeping old links working permanently.
+- **Decision.**
+  - Serve the public landing site at `https://mxtp.dev/` (`site/wrangler.jsonc`, `site/worker.js`)
+    and the documentation site at `https://docs.mxtp.dev/` (`docs/wrangler.jsonc`,
+    `docs/worker.js`, `docs/build.mjs`).
+  - Configure both Cloudflare Workers with `assets.run_worker_first: true` so incoming requests
+    to legacy `mixtapeai.dev` / `www.mixtapeai.dev` and `docs.mixtapeai.dev` custom domains
+    execute the Worker first and return `301 Moved Permanently` redirects (preserving path and
+    query string) to `mxtp.dev` and `docs.mxtp.dev` respectively before falling through to
+    `ASSETS.fetch(request)`.
+  - Update canonical URLs, `llms.txt` / `llms-full.txt`, `sitemap.xml`, `robots.txt`, README,
+    living docs, and the built-in `mixtape` skill to point at `mxtp.dev` and `docs.mxtp.dev`,
+    leaving historical decisions 0065 and 0112 intact.
+- **Consequences.** All new canonical links and agent documentation endpoints use `mxtp.dev` /
+  `docs.mxtp.dev`, while existing bookmarks, scripts, and older built-in skills pointing at
+  `mixtapeai.dev` or `docs.mixtapeai.dev` transparently 301-redirect without breaking.

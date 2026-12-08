@@ -20,7 +20,7 @@ merge, so two branches never claim the same one.
 - UI changes: prototype first, matching the approved design direction (a quiet working
   interface, with the cassette emblem and slab wordmark kept for the brand and Home; see
   `documents/design.md`).
-- User & agent documentation (`docs/`, published at `https://docs.mixtapeai.dev/`) and the
+- User & agent documentation (`docs/`, published at `https://docs.mxtp.dev/`) and the
   built-in `mixtape` agent skill (`crates/mixtape-client/assets/mixtape-skill/SKILL.md`):
   always keep both maintained and up to date in the same commit as any change that affects
   setup/install steps, hub UI workflows, background sync, security/trust rules,

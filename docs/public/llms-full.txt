@@ -1,7 +1,7 @@
 # Mixtape Documentation (Complete)
 
-Canonical URL: https://docs.mixtapeai.dev/
-Index: https://docs.mixtapeai.dev/llms.txt
+Canonical URL: https://docs.mxtp.dev/
+Index: https://docs.mxtp.dev/llms.txt
 
 ---
 
@@ -9,7 +9,7 @@ Index: https://docs.mixtapeai.dev/llms.txt
 
 > One self-hosted git hub for your AI agents' skills, instructions, memory, hooks, and MCP servers — written into each agent's own files on every machine.
 
-Source: https://docs.mixtapeai.dev/
+Source: https://docs.mxtp.dev/
 
 Mixtape keeps your complete AI agent setup in one private, git-backed hub (`mixtape-hub`) and syncs it to every machine and user account you pair (`mixtaped`). Every save is a git commit, every update is signed by your passkey (or your hub's passkey-authorised background sync), and every agent keeps working offline from local copies when the hub is unreachable.
 
@@ -30,7 +30,7 @@ Two optional features build on the hub. Both are off until you turn them on in *
 
 ## For AI agents reading these docs
 
-Every page on `docs.mixtapeai.dev` is also served as clean Markdown:
+Every page on `docs.mxtp.dev` is also served as clean Markdown:
 
 - **Index for agents:** [`/llms.txt`](/llms.txt)
 - **Complete docs in one file:** [`/llms-full.txt`](/llms-full.txt)
@@ -44,7 +44,7 @@ If you are an agent running on a paired machine and the user asks you to add or 
 
 > Set up a Mixtape hub on Linux, enrol your passkey, pair your first machine, and verify your first synced update.
 
-Source: https://docs.mixtapeai.dev/quick-start/
+Source: https://docs.mxtp.dev/quick-start/
 
 Mixtape takes about five minutes to set up. You install the hub once on a Linux machine that stays on, then pair each laptop, desktop, or server you use.
 
@@ -133,7 +133,7 @@ git -C ~/Knowledge push -u origin main
 
 > Full guide to installing, configuring, backing up, and removing mixtape-hub on Linux.
 
-Source: https://docs.mixtapeai.dev/install-hub/
+Source: https://docs.mxtp.dev/install-hub/
 
 The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface (over Tailscale or in standalone passkey-only mode behind any HTTPS proxy/tunnel), signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Linux machine that stays on.
 
@@ -438,7 +438,7 @@ Your knowledge repo (`~/Knowledge`) and its full git history remain untouched. P
 
 > Pair Linux and macOS machines with your hub, configure client.toml and local overrides, run Local Mixtape, and uninstall cleanly.
 
-Source: https://docs.mixtapeai.dev/add-a-machine/
+Source: https://docs.mxtp.dev/add-a-machine/
 
 Every machine and user account whose agents Mixtape should manage runs `mixtaped` — including the hub's own machine if you use agents there. `mixtaped` always runs as your normal user account, never as root.
 
@@ -597,7 +597,7 @@ What stays behind until you clean it up:
 
 > Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, subagents, and slash commands.
 
-Source: https://docs.mixtapeai.dev/skills/
+Source: https://docs.mxtp.dev/skills/
 
 Skills are reusable instruction folders containing a `SKILL.md` file (with YAML frontmatter and markdown instructions) plus any supporting reference files or scripts. Mixtape keeps each skill once in git and links it into every agent's own skill folder on every paired machine.
 
@@ -715,7 +715,7 @@ Every paired machine automatically receives a read-only built-in `mixtape` skill
 
 > Maintain one global AGENTS.md and per-project instruction files linked to each agent's native path without overwriting hand edits.
 
-Source: https://docs.mixtapeai.dev/instructions/
+Source: https://docs.mxtp.dev/instructions/
 
 Instruction files tell your agents how to behave globally (coding style, preferences, tool habits) and inside specific repositories. Instead of maintaining separate copies of `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `copilot-instructions.md` across every laptop and server, you maintain one global file in your knowledge repo and Mixtape connects every installed agent to it.
 
@@ -788,7 +788,7 @@ Agents can also call `list_instructions`, `read_instruction`, and `upsert_instru
 
 > Store git-backed memory notes in your knowledge repo and bring notes written on other machines back through reviewed proposals.
 
-Source: https://docs.mixtapeai.dev/memory/
+Source: https://docs.mxtp.dev/memory/
 
 Memory holds durable context your agents should remember across sessions and machines: personal preferences, project architecture notes, operational procedures, and feedback from past corrections.
 
@@ -839,7 +839,7 @@ mixtaped proposals decline <id>
 
 > Define event-driven agent hooks once, carry their executable scripts safely across machines, and keep every front end under the same validation rules.
 
-Source: https://docs.mixtapeai.dev/hooks/
+Source: https://docs.mxtp.dev/hooks/
 
 Hooks run shell commands or scripts in response to agent lifecycle events — for example, blocking dangerous shell commands before a tool runs, formatting files after an edit, or loading session context on startup.
 
@@ -912,7 +912,7 @@ Mixtape carries a hook's script inside `hooks/<name>/` rather than referencing l
 
 > Configure local stdio, sandboxed hub-run, and remote MCP servers in mcp.toml while keeping every API key encrypted in the hub keystore.
 
-Source: https://docs.mixtapeai.dev/mcp/
+Source: https://docs.mxtp.dev/mcp/
 
 Mixtape manages your MCP servers in one file (`<knowledge>/mcp.toml`) and keeps API keys out of git and off your client machines.
 
@@ -1086,7 +1086,7 @@ The **MCP** page lists unmanaged servers found in your agents' configs on the hu
 
 > Carry browser sign-ins from the machine you browse on to your agent machines' Chromium, one site at a time, with values encrypted on the hub.
 
-Source: https://docs.mixtapeai.dev/cookies/
+Source: https://docs.mxtp.dev/cookies/
 
 Cookie sync copies the sign-in cookies of sites you choose from one machine's browser (a **source**) to the Chromium browser on your agent machines (a **sink**), over your Tailscale network. Your agents can then use sites you are already signed in to, without you signing in again on every machine.
 
@@ -1219,7 +1219,7 @@ Whoever takes over the hub machine holds live sessions for every site you keep, 
 
 > How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mxtp.
 
-Source: https://docs.mixtapeai.dev/sync-and-updates/
+Source: https://docs.mxtp.dev/sync-and-updates/
 
 Every edit in Mixtape travels through a verifiable pipeline: **commit → sign → fetch pinned trees → plan → atomic apply → report**.
 
@@ -1275,7 +1275,7 @@ Every paired machine keeps read-only local copies of its synced trees under `~/.
 
 > Publish HTML, Markdown and SVG pages or small static sites to your hub, keep every version, and share them with a link or on your own domain.
 
-Source: https://docs.mixtapeai.dev/artifacts/
+Source: https://docs.mxtp.dev/artifacts/
 
 Artifacts are pages and small static sites that you or your agents publish to the hub: a report, a chart, a prototype, a few linked HTML files. Instead of handing you a file path on a machine you may not be at, an agent publishes the page and gives you a hub link.
 
@@ -1467,7 +1467,7 @@ Artifacts live in `<state_dir>/artifacts/` on the hub, not in git. Back them up 
 
 > Operating rules and workflows for AI agents reading or modifying a user's shared Mixtape setup via MCP, CLI, or Markdown docs.
 
-Source: https://docs.mixtapeai.dev/agents/
+Source: https://docs.mxtp.dev/agents/
 
 Mixtape is designed to work cleanly with AI agents. Every paired machine receives a built-in `mixtape` skill and connects supporting agents to the built-in `mixtape` MCP server at `<hub>/gateway/mixtape`.
 
@@ -1477,9 +1477,9 @@ When you need up-to-date Mixtape documentation, fetch plain Markdown instead of 
 
 | Endpoint | Purpose |
 |---|---|
-| `https://docs.mixtapeai.dev/llms.txt` | Compact index of every page and its `.md` URL |
-| `https://docs.mixtapeai.dev/llms-full.txt` | Entire documentation site in a single Markdown document |
-| `https://docs.mixtapeai.dev/<slug>.md` | Raw Markdown for one page (e.g. `/mcp-tools.md`, `/cli.md`, `/harnesses.md`) |
+| `https://docs.mxtp.dev/llms.txt` | Compact index of every page and its `.md` URL |
+| `https://docs.mxtp.dev/llms-full.txt` | Entire documentation site in a single Markdown document |
+| `https://docs.mxtp.dev/<slug>.md` | Raw Markdown for one page (e.g. `/mcp-tools.md`, `/cli.md`, `/harnesses.md`) |
 
 ## Rule 1: Never edit local read-only copies
 
@@ -1553,7 +1553,7 @@ There are no MCP tools for [cookie sync](/cookies/). Don't try to read or copy b
 
 > Complete input schemas and behaviour for every tool on Mixtape's built-in MCP server (/gateway/mixtape).
 
-Source: https://docs.mixtapeai.dev/mcp-tools/
+Source: https://docs.mxtp.dev/mcp-tools/
 
 Every Mixtape hub exposes a built-in Streamable HTTP MCP server at `<hub>/gateway/mixtape`. Paired machines authenticate with their per-machine gateway token. Every write tool commits to git on the hub (`Mixtape-Change: mcp`) and syncs automatically while background sync is on. The [artifact tools](#artifact-tools) are the exception: artifacts live on the hub outside git.
 
@@ -1838,7 +1838,7 @@ Replies to a comment on an artifact, such as "Fixed in v4". Only the owner resol
 
 > Complete command reference for mxtp (local sync, Local Mixtape, remote hub management, and hub server commands).
 
-Source: https://docs.mixtapeai.dev/cli/
+Source: https://docs.mxtp.dev/cli/
 
 Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …`. Add `--json` to hub read commands for structured output suitable for scripts and agents.
 
@@ -2052,7 +2052,7 @@ Run on a public Linux host behind TLS termination (Caddy, nginx, or Cloudflare) 
 
 > Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.
 
-Source: https://docs.mixtapeai.dev/harnesses/
+Source: https://docs.mxtp.dev/harnesses/
 
 Mixtape never patches an agent binary. It only writes each agent's own documented config files, and only the specific entries Mixtape manages — leaving your own files and hand edits intact.
 
@@ -2125,7 +2125,7 @@ When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each har
 
 > How Mixtape protects your agents, passkeys, git repos, MCP secrets, and client machines — and what its boundaries are.
 
-Source: https://docs.mixtapeai.dev/security/
+Source: https://docs.mxtp.dev/security/
 
 Mixtape distributes instructions, skills, hooks, and MCP servers that shape what your agents execute. Its security model is designed around verifiable updates, strict separation of secrets, and fail-closed access control.
 
@@ -2227,7 +2227,7 @@ gh attestation verify <file> \
 
 > Practical fixes for hub installation, pairing errors, passkey issues, sync delays, saving refusals, and MCP sandbox problems.
 
-Source: https://docs.mixtapeai.dev/troubleshooting/
+Source: https://docs.mxtp.dev/troubleshooting/
 
 ## Hub installation
 
