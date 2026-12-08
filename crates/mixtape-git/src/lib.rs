@@ -792,6 +792,62 @@ impl Repo {
         Ok(repo)
     }
 
+    /// Initializes a brand-new starter knowledge repository at `dir` on branch `main` with
+    /// `AGENTS.md`, `skills/`, `memory/`, `hooks/`, `agents/` and an initial commit.
+    ///
+    /// Refuses if `dir` already exists and is non-empty, so an existing directory is never
+    /// overwritten. Uses the caller's configured git `user.name`/`user.email` when present,
+    /// falling back to a local Mixtape identity so first-time setup succeeds without global
+    /// git config.
+    ///
+    /// # Errors
+    /// Creating directories/files fails, `dir` already holds files, or `git` fails.
+    pub fn init_starter(dir: &Path) -> Result<Repo, GitError> {
+        if dir.exists() {
+            let mut entries = std::fs::read_dir(dir)?;
+            if entries.next().is_some() {
+                return Err(GitError::NotARepo(dir.to_path_buf()));
+            }
+        }
+        for sub in ["skills", "memory", "hooks", "agents"] {
+            let folder = dir.join(sub);
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(folder.join(".gitkeep"), b"")?;
+        }
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "# Agent instructions\n\nMixtape gives these instructions to every agent on every machine it manages. Edit them in the hub.\n",
+        )?;
+        let at = Repo {
+            root: dir.to_path_buf(),
+            objects: None,
+        };
+        at.git(&["init", "--quiet", "-b", "main"], LOCAL_TIMEOUT)?;
+        at.git(&["add", "-A"], LOCAL_TIMEOUT)?;
+        let has_name = at
+            .run(&["config", "user.name"], LOCAL_TIMEOUT)
+            .is_ok_and(|o| o.status.success() && !trimmed(&o.stdout).is_empty());
+        let has_email = at
+            .run(&["config", "user.email"], LOCAL_TIMEOUT)
+            .is_ok_and(|o| o.status.success() && !trimmed(&o.stdout).is_empty());
+        let mut args: Vec<&str> = vec!["-c", "commit.gpgsign=false"];
+        if !has_name {
+            args.extend(["-c", "user.name=Mixtape"]);
+        }
+        if !has_email {
+            args.extend(["-c", "user.email=mixtape@localhost"]);
+        }
+        args.extend([
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "-m",
+            "Start the knowledge repo",
+        ]);
+        at.git(&args, LOCAL_TIMEOUT)?;
+        Repo::open(dir)
+    }
+
     /// Fetches `commit` from `origin` unless it's already here.
     ///
     /// # Errors

@@ -4,10 +4,24 @@ allowed_logins = ["you@github"]   # Tailscale logins allowed in (`tailscale whoi
 knowledge = "~/Knowledge"         # your knowledge repo: AGENTS.md, skills/, memory/, hooks/, agents/
 public_url = "https://hub.example.ts.net:7443"   # passkeys are tied to this address; leave out for read-only
 
-# Standalone passkey-only mode (no Tailscale — remove `allowed_logins` above):
+# Standalone passkey-only mode (no Tailscale — remove `allowed_logins` above, or generate with `mxtp hub init`):
 # auth = "passkey"
 # bind = "127.0.0.1:7443"         # default TCP listen address in passkey mode; put HTTPS proxy/tunnel in front
-# public_url = "https://hub.example.com"  # or "http://localhost:7443" for local testing
+# public_url = "https://hub.example.com"  # stable domain for WebAuthn passkeys (or "http://localhost:7443" locally)
+#
+# Optional stable-hostname outbound tunnel (passkey mode only; never put plaintext tokens in hub.toml):
+# Option A — Named Cloudflare Tunnel (token_file must be chmod 600, or use token_env):
+# [tunnel]
+# provider = "cloudflare"
+# token_file = "~/.config/mixtape/cloudflare-tunnel.token"
+# # token_env = "CLOUDFLARE_TUNNEL_TOKEN"
+#
+# Option B — Self-hosted Mixtape relay (`mxtp relay`; token_file must be chmod 600):
+# [tunnel]
+# provider = "relay"
+# relay_url = "https://relay.example.com"
+# subdomain = "alice"
+# token_file = "~/.config/mixtape/relay.token"
 
 # Optional:
 # public_skills = "~/Skills"                  # a second, shareable repo of skills

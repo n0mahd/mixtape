@@ -142,7 +142,7 @@ The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-b
 - **Linux with systemd user services** (for the managed service; `mxtp hub` can also be run directly in standalone passkey mode on Linux). The hub does not run on macOS or Windows.
 - **HTTPS transport (choose one):**
   - **Tailscale mode (`auth = "tailscale"`, default):** Tailscale signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page).
-  - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with any HTTPS reverse proxy (Caddy, nginx) or tunnel (Cloudflare Tunnel), or use `http://localhost:<port>` for local testing. Passkeys require HTTPS (or `localhost`).
+  - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — run `mxtp hub init` to generate `hub.toml` and a starter `~/Knowledge` repo in one command, then front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with a reverse proxy (Caddy, nginx), a named Cloudflare Tunnel (`provider = "cloudflare"`), a self-hosted `mxtp relay` (`provider = "relay"`), or `http://localhost:<port>` for local testing. Passkeys require a **stable** HTTPS domain (or `localhost`).
 - **`git`** with `user.name` and `user.email` configured (`git config --global user.name …` and `user.email`), because every save creates a commit.
 - **`curl`, `tar`, and `sha256sum`** for prebuilt releases (or Rust via [rustup](https://rustup.rs) matching `rust-toolchain.toml` if building from source).
 - **`bubblewrap` (`bwrap`)** if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap, the hub starts no hub-run MCP servers.
@@ -224,11 +224,39 @@ public_url = "https://hub.example.ts.net:7443"   # passkeys are bound to this or
 
 ### Standalone passkey mode (without Tailscale)
 
-To run the hub without Tailscale — behind Caddy, nginx, Cloudflare Tunnel, or on loopback — set `auth = "passkey"` in `~/.config/mixtape/hub.toml` and omit `allowed_logins`:
+Set up a non-Tailscale hub in one command with `mxtp hub init` (zero hand-edited TOML — it creates `~/.config/mixtape/hub.toml` mode `0600` and initializes a starter `~/Knowledge` git repo on `main` if missing):
+
+```sh
+# Local-only testing (http://localhost:7443):
+mxtp hub init --local
+
+# Behind Caddy, nginx, or another HTTPS reverse proxy:
+mxtp hub init --public-url https://hub.example.com
+
+# Behind a named Cloudflare Tunnel (token stored in a 0600 file):
+mxtp hub init \
+  --public-url https://hub.example.com \
+  --tunnel-cloudflare-token-file ~/.config/mixtape/cloudflare-tunnel.token
+
+# Behind a self-hosted Mixtape relay (`mxtp relay`):
+mxtp hub init \
+  --public-url https://alice.hub.example.com \
+  --relay-url https://relay.example.com \
+  --relay-subdomain alice \
+  --relay-token-file ~/.config/mixtape/relay.token
+```
+
+Then start the hub:
+
+```sh
+mxtp hub
+```
+
+The generated `~/.config/mixtape/hub.toml` looks like:
 
 ```toml
 auth = "passkey"
-bind = "127.0.0.1:7443"              # default when neither bind nor socket is set
+bind = "127.0.0.1:7443"                 # default when neither bind nor socket is set
 knowledge = "~/Knowledge"
 public_url = "https://hub.example.com"  # or "http://localhost:7443" for local testing
 ```
@@ -236,6 +264,48 @@ public_url = "https://hub.example.com"  # or "http://localhost:7443" for local t
 - **Fail-closed by default:** unauthenticated browser requests redirect to `/signin` and never see catalog data. `Tailscale-User-Login` and `X-Forwarded-User` headers are ignored; only passkey sessions (for the web UI) and bearer tokens (for `/api/*` and `/gateway/*`) grant access.
 - **One-time bootstrap link:** anonymous browser registration is disabled in passkey mode. When `mxtp hub` starts with zero passkeys, it automatically mints and prints a single-use 15-minute setup URL (`<public_url>/setup/<token>`). Run `mxtp hub setup` anytime to mint a fresh link.
 - **Reverse proxy:** keep `bind` on `127.0.0.1:7443` (or use `socket = "/run/user/1000/mixtape/hub.sock"`) and terminate HTTPS in front of it (for example, `reverse_proxy 127.0.0.1:7443` in Caddy). If you bind a non-loopback address explicitly, the hub warns on startup.
+
+### Outbound tunnels and `mxtp relay` (no port forwarding)
+
+Passkeys are cryptographically bound to the hostname (`rp_id`) of `public_url`. Ephemeral random-subdomain quick tunnels (such as `*.trycloudflare.com`) change hostname on restart and break passkeys — `mxtp hub` rejects them. Instead, configure a **stable-hostname** `[tunnel]` in `hub.toml` (only with `auth = "passkey"` and a TCP `bind`):
+
+**Named Cloudflare Tunnel (`provider = "cloudflare"`):**
+
+```toml
+[tunnel]
+provider = "cloudflare"
+token_file = "~/.config/mixtape/cloudflare-tunnel.token"  # must be chmod 600
+# Or: token_env = "CLOUDFLARE_TUNNEL_TOKEN"
+```
+
+The hub supervises `cloudflared tunnel --no-autoupdate run`, passing the token strictly via the `TUNNEL_TOKEN` environment variable (never on the command line) and refusing group- or world-readable token files. Plaintext tokens in `hub.toml` are rejected.
+
+**Self-hosted Mixtape relay (`provider = "relay"` + `mxtp relay`):**
+
+On a public VPS behind Caddy, nginx, or Cloudflare wildcard TLS (`*.hub.example.com` + `relay.example.com`), create a `tokens.toml` mapping each allowed subdomain to the SHA-256 hash of its hub token (`mxtp relay hash-token`):
+
+```toml
+[subdomains]
+alice = "sha256:<64-hex-chars>"
+```
+
+Start the relay on loopback behind your TLS proxy:
+
+```sh
+mxtp relay --bind 127.0.0.1:8443 --domain hub.example.com --tokens-file /etc/mixtape/tokens.toml
+```
+
+On the hub machine, point `[tunnel]` at the relay (`token_file` mode `0600`):
+
+```toml
+[tunnel]
+provider = "relay"
+relay_url = "https://relay.example.com"
+subdomain = "alice"
+token_file = "~/.config/mixtape/relay.token"
+```
+
+The hub opens an authenticated outbound WebSocket tunnel to the relay and streams HTTP and SSE (`/api/events`) responses back cleanly without port forwarding. The relay authenticates tokens in constant time bound 1:1 to each subdomain (one hub can never hijack another's subdomain) and returns `503` cleanly while a hub is offline.
 
 ### Optional Artifacts settings
 
@@ -306,7 +376,7 @@ cargo build --release -p mixtape-cli
 scp target/release/mxtp <hub>:.local/state/mixtape-hub/dist/mxtp-macos-aarch64
 ```
 
-When you drop newer builds into `dist/`, an owner-signed update carries their SHA-256 digests so paired machines self-update safely with automatic rollback. See [Background Sync & Updates](/sync-and-updates/#signed-self-updating-mixtaped).
+When you drop newer builds into `dist/`, an owner-signed update carries their SHA-256 digests so paired machines self-update safely with automatic rollback. See [Background Sync & Updates](/sync-and-updates/#signed-self-updating-mxtp).
 
 ## Passkeys and recovery
 
@@ -1147,7 +1217,7 @@ Whoever takes over the hub machine holds live sessions for every site you keep, 
 
 # Background Sync & Updates
 
-> How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mixtaped.
+> How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mxtp.
 
 Source: https://docs.mixtapeai.dev/sync-and-updates/
 
@@ -1155,12 +1225,12 @@ Every edit in Mixtape travels through a verifiable pipeline: **commit → sign �
 
 ## How a change travels
 
-1. **Commit:** saving in the hub UI, running a `mixtaped` CLI command, calling a tool on the built-in `mixtape` MCP server, or committing directly to your knowledge repo creates a standard git commit.
+1. **Commit:** saving in the hub UI, running an `mxtp` CLI command, calling a tool on the built-in `mixtape` MCP server, or committing directly to your knowledge repo creates a standard git commit.
 2. **Scan:** the content scanner checks files for risky instructions or credential shapes and flags them (never blocking a save).
 3. **Sign & publish:** when background sync is on, the hub's background worker builds update `N`, pins your knowledge repo (and pushed public skills repo) by exact commit and tree hash, signs the manifest with its passkey-authorised delegation key, pushes the exact signed commit to your git remote (if configured), stores the verified update, and reloads the MCP gateway.
-4. **Instant wake:** the hub notifies connected machines of the new update number `N` over `GET /api/events` (server-sent events). `mixtaped wake` triggers a pass within a second or two; the 1-minute timer stays active as a fallback.
-5. **Verify & fetch:** `mixtaped` verifies the cryptographic signature, checks that `N` is strictly greater than its last applied update, fetches only missing objects as a delta tree pack from `GET /api/source/{key}/{commit}` (falling back to the git remote if configured and the hub cannot answer), unpacks into a staged repo with `git index-pack --strict`, and verifies the exact signed tree hash and tree safety limits.
-6. **Plan & apply:** before replacing anything, `mixtaped` preserves any local edits in `~/.local/state/mixtape-client/replaced/`, checks out read-only copies under `~/.local/share/mixtape/sources/`, computes a pure plan, writes only Mixtape-managed config entries atomically, and reports its status back to the hub.
+4. **Instant wake:** the hub notifies connected machines of the new update number `N` over `GET /api/events` (server-sent events). `mxtp wake` triggers a pass within a second or two; the 1-minute timer stays active as a fallback.
+5. **Verify & fetch:** `mxtp` verifies the cryptographic signature, checks that `N` is strictly greater than its last applied update, fetches only missing objects as a delta tree pack from `GET /api/source/{key}/{commit}` (falling back to the git remote if configured and the hub cannot answer), unpacks into a staged repo with `git index-pack --strict`, and verifies the exact signed tree hash and tree safety limits.
+6. **Plan & apply:** before replacing anything, `mxtp` preserves any local edits in `~/.local/state/mixtape-client/replaced/`, checks out read-only copies under `~/.local/share/mixtape/sources/`, computes a pure plan, writes only Mixtape-managed config entries atomically, and reports its status back to the hub.
 
 ## Background sync (one passkey tap)
 
@@ -1170,34 +1240,33 @@ When you sign in to the hub with your passkey (or complete first-run setup), tha
 - **What syncs automatically:** UI saves, CLI commands, built-in MCP server writes, outside commits detected by the hub's 2-second ref watcher, and clean GitHub skill auto-updates.
 - **What always waits for your own passkey tap:**
   - Changing the list of trusted owner passkeys (`owner_keys`)
-  - Publishing a new `mixtaped` client binary digest (`client_builds`)
+  - Publishing a new `mxtp` client binary digest (`client_builds`)
   - Any update while background sync is paused
   - Flagged, edited, or executable GitHub skill auto-updates (held in **Home → To review**)
 - **Failed git push:** if pushing to your git remote fails, Home displays a calm **Not synced yet** notice (never asking for a passkey) and retries on a doubling backoff from 30 seconds up to 15 minutes.
-- **Held changes (Not synced):** when background sync holds a change it may not sign on its own (with an older routine-only delegation, an agent's write, a hook or an MCP server change), the indicator reads **Not synced** and both **Home → To review** and **Settings → Updates** show **Send update**. One passkey tap sends everything waiting. Signing in again—or clicking **Upgrade sync** in **Settings → Background sync**—replaces an older routine-only delegation with full background sync, so these changes then sync on their own.
 
 ### Pausing and resuming sync
 
-- **Pause sync:** click **Pause sync** under **Settings → Background sync** or run `mixtaped sync pause` from any workstation with a CLI token. Pausing immediately destroys the delegation key, advances the revocation epoch carried by the next update, and stays paused across future browser sign-ins until you explicitly resume it.
+- **Pause sync:** click **Pause sync** under **Settings → Background sync** or run `mxtp sync pause` from any workstation with a CLI token. Pausing immediately destroys the delegation key, advances the revocation epoch carried by the next update, and stays paused across future browser sign-ins until you explicitly resume it.
 - **Resume sync:** click **Resume sync** in **Settings → Background sync** and tap your passkey once. A CLI token can pause sync, but can never resume it or sign updates.
 
-## Signed self-updating `mixtaped`
+## Signed self-updating `mxtp`
 
-When you place newer `mixtaped` builds in `<state_dir>/dist/` on the hub and send an owner-signed update (**Settings → Updates → Send update**):
+When you place newer `mxtp` builds in `<state_dir>/dist/` on the hub and send an owner-signed update (**Settings → Updates → Send update**):
 
 1. The signed manifest records the SHA-256 digest of each platform's build (`client_builds`). Background sync carries those digests forward untouched and machines refuse any delegated update that attempts to change them.
-2. On its next pass, `mixtaped` downloads the matching binary, verifies its SHA-256 digest before making it executable, installs it under `~/.local/lib/mixtape/versions/`, swaps `~/.local/bin/mixtaped`, and runs the new build's first pass.
-3. If the new build fails its first pass, `mixtaped` automatically rolls back to the previous version.
+2. On its next pass, `mxtp` downloads the matching binary, verifies its SHA-256 digest before making it executable, installs it under `~/.local/lib/mixtape/versions/`, swaps `~/.local/bin/mxtp`, and runs the new build's first pass.
+3. If the new build fails its first pass, `mxtp` automatically rolls back to the previous version.
 
 > [!NOTE]
-> Self-update applies to machines where `~/.local/bin/mixtaped` was installed by Mixtape's installer. Machines installed from a system package or build folder are upgraded manually.
+> Self-update applies to machines where `~/.local/bin/mxtp` was installed by Mixtape's installer. Machines installed from a system package or build folder are upgraded manually.
 
 ## Working offline
 
 Every paired machine keeps read-only local copies of its synced trees under `~/.local/share/mixtape/sources/`. If the hub is unreachable or your laptop is offline:
 
 - All installed agents keep using their linked skills, instructions, hooks, and local MCP servers without interruption.
-- `mixtaped` makes no changes and prints nothing once an outage has been reported.
+- `mxtp` makes no changes and prints nothing once an outage has been reported.
 - Proposals made via Local Mixtape wait in `~/.local/state/mixtape-client/outbox/` and flush automatically when connectivity returns.
 
 ---
@@ -1458,7 +1527,7 @@ See the full command list in [CLI Reference](/cli/).
 
 ## Rule 4: Sync expectations and security boundaries
 
-- **Background sync:** When the user's hub has background sync enabled, MCP and CLI writes sync to all paired machines automatically (the write response includes `"syncing": true`). Report plainly: *"Saved to your Mixtape hub; it syncs to your machines on its own."* When `syncing` is `false`, relay the answer's `next_step`: background sync is paused, or it is the older routine-only kind, which leaves an agent's changes for the owner's **Send update**.
+- **Background sync:** When the user's hub has background sync enabled, MCP and CLI writes sync to all paired machines automatically (the write response includes `"syncing": true`). Report plainly: *"Saved to your Mixtape hub; it syncs to your machines on its own."* Changes only wait for the owner when background sync is paused (`"syncing": false`), in which case relay the answer's `next_step`.
 - **Paused sync:** If the hub responds that sync is paused, tell the user to resume background sync in **Settings → Background sync** on the hub (a CLI token or MCP call cannot resume sync).
 - **Owner-only boundaries:** Adding or removing passkeys, resuming background sync, and publishing new `mixtaped` binary digests always require the owner's passkey in the hub UI.
 - **Never handle raw secrets:** Never write API keys or tokens into `mcp.toml`, skills, memory notes, hooks, or chat. Instruct the user to store secrets in **MCP → Secrets** on the hub or run `mixtaped mcp secrets set <name>` themselves (it reads from stdin or a hidden prompt), then reference `{secret:<name>}` (for `hub` servers) or `key = "<name>"` (for `remote` servers).
@@ -1947,7 +2016,8 @@ Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_H
 
 | Command | Description |
 |---|---|
-| `mxtp hub [serve]` | Start the hub server on its configured Unix socket. |
+| `mxtp hub [serve]` | Start the hub server (`auth = "tailscale"` Unix socket or `auth = "passkey"` TCP/socket, plus any configured outbound `[tunnel]`). |
+| `mxtp hub init (--public-url <url> \| --local) [options]` | Zero-TOML standalone setup: creates a starter `~/Knowledge` git repo if missing, validates and writes `hub.toml` (`0600`), and optionally configures a Cloudflare or Relay tunnel (`--bind`, `--knowledge`, `--config`, `--state-dir`, `--force`, `--tunnel-cloudflare-token-file`, `--tunnel-cloudflare-token-env`, `--relay-url`, `--relay-subdomain`, `--relay-token-file`). |
 | `mxtp hub setup` | Print a one-time setup link and QR code (valid 15 minutes) to add a passkey or recover from lockout. |
 | `mxtp hub pair-code` | Print a one-time install command to pair a machine. |
 | `mxtp hub token <name>` | Create a revocable CLI token for remote terminal management. |
@@ -1957,12 +2027,22 @@ Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_H
 | `mxtp hub keystore export <file> [--to <age1...>]` | Export an encrypted backup of all secrets (passphrase or age recipient). |
 | `mxtp hub keystore restore <file> [--identity <key.txt>]` | Restore secrets from an encrypted backup. |
 
+## `mxtp relay` — reverse-tunnel relay server (Linux)
+
+Run on a public Linux host behind TLS termination (Caddy, nginx, or Cloudflare) to route `<subdomain>.<domain>` traffic to hubs connected over outbound tunnels:
+
+| Command | Description |
+|---|---|
+| `mxtp relay --domain <domain> --tokens-file <path> [--bind <addr>] [--max-body-mb <N>] [--max-streams <N>]` | Start the reverse-tunnel relay (default `--bind 127.0.0.1:8443`, `--max-body-mb 64`, `--max-streams 128`). |
+| `mxtp relay hash-token` | Read a raw tunnel token from stdin or a hidden prompt and print `sha256:<hex>` for `tokens.toml`. |
+
 ## Environment variables
 
 | Variable | Command | Purpose |
 |---|---|---|
 | `MIXTAPE_HUB_CONFIG` | `mxtp hub` | Override path to `hub.toml` (default `~/.config/mixtape/hub.toml`). |
 | `MIXTAPE_HUB_BWRAP` | `mxtp hub` | Override path to root-owned `bwrap` binary (default `/usr/bin/bwrap` or `/bin/bwrap`). |
+| `MIXTAPE_CLOUDFLARED` | `mxtp hub` | Override path to the `cloudflared` binary when `[tunnel] provider = "cloudflare"` is enabled. |
 | `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` | `mxtp` | Skip Linux `timedatectl` clock-sync verification before accepting delegated updates (for machines whose clock sync is not reported to systemd). |
 | `MIXTAPE_RELEASE_URL` | `deploy/get.sh` | Override the HTTPS base URL used to download release artifacts. |
 
@@ -2060,6 +2140,7 @@ The hub supports two authentication modes configured via `auth` in `hub.toml`:
    - **Passkey sessions for all reads and writes.** Unauthenticated browser requests to hub pages redirect to `/signin` and never see catalog content, hub metadata, or navigation flags. `Tailscale-User-Login` and `X-Forwarded-User` headers are completely ignored, and setting `allowed_logins` or `serve_uid` is rejected at startup.
    - **No anonymous first-run window.** An exposed hub cannot be hijacked before setup: first-run browser registration without a setup token is disabled (`403`). On first start with zero passkeys, `mxtp hub` mints a single-use, 15-minute `/setup/<token>` link (and `mxtp hub setup` mints fresh ones anytime).
    - **Loopback by default.** Listens on `127.0.0.1:7443` (or an explicit `bind` / `socket`) behind your HTTPS reverse proxy or tunnel. Non-browser APIs (`/api/*`, `/gateway/*`) enforce their own constant-time hashed bearer tokens or rate-limited pairing codes and return `401` when unauthenticated.
+   - **Stable-hostname outbound tunnels & zero-trust relay (`[tunnel]` / `mxtp relay`).** Ephemeral random-subdomain quick tunnels (like `*.trycloudflare.com`) are rejected because WebAuthn passkeys are bound to `rp_id` and break on restart. Tunnel tokens are never accepted plaintext in `hub.toml`, `token_file` must be `0600` (group/world-readable files are refused), and `cloudflared` receives its token only via `TUNNEL_TOKEN` env (never argv). `mxtp relay` authenticates hubs via constant-time SHA-256 token digests bound 1:1 to a single subdomain slug (preventing subdomain hijack) and is zero-trust with respect to updates and secrets: it cannot forge passkey- or delegation-signed updates checked by `mixtape-verify`, cannot decrypt MCP keystore secrets, and cannot bypass passkey sessions or bearer tokens.
 
 In both modes, every browser write requires an authenticated passkey session (24 hours, `__Host-mixtape` `Secure; HttpOnly; SameSite=Strict` cookie) and a masked per-response CSRF token. Security-sensitive actions — adding or removing a passkey, creating a CLI token, setting or removing MCP secrets, revoking a machine's gateway token, exporting keystore keys, switching cookie sync to Blocklist or revoking all cookies — require a passkey re-verification, which then covers subsequent sensitive actions in that session for **24 hours**. The desktop app can't use passkeys itself: it signs in and confirms sensitive actions by showing a 6-digit code that you approve with a fresh passkey tap in your browser, and only the app session that asked receives the session or 24-hour verification.
 

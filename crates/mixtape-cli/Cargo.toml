@@ -16,5 +16,8 @@ mixtape-client = { path = "../mixtape-client" }
 [target.'cfg(target_os = "linux")'.dependencies]
 mixtape-hub = { path = "../mixtape-hub" }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

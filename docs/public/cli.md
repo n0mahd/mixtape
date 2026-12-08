@@ -180,7 +180,8 @@ Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_H
 
 | Command | Description |
 |---|---|
-| `mxtp hub [serve]` | Start the hub server on its configured Unix socket. |
+| `mxtp hub [serve]` | Start the hub server (`auth = "tailscale"` Unix socket or `auth = "passkey"` TCP/socket, plus any configured outbound `[tunnel]`). |
+| `mxtp hub init (--public-url <url> \| --local) [options]` | Zero-TOML standalone setup: creates a starter `~/Knowledge` git repo if missing, validates and writes `hub.toml` (`0600`), and optionally configures a Cloudflare or Relay tunnel (`--bind`, `--knowledge`, `--config`, `--state-dir`, `--force`, `--tunnel-cloudflare-token-file`, `--tunnel-cloudflare-token-env`, `--relay-url`, `--relay-subdomain`, `--relay-token-file`). |
 | `mxtp hub setup` | Print a one-time setup link and QR code (valid 15 minutes) to add a passkey or recover from lockout. |
 | `mxtp hub pair-code` | Print a one-time install command to pair a machine. |
 | `mxtp hub token <name>` | Create a revocable CLI token for remote terminal management. |
@@ -190,11 +191,21 @@ Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_H
 | `mxtp hub keystore export <file> [--to <age1...>]` | Export an encrypted backup of all secrets (passphrase or age recipient). |
 | `mxtp hub keystore restore <file> [--identity <key.txt>]` | Restore secrets from an encrypted backup. |
 
+## `mxtp relay` — reverse-tunnel relay server (Linux)
+
+Run on a public Linux host behind TLS termination (Caddy, nginx, or Cloudflare) to route `<subdomain>.<domain>` traffic to hubs connected over outbound tunnels:
+
+| Command | Description |
+|---|---|
+| `mxtp relay --domain <domain> --tokens-file <path> [--bind <addr>] [--max-body-mb <N>] [--max-streams <N>]` | Start the reverse-tunnel relay (default `--bind 127.0.0.1:8443`, `--max-body-mb 64`, `--max-streams 128`). |
+| `mxtp relay hash-token` | Read a raw tunnel token from stdin or a hidden prompt and print `sha256:<hex>` for `tokens.toml`. |
+
 ## Environment variables
 
 | Variable | Command | Purpose |
 |---|---|---|
 | `MIXTAPE_HUB_CONFIG` | `mxtp hub` | Override path to `hub.toml` (default `~/.config/mixtape/hub.toml`). |
 | `MIXTAPE_HUB_BWRAP` | `mxtp hub` | Override path to root-owned `bwrap` binary (default `/usr/bin/bwrap` or `/bin/bwrap`). |
+| `MIXTAPE_CLOUDFLARED` | `mxtp hub` | Override path to the `cloudflared` binary when `[tunnel] provider = "cloudflare"` is enabled. |
 | `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` | `mxtp` | Skip Linux `timedatectl` clock-sync verification before accepting delegated updates (for machines whose clock sync is not reported to systemd). |
 | `MIXTAPE_RELEASE_URL` | `deploy/get.sh` | Override the HTTPS base URL used to download release artifacts. |

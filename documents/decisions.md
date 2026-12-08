@@ -3898,3 +3898,55 @@ machine fault at all: a global skill whose only project has its own skill of tha
   tunnel, or locally on loopback using WebAuthn passkeys and bearer tokens alone. Verified by
   unit and integration tests in `crates/mixtape-web/src/passkey_only_tests.rs` and
   `crates/mixtape-hub/src/lib.rs`.
+
+## 00XX · 2026-12-08 · Zero-config hub init, stable-subdomain outbound tunnels, and mxtp relay
+
+- **Context.** Step 1 made standalone `auth = "passkey"` mode work over TCP without Tailscale,
+  but non-technical users still had to hand-write `hub.toml`, initialize a git knowledge repo
+  manually, and configure port forwarding or a reverse proxy to reach their hub remotely.
+  At the same time, WebAuthn passkeys are cryptographically bound to the hostname (`rp_id`)
+  of `public_url`: ephemeral random-hostname quick tunnels (such as `*.trycloudflare.com`)
+  change hostname on restart and permanently break registered passkeys.
+- **Decision.**
+  - **Zero-TOML hub setup (`mxtp hub init`, `crates/mixtape-hub/src/init.rs`).** Adds a
+    single non-interactive command (`mxtp hub init --public-url <url>` or `--local`, with
+    sensible defaults `--bind 127.0.0.1:7443`, `--knowledge ~/Knowledge`,
+    `--config ~/.config/mixtape/hub.toml`, plus optional Cloudflare or Relay tunnel flags).
+    If `--knowledge` does not exist yet, initializes a starter git repository on branch `main`
+    (`AGENTS.md`, `skills/`, `memory/`, `hooks/`, `agents/` and an initial commit) via
+    `mixtape_git::Repo::init_starter`. Validates the generated `hub.toml` through the exact
+    same `validate_config` logic as `mxtp hub`, refuses to overwrite an existing config
+    without `--force`, writes it atomically (`0600`), and prints the next step (`mxtp hub`,
+    which automatically mints a one-time 15-minute passkey setup link).
+  - **Stable-hostname WebAuthn invariant (`crates/mixtape-hub/src/lib.rs`, `tunnel_ws.rs`).**
+    Rejects known ephemeral quick-tunnel hostnames (`*.trycloudflare.com`, `*.ngrok-free.app`,
+    `*.ngrok-free.dev`, `*.ngrok.io`, `*.loca.lt`, `*.serveo.net`) in `validate_public_url`
+    so users cannot accidentally bind passkeys to an ephemeral domain.
+  - **Pluggable outbound `[tunnel]` adapters (`crates/mixtape-hub/src/tunnel.rs`).** Usable
+    only with `auth = "passkey"` and a TCP `bind` listener. Plaintext tokens are refused in
+    `hub.toml` (`deny_unknown_fields`); `token_file` permissions are strictly enforced as
+    owner-only (`0600`, refusing group/world-readable files on Unix):
+    - `provider = "cloudflare"`: supervises `cloudflared tunnel --no-autoupdate run`, passing
+      the token exclusively via `TUNNEL_TOKEN` environment variable (never CLI argv), with
+      exponential restart backoff and clean shutdown on hub exit.
+    - `provider = "relay"`: maintains an authenticated outbound RFC 6455 WebSocket tunnel
+      (using crates already in `Cargo.lock`: `tokio-rustls`, `rustls-platform-verifier`,
+      `sha1`, `base64`, `reqwest`) to a Mixtape relay server and multiplexes forwarded
+      HTTP/SSE requests (including `/api/events`) to the hub's local loopback listener with
+      bounded concurrency, body size limits, and automatic reconnect backoff.
+  - **Self-hostable reverse-tunnel relay (`mxtp relay`, `crates/mixtape-hub/src/relay.rs`).**
+    Runs via `mxtp relay --bind 127.0.0.1:8443 --domain hub.example.com --tokens-file tokens.toml`
+    behind TLS termination (Caddy, nginx, or Cloudflare). Authenticates hubs by constant-time
+    SHA-256 token digest (`subtle::ConstantTimeEq`) bound 1:1 to a single allowed `<subdomain>`
+    slug so one hub can never hijack another's subdomain (`401` on invalid token, `403` on
+    wrong subdomain). Routes `Host: <subdomain>.<domain>` requests over the active outbound
+    tunnel, enforces body and stream limits, and returns `503` cleanly when a hub is offline.
+    The relay is zero-trust with respect to updates and secrets: it never inspects or modifies
+    passkey sessions, cannot forge owner-signed or delegated updates verified by `mixtape-verify`,
+    and never sees MCP keystore secrets.
+- **Consequences.** Setting up a non-Tailscale hub takes one command (`mxtp hub init`) with
+  zero hand-edited TOML and zero port forwarding, passkeys stay valid across restarts on
+  stable hostnames, zero new third-party dependencies enter `Cargo.lock`, and `mxtp relay`
+  provides both a self-hostable relay and the building block for a hosted consumer relay.
+  Verified by unit and end-to-end integration tests in `crates/mixtape-hub/tests/init_and_relay.rs`
+  and `crates/mixtape-cli/tests/hub_init_cli.rs`.
