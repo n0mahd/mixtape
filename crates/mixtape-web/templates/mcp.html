@@ -34,7 +34,7 @@
         <summary class="button-ink button-small">Add secret</summary>
         <form method="post" action="/mcp/keys" class="key-form" data-confirm="set_key">
           <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value="">
-          <label class="field"><span>Name</span><input class="input-small" name="name" required maxlength="64" pattern="[a-z0-9][a-z0-9._\-]*" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <label class="field"><span>Name</span><input class="input-small" name="name" required maxlength="64" pattern="[a-z0-9][a-z0-9._\-]*" title="Use lowercase letters, digits, dots, hyphens, or underscores" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
           <label class="field"><span>Value</span><input class="input-small" name="value" type="password" required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore></label>
           <button class="button-ink button-small" type="submit">Save</button>
           <p class="warn-note" data-error hidden role="alert"></p>
@@ -68,6 +68,7 @@
             <form method="post" action="/mcp/keys/{{ k.name }}/remove" class="confirm-box" data-confirm="drop_key:{{ k.name }}">
               <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value="">
               <span class="confirm-text">Remove <strong>{{ k.name }}</strong>? Servers using it stop.</span>
+              <button class="button-plain button-small" type="button" data-close-details>Cancel</button>
               <button class="button-ink button-small danger" type="submit">Remove</button>
               <p class="warn-note" data-error hidden role="alert"></p>
             </form>

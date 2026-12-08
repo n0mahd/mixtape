@@ -48,7 +48,7 @@
     });
   }
 
-  function bulkBoxes(formId) {
+  function bulkBoxes(formId, visibleOnly) {
     var safe = window.CSS && CSS.escape ? CSS.escape(formId) : formId;
     var out = Array.prototype.slice.call(document.querySelectorAll('input.pick-box[form="' + safe + '"]:not(:disabled)'));
     var form = document.getElementById(formId);
@@ -57,22 +57,27 @@
         if (out.indexOf(b) === -1) out.push(b);
       });
     }
+    if (visibleOnly) {
+      out = out.filter(function (b) { return !b.closest("li[hidden]"); });
+    }
     return out;
   }
 
   function syncBulk(formId) {
     var safe = window.CSS && CSS.escape ? CSS.escape(formId) : formId;
-    var boxes = bulkBoxes(formId);
-    var checked = boxes.filter(function (b) { return b.checked; }).length;
+    var allBoxes = bulkBoxes(formId, false);
+    var visBoxes = bulkBoxes(formId, true);
+    var totalChecked = allBoxes.filter(function (b) { return b.checked; }).length;
+    var visChecked = visBoxes.filter(function (b) { return b.checked; }).length;
     document.querySelectorAll('[data-select-count="' + safe + '"]').forEach(function (el) {
-      el.textContent = checked + " selected";
+      el.textContent = totalChecked + " selected";
     });
     document.querySelectorAll('[data-select-all="' + safe + '"]').forEach(function (btn) {
-      btn.textContent = boxes.length > 0 && checked === boxes.length ? "Clear" : "Select all";
+      btn.textContent = visBoxes.length > 0 && visChecked === visBoxes.length ? "Clear" : "Select all";
     });
     document.querySelectorAll('[data-select-set="' + safe + '"]').forEach(function (btn) {
       var mode = btn.getAttribute("data-select-value");
-      btn.disabled = mode === "all" ? (boxes.length === 0 || checked === boxes.length) : checked === 0;
+      btn.disabled = mode === "all" ? (visBoxes.length === 0 || visChecked === visBoxes.length) : visChecked === 0;
     });
   }
 
@@ -90,7 +95,7 @@
     var selAll = event.target.closest("[data-select-all]");
     if (selAll) {
       var formId = selAll.getAttribute("data-select-all");
-      var boxes = bulkBoxes(formId);
+      var boxes = bulkBoxes(formId, true);
       var allChecked = boxes.length > 0 && boxes.every(function (b) { return b.checked; });
       boxes.forEach(function (b) { b.checked = !allChecked; });
       syncBulk(formId);
@@ -100,10 +105,19 @@
     if (selSet) {
       var targetId = selSet.getAttribute("data-select-set");
       var want = selSet.getAttribute("data-select-value") === "all";
-      bulkBoxes(targetId).forEach(function (b) { b.checked = want; });
+      bulkBoxes(targetId, true).forEach(function (b) { b.checked = want; });
       syncBulk(targetId);
       return;
     }
+    var closeDetails = event.target.closest("[data-close-details]");
+    if (closeDetails) {
+      var det = closeDetails.closest("details");
+      if (det) det.open = false;
+      return;
+    }
+    document.querySelectorAll("details.confirm-remove[open]").forEach(function (d) {
+      if (!d.contains(event.target)) d.open = false;
+    });
     var themeBtn = event.target.closest("[data-theme-pick]");
     if (themeBtn) {
       var mode = themeBtn.getAttribute("data-theme-pick");
@@ -130,6 +144,37 @@
     if (el.matches && el.matches("select[data-autosubmit]") && el.form) el.form.requestSubmit();
     if (el.matches && el.matches("input.pick-box[form]")) syncBulk(el.getAttribute("form"));
     if (el.matches && el.matches('input[type="checkbox"][data-pick]') && el.form && el.form.id) syncBulk(el.form.id);
+  });
+
+  // Client-side list filter (e.g. Add from GitHub Step 2).
+  document.addEventListener("input", function (event) {
+    var input = event.target;
+    if (!input.matches || !input.matches("[data-filter-list]")) return;
+    var list = document.querySelector(input.getAttribute("data-filter-list"));
+    if (!list) return;
+    var q = (input.value || "").trim().toLowerCase();
+    list.querySelectorAll(":scope > li[data-filter-text]").forEach(function (li) {
+      var hay = (li.getAttribute("data-filter-text") || "").toLowerCase();
+      li.hidden = q !== "" && hay.indexOf(q) === -1;
+    });
+    var formId = input.getAttribute("data-filter-form");
+    if (formId) syncBulk(formId);
+  });
+
+  // Keyboard shortcuts: Cmd/Ctrl+S saves an open editor; Escape closes confirm boxes.
+  document.addEventListener("keydown", function (event) {
+    if ((event.metaKey || event.ctrlKey) && event.key && event.key.toLowerCase() === "s") {
+      var editor = document.activeElement && document.activeElement.closest ? document.activeElement.closest("form.editor") : document.querySelector("form.editor");
+      if (editor) {
+        event.preventDefault();
+        if (editor.requestSubmit) editor.requestSubmit();
+        else editor.submit();
+      }
+      return;
+    }
+    if (event.key === "Escape") {
+      document.querySelectorAll("details.confirm-remove[open]").forEach(function (d) { d.open = false; });
+    }
   });
 
   // Slow forms marked data-busy disable their button while the hub works, so a second

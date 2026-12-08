@@ -2,7 +2,7 @@
 {% block content %}
 <div class="sections browser-signins">
   <section class="section" id="machines" aria-labelledby="signin-machines">
-    <div class="section-head"><h2 id="signin-machines">Machines<span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in roles" aria-expanded="false" aria-controls="info-signin-roles">i</button><span class="info-pop" role="tooltip" id="info-signin-roles">A source's browser is read; a sink's browser gets the cookies you keep. Nothing happens on a machine until it also agrees there (<span class="mono">mixtaped cookies enable</span>): its two marks show what it agreed to.</span></span></h2><span class="count">{{ v.machines.len() }}</span></div>
+    <div class="section-head"><h2 id="signin-machines">Machines<span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in roles" aria-expanded="false" aria-controls="info-signin-roles">i</button><span class="info-pop" role="tooltip" id="info-signin-roles">A source's browser is read; a sink's browser gets the cookies you keep. Nothing happens on a machine until it also agrees there (<span class="mono">mxtp cookies enable</span>): its two marks show what it agreed to.</span></span></h2><span class="count">{{ v.machines.len() }}</span></div>
     {% if v.machines.is_empty() %}
     <p class="empty">No machines paired yet. <a href="/machines">Pair one</a> first.</p>
     {% else %}

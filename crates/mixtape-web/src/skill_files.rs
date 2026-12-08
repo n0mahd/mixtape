@@ -573,7 +573,7 @@ pub(crate) async fn change_files(
     let Some(op) = Op::parse(&f.op) else {
         return change::form_error(
             &headers,
-            AppError::Bad("Pick add, rename or delete.".to_owned()),
+            AppError::Bad("Choose whether to add, rename, or delete a file.".to_owned()),
         );
     };
     let at = match find(&s, &home, &name).await {

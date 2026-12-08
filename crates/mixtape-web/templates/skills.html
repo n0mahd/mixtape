@@ -22,6 +22,8 @@
 <form id="bulk" class="bulk-bar" method="post" action="/skills/bulk" data-send-on-save aria-label="Change the chosen skills">
   <input type="hidden" name="csrf" value="{{ page.csrf }}">
   <input type="hidden" name="back" value="{{ v.back }}">
+  <button class="button-plain" type="button" data-select-all="bulk">Select all</button>
+  <span class="muted mono bulk-count" data-select-count="bulk">0 selected</span>
   <span class="bulk-group">
     <label class="sr" for="bulk-agent">Agent</label>
     <select id="bulk-agent" class="select" name="agent">{% for a in v.agents %}<option value="{{ a.value }}"{% if a.checked %} selected{% endif %}>{{ a.label }}</option>{% endfor %}</select>

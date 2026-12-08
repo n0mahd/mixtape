@@ -15,6 +15,10 @@
 - `POST /auth/app/poll`
 - `GET /auth/app/approve/{id}`
 - `POST /auth/app/approve/{id}`
+- `POST /auth/app/confirm/start` (desktop app fresh-tap confirmation through the browser)
+- `POST /auth/app/confirm/poll`
+- `GET /auth/app/confirm/{id}`
+- `POST /auth/app/confirm/{id}`
 - `GET /settings`
 - `POST /settings`
 - `POST /settings/keys/{id}/remove`

@@ -223,13 +223,17 @@ pub(crate) async fn confirm(
         field(&form, "name"),
     );
     let Some((kind, rel)) = located(agent, file) else {
-        return Ok(refuse("That isn't an agent's file Mixtape reads."));
+        return Ok(refuse(
+            "Mixtape doesn't manage that file, so nothing was changed.",
+        ));
     };
     let Some(gw) = s.gateway.clone() else {
         return Err(AppError::NotFound);
     };
     let Some(was) = read(&s, rel) else {
-        return Ok(refuse("That agent's file can't be read any more."));
+        return Ok(refuse(
+            "Could not read that config file anymore — refresh the page and try again.",
+        ));
     };
     let plan = match bring_key::plan(kind, rel, &was, name) {
         Ok(p) if p.file_hash == field(&form, "hash") => p,
@@ -262,7 +266,9 @@ pub(crate) async fn confirm(
     // 1. The key goes into the keystore.
     if let Err(e) = gw.keystore().set(name, &key) {
         tracing::warn!("bring in {name}: key not stored: {e}");
-        return Ok(refuse("The key couldn't be stored, so nothing was moved."));
+        return Ok(refuse(
+            "Could not save the secret in the hub keystore, so your agent config was left untouched.",
+        ));
     }
     drop(key);
     // 2. The server goes into mcp.toml, naming the key.

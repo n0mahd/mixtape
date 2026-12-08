@@ -18,7 +18,7 @@ test("a CLI token from Settings drives mixtaped machines and pair-code", async (
   await form.getByRole("button", { name: "Create token" }).click();
   await expect(owner.locator("#cli-tokens [role=status]")).toContainText("Token for workstation (shown once)");
   const command = (await owner.locator("#cli-tokens pre.ink-block").first().textContent()).trim();
-  expect(command).toBe(`mixtaped login ${world.url}`);
+  expect(command).toBe(`mxtp login ${world.url}`);
   const token = (await owner.locator("#cli-tokens pre[data-token]").textContent()).trim();
   await shot(owner, "cli token created");
   await owner.goto("/settings");

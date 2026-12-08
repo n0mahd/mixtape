@@ -7,7 +7,7 @@
     <span class="mono muted">{{ crate::views::breakable(shown)|safe }}</span>
     <span class="editor-actions">
       <a class="link-cap" href="{{ back }}">Cancel</a>
-      <button class="button-ink" type="submit">Save</button>
+      <button class="button-ink" type="submit" title="Save (Ctrl+S / ⌘S)">Save</button>
     </span>
   </div>
   {% if !error.is_empty() %}<p class="marginalia warn-note" role="alert">{{ error }}</p>{% endif %}

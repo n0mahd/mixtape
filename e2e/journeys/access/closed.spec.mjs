@@ -10,7 +10,7 @@ test("a closed first run points to mixtape-hub setup, and its link works", async
   await owner.goto("/signin");
   await expect(owner.locator("header.masthead h1")).toHaveText("Welcome to Mixtape");
   await expect(owner.locator(".signin-lede")).toHaveText("This hub has no passkey yet, and its first-run window has closed.");
-  await expect(owner.locator(".signin pre.ink-block")).toHaveText("mixtape-hub setup");
+  await expect(owner.locator(".signin pre.ink-block")).toHaveText("mxtp hub setup");
   await expect(owner.getByRole("button", { name: "Create passkey" })).toHaveCount(0);
   await shot(owner, "first run closed");
 

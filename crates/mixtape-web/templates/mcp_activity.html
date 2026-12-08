@@ -7,11 +7,11 @@
       <span class="count">{{ rows.len() }}</span>
       {% if pending_count > 0 %}<span class="row-flag warn">{{ pending_count }} waiting approval</span>{% endif %}
     </div>
-    <div class="drawer">
-      <form method="get" action="/mcp/activity" class="key-form">
+    <div class="activity-filters">
+      <form method="get" action="/mcp/activity" class="key-form" role="search" data-live="#activity-results">
         <label class="field">
           <span>Search or paste call_… ref</span>
-          <input class="input-small mono" name="q" value="{{ q }}" placeholder="call_… or tool/server name">
+          <input class="input-small mono" type="search" name="q" value="{{ q }}" placeholder="call_… or tool/server name" autocomplete="off">
         </label>
         <label class="field">
           <span>Server</span>
@@ -39,12 +39,13 @@
             <option value="error"{% if verdict == "error" %} selected{% endif %}>Error</option>
           </select>
         </label>
-        <button class="button-ink button-small" type="submit">Filter</button>
+        <noscript><button class="button-plain button-small" type="submit">Filter</button></noscript>
         {% if !q.is_empty() || !server.is_empty() || !machine.is_empty() || !verdict.is_empty() %}
         <a class="button-plain button-small" href="/mcp/activity">Clear</a>
         {% endif %}
       </form>
     </div>
+    <div id="activity-results">
     {% if rows.is_empty() %}
     <p class="empty">No matching gateway calls.</p>
     {% else %}
@@ -79,6 +80,7 @@
       </table>
     </div>
     {% endif %}
+    </div>
   </section>
 </div>
 {% endblock %}

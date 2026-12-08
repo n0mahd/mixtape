@@ -43,9 +43,15 @@
       <input type="hidden" name="repo" value="{{ discovered_repo }}">
       <input type="hidden" name="git_ref" value="{{ discovered_ref }}">
       <input type="hidden" name="target" value="{{ target }}">
-      <ul class="rows">
+      {% if skills.len() > 5 %}
+      <div class="list-filter">
+        <label class="sr" for="add-github-filter">Filter discovered skills</label>
+        <input id="add-github-filter" class="search" type="search" data-filter-list="#add-github-list" data-filter-form="add-github-install" placeholder="Filter discovered skills…" autocomplete="off">
+      </div>
+      {% endif %}
+      <ul id="add-github-list" class="rows">
         {% for sk in skills %}
-        <li>
+        <li data-filter-text="{{ sk.slug }} {{ sk.folder }} {{ sk.description }}">
           <input type="hidden" name="pin" value="{{ sk.tree_sha }}:{{ sk.folder }}">
           <label class="found-row{% if sk.already_exists %} taken{% endif %}">
             <input type="checkbox" name="skill" value="{{ sk.folder }}" data-pick{% if sk.already_exists %} disabled{% else if sk.flags.is_empty() %} checked{% endif %}>

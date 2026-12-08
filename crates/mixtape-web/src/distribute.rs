@@ -2401,10 +2401,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(hub.home.join("state/dist")).unwrap();
         let (status, page) = call(&hub.app, hub.get("/machines")).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            page.contains("No mxtp builds to hand out yet"),
-            "{page}"
-        );
+        assert!(page.contains("No mxtp builds to hand out yet"), "{page}");
         assert!(page.contains("Give the hub mxtp builds to hand out"));
         for absent in [
             "action=\"/machines/pair\"",

@@ -244,7 +244,7 @@ test("a CLI token is shown once, works, and stops working when revoked", async (
   await expect(tokens.getByRole("status")).toContainText("Token for workstation (shown once)");
   // The command asks for the token; the token is shown beside it, never on a command line.
   const command = await tokens.locator("pre.ink-block").first().innerText();
-  expect(command).toBe(`mixtaped login ${world.url}`);
+  expect(command).toBe(`mxtp login ${world.url}`);
   const raw = (await tokens.locator("pre[data-token]").innerText()).trim();
   expect(raw).toMatch(/^\S{20,}$/);
   await expect(tokens.getByRole("button", { name: "Copy", exact: true })).toBeVisible();

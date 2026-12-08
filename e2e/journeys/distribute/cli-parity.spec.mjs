@@ -121,7 +121,7 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   expect(run.code, run.out).toBe(0);
   const skill = laptop.read(".claude/skills/mixtape/SKILL.md");
   expect(skill).toContain("name: mixtape");
-  expect(skill).toContain("mixtaped skills add");
+  expect(skill).toContain("mxtp skills add");
   const built = path.join(laptop.home, ".local/share/mixtape/builtin-skills/mixtape/SKILL.md");
   expect(fs.statSync(built).mode & 0o777).toBe(0o444);
   expect(laptop.link(".claude/skills/release-notes")).toContain("knowledge/skills/release-notes");
@@ -135,5 +135,5 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   await owner.getByRole("button", { name: "Revoke workstation" }).click();
   const locked = await mixtaped(ws, ["skills", "list"]);
   expect(locked.code).not.toBe(0);
-  expect(locked.out).toContain("mixtaped login");
+  expect(locked.out).toContain("mxtp login");
 });

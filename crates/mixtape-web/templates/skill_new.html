@@ -4,7 +4,7 @@
   <input type="hidden" name="csrf" value="{{ page.csrf }}">
   <p class="marginalia warn-note" data-error role="alert"{% if error.is_empty() %} hidden{% endif %}>{{ error }}</p>
   <label class="field" for="new-name">Name
-    <input id="new-name" class="search" name="name" value="{{ name }}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="pdf-tools" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="new-name-hint">
+    <input id="new-name" class="search" name="name" value="{{ name }}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" title="Use lowercase letters, digits, and hyphens (for example: pdf-tools)" placeholder="pdf-tools" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="new-name-hint">
   </label>
   <span id="new-name-hint" class="field-hint">Lowercase letters, digits and hyphens</span>
   <label class="field" for="new-description">One-line description

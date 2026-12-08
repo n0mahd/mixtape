@@ -1518,6 +1518,12 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .found-row .row-desc { white-space: normal; }
 .found-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .found-meta .row-meta { white-space: normal; overflow-wrap: anywhere; }
+.activity-filters { padding: 10px 14px; border-bottom: 1px solid var(--hair); background: var(--surface-head); }
+.activity-filters .key-form { margin: 0; }
+.activity-filters .key-form > label:first-child { flex: 1 1 220px; }
+.activity-filters .key-form > label:first-child input { width: 100%; }
+.list-filter { padding: 10px 14px; border-bottom: 1px solid var(--hair); }
+.list-filter .search { width: 100%; max-width: 360px; }
 .add-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 14px; border-top: 1px solid var(--hair); background: var(--surface-head); }
 .add-foot .editor-note { flex: 1 1 260px; }
 #discovered form > .warn-note { margin: 0 14px 12px; }

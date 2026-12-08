@@ -186,7 +186,7 @@
   </section>
   {% endif %}
   <section class="section" id="gateway-log">
-    <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}V{% else %}IV{% endif %}</span><h2>Gateway use</h2><span class="count">{{ gateway_log.len() }}</span></div>
+    <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}V{% else %}IV{% endif %}</span><h2>Gateway use</h2><span class="count">{{ gateway_log.len() }}</span><a class="head-action button-plain button-small" href="/mcp/activity">Activity log</a></div>
     {% if gateway_log.is_empty() %}
     <p class="empty">No tool calls yet.</p>
     {% else %}

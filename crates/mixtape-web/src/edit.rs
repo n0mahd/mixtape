@@ -365,7 +365,7 @@ pub(crate) async fn setup_link(
     if !mixtape_signer::setup::is_valid(&w.state_dir, &token) {
         return Ok((
             StatusCode::NOT_FOUND,
-            "This setup link has expired or was already used. On the hub, run: mixtape-hub setup\n",
+            "This setup link has expired or was already used. On the hub, run: mxtp hub setup\n",
         )
             .into_response());
     }
@@ -412,7 +412,7 @@ pub(crate) async fn enrol_start(
         // A setup link from `mixtape-hub setup`: whoever ran it controls the hub.
         if !mixtape_signer::setup::is_valid(&w.state_dir, &t) {
             return Ok(forbidden(
-                "This setup link has expired or was already used. Run mixtape-hub setup for a new one.\n",
+                "This setup link has expired or was already used. Run mxtp hub setup for a new one.\n",
             ));
         }
         ("setup link".to_owned(), Authority::SetupLink(t))
@@ -438,7 +438,7 @@ pub(crate) async fn enrol_start(
         (login(&headers), Authority::FirstRun)
     } else {
         return Ok(forbidden(
-            "The first-run window has closed. On the hub, run mixtape-hub setup for a link.\n",
+            "The first-run window has closed. On the hub, run mxtp hub setup for a link.\n",
         ));
     };
     let (options, state) = w
@@ -527,7 +527,9 @@ pub(crate) async fn confirm_start(
             .strip_prefix("app_confirm:")
             .is_some_and(|id| w.auth.confirm_handoffs.waiting(id));
     if !known {
-        return Err(AppError::Bad("Nothing to confirm.".into()));
+        return Err(AppError::Bad(
+            "That confirmation expired or was already used. Start the action again.".into(),
+        ));
     }
     if !requires_fresh_tap(&req.action) && w.auth.is_verified(&session) {
         return Ok(Json(Granted {
@@ -1148,7 +1150,7 @@ pub(crate) async fn create_token(
             tracing::warn!("CLI token \"{}\" created", record.name);
             let new = NewToken {
                 name: record.name,
-                command: format!("mixtaped login {}", w.origin()),
+                command: format!("mxtp login {}", w.origin()),
                 token: raw,
                 made: std::time::Instant::now(),
             };
@@ -2271,13 +2273,13 @@ mod tests {
         let hub = hub_with(std::time::Duration::ZERO);
         let (_, _, page) = send(&hub, get(&hub, "/signin", false)).await;
         assert!(
-            page.contains("mixtape-hub setup") && !page.contains("Create passkey"),
+            page.contains("mxtp hub setup") && !page.contains("Create passkey"),
             "{page}"
         );
         let (status, _, body) =
             send(&hub, json("/auth/enrol/start", r#"{"name":"x"}"#, ORIGIN)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(body.contains("mixtape-hub setup"));
+        assert!(body.contains("mxtp hub setup"));
     }
 
     #[tokio::test]
@@ -3021,7 +3023,7 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location, "/settings?flash=unconfirmed#cli-tokens");
         let (_, _, page) = page_as(&hub, "/settings", &owner).await;
-        assert!(!page.contains("mixtaped login"));
+        assert!(!page.contains("mxtp login"));
 
         let grant = confirm(&hub, &owner, &mut laptop, "create_token")
             .await
@@ -3034,11 +3036,11 @@ mod tests {
         let (status, location, body) = form_as(&hub, "/settings/tokens", &fields, &owner).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "post, then redirect: {body}");
         assert_eq!(location, "/settings#cli-tokens");
-        assert!(!location.contains("mixtaped") && !body.contains("mixtaped login"));
+        assert!(!location.contains("mxtp") && !body.contains("mxtp login"));
         let (_, _, page) = page_as(&hub, "/settings", &owner).await;
         // The command asks for the token; it never carries it into shell history.
         assert!(
-            page.contains(&format!(">mixtaped login {ORIGIN}</pre>")),
+            page.contains(&format!(">mxtp login {ORIGIN}</pre>")),
             "{page}"
         );
         assert!(!page.contains("mixtaped auth"), "{page}");
@@ -3048,7 +3050,7 @@ mod tests {
         );
         let (_, _, page) = page_as(&hub, "/settings", &owner).await;
         assert!(
-            !page.contains("mixtaped login") && !page.contains("data-token"),
+            !page.contains("mxtp login") && !page.contains("data-token"),
             "a reload doesn't show it again"
         );
         assert!(page.contains("desk"));
@@ -3068,7 +3070,7 @@ mod tests {
         let _ = form_as(&hub, "/settings/tokens", &fields, &owner).await;
         let other = sign_in_with(&hub, &mut laptop).await;
         let (_, _, page) = page_as(&hub, "/settings", &other).await;
-        assert!(!page.contains("mixtaped login"));
+        assert!(!page.contains("mxtp login"));
     }
 
     /// A signed-in enrolment started after a tap.

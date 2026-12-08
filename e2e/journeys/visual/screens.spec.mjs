@@ -126,7 +126,7 @@ for (const scheme of SCHEMES) {
         await s.page.emulateMedia({ colorScheme: scheme });
         await s.page.goto("/signin");
         if (handle) await expect(s.page.getByRole("button", { name: handle })).toBeVisible();
-        else await expect(s.page.getByText("mixtape-hub setup", { exact: true })).toBeVisible();
+        else await expect(s.page.getByText("mxtp hub setup", { exact: true })).toBeVisible();
         await settle(s.page);
         // The first-run note counts down minutes.
         await snap(s.page, `signin-${mode.replace(" ", "-")}-${scheme}.png`, [s.page.locator(".editor-note")]);

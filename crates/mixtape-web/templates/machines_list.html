@@ -16,6 +16,7 @@
             <input type="hidden" name="name" value="{{ m.name }}">
             <input type="hidden" name="confirm" value="1">
             <span class="confirm-text">Remove <strong>{{ m.name }}</strong>?{% if !m.clients.is_empty() %} Paired accounts stop working; files on it stay.{% endif %}</span>
+            <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
             <button class="button-plain button-sm warn-btn" type="submit">Remove</button>
           </form>
         </details>
@@ -31,6 +32,7 @@
         <form method="post" action="/machines/{{ c.id }}/remove" class="confirm-box">
           <input type="hidden" name="csrf" value="{{ page.csrf }}">
           <span class="confirm-text">Unpair <strong>{{ c.user }}</strong>? Its token stops working; files stay.</span>
+          <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
           <button class="button-plain button-sm warn-btn" type="submit">Unpair</button>
         </form>
       </details>
@@ -44,6 +46,7 @@
         <form method="post" action="/machines/{{ c.id }}/gateway/revoke" class="confirm-box" data-confirm="revoke_gateway:{{ c.id }}">
           <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value="">
           <span class="confirm-text">Revoke? Its agents lose hub MCP servers.</span>
+          <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
           <button class="button-plain button-sm warn-btn" type="submit">Revoke</button>
         </form>
       </details>
