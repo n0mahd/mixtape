@@ -40,7 +40,7 @@ pub fn look(sources: &Sources) -> (Outside, Vec<HarnessView>) {
     (out, views)
 }
 
-const GONE: &str = "That isn't outside Mixtape any more, or it changed. Reload the page.";
+const GONE: &str = "That item changed or is already in Mixtape. Reload the page.";
 
 type Parts = (Kind, String, Vec<File>, String);
 

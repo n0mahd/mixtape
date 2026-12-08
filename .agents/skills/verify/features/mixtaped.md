@@ -103,7 +103,7 @@ the hub can't serve it and the update names one (decision 00XX).
   fails. Anything that differs from the commit last checked out there (`refs/mixtape/applied`:
   an edit, a new or odd-named file, a commit or a staged file made in the copy) is kept under
   `~/.local/state/mixtape-client/replaced/<date>/` before a fresh tree is checked out, named as
-  "Kept N files edited on this machine in Mixtape's copies before updating them: …" in the
+  "Kept N files edited in Mixtape's read-only copies before updating them: …" in the
   output and summary, and in the report (`kept`, at most 50; `kept_edits`, the last seven
   days). A dry run says "would keep …". A link there refuses the update with the command
   that removes it. One pass at a time (`<sources>/.lock`, waiting up to 2 s); a stale git

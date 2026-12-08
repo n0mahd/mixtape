@@ -182,7 +182,7 @@ fn project_tidy(
             field: String::new(),
             name: c.name.clone(),
             note: if c.taken {
-                ".agents/skills already has this name; sort out by hand".to_owned()
+                ".agents/skills already has this name; sort it out by hand".to_owned()
             } else {
                 "Only in .claude/skills (other agents don't read it)".to_owned()
             },
@@ -321,8 +321,7 @@ fn picked(fields: Vec<(String, String)>) -> Picked {
     p
 }
 
-const STALE: &str =
-    "Something on this page changed since it was opened. Reload and choose again; nothing changed.";
+const STALE: &str = "Something on this page changed since it was opened. Reload and choose again; nothing was saved.";
 
 /// Runs the chosen items as one change.
 #[allow(clippy::too_many_lines)]

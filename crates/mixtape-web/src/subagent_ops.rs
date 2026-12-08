@@ -288,7 +288,7 @@ mod tests {
             ("no header\n", "frontmatter block"),
             (
                 "---\nname: other\ndescription: d\n---\n",
-                "is other, but the file is reviewer.md",
+                "frontmatter name (other) must match its file name (reviewer.md)",
             ),
             (
                 "---\nname: reviewer\ndescription: [x\n---\n",

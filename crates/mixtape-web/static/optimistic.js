@@ -260,7 +260,7 @@
         return { json: j };
       });
     }, function () {
-      return { error: "Couldn't reach the hub, so nothing changed." };
+      return { error: "Couldn't reach the hub; nothing changed." };
     });
   }
 

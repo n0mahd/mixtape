@@ -99,7 +99,7 @@ pub fn check(name: &str, text: &str) -> Result<Header, String> {
         Some(n) if n == name => {}
         Some(n) => {
             return Err(format!(
-                "Its name in the frontmatter is {n}, but the file is {name}.md; agents know a subagent by that name, so they must match."
+                "Its frontmatter name ({n}) must match its file name ({name}.md)."
             ));
         }
         None => return Err(format!("Add name: {name} to the frontmatter.")),
@@ -390,7 +390,7 @@ mod tests {
             ("---\n- a\n---\n", "must be a list of keys"),
             (
                 "---\nname: other\ndescription: d\n---\n",
-                "is other, but the file is rev.md",
+                "frontmatter name (other) must match its file name (rev.md)",
             ),
             ("---\ndescription: d\n---\n", "Add name: rev"),
             ("---\nname: rev\n---\n", "Add a description"),

@@ -221,7 +221,7 @@ fn a_full_delegation_never_changes_the_passkeys_or_the_mixtaped_builds() {
         &mut w,
         &full(&m1, &owner, &delegate),
         NOW,
-        "changes mixtaped client builds",
+        "changes mxtp client builds",
     );
     // A first update adding a passkey is refused too.
     let keys = manifest(&w, 1, &[&owner, &phone], NOW);
@@ -254,7 +254,7 @@ fn a_full_delegation_never_changes_the_passkeys_or_the_mixtaped_builds() {
             &mut w,
             &full(&m3, &owner, &delegate),
             NOW + 20,
-            "changes mixtaped client builds",
+            "changes mxtp client builds",
         );
     }
     let mut m3 = manifest(&w, 3, &[&owner, &phone], NOW + 20);

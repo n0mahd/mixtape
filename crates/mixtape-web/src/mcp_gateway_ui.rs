@@ -641,9 +641,8 @@ pub(crate) async fn connect_save(
         secret_name: key_name,
         oauth_server: String::new(),
         used: true,
-        flash:
-            "Saved securely into the hub keystore. You can close this tab and return to your agent."
-                .to_owned(),
+        flash: "Saved to the hub keystore. You can close this tab and go back to your agent."
+            .to_owned(),
         error: String::new(),
     }
     .render()?;

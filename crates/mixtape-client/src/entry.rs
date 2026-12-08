@@ -482,12 +482,12 @@ fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
     let code = daemon::serve(listener, daemon::Timing::default(), |_why| {
         // Another run swapped in a new build: stop, so the service starts that one.
         if build() != started_as {
-            println!("A new mixtaped build is in place; stopping so it starts instead.");
+            println!("A new mxtp build is installed; exiting so the service starts it.");
             return daemon::After::Exit(0);
         }
         match run_in(paths, Mode::Full, false, &mut session) {
             Ok(Ran::SelfUpdated) => {
-                println!("A new mixtaped build is in place; stopping so it starts instead.");
+                println!("A new mxtp build is installed; exiting so the service starts it.");
                 daemon::After::Exit(0)
             }
             Ok(Ran::Pass(_)) => {
@@ -737,7 +737,7 @@ fn gateway_token(paths: &Paths, config: &Config, held: Option<&str>) -> Option<S
         Ok(token) => gateway::store(&paths.home, &token).err(),
         Err(http::GatewayTokenError::Revoked) if replace => Some(gateway::REVOKED.to_owned()),
         Err(http::GatewayTokenError::Failed(e)) if replace => Some(format!(
-            "the hub no longer holds this machine's gateway token, and a new one couldn't be had ({e})"
+            "the hub no longer has this machine's gateway token, and getting a new one failed ({e})"
         )),
         // Missing files with no token to be had: the pass says why if a server needs one.
         Err(_) => None,
@@ -810,7 +810,7 @@ fn sandbox_notes(paths: &Paths, config: &Config) -> Vec<String> {
                     client_config::unit_line(&dir)
                 ),
                 Err(why) => format!(
-                    "{why}, so the mixtaped service can't be let write there; move that folder somewhere plainer or into your home."
+                    "{why}, so the mxtp service can't write there; move that folder to a simpler path or into your home."
                 ),
             };
             if !notes.contains(&note) {
@@ -829,7 +829,7 @@ fn sandbox_paths(paths: &Paths) -> Result<ExitCode, String> {
         match folder {
             Ok(dir) => println!("{}", client_config::unit_line(&dir)),
             Err(why) => eprintln!(
-                "note: {why}, so the mixtaped service can't write there; move that folder somewhere plainer or into your home."
+                "note: {why}, so the mxtp service can't write there; move that folder to a simpler path or into your home."
             ),
         }
     }
@@ -927,7 +927,7 @@ fn machines_add(paths: &Paths, target: &str) -> Result<ExitCode, String> {
         .any(|c| !before.contains(&c.id));
     if !paired {
         return Err(format!(
-            "the install on {target} finished without pairing with the hub, so nothing is set up there"
+            "the install on {target} didn't pair with the hub, so nothing was set up"
         ));
     }
     println!(

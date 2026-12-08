@@ -83,5 +83,5 @@ link ~/.config/muse/AGENTS.md → ~/.local/share/mixtape/sources/knowledge/AGENT
 link ~/.grok/AGENTS.md → ~/.local/share/mixtape/sources/knowledge/AGENTS.md
 conflict: ~/.claude/skills/alpha is your own folder or file, so Mixtape didn't link its skill alpha there
 conflict: ~/.claude/skills/beta links to /opt/elsewhere/beta, which Mixtape doesn't manage, so it was left alone
-conflict: ~/.config/opencode/AGENTS.md has text that isn't in the global instructions, so Mixtape kept it and didn't link them there (Use Global instead on the hub's Instructions page adds it to them first)
+conflict: ~/.config/opencode/AGENTS.md has text that isn't in the global instructions, so Mixtape kept it unlinked; Use Global instead on the hub's Instructions page adds that text first
 conflict: ~/.gemini/config/AGENTS.md links to /opt/dotfiles/AGENTS.md, which Mixtape doesn't manage, so it was left alone

@@ -57,7 +57,7 @@ pub async fn handle(
         return (
             StatusCode::METHOD_NOT_ALLOWED,
             [(header::ALLOW, "POST, DELETE")],
-            "This endpoint sends nothing unasked; POST JSON-RPC requests.\n",
+            "Send JSON-RPC requests with POST.\n",
         )
             .into_response();
     }

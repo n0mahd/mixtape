@@ -50,7 +50,7 @@ test("laptop: This machine shows the agents, what's outside Mixtape, the last up
     await expect(last.locator(".others summary")).toHaveText(/^Every change · \d+$/);
 
     const next = page.locator("#next");
-    await expect(next.locator(".row-name")).toHaveText(`The hub's latest is update ${n}, which this machine has.`);
+    await expect(next.locator(".row-name")).toHaveText(`This machine has the hub's latest, update ${n}.`);
     await next.locator("summary").click();
     await expect(next.locator(".drawer")).toContainText("Nothing would change on this machine.");
     await shot(page, "local mixtape: this machine");

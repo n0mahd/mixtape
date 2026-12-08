@@ -58,7 +58,7 @@ workstation CLI (decisions 0019, 0031).
   at the next login; without a terminal (SSH, the journeys) it applies
   as before. The hub's address and each build's SHA-256 are filled in;
   `/install/mixtaped-linux-<arch>` (GET) serves `<state>/dist/mixtaped-linux-<arch>`; no build
-  yet → "This hub has no mixtaped builds to hand out yet."; other names 404. Paired machines
+  yet → "No mxtp builds on this hub yet."; other names 404. Paired machines
   download the same file to self-update, only when its SHA-256 is the one an owner-signed
   update names (see mixtaped.md).
   Beside the timer it writes `~/.config/systemd/user/mixtaped-wake.service` (the file as in

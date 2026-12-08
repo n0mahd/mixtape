@@ -127,7 +127,7 @@ fn notes(s: &AppState, at: &At, rel: &str) -> (String, bool, Vec<String>) {
     // Project skills aren't carried in updates, so only store skills are checked there.
     if at.hooks && matches!(at.kind, RepoKind::Knowledge | RepoKind::PublicSkills) {
         extra.push(
-            "This skill declares hooks, so this change is shown in full on the check before sending, before it reaches your machines."
+            "This skill declares hooks, so this change is shown in full for review before it reaches your machines."
                 .to_owned(),
         );
     }

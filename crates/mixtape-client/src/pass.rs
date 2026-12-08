@@ -230,7 +230,7 @@ pub fn run_warm(
                 out.problem(
                     ProblemKind::ClockUntrusted,
                     format!(
-                        "refused update {}: this machine's clock is not synchronized yet, so it can't judge when the delegation expires; waiting for NTP or an owner-signed update",
+                        "refused update {}: this machine's clock isn't synced yet, so it can't check the delegation; waiting for NTP or an owner-signed update",
                         checked.release.number()
                     ),
                 );
@@ -689,9 +689,8 @@ fn kept_edits(paths: &Paths, kept: &[(PathBuf, PathBuf)], out: &mut Outcome) -> 
         and_list(&shown)
     };
     let line = format!(
-        "Kept {} edited on this machine in Mixtape's copies before updating them: {list}. \
-         The copies are in {}; Mixtape's copies are read-only, so make the change in Mixtape \
-         to keep it.",
+        "Kept {} edited in Mixtape's read-only copies before updating them: {list}. \
+         They're in {}; make the change in Mixtape to keep it.",
         plural(kept.len(), "file", "files"),
         display(&paths.home, &paths.replaced)
     );

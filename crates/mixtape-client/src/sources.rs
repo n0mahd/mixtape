@@ -282,10 +282,9 @@ fn keep_changes(
                         .parent()
                         .map_or_else(String::new, |p| display(home, p));
                     return Err(format!(
-                        "{shown} is a link or a special file, which mixtaped can't keep a copy \
-                         of: remove it (`chmod u+w {folder} && rm {shown}`) and the next run \
-                         updates the copy (Mixtape's copies are read-only, so nothing should be \
-                         installed in them)"
+                        "{shown} is a link or a special file, which mxtp can't copy: remove it \
+                         (`chmod u+w {folder} && rm {shown}`) and the next run updates the copy \
+                         (don't install anything in Mixtape's read-only copies)"
                     ));
                 }
                 Err(e) => Err(format!("it was listed but can't be read ({e})")),
@@ -381,9 +380,9 @@ pub fn recover_all(sources_dir: &Path, keeper: &Keeper) -> Recovery {
                     &mut out,
                     &tree,
                     &format!(
-                        "an interrupted update left Mixtape's old copy at '{t}'. What it held was \
-                         kept, but something may have been saved there since: look, then remove \
-                         it with `chmod -R u+w '{t}' && rm -rf '{t}'`",
+                        "an interrupted update left Mixtape's old copy at '{t}'. Its contents were \
+                         kept, but newer files may have been saved there: check, then remove it \
+                         with `chmod -R u+w '{t}' && rm -rf '{t}'`",
                         t = tree.display()
                     ),
                 ),
@@ -391,9 +390,8 @@ pub fn recover_all(sources_dir: &Path, keeper: &Keeper) -> Recovery {
                     &mut out,
                     &tree,
                     &format!(
-                        "an update that failed left a new copy at '{t}' holding something saved \
-                         there that mixtaped couldn't keep: look, keep what you need, then remove it \
-                         with `chmod -R u+w '{t}' && rm -rf '{t}'`",
+                        "a failed update left a new copy at '{t}' with files mxtp couldn't keep: \
+                         save what you need, then remove it with `chmod -R u+w '{t}' && rm -rf '{t}'`",
                         t = tree.display()
                     ),
                 ),

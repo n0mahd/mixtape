@@ -147,7 +147,7 @@ fn a_memory_store_inside_mixtape_copies_is_refused() {
     assert!(!exists(&memory));
     assert!(
         pass.lines.iter().any(|l| l.starts_with(
-            "memory_store ~/.local/share/mixtape/sources/knowledge in client.toml is inside Mixtape's own copies"
+            "memory_store ~/.local/share/mixtape/sources/knowledge in client.toml is inside Mixtape's read-only copies"
         )),
         "{:?}",
         pass.lines

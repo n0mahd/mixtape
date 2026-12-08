@@ -634,7 +634,7 @@ async fn this_machine_only_needs_this_machine_paired() {
     );
     let page = get(&hub, "/hooks").await;
     assert!(
-        page.contains("No paired machine is called test-hub"),
+        page.contains("No paired machine is named test-hub"),
         "the row says why it can't come in: {page}"
     );
     let key = key_after(&page, "~/missing.py");
@@ -642,7 +642,7 @@ async fn this_machine_only_needs_this_machine_paired() {
     let (status, _, body) = post(&hub, "/import/hook", &[("key", &key), ("name", "m")]).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(
-        body.contains("Pair this machine's mixtaped as test-hub first"),
+        body.contains("Pair this machine's mxtp as test-hub first"),
         "{body}"
     );
     let (status, _, body) = post(&hub, "/hooks/global/gone/machine", &[]).await;
@@ -784,7 +784,7 @@ async fn home_says_to_pair_first() {
     let home = get(&hub, "/").await;
     assert!(home.contains("data-repair=\"gone\""), "{home}");
     assert!(
-        home.contains("Pair this machine's mixtaped as test-hub first"),
+        home.contains("Pair this machine's mxtp as test-hub first"),
         "{home}"
     );
     assert!(

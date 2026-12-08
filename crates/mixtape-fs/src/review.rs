@@ -940,9 +940,7 @@ fn unreadable(id: &SourceId) -> HookChange {
     HookChange {
         name: name.to_owned(),
         new: true,
-        link: format!(
-            "What this update changes in {name} couldn't be read here, so it can't be shown; check it before sending."
-        ),
+        link: format!("Couldn't read what this update changes in {name}; check it before sending."),
         ..HookChange::blank()
     }
 }
@@ -2648,7 +2646,11 @@ mod tests {
         };
         let r = review(&sources, None, &next);
         assert_eq!(r.hooks.len(), 1, "{:?}", r.hooks);
-        assert!(r.hooks[0].link.contains("couldn't be read here"));
+        assert!(
+            r.hooks[0]
+                .link
+                .contains("Couldn't read what this update changes")
+        );
     }
 
     #[test]

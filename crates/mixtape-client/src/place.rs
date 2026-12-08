@@ -122,8 +122,8 @@ impl<'a> Placer<'a> {
             let who: Vec<&str> = s.stuck_on.iter().map(|k| k.display_name()).collect();
             let noun = self.noun;
             self.placed.stuck.push(format!(
-                "{noun} {name} is off for {}, but Mixtape can't keep it from them: they read every \
-                 folder that reaches the agents using it and have no setting to switch it off",
+                "{noun} {name} is off for {}, but Mixtape can't hide it from them: they have no \
+                 setting to switch it off",
                 who.join(", ")
             ));
         }

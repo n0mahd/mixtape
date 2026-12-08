@@ -446,13 +446,7 @@ fn a_change_to_mixtaped_builds_is_refused_under_delegation() {
         ("removed build", vec![]),
     ] {
         let r2 = changed(&builds);
-        assert_delegated_refused(
-            &mut w,
-            &r2,
-            NOW + 10,
-            "changes mixtaped client builds (requires a passkey tap)",
-            label,
-        );
+        assert_delegated_refused(&mut w, &r2, NOW + 10, "changes mxtp client builds", label);
     }
 
     let r2 = changed(&[("linux-x86_64", 'a')]);
@@ -928,7 +922,7 @@ fn m1_source_remote_change_and_l2_empty_last_sources_fail_closed() {
             &mut w,
             &r2,
             NOW + 10,
-            "after upgrading",
+            "after an upgrade",
             "upgraded client empty last_sources",
         );
     }
@@ -1386,7 +1380,7 @@ fn an_unsynchronized_clock_refuses_delegated_updates_but_not_owner_signed_ones()
     assert!(p.failed, "{:?}", p.lines);
     assert!(
         p.problems.contains(
-            &"refused update 2: this machine's clock is not synchronized yet, so it can't judge when the delegation expires; waiting for NTP or an owner-signed update"
+            &"refused update 2: this machine's clock isn't synced yet, so it can't check the delegation; waiting for NTP or an owner-signed update"
                 .to_owned()
         ),
         "{:?}",

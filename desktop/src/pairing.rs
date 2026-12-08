@@ -35,9 +35,7 @@ pub fn parse_command(line: &str) -> Result<PairInput, String> {
         .chars()
         .find(|c| SHELL_META.contains(c) || c.is_control())
     {
-        return Err(format!(
-            "That isn't the hub's command: it holds {c:?}, which the hub's command never does."
-        ));
+        return Err(format!("That isn't the hub's command: it contains {c:?}."));
     }
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if matches!(tokens.first(), Some(&"mxtp" | &"mixtaped")) {
@@ -115,7 +113,7 @@ pub fn pair_input(hub: &str, code: &str) -> Result<PairInput, String> {
 pub fn hub_origin(text: &str) -> Result<String, String> {
     let text = text.trim();
     let Some(rest) = text.strip_prefix("https://") else {
-        return Err("The hub's address starts with https://.".to_owned());
+        return Err("The hub's address must start with https://.".to_owned());
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     if rest.contains(['/', '?', '#', '@']) {
@@ -160,7 +158,7 @@ pub fn pairing_code(text: &str) -> Result<String, String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ' ')
     {
-        return Err("The pairing code has only letters, digits and dashes.".to_owned());
+        return Err("The pairing code uses only letters, digits and dashes.".to_owned());
     }
     Ok(code.to_ascii_uppercase())
 }

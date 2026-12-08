@@ -1170,7 +1170,7 @@ fn lock_note(l: &Locked) -> String {
             )
         }
         LockPlace::Outside { shown } => format!(
-            "The skills CLI's lock ({shown}) sits outside git on the hub machine and is updated atomically after the commit, so npx skills update sees it as current."
+            "The skills CLI's lock ({shown}) is outside git on the hub machine; it's updated right after the commit, so npx skills update sees it as current."
         ),
     }
 }
@@ -1471,7 +1471,7 @@ async fn plan_change(
     if prepared.local.pin != field(fields, "local") || prepared.up.sha != field(fields, "upstream")
     {
         return Err(
-            "The skill or its source changed since the preview. Open it again; nothing changed."
+            "The skill or its source changed since the preview. Open it again; nothing was updated."
                 .to_owned(),
         );
     }

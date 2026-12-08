@@ -43,7 +43,7 @@ pub(crate) fn no_secret(what: &str, text: &str) -> Result<(), String> {
     match mixtape_core::catalog::secret::secret_line(text) {
         None => Ok(()),
         Some(line) => Err(format!(
-            "Line {line} of {what} looks like a key, token or password, so it wasn't saved: secrets never go in git. Take it out; an agent can read it from an environment variable instead."
+            "Line {line} of {what} looks like a key, token or password, so it wasn't saved: secrets never go in git. Read it from an environment variable instead."
         )),
     }
 }

@@ -788,7 +788,7 @@ impl Gateway {
         if method != Method::POST {
             return plain(
                 StatusCode::METHOD_NOT_ALLOWED,
-                "This server sends nothing unasked; POST requests only.\n",
+                "This server only takes POST requests.\n",
             );
         }
         if !message.is_request() {

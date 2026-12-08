@@ -266,10 +266,10 @@ fn read_mcp(repo: &Repo, commit: &str) -> Result<Option<Vec<u8>>, String> {
     match repo.file_at(commit, MCP_FILE, MCP_MAX_BYTES) {
         Ok(found) => Ok(found),
         Err(mixtape_git::GitError::TooLarge(_, size)) => Err(format!(
-            "mcp.toml is {size} bytes, over the 256 KiB a machine reads, so your machines will refuse it."
+            "mcp.toml is {size} bytes, over the 256 KiB limit, so your machines will refuse it."
         )),
         Err(e) => Err(format!(
-            "mcp.toml couldn't be read here ({e}), so it can't be shown; check it before sending."
+            "Couldn't read mcp.toml here ({e}); check it before sending."
         )),
     }
 }
@@ -397,7 +397,7 @@ pub fn changes(repo: &Repo, base: Option<&str>, head: &str, sources: &Sources) -
         }
         if kind == "local" && from_repo(&t, sources) {
             change.notes.push(
-                "It runs files from the knowledge repo, which machines don't run MCP servers from yet, so your machines will refuse it."
+                "Machines can't run MCP servers from the knowledge repo yet, so they'll refuse it."
                     .to_owned(),
             );
         }

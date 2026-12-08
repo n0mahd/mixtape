@@ -46,7 +46,7 @@ pub fn install_command(origin: &str, code: &str) -> String {
 }
 
 /// Said wherever an install can't go ahead because the hub has no builds to hand out.
-pub const NO_BUILDS: &str = "This hub has no mixtaped builds to hand out yet. Add one with the build step in the hub guide (documents/guide/install-hub.md, \"Give the hub mixtaped builds to hand out\").";
+pub const NO_BUILDS: &str = "No mxtp builds on this hub yet. See \"Give the hub mxtp builds to hand out\" in the hub guide (documents/guide/install-hub.md).";
 
 fn dist(s: &AppState) -> Result<std::path::PathBuf, AppError> {
     Ok(s.writer
@@ -1203,9 +1203,9 @@ mod tests {
             .unwrap();
         assert_eq!(run.status.code(), Some(1));
         let err = String::from_utf8_lossy(&run.stderr);
-        assert!(err.contains("no mixtaped builds"), "{err}");
+        assert!(err.contains("No mxtp builds on this hub yet"), "{err}");
         assert!(
-            err.contains("Give the hub mixtaped builds to hand out"),
+            err.contains("Give the hub mxtp builds to hand out"),
             "{err}"
         );
         assert!(err.contains("Nothing was installed or paired."), "{err}");

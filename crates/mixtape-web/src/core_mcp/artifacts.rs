@@ -70,7 +70,7 @@ fn ctx(s: &AppState, machine: &str) -> Result<Ctx, ToolOutcome> {
     let Some(st) = active(s) else {
         return Err(ToolOutcome::err(
             "artifacts off",
-            "Artifacts is off on this hub (artifacts off); the owner turns it on in Settings.",
+            "Artifacts is off on this hub; the owner can turn it on in Settings.",
         ));
     };
     Ok(Ctx {

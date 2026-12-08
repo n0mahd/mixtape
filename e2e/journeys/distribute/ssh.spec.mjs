@@ -61,7 +61,7 @@ test("The Machines page offers SSH commands and the hub runs none", async ({ own
   const cli = await hubCommand(world, "add-machine", "verify@box");
   expect(cli.code).not.toBe(0);
   expect(cli.out).toContain("the hub no longer installs over SSH");
-  expect(cli.out).toContain("mixtaped machines add you@host");
+  expect(cli.out).toContain("mxtp machines add you@host");
   expect(sshLog(world).length).toBe(before);
 
   const code = await hubCommand(world, "pair-code");
@@ -91,7 +91,7 @@ test("mixtaped machines add installs and pairs over the workstation's own ssh", 
   );
   expect(match, line).not.toBeNull();
   expect(m.read(".config/mixtape/client.toml")).toContain('machine = "box"');
-  expect(m.exists(".local/bin/mixtaped")).toBe(true);
+  expect(m.exists(".local/bin/mxtp")).toBe(true);
   expect((await mixtaped(m, ["status"])).out).toContain("Machine: box");
 
   // The code it used is spent: it can't pair another login.
@@ -138,7 +138,7 @@ test("mixtaped machines add says why an install failed and never calls it instal
   await withCurl(world, `#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\n: > "$2"\n`, async () => {
     const r = await mixtaped(ws, ["machines", "add", "verify@hollow"], { path: fake.bin });
     expect(r.code).not.toBe(0);
-    expect(r.out).toContain("the install on verify@hollow finished without pairing with the hub");
+    expect(r.out).toContain("the install on verify@hollow didn't pair with the hub");
     expect(r.out).not.toContain("Installed and paired");
   });
   const list = await mixtaped(ws, ["machines", "list"]);

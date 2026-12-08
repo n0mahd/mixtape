@@ -303,14 +303,14 @@ pub(crate) async fn confirm(
             if let Err(why) = rewrite(&path, &was, &new_file) {
                 tracing::warn!("bring in {name}: {} not edited: {why}", file);
                 return Ok(refuse(&format!(
-                    "{name} is in mcp.toml and its key is stored, but {file} changed meanwhile, so its entry was left there. Remove it in {} yourself.",
+                    "{name} is in mcp.toml and its key is stored, but {file} changed meanwhile; remove the old entry in {} yourself.",
                     kind.display_name()
                 )));
             }
         }
         _ => {
             return Ok(refuse(&format!(
-                "{name} is in mcp.toml and its key is stored, but no copy of {file} could be kept, so its entry was left there. Remove it in {} yourself.",
+                "{name} is in mcp.toml and its key is stored, but {file} couldn't be backed up; remove the old entry in {} yourself.",
                 kind.display_name()
             )));
         }
