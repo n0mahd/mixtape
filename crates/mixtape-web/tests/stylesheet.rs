@@ -50,3 +50,20 @@ fn the_check_catches_a_lost_brace() {
     assert!(brace_problem(nested).unwrap().contains("inside a block"));
     assert_eq!(brace_problem("/* { */ a { b: c; }\n"), None);
 }
+
+#[test]
+fn sheet_containers_and_buttons_keep_padding_and_hidden_guards() {
+    let css = include_str!("../static/mixtape.css");
+    assert!(
+        css.contains(".rows-more { display: flex; align-items: center; padding: 12px 14px; }"),
+        ".rows-more must align to the 14px sheet gutter with bottom breathing room"
+    );
+    assert!(
+        css.contains(".button-ink[hidden], .button-plain[hidden] { display: none; }"),
+        "hidden button rule must stay intact so display: inline-flex never overrides [hidden]"
+    );
+    assert!(
+        css.contains(".button-small, .button-sm { min-height: 30px; padding: 5px 12px;"),
+        "small buttons must keep balanced vertical and horizontal padding"
+    );
+}
