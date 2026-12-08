@@ -13,6 +13,9 @@ ToolsBash
 Runscheck.sh · 10s
 Agentsevery agent with this event
 File~/Knowledge/hooks/no-rm/hook.toml
+check.sh
+#!/bin/sh
+exit 0
 Edit hook
 Delete hook
 Delete no-rm? Git keeps the history, and mixtaped removes it from your machines.

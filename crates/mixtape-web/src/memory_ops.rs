@@ -30,6 +30,7 @@ pub(crate) struct DeleteTarget {
     pub name: String,
     /// Repo-relative path inside Knowledge (`memory/...`).
     pub file: String,
+    pub scope: Scope,
 }
 
 /// Accepts only plain relative markdown paths under `memory/`, never index maps or `.git`.
@@ -73,7 +74,7 @@ pub(crate) fn resolve_targets(
         let Some(page) = catalog
             .memory
             .iter()
-            .find(|m| m.scope == Scope::Global && m.file == *file)
+            .find(|m| m.in_store() && m.file == *file)
         else {
             return Err(format!("{file} isn't a memory note in Mixtape."));
         };
@@ -81,6 +82,7 @@ pub(crate) fn resolve_targets(
             out.push(DeleteTarget {
                 name: page.name.clone(),
                 file: page.file.clone(),
+                scope: page.scope.clone(),
             });
         }
     }
@@ -97,23 +99,33 @@ pub(crate) fn resolve_single(
     file: &str,
 ) -> Result<DeleteTarget, String> {
     let page = if file.is_empty() {
-        catalog
+        let mut matches = catalog
             .memory
             .iter()
-            .find(|m| m.scope == Scope::Global && m.name == name && !m.file.is_empty())
+            .filter(|m| m.in_store() && m.name == name);
+        let first = matches
+            .next()
+            .ok_or_else(|| "That note isn't in Mixtape any more.".to_owned())?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "More than one note is named {name}; specify its file path."
+            ));
+        }
+        first
     } else {
         catalog
             .memory
             .iter()
-            .find(|m| m.scope == Scope::Global && m.name == name && m.file == file)
-    }
-    .ok_or_else(|| "That note isn't in Mixtape any more.".to_owned())?;
+            .find(|m| m.in_store() && m.name == name && m.file == file)
+            .ok_or_else(|| "That note isn't in Mixtape any more.".to_owned())?
+    };
     if !validate_memory_rel(&page.file) {
         return Err("That note can't be deleted here.".to_owned());
     }
     Ok(DeleteTarget {
         name: page.name.clone(),
         file: page.file.clone(),
+        scope: page.scope.clone(),
     })
 }
 
@@ -306,12 +318,16 @@ pub(crate) async fn delete_one(
         Ok(t) => t,
         Err(msg) => return ChangeError::Refused(msg).into_response(&headers),
     };
+    let next = match &target.scope {
+        Scope::Global => "/memory".to_owned(),
+        Scope::Project(p) => format!("/memory?scope={p}"),
+    };
     let (repo, apply) = match plan_delete(&s.sources, &[target]) {
         Ok(p) => p,
         Err(msg) => return ChangeError::Refused(msg).into_response(&headers),
     };
     match change::commit_change(&s, &headers, &f.csrf, vec![repo], apply).await {
-        Ok(outcome) => change::respond(&s, &headers, &outcome, "/memory").await,
+        Ok(outcome) => change::respond(&s, &headers, &outcome, &next).await,
         Err(e) => e.into_response(&headers),
     }
 }
@@ -348,22 +364,22 @@ pub(crate) async fn duplicate_one(
         )
         .into_response(&headers);
     };
-    if snap
-        .catalog
-        .memory
-        .iter()
-        .any(|m| m.scope == Scope::Global && m.name.eq_ignore_ascii_case(new_name.as_str()))
-    {
+    if snap.catalog.memory.iter().any(|m| {
+        m.in_store() && m.scope == source.scope && m.name.eq_ignore_ascii_case(new_name.as_str())
+    }) {
         return ChangeError::Refused(format!(
             "A memory note named {new_name} already exists. Pick another name."
         ))
         .into_response(&headers);
     }
+    let next = match &source.scope {
+        Scope::Global => format!("/memory/{}", pct(new_name.as_str())),
+        Scope::Project(p) => format!("/memory/{}?scope={p}", pct(new_name.as_str())),
+    };
     let (repo, apply, _) = match plan_duplicate(&s.sources, &source, &new_name) {
         Ok(p) => p,
         Err(msg) => return ChangeError::Refused(msg).into_response(&headers),
     };
-    let next = format!("/memory/{}", pct(new_name.as_str()));
     match change::commit_change(&s, &headers, &f.csrf, vec![repo], apply).await {
         Ok(outcome) => change::respond(&s, &headers, &outcome, &next).await,
         Err(e) => e.into_response(&headers),
@@ -602,6 +618,7 @@ mod tests {
         let target = DeleteTarget {
             name: "disk".to_owned(),
             file: "memory/hosts/laptop/disk.md".to_owned(),
+            scope: Scope::Global,
         };
         // Reserved names refused.
         assert!(plan_duplicate(&sources, &target, &Slug::new("index").unwrap()).is_err());
@@ -629,6 +646,7 @@ mod tests {
         let secret_target = DeleteTarget {
             name: "secret".to_owned(),
             file: "memory/secret.md".to_owned(),
+            scope: Scope::Global,
         };
         assert!(
             plan_duplicate(&sources, &secret_target, &Slug::new("secret-copy").unwrap()).is_err()

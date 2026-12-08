@@ -563,7 +563,7 @@ async fn the_subagents_page_lists_mixtape_s_and_this_machine_s() {
 async fn a_subagent_page_shows_its_prompt_sanitised_and_its_fields() {
     let hub = hub(&[("agents/reviewer.md", REVIEWER)], &[]);
     let page = get(&hub, "/subagents/reviewer").await;
-    assert!(page.contains("<h1>reviewer</h1>"));
+    assert!(page.contains(r#"<h1 class="detail-title">reviewer</h1>"#));
     assert!(page.contains("class=\"lede\">Reviews diffs</p>"));
     assert!(page.contains("Review the diff."));
     assert!(!page.contains("<script>alert(1)</script>"), "{page}");

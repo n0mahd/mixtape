@@ -25,6 +25,14 @@ lamps), while the 3px top cassette trim and emblem keep strictly the five brand 
 colours (`--brand-1..5`). **Subagents** becomes an opt-in section (off by default in
 Settings), appearing immediately below **MCP** when enabled.
 
+Refinement (2026-12-08, Wave D): **Calm detail headings and icon-first provenance**.
+Top-level section mastheads keep uppercase `Alfa Slab One`, while item detail pages
+(skill, memory note, instruction, subagent, artifact) use crisp 24px **Inter**
+(`font-weight: 700`, `letter-spacing: -0.02em`, `text-transform: none`) so hyphenated
+slugs scan naturally without shouting. Show provenance and state with icons plus terse
+labels and one-word actions (`Import`, `Edit`, `Delete`, `Pair`) rather than explanatory
+prose about internal storage mechanics; any extra context lives behind an `(i)` popover.
+
 ## The five brand stripes and nav section colours
 
 The five brand cassette colours (`--brand-1` through `--brand-5`) always run in this order on
@@ -82,11 +90,12 @@ Artifacts' Home tile is unstriped.
 | diff-add, diff-del, diff-hunk | `#8FDCEB`, `#FF9C94`, `#A29DAA` | same | diff line text on `code-bg` (dark in both themes) |
 | diff-add-bg, diff-del-bg | cyan 18%, red 22% | same | added and removed line fills in a diff |
 
-Type: Inter (`--ui`, self-hosted variable) for working UI copy and controls, IBM Plex Mono
+Type: Inter (`--ui`, self-hosted variable) for working UI copy, controls, and item detail
+page `h1.detail-title` headings (`24px`, `700`, `-0.02em`, literal case); IBM Plex Mono
 (`--mono`) for paths, counts and code. Alfa Slab One (`--display`) for the `MIXTAPE` wordmark
-and page masthead `h1` titles (uppercase, `24px`, `0.03em` tracking; prose markdown headings
-stay sentence-case Inter). Italics only to stress a word inside a sentence. No all-caps outside
-the wordmark, page masthead headers and the landing page's tagline.
+and top-level section masthead `h1` titles (uppercase, `24px`, `0.03em` tracking; prose
+markdown headings stay sentence-case Inter). Italics only to stress a word inside a sentence.
+No all-caps outside the wordmark, section masthead headers and the landing page's tagline.
 
 Logo: `assets/logo/` holds `mixtape-emblem.svg` (full emblem: cassette in a cyan and yellow
 double outline), `mixtape-mark.svg` (the cassette alone, for the rail) and `mixtape-icon.svg`
@@ -115,7 +124,8 @@ extra text behind an intentional expand or click.
   in To review only when sync is paused, a new passkey list or build waits for the owner,
   or a push failed (calmly, with no passkey ask).
 - Masthead is one clean row: optional back button on sub-pages, `24px` uppercase `Alfa Slab One`
-  `h1`, quiet count, scope picker.
+  `h1` on section pages (`24px` bold Inter `h1.detail-title` on item detail pages), quiet
+  count, scope picker.
 - Sections sit in rounded sheets (`8px` radius, `1px` borders, a bevel and soft depth, subtle
   header bar) with pill switches, beveled tactile hardware keycap buttons (vertical faceplate
   gradient, lit top rim, 2px bottom extrusion, depressed inset state on press), and segmented
@@ -131,7 +141,9 @@ extra text behind an intentional expand or click.
   buttons are **Pause sync** and **Resume sync** (**Turn on background sync** before the
   first check). No durations, no Send on save, no Lock.
 - One word for bringing something into Mixtape: **Import** (and **Import all**), with the
-  item named in the button's accessible name. Sensitive MCP values are **Secrets**.
+  item named in the button's accessible name. Show source and state visually with icons plus
+  terse labels and one-word actions (`Import`, `Edit`, `Delete`, `Pair`), never explanatory
+  prose about internal storage mechanics. Sensitive MCP values are **Secrets**.
 - Conflicts and problems use a red circle-exclamation icon (`!`) and terse copy. A fault a
   machine reports reads in a few words; it opens to the full sentence.
 - Red means "needs your attention". On Machines, a card's red lines are only faults the

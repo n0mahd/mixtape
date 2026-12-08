@@ -1015,9 +1015,11 @@ pub(crate) async fn bring_note(
     let Some((group, note)) = found else {
         return refuse(&headers, GONE);
     };
-    let next = with_done(&memory_next(&snap, &f.scope), "notes");
+    let default_next = with_done(&memory_next(&snap, &f.scope), "notes");
     match note.state {
-        NoteState::Same => return change::respond(&s, &headers, &Outcome::Unchanged, &next).await,
+        NoteState::Same => {
+            return change::respond(&s, &headers, &Outcome::Unchanged, &default_next).await;
+        }
         NoteState::Differs if f.replace.is_none() => {
             return refuse(
                 &headers,
@@ -1032,6 +1034,32 @@ pub(crate) async fn bring_note(
     let writes = match note_writes(&s, group, std::slice::from_ref(&note.file)) {
         Ok(w) => w,
         Err(m) => return refuse(&headers, m),
+    };
+    let next = if f.to == "detail" && !matches!(note.file.as_str(), "index.md" | "MEMORY.md") {
+        let note_name = snap
+            .catalog
+            .memory
+            .iter()
+            .find(|m| m.scope == Scope::Project(group.project.clone()) && m.file == note.file)
+            .map_or_else(
+                || {
+                    note.file
+                        .strip_suffix(".md")
+                        .unwrap_or(&note.file)
+                        .to_owned()
+                },
+                |m| m.name.clone(),
+            );
+        with_done(
+            &format!(
+                "/memory/{}?scope={}",
+                crate::library::pct(&note_name),
+                group.project
+            ),
+            "notes",
+        )
+    } else {
+        default_next
     };
     let message = format!(
         "Bring Claude Code's note {} on {} into Mixtape",

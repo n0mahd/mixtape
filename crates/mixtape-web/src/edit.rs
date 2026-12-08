@@ -1095,6 +1095,12 @@ async fn render_settings(
     let needs_tap = sync.as_ref().and_then(|v| v.needs_tap.clone());
     // A page showing a just-created token is never compressed (`crate::compress`).
     let secret_shown = new_token.is_some();
+    let w_hist = Arc::clone(w);
+    let src_hist = Arc::clone(&s.sources);
+    let updates =
+        tokio::task::spawn_blocking(move || crate::distribute::history(&w_hist, &src_hist))
+            .await
+            .unwrap_or_default();
     let mut res = Html(
         SettingsPage {
             page,
@@ -1109,7 +1115,7 @@ async fn render_settings(
             offers_send,
             needs_tap,
             builds_waiting,
-            updates: crate::distribute::history(w),
+            updates,
             flash: flash.to_owned(),
             gateway_summary: crate::gateway::log_summary(s, GATEWAY_LOG_ROWS),
             sync,
@@ -1304,12 +1310,33 @@ fn skill_item(home: &str, name: &str, snap_projects: &[Slug]) -> Option<Item> {
     })
 }
 
-/// A store memory note, found by name in the catalog (which knows its file).
-fn memory_item(catalog: &mixtape_core::catalog::Catalog, name: &str) -> Option<Item> {
-    let page = catalog
-        .memory
-        .iter()
-        .find(|m| m.name == name && m.scope == Scope::Global && !m.file.is_empty())?;
+/// A store memory note (global or project-scoped), found by name and scope in the catalog.
+fn memory_item(
+    catalog: &mixtape_core::catalog::Catalog,
+    name: &str,
+    scope_raw: &str,
+) -> Option<Item> {
+    let page = catalog.memory.iter().find(|m| {
+        if !m.in_store() || m.name != name || !crate::memory_ops::validate_memory_rel(&m.file) {
+            return false;
+        }
+        if scope_raw.is_empty() || scope_raw == "global" {
+            m.scope == Scope::Global
+        } else {
+            matches!(&m.scope, Scope::Project(p) if p.as_str() == scope_raw)
+        }
+    })?;
+    let name_pct = crate::library::pct(name);
+    let (view, edit) = match &page.scope {
+        Scope::Global => (
+            format!("/memory/{name_pct}"),
+            format!("/memory/{name_pct}/edit"),
+        ),
+        Scope::Project(p) => (
+            format!("/memory/{name_pct}?scope={p}"),
+            format!("/memory/{name_pct}/edit?scope={p}"),
+        ),
+    };
     Some(Item {
         target: EditTarget::Memory {
             name: name.to_owned(),
@@ -1317,8 +1344,8 @@ fn memory_item(catalog: &mixtape_core::catalog::Catalog, name: &str) -> Option<I
         },
         title: name.to_owned(),
         section: "/memory",
-        view: format!("/memory/{name}"),
-        edit: format!("/memory/{name}/edit"),
+        view,
+        edit,
         label: format!("memory {name}"),
     })
 }
@@ -1556,13 +1583,20 @@ pub(crate) async fn save_skill(
     save(&s, &headers, item, f).await
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ScopeQuery {
+    #[serde(default)]
+    scope: String,
+}
+
 pub(crate) async fn edit_memory(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(q): Query<ScopeQuery>,
 ) -> Result<Response, AppError> {
     let catalog = s.catalog().await?;
-    let item = memory_item(&catalog, &name).ok_or(AppError::NotFound)?;
+    let item = memory_item(&catalog, &name, &q.scope).ok_or(AppError::NotFound)?;
     show_edit(&s, &headers, item).await
 }
 
@@ -1570,10 +1604,11 @@ pub(crate) async fn save_memory(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(q): Query<ScopeQuery>,
     Form(f): Form<EditForm>,
 ) -> Result<Response, AppError> {
     let catalog = s.catalog().await?;
-    let item = memory_item(&catalog, &name).ok_or(AppError::NotFound)?;
+    let item = memory_item(&catalog, &name, &q.scope).ok_or(AppError::NotFound)?;
     save(&s, &headers, item, f).await
 }
 

@@ -521,3 +521,428 @@ async fn a_note_changed_underneath_is_not_deleted() {
     assert!(hub.knowledge.join("memory/hosts/laptop/disk.md").exists());
     assert_eq!(commits(&hub.knowledge), before + 1);
 }
+
+fn project_hub() -> (Hub, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let knowledge = home.join("Knowledge");
+    let shop = home.join("Projects/shop");
+    repo(&shop, &[("AGENTS.md", "# Shop\n")]);
+    repo(
+        &knowledge,
+        &[
+            ("AGENTS.md", "# Rules\n"),
+            ("memory/index.md", "# Index\n"),
+            (
+                "memory/projects/shop/deploy-checklist.md",
+                "---\nname: deploy-checklist\ndescription: Shop deploy steps\nmetadata:\n  type: project\n---\nRun smoke tests first.\n",
+            ),
+        ],
+    );
+    let claude_mem = mixtape_harness::claude_project_memory(&home, &shop);
+    write(
+        &claude_mem.join("local-tip.md"),
+        "---\nname: local-tip\ndescription: Local Claude tip\nmetadata:\n  type: feedback\n---\nAlways check staging.\n",
+    );
+    let sources = Sources {
+        home: home.clone(),
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: vec![mixtape_fs::Project {
+            name: mixtape_core::kernel::Slug::new("shop").unwrap(),
+            root: shop.clone(),
+        }],
+    };
+    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
+    let (cookie, csrf) = writer.test_session();
+    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
+    let app = serve::hub(state, LOGIN);
+    (
+        Hub {
+            _tmp: tmp,
+            knowledge,
+            app,
+            cookie,
+            csrf,
+        },
+        shop,
+        claude_mem,
+    )
+}
+
+fn input_value(html: &str, name: &str) -> String {
+    let needle = format!(r#"name="{name}" value=""#);
+    let after = html
+        .split_once(&needle)
+        .unwrap_or_else(|| panic!("missing {needle} in:\n{html}"))
+        .1;
+    after.split_once('"').unwrap().0.to_owned()
+}
+
+/// Case A: an imported project memory note (`memory/projects/<project>/<file>.md`) supports
+/// Edit, Duplicate, and Delete with CSRF and `validate_memory_rel` safety.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn project_scoped_store_memory_supports_edit_duplicate_and_delete() {
+    let (hub, _shop, _claude_mem) = project_hub();
+
+    // Project scope list shows the imported store note and links with ?scope=shop.
+    let (status, _, list_page) = send(&hub, get(&hub, "/memory?scope=shop", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        list_page.contains(r#"href="/memory/deploy-checklist?scope=shop""#),
+        "{list_page}"
+    );
+
+    // Detail page shows calm detail heading, Edit, Duplicate, and Delete.
+    let (status, _, detail) =
+        send(&hub, get(&hub, "/memory/deploy-checklist?scope=shop", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        detail.contains(r#"<h1 class="detail-title">deploy-checklist</h1>"#),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(r#"href="/memory/deploy-checklist/edit?scope=shop""#),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("/memory/deploy-checklist/duplicate"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("/memory/deploy-checklist/delete"),
+        "{detail}"
+    );
+
+    // Edit GET and POST commit to Knowledge and redirect back to the project-scoped detail.
+    let (status, _, edit_page) = send(
+        &hub,
+        get(&hub, "/memory/deploy-checklist/edit?scope=shop", true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let base = input_value(&edit_page, "base");
+    let updated = "---\nname: deploy-checklist\ndescription: Shop deploy steps\nmetadata:\n  type: project\n---\nRun smoke tests and verify metrics.\n";
+    let (status, location, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/deploy-checklist/edit?scope=shop",
+            &[("csrf", &hub.csrf), ("base", &base), ("text", updated)],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        location.starts_with("/memory/deploy-checklist?scope=shop&saved="),
+        "{location}"
+    );
+    assert!(
+        fs::read_to_string(
+            hub.knowledge
+                .join("memory/projects/shop/deploy-checklist.md")
+        )
+        .unwrap()
+        .contains("verify metrics")
+    );
+
+    // Duplicate writes a sibling under memory/projects/shop/ and redirects to ?scope=shop.
+    let (status, location, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/deploy-checklist/duplicate",
+            &[
+                ("csrf", &hub.csrf),
+                ("file", "memory/projects/shop/deploy-checklist.md"),
+                ("new_name", "deploy-checklist-v2"),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        location.starts_with("/memory/deploy-checklist-v2?scope=shop&saved="),
+        "{location}"
+    );
+    assert!(
+        hub.knowledge
+            .join("memory/projects/shop/deploy-checklist-v2.md")
+            .exists()
+    );
+
+    // Delete requires CSRF; when valid it removes the file and redirects to /memory?scope=shop.
+    let (status, ..) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/deploy-checklist/delete",
+            &[("file", "memory/projects/shop/deploy-checklist.md")],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, location, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/deploy-checklist/delete",
+            &[
+                ("csrf", &hub.csrf),
+                ("file", "memory/projects/shop/deploy-checklist.md"),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        location.starts_with("/memory?scope=shop&saved="),
+        "{location}"
+    );
+    assert!(
+        !hub.knowledge
+            .join("memory/projects/shop/deploy-checklist.md")
+            .exists()
+    );
+}
+
+/// Case B: a local-only Claude Code per-repo note shows visual provenance (`Claude Code`)
+/// and a 1-click `Import` button that imports the note and redirects to the editable page.
+#[tokio::test]
+async fn local_only_claude_note_shows_icon_provenance_and_one_click_import() {
+    let (hub, _shop, _claude_mem) = project_hub();
+
+    let (status, _, detail) = send(&hub, get(&hub, "/memory/local-tip?scope=shop", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail.contains("<dt>Source</dt>"), "{detail}");
+    assert!(detail.contains("Claude Code"), "{detail}");
+    assert!(detail.contains(r#"action="/import/note""#), "{detail}");
+    assert!(detail.contains(r#"name="to" value="detail""#), "{detail}");
+    assert!(
+        detail.contains(r#"aria-label="Import local-tip""#),
+        "{detail}"
+    );
+    assert!(!detail.contains("/memory/local-tip/edit"), "{detail}");
+    assert!(!detail.contains("/memory/local-tip/delete"), "{detail}");
+
+    let key = input_value(&detail, "key");
+    let (status, location, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/import/note",
+            &[
+                ("csrf", &hub.csrf),
+                ("key", &key),
+                ("scope", "shop"),
+                ("to", "detail"),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        location.starts_with("/memory/local-tip?scope=shop&done=notes&saved="),
+        "{location}"
+    );
+    assert!(
+        hub.knowledge
+            .join("memory/projects/shop/local-tip.md")
+            .exists()
+    );
+
+    // The redirected detail page is now store-backed: Edit, Duplicate, and Delete are live.
+    let (status, _, imported_detail) = send(&hub, get(&hub, &location, true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        imported_detail.contains(r#"href="/memory/local-tip/edit?scope=shop""#),
+        "{imported_detail}"
+    );
+    assert!(
+        imported_detail.contains("/memory/local-tip/duplicate"),
+        "{imported_detail}"
+    );
+    assert!(
+        imported_detail.contains("/memory/local-tip/delete"),
+        "{imported_detail}"
+    );
+    assert!(
+        !imported_detail.contains(r#"action="/import/note""#),
+        "{imported_detail}"
+    );
+}
+
+/// Same note slug across Global, `alpha`, and `beta`: Edit, Duplicate, and Delete on `alpha`
+/// never touch Global or `beta`, and omitting `file` on an ambiguous slug fails closed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn same_slug_across_scopes_is_isolated_and_ambiguous_delete_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let knowledge = home.join("Knowledge");
+    let alpha = home.join("Projects/alpha");
+    let beta = home.join("Projects/beta");
+    repo(&alpha, &[("AGENTS.md", "# Alpha\n")]);
+    repo(&beta, &[("AGENTS.md", "# Beta\n")]);
+    repo(
+        &knowledge,
+        &[
+            ("AGENTS.md", "# Rules\n"),
+            ("memory/index.md", "# Index\n"),
+            (
+                "memory/foo.md",
+                "---\nname: foo\ndescription: Global foo\n---\nGlobal body.\n",
+            ),
+            (
+                "memory/projects/alpha/foo.md",
+                "---\nname: foo\ndescription: Alpha foo\n---\nAlpha body.\n",
+            ),
+            (
+                "memory/projects/beta/foo.md",
+                "---\nname: foo\ndescription: Beta foo\n---\nBeta body.\n",
+            ),
+        ],
+    );
+    let sources = Sources {
+        home: home.clone(),
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: vec![
+            mixtape_fs::Project {
+                name: mixtape_core::kernel::Slug::new("alpha").unwrap(),
+                root: alpha,
+            },
+            mixtape_fs::Project {
+                name: mixtape_core::kernel::Slug::new("beta").unwrap(),
+                root: beta,
+            },
+        ],
+    };
+    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
+    let (cookie, csrf) = writer.test_session();
+    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
+    let app = serve::hub(state, LOGIN);
+    let hub = Hub {
+        _tmp: tmp,
+        knowledge,
+        app,
+        cookie,
+        csrf,
+    };
+
+    // Omitting `file` on an ambiguous slug fails closed for both delete and duplicate.
+    let (status, _, body) = send(
+        &hub,
+        post(&hub, "/memory/foo/delete", &[("csrf", &hub.csrf)], true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("More than one note is named foo"), "{body}");
+    let (status, _, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/foo/duplicate",
+            &[("csrf", &hub.csrf), ("new_name", "foo-copy")],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("More than one note is named foo"), "{body}");
+    assert!(hub.knowledge.join("memory/foo.md").exists());
+    assert!(hub.knowledge.join("memory/projects/alpha/foo.md").exists());
+    assert!(hub.knowledge.join("memory/projects/beta/foo.md").exists());
+
+    // Editing alpha's `foo` only modifies alpha's file.
+    let (status, _, edit_page) = send(&hub, get(&hub, "/memory/foo/edit?scope=alpha", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    let base = input_value(&edit_page, "base");
+    let (status, _, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/foo/edit?scope=alpha",
+            &[
+                ("csrf", &hub.csrf),
+                ("base", &base),
+                (
+                    "text",
+                    "---\nname: foo\ndescription: Alpha foo\n---\nAlpha updated.\n",
+                ),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        fs::read_to_string(hub.knowledge.join("memory/projects/alpha/foo.md"))
+            .unwrap()
+            .contains("Alpha updated.")
+    );
+    assert!(
+        fs::read_to_string(hub.knowledge.join("memory/foo.md"))
+            .unwrap()
+            .contains("Global body.")
+    );
+    assert!(
+        fs::read_to_string(hub.knowledge.join("memory/projects/beta/foo.md"))
+            .unwrap()
+            .contains("Beta body.")
+    );
+
+    // Duplicating alpha's `foo` with explicit `file` only writes under alpha.
+    let (status, _, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/foo/duplicate",
+            &[
+                ("csrf", &hub.csrf),
+                ("file", "memory/projects/alpha/foo.md"),
+                ("new_name", "foo-alpha-copy"),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        hub.knowledge
+            .join("memory/projects/alpha/foo-alpha-copy.md")
+            .exists()
+    );
+    assert!(!hub.knowledge.join("memory/foo-alpha-copy.md").exists());
+    assert!(
+        !hub.knowledge
+            .join("memory/projects/beta/foo-alpha-copy.md")
+            .exists()
+    );
+
+    // Deleting alpha's `foo` with explicit `file` leaves Global and beta untouched.
+    let (status, _, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/foo/delete",
+            &[
+                ("csrf", &hub.csrf),
+                ("file", "memory/projects/alpha/foo.md"),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(!hub.knowledge.join("memory/projects/alpha/foo.md").exists());
+    assert!(hub.knowledge.join("memory/foo.md").exists());
+    assert!(hub.knowledge.join("memory/projects/beta/foo.md").exists());
+}

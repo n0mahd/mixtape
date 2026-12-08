@@ -191,7 +191,8 @@
         var hidden = Array.prototype.filter.call(list.children, function (el) { return el.hidden; });
         for (var i = 0; i < step && i < hidden.length; i++) hidden[i].hidden = false;
         var left = hidden.length - step;
-        if (left > 0) moreBtn.textContent = "Show more (" + left + " remaining)";
+        var moreLabel = moreBtn.getAttribute("data-more-label") || "Show more";
+        if (left > 0) moreBtn.textContent = moreLabel + " (" + left + " remaining)";
         else wrap.remove();
         document.querySelectorAll("[data-select-count]").forEach(function (el) {
           syncBulk(el.getAttribute("data-select-count"));
@@ -604,7 +605,8 @@
     }
     var moreBtn = freshScope.querySelector("[data-show-more]");
     if (moreBtn) {
-      if (left > 0) moreBtn.textContent = "Show more (" + left + " remaining)";
+      var moreLabel = moreBtn.getAttribute("data-more-label") || "Show more";
+      if (left > 0) moreBtn.textContent = moreLabel + " (" + left + " remaining)";
       else if (moreBtn.parentElement) moreBtn.parentElement.remove();
     }
   }

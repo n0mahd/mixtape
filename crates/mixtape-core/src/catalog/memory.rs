@@ -114,6 +114,14 @@ impl MemoryPage {
             flags: Vec::new(),
         }
     }
+
+    /// Whether this note lives in Mixtape's own Knowledge git store (global, host, or
+    /// imported project memory under `memory/projects/<project>/...`) rather than an
+    /// agent's local folder outside Mixtape.
+    #[must_use]
+    pub fn in_store(&self) -> bool {
+        self.kept_by.is_none() && self.file.starts_with("memory/")
+    }
 }
 
 #[cfg(test)]

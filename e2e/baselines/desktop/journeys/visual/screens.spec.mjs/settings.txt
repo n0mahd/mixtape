@@ -12,15 +12,16 @@ Synced
 Syncing automaticallyiLike your phone's cloud sync: check your passkey once and every change you save reaches your machines on its own, signed by a key that check creates. Pause sync stops it at once and retires that key on every machine.Syncs on its ownSkills, instructions, memory, hooks and MCP serversScripts, projects, and commits made in a terminal or by an agentClean skill updates from GitHub (flagged ones wait in To review)Always asks for your passkeySigning in from a new browserAdding or removing a passkey, CLI tokens, keystore exportA new passkey list or a new mxtp build reaching your machinesResuming sync after you paused itEvery change you save syncs to your machines in the background.
 Pause sync
 Auto-update tracked skillsOffiChecks GitHub every 6 hours and commits only clean, unedited, unflagged updates. Edited, flagged and script updates wait in Home's To review. Each skill can opt out.
-Updates1
 Push project reposOffiAfter saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.
 <button class="button-plain" type="submit">Save</button>
+Updates1
 A new mxtp build for linux-x86_64 is ready. It goes out with your next passkey-signed update.
 Send update
-Update 1 · DATE · Verify laptop · Auto-synced
+SeedUpdate 1 · DATE · Verify laptop · Auto-synced
 IIPasskeys1
 Verify laptop[masked]
 Add a second passkey, such as your phone or a security key, so losing one doesn't lock you out.
+Add a passkeyiAdd a backup passkey on your phone, laptop, or security key so losing one device won't lock you out.Backup device or security key
 Name the new passkey
 Add a passkey
 Sign out everywhereiEnds every passkey session, this one too. Each browser signs in again with a passkey.

@@ -689,6 +689,36 @@ impl Reader<'_> {
             }
             let shown = base.join(&rel);
             let in_repo = join(rel_dir(rel_base(&base, root)), &rel);
+            // Store-backed project notes (`memory/projects/<project>/...`) belong to that
+            // registered project's scope; if Claude Code's local folder holds the same file
+            // name (e.g. symlinked by mixtaped or freshly imported), skip the duplicate.
+            let page_scope = if kept_by.is_none()
+                && *scope == Scope::Global
+                && let Some(rest) = in_repo.strip_prefix("memory/projects/")
+                && let Some((proj, _)) = rest.split_once('/')
+                && let Some(p) = self
+                    .sources
+                    .projects
+                    .iter()
+                    .find(|p| p.name.as_str() == proj)
+            {
+                Scope::Project(p.name.clone())
+            } else {
+                scope.clone()
+            };
+            if kept_by.is_some()
+                && let Scope::Project(proj) = &page_scope
+            {
+                let store_rel = format!("memory/projects/{proj}/{rel}");
+                if self
+                    .catalog
+                    .memory
+                    .iter()
+                    .any(|m| m.in_store() && m.scope == page_scope && m.file == store_rel)
+                {
+                    continue;
+                }
+            }
             let Some(text) = self.read_text(root_dir, &shown, &in_repo) else {
                 continue;
             };
@@ -701,7 +731,7 @@ impl Reader<'_> {
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| stem.rsplit('/').next().unwrap_or(stem).to_owned());
             let mut page = MemoryPage::new(name, self.sources.display(&shown), fm, &body);
-            page.scope = scope.clone();
+            page.scope = page_scope;
             page.kept_by = kept_by;
             page.file = in_repo;
             let start = self.jobs.len();
@@ -800,9 +830,11 @@ impl Reader<'_> {
             };
             let start = self.jobs.len();
             self.scan_later(&text, Format::Code, Some("hook.toml"));
+            let mut script_preview = None;
             if script_present {
                 let script = join(rel, &format!("{name}/{}", manifest.run));
                 if let Some(body) = self.read_text(dir, &shown.join(&manifest.run), &script) {
+                    script_preview = bounded_script_preview(&body);
                     self.jobs.push(Job::Text {
                         text: body,
                         format: Format::Code,
@@ -818,6 +850,7 @@ impl Reader<'_> {
                 path: self.sources.display(&manifest_path),
                 script_present,
                 script_line,
+                script_preview,
                 flags: Vec::new(),
             });
         }
@@ -967,6 +1000,42 @@ fn rel_dir(p: &Path) -> &str {
         Some("") | None => ".",
         Some(s) => s,
     }
+}
+
+/// Bounded read-only preview of a hook script (at most 24 lines / 2048 chars).
+fn bounded_script_preview(body: &str) -> Option<String> {
+    const MAX_LINES: usize = 24;
+    const MAX_CHARS: usize = 2048;
+    let trimmed = body.trim_end_matches(['\n', '\r']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut truncated = false;
+    for (idx, line) in trimmed.lines().enumerate() {
+        if idx >= MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        let rem = MAX_CHARS.saturating_sub(out.chars().count());
+        if rem == 0 {
+            truncated = true;
+            break;
+        }
+        if line.chars().count() > rem {
+            out.extend(line.chars().take(rem));
+            truncated = true;
+            break;
+        }
+        out.push_str(line);
+    }
+    if truncated {
+        out.push_str("\n…");
+    }
+    Some(out)
 }
 
 /// The one command a hook's script runs, when the script is a small regular file that only

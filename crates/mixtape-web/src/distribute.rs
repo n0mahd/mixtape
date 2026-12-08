@@ -87,6 +87,7 @@ pub(crate) struct UpdateRow {
     pub date: String,
     pub passkey: String,
     pub auto_synced: bool,
+    pub summary: String,
 }
 
 /// Verifies an already-stored delegated release against the hub's currently enrolled
@@ -148,18 +149,91 @@ pub(crate) fn decode_b64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Sent updates, newest first.
-pub(crate) fn history(w: &Writer) -> Vec<UpdateRow> {
+fn source_commit<'a>(manifest: &'a Manifest, id: &SourceId) -> Option<&'a str> {
+    manifest
+        .sources
+        .iter()
+        .find(|s| &s.id == id)
+        .map(|s| s.commit.as_str())
+}
+
+fn compact_summary(raw: &str) -> String {
+    const MAX_CHARS: usize = 96;
+    let masked = mixtape_core::catalog::secret::mask_secrets(raw);
+    let clean: String = masked
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(MAX_CHARS - 1).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn update_summary(
+    manifest: &Manifest,
+    prev: Option<&Manifest>,
+    knowledge: Option<&mixtape_git::Repo>,
+    public_skills: Option<&mixtape_git::Repo>,
+) -> String {
+    let k_now = source_commit(manifest, &SourceId::Knowledge);
+    let k_prev = prev.and_then(|p| source_commit(p, &SourceId::Knowledge));
+    if let Some(oid) = k_now
+        && (prev.is_none() || k_prev != Some(oid))
+        && let Some(repo) = knowledge
+        && let Ok(Some(subject)) = repo.commit_subject(oid)
+    {
+        return compact_summary(&subject);
+    }
+    let p_now = source_commit(manifest, &SourceId::PublicSkills);
+    let p_prev = prev.and_then(|p| source_commit(p, &SourceId::PublicSkills));
+    if let Some(oid) = p_now
+        && (prev.is_none() || p_prev != Some(oid))
+        && let Some(repo) = public_skills
+        && let Ok(Some(subject)) = repo.commit_subject(oid)
+    {
+        return compact_summary(&subject);
+    }
+    if let Some(p) = prev {
+        if manifest.owner_keys != p.owner_keys {
+            return "Updated trusted passkeys".to_owned();
+        }
+        if manifest.client_builds != p.client_builds {
+            return "Updated mxtp builds".to_owned();
+        }
+        if manifest.projects != p.projects {
+            return "Updated projects".to_owned();
+        }
+        if manifest.delegations_not_before != p.delegations_not_before {
+            return "Updated sync policy".to_owned();
+        }
+    }
+    String::new()
+}
+
+/// Sent updates, newest first, each paired with a short human-readable summary of what changed.
+pub(crate) fn history(w: &Writer, sources: &mixtape_fs::Sources) -> Vec<UpdateRow> {
     let names: std::collections::HashMap<String, String> = w
         .signer
         .owner_keys()
         .into_iter()
         .map(|k| (k.credential_id, k.name))
         .collect();
-    w.releases
+    let knowledge = mixtape_git::Repo::open(&sources.knowledge)
+        .ok()
+        .map(|r| r.with_objects());
+    let public_skills = sources
+        .public_skills
+        .as_deref()
+        .and_then(|p| mixtape_git::Repo::open(p).ok())
+        .map(|r| r.with_objects());
+    let mut prev_manifest: Option<Manifest> = None;
+    let mut rows: Vec<UpdateRow> = w
+        .releases
         .numbers()
         .iter()
-        .rev()
         .filter_map(|n| w.releases.get(*n))
         .map(|r| {
             let (passkey, auto_synced) = if let Some(sig) = &r.signature {
@@ -179,15 +253,32 @@ pub(crate) fn history(w: &Writer) -> Vec<UpdateRow> {
             } else {
                 ("unknown".to_owned(), false)
             };
+            let manifest = decode_manifest(&r);
+            let date = manifest
+                .as_ref()
+                .map_or_else(String::new, |m| crate::edit::day_month(m.created));
+            let summary = manifest.as_ref().map_or_else(String::new, |m| {
+                update_summary(
+                    m,
+                    prev_manifest.as_ref(),
+                    knowledge.as_ref(),
+                    public_skills.as_ref(),
+                )
+            });
+            if manifest.is_some() {
+                prev_manifest = manifest;
+            }
             UpdateRow {
                 number: r.number,
-                date: decode_manifest(&r)
-                    .map_or_else(String::new, |m| crate::edit::day_month(m.created)),
+                date,
                 passkey,
                 auto_synced,
+                summary,
             }
         })
-        .collect()
+        .collect();
+    rows.reverse();
+    rows
 }
 
 /// Saved changes that aren't on the machines yet.
@@ -2330,7 +2421,7 @@ pub(crate) mod tests {
             r#"<div id="machine-list" class="machine-list" data-poll="/machines/list">"#
         ));
         assert_eq!(
-            page.matches("action=\"/machines/pair\"").count(),
+            page.matches(">Add a machine</button>").count(),
             1,
             "one Add a machine button on the page"
         );
@@ -2344,15 +2435,14 @@ pub(crate) mod tests {
         );
         assert!(list.contains("class=\"ledger"), "{list}");
         assert!(list.contains("<h2>hub</h2>"), "{list}");
-        // The unpaired machine's row has forget (with confirm) and no per-row Pair/Install buttons.
+        // The unpaired machine's card has Pair and Remove (with confirm).
         assert!(list.contains("<h2>workstation</h2>"), "{list}");
+        assert!(list.contains(r#"aria-label="Pair workstation""#), "{list}");
         assert!(list.contains("action=\"/machines/forget\""), "{list}");
         assert!(list.contains("name=\"confirm\" value=\"1\""), "{list}");
-        // The forms at the top of the page (Add a machine, Other ways) are never replaced,
-        // and rows carry no Pair or Install buttons.
+        // The top section (Add a machine, Other ways) is never replaced on poll.
         for absent in [
             "Add a machine",
-            "action=\"/machines/pair\"",
             "action=\"/machines/pair/ssh\"",
             "name=\"target\" placeholder",
             "action=\"/machines/add\"",
@@ -4808,6 +4898,63 @@ pub(crate) mod tests {
             .is_none(),
             "removing the signing passkey stops serving its delegated tree"
         );
+    }
+
+    #[tokio::test]
+    async fn settings_history_summarizes_commits_caps_at_five_and_places_push_in_sync() {
+        let hub = SendHub::new();
+        std::fs::create_dir_all(hub.knowledge.join("memory")).unwrap();
+        for i in 1..=7 {
+            std::fs::write(
+                hub.knowledge.join(format!("memory/note-{i}.md")),
+                format!("---\nname: note-{i}\n---\nBody {i}.\n"),
+            )
+            .unwrap();
+            git(&hub.knowledge, &["add", "-A"]);
+            git(
+                &hub.knowledge,
+                &["commit", "-q", "-m", &format!("Add note-{i} in Mixtape")],
+            );
+            hub.send_all().await;
+        }
+        let (status, page) = call(&hub.app, hub.get("/settings")).await;
+        assert_eq!(status, StatusCode::OK);
+        // Most recent commit summary shows on update 7, and older updates collapse past 5.
+        assert!(page.contains("Add note-7 in Mixtape"), "{page}");
+        assert!(page.contains("Show older updates (2 remaining)"), "{page}");
+        assert!(page.contains(r#"data-capped="5""#), "{page}");
+        // Push project repos lives inside #sync, before #updates.
+        let sync_at = page.find(r#"id="sync""#).unwrap();
+        let push_at = page.find(r#"name="push_after_save""#).unwrap();
+        let updates_at = page.find(r#"id="updates""#).unwrap();
+        assert!(
+            sync_at < push_at && push_at < updates_at,
+            "Push project repos should sit inside #sync before #updates"
+        );
+        // Add a passkey has a proper labeled row.
+        assert!(page.contains("Backup device or security key"), "{page}");
+
+        // Unpaired tracked machine card carries a crisp Pair action button.
+        hub.writer().machines.add("workstation").unwrap();
+        let (status, machines_page) = call(&hub.app, hub.get("/machines")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            machines_page.contains(r#"aria-label="Pair workstation""#),
+            "{machines_page}"
+        );
+    }
+
+    #[test]
+    fn compact_summary_masks_secrets_in_commit_subjects() {
+        let token = format!("ghp_{}", "a1b2c3".repeat(6));
+        let raw = format!("Update config with {token} and API_KEY=topsecret123");
+        let out = super::compact_summary(&raw);
+        assert!(!out.contains(&token), "secret leaked in summary: {out}");
+        assert!(
+            !out.contains("topsecret123"),
+            "env secret leaked in summary: {out}"
+        );
+        assert!(out.contains("Update config with"), "{out}");
     }
 }
 crate::change::csrf_field!(ReviewForm, PairForm, MachineNameForm);

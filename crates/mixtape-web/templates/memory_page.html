@@ -8,11 +8,27 @@
   <aside class="aside">
     {% include "risk.html" %}
     <dl class="facts">
+      {% if let Some(src) = v.source %}<dt>Source</dt><dd class="agent-fact"><span class="mark" aria-hidden="true">{{ src.icon|safe }}</span><span>{{ src.label }}</span></dd>{% endif %}
       <dt>Kind</dt><dd class="{{ v.kind_class }}">{{ v.kind }}</dd>
       <dt>Host</dt><dd class="mono">{{ v.host }}</dd>
       <dt>File</dt><dd class="mono">{{ crate::views::breakable(v.path)|safe }}</dd>
     </dl>
     <div class="aside-tools">
+      {% if let Some(imp) = v.import %}
+      {% if page.signed_in %}
+      <form method="post" action="/import/note" class="inline-form import-inline" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="key" value="{{ imp.key }}">
+        <input type="hidden" name="scope" value="{{ imp.scope }}">
+        <input type="hidden" name="to" value="detail">
+        {% if imp.differs %}<input type="hidden" name="replace" value="1">{% endif %}
+        <button type="submit" class="button-ink button-small" aria-label="Import {{ v.name }}">Import</button>
+        <span class="info-wrap"><button type="button" class="info-btn" aria-label="About importing {{ v.name }}" aria-expanded="false" aria-controls="info-import-note">i</button><span class="info-pop" role="tooltip" id="info-import-note">Copies this note into Mixtape so you can edit, delete, and sync it across machines.</span></span>
+      </form>
+      {% else if page.can_sign_in %}
+      <a class="button-plain button-small" href="{{ imp.signin_href }}">Sign in</a>
+      {% endif %}
+      {% endif %}
       <textarea id="raw-markdown" hidden readonly>{{ v.raw_markdown }}</textarea>
       <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
       {% if page.signed_in && v.can_delete %}

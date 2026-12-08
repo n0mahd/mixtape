@@ -206,7 +206,7 @@ test("the settings switches save and change what Save does", async ({ owner }) =
   const push = owner.getByRole("switch", { name: /Push project repos/ });
   await expect(push).not.toBeChecked();
 
-  await expect(owner.locator("#updates").getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
+  await expect(owner.locator("#sync").getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
   const saveOn = owner.waitForResponse((r) => new URL(r.url()).pathname === "/settings" && r.request().method() === "POST" && r.ok());
   await owner.locator("label.toggle", { hasText: "Push project repos" }).click();
   await expect(push).toBeChecked();

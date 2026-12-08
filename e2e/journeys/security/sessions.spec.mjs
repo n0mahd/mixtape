@@ -26,7 +26,7 @@ async function fingerprint(world, owner) {
     updates: await texts("#updates .rows li"),
     keys: await texts("section:has(h2:text('Passkeys')) .rows li"),
     tokens: await texts("#cli-tokens .rows li"),
-    switches: await owner.locator('#updates input[type="checkbox"]').evaluateAll((els) => els.map((e) => `${e.name}=${e.checked}`)),
+    switches: await owner.locator('#sync input[type="checkbox"]').evaluateAll((els) => els.map((e) => `${e.name}=${e.checked}`)),
   };
   await owner.goto("/machines");
   const machines = {

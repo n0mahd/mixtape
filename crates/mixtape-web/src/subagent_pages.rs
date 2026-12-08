@@ -296,6 +296,7 @@ pub(crate) async fn detail(
     };
     let snap = s.snapshot().await?;
     let mut page = s.page(&headers, LIST, v.name.clone(), &snap, &Scope::Global, false);
+    page.is_detail = true;
     page.back_href = Some(LIST.to_owned());
     "Subagent · Claude Code".clone_into(&mut page.totals);
     page.edit_href = s

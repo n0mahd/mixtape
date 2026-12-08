@@ -60,6 +60,7 @@
             <span class="row-main">
               <span class="row-name">{{ r.name }}</span>
             </span>
+            {% if let Some(src) = r.source %}<span class="mark" title="{{ src.label }}" aria-label="{{ src.label }}" role="img">{{ src.icon|safe }}</span>{% endif %}
             {% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% endif %}
             {% if !r.host.is_empty() %}<span class="row-meta">{{ r.host }}</span>{% endif %}
             <span class="row-kind {{ r.kind_class }}">{{ r.kind }}</span>

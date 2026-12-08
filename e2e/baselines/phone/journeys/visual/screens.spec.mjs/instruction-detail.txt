@@ -6,6 +6,7 @@ File~/Knowledge/AGENTS.md
 Always use the simplest solution that works.
 Copy raw markdown
 Who reads it
+Not installed (12)
 Claude not set up hereCodex not set up hereOpenCode not set up herePi not set up hereAntigravity not set up hereAmp not set up hereMuse not set up hereGrok not set up hereCursor not set up hereGemini not set up hereCopilot not set up hereKiro not set up here
 Change
 Copy to shop

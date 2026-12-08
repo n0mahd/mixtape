@@ -129,6 +129,7 @@ pub struct Choice {
 
 /// What every page's frame shows.
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent template frame flags
 pub struct Page {
     pub title: String,
     pub section: &'static str,
@@ -162,6 +163,9 @@ pub struct Page {
     /// a signed-in owner on a hub that can sign gets one, so a visitor can't tell whether
     /// the hub holds a live delegation.
     pub sync: Option<crate::delegation::SyncState>,
+    /// Item detail page (skill, memory note, instruction, subagent, artifact): uses calm
+    /// Inter heading instead of uppercase slab display type.
+    pub is_detail: bool,
 }
 
 /// "3 notes and 1 skill changed outside Mixtape", and what they are.
@@ -717,7 +721,7 @@ fn tiles(snap: &Snapshot) -> Vec<Tile> {
         (true, 1) => "Global + 1 project".to_owned(),
         (true, p) => format!("Global + {p} projects"),
     };
-    let store_memory = c.memory.iter().filter(|m| m.scope == Scope::Global).count();
+    let store_memory = c.memory.iter().filter(|m| m.in_store()).count();
     let memory_detail = match store_memory {
         0 => "None yet".to_owned(),
         1 => "Note in Mixtape".to_owned(),
@@ -1993,7 +1997,10 @@ pub fn instructions(
 pub struct InstructionDetail {
     pub title: String,
     pub path: String,
+    /// Installed agents on this machine, shown directly.
     pub agents: Vec<AgentState>,
+    /// Agents not installed on this machine, collapsed by default.
+    pub uninstalled: Vec<AgentState>,
     pub body_html: String,
     pub raw_markdown: String,
     pub actions: Vec<ActionLink>,
@@ -2002,26 +2009,33 @@ pub struct InstructionDetail {
     pub risk: Risk,
 }
 
-fn states(
+fn states_split(
     present: &[HarnessKind],
     reach: &[(HarnessKind, Access)],
     words: impl Fn(HarnessKind, &Access) -> String,
-) -> Vec<AgentState> {
-    HarnessKind::agents()
-        .map(|k| {
-            let (state, class) = match reach.iter().find(|(r, _)| *r == k) {
-                _ if !present.contains(&k) => ("not set up here".to_owned(), "muted"),
-                Some((_, a)) => (words(k, a), if a.reads() { "ok" } else { "warn" }),
-                None => ("not set up here".to_owned(), "muted"),
-            };
-            AgentState {
-                icon: crate::assets::agent_mark(k),
-                name: short(k),
-                state,
-                class,
-            }
-        })
-        .collect()
+) -> (Vec<AgentState>, Vec<AgentState>) {
+    let mut installed = Vec::new();
+    let mut uninstalled = Vec::new();
+    for k in HarnessKind::agents() {
+        let is_present = present.contains(&k);
+        let (state, class) = match reach.iter().find(|(r, _)| *r == k) {
+            _ if !is_present => ("not set up here".to_owned(), "muted"),
+            Some((_, a)) => (words(k, a), if a.reads() { "ok" } else { "warn" }),
+            None => ("not set up here".to_owned(), "muted"),
+        };
+        let entry = AgentState {
+            icon: crate::assets::agent_mark(k),
+            name: short(k),
+            state,
+            class,
+        };
+        if is_present {
+            installed.push(entry);
+        } else {
+            uninstalled.push(entry);
+        }
+    }
+    (installed, uninstalled)
 }
 
 #[must_use]
@@ -2040,7 +2054,7 @@ pub fn instruction_detail(
             .iter()
             .find(|f| f.scope == Scope::Global && f.file_name == file)?;
         let reach = global_reach(&present, facts);
-        let agents = states(&present, &reach, |k, a| {
+        let (agents, uninstalled) = states_split(&present, &reach, |k, a| {
             crate::instructions_manage::home_words(
                 a,
                 &facts.homes.get(&k).cloned().unwrap_or_default(),
@@ -2058,6 +2072,7 @@ pub fn instruction_detail(
             title: format!("Global {}", f.file_name),
             path: f.path.clone(),
             agents,
+            uninstalled,
             body_html: markdown::render(&f.body, &memory),
             raw_markdown: f.body.raw().as_str().to_owned(),
             actions,
@@ -2077,7 +2092,7 @@ pub fn instruction_detail(
         .find(|n| *n == file)?;
     let text = project_text(snap, &project, name, &pf)?;
     let reach = project_reach(&present, &pf, name, facts.claude.effective());
-    let agents = states(&present, &reach, |_, a| {
+    let (agents, uninstalled) = states_split(&present, &reach, |_, a| {
         crate::instructions_manage::project_words(a, name)
     });
     let mut actions = Vec::new();
@@ -2106,6 +2121,7 @@ pub fn instruction_detail(
         title: format!("{project} · {name}"),
         path: shown.unwrap_or_else(|| format!("{project}/{name}")),
         agents,
+        uninstalled,
         body_html: markdown::render(&Untrusted::new(Markdown(text.to_owned())), &memory),
         raw_markdown: text.to_owned(),
         actions,
@@ -2125,6 +2141,8 @@ pub struct MemoryRow {
     pub kind_class: &'static str,
     pub host: String,
     pub href: String,
+    /// When the note lives locally in an agent's folder (not in Mixtape yet).
+    pub source: Option<AgentMark>,
     /// What the content scanner found; empty when nothing.
     pub risk: Risk,
 }
@@ -2268,17 +2286,27 @@ pub fn memory(
                 m.host.clone()
             },
             href: memory_href(m),
+            source: m.kept_by.map(|k| AgentMark {
+                icon: crate::assets::agent_mark(k),
+                label: match k {
+                    HarnessKind::ClaudeCode => "Claude Code".to_owned(),
+                    other => short(other).to_owned(),
+                },
+            }),
             risk: Risk::of(&m.flags),
         })
         .collect();
     let select = select && scope.project().is_none();
+    let all_kept_by = (!pages.is_empty() && pages.iter().all(|m| m.kept_by.is_some()))
+        .then(|| pages.iter().find_map(|m| m.kept_by))
+        .flatten();
     MemoryList {
         rows,
         total: pages.len(),
         q: q.to_owned(),
         kinds,
         hosts,
-        kept_by: pages.iter().find_map(|m| m.kept_by).map(|k| AgentMark {
+        kept_by: all_kept_by.map(|k| AgentMark {
             icon: crate::assets::agent_mark(k),
             label: format!("{}'s notes", short(k)),
         }),
@@ -2296,11 +2324,21 @@ pub struct LinkRow {
 }
 
 #[derive(Debug)]
+pub struct MemoryImport {
+    pub key: String,
+    pub scope: String,
+    pub differs: bool,
+    pub signin_href: String,
+}
+
+#[derive(Debug)]
 pub struct MemoryDetail {
     pub name: String,
     pub copy_slug: String,
     pub file: String,
     pub can_delete: bool,
+    pub source: Option<AgentMark>,
+    pub import: Option<MemoryImport>,
     pub description: String,
     pub kind: String,
     pub kind_class: &'static str,
@@ -2318,11 +2356,50 @@ pub fn memory_detail(snap: &Snapshot, scope: &Scope, name: &str) -> Option<Memor
     let pages = &snap.catalog.memory;
     let page = pages.iter().find(|m| m.name == name && &m.scope == scope)?;
     let names = memory_names(&snap.catalog);
+    let in_store = page.in_store() && crate::memory_ops::validate_memory_rel(&page.file);
+    let source = (!in_store)
+        .then_some(page.kept_by)
+        .flatten()
+        .map(|k| AgentMark {
+            icon: crate::assets::agent_mark(k),
+            label: match k {
+                HarnessKind::ClaudeCode => "Claude Code".to_owned(),
+                other => short(other).to_owned(),
+            },
+        });
+    let import = if !in_store && let Scope::Project(proj) = &page.scope {
+        snap.outside
+            .memory
+            .iter()
+            .find(|g| &g.project == proj)
+            .and_then(|g| {
+                g.notes
+                    .iter()
+                    .find(|n| {
+                        n.file == page.file
+                            && !n.kept
+                            && n.state != mixtape_fs::outside::NoteState::Same
+                    })
+                    .map(|n| MemoryImport {
+                        key: n.key.clone(),
+                        scope: proj.to_string(),
+                        differs: n.state == mixtape_fs::outside::NoteState::Differs,
+                        signin_href: crate::auth::signin_href(&format!(
+                            "/memory/{}?scope={proj}",
+                            crate::library::pct(&page.name)
+                        )),
+                    })
+            })
+    } else {
+        None
+    };
     Some(MemoryDetail {
         name: page.name.clone(),
         copy_slug: default_copy_slug(&page.name),
         file: page.file.clone(),
-        can_delete: page.scope == Scope::Global && !page.file.is_empty(),
+        can_delete: in_store,
+        source,
+        import,
         description: page.description.clone(),
         kind: page.kind.label().to_owned(),
         kind_class: kind_class(&page.kind),
@@ -2370,6 +2447,8 @@ pub struct MixtapeHookRow {
     pub calls_outside: String,
     /// Other local paths its command names ("Also names").
     pub also: String,
+    /// Bounded, secret-masked read-only preview of the hook's carried script.
+    pub script_preview: String,
     /// What the content scanner found in `hook.toml` and the script.
     pub risk: Risk,
 }
@@ -2443,6 +2522,10 @@ pub fn hooks(snap: &Snapshot, paired: &[String]) -> Hooks {
                     .join(", ")
             }),
             also: h.command().map_or_default(|c| c.also.join(", ")),
+            script_preview: h
+                .script_preview
+                .as_deref()
+                .map_or_default(mask_script_lines),
             risk: Risk::of(&h.flags),
         })
         .collect();
@@ -3160,6 +3243,14 @@ fn report_line(h: &mixtape_core::distribution::HarnessReport, applied: bool) -> 
 /// Hides values that look like credentials in a hook's command (in `mixtape-core`, so the
 /// scripts Bring in carries are held to the same check).
 pub use mixtape_core::catalog::secret::mask_secrets;
+
+fn mask_script_lines(script: &str) -> String {
+    script
+        .lines()
+        .map(mask_secrets)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 // ---------------------------------------------------------------- scanner flags
 
@@ -4156,6 +4247,7 @@ mod tests {
                 path: format!("~/Knowledge/hooks/{name}/hook.toml"),
                 script_present: true,
                 script_line: None,
+                script_preview: None,
                 flags: Vec::new(),
             });
         }
@@ -4488,5 +4580,77 @@ mod tests {
         assert_eq!(values, ["global"]);
         assert_eq!(super::plural(1, "file", "files"), "1 file");
         assert_eq!(super::plural(2, "file", "files"), "2 files");
+    }
+
+    #[test]
+    fn instruction_detail_splits_installed_and_uninstalled_agents_and_hooks_mask_secrets() {
+        use super::Snapshot;
+        use mixtape_core::catalog::{Catalog, HookDef, HookEvent, HookManifest};
+        use mixtape_core::distribution::HarnessView;
+        use mixtape_core::kernel::{Scope, Slug};
+        let mut cat = Catalog::default();
+        cat.instructions
+            .push(mixtape_core::catalog::InstructionFile {
+                scope: Scope::Global,
+                file_name: "AGENTS.md".to_owned(),
+                path: "~/Knowledge/AGENTS.md".to_owned(),
+                body: mixtape_core::untrusted::Untrusted::new(mixtape_core::untrusted::Markdown(
+                    "# Rules\n".to_owned(),
+                )),
+                flags: Vec::new(),
+            });
+        cat.hooks.push(HookDef {
+            name: Slug::new("guard").unwrap(),
+            scope: Scope::Global,
+            manifest: HookManifest {
+                description: "Guard".to_owned(),
+                event: HookEvent::PreToolUse,
+                matcher: Some("Bash".to_owned()),
+                run: "run.sh".to_owned(),
+                timeout: Some(10),
+                harnesses: None,
+                replaces: None,
+                machines: None,
+            },
+            path: "~/Knowledge/hooks/guard/hook.toml".to_owned(),
+            script_present: true,
+            script_line: None,
+            script_preview: Some("#!/bin/sh\nAPI_KEY=secret123456 echo ok".to_owned()),
+            flags: Vec::new(),
+        });
+        let snap = Snapshot {
+            catalog: std::sync::Arc::new(cat),
+            harnesses: vec![HarnessView {
+                kind: HarnessKind::ClaudeCode,
+                present: true,
+                skill_dirs: Vec::new(),
+                instructions: Vec::new(),
+                hook_config: None,
+                hooks: Vec::new(),
+            }],
+            projects: Vec::new(),
+            library: crate::library::Index::default(),
+            outside: mixtape_fs::outside::Outside::default(),
+            delivered: false,
+        };
+        let facts = crate::instructions_manage::InstructionFacts::default();
+        let detail = super::instruction_detail(&snap, "global", "AGENTS.md", &facts).unwrap();
+        assert_eq!(detail.agents.len(), 1);
+        assert_eq!(detail.agents[0].name, "Claude");
+        assert!(
+            detail.uninstalled.len() >= 5,
+            "uninstalled agents are split out: {:?}",
+            detail.uninstalled
+        );
+        assert!(detail.uninstalled.iter().all(|a| a.name != "Claude"));
+
+        let hooks = super::hooks(&snap, &[]);
+        assert_eq!(hooks.mixtape.len(), 1);
+        assert!(
+            hooks.mixtape[0].script_preview.contains("API_KEY=••••"),
+            "{}",
+            hooks.mixtape[0].script_preview
+        );
+        assert!(!hooks.mixtape[0].script_preview.contains("secret123456"));
     }
 }
