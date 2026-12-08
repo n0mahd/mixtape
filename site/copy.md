@@ -1,8 +1,8 @@
 # Mixtape landing page copy
 
-Target: the public landing page at `https://mixtapeai.dev/` (the Worker `mixtape-site` in
-`wrangler.jsonc` serves `mixtapeai.dev` and `www.mixtapeai.dev`; the canonical URL is the bare
-domain). Brand spec: `documents/design.md`.
+Target: the public landing page at `https://mxtp.dev/` (the Worker `mixtape-site` in
+`wrangler.jsonc` serves `mxtp.dev` and 301-redirects `www.mxtp.dev`, `mixtapeai.dev`, and
+`www.mixtapeai.dev`; the canonical URL is the bare domain). Brand spec: `documents/design.md`.
 
 ## Voice
 
@@ -23,12 +23,12 @@ only for the wordmark and the tagline.
 
 - **Title tag:** `Mixtape: one setup for every AI agent, on every machine`
 - **Meta description:** `Self-hosted git hub for your AI agents' skills, instructions, memory, hooks and MCP servers. Passkey-signed updates, written to each agent's own files.`
-- **Sharing:** canonical and `og:url` `https://mixtapeai.dev/`; `og:image` `https://mixtapeai.dev/logo-512.png`
+- **Sharing:** canonical and `og:url` `https://mxtp.dev/`; `og:image` `https://mxtp.dev/logo-512.png`
   (the emblem, 512×512) with a `summary` Twitter card.
 
 ## 1. Hero (Act 1 · Record)
 
-- **Header:** cassette mark + `MIXTAPE` wordmark (`/`) · links `Download` (`/download/`), `Docs` (`https://docs.mixtapeai.dev/`), `GitHub` (all visible on mobile and desktop)
+- **Header:** cassette mark + `MIXTAPE` wordmark (`/`) · links `Download` (`/download/`), `Docs` (`https://docs.mxtp.dev/`), `GitHub` (all visible on mobile and desktop)
 - **Tagline:** `RECORD ONCE · PLAY EVERYWHERE`
 - **Heading:** `One setup for every AI agent, on every machine.`
 - **Subhead:** `One git repo on your own hub, written into each agent's own files.`
@@ -81,7 +81,7 @@ only for the wordmark and the tagline.
   5. `05` **Holds your MCPs:** `Runs shared MCP servers on the hub and keeps their API keys locked away, never in git.`
 - **Optional extras line** (under the lede, muted, no ribbon or stripe of its own):
   `Optional on the hub, off until you turn them on: Cookies carries browser sign-ins to your agent machines, site by site, and Artifacts publishes the pages your agents make, with every version kept.`
-  (`Cookies` links to `https://docs.mixtapeai.dev/cookies/`, `Artifacts` to `https://docs.mixtapeai.dev/artifacts/`.)
+  (`Cookies` links to `https://docs.mxtp.dev/cookies/`, `Artifacts` to `https://docs.mxtp.dev/artifacts/`.)
 
 ## 5. Hub core and footer
 
@@ -94,7 +94,7 @@ only for the wordmark and the tagline.
 
 ## 6. Download page (`/download/`)
 
-Target: `https://mixtapeai.dev/download/` (`site/public/download/index.html`). Plain-English, consumer-friendly entry point following Tactile Studio in both light and dark themes (`prefers-color-scheme`). Uses `mxtp` exclusively in technical disclosures; never legacy binary names. Shares the same top header (`MIXTAPE` → `/`, `Download`, `Docs`, `GitHub` visible on mobile and desktop) and footer (`Home · Download · Docs · GitHub`).
+Target: `https://mxtp.dev/download/` (`site/public/download/index.html`). Plain-English, consumer-friendly entry point following Tactile Studio in both light and dark themes (`prefers-color-scheme`). Uses `mxtp` exclusively in technical disclosures; never legacy binary names. Shares the same top header (`MIXTAPE` → `/`, `Download`, `Docs`, `GitHub` visible on mobile and desktop) and footer (`Home · Download · Docs · GitHub`).
 
 - **Hero:** `Get Mixtape on your devices.` with an interactive OS switcher (`macOS`, `Linux`, `iPhone & iPad`, `Windows`) that auto-detects the visitor's OS and architecture, highlights the best action for the current device, degrades cleanly with no JavaScript, and sits above a multi-device reassurance strip.
 - **Every device in your setup:** two primary computer cards (`macOS` Apple Silicon/Intel, `Linux` x86_64/ARM64) above three ecosystem cards (`Self-hosted Hub`, `iPhone & iPad` Safari web + Xcode source, `Windows` honest WSL 2 status) plus a quiet note on browser PWA / `desktop/` tray app source.

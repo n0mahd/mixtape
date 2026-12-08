@@ -1,8 +1,15 @@
 {
   "name": "mixtape-site",
+  "main": "worker.js",
   "compatibility_date": "2026-11-01",
-  "assets": { "directory": "./public" },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
   "routes": [
+    { "pattern": "mxtp.dev", "custom_domain": true },
+    { "pattern": "www.mxtp.dev", "custom_domain": true },
     { "pattern": "mixtapeai.dev", "custom_domain": true },
     { "pattern": "www.mixtapeai.dev", "custom_domain": true }
   ]
