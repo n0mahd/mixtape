@@ -7,6 +7,11 @@
   <label class="field"><span>Name this passkey</span><input class="search" name="name" placeholder="Laptop, phone, security key…" maxlength="60"></label>
   <button class="button-ink" type="button" data-action="enrol">Create passkey</button>
   <p class="editor-note">Open for {{ time_left }}. After that, run <span class="mono">mxtp hub setup</span> on the hub for a link.</p>
+  {% when SignInMode::SetupRequired %}
+  <p class="signin-lede">This hub has no passkey yet. Open the one-time setup link printed when the hub started to register your first passkey.</p>
+  <p>Need a fresh link? On the hub, run:</p>
+  <pre class="ink-block">mxtp hub setup</pre>
+  <p class="editor-note">It prints a link and a QR code that work once, for 15 minutes.</p>
   {% when SignInMode::Closed %}
   <p class="signin-lede">This hub has no passkey yet, and its first-run window has closed.</p>
   <p>On the hub, run:</p>

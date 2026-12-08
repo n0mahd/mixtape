@@ -166,6 +166,8 @@ pub struct Page {
     /// Item detail page (skill, memory note, instruction, subagent, artifact): uses calm
     /// Inter heading instead of uppercase slab display type.
     pub is_detail: bool,
+    /// Standalone passkey-only mode (no Tailscale).
+    pub passkey_only: bool,
 }
 
 /// "3 notes and 1 skill changed outside Mixtape", and what they are.

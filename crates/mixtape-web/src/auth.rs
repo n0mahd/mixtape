@@ -4,7 +4,7 @@
 //! from a passkey sign-in: a `__Host-` cookie (`Secure`, `HttpOnly`, `SameSite=Strict`), a CSRF
 //! token per session, and a request whose Origin is the hub's own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -138,13 +138,63 @@ fn make_room<V>(map: &mut HashMap<String, V>, now: Instant, expires: impl Fn(&V)
     }
 }
 
+/// Sliding window for unauthenticated auth & setup rate limits.
+pub const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Per-minute limits per endpoint bucket (generous for legitimate human & parallel E2E
+/// flows while capping abusive bursts and brute-force attempts).
+pub const LIMIT_SIGNIN_START: usize = 30;
+pub const LIMIT_SIGNIN_FINISH: usize = 30;
+pub const LIMIT_ENROL_START: usize = 20;
+pub const LIMIT_ENROL_FINISH: usize = 20;
+pub const LIMIT_SETUP_LINK: usize = 20;
+pub const LIMIT_APP_START: usize = 20;
+/// Desktop sign-in polls every 1.5 s (~40/min per app window); 120/min allows up to 3
+/// concurrent handoffs while still capping abusive polling floods.
+pub const LIMIT_APP_POLL: usize = 120;
+
+/// Per-bucket sliding-window rate limiter (in memory).
+#[derive(Debug, Default)]
+pub struct RateLimits {
+    buckets: Mutex<HashMap<&'static str, VecDeque<Instant>>>,
+}
+
+impl RateLimits {
+    /// Records one attempt in `bucket` if fewer than `limit` occurred within `window`.
+    /// Returns `true` when permitted, `false` when the caller should get `429`.
+    pub fn allow(&self, bucket: &'static str, limit: usize, window: Duration) -> bool {
+        let Ok(mut map) = self.buckets.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let entries = map.entry(bucket).or_default();
+        while entries
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+        {
+            entries.pop_front();
+        }
+        if entries.len() >= limit {
+            return false;
+        }
+        entries.push_back(now);
+        true
+    }
+}
+
 /// Sessions and passkey ceremonies. Sessions are saved to `sessions.json` in the hub's
 /// state folder (0600, hashed ids) so restarting or redeploying the hub doesn't sign the
 /// owner out; ceremonies stay in memory, since they last minutes.
+///
+/// Privileged ceremonies (`Flow::Enrol`, `Flow::Confirm`) are kept in a separate bounded
+/// map from unauthenticated sign-in ceremonies (`Flow::SignIn`, `Flow::SignInSync`) so
+/// flooding `/auth/signin/start` can never evict an active owner enrolment or confirmation.
 pub struct Auth {
     sessions: Mutex<HashMap<String, Session>>,
-    flows: Mutex<HashMap<String, PendingFlow>>,
+    privileged_flows: Mutex<HashMap<String, PendingFlow>>,
+    signin_flows: Mutex<HashMap<String, PendingFlow>>,
     grants: Mutex<HashMap<String, Grant>>,
+    /// Sliding-window rate limits for unauthenticated `/auth/*` and `/setup/*` endpoints.
+    pub limits: RateLimits,
     /// Desktop app sign-ins waiting for the owner's browser (decision "The desktop app shows the hub itself and signs in through the browser").
     pub handoffs: crate::app_signin::Handoffs,
     /// Desktop app sensitive-action confirmations waiting for a browser passkey tap.
@@ -170,8 +220,10 @@ impl Auth {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
-            flows: Mutex::new(HashMap::new()),
+            privileged_flows: Mutex::new(HashMap::new()),
+            signin_flows: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
+            limits: RateLimits::default(),
             handoffs: crate::app_signin::Handoffs::default(),
             confirm_handoffs: crate::app_signin::ConfirmHandoffs::default(),
             path: None,
@@ -191,8 +243,10 @@ impl Auth {
         sessions.retain(|_, s| s.expires > now && !s.credential.is_empty());
         Self {
             sessions: Mutex::new(sessions),
-            flows: Mutex::new(HashMap::new()),
+            privileged_flows: Mutex::new(HashMap::new()),
+            signin_flows: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
+            limits: RateLimits::default(),
             handoffs: crate::app_signin::Handoffs::default(),
             confirm_handoffs: crate::app_signin::ConfirmHandoffs::default(),
             path: Some(path),
@@ -211,7 +265,11 @@ impl Auth {
 
     pub fn start_flow(&self, flow: Flow) -> String {
         let id = token();
-        if let Ok(mut flows) = self.flows.lock() {
+        let bucket = match &flow {
+            Flow::Enrol { .. } | Flow::Confirm { .. } => &self.privileged_flows,
+            Flow::SignIn { .. } | Flow::SignInSync { .. } => &self.signin_flows,
+        };
+        if let Ok(mut flows) = bucket.lock() {
             let now = Instant::now();
             make_room(&mut flows, now, |f| f.expires);
             flows.insert(
@@ -227,8 +285,17 @@ impl Auth {
 
     /// Takes a ceremony by id; each can be finished once.
     pub fn take_flow(&self, id: &str) -> Option<Flow> {
-        let mut flows = self.flows.lock().ok()?;
-        let pending = flows.remove(id)?;
+        let pending = self
+            .privileged_flows
+            .lock()
+            .ok()
+            .and_then(|mut flows| flows.remove(id))
+            .or_else(|| {
+                self.signin_flows
+                    .lock()
+                    .ok()
+                    .and_then(|mut flows| flows.remove(id))
+            })?;
         (pending.expires > Instant::now()).then_some(pending.flow)
     }
 
@@ -709,5 +776,49 @@ mod tests {
         assert!(!reopened.is_verified(&key));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Flooding unauthenticated sign-in ceremonies can never evict an active owner
+    /// enrolment or confirmation ceremony.
+    #[test]
+    fn signin_flood_cannot_evict_active_enrol_or_confirm_flows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = mixtape_signer::Url::parse("https://hub.example").unwrap();
+        let signer = mixtape_signer::Signer::open(&origin, tmp.path()).unwrap();
+        let (_, enrol_state) = signer.start_enrol().unwrap();
+        let auth = Auth::new();
+
+        let enrol_id = auth.start_flow(Flow::Enrol {
+            state: Box::new(enrol_state),
+            name: "Owner key".into(),
+            added_by: "setup link".into(),
+            authority: Authority::SetupLink("tok".into()),
+        });
+        for i in 0..(MAX_PENDING * 2) {
+            auth.start_flow(Flow::SignInSync {
+                pending: format!("p-{i}"),
+                bind: format!("b-{i}"),
+                next: "/".into(),
+            });
+        }
+        assert!(
+            matches!(auth.take_flow(&enrol_id), Some(Flow::Enrol { .. })),
+            "SignIn flood must never evict an active Enrol flow"
+        );
+    }
+
+    #[test]
+    fn rate_limiter_enforces_sliding_window_per_bucket() {
+        let limits = RateLimits::default();
+        let window = Duration::from_millis(20);
+        assert!(limits.allow("a", 2, window));
+        assert!(limits.allow("a", 2, window));
+        assert!(!limits.allow("a", 2, window));
+        // Separate bucket is unaffected.
+        assert!(limits.allow("b", 1, window));
+        assert!(!limits.allow("b", 1, window));
+        // After the window slides past, requests succeed again.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(limits.allow("a", 2, window));
     }
 }

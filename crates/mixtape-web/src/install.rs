@@ -78,6 +78,67 @@ fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedDigest {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    sha256: String,
+}
+
+/// Bounded cache of `(path, mtime, len) -> sha256_hex` so repeated `GET /install`
+/// requests never re-read and re-hash multi-MB `dist/` binaries while they are unchanged.
+#[derive(Default)]
+struct DigestCache(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedDigest>>);
+
+impl DigestCache {
+    const MAX_ENTRIES: usize = 64;
+
+    fn get(
+        &self,
+        path: &std::path::Path,
+        mtime: Option<std::time::SystemTime>,
+        len: u64,
+    ) -> Option<String> {
+        let map = self.0.lock().ok()?;
+        map.get(path)
+            .filter(|e| e.mtime == mtime && e.len == len)
+            .map(|e| e.sha256.clone())
+    }
+
+    fn insert(
+        &self,
+        path: std::path::PathBuf,
+        mtime: Option<std::time::SystemTime>,
+        len: u64,
+        sha256: String,
+    ) {
+        if let Ok(mut map) = self.0.lock() {
+            if map.len() >= Self::MAX_ENTRIES && !map.contains_key(&path) {
+                map.clear();
+            }
+            map.insert(path, CachedDigest { mtime, len, sha256 });
+        }
+    }
+
+    async fn digest(&self, path: &std::path::Path) -> Option<(String, bool)> {
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        if let Some(hit) = self.get(path, mtime, len) {
+            return Some((hit, true));
+        }
+        let bytes = tokio::fs::read(path).await.ok()?;
+        let digest = sha256_hex(&bytes);
+        self.insert(path.to_path_buf(), mtime, len, digest.clone());
+        Some((digest, false))
+    }
+}
+
+fn digest_cache() -> &'static DigestCache {
+    static CACHE: std::sync::OnceLock<DigestCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(DigestCache::default)
+}
+
 fn shell(body: String) -> Response {
     (
         [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
@@ -96,14 +157,15 @@ pub(crate) async fn script(State(s): State<AppState>) -> Result<Response, AppErr
         .writer
         .as_ref()
         .map_or_else(String::new, |w| w.origin().to_owned());
+    let cache = digest_cache();
     let mut sums = String::new();
     for os in OSES {
         for arch in ARCHES {
             if let Some(path) = crate::release::dist_build_path(&dir, &format!("{os}-{arch}"))
-                && let Ok(bytes) = tokio::fs::read(path).await
+                && let Some((sum, _)) = cache.digest(&path).await
             {
                 use std::fmt::Write as _;
-                let _ = writeln!(sums, "  {os}-{arch}) sum={} ;;", sha256_hex(&bytes));
+                let _ = writeln!(sums, "  {os}-{arch}) sum={sum} ;;");
             }
         }
     }
@@ -1322,5 +1384,28 @@ mod tests {
                 .join(".local/share/applications/Mixtape.desktop")
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn digest_cache_reuses_sha256_until_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("mxtp-linux-x86_64");
+        std::fs::write(&bin, b"binary-v1").unwrap();
+        let cache = DigestCache::default();
+
+        let (first, hit1) = cache.digest(&bin).await.unwrap();
+        assert!(!hit1, "first read must be a cache miss");
+        assert_eq!(first, sha256_hex(b"binary-v1"));
+
+        let (second, hit2) = cache.digest(&bin).await.unwrap();
+        assert!(hit2, "second read of unchanged file must hit cache");
+        assert_eq!(second, first);
+
+        // Changing content invalidates the cache entry.
+        std::fs::write(&bin, b"binary-v2-updated").unwrap();
+        let (third, hit3) = cache.digest(&bin).await.unwrap();
+        assert!(!hit3, "modified file must invalidate cache");
+        assert_eq!(third, sha256_hex(b"binary-v2-updated"));
+        assert_ne!(third, first);
     }
 }

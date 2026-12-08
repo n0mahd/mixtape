@@ -1193,6 +1193,22 @@ async fn preview(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Res
     let key = st.grant_key();
     let at = now();
     let granted = grant.is_some_and(|g| share::check_preview_grant(&key, seg, g, at));
+    if s.passkey_only {
+        let signed_in = s
+            .writer
+            .as_ref()
+            .is_some_and(|w| w.auth.session(&headers).is_some());
+        // Fail closed in passkey-only mode: unauthenticated requests to `/a/~*` MUST hold
+        // a valid HMAC preview grant for `seg` and must never fall through to `hub_request`
+        // (which would otherwise serve without fetch metadata or mint a new grant redirect).
+        if !signed_in && !granted {
+            return serve::plain(
+                Surface::Hub,
+                StatusCode::FORBIDDEN,
+                "Sign in with a passkey to preview artifacts.\n",
+            );
+        }
+    }
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())

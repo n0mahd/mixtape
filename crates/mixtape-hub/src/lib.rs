@@ -1,10 +1,13 @@
 //! mixtape-hub: the composition root for the hub.
 //!
 //! Reads its config (default `~/.config/mixtape/hub.toml`, or the path in `MIXTAPE_HUB_CONFIG`),
-//! then serves the UI on a Unix socket readable only by this user. `tailscale serve`
-//! puts HTTPS and the tailnet identity in front of it; the identity counts only on
-//! connections from tailscaled's user (`serve_uid`).
+//! then serves the UI in either:
+//! - `auth = "tailscale"` (default): a Unix socket readable only by this user, fronted by
+//!   `tailscale serve`; the login counts only on connections from tailscaled's user (`serve_uid`).
+//! - `auth = "passkey"`: standalone fail-closed passkey-only mode on a TCP address (`bind`,
+//!   default `127.0.0.1:7443`) and/or a Unix socket (`socket`), with zero Tailscale dependency.
 
+use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -12,18 +15,43 @@ use mixtape_fs::{Sources, discover_projects};
 use mixtape_tailscale::{Peer, Serve};
 use mixtape_web::{Access, AppState};
 use serde::Deserialize;
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 
 mod keystore_cmd;
+
+/// Default TCP address in `auth = "passkey"` mode when neither `bind` nor `socket` is set.
+/// Always loopback so the hub never silently exposes itself on `0.0.0.0`.
+const DEFAULT_PASSKEY_BIND: &str = "127.0.0.1:7443";
+
+/// How the hub authenticates browser requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuthMode {
+    /// Behind `tailscale serve` on a Unix socket with `SO_PEERCRED` + `allowed_logins`.
+    #[default]
+    Tailscale,
+    /// Standalone passkey-only mode (no Tailscale): fail-closed browser sessions and
+    /// bearer-authenticated APIs over TCP (`bind`) and/or Unix socket (`socket`).
+    Passkey,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    /// The socket to listen on. Default: `$XDG_RUNTIME_DIR/mixtape/hub.sock`.
+    /// Authentication mode: `"tailscale"` (default) or `"passkey"`.
+    #[serde(default)]
+    auth: AuthMode,
+    /// TCP listen address in `auth = "passkey"` mode, such as `"127.0.0.1:7443"`.
+    /// Defaults to `"127.0.0.1:7443"` in passkey mode when `socket` is also unset.
+    bind: Option<String>,
+    /// The socket to listen on. Default in Tailscale mode: `$XDG_RUNTIME_DIR/mixtape/hub.sock`.
+    /// Optional in `auth = "passkey"` mode (usable alongside or instead of `bind`).
     socket: Option<String>,
     /// Name shown in the UI. Default: this machine's hostname.
     hub_name: Option<String>,
-    /// Tailscale logins allowed in, such as `user@github`.
+    /// Tailscale logins allowed in, such as `user@github`. Required in `auth = "tailscale"`
+    /// mode; must be omitted or empty in `auth = "passkey"` mode.
+    #[serde(default)]
     allowed_logins: Vec<String>,
     /// The user id tailscaled runs as. The hub believes the login `tailscale serve` sends
     /// only on connections from it, so other processes can't claim one. Default 0 (root).
@@ -35,13 +63,15 @@ struct Config {
     /// The user's other machines, shown as not paired until they pair (phase 3).
     #[serde(default)]
     machines: Vec<String>,
-    /// The address people open, such as `https://hub.example.ts.net:7443`. Passkeys are
-    /// tied to it; without it Mixtape stays read-only.
+    /// The address people open, such as `https://hub.example.ts.net:7443` or
+    /// `https://hub.example.com`. Passkeys are tied to it; required in `auth = "passkey"`
+    /// mode, and without it Tailscale mode stays read-only.
     public_url: Option<String>,
     /// Passkeys and settings. Default: as systemd's `StateDirectory=` (`default_state_dir`).
     state_dir: Option<String>,
     /// Minutes after start during which the first passkey can be made from the browser by
-    /// an allowed Tailscale login, while none exists. Default 30; 0 turns it off.
+    /// an allowed Tailscale login, while none exists. Default 30; 0 turns it off. Ignored
+    /// in `auth = "passkey"` mode (which always requires a one-time setup link).
     first_run_minutes: Option<u64>,
     /// Where the public artifact listener listens, such as `127.0.0.1:8787` (decision
     /// 0111). It serves public artifacts and share links only, never the hub; put a proxy
@@ -54,6 +84,73 @@ struct Config {
     /// The DNS server domain checks ask, such as `9.9.9.9:53`. Default: the first
     /// `nameserver` in `/etc/resolv.conf`.
     artifact_dns_resolver: Option<String>,
+}
+
+/// Validated listener configuration derived from [`Config`].
+#[derive(Debug, PartialEq, Eq)]
+enum ListenPlan {
+    TailscaleSocket {
+        serve_uid: u32,
+    },
+    Passkey {
+        tcp: Option<SocketAddr>,
+        socket: Option<String>,
+    },
+}
+
+/// Validates mode-specific config invariants before opening state or binding sockets.
+fn validate_config(config: &Config) -> Result<ListenPlan, String> {
+    match config.auth {
+        AuthMode::Tailscale => {
+            if config.allowed_logins.is_empty() {
+                return Err("allowed_logins is empty, so nobody could get in".to_owned());
+            }
+            if config.bind.is_some() {
+                return Err(
+                    "bind can only be used with auth = \"passkey\" (Tailscale mode listens on a Unix socket so tailscaled's peer UID can be checked)"
+                        .to_owned(),
+                );
+            }
+            Ok(ListenPlan::TailscaleSocket {
+                serve_uid: config.serve_uid.unwrap_or(Serve::DEFAULT_UID),
+            })
+        }
+        AuthMode::Passkey => {
+            if !config.allowed_logins.is_empty() {
+                return Err(
+                    "allowed_logins cannot be set when auth = \"passkey\" (Tailscale headers are ignored in passkey mode; remove allowed_logins or set auth = \"tailscale\")"
+                        .to_owned(),
+                );
+            }
+            if config.serve_uid.is_some() {
+                return Err(
+                    "serve_uid cannot be set when auth = \"passkey\" (Tailscale peer checks are not used in passkey mode)"
+                        .to_owned(),
+                );
+            }
+            if config.public_url.is_none() {
+                return Err(
+                    "public_url must be set when auth = \"passkey\" (use https://... or http://localhost:<port> for local testing)"
+                        .to_owned(),
+                );
+            }
+            let tcp = match (config.bind.as_deref(), config.socket.as_deref()) {
+                (Some(b), _) => Some(b.parse::<SocketAddr>().map_err(|_| {
+                    format!("bind {b:?} isn't a valid IP:port address (such as \"{DEFAULT_PASSKEY_BIND}\")")
+                })?),
+                (None, None) => Some(
+                    DEFAULT_PASSKEY_BIND
+                        .parse::<SocketAddr>()
+                        .expect("default bind is a valid socket address"),
+                ),
+                (None, Some(_)) => None,
+            };
+            Ok(ListenPlan::Passkey {
+                tcp,
+                socket: config.socket.clone(),
+            })
+        }
+    }
 }
 
 /// The first `nameserver` in `/etc/resolv.conf`, on port 53.
@@ -215,10 +312,14 @@ fn default_state_dir(
         .unwrap_or_else(|| home.join(".local/state/mixtape-hub"))
 }
 
-const USAGE: &str = "usage: mxtp hub [serve]                    serve the hub
+const USAGE: &str = "usage: mxtp hub [serve]                    serve the hub (Tailscale or standalone passkey mode)
        mxtp hub setup                      print a one-time link (and QR code) to add a passkey
        mxtp hub pair-code                  print a one-time command that installs and pairs mxtp
-       mxtp hub token <name>               create a CLI token for managing machines remotely";
+       mxtp hub token <name>               create a CLI token for managing machines remotely
+
+Auth modes in hub.toml:
+  auth = \"tailscale\"  (default) Unix socket behind `tailscale serve` with `allowed_logins`
+  auth = \"passkey\"    Standalone TCP/socket listener with fail-closed passkey auth (no Tailscale)";
 
 /// The hub's public origin from `public_url`.
 fn public_origin(config: &Config) -> String {
@@ -352,6 +453,111 @@ pub fn run(args: &[String]) {
     rt.block_on(run_async(args));
 }
 
+fn announce_startup_auth(
+    auth: AuthMode,
+    writer: Option<&mixtape_web::Writer>,
+    state_path: &Path,
+    first_run: std::time::Duration,
+) {
+    match (auth, writer) {
+        (AuthMode::Passkey, Some(w)) if !w.signer.has_keys() => {
+            let ttl = std::time::Duration::from_mins(15);
+            let token = mixtape_signer::setup::issue(state_path, ttl)
+                .unwrap_or_else(|e| fail(format!("can't mint the first-run setup link: {e}")));
+            let link = format!("{}/setup/{token}", w.origin().trim_end_matches('/'));
+            eprintln!("\nOpen this one-time link to register your first passkey: {link}");
+            eprintln!(
+                "(Works once, for 15 minutes. Run `mxtp hub setup` anytime for a new link.)\n"
+            );
+            tracing::warn!(
+                "no passkey yet: minted a one-time 15-minute setup link (run `mxtp hub setup` for a new one)"
+            );
+        }
+        (AuthMode::Passkey, None) => fail("public_url must be set when auth = \"passkey\""),
+        (AuthMode::Tailscale, None) => {
+            tracing::info!("no public_url in the config, so Mixtape is read-only");
+        }
+        (AuthMode::Tailscale, Some(w)) if w.first_run_open() => tracing::warn!(
+            "no passkey yet: open {}/signin within {} minutes to create one, or run `mxtp hub setup` for a link",
+            w.origin(),
+            first_run.as_secs() / 60
+        ),
+        (AuthMode::Tailscale, Some(w)) if !w.signer.has_keys() => {
+            tracing::warn!("no passkey yet: run `mxtp hub setup` for a link to create one");
+        }
+        (AuthMode::Passkey | AuthMode::Tailscale, Some(_)) => {}
+    }
+}
+
+async fn serve_passkey(
+    home: &Path,
+    state: AppState,
+    tcp: Option<SocketAddr>,
+    socket: Option<String>,
+) {
+    let events = state.clone();
+    let app = mixtape_web::router(state, Access::passkey_only());
+    let tcp_listener = match tcp {
+        Some(addr) => {
+            if !addr.ip().is_loopback() {
+                tracing::warn!(
+                    "hub is listening on non-loopback address {addr}: put a TLS reverse proxy (Caddy, nginx, Cloudflare Tunnel) in front of it, or bind 127.0.0.1 so only the proxy reaches the hub"
+                );
+            }
+            let listener = TcpListener::bind(addr)
+                .await
+                .unwrap_or_else(|e| fail(format!("can't listen on {addr}: {e}")));
+            let bound = listener.local_addr().unwrap_or(addr);
+            tracing::info!("listening on {bound} (passkey-only mode)");
+            Some(listener)
+        }
+        None => None,
+    };
+    let unix_listener = socket
+        .as_deref()
+        .map(|path| bind_passkey_socket(home, path));
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stop_task = tokio::spawn(async move {
+        shutdown_signal(events).await;
+        let _ = stop_tx.send(true);
+    });
+
+    match (tcp_listener, unix_listener) {
+        (Some(tcp_l), Some(unix_l)) => {
+            let mut rx_tcp = stop_rx.clone();
+            let mut rx_unix = stop_rx;
+            let tcp_srv = axum::serve(tcp_l, app.clone()).with_graceful_shutdown(async move {
+                let _ = rx_tcp.wait_for(|v| *v).await;
+            });
+            let unix_srv = axum::serve(unix_l, app).with_graceful_shutdown(async move {
+                let _ = rx_unix.wait_for(|v| *v).await;
+            });
+            tokio::try_join!(tcp_srv, unix_srv).unwrap_or_else(|e| fail(e));
+        }
+        (Some(tcp_l), None) => {
+            let mut rx = stop_rx;
+            axum::serve(tcp_l, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.wait_for(|v| *v).await;
+                })
+                .await
+                .unwrap_or_else(|e| fail(e));
+        }
+        (None, Some(unix_l)) => {
+            let mut rx = stop_rx;
+            axum::serve(unix_l, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.wait_for(|v| *v).await;
+                })
+                .await
+                .unwrap_or_else(|e| fail(e));
+        }
+        (None, None) => fail("passkey mode requires a TCP bind or Unix socket"),
+    }
+    stop_task.abort();
+}
+
 // Four workers serve the hub's pages and streams; blocking work (git, packs, the scanner)
 // runs on tokio's separate blocking pool, which is not capped by this.
 async fn run_async(args: &[String]) {
@@ -362,11 +568,9 @@ async fn run_async(args: &[String]) {
 
     init_logging();
     let config = load_config(&home);
-    if config.allowed_logins.is_empty() {
-        fail("allowed_logins is empty, so nobody could get in");
-    }
+    let listen_plan = validate_config(&config).unwrap_or_else(|e| fail(e));
 
-    let walls = hub_walls(&home, &config);
+    let mut walls = hub_walls(&home, &config);
     let projects = config.projects_dir.as_deref().map_or_else(Vec::new, |dir| {
         let (projects, problems) = discover_projects(&expand(&home, dir));
         for p in problems {
@@ -382,27 +586,25 @@ async fn run_async(args: &[String]) {
         home: home.clone(),
     };
     let hub_name = config.hub_name.clone().unwrap_or_else(hostname);
-    let first_run = std::time::Duration::from_mins(config.first_run_minutes.unwrap_or(30));
+    let first_run = if config.auth == AuthMode::Passkey {
+        if config.first_run_minutes.is_some_and(|m| m > 0) {
+            tracing::warn!(
+                "first_run_minutes is ignored when auth = \"passkey\": passkey mode requires a one-time setup link"
+            );
+        }
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_mins(config.first_run_minutes.unwrap_or(30))
+    };
+    let state_path = state_dir(&home, &config);
     let writer = config.public_url.as_deref().map(|url| {
-        mixtape_web::Writer::open(url, &state_dir(&home, &config), first_run)
+        mixtape_web::Writer::open(url, &state_path, first_run)
             .unwrap_or_else(|e| fail(format!("can't set up passkeys: {e}")))
     });
-    match &writer {
-        None => tracing::info!("no public_url in the config, so Mixtape is read-only"),
-        Some(w) if w.first_run_open() => tracing::warn!(
-            "no passkey yet: open {}/signin within {} minutes to create one, or run `mixtape-hub setup` for a link",
-            w.origin(),
-            first_run.as_secs() / 60
-        ),
-        Some(w) if !w.signer.has_keys() => {
-            tracing::warn!("no passkey yet: run `mixtape-hub setup` for a link to create one");
-        }
-        Some(_) => {}
-    }
-    // The `skills` CLI keeps its global lock under XDG_STATE_HOME when that is set.
+    announce_startup_auth(config.auth, writer.as_ref(), &state_path, first_run);
+
     let xdg_state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     let skills_lock = mixtape_fs::lock::global_lock_path(&home, xdg_state.as_deref());
-    let mut walls = walls;
     walls
         .hidden
         .extend(sources.projects.iter().map(|p| p.root.clone()));
@@ -414,52 +616,85 @@ async fn run_async(args: &[String]) {
         state = state.with_artifacts(store, artifact_config);
     }
     let _artifact_upkeep = state.spawn_artifact_upkeep();
-    // The public listener: its own router, none of the hub's routes, no cookies.
-    if let Some(bind) = config.artifact_bind.as_deref() {
-        let addr: std::net::SocketAddr = bind
-            .parse()
-            .unwrap_or_else(|_| fail(format!("artifact_bind {bind:?} isn't an address")));
-        if !addr.ip().is_loopback() {
-            tracing::warn!(
-                "the public artifact listener is on {addr}, not loopback: anything that reaches it sees public artifacts and share links. Prefer 127.0.0.1 behind a proxy."
-            );
-        }
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .unwrap_or_else(|e| fail(format!("can't listen on {addr}: {e}")));
-        let public = mixtape_web::public_router(state.clone());
-        tracing::info!("public artifact listener on {addr}");
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, public).await {
-                tracing::error!("the public artifact listener stopped: {e}");
-            }
-        });
-    }
+    spawn_public_artifacts(&config, &state).await;
+
     state.load_gateway().await;
     let _auto_update = state.spawn_auto_update_loop(mixtape_web::DEFAULT_AUTO_UPDATE_INTERVAL);
     let _background_sync = state.spawn_background_sync();
-    let serve = Serve::new(config.serve_uid.unwrap_or(Serve::DEFAULT_UID));
-    let events = state.clone();
-    let app = mixtape_web::router(state, Access::new(config.allowed_logins, serve));
 
-    let listener = bind_socket(&home, config.socket.as_deref(), serve.uid());
+    match listen_plan {
+        ListenPlan::TailscaleSocket { serve_uid } => {
+            let events = state.clone();
+            let serve = Serve::new(serve_uid);
+            let app = mixtape_web::router(state, Access::new(config.allowed_logins, serve));
+            let listener = bind_socket(&home, config.socket.as_deref(), serve.uid());
+            axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+                .with_graceful_shutdown(shutdown_signal(events))
+                .await
+                .unwrap_or_else(|e| fail(e));
+        }
+        ListenPlan::Passkey { tcp, socket } => serve_passkey(&home, state, tcp, socket).await,
+    }
+}
 
-    axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
-        .with_graceful_shutdown(async move {
-            // systemd stops services with SIGTERM; Ctrl-C covers running by hand.
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .unwrap_or_else(|e| fail(format!("can't watch for SIGTERM: {e}")));
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
-            }
-            // Machines' wake streams never finish on their own; end them so the shutdown
-            // doesn't wait on them.
-            events.stop_events();
-        })
+/// The public artifact listener: its own router, none of the hub's routes, no cookies.
+async fn spawn_public_artifacts(config: &Config, state: &AppState) {
+    let Some(bind) = config.artifact_bind.as_deref() else {
+        return;
+    };
+    let addr: SocketAddr = bind
+        .parse()
+        .unwrap_or_else(|_| fail(format!("artifact_bind {bind:?} isn't an address")));
+    if !addr.ip().is_loopback() {
+        tracing::warn!(
+            "the public artifact listener is on {addr}, not loopback: anything that reaches it sees public artifacts and share links. Prefer 127.0.0.1 behind a proxy."
+        );
+    }
+    let listener = TcpListener::bind(addr)
         .await
-        .unwrap_or_else(|e| fail(e));
+        .unwrap_or_else(|e| fail(format!("can't listen on {addr}: {e}")));
+    let public = mixtape_web::public_router(state.clone());
+    tracing::info!("public artifact listener on {addr}");
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, public).await {
+            tracing::error!("the public artifact listener stopped: {e}");
+        }
+    });
+}
+
+async fn shutdown_signal(events: AppState) {
+    // systemd stops services with SIGTERM; Ctrl-C covers running by hand.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .unwrap_or_else(|e| fail(format!("can't watch for SIGTERM: {e}")));
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    // Machines' wake streams never finish on their own; end them so the shutdown
+    // doesn't wait on them.
+    events.stop_events();
+}
+
+fn bind_passkey_socket(home: &Path, configured: &str) -> UnixListener {
+    let socket = expand(home, configured);
+    if let Some(dir) = socket.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .unwrap_or_else(|e| fail(format!("can't create {}: {e}", dir.display())));
+    }
+    match std::fs::remove_file(&socket) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => fail(format!("can't replace {}: {e}", socket.display())),
+    }
+    let listener = UnixListener::bind(&socket)
+        .unwrap_or_else(|e| fail(format!("can't listen on {}: {e}", socket.display())));
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| fail(format!("can't restrict {}: {e}", socket.display())));
+    tracing::info!("listening on {} (passkey-only mode)", socket.display());
+    listener
 }
 
 fn bind_socket(home: &Path, configured: Option<&str>, serve_uid: u32) -> UnixListener {
@@ -621,5 +856,163 @@ mod tests {
             home.join(".local/state/mixtape-hub"),
             "relative values are ignored"
         );
+    }
+
+    #[test]
+    fn tailscale_config_stays_backwards_compatible() {
+        let cfg: Config = toml::from_str(
+            r#"
+            allowed_logins = ["owner@github"]
+            knowledge = "~/Knowledge"
+            public_url = "https://hub.example.ts.net:7443"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.auth, AuthMode::Tailscale);
+        assert_eq!(
+            validate_config(&cfg),
+            Ok(ListenPlan::TailscaleSocket {
+                serve_uid: Serve::DEFAULT_UID
+            })
+        );
+
+        let empty_logins: Config = toml::from_str(
+            r#"
+            knowledge = "~/Knowledge"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_config(&empty_logins).is_err());
+
+        let tailscale_with_bind: Config = toml::from_str(
+            r#"
+            allowed_logins = ["owner@github"]
+            knowledge = "~/Knowledge"
+            bind = "127.0.0.1:7443"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_config(&tailscale_with_bind).is_err());
+    }
+
+    #[test]
+    fn passkey_config_defaults_and_listener_options() {
+        // Default bind when neither bind nor socket is set is 127.0.0.1:7443 (never 0.0.0.0).
+        let minimal: Config = toml::from_str(
+            r#"
+            auth = "passkey"
+            knowledge = "~/Knowledge"
+            public_url = "https://hub.example.com"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(minimal.auth, AuthMode::Passkey);
+        assert_eq!(
+            validate_config(&minimal),
+            Ok(ListenPlan::Passkey {
+                tcp: Some("127.0.0.1:7443".parse().unwrap()),
+                socket: None,
+            })
+        );
+
+        let custom_bind: Config = toml::from_str(
+            r#"
+            auth = "passkey"
+            bind = "127.0.0.1:8443"
+            knowledge = "~/Knowledge"
+            public_url = "http://localhost:8443"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_config(&custom_bind),
+            Ok(ListenPlan::Passkey {
+                tcp: Some("127.0.0.1:8443".parse().unwrap()),
+                socket: None,
+            })
+        );
+
+        let socket_only: Config = toml::from_str(
+            r#"
+            auth = "passkey"
+            socket = "/tmp/mixtape-passkey.sock"
+            knowledge = "~/Knowledge"
+            public_url = "https://hub.example.com"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_config(&socket_only),
+            Ok(ListenPlan::Passkey {
+                tcp: None,
+                socket: Some("/tmp/mixtape-passkey.sock".to_owned()),
+            })
+        );
+
+        let both: Config = toml::from_str(
+            r#"
+            auth = "passkey"
+            bind = "127.0.0.1:7443"
+            socket = "/tmp/mixtape-passkey.sock"
+            knowledge = "~/Knowledge"
+            public_url = "https://hub.example.com"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_config(&both),
+            Ok(ListenPlan::Passkey {
+                tcp: Some("127.0.0.1:7443".parse().unwrap()),
+                socket: Some("/tmp/mixtape-passkey.sock".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn passkey_config_rejects_ambiguous_or_missing_settings() {
+        let with_logins: Config = toml::from_str(
+            r#"
+            auth = "passkey"
+            allowed_logins = ["owner@github"]
+            knowledge = "~/Knowledge"
+            public_url = "https://hub.example.com"
+            "#,
+        )
+        .unwrap();
+        let err = validate_config(&with_logins).unwrap_err();
+        assert!(err.contains("allowed_logins"), "{err}");
+
+        let with_serve_uid: Config = toml::from_str(
+            r#"
+            auth = "passkey"
+            serve_uid = 0
+            knowledge = "~/Knowledge"
+            public_url = "https://hub.example.com"
+            "#,
+        )
+        .unwrap();
+        let err = validate_config(&with_serve_uid).unwrap_err();
+        assert!(err.contains("serve_uid"), "{err}");
+
+        let no_url: Config = toml::from_str(
+            r#"
+            auth = "passkey"
+            knowledge = "~/Knowledge"
+            "#,
+        )
+        .unwrap();
+        let err = validate_config(&no_url).unwrap_err();
+        assert!(err.contains("public_url"), "{err}");
+
+        let bad_bind: Config = toml::from_str(
+            r#"
+            auth = "passkey"
+            bind = "not-an-addr"
+            knowledge = "~/Knowledge"
+            public_url = "https://hub.example.com"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_config(&bad_bind).is_err());
     }
 }

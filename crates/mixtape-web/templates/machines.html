@@ -21,7 +21,7 @@
       <div class="pair-qr-frame">{{ qr|safe }}</div>
       <div class="pair-qr-copy">
         <p class="row-name">Or pair an iPhone</p>
-        <p class="editor-note">Scan with your iPhone's Camera or the Mixtape app's QR scanner. Tailscale must be on so the phone can reach this hub.</p>
+        <p class="editor-note">Scan with your iPhone's Camera or the Mixtape app's QR scanner.{% if page.passkey_only %} Your phone must be able to reach this hub.{% else %} Tailscale must be on so the phone can reach this hub.{% endif %}</p>
       </div>
     </div>
     {% endif %}

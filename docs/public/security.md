@@ -4,12 +4,21 @@
 
 Source: https://docs.mixtapeai.dev/security/
 
-Mixtape distributes instructions, skills, hooks, and MCP servers that shape what your agents execute. Its security model is designed around verifiable updates, strict separation of secrets, and zero exposure to the public internet.
+Mixtape distributes instructions, skills, hooks, and MCP servers that shape what your agents execute. Its security model is designed around verifiable updates, strict separation of secrets, and fail-closed access control.
 
-## Two locks on the hub
+## Locks on the hub
 
-1. **Private Tailscale network (`allowed_logins` + `serve_uid`).** The hub never listens on a public network port. It binds a private Unix socket fronted by `tailscale serve` over Tailscale HTTPS. Only Tailscale logins listed in `allowed_logins` can read the hub; other logins and tagged devices receive `403`. The hub trusts the `Tailscale-User-Login` header **only** on connections whose kernel socket peer UID (`SO_PEERCRED`) matches `serve_uid` (`0` / root by default).
-2. **WebAuthn passkeys.** Every browser write requires an authenticated passkey session (24 hours) and a masked per-response CSRF token. Security-sensitive actions — adding or removing a passkey, creating a CLI token, setting or removing MCP secrets, revoking a machine's gateway token, exporting keystore keys, switching cookie sync to Blocklist or revoking all cookies — require a passkey re-verification, which then covers subsequent sensitive actions in that session for **24 hours**. The desktop app can't use passkeys itself: it signs in and confirms sensitive actions by showing a 6-digit code that you approve with a fresh passkey tap in your browser, and only the app session that asked receives the session or 24-hour verification.
+The hub supports two authentication modes configured via `auth` in `hub.toml`:
+
+1. **Tailscale mode (`auth = "tailscale"`, default — two locks):**
+   - **Private Tailscale network (`allowed_logins` + `serve_uid`).** The hub never listens on a network port. It binds a private Unix socket fronted by `tailscale serve` over Tailscale HTTPS. Only Tailscale logins listed in `allowed_logins` can read the hub; other logins and tagged devices receive `403`. The hub trusts the `Tailscale-User-Login` header **only** on connections whose kernel socket peer UID (`SO_PEERCRED`) matches `serve_uid` (`0` / root by default).
+   - **WebAuthn passkeys** guard every browser write and sensitive action.
+2. **Standalone passkey mode (`auth = "passkey"` — fail-closed, no Tailscale):**
+   - **Passkey sessions for all reads and writes.** Unauthenticated browser requests to hub pages redirect to `/signin` and never see catalog content, hub metadata, or navigation flags. `Tailscale-User-Login` and `X-Forwarded-User` headers are completely ignored, and setting `allowed_logins` or `serve_uid` is rejected at startup.
+   - **No anonymous first-run window.** An exposed hub cannot be hijacked before setup: first-run browser registration without a setup token is disabled (`403`). On first start with zero passkeys, `mxtp hub` mints a single-use, 15-minute `/setup/<token>` link (and `mxtp hub setup` mints fresh ones anytime).
+   - **Loopback by default.** Listens on `127.0.0.1:7443` (or an explicit `bind` / `socket`) behind your HTTPS reverse proxy or tunnel. Non-browser APIs (`/api/*`, `/gateway/*`) enforce their own constant-time hashed bearer tokens or rate-limited pairing codes and return `401` when unauthenticated.
+
+In both modes, every browser write requires an authenticated passkey session (24 hours, `__Host-mixtape` `Secure; HttpOnly; SameSite=Strict` cookie) and a masked per-response CSRF token. Security-sensitive actions — adding or removing a passkey, creating a CLI token, setting or removing MCP secrets, revoking a machine's gateway token, exporting keystore keys, switching cookie sync to Blocklist or revoking all cookies — require a passkey re-verification, which then covers subsequent sensitive actions in that session for **24 hours**. The desktop app can't use passkeys itself: it signs in and confirms sensitive actions by showing a 6-digit code that you approve with a fresh passkey tap in your browser, and only the app session that asked receives the session or 24-hour verification.
 
 ## Passkeys, background sync, and verified updates
 

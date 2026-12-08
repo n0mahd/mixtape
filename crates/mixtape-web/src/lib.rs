@@ -1,9 +1,11 @@
 //! The hub's web UI.
 //!
 //! Every request reads a fresh snapshot of the store, so the pages always match git.
-//! Access: the hub sits behind `tailscale serve`, which sets `Tailscale-User-Login`;
-//! only logins in [`Access`] get in, and only on connections tailscaled made
-//! ([`mixtape_tailscale::Serve`]). Changes also need a passkey session ([`edit`]).
+//! Access is either Tailscale-gated (behind `tailscale serve`, checking
+//! `Tailscale-User-Login` on connections from [`mixtape_tailscale::Serve`]) or standalone
+//! passkey-only ([`Access::PasskeyOnly`], fail-closed for all browser pages; API/gateway
+//! routes enforce their own bearer token or pairing-code auth). Changes also need a
+//! passkey session ([`edit`]).
 
 mod admin_api;
 mod app_signin;
@@ -47,6 +49,8 @@ pub mod release;
 mod snapshot;
 // What an update changes, read from its pinned commits; shared with Local Mixtape.
 use mixtape_fs::review;
+#[cfg(test)]
+mod passkey_only_tests;
 mod skill_files;
 mod skill_ops;
 mod skills_place;
@@ -84,31 +88,68 @@ pub use crate::updates::batch::{
 };
 use crate::views::{Page, Snapshot};
 
-/// Who may use the hub: Tailscale logins such as `user@github`, as `tailscale serve`
-/// reports them.
+/// How the hub authenticates incoming requests.
 #[derive(Clone, Debug)]
-pub struct Access {
-    allowed: Vec<String>,
-    serve: Serve,
+pub enum Access {
+    /// Behind `tailscale serve` on a Unix socket: `Tailscale-User-Login` must match
+    /// `allowed`, believed only on connections from `serve`'s user id (`SO_PEERCRED`).
+    /// Reads are open to listed logins; writes also require a passkey session.
+    Tailscale { allowed: Vec<String>, serve: Serve },
+    /// Standalone passkey-only mode (no Tailscale): fail-closed for every hub page.
+    /// Browser requests require a valid passkey session (else redirect to `/signin`);
+    /// API and gateway routes enforce their own bearer token or one-time pairing code;
+    /// `Tailscale-User-Login` and `X-Forwarded-User` headers are ignored.
+    PasskeyOnly,
 }
 
 impl Access {
+    /// Tailscale-gated access: only `allowed` logins on connections from `serve`.
     #[must_use]
     pub fn new(allowed: Vec<String>, serve: Serve) -> Self {
-        Self { allowed, serve }
+        Self::Tailscale { allowed, serve }
     }
 
-    /// Whether the request's login, which tailscaled must have set, is an allowed one.
-    fn allows(&self, req: &Request) -> Result<bool, Refused> {
+    /// Standalone passkey-only access with zero Tailscale dependency.
+    #[must_use]
+    pub const fn passkey_only() -> Self {
+        Self::PasskeyOnly
+    }
+
+    /// Whether the hub is running in standalone passkey-only mode.
+    #[must_use]
+    pub const fn is_passkey_only(&self) -> bool {
+        matches!(self, Self::PasskeyOnly)
+    }
+
+    /// Whether the request's Tailscale login, which tailscaled must have set, is an
+    /// allowed one.
+    fn allows_tailscale(&self, req: &Request) -> Result<bool, Refused> {
+        let Self::Tailscale { allowed, serve } = self else {
+            return Ok(false);
+        };
         // Where axum's `ConnectInfo` extractor looks: the socket's, else a test's stand-in.
         let ext = req.extensions();
         let peer = ext.get::<ConnectInfo<Peer>>().map(|c| c.0).or_else(|| {
             ext.get::<axum::extract::connect_info::MockConnectInfo<Peer>>()
                 .map(|m| m.0)
         });
-        let login = self.serve.login(peer.as_ref(), req.headers())?;
-        Ok(self.allowed.iter().any(|a| a == login))
+        let login = serve.login(peer.as_ref(), req.headers())?;
+        Ok(allowed.iter().any(|a| a == login))
     }
+
+    fn serve_uid(&self) -> Option<u32> {
+        match self {
+            Self::Tailscale { serve, .. } => Some(serve.uid()),
+            Self::PasskeyOnly => None,
+        }
+    }
+}
+
+/// Shared state for the [`require_login`] gate middleware.
+#[derive(Clone, Debug)]
+struct Gate {
+    access: Access,
+    state: AppState,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +174,8 @@ pub struct AppState {
     artifacts: Option<Arc<dyn mixtape_core::artifacts::port::ArtifactStore>>,
     /// How artifacts are served, and what serving keeps between requests.
     artifact_rt: Arc<artifacts::Runtime>,
+    /// True when serving in standalone [`Access::PasskeyOnly`] mode (set by [`router`]).
+    passkey_only: bool,
 }
 
 impl AppState {
@@ -174,6 +217,7 @@ impl AppState {
             tree_packs: Arc::new(tokio::sync::Semaphore::new(trees::MAX_CONCURRENT_PACKS)),
             artifacts: None,
             artifact_rt: Arc::new(artifacts::Runtime::new(ArtifactConfig::default())),
+            passkey_only: false,
         }
     }
 
@@ -498,6 +542,7 @@ impl AppState {
         );
         page.with_subagents(subagent_pages::enabled(self));
         page.with_cookies(cookies::pages::enabled(self));
+        page.passkey_only = self.passkey_only;
         artifacts::pages::decorate_nav(&mut page, self, section);
         edit::decorate(&mut page, self, headers);
         page
@@ -528,6 +573,7 @@ impl AppState {
         );
         page.with_subagents(subagent_pages::enabled(self));
         page.with_cookies(cookies::pages::enabled(self));
+        page.passkey_only = self.passkey_only;
         artifacts::pages::decorate_nav(&mut page, self, section);
         edit::decorate(&mut page, self, headers);
         page
@@ -775,8 +821,12 @@ fn distribute_routes() -> Router<AppState> {
 }
 
 /// Builds the hub's router.
-pub fn router(state: AppState, access: Access) -> Router {
-    let access = Arc::new(access);
+pub fn router(mut state: AppState, access: Access) -> Router {
+    state.passkey_only = access.is_passkey_only();
+    let gate = Arc::new(Gate {
+        access,
+        state: state.clone(),
+    });
     assets::warm();
     Router::new()
         .route("/", get(overview))
@@ -868,7 +918,7 @@ pub fn router(state: AppState, access: Access) -> Router {
         // that may not get a compressed answer (`compress`).
         .layer(compress::layer())
         .layer(middleware::from_fn(compress::gate))
-        .layer(middleware::from_fn_with_state(access, require_login))
+        .layer(middleware::from_fn_with_state(gate, require_login))
         .layer(middleware::from_fn(security_headers))
 }
 
@@ -883,26 +933,95 @@ pub(crate) fn test_router(state: AppState, logins: &[&str]) -> Router {
     )
 }
 
-async fn require_login(State(access): State<Arc<Access>>, req: Request, next: Next) -> Response {
-    match access.allows(&req) {
-        Ok(true) => next.run(req).await,
-        Err(Refused::NotTailscaled { uid }) => {
-            let uid = uid.map_or_else(|| "unknown".to_owned(), |u| u.to_string());
-            tracing::warn!(
-                "refused a request from user id {uid}: only tailscaled (user id {}) can say who a request is from",
-                access.serve.uid()
-            );
-            (
+/// Routes reachable without a browser passkey session in [`Access::PasskeyOnly`] mode.
+///
+/// Every non-public route permitted here enforces its own authentication inside its handler
+/// (constant-time hashed bearer token, rate-limited one-time pairing code, HMAC-signed
+/// preview grant, or WebAuthn origin/setup-token check) and leaks zero catalog data when
+/// unauthenticated.
+fn passkey_only_exempt(method: &axum::http::Method, path: &str) -> bool {
+    if path.contains("..") {
+        return false;
+    }
+    let read_only = matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD);
+    // Static assets (no catalog data, no secrets).
+    if read_only
+        && (path.starts_with("/static/")
+            || matches!(path, "/sw.js" | "/favicon.ico" | "/manifest.webmanifest"))
+    {
+        return true;
+    }
+    // Sign-in, one-time setup links, and WebAuthn/app auth ceremonies.
+    if path == "/signin" || path.starts_with("/setup/") || path.starts_with("/auth/") {
+        return true;
+    }
+    // Client, CLI, cookie, artifact, and pairing APIs (all enforce bearer token or
+    // rate-limited one-time pairing code).
+    if path.starts_with("/api/") {
+        return true;
+    }
+    // MCP Gateway Streamable HTTP endpoints (all enforce gateway bearer tokens).
+    if path.starts_with("/gateway/") {
+        return true;
+    }
+    // Machine install script and client binaries (`curl -fsSL <hub>/install | sh -s -- <code>`).
+    if read_only && (path == "/install" || path.starts_with("/install/")) {
+        return true;
+    }
+    // Sandboxed artifact preview subresources carrying an HMAC-signed preview grant
+    // (opaque-origin iframes cannot send session cookies; `preview` verifies the grant).
+    if read_only && path.starts_with("/a/~") {
+        return true;
+    }
+    false
+}
+
+async fn require_login(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+    match &gate.access {
+        Access::Tailscale { .. } => match gate.access.allows_tailscale(&req) {
+            Ok(true) => next.run(req).await,
+            Err(Refused::NotTailscaled { uid }) => {
+                let uid = uid.map_or_else(|| "unknown".to_owned(), |u| u.to_string());
+                let expected = gate.access.serve_uid().unwrap_or(Serve::DEFAULT_UID);
+                tracing::warn!(
+                    "refused a request from user id {uid}: only tailscaled (user id {expected}) can say who a request is from"
+                );
+                (
+                    StatusCode::FORBIDDEN,
+                    "Mixtape answers only requests that come through tailscale serve.\n",
+                )
+                    .into_response()
+            }
+            Ok(false) | Err(Refused::NoLogin | Refused::SeveralLogins | Refused::Funnel) => (
                 StatusCode::FORBIDDEN,
-                "Mixtape answers only requests that come through tailscale serve.\n",
+                "Mixtape is open only to its owner's Tailscale login.\n",
             )
-                .into_response()
+                .into_response(),
+        },
+        Access::PasskeyOnly => {
+            if passkey_only_exempt(req.method(), req.uri().path()) {
+                return next.run(req).await;
+            }
+            let signed_in = gate
+                .state
+                .writer
+                .as_ref()
+                .is_some_and(|w| w.auth.session(req.headers()).is_some());
+            if signed_in {
+                return next.run(req).await;
+            }
+            if matches!(
+                *req.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD
+            ) {
+                let target = req
+                    .uri()
+                    .path_and_query()
+                    .map_or("/", axum::http::uri::PathAndQuery::as_str);
+                return axum::response::Redirect::to(&auth::signin_href(target)).into_response();
+            }
+            (StatusCode::UNAUTHORIZED, "Sign in with a passkey first.\n").into_response()
         }
-        Ok(false) | Err(Refused::NoLogin | Refused::SeveralLogins | Refused::Funnel) => (
-            StatusCode::FORBIDDEN,
-            "Mixtape is open only to its owner's Tailscale login.\n",
-        )
-            .into_response(),
     }
 }
 

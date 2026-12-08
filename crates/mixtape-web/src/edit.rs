@@ -108,10 +108,24 @@ impl Writer {
         first_run: std::time::Duration,
     ) -> Result<Self, String> {
         let url = mixtape_signer::Url::parse(public_url).map_err(|e| e.to_string())?;
-        // Browsers allow passkeys only on https, or on plain http for localhost (tests).
+        // Browsers and WebAuthn allow passkeys on https, or on plain http for localhost
+        // (IP addresses like 127.0.0.1 are not valid WebAuthn RP IDs).
+        if url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        }) {
+            return Err(
+                "public_url must use a domain name, not an IP address (WebAuthn passkeys require a domain; use http://localhost:<port> for local testing)"
+                    .to_owned(),
+            );
+        }
         let local = url.scheme() == "http" && url.host_str() == Some("localhost");
         if url.scheme() != "https" && !local {
-            return Err("public_url must be https (passkeys need it)".to_owned());
+            return Err(
+                "public_url must be https (or http://localhost:<port> for local testing)"
+                    .to_owned(),
+            );
         }
         let signer = Signer::open(&url, state_dir).map_err(|e| e.to_string())?;
         let settings_path = state_dir.join("settings.json");
@@ -274,6 +288,15 @@ pub(crate) fn forbidden(msg: &'static str) -> Response {
     (StatusCode::FORBIDDEN, msg).into_response()
 }
 
+pub(crate) fn too_many_requests() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "60")],
+        "Too many requests. Wait a minute and try again.\n",
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------- sign-in pages
 
 #[derive(Template)]
@@ -292,9 +315,11 @@ struct SignInPage {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SignInMode {
-    /// No passkey yet, and the first-run window is open.
+    /// No passkey yet, and the first-run window is open (Tailscale mode only).
     FirstRun,
-    /// No passkey yet, and the window has closed.
+    /// No passkey yet in standalone passkey-only mode: requires a one-time setup link.
+    SetupRequired,
+    /// No passkey yet, and the window has closed (Tailscale mode).
     Closed,
     /// A setup link from `mixtape-hub setup`.
     SetupLink,
@@ -320,6 +345,8 @@ pub(crate) async fn signin_page(
     }
     let mode = if w.signer.has_keys() {
         SignInMode::SignIn
+    } else if s.passkey_only {
+        SignInMode::SetupRequired
     } else if w.first_run_open() {
         SignInMode::FirstRun
     } else {
@@ -342,14 +369,30 @@ async fn render_signin(
     token: String,
 ) -> Result<Response, AppError> {
     let w = writer(s)?;
-    let frame = s.frame().await?;
-    let page = s.page_frame(headers, "/signin", title, &frame);
+    let page = if s.passkey_only && w.auth.session(headers).is_none() {
+        // Fail-closed: never read the store or expose hub name, nav flags, projects,
+        // machines, or problem counts before the owner authenticates.
+        Page {
+            title: title.to_owned(),
+            section: "/signin",
+            can_sign_in: true,
+            passkey_only: true,
+            ..Page::default()
+        }
+    } else {
+        let frame = s.frame().await?;
+        s.page_frame(headers, "/signin", title, &frame)
+    };
     Ok(Html(
         SignInPage {
             page,
             mode,
             next,
-            login: login(headers),
+            login: if s.passkey_only {
+                String::new()
+            } else {
+                login(headers)
+            },
             time_left: hours_minutes(w.first_run_minutes_left()),
             token,
         }
@@ -365,6 +408,13 @@ pub(crate) async fn setup_link(
     Path(token): Path<String>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if !w
+        .auth
+        .limits
+        .allow("setup_link", auth::LIMIT_SETUP_LINK, auth::RATE_WINDOW)
+    {
+        return Ok(too_many_requests());
+    }
     if !mixtape_signer::setup::is_valid(&w.state_dir, &token) {
         return Ok((
             StatusCode::NOT_FOUND,
@@ -407,6 +457,14 @@ pub(crate) async fn enrol_start(
     Json(req): Json<EnrolStart>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if w.auth.session(&headers).is_none()
+        && !w
+            .auth
+            .limits
+            .allow("enrol_start", auth::LIMIT_ENROL_START, auth::RATE_WINDOW)
+    {
+        return Ok(too_many_requests());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
@@ -436,9 +494,13 @@ pub(crate) async fn enrol_start(
             ));
         }
         ("signed in".to_owned(), Authority::Session(session))
-    } else if w.first_run_open() {
+    } else if !s.passkey_only && w.first_run_open() {
         // First run: Tailscale already told us who this is (the login check ran first).
         (login(&headers), Authority::FirstRun)
+    } else if s.passkey_only {
+        return Ok(forbidden(
+            "A one-time setup link is required to register your first passkey. On the hub, run mxtp hub setup for a link.\n",
+        ));
     } else {
         return Ok(forbidden(
             "The first-run window has closed. On the hub, run mxtp hub setup for a link.\n",
@@ -631,6 +693,14 @@ pub(crate) async fn enrol_finish(
     Json(req): Json<EnrolFinish>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if w.auth.session(&headers).is_none()
+        && !w
+            .auth
+            .limits
+            .allow("enrol_finish", auth::LIMIT_ENROL_FINISH, auth::RATE_WINDOW)
+    {
+        return Ok(too_many_requests());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
@@ -645,8 +715,8 @@ pub(crate) async fn enrol_finish(
     };
     // Finish only under the authority the enrolment started with, checked again now.
     let still_allowed = match &authority {
-        // First run is claimed once: no passkey may exist yet.
-        Authority::FirstRun => w.first_run_open(),
+        // First run is claimed once: no passkey may exist yet (Tailscale mode only).
+        Authority::FirstRun => !s.passkey_only && w.first_run_open(),
         // A link is used once.
         Authority::SetupLink(t) => mixtape_signer::setup::redeem(&w.state_dir, t)
             .map_err(|e| AppError::Bad(e.to_string()))?,
@@ -694,6 +764,13 @@ pub(crate) async fn signin_start(
     Json(q): Json<NextQuery>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if !w
+        .auth
+        .limits
+        .allow("signin_start", auth::LIMIT_SIGNIN_START, auth::RATE_WINDOW)
+    {
+        return Ok(too_many_requests());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
@@ -705,7 +782,7 @@ pub(crate) async fn signin_start(
         let bind = auth::token();
         let (pending, digest, _) = w
             .delegation
-            .start_ceremony(w.origin(), bind.clone(), crate::clients::now(), None)
+            .start_signin_ceremony(w.origin(), bind.clone(), crate::clients::now(), None)
             .map_err(AppError::Bad)?;
         let options = serde_json::json!({
             "publicKey": {
@@ -749,6 +826,13 @@ pub(crate) async fn signin_finish(
     Json(req): Json<SignInFinish>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if !w.auth.limits.allow(
+        "signin_finish",
+        auth::LIMIT_SIGNIN_FINISH,
+        auth::RATE_WINDOW,
+    ) {
+        return Ok(too_many_requests());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
@@ -845,11 +929,13 @@ pub struct CsrfForm {
 crate::change::csrf_field!(CsrfForm);
 
 pub(crate) async fn signout(
+    State(s): State<AppState>,
     headers: HeaderMap,
     Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
     w.auth.sign_out(&headers);
-    let mut res = Redirect::to("/").into_response();
+    let to = if s.passkey_only { "/signin" } else { "/" };
+    let mut res = Redirect::to(to).into_response();
     res.headers_mut()
         .insert(header::SET_COOKIE, auth::clear_cookie());
     Ok(res)

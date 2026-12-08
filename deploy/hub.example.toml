@@ -1,14 +1,20 @@
 # Copy to ~/.config/mixtape/hub.toml on the hub machine. deploy/install.sh writes one for you.
+# Default mode (`auth = "tailscale"`): Unix socket behind `tailscale serve`.
 allowed_logins = ["you@github"]   # Tailscale logins allowed in (`tailscale whois $(tailscale ip -4)`)
 knowledge = "~/Knowledge"         # your knowledge repo: AGENTS.md, skills/, memory/, hooks/, agents/
 public_url = "https://hub.example.ts.net:7443"   # passkeys are tied to this address; leave out for read-only
+
+# Standalone passkey-only mode (no Tailscale — remove `allowed_logins` above):
+# auth = "passkey"
+# bind = "127.0.0.1:7443"         # default TCP listen address in passkey mode; put HTTPS proxy/tunnel in front
+# public_url = "https://hub.example.com"  # or "http://localhost:7443" for local testing
 
 # Optional:
 # public_skills = "~/Skills"                  # a second, shareable repo of skills
 # projects_dir = "~/Projects"                 # git repos here with agent files count as projects
 # machines = ["laptop", "build-box"]          # other machines, listed until they pair
-# socket = "/run/user/1000/mixtape/hub.sock"    # default: $XDG_RUNTIME_DIR/mixtape/hub.sock
+# socket = "/run/user/1000/mixtape/hub.sock"    # default in tailscale mode: $XDG_RUNTIME_DIR/mixtape/hub.sock
 # hub_name = "my-hub"                         # default: the hostname
 # state_dir = "~/.local/state/mixtape-hub"      # passkeys, updates, mixtaped builds (dist/)
-# first_run_minutes = 30   # how long after start the first passkey can be made in the browser
-# serve_uid = 0            # tailscaled's user id: 0 (root) or your own; the login it sends counts only on its connections
+# first_run_minutes = 30   # tailscale mode only: how long after start the first passkey can be made in the browser
+# serve_uid = 0            # tailscale mode only: tailscaled's user id (0 = root, or your own)
