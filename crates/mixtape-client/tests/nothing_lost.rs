@@ -81,7 +81,7 @@ fn edits_made_through_mixtape_links_are_kept_before_the_copy_is_updated() {
     for said in [&pass.lines, &pass.summary] {
         assert!(
             said.iter().any(|l| l.starts_with(
-                "Kept 3 files edited on this machine in Mixtape's copies before updating them: "
+                "Kept 3 files edited in Mixtape's read-only copies before updating them: "
             ) && l.contains("skills/gamma/notes.txt")),
             "{said:?}"
         );

@@ -305,7 +305,7 @@ fn in_child_a_new_tree_whose_saves_couldnt_be_kept() {
     let next = w.run(&signed(&w.manifest(2, &[&key]), &key), false);
     let report = next.report.problems.join("\n");
     assert!(
-        !report.contains("What it held was kept"),
+        !report.contains("Its contents were kept"),
         "{report}\n{}",
         said(&failed)
     );

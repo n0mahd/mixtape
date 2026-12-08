@@ -79,8 +79,7 @@ fn outside_row(o: &OutsideAgent) -> OutsideRow {
         Standing::New => ("new", String::new()),
         Standing::Same => (
             "same",
-            "The same as Mixtape's; mixtaped puts Mixtape's link in its place with the next update."
-                .to_owned(),
+            "Same as Mixtape's; the next update links Mixtape's copy in its place.".to_owned(),
         ),
         Standing::Differs => (
             "differs",
@@ -343,7 +342,7 @@ pub(crate) async fn create(
     let name = match Slug::new(&raw) {
         Ok(n) if n.as_str() != "new" => n,
         Ok(_) => {
-            return fail("new is the address of this page; pick another name.".to_owned()).await;
+            return fail("\"new\" is reserved; pick another name.".to_owned()).await;
         }
         Err(_) => {
             return fail(
@@ -381,7 +380,7 @@ struct EditPage {
     preview: bool,
 }
 
-const EDIT_NOTE: &str = "Keep the frontmatter's name the file's name and a one-line description: Claude Code reads them to decide when to use the subagent. Other keys (tools, model, color) are kept as written.";
+const EDIT_NOTE: &str = "The frontmatter needs the file's name and a one-line description: Claude Code reads them to decide when to use the subagent. Other keys (tools, model, color) are kept as written.";
 
 async fn edit_page(
     s: &AppState,

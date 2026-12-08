@@ -87,13 +87,13 @@ pub fn check_manifest(
     }
     if manifest.client_builds != state.last_client_builds {
         return Err(
-            "this delegated update changes mixtaped client builds (requires a passkey tap); tap your passkey on the hub to send this update"
+            "this delegated update changes mxtp client builds; tap your passkey on the hub to send this update"
                 .to_owned(),
         );
     }
     if state.last_sources.is_empty() {
         return Err(
-            "this machine needs an owner-signed update after upgrading before accepting delegated updates; tap your passkey on the hub to send an update"
+            "after an upgrade, this machine needs one owner-signed update before it accepts delegated ones; tap your passkey on the hub to send it"
                 .to_owned(),
         );
     }
@@ -134,7 +134,7 @@ fn check_full(manifest: &Manifest, state: &State) -> Result<(), String> {
         || (state.last_applied.is_none() && manifest.client_builds.is_empty());
     if !builds_unchanged {
         return Err(
-            "this delegated update changes mixtaped client builds (requires a passkey tap); tap your passkey on the hub to send this update"
+            "this delegated update changes mxtp client builds; tap your passkey on the hub to send this update"
                 .to_owned(),
         );
     }

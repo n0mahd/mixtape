@@ -530,7 +530,7 @@ async fn nothing_outside(s: &AppState, w: &Writer, name: Option<&str>, noun: &st
     match name {
         Some(n) => error(
             StatusCode::NOT_FOUND,
-            &format!("No {noun} called {n} outside Mixtape can come in plainly; see the hub."),
+            &format!("No {noun} named {n} can be brought in directly; see the hub."),
         ),
         None => saved(s, w, &Outcome::Unchanged, Vec::new()).await,
     }

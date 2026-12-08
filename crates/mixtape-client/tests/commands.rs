@@ -130,7 +130,7 @@ fn an_agent_switched_off_loses_its_link_and_its_rendered_copy() {
     assert!(exists(&h.join(".claude/commands/review.md")));
     assert!(
         pass.problems.iter().any(|p| p.starts_with(
-            "command review is off for Grok Build, but Mixtape can't keep it from them"
+            "command review is off for Grok Build, but Mixtape can't hide it from them"
         )),
         "{:?}",
         pass.problems

@@ -9,7 +9,7 @@
     {% if !v.outside.is_empty() || !v.differs.is_empty() %}
     <section class="section">
       <div class="section-head"><span class="num" aria-hidden="true">I</span><h2>Outside Mixtape</h2><span class="count">{{ v.outside.len() + v.differs.len() }}</span>
-        <details class="info"><summary aria-label="What Import does">i</summary><p id="bring-why">Imported, a skill is copied into Global. Each machine then puts Mixtape's copy in place of the old folder (the files are identical) and the old folder is removed.</p></details>
+        <details class="info"><summary aria-label="What Import does">i</summary><p id="bring-why">Import copies the skill into Global. Each machine then swaps its old folder for Mixtape's identical copy.</p></details>
       </div>
       <ul class="rows">
         {% for o in v.outside %}

@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 /// # Errors
 /// Says why the address isn't opened.
 pub fn checked(url: &str) -> Result<&str, String> {
-    let refused = || "Only https or this machine's own addresses open from here.".to_owned();
+    let refused = || "Only https or local addresses can be opened.".to_owned();
     let (loopback, after) = if let Some(after) = url.strip_prefix("https://") {
         (false, after)
     } else if let Some(after) = url.strip_prefix("http://") {
@@ -23,7 +23,7 @@ pub fn checked(url: &str) -> Result<&str, String> {
     let authority = after.split(['/', '?', '#']).next().unwrap_or("");
     let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
     if host.is_empty() || authority.contains('@') || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("That address has no plain host.".to_owned());
+        return Err("That address has no valid host.".to_owned());
     }
     if loopback && host != "127.0.0.1" {
         return Err(refused());
@@ -32,7 +32,7 @@ pub fn checked(url: &str) -> Result<&str, String> {
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '\\'))
     {
-        return Err("That address has characters an address can't hold.".to_owned());
+        return Err("That address has invalid characters.".to_owned());
     }
     Ok(url)
 }

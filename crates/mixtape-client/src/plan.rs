@@ -223,7 +223,7 @@ impl Action {
                 format!("remove {} (Mixtape's entries were all it held)", d(path))
             }
             Self::AdoptDir { path, target, .. } => format!(
-                "replace folder {}, whose files are all in what Mixtape holds, with a link to {}",
+                "replace folder {} with a link to {} (Mixtape has all its files)",
                 d(path),
                 d(target)
             ),
@@ -1143,7 +1143,7 @@ fn instruction(
         }
         InstructionAction::Conflict(c) => plan.conflicts.push(match c {
             InstructionConflict::UserFile => format!(
-                "{shown} has text that isn't in the global instructions, so Mixtape kept it and didn't link them there (Use Global instead on the hub's Instructions page adds it to them first)"
+                "{shown} has text that isn't in the global instructions, so Mixtape kept it unlinked; Use Global instead on the hub's Instructions page adds that text first"
             ),
             InstructionConflict::ForeignLink { target } => format!(
                 "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",

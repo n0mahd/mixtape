@@ -216,7 +216,7 @@ fn friendly_cookie_output(out: RunOutput) -> RunOutput {
             || out.text.contains("isn't a mixtaped command"))
     {
         return RunOutput::failed(
-            "This machine's mixtaped is too old for local cookie sync. Send a passkey-signed update from your hub's Settings → Updates to upgrade mixtaped, then try again.",
+            "This machine's mxtp is too old for local cookie sync. Send a signed update from the hub's Settings → Updates, then try again.",
         );
     }
     out

@@ -110,7 +110,7 @@
         return true;
       });
     }
-    if (!zip && !list.length) return say("Nothing to publish in that.", true);
+    if (!zip && !list.length) return say("Nothing to publish.", true);
     picked = { files: list, zip: zip, config: config };
     var total = list.reduce(function (n, e) { return n + e.file.size; }, zip ? zip.size : 0);
     var big = list.filter(function (e) { return e.file.size > MAX_FILE; });
@@ -203,7 +203,7 @@
     return fetch(url, { method: method, headers: headers, body: body, credentials: "same-origin" })
       .then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (j) {
-          if (!r.ok) throw new Error(j.error || ("The hub answered " + r.status + "."));
+          if (!r.ok) throw new Error(j.error || ("Hub error " + r.status + "."));
           return j;
         });
       });

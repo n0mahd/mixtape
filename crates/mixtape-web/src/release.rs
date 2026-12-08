@@ -445,7 +445,7 @@ impl Store {
         self.numbers().into_iter().rev().find_map(|n| {
             let Some(r) = self.get(n) else {
                 tracing::error!(
-                    "update {n} in the hub's releases folder can't be read; passing over it"
+                    "update {n} in the hub's releases folder can't be read; skipping it"
                 );
                 return None;
             };

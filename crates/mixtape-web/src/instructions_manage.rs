@@ -117,7 +117,7 @@ fn read_text(path: &Path) -> Result<Option<String>, String> {
         Ok(m) => m,
     };
     if meta.file_type().is_symlink() {
-        return Err("it is a link; Mixtape changes files only where they really are".to_owned());
+        return Err("it is a link; Mixtape only changes real files".to_owned());
     }
     if !meta.is_file() {
         return Err("it isn't a regular file".to_owned());
@@ -796,7 +796,7 @@ fn plan_to_global(
             )],
             preview: own,
             undo: if local {
-                "Global's change is one commit and git can undo it. CLAUDE.local.md isn't in git, so git can't bring it back once it's deleted; its text stays in Global.".to_owned()
+                "Global's change is one commit git can undo. CLAUDE.local.md isn't in git, so deleting it can't be undone; its text stays in Global.".to_owned()
             } else {
                 format!("Two commits, Global first, then {project}; git can undo both.")
             },
@@ -1054,7 +1054,7 @@ pub(crate) async fn run(
     };
     if !creating && p.confirm.base != form.base {
         return ChangeError::Refused(
-            "The files changed since you opened this. Go back and look again; nothing changed."
+            "The files changed since you opened this. Go back and look again; nothing was saved."
                 .to_owned(),
         )
         .into_response(&headers);

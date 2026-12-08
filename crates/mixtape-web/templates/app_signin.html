@@ -15,7 +15,7 @@
   </form>
   {% when None %}
   <p class="signin-lede">This sign-in request expired or was already used.</p>
-  <p>Press Sign in in the desktop app again for a new one.</p>
+  <p>Sign in from the desktop app again.</p>
   {% endmatch %}{% endif %}
 </div>
 <script src="{{ crate::assets::url("passkey.js")|safe }}" defer></script>

@@ -445,7 +445,7 @@ pub(crate) fn rp_id(w: &Writer) -> String {
 pub(crate) const MCP_KEY: &str = "mcp.toml holds what looks like a key or token, so Mixtape won't push or send it. Set it as a key on the MCP page instead, name it in mcp.toml as {secret:<name>}, commit, then send again.";
 
 /// An earlier commit not yet pushed holds a key in `mcp.toml`, though the latest doesn't.
-const MCP_KEY_EARLIER: &str = "An earlier commit that isn't pushed yet has what looks like a key or token in mcp.toml, and a push carries every commit, so Mixtape won't push or send it. Rewrite that commit so it never held the key (for example, squash it into the one that took it out), then send again.";
+const MCP_KEY_EARLIER: &str = "An unpushed commit has what looks like a key or token in mcp.toml, so Mixtape won't push or send. Rewrite that commit so it never held the key (for example, squash it into the one that took it out), then send again.";
 
 /// Why the history couldn't be checked for keys.
 fn keys_unreadable(e: &str) -> String {
@@ -2401,7 +2401,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(hub.home.join("state/dist")).unwrap();
         let (status, page) = call(&hub.app, hub.get("/machines")).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("No mxtp builds to hand out yet"), "{page}");
+        assert!(page.contains("No mxtp builds yet"), "{page}");
         assert!(page.contains("Give the hub mxtp builds to hand out"));
         for absent in [
             "action=\"/machines/pair\"",
@@ -2417,14 +2417,14 @@ pub(crate) mod tests {
         let (status, page) = call(&hub.app, post_form(&hub, "/machines/pair", body)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!page.contains("/install | sh"), "no code issued");
-        assert!(page.contains("No mxtp builds to hand out yet"));
+        assert!(page.contains("No mxtp builds yet"));
 
         let req = admin_req(Request::post("/api/admin/pair-code"), &cli_token)
             .body(Body::empty())
             .unwrap();
         let (status, body) = call(&hub.app, req).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(body.contains("no mixtaped builds"), "{body}");
+        assert!(body.contains("No mxtp builds on this hub yet"), "{body}");
 
         let (status, script) = call(&hub.app, hub.get("/install")).await;
         assert_eq!(
@@ -2432,7 +2432,10 @@ pub(crate) mod tests {
             StatusCode::OK,
             "a script that says why, for curl -f"
         );
-        assert!(script.contains("no mixtaped builds"), "{script}");
+        assert!(
+            script.contains("No mxtp builds on this hub yet"),
+            "{script}"
+        );
         assert!(script.contains("exit 1"), "{script}");
     }
 
@@ -3006,7 +3009,7 @@ pub(crate) mod tests {
         let body = r#"{"pending":""}"#;
         let (status, page) = call(&hub.app, hub.post("/send/start", body, true)).await;
         assert_ne!(status, StatusCode::OK, "{page}");
-        assert!(page.contains("An earlier commit that isn"), "{page}");
+        assert!(page.contains("An unpushed commit has"), "{page}");
         assert!(!page.contains(FAKE_TOKEN));
         let ahead = git(&hub.knowledge, &["rev-list", "--count", "@{u}..HEAD"]);
         assert_ne!(ahead.trim(), "0", "not pushed");
@@ -3155,7 +3158,7 @@ pub(crate) mod tests {
         let opts = hub.start("").await;
         let (_, page) = review_page(&hub, &opts).await;
         assert!(
-            page.contains("over the 256 KiB a machine reads, so your machines will refuse it."),
+            page.contains("over the 256 KiB limit, so your machines will refuse it."),
             "{page}"
         );
     }
@@ -3249,7 +3252,7 @@ pub(crate) mod tests {
         write_mcp(&hub.knowledge, &toml);
         let opts = hub.start("").await;
         let (_, page) = review_page(&hub, &opts).await;
-        let note = "It runs files from the knowledge repo, which machines don&#39;t run MCP servers from yet, so your machines will refuse it.";
+        let note = "Machines can&#39;t run MCP servers from the knowledge repo yet, so they&#39;ll refuse it.";
         assert_eq!(page.matches(note).count(), 4, "{page}");
 
         // mcp.toml itself a link.

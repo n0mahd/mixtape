@@ -30,7 +30,7 @@ use crate::views::{self, AgentMark, Page, Snapshot};
 use crate::{AppError, AppState};
 
 const GONE: &str =
-    "That isn't outside Mixtape any more, or it changed. Reload the page; nothing changed.";
+    "That item changed or is already in Mixtape. Reload the page; nothing was imported.";
 
 /// The sentence a `done=` code adds to a page's notice after an import.
 #[must_use]
@@ -44,16 +44,16 @@ pub(crate) fn done_text(code: &str) -> Option<String> {
             format!("{n} entries inside the folder (links, .git or special files) weren't")
         };
         return Some(format!(
-            "{what} copied, so mixtaped leaves the original where it is; delete it by hand once Mixtape's copy works."
+            "{what} copied, so the original stays; delete it by hand once Mixtape's copy works."
         ));
     }
     Some(
         match code {
-            "already" => "Mixtape has the same skill already. mixtaped puts Mixtape's link in its place with the next update.",
+            "already" => "Mixtape already has this skill. The next update links Mixtape's copy in its place.",
             "kept" => "It stays outside Mixtape and isn't offered again.",
-            "hook" => "After the next update, mixtaped's own entry takes the hand-made one's place.",
-            "hook-deleted" => "Removed from Mixtape; mixtaped takes it off your machines with the next update.",
-            "subagent-deleted" => "Removed from Mixtape; mixtaped takes its link off your machines with the next update.",
+            "hook" => "The next update swaps the hand-made entry for Mixtape's.",
+            "hook-deleted" => "Removed from Mixtape; the next update takes it off your machines.",
+            "subagent-deleted" => "Removed from Mixtape; the next update takes its link off your machines.",
             "script" => "Its script is in Mixtape now, so the next update carries it to your machines.",
             "machine" => "From the next update it runs on this machine only.",
             "notes" => "Once every note there is in Mixtape, mixtaped links Claude Code's folder to Mixtape's.",

@@ -369,7 +369,7 @@ async fn off_everything_answers_404_and_only_the_cli_turns_it_on() {
     }
     let (err, _, text) = hub.tool("list_artifacts", json!({})).await;
     assert!(err);
-    assert!(text.contains("artifacts off"), "{text}");
+    assert!(text.contains("Artifacts is off on this hub"), "{text}");
     let (err, _, _) = hub
         .tool(
             "publish_artifact",
@@ -1233,5 +1233,8 @@ async fn no_agent_turns_artifacts_on_through_mcp() {
         StatusCode::NOT_FOUND
     );
     let (err, _, text) = hub.tool("list_artifacts", json!({})).await;
-    assert!(err && text.contains("artifacts off"), "{text}");
+    assert!(
+        err && text.contains("Artifacts is off on this hub"),
+        "{text}"
+    );
 }

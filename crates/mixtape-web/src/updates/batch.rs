@@ -347,7 +347,7 @@ async fn prepare_batch_skills(
             || prepared.up.sha != upstream_pin
         {
             return Err(ChangeError::Refused(format!(
-                "Skill '{name}' or its source changed since the preview. Open Update all again; nothing changed."
+                "Skill '{name}' or its source changed since the preview. Open Update all again; nothing was updated."
             )));
         }
         let edited = matches!(

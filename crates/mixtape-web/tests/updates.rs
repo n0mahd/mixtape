@@ -668,7 +668,7 @@ async fn project_locks_are_written_and_outside_locks_left_alone() {
 
     let (_, preview) = hub.get("/skills/private/pdf/update").await;
     assert!(
-        preview.contains("updated atomically after the commit"),
+        preview.contains("updated right after the commit"),
         "{preview}"
     );
     let (status, _, body) = hub.update("private", "pdf", &[]).await;

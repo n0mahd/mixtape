@@ -25,7 +25,7 @@ use crate::change::Owner;
 use crate::import::{self, ItemForm, Plan, Write};
 
 const GONE: &str =
-    "That hook changed or isn't in Mixtape any more. Reload the page; nothing changed.";
+    "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.";
 
 /// One repair row on Home's To Review.
 #[derive(Clone, Debug)]
@@ -311,7 +311,7 @@ type Planner = fn(&Path, &Outside, &Catalog, &str, &Result<String, String>) -> R
 /// paired machine is, so a limit would hold no machine at all.
 ///
 /// # Errors
-/// No paired machine is called `hub`.
+/// No paired machine is named `hub`.
 pub fn paired_as(hub: &str, paired: &[String]) -> Result<String, String> {
     paired
         .iter()
@@ -319,7 +319,7 @@ pub fn paired_as(hub: &str, paired: &[String]) -> Result<String, String> {
         .map(|m| m.trim().to_owned())
         .ok_or_else(|| {
             format!(
-                "No paired machine is called {hub}, so Mixtape can't keep this hook on this machine. Pair this machine's mixtaped as {hub} first"
+                "No paired machine is named {hub}. Pair this machine's mxtp as {hub} first to keep this hook here"
             )
         })
 }
@@ -368,7 +368,7 @@ mod tests {
         assert!(
             paired_as("other", &paired)
                 .unwrap_err()
-                .contains("No paired machine is called other")
+                .contains("No paired machine is named other")
         );
         assert!(paired_as("x", &[]).is_err());
     }

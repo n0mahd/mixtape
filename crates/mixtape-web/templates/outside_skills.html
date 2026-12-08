@@ -7,7 +7,7 @@
     <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
       <span class="num" aria-hidden="true">§</span><h2>Outside Mixtape</h2><span class="count"{% if outside.kept > 0 %} title="{{ outside.kept }} more you chose to leave outside"{% endif %}>{{ outside.rows.len() }}</span>
     </button>
-    <details class="info"><summary aria-label="What Import does">i</summary><p id="bring-why">Imported, a skill is copied into Mixtape. Each machine then puts Mixtape's copy in place of the old folder (the files are identical) and the old folder is removed.</p></details>
+    <details class="info"><summary aria-label="What Import does">i</summary><p id="bring-why">Import copies the skill into Mixtape. Each machine then swaps its old folder for Mixtape's identical copy.</p></details>
     {% if page.signed_in && outside.importable > 1 %}
     <form class="head-action" method="post" action="/import/skills" data-send-on-save>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
@@ -81,7 +81,7 @@
           </summary>
           <div class="drawer">
             <p class="drawer-desc"{% if !b.source_title.is_empty() %} title="{{ b.source_title }}"{% endif %}>{{ b.source }}</p>
-            {% if b.state == "same" %}<p class="drawer-note">Mixtape has the same skill; each machine puts Mixtape's copy in its place with the next update.</p>{% endif %}
+            {% if b.state == "same" %}<p class="drawer-note">Mixtape has the same skill; the next update swaps in Mixtape's copy on each machine.</p>{% endif %}
             {% if b.state.is_empty() %}<span class="mono muted">{{ crate::views::breakable(b.path)|safe }}</span>{% endif %}
             {% if page.signed_in && b.state == "blocked" %}
             <form class="inline-form" method="post" action="/import/keep" data-send-on-save>

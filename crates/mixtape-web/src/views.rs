@@ -3260,7 +3260,7 @@ mod tests {
             (
                 "plan/mcp.rs",
                 plan_mcp,
-                "MCP server {} refused: it runs files from a repo",
+                "MCP server {} refused: machines can't run MCP servers from a repo yet",
             ),
             (
                 "desired.rs",

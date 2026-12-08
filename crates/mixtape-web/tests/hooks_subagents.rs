@@ -565,7 +565,7 @@ async fn new_edit_and_delete_are_one_commit_each() {
 
     for (name, says) in [
         ("helper", "already"),
-        ("new", "address of this page"),
+        ("new", "reserved"),
         ("Bad Name", "lowercase letters"),
     ] {
         let (status, _, body) = post(
@@ -598,7 +598,7 @@ async fn new_edit_and_delete_are_one_commit_each() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(
-        body.contains("is other, but the file is helper.md"),
+        body.contains("frontmatter name (other) must match its file name (helper.md)"),
         "{body}"
     );
     assert!(body.contains("name: other"));

@@ -186,7 +186,7 @@ fn found(sources: &Sources) -> Vec<Found> {
                 name: p.project.to_string(),
                 detail: format!("{new} notes in {}", p.shown),
                 key: String::new(),
-                blocked: Some("Notes come in from the hub's Memory page for now".to_owned()),
+                blocked: Some("Import notes from the hub's Memory page for now".to_owned()),
             });
         }
     }
@@ -315,7 +315,7 @@ fn next_part(ui: &Ui) -> NextPart {
         super::Clock::now(),
     );
     let title = match number {
-        Some(n) => format!("The hub's latest is update {n}, which this machine has."),
+        Some(n) => format!("This machine has the hub's latest, update {n}."),
         None if reachable => "The hub has no update yet.".to_owned(),
         None => "The hub can't be reached right now.".to_owned(),
     };
@@ -362,7 +362,7 @@ fn newer(
         }
         Err(e) => NextPart {
             title: format!(
-                "The hub has update {}, which can't be shown yet.",
+                "The hub has update {}, but it can't be shown yet.",
                 signed.number
             ),
             lines: Vec::new(),

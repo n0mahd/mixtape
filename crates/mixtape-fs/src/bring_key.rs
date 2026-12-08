@@ -190,7 +190,7 @@ fn found(raw: Raw, name: &str) -> Result<Found, Refused> {
         };
         if raw.headers.len() > 1 {
             return Err(refuse(
-                "It sends other headers too, which a remote server in Mixtape doesn't have yet; move it by hand.",
+                "It sends other headers too, which Mixtape doesn't support yet; move it by hand.",
             ));
         }
         let (form, value_of) = if header.eq_ignore_ascii_case("authorization") {
@@ -344,7 +344,7 @@ pub fn without_entry(kind: HarnessKind, bytes: &[u8], name: &str) -> Result<Vec<
 #[must_use]
 pub fn without_key(kind: HarnessKind, bytes: &[u8], key: &Secret<String>, name: &str) -> Vec<u8> {
     hide_keys(kind, &key_out(bytes, key, name)).unwrap_or_else(|| {
-        b"(Mixtape couldn't read this file to hide its keys, so kept nothing of it)\n".to_vec()
+        b"(Mixtape couldn't read this file to hide its keys, so nothing was kept)\n".to_vec()
     })
 }
 

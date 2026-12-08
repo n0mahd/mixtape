@@ -73,7 +73,7 @@ impl Reach {
         match self {
             Self::Sends => None,
             Self::NeedsTap => Some(format!(
-                "It waits for the owner's passkey: this hub's background sync is the older routine-only kind, which leaves an agent's changes for the owner. They press Send update at {origin}/send/review, or pause and resume sync once at {origin}/settings#sync so background sync sends agents' changes from then on."
+                "It waits for the owner's passkey: this hub's older background sync leaves agents' changes for the owner. They press Send update at {origin}/send/review, or pause and resume sync once at {origin}/settings#sync so agents' changes sync from then on."
             )),
             Self::Paused => Some(format!(
                 "Background sync is paused, so it reaches machines once the owner resumes sync at {origin}/settings#sync."
@@ -153,7 +153,7 @@ pub(crate) async fn handle(
         return (
             StatusCode::METHOD_NOT_ALLOWED,
             [(header::ALLOW, "POST, DELETE")],
-            "This server sends nothing unasked; POST JSON-RPC requests.\n",
+            "Send JSON-RPC requests with POST.\n",
         )
             .into_response();
     }

@@ -184,7 +184,7 @@ pub(super) fn plan(
             let from_repo = unpinned.holds(&paths_named(s, &home_str));
             if from_repo {
                 plan.conflicts.push(format!(
-                    "MCP server {} refused: it runs files from a repo, which machines don't run MCP servers from yet; install them on the machine and point to them there",
+                    "MCP server {} refused: machines can't run MCP servers from a repo yet; install its files on the machine and point to them there",
                     s.name
                 ));
                 plan.mcp.skipped.insert(s.name.to_string());

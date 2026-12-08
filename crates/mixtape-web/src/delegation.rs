@@ -731,7 +731,7 @@ pub(crate) struct SyncView {
 fn calm(outcome: &AutoReleaseOutcome) -> Option<String> {
     match outcome {
         AutoReleaseOutcome::Failed(e) if e.contains("couldn't be pushed") => Some(
-            "Background sync couldn't reach Knowledge's remote, so your latest changes wait here. It tries again on its own."
+            "Background sync couldn't reach Knowledge's remote. Your latest changes wait here; it retries on its own."
                 .to_owned(),
         ),
         AutoReleaseOutcome::Failed(e) => Some(format!(
@@ -1060,7 +1060,7 @@ mod tests {
             "Update 3 couldn't be pushed: timeout".into(),
         ))
         .unwrap();
-        assert!(failed.contains("tries again on its own"), "{failed}");
+        assert!(failed.contains("retries on its own"), "{failed}");
         assert!(!failed.to_lowercase().contains("passkey"), "{failed}");
     }
 

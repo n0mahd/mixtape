@@ -124,7 +124,7 @@ pub(super) fn into_tool(s: &AppState, result: WriteResult) -> ToolOutcome {
             let reach = super::Reach::of(s);
             let syncing = reach.sends(s);
             let next_step = reach.waiting(&origin).map_or_else(
-                || "Committed to git on the hub. Background sync sends it to the owner's machines in the background; nothing else to do.".to_owned(),
+                || "Committed to git on the hub. Background sync sends it to the owner's machines; nothing else to do.".to_owned(),
                 |why| format!("Committed to git on the hub. {why}"),
             );
             ToolOutcome::ok(json!({

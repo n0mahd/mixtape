@@ -111,7 +111,7 @@ fn an_agent_without_a_setting_is_reported() {
     assert!(
         pass.problems
             .iter()
-            .any(|p| p.starts_with("skill alpha is off for Grok Build, but Mixtape can't keep it")),
+            .any(|p| p.starts_with("skill alpha is off for Grok Build, but Mixtape can't hide it")),
         "{:?}",
         pass.problems
     );

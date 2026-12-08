@@ -476,9 +476,9 @@ pub fn memory_store(
     if let Some(dir) = explicit {
         if mixtape_own(&dir) {
             return MemoryStore::Unusable(format!(
-                "memory_store {} in client.toml is inside Mixtape's own copies, which are \
-                 read-only and reset on every pass, so Claude Code's memory folders weren't \
-                 linked; set it to your own checkout of the knowledge repo",
+                "memory_store {} in client.toml is inside Mixtape's read-only copies, so Claude \
+                 Code's memory folders weren't linked; set it to your own checkout of the \
+                 knowledge repo",
                 display(home, &dir)
             ));
         }

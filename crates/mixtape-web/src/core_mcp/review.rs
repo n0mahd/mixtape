@@ -128,7 +128,7 @@ fn mcp_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
             (
                 OWNER,
                 format!(
-                    "Its config holds a key, which moves into the hub's Secrets only through the owner's confirmed Import: {}",
+                    "Its config holds a key, so only the owner can import it into the hub's Secrets: {}",
                     link(
                         s,
                         &format!(
@@ -374,7 +374,7 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                     title,
                     OWNER,
                     format!(
-                        "The content scanner flags it, so only the owner brings it in: {}",
+                        "The content scanner flags it, so only the owner can bring it in: {}",
                         link(s, "/")
                     ),
                 ),

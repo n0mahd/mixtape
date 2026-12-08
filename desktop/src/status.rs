@@ -14,7 +14,7 @@ use crate::services::{ServiceState, Services};
 
 /// Said when this login was paired without the install script, which is what sets up the
 /// every-minute pass.
-pub const NO_TIMER: &str = "Background sync isn't set up here, so updates arrive only when you press Sync now. Run the hub's install command in a terminal to add it.";
+pub const NO_TIMER: &str = "Background sync isn't set up, so updates arrive only when you press Sync now. Run the hub's install command in a terminal to add it.";
 
 /// Where mixtaped keeps its files for one login (the same paths as
 /// `mixtape_client::config::Paths`).

@@ -28,7 +28,7 @@ pub enum LibraryError {
     Exists(String),
     #[error("{0} doesn't exist")]
     Missing(String),
-    #[error("{0} is a link; Mixtape changes folders only where they really are")]
+    #[error("{0} is a link; Mixtape only changes real folders")]
     Symlink(String),
     #[error(
         "the folder is too big to copy (over {MAX_FILES} files, {MAX_ENTRIES} entries or 20 MB, or nested too deep)"

@@ -36,7 +36,7 @@
     </div>
     <p class="section-note">From <span class="mono">{{ discovered_repo }}</span>{% if !discovered_ref.is_empty() %} at <span class="mono">{{ discovered_ref }}</span>{% endif %}{% if !discovered_subpath.is_empty() %} in <span class="mono">{{ discovered_subpath }}</span>{% endif %}.{% if truncated %} GitHub cut the listing short, so each skill folder was checked on its own.{% endif %}</p>
     {% if skills.is_empty() %}
-    <p class="empty">No skills this hub can add were found in this {% if !discovered_subpath.is_empty() %}folder{% else %}repo{% endif %}.</p>
+    <p class="empty">No skills to add in this {% if !discovered_subpath.is_empty() %}folder{% else %}repo{% endif %}.</p>
     {% else %}
     <form id="add-github-install" method="post" action="/skills/add-github/install"{% if send_on_save %} data-send-on-save{% endif %}>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">

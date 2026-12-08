@@ -1705,7 +1705,9 @@ fn a_server_running_files_from_a_repo_is_refused() {
         assert!(
             has(
                 &pass,
-                &format!("MCP server {name} refused: it runs files from a repo")
+                &format!(
+                    "MCP server {name} refused: machines can't run MCP servers from a repo yet"
+                )
             ),
             "{name}: {:?}",
             pass.problems

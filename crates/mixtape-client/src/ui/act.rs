@@ -101,7 +101,7 @@ pub(crate) struct Done {
 
 fn notice(done: &str) -> &'static str {
     match done {
-        "sent" => "Sent. It waits on the hub for you to approve it.",
+        "sent" => "Sent. Approve it on the hub.",
         "queued" => "Kept here until the hub can be reached.",
         "refused" => "The hub refused it.",
         "removed" => "Removed.",
@@ -255,8 +255,8 @@ pub(crate) struct OffPage {
 pub(crate) async fn off_page(State(ui): State<Ui>, Query(q): Query<Done>) -> Response {
     let mut page = Frame::new(&ui, "off", "On this machine");
     match q.done.as_str() {
-        "off" => "Off here. mixtaped takes it away within a minute.",
-        "on" => "On here again. mixtaped puts it back within a minute.",
+        "off" => "Off here. mxtp removes it within a minute.",
+        "on" => "On here again. mxtp restores it within a minute.",
         _ => "",
     }
     .clone_into(&mut page.notice);

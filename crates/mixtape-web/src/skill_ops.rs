@@ -48,7 +48,7 @@ pub(crate) async fn create_skill(
     let description = check_description(&description).map_err(ChangeError::Refused)?;
     if matches!(home, SkillHome::Public) {
         return Err(refused(
-            "New skills start private. Making one public is done by hand after a privacy check.",
+            "New skills start private. Make one public by hand after a privacy check.",
         ));
     }
     let snap = s
