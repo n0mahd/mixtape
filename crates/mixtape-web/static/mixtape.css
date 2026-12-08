@@ -1372,7 +1372,7 @@ form.row.static { margin: 0; }
 
 /* Appearance in Settings: shown on phones, where the compact top bar has no room for it. */
 .phone-only { display: none; }
-#install[hidden], [data-capped] > [hidden] { display: none; }
+#install[hidden], [data-capped] > [hidden], .rows > li.pick[hidden] { display: none; }
 #appearance[data-app-installed], #appearance:not([data-can-install]) { display: none; }
 #appearance:not([data-can-install]) #install { display: none; }
 .rows-more { display: flex; align-items: center; padding: 12px 14px; }

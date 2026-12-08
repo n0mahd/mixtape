@@ -495,6 +495,7 @@
       var fresh = doc.querySelector(sel);
       if (!old || !fresh) return;
       old.replaceWith(fresh);
+      live.last["auto-refresh:" + sel] = fresh.innerHTML;
       var countSel = form.getAttribute("data-live-count");
       if (countSel && countSel.charAt(0) === "#") {
         var oldCount = document.querySelector(countSel);
@@ -583,6 +584,30 @@
   // Optional per-page Auto-refresh toggle (e.g. /mcp/activity): off by default, polls
   // same-origin current URL via get() + fragment() (strips <script>).
   var autoTimers = typeof WeakMap === "function" ? new WeakMap() : null;
+  function preserveCapped(oldScope, freshScope) {
+    var oldList = oldScope && oldScope.querySelector("[data-capped]");
+    var freshList = freshScope && freshScope.querySelector("[data-capped]");
+    if (!oldList || !freshList) return;
+    var shown = 0;
+    for (var i = 0; i < oldList.children.length; i++) {
+      if (!oldList.children[i].hidden) shown++;
+    }
+    var freshShown = 0;
+    for (var j = 0; j < freshList.children.length; j++) {
+      if (!freshList.children[j].hidden) freshShown++;
+    }
+    if (shown <= freshShown) return;
+    var left = 0;
+    for (var k = 0; k < freshList.children.length; k++) {
+      if (k < shown) freshList.children[k].hidden = false;
+      else if (freshList.children[k].hidden) left++;
+    }
+    var moreBtn = freshScope.querySelector("[data-show-more]");
+    if (moreBtn) {
+      if (left > 0) moreBtn.textContent = "Show more (" + left + " remaining)";
+      else if (moreBtn.parentElement) moreBtn.parentElement.remove();
+    }
+  }
   function runAutoRefresh(btn) {
     if (document.hidden || btn.getAttribute("aria-checked") !== "true") return;
     var sel = btn.getAttribute("data-auto-refresh");
@@ -597,6 +622,7 @@
       var snap = fresh.innerHTML;
       if (live.last[key] !== snap) {
         live.last[key] = snap;
+        preserveCapped(old, fresh);
         old.replaceWith(fresh);
         settle(fresh);
       }
