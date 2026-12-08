@@ -88,7 +88,7 @@
       {% if !updates.is_empty() %}
       <ul class="rows" data-capped="10">
         {% for u in updates %}
-        <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static"><span class="row-main"><span class="row-name plain">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}</span></span></div></li>
+        <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static"><span class="row-main"><span class="row-name plain">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}{% if u.auto_synced %} <span class="muted">· Auto-synced</span>{% endif %}</span></span></div></li>
         {% endfor %}
       </ul>
       {% if updates.len() > 10 %}
@@ -180,7 +180,7 @@
       <input type="hidden" name="grant" value="">
       <input type="hidden" name="on" value="{% if on %}0{% else %}1{% endif %}">
       <input type="hidden" name="next" value="/settings#browser-signins">
-      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ on }}" aria-describedby="info-browser-signins"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Sync browser sign-ins</span><span class="toggle-state">{% if on %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in sync" aria-expanded="false" aria-controls="info-browser-signins">i</button><span class="info-pop" role="tooltip" id="info-browser-signins">Copies the sign-in cookies of sites you keep from a source machine's browser to your agent machines' browsers, encrypted on the hub. Each machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.</span></span></span>
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ on }}" aria-describedby="info-browser-signins"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Sync browser sign-ins</span><span class="toggle-state">{% if on %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in sync" aria-expanded="false" aria-controls="info-browser-signins">i</button><span class="info-pop" role="tooltip" id="info-browser-signins">Copies the sign-in cookies of sites you allow from a machine that shares sign-ins to your agent machines' browsers, encrypted on the hub. Each sharing machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.</span></span></span>
       {% if on %}<a class="button-plain button-small" href="/cookies">Open Cookies</a>{% endif %}
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
@@ -215,7 +215,7 @@
         <span class="row-desc">Tool calls through the hub's MCP gateway are logged here, newest first. Never arguments or results.</span>
         {% else %}
         <span class="row-name plain">{{ gateway_summary.headline() }}</span>
-        <span class="row-desc wrap">Latest: <span class="mono">{{ gateway_summary.latest_server }}</span> · <span class="mono">{{ gateway_summary.latest_tool }}</span> · {{ gateway_summary.latest_when }} · {% if gateway_summary.latest_allowed %}<span class="ok">Allowed</span>{% else %}<span class="refused">Refused</span>{% endif %}</span>
+        <span class="row-desc wrap">Latest: <span class="mono">{{ gateway_summary.latest_server }}</span> · <span class="mono">{{ gateway_summary.latest_tool }}</span> · {{ gateway_summary.latest_when }} · {% if gateway_summary.latest_allowed %}<span class="ok">Allowed</span>{% else %}<span class="refused">Denied</span>{% endif %}</span>
         {% endif %}
       </span>
       <a class="button-plain button-small" href="/mcp/activity">Open activity log →</a>

@@ -2,17 +2,17 @@
 {% block content %}
 <div class="sections browser-signins">
   <section class="section" id="machines" aria-labelledby="signin-machines">
-    <div class="section-head"><h2 id="signin-machines">Machines<span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in roles" aria-expanded="false" aria-controls="info-signin-roles">i</button><span class="info-pop" role="tooltip" id="info-signin-roles">A source's browser is read once it agrees on that machine (<span class="mono">mxtp cookies enable --source</span>). A sink receives kept cookies once its role is set here — open its synced Chromium browser with <span class="mono">mxtp cookies launch</span>.</span></span></h2><span class="count">{{ v.machines.len() }}</span></div>
+    <div class="section-head"><h2 id="signin-machines">Machines<span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in roles" aria-expanded="false" aria-controls="info-signin-roles">i</button><span class="info-pop" role="tooltip" id="info-signin-roles">A machine set to <strong>Shares sign-ins</strong> is read once it agrees on that machine (<span class="mono">mxtp cookies enable --source</span>). A machine set to <strong>Receives sign-ins</strong> gets synced sign-ins once its role is set here — open its synced Chromium browser with <span class="mono">mxtp cookies launch</span>.</span></span></h2><span class="count">{{ v.machines.len() }}</span></div>
     {% if v.machines.is_empty() %}
     <p class="empty">No machines paired yet. <a href="/machines">Pair one</a> first.</p>
     {% else %}
     <ul class="rows">
       {% for m in v.machines %}
       <li id="signin-machine-{{ m.id }}">
-        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="page-totals signin-machine-{{ m.id }} signin-tabs signin-domains">
+        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="page-totals machines signin-tabs signin-domains">
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
         <input type="hidden" name="current" value="{{ m.role }}">{% else %}<div class="row static signin-machine">{% endif %}
-        <span class="row-main"><span class="row-name plain">{{ m.name }}</span>{% if m.is_source() || m.is_sink() %}<span class="row-desc consent">{% if m.is_source() %}<span class="consent-mark" title="{% if m.consent_source %}Agreed on this machine to be read{% else %}Hasn't agreed on this machine to be read{% endif %}">Source {% if m.consent_source %}✓{% else %}—{% endif %}</span>{% endif %}{% if m.is_sink() %}{% if m.is_source() %} {% endif %}<span class="consent-mark" title="Hub-controlled sink: receives kept cookies when a synced Chromium browser is open">Sink active</span>{% if !m.sink_line.is_empty() %} · <span data-sink-status>{{ m.sink_line }}</span>{% endif %}{% endif %}</span>{% endif %}</span>
+        <span class="row-main"><span class="row-name plain">{{ m.name }}</span>{% if m.is_source() || m.is_sink() %}<span class="row-desc consent">{% if m.is_source() %}<span class="consent-mark" title="{% if m.consent_source %}Agreed on this machine to share sign-ins{% else %}Hasn't agreed on this machine to share sign-ins{% endif %}">Shares sign-ins {% if m.consent_source %}✓{% else %}—{% endif %}</span>{% endif %}{% if m.is_sink() %}{% if m.is_source() %} {% endif %}<span class="consent-mark" title="Hub-controlled: receives synced sign-ins when a synced Chromium browser is open">Receiving sign-ins</span>{% if !m.sink_line.is_empty() %} · <span data-sink-status>{{ m.sink_line }}</span>{% endif %}{% endif %}</span>{% endif %}</span>
         {% if page.signed_in %}
         <span class="segmented four" role="group" aria-label="Sync role for {{ m.name }}">{% for (value, label, pressed) in m.roles() %}<button type="submit" name="role" value="{{ value }}" aria-pressed="{{ pressed }}">{{ label }}</button>{% endfor %}</span>
         {% if m.is_source() && m.browsers.len() > 1 %}
@@ -24,10 +24,11 @@
         {% endif %}
         {% if let Some(h) = m.hint %}<p class="signin-hint{% if h.warn %} warn{% endif %}"><span>{{ h.text }}</span> <code class="mono">{{ h.command }}</code>{% if !h.suffix.is_empty() %} <span>{{ h.suffix }}</span>{% endif %} <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ h.command }}">Copy</button>{% if h.enable_here %} <a class="button-plain button-sm desktop-only" href="/_desktop/this-machine#browser-signins">Enable on this machine</a>{% endif %}</p>{% endif %}
         <p class="marginalia warn-note" data-error hidden role="alert"></p>
-        </form>{% else %}<span class="chip"><span class="chip-name">{{ m.role }}</span></span>{% if let Some(h) = m.hint %}<p class="signin-hint{% if h.warn %} warn{% endif %}"><span>{{ h.text }}</span> <code class="mono">{{ h.command }}</code>{% if !h.suffix.is_empty() %} <span>{{ h.suffix }}</span>{% endif %} <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ h.command }}">Copy</button>{% if h.enable_here %} <a class="button-plain button-sm desktop-only" href="/_desktop/this-machine#browser-signins">Enable on this machine</a>{% endif %}</p>{% endif %}</div>{% endif %}
+        </form>{% else %}<span class="chip"><span class="chip-name">{{ m.role_label() }}</span></span>{% if let Some(h) = m.hint %}<p class="signin-hint{% if h.warn %} warn{% endif %}"><span>{{ h.text }}</span> <code class="mono">{{ h.command }}</code>{% if !h.suffix.is_empty() %} <span>{{ h.suffix }}</span>{% endif %} <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ h.command }}">Copy</button>{% if h.enable_here %} <a class="button-plain button-sm desktop-only" href="/_desktop/this-machine#browser-signins">Enable on this machine</a>{% endif %}</p>{% endif %}</div>{% endif %}
       </li>
       {% endfor %}
     </ul>
+    <div id="signin-shared-hints">{% for h in v.shared_hints %}<div class="setting-row"><p class="signin-hint{% if h.warn %} warn{% endif %}"><span>{{ h.text }}</span> <code class="mono">{{ h.command }}</code>{% if !h.suffix.is_empty() %} <span>{{ h.suffix }}</span>{% endif %} <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ h.command }}">Copy</button></p></div>{% endfor %}</div>
     {% endif %}
   </section>
 
@@ -38,8 +39,8 @@
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="mode" value="blocklist">
       <input type="hidden" name="grant" value="">{% endif %}
-      <span class="row-main"><span class="row-name">Sites that sync<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Allowlist and Blocklist" aria-expanded="false" aria-controls="info-signin-mode">i</button><span class="info-pop" role="tooltip" id="info-signin-mode">Allowlist: only the websites you add here are read or synced; browsers aren't scanned for other sites. Blocklist: every site syncs except those you revoke.</span></span></span></span>
-      {% if page.signed_in && !v.blocklist %}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="button" aria-pressed="true">Allowlist</button><button type="submit" aria-pressed="false" title="Syncs every site: confirm with your passkey">Blocklist</button></span>{% else %}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="submit" name="mode" value="allowlist" aria-pressed="{{ !v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Allowlist</button><button type="submit" name="mode" value="blocklist" aria-pressed="{{ v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Blocklist</button></span>{% endif %}
+      <span class="row-main"><span class="row-name">Sites that sync<span class="info-wrap"><button type="button" class="info-btn" aria-label="About which sites sync" aria-expanded="false" aria-controls="info-signin-mode">i</button><span class="info-pop" role="tooltip" id="info-signin-mode">Only allowed sites: only the websites you add here are read or synced; browsers aren't scanned for other sites. All except blocked: every site syncs except those you block.</span></span></span></span>
+      {% if page.signed_in && !v.blocklist %}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="button" aria-pressed="true">Only allowed sites</button><button type="submit" aria-pressed="false" title="Syncs every site except blocked ones: confirm with your passkey">All except blocked</button></span>{% else %}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="submit" name="mode" value="allowlist" aria-pressed="{{ !v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>Only allowed sites</button><button type="submit" name="mode" value="blocklist" aria-pressed="{{ v.blocklist }}"{% if !page.signed_in %} disabled{% endif %}>All except blocked</button></span>{% endif %}
       {% if page.signed_in %}<p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>{% else %}</div>{% endif %}
     {% if !v.hub_host.is_empty() %}
@@ -52,7 +53,7 @@
     <form class="setting-row" method="post" action="/browser-signins/revoke-all" data-confirm="cookies_revoke_all">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="grant" value="">
-      <span class="row-main"><span class="row-name">Revoke all<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Revoke all" aria-expanded="false" aria-controls="info-signin-revoke-all">i</button><span class="info-pop" role="tooltip" id="info-signin-revoke-all">Empties the hub's cookie vault, turns every kept site into a revoked one, and tells your agent machines to remove every cookie they were given. Sessions stay valid at each site until you sign out there.</span></span></span></span>
+      <span class="row-main"><span class="row-name">Revoke all<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Revoke all" aria-expanded="false" aria-controls="info-signin-revoke-all">i</button><span class="info-pop" role="tooltip" id="info-signin-revoke-all">Empties the hub's cookie vault, marks every synced site as blocked, and tells your agent machines to remove every cookie they were given. Sessions stay valid at each site until you sign out there.</span></span></span></span>
       <button class="button-plain danger" type="submit">Revoke all…</button>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>

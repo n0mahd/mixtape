@@ -67,6 +67,7 @@ fn review_summary(s: &AppState, snap: &views::Snapshot) -> Value {
         .writer
         .as_ref()
         .map_or_else(Vec::new, |w| w.clients.list());
+    let pending = crate::proposal_review::pending_notes(s);
     let overview = views::overview(
         snap,
         &paired,
@@ -75,6 +76,7 @@ fn review_summary(s: &AppState, snap: &views::Snapshot) -> Value {
         &s.hub,
         &clients,
         &crate::proposal_review::returning(s),
+        &pending,
     );
     let outside_skills = snap
         .outside
@@ -87,8 +89,13 @@ fn review_summary(s: &AppState, snap: &views::Snapshot) -> Value {
         .outside
         .memory
         .iter()
-        .flat_map(|p| &p.notes)
-        .filter(|n| matches!(n.state, mixtape_fs::outside::NoteState::New))
+        .flat_map(|p| {
+            p.notes.iter().filter(|n| {
+                !n.kept
+                    && matches!(n.state, mixtape_fs::outside::NoteState::New)
+                    && !pending.contains(p.project.as_str(), &n.file, &p.shown)
+            })
+        })
         .count();
     let total = overview.problems.len() + overview.repairs.len() + overview.notices.len();
     json!({

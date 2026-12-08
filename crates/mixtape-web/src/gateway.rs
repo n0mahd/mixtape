@@ -435,7 +435,7 @@ pub(crate) struct GatewaySummary {
 }
 
 impl GatewaySummary {
-    /// Plain-English summary line, e.g. "3 recent calls · 2 allowed, 1 refused".
+    /// Plain-English summary line, e.g. "3 recent calls · 2 allowed, 1 denied".
     pub(crate) fn headline(&self) -> String {
         let calls = if self.total == 1 {
             "1 recent call".to_owned()
@@ -444,8 +444,8 @@ impl GatewaySummary {
         };
         match (self.allowed, self.refused) {
             (a, 0) if a > 0 => format!("{calls} · all allowed"),
-            (0, r) if r > 0 => format!("{calls} · {r} refused"),
-            (a, r) => format!("{calls} · {a} allowed, {r} refused"),
+            (0, r) if r > 0 => format!("{calls} · {r} denied"),
+            (a, r) => format!("{calls} · {a} allowed, {r} denied"),
         }
     }
 }
@@ -822,7 +822,10 @@ mod tests {
         assert!(page.contains("Open activity log"));
         assert!(page.contains("search"), "{page}");
         assert!(page.contains("delete"), "{page}");
-        assert!(page.contains("Refused"), "{page}");
+        assert!(
+            page.contains("Denied") && !page.contains("Refused"),
+            "{page}"
+        );
         assert!(!page.contains(KEY) && !page.contains("private words"));
 
         let (status, activity) = call(&hub.app, hub.get("/mcp/activity")).await;

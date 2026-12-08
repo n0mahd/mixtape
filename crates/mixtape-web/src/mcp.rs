@@ -171,6 +171,20 @@ pub(crate) struct KeyRow {
     pub used_by: Vec<String>,
 }
 
+impl KeyRow {
+    /// Short secondary note shown under the secret's name when informative.
+    /// Omits repeating the name when a single server shares the exact same identifier.
+    pub(crate) fn usage_note(&self) -> String {
+        if self.used_by.is_empty() {
+            "Not used by any server".to_owned()
+        } else if self.used_by.len() == 1 && self.used_by[0] == self.name {
+            String::new()
+        } else {
+            format!("Used by {}", self.used_by.join(", "))
+        }
+    }
+}
+
 pub(crate) struct McpView {
     pub servers: Vec<ServerRow>,
     pub gateway: Vec<GatewayRow>,
@@ -1569,5 +1583,24 @@ mod tests {
         ] {
             assert!(body.contains(t), "{t}: {body}");
         }
+    }
+
+    #[test]
+    fn key_row_usage_note_omits_duplicate_server_name() {
+        let row = |name: &str, used_by: &[&str]| super::KeyRow {
+            name: name.to_owned(),
+            set: true,
+            used_by: used_by.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        assert_eq!(row("unused", &[]).usage_note(), "Not used by any server");
+        assert_eq!(row("github", &["github"]).usage_note(), "");
+        assert_eq!(
+            row("linear-api", &["linear"]).usage_note(),
+            "Used by linear"
+        );
+        assert_eq!(
+            row("shared", &["alpha", "beta"]).usage_note(),
+            "Used by alpha, beta"
+        );
     }
 }

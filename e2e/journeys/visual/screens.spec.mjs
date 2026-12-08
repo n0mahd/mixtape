@@ -67,10 +67,13 @@ for (const scheme of SCHEMES) {
     await owner.getByRole("button", { name: "Add a machine" }).click();
     await expect(owner.getByRole("heading", { name: "Add a machine" })).toBeVisible();
     await settle(owner);
-    // The command holds the hub's port and a one-time code. Only the shown one: the ssh
-    // variant sits in the closed Other ways, and a mask over its (hidden) box would cover
-    // the machine list.
-    await snap(owner, `machines-pair-${scheme}.png`, [owner.locator("section.section .code-row pre")]);
+    // The command and QR code hold the hub's port and a one-time code. Only the shown
+    // command: the ssh variant sits in the closed Other ways, and a mask over its (hidden)
+    // box would cover the machine list.
+    await snap(owner, `machines-pair-${scheme}.png`, [
+      owner.locator("section.section .code-row pre"),
+      owner.locator(".pair-qr-frame"),
+    ]);
   });
 
   // `owner` enrols the world's passkey, so the stranger gets the sign-in screen.

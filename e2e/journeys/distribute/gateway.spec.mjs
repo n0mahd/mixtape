@@ -132,16 +132,21 @@ test("An agent reaches a keyed server through the gateway; the owner sees it and
   expect(up.seen.length).toBe(2);
   expect(up.seen.every((a) => a === `Bearer ${KEY}`)).toBe(true);
 
-  // Settings → MCP gateway use.
+  // Settings → MCP gateway use summary, plus /mcp/activity full table.
   await owner.goto("/settings#gateway-log");
   const log = owner.locator("#gateway-log");
   await expect(log.getByRole("heading", { name: "Gateway use" })).toBeVisible();
-  await expect(log.locator("tbody tr")).toHaveCount(2);
-  await expect(log.locator("tbody tr").first()).toContainText("delete");
-  await expect(log.locator("tbody tr").first()).toContainText("Refused");
+  await expect(log).toContainText("2 recent calls · 1 allowed, 1 denied");
+  await expect(log).toContainText("delete");
+  await expect(log).toContainText("Denied");
   await log.scrollIntoViewIfNeeded();
   await shots(owner, "gateway use log", { narrow: true });
   expect(await owner.content()).not.toContain(KEY);
+  await log.getByRole("link", { name: /Open activity log/ }).click();
+  await owner.waitForURL(/\/mcp\/activity/);
+  await expect(owner.locator("table.activity-table tbody tr")).toHaveCount(2);
+  await expect(owner.locator("table.activity-table tbody tr").first()).toContainText("delete");
+  await expect(owner.locator("table.activity-table tbody tr").first()).toContainText("Denied");
 
   // Machines: the client's gateway line, and Revoke behind a passkey tap.
   await owner.goto("/machines");

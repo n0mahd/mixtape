@@ -55,7 +55,7 @@ list or mixtaped build waits. The UI says "update", never "release".
   code: check it yourself" (Mixtape doesn't read that code). Removing `MCP.toml` in another
   case needs a look. Rust: `distribute::tests` `inline_code_is_left_to_the_owner`,
   `removing_a_case_variant_mcp_toml_needs_a_look`.
-- Settings → Updates lists "Update N · date · passkey name", newest first (delegated updates show "(delegated)").
+- Settings → Updates lists "Update N · date · passkey name", newest first (auto-synced background updates show "· Auto-synced").
 - Background sync delegation (`POST /delegation/start` — Resume or Turn on — with no
   expiry unless a script asks for a `ttl`, `POST /delegation/finish`, Pause through
   `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status` with

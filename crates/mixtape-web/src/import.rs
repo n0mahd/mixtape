@@ -293,22 +293,63 @@ pub struct MemoryOutside {
     pub project: String,
 }
 
-/// A readable name for one of Claude Code's per-repo folders, which are the repo's absolute
-/// path with `/` and `.` turned into `-`: the part after the home folder as `~/…`, or after
-/// `-Projects-`, else the raw name. Hyphens can't be told from slashes, so this is a label,
-/// never a path to use.
+/// Extracts a clean, human-readable project label from a mangled Claude Code project folder
+/// name (such as `-home-owner-Projects-alpha`) or a full path containing `.claude/projects/`.
+/// Hyphens can't be told from slashes, so this is a display label, never a filesystem path.
 #[must_use]
-pub(crate) fn stray_name(key: &str, home: &std::path::Path) -> String {
+pub(crate) fn claude_project_label(raw: &str, home: &std::path::Path) -> String {
+    let key = raw
+        .split_once(".claude/projects/")
+        .map_or(raw, |(_, rest)| {
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw)
+        });
+    for marker in [
+        "-Projects-",
+        "-projects-",
+        "-Code-",
+        "-code-",
+        "-Repos-",
+        "-repos-",
+        "-Workspaces-",
+        "-workspaces-",
+        "-workspace-",
+        "-src-",
+        "-dev-",
+    ] {
+        if let Some((_, rest)) = key.rsplit_once(marker)
+            && !rest.is_empty()
+        {
+            return rest.to_owned();
+        }
+    }
     let prefix: String = home
         .to_string_lossy()
         .chars()
         .map(|c| if c == '/' || c == '.' { '-' } else { c })
         .collect();
-    if let Some(rest) = key.strip_prefix(&format!("{prefix}-")) {
-        return format!("~/{rest}");
+    if let Some(rest) = key.strip_prefix(&format!("{prefix}-"))
+        && !rest.is_empty()
+    {
+        return rest.to_owned();
     }
-    key.rsplit_once("-Projects-")
-        .map_or_else(|| key.to_owned(), |(_, rest)| rest.to_owned())
+    for root in ["-home-", "-Users-"] {
+        if let Some(after_root) = key.strip_prefix(root)
+            && let Some((_, rest)) = after_root.split_once('-')
+            && !rest.is_empty()
+        {
+            return rest.to_owned();
+        }
+    }
+    key.to_owned()
+}
+
+/// A readable name for one of Claude Code's per-repo folders.
+#[must_use]
+pub(crate) fn stray_name(key: &str, home: &std::path::Path) -> String {
+    claude_project_label(key, home)
 }
 
 #[must_use]
@@ -316,20 +357,21 @@ pub(crate) fn memory_outside(
     snap: &Snapshot,
     scope: &Scope,
     home: &std::path::Path,
+    pending: &crate::proposal_review::PendingNotes,
 ) -> MemoryOutside {
     let groups: Vec<NotesGroup> = snap
         .outside
         .memory
         .iter()
         .filter(|p| scope.project().is_none_or(|s| s == &p.project))
-        .map(|p| {
+        .filter_map(|p| {
             let rows: Vec<NoteRow> = p
                 .notes
                 .iter()
-                .filter(|n| !n.kept)
+                .filter(|n| !n.kept && !pending.contains(p.project.as_str(), &n.file, &p.shown))
                 .map(|n| {
                     let (state, label) = match n.state {
-                        NoteState::New => ("new", "Not in Mixtape"),
+                        NoteState::New => ("new", ""),
                         NoteState::Same => ("same", "In Mixtape"),
                         NoteState::Differs => ("differs", "Mixtape's copy differs"),
                     };
@@ -341,13 +383,16 @@ pub(crate) fn memory_outside(
                     }
                 })
                 .collect();
-            NotesGroup {
+            if rows.is_empty() && p.problem.is_none() {
+                return None;
+            }
+            Some(NotesGroup {
                 project: p.project.to_string(),
                 folder: p.shown.clone(),
                 new: rows.iter().filter(|r| r.state == "new").count(),
                 rows,
                 problem: p.problem.clone(),
-            }
+            })
         })
         .collect();
     MemoryOutside {
@@ -357,7 +402,10 @@ pub(crate) fn memory_outside(
             snap.outside
                 .stray_memory
                 .iter()
-                .map(|s| (stray_name(&s.key, home), s.key.clone(), s.notes))
+                .filter_map(|s| {
+                    let remaining = s.notes.saturating_sub(pending.stray_count(&s.key));
+                    (remaining > 0).then(|| (stray_name(&s.key, home), s.key.clone(), remaining))
+                })
                 .collect()
         } else {
             Vec::new()
@@ -1010,6 +1058,7 @@ pub(crate) fn plan_bring_notes(
     scope: &Scope,
     name: Option<&str>,
 ) -> Result<Option<Plan>, String> {
+    let pending = crate::proposal_review::pending_notes(s);
     let mut writes = Vec::new();
     let mut count = 0;
     for group in &snap.outside.memory {
@@ -1020,6 +1069,9 @@ pub(crate) fn plan_bring_notes(
             .notes
             .iter()
             .filter(|n| !n.kept && n.state == NoteState::New)
+            .filter(|n| {
+                name.is_some() || !pending.contains(group.project.as_str(), &n.file, &group.shown)
+            })
             .filter(|n| {
                 name.is_none_or(|w| {
                     n.file == w
@@ -1539,9 +1591,19 @@ mod tests {
     #[test]
     fn claude_s_folder_names_read_without_the_home_path() {
         let home = std::path::Path::new("/home/me");
-        assert_eq!(super::stray_name("-home-me-code-app", home), "~/code-app");
+        assert_eq!(super::stray_name("-home-me-Projects-alpha", home), "alpha");
+        assert_eq!(super::stray_name("-home-me-code-app", home), "app");
+        assert_eq!(super::stray_name("-home-me-scratch", home), "scratch");
         assert_eq!(super::stray_name("-srv-x-Projects-old", home), "old");
+        assert_eq!(super::stray_name("-Users-alice-beta", home), "beta");
         assert_eq!(super::stray_name("-opt-thing", home), "-opt-thing");
+        assert_eq!(
+            super::claude_project_label(
+                "~/.claude/projects/-home-owner-Projects-foo/memory/MEMORY.md",
+                home
+            ),
+            "foo"
+        );
     }
 
     use super::*;
@@ -1623,5 +1685,83 @@ mod tests {
             (texts[0].left.as_str(), texts[0].right.as_str()),
             ("a", "b")
         );
+    }
+
+    #[test]
+    fn memory_outside_deduplicates_pending_proposals_and_hides_new_pill() {
+        use mixtape_core::catalog::Catalog;
+        use mixtape_fs::outside::{Note, Outside, ProjectNotes, StrayNotes};
+
+        let mut outside = Outside::default();
+        outside.memory.push(ProjectNotes {
+            project: Slug::new("alpha").unwrap(),
+            folder: PathBuf::from("/home/me/.claude/projects/-home-me-Projects-alpha/memory"),
+            shown: "~/.claude/projects/-home-me-Projects-alpha/memory".to_owned(),
+            notes: vec![
+                Note {
+                    kept: false,
+                    key: "memory:alpha/MEMORY.md".to_owned(),
+                    file: "MEMORY.md".to_owned(),
+                    state: NoteState::New,
+                },
+                Note {
+                    kept: false,
+                    key: "memory:alpha/extra.md".to_owned(),
+                    file: "extra.md".to_owned(),
+                    state: NoteState::New,
+                },
+                Note {
+                    kept: false,
+                    key: "memory:alpha/changed.md".to_owned(),
+                    file: "changed.md".to_owned(),
+                    state: NoteState::Differs,
+                },
+            ],
+            problem: None,
+        });
+        outside.stray_memory.push(StrayNotes {
+            key: "-home-me-Projects-beta".to_owned(),
+            notes: 1,
+        });
+        let snap = Snapshot {
+            catalog: Arc::new(Catalog::default()),
+            harnesses: Vec::new(),
+            projects: Vec::new(),
+            library: crate::library::Index::default(),
+            outside,
+            delivered: false,
+        };
+        let mut pending = crate::proposal_review::PendingNotes::default();
+        pending.insert(
+            Some("alpha"),
+            "MEMORY.md",
+            "~/.claude/projects/-home-me-Projects-alpha/memory/MEMORY.md",
+        );
+        pending.insert(
+            None,
+            "MEMORY.md",
+            "~/.claude/projects/-home-me-Projects-beta/memory/MEMORY.md",
+        );
+
+        let home = Path::new("/home/me");
+        let view = memory_outside(&snap, &Scope::Global, home, &pending);
+        assert_eq!(view.groups.len(), 1);
+        let files: Vec<(&str, &str)> = view.groups[0]
+            .rows
+            .iter()
+            .map(|r| (r.file.as_str(), r.label))
+            .collect();
+        // MEMORY.md is deduplicated; extra.md has empty label (no "Not in Mixtape" pill);
+        // changed.md keeps its informative "Mixtape's copy differs" label.
+        assert_eq!(
+            files,
+            [("extra.md", ""), ("changed.md", "Mixtape's copy differs")]
+        );
+        assert_eq!(view.new, 1);
+        assert!(view.stray.is_empty(), "beta's 1 stray note is pending");
+
+        // Home's Found::of agrees with Outside Mixtape's count.
+        let found = crate::home::Found::of(&snap, &pending);
+        assert_eq!(found.notes, view.new);
     }
 }

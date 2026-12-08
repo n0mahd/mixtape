@@ -246,8 +246,8 @@ impl Status {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Kept => "Kept",
-            Self::Revoked => "Revoked",
+            Self::Kept => "Synced",
+            Self::Revoked => "Blocked",
             Self::NotSynced => "Not synced",
         }
     }

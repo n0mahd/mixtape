@@ -933,7 +933,7 @@ Every `kind = "hub"` server runs inside a `bubblewrap` (`bwrap`) sandbox:
 | **Codex** | Yes (`~/.codex/config.toml`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
 | **Antigravity** | Yes (`~/.gemini/config/mcp_config.json`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
 
-## Unified lazy endpoint (`/gateway/all`) and `mixtaped mcp-proxy`
+## Shared hub endpoint (`/gateway/all`) and `mixtaped mcp-proxy`
 
 Instead of loading dozens of MCP servers and hundreds of tool schemas into every agent session upfront, set **`gateway_mode = "unified"`** at the top of `mcp.toml` (default is `"per-server"`):
 
@@ -1016,10 +1016,10 @@ Cookie values never go in git, a signed update, a hub page, the CLI's output or 
 ## Turn it on
 
 1. On the hub, open **Settings → Cookies** and turn it on. This needs a fresh passkey tap.
-2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Source**, **Sink** or **Both**. For a source, pick which browser to read.
-3. On each **source** machine, give that machine's own local consent (below).
+2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Shares sign-ins**, **Receives sign-ins** or **Both**. For a sharing machine, pick which browser to read.
+3. On each **sharing** machine, give that machine's own local consent (below).
 
-Reading a **source** browser needs **both keys**: the role you gave it on the hub, and its own local consent in `client.toml`. Receiving cookies as a **sink** is controlled directly from the hub — once a machine's role is **Sink** or **Both**, open a synced Chromium browser there with `mxtp cookies launch` (no local `--sink` consent step is required). The **Machines** list on `/cookies` shows local source consent, sink status, and an inline next-step hint whenever a machine still needs source consent, keyring access, or an open synced Chromium browser.
+Reading a sharing browser needs **both keys**: the role you gave it on the hub, and its own local consent in `client.toml`. Receiving sign-ins is controlled directly from the hub — once a machine's role is **Receives sign-ins** or **Both**, open a synced Chromium browser there with `mxtp cookies launch` (no local `--sink` consent step is required). The **Machines** list on `/cookies` shows local sharing consent, receiving status, and an inline next-step hint whenever a machine still needs sharing consent, keyring access, or an open synced Chromium browser.
 
 ### On a source machine
 
@@ -1036,7 +1036,7 @@ mxtp cookies enable --source --browser chrome:Default
 
 ### On a sink machine
 
-Once the machine's role on the hub is **Sink** or **Both**, open a dedicated Chromium browser with its local DevTools port on:
+Once the machine's role on the hub is **Receives sign-ins** or **Both**, open a dedicated Chromium browser with its local DevTools port on:
 
 ```sh
 mxtp cookies launch                         # opens Chrome/Chromium/Brave/Edge on port 9223 with its own profile
@@ -1064,7 +1064,7 @@ Sinks are Chromium only, because injection uses the Chrome DevTools Protocol. De
 Sign in normally in real iOS Safari (with Face ID, passkeys, 1Password, or SMS codes), then send that site's cookies to your hub with one tap:
 
 1. Install the **Mixtape** iOS app (`ios/`), make sure Tailscale is on, open **Machines → Add a machine** on your hub, and scan the pairing QR code (with either the Mixtape app's **Scan QR Code** button or the iPhone Camera app — or paste the pairing command).
-2. On the hub's **Cookies** page (`/cookies`), set your iPhone's role to **Source** and **Keep** the sites you want to share (or add them with **Add website**).
+2. On the hub's **Cookies** page (`/cookies`), set your iPhone's role to **Shares sign-ins** and **Allow** the sites you want to share (or add them with **Add website**).
 3. In iOS **Settings → Apps → Safari → Extensions → Mixtape**, turn on **Allow Extension**.
 4. Open a website in Safari, sign in, tap the extensions button in the address bar, choose **Mixtape**, and tap **Sync**.
 
@@ -1077,17 +1077,17 @@ Each tap sends a partial single-site push (`partial: true`) so syncing one site 
 
 The **Cookies** page has two modes:
 
-- **Allowlist** (default): strict manual allowlist privacy — only the websites you add with **Add website** sync. Nothing is read from a source browser while the allowlist is empty, and non-allowlisted domains or cookie counts never leave a machine or appear on the hub.
-- **Blocklist**: every site syncs except the ones you revoke. Switching to Blocklist needs a fresh passkey tap; switching back to Allowlist never does (and immediately prunes non-allowlisted history).
+- **Only allowed sites** (default, allowlist): strict manual allowlist privacy — only the websites you add with **Add website** sync. Nothing is read from a sharing browser while the list is empty, and non-allowed domains or cookie counts never leave a machine or appear on the hub.
+- **All except blocked** (blocklist): every site syncs except the ones you block. Switching to **All except blocked** needs a fresh passkey tap; switching back to **Only allowed sites** never does (and immediately prunes non-allowed history).
 
 For each domain, or each cookie inside it:
 
-- **Add website** lets you type a domain or paste a URL (such as `github.com` or `https://linear.app/inbox`) directly on `/cookies` to allowlist and start sharing it right away.
-- **Keep** re-enables a revoked site (or keeps a site seen in Blocklist mode) in the vault and sends it to your sinks.
-- **Remove** takes a website off your list, purges its stored cookies from Mixtape, and tells sinks to delete them.
-- **Revoke** removes it from the vault and from every sink's browser, and explicitly blocks it from syncing again (handy in Blocklist mode).
+- **Add website** lets you type a domain or paste a URL (such as `github.com` or `https://linear.app/inbox`) directly on `/cookies` to allow and start sharing it right away.
+- **Allow** re-enables a blocked site (or allows a site seen in **All except blocked** mode) in the vault and sends it to your receiving machines.
+- **Remove** takes a website off your list, purges its stored cookies from Mixtape, and tells receiving machines to delete them.
+- **Block** removes it from the vault and from every receiving machine's browser, and explicitly blocks it from syncing again (handy in **All except blocked** mode).
 
-**Revoke all** (a fresh passkey tap) empties the vault, marks every kept site as revoked, and tells every sink to remove every cookie Mixtape gave it.
+**Revoke all** (a fresh passkey tap) empties the vault, marks every synced site as blocked, and tells every receiving machine to remove every cookie Mixtape gave it.
 
 > [!IMPORTANT]
 > Revoking removes Mixtape's copies, not the session itself. The session stays valid at the site until you sign out there. If you think a machine or the hub was compromised, sign out at each site too.
@@ -2083,9 +2083,9 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 
 [Cookie sync](/cookies/) is off by default and is the most sensitive thing Mixtape holds.
 
-- **Two-key source consent, hub-controlled sinks.** A source machine reads its browser only when you gave it a Source role on the hub *and* it agreed locally (`mxtp cookies enable --source`, stored in its `client.toml`). Receiving cookies as a sink is controlled from the hub while Cookie sync is on, and injects only into Mixtape's dedicated UID-checked local Chromium browser.
-- **Strict Allowlist privacy.** In the default Allowlist mode, non-allowlisted domains and counts never leave a source machine or enter hub state, and empty allowlists skip opening browser cookie databases altogether.
-- **Taps to widen, one click to stop.** Turning cookie sync on, switching to Blocklist mode and **Revoke all** need a fresh passkey tap. Turning it off, switching back to Allowlist and revoking one site never do. A CLI token can only take away.
+- **Two-key sharing consent, hub-controlled receiving.** A sharing machine reads its browser only when you gave it a **Shares sign-ins** (or **Both**) role on the hub *and* it agreed locally (`mxtp cookies enable --source`, stored in its `client.toml`). Receiving cookies (**Receives sign-ins** / **Both**) is controlled from the hub while Cookie sync is on, and injects only into Mixtape's dedicated UID-checked local Chromium browser.
+- **Strict allowlist privacy.** In the default **Only allowed sites** mode, non-allowed domains and counts never leave a sharing machine or enter hub state, and empty lists skip opening browser cookie databases altogether.
+- **Taps to widen, one click to stop.** Turning cookie sync on, switching to **All except blocked** mode and **Revoke all** need a fresh passkey tap. Turning it off, switching back to **Only allowed sites** and blocking one site never do. A CLI token can only take away.
 - **Never synced:** the hub's own address and its session cookie `__Host-mixtape`, whatever the policy says. The hub and each machine both enforce this. A source drops refused cookies before anything is sent.
 - **Encrypted at rest.** Each kept site's cookies are one age-encrypted file in `<state_dir>/cookies/vault/`, encrypted to the keystore's key and named by a hash. No value goes in git, a page, the CLI's output, a log or `keystore export`. The sync answer is never compressed or cached.
 - **Local injection only.** A sink injects only through DevTools on `127.0.0.1`, after checking that the listening browser runs as the same OS user.
@@ -2264,7 +2264,7 @@ Start with `mixtaped cookies doctor` on the machine. It prints counts only, neve
 
 ### Nothing syncs
 
-Check `mxtp cookies doctor` first. On a **source** machine, both keys must agree: local source consent (`mxtp cookies enable --source`) and a **Source** or **Both** role on the hub's **Cookies** page. On a **sink** machine, only the hub's **Sink** or **Both** role and an open synced Chromium browser (`mxtp cookies launch`) are needed. In **Allowlist** mode, nothing is read from browsers or synced until you add at least one site with **Add website** on `/cookies`.
+Check `mxtp cookies doctor` first. On a sharing (**source**) machine, both keys must agree: local sharing consent (`mxtp cookies enable --source`) and a **Shares sign-ins** or **Both** role on the hub's **Cookies** page. On a receiving (**sink**) machine, only the hub's **Receives sign-ins** or **Both** role and an open synced Chromium browser (`mxtp cookies launch`) are needed. In **Only allowed sites** mode, nothing is read from browsers or synced until you add at least one site with **Add website** on `/cookies`.
 
 ### "CDP on 127.0.0.1:9223: … Run `mixtaped cookies launch` …"
 

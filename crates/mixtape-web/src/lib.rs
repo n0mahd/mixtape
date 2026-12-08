@@ -1296,7 +1296,8 @@ async fn overview(
     let mut page = s.page(&headers, "/", "Home", &snap, &Scope::Global, false);
     page.totals = format!("Hub · {}", page.hub);
     q.apply(&mut page, &s);
-    let start = home::facts(&s, &snap, page.signed_in)
+    let pending = proposal_review::pending_notes(&s);
+    let start = home::facts(&s, &snap, page.signed_in, &pending)
         .as_ref()
         .and_then(home::get_started);
     let sync = delegation::SyncView::of(&s, page.signed_in);
@@ -1322,6 +1323,7 @@ async fn overview(
         &s.hub,
         &clients,
         &proposal_review::returning(&s),
+        &pending,
     );
     // What machines sent comes first: each line is something to decide.
     let mut from = proposal_review::home_notices(&s);
@@ -1551,7 +1553,8 @@ async fn memory(
     let mut page = s.page(&headers, "/memory", "Memory", &snap, &scope, true);
     page.totals = format!("{} notes", v.total);
     q.apply(&mut page, &s);
-    let outside = import::memory_outside(&snap, &scope, &s.sources.home);
+    let pending = proposal_review::pending_notes(&s);
+    let outside = import::memory_outside(&snap, &scope, &s.sources.home, &pending);
     let from = proposal_review::for_memory(&s, &scope);
     Ok(Html(
         MemoryPage {

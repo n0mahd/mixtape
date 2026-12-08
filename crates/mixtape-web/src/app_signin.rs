@@ -457,7 +457,7 @@ impl ConfirmHandoffs {
 fn describe_action(w: &crate::edit::Writer, action: &str) -> String {
     match action {
         crate::cookies::pages::CONFIRM_COOKIES_BLOCKLIST => {
-            "Switch browser sign-ins to Blocklist mode (every site syncs except those you revoke)."
+            "Switch browser sign-ins to All except blocked mode (every site syncs except those you block)."
                 .to_owned()
         }
         crate::cookies::pages::CONFIRM_COOKIES_REVOKE_ALL => {

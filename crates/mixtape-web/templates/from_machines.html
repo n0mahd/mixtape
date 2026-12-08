@@ -17,7 +17,7 @@
       <li>
         <details class="row proposal" data-proposal="{{ r.title }}">
           <summary>
-            <span class="row-main"><span class="row-name mono-name">{{ r.title }}</span>{% if !r.description.is_empty() %}<span class="row-desc">{{ r.description }}</span>{% endif %}</span>
+            <span class="row-main"><span class="row-title-line"><span class="row-name mono-name">{{ r.title }}</span>{% if !r.scope_label.is_empty() %}<span class="badge proposal-scope">{{ r.scope_label }}</span>{% endif %}</span>{% if !r.description.is_empty() %}<span class="row-desc">{{ r.description }}</span>{% endif %}</span>
             {% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% endif %}
             <span class="row-meta">{{ r.machine }}</span>
             {% if from.all || r.replaces || r.same %}<span class="row-kind{% if r.replaces %} warn{% endif %}">{% if r.same %}In Mixtape{% else if r.replaces %}Replaces Mixtape's{% else %}{{ r.kind }}{% endif %}</span>{% endif %}
@@ -32,7 +32,7 @@
             {% endfor %}
             <dl class="facts">
               <dt>From</dt><dd>{{ r.machine }}</dd>
-              {% if !r.project.is_empty() %}<dt>Project</dt><dd>{{ r.project }}</dd>{% endif %}
+              {% if !r.project.is_empty() %}<dt>Project</dt><dd>{{ r.project }}</dd>{% else if !r.scope_label.is_empty() %}<dt>{% if r.scope_label == "Global" %}Scope{% else %}Project{% endif %}</dt><dd>{{ r.scope_label }}</dd>{% endif %}
               <dt>Found</dt><dd class="mono">{{ crate::views::breakable(r.found)|safe }}</dd>
               <dt>Goes to</dt><dd class="mono">{{ crate::views::breakable(r.dest)|safe }}</dd>
               {% if !r.binary.is_empty() %}<dt>Not text</dt><dd class="mono">{% for b in r.binary %}{{ b }}{% if !loop.last %}, {% endif %}{% endfor %}</dd>{% endif %}

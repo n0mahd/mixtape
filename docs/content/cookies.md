@@ -23,10 +23,10 @@ Cookie values never go in git, a signed update, a hub page, the CLI's output or 
 ## Turn it on
 
 1. On the hub, open **Settings → Cookies** and turn it on. This needs a fresh passkey tap.
-2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Source**, **Sink** or **Both**. For a source, pick which browser to read.
-3. On each **source** machine, give that machine's own local consent (below).
+2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Shares sign-ins**, **Receives sign-ins** or **Both**. For a sharing machine, pick which browser to read.
+3. On each **sharing** machine, give that machine's own local consent (below).
 
-Reading a **source** browser needs **both keys**: the role you gave it on the hub, and its own local consent in `client.toml`. Receiving cookies as a **sink** is controlled directly from the hub — once a machine's role is **Sink** or **Both**, open a synced Chromium browser there with `mxtp cookies launch` (no local `--sink` consent step is required). The **Machines** list on `/cookies` shows local source consent, sink status, and an inline next-step hint whenever a machine still needs source consent, keyring access, or an open synced Chromium browser.
+Reading a sharing browser needs **both keys**: the role you gave it on the hub, and its own local consent in `client.toml`. Receiving sign-ins is controlled directly from the hub — once a machine's role is **Receives sign-ins** or **Both**, open a synced Chromium browser there with `mxtp cookies launch` (no local `--sink` consent step is required). The **Machines** list on `/cookies` shows local sharing consent, receiving status, and an inline next-step hint whenever a machine still needs sharing consent, keyring access, or an open synced Chromium browser.
 
 ### On a source machine
 
@@ -43,7 +43,7 @@ mxtp cookies enable --source --browser chrome:Default
 
 ### On a sink machine
 
-Once the machine's role on the hub is **Sink** or **Both**, open a dedicated Chromium browser with its local DevTools port on:
+Once the machine's role on the hub is **Receives sign-ins** or **Both**, open a dedicated Chromium browser with its local DevTools port on:
 
 ```sh
 mxtp cookies launch                         # opens Chrome/Chromium/Brave/Edge on port 9223 with its own profile
@@ -71,7 +71,7 @@ Sinks are Chromium only, because injection uses the Chrome DevTools Protocol. De
 Sign in normally in real iOS Safari (with Face ID, passkeys, 1Password, or SMS codes), then send that site's cookies to your hub with one tap:
 
 1. Install the **Mixtape** iOS app (`ios/`), make sure Tailscale is on, open **Machines → Add a machine** on your hub, and scan the pairing QR code (with either the Mixtape app's **Scan QR Code** button or the iPhone Camera app — or paste the pairing command).
-2. On the hub's **Cookies** page (`/cookies`), set your iPhone's role to **Source** and **Keep** the sites you want to share (or add them with **Add website**).
+2. On the hub's **Cookies** page (`/cookies`), set your iPhone's role to **Shares sign-ins** and **Allow** the sites you want to share (or add them with **Add website**).
 3. In iOS **Settings → Apps → Safari → Extensions → Mixtape**, turn on **Allow Extension**.
 4. Open a website in Safari, sign in, tap the extensions button in the address bar, choose **Mixtape**, and tap **Sync**.
 
@@ -84,17 +84,17 @@ Each tap sends a partial single-site push (`partial: true`) so syncing one site 
 
 The **Cookies** page has two modes:
 
-- **Allowlist** (default): strict manual allowlist privacy — only the websites you add with **Add website** sync. Nothing is read from a source browser while the allowlist is empty, and non-allowlisted domains or cookie counts never leave a machine or appear on the hub.
-- **Blocklist**: every site syncs except the ones you revoke. Switching to Blocklist needs a fresh passkey tap; switching back to Allowlist never does (and immediately prunes non-allowlisted history).
+- **Only allowed sites** (default, allowlist): strict manual allowlist privacy — only the websites you add with **Add website** sync. Nothing is read from a sharing browser while the list is empty, and non-allowed domains or cookie counts never leave a machine or appear on the hub.
+- **All except blocked** (blocklist): every site syncs except the ones you block. Switching to **All except blocked** needs a fresh passkey tap; switching back to **Only allowed sites** never does (and immediately prunes non-allowed history).
 
 For each domain, or each cookie inside it:
 
-- **Add website** lets you type a domain or paste a URL (such as `github.com` or `https://linear.app/inbox`) directly on `/cookies` to allowlist and start sharing it right away.
-- **Keep** re-enables a revoked site (or keeps a site seen in Blocklist mode) in the vault and sends it to your sinks.
-- **Remove** takes a website off your list, purges its stored cookies from Mixtape, and tells sinks to delete them.
-- **Revoke** removes it from the vault and from every sink's browser, and explicitly blocks it from syncing again (handy in Blocklist mode).
+- **Add website** lets you type a domain or paste a URL (such as `github.com` or `https://linear.app/inbox`) directly on `/cookies` to allow and start sharing it right away.
+- **Allow** re-enables a blocked site (or allows a site seen in **All except blocked** mode) in the vault and sends it to your receiving machines.
+- **Remove** takes a website off your list, purges its stored cookies from Mixtape, and tells receiving machines to delete them.
+- **Block** removes it from the vault and from every receiving machine's browser, and explicitly blocks it from syncing again (handy in **All except blocked** mode).
 
-**Revoke all** (a fresh passkey tap) empties the vault, marks every kept site as revoked, and tells every sink to remove every cookie Mixtape gave it.
+**Revoke all** (a fresh passkey tap) empties the vault, marks every synced site as blocked, and tells every receiving machine to remove every cookie Mixtape gave it.
 
 > [!IMPORTANT]
 > Revoking removes Mixtape's copies, not the session itself. The session stays valid at the site until you sign out there. If you think a machine or the hub was compromised, sign out at each site too.
