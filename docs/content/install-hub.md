@@ -6,12 +6,14 @@ section: Start here
 order: 3
 ---
 
-The hub (`mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface over Tailscale, signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Linux machine that stays on.
+The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface (over Tailscale or in standalone passkey-only mode behind any HTTPS proxy/tunnel), signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Linux machine that stays on.
 
 ## Requirements
 
-- **Linux with systemd user services.** The hub does not run on macOS or Windows, and containers or WSL without a systemd user session are not supported.
-- **Tailscale** signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page). Passkeys require HTTPS.
+- **Linux with systemd user services** (for the managed service; `mxtp hub` can also be run directly in standalone passkey mode on Linux). The hub does not run on macOS or Windows.
+- **HTTPS transport (choose one):**
+  - **Tailscale mode (`auth = "tailscale"`, default):** Tailscale signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page).
+  - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with any HTTPS reverse proxy (Caddy, nginx) or tunnel (Cloudflare Tunnel), or use `http://localhost:<port>` for local testing. Passkeys require HTTPS (or `localhost`).
 - **`git`** with `user.name` and `user.email` configured (`git config --global user.name …` and `user.email`), because every save creates a commit.
 - **`curl`, `tar`, and `sha256sum`** for prebuilt releases (or Rust via [rustup](https://rustup.rs) matching `rust-toolchain.toml` if building from source).
 - **`bubblewrap` (`bwrap`)** if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap, the hub starts no hub-run MCP servers.
@@ -89,7 +91,22 @@ public_url = "https://hub.example.ts.net:7443"   # passkeys are bound to this or
 ```
 
 > [!IMPORTANT]
-> Passkeys are cryptographically bound to `public_url`. Pick the hostname and port once; omitting `public_url` puts the hub in read-only mode.
+> Passkeys are cryptographically bound to `public_url`. Pick the hostname and port once; omitting `public_url` puts a Tailscale hub in read-only mode (and is refused in `auth = "passkey"` mode).
+
+### Standalone passkey mode (without Tailscale)
+
+To run the hub without Tailscale — behind Caddy, nginx, Cloudflare Tunnel, or on loopback — set `auth = "passkey"` in `~/.config/mixtape/hub.toml` and omit `allowed_logins`:
+
+```toml
+auth = "passkey"
+bind = "127.0.0.1:7443"              # default when neither bind nor socket is set
+knowledge = "~/Knowledge"
+public_url = "https://hub.example.com"  # or "http://localhost:7443" for local testing
+```
+
+- **Fail-closed by default:** unauthenticated browser requests redirect to `/signin` and never see catalog data. `Tailscale-User-Login` and `X-Forwarded-User` headers are ignored; only passkey sessions (for the web UI) and bearer tokens (for `/api/*` and `/gateway/*`) grant access.
+- **One-time bootstrap link:** anonymous browser registration is disabled in passkey mode. When `mxtp hub` starts with zero passkeys, it automatically mints and prints a single-use 15-minute setup URL (`<public_url>/setup/<token>`). Run `mxtp hub setup` anytime to mint a fresh link.
+- **Reverse proxy:** keep `bind` on `127.0.0.1:7443` (or use `socket = "/run/user/1000/mixtape/hub.sock"`) and terminate HTTPS in front of it (for example, `reverse_proxy 127.0.0.1:7443` in Caddy). If you bind a non-loopback address explicitly, the hub warns on startup.
 
 ### Optional Artifacts settings
 
@@ -164,11 +181,12 @@ When you drop newer builds into `dist/`, an owner-signed update carries their SH
 
 ## Passkeys and recovery
 
-- During the first `first_run_minutes` (default 30) while no passkey exists, an allowed Tailscale login can enrol the first passkey in the browser.
+- In **Tailscale mode**, during the first `first_run_minutes` (default 30) while no passkey exists, an allowed Tailscale login can enrol the first passkey in the browser.
+- In **standalone passkey mode (`auth = "passkey"`)**, anonymous browser registration is always disabled: `mxtp hub` prints a one-time 15-minute setup link automatically on first start when no passkey exists.
 - After that window — or if you ever lose your passkeys — run on the hub machine:
 
 ```sh
-mixtape-hub setup
+mxtp hub setup
 ```
 
 This prints a single-use link and QR code valid for 15 minutes. Add a second passkey under **Settings → Passkeys** as a backup.

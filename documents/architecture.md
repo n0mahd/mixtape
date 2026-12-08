@@ -59,9 +59,11 @@ when this page and the code disagree about which crates exist or which paths it 
 | iOS companion app & Safari Web Extension (decision 0113) | `ios/Mixtape/` (SwiftUI app: pairing, Safari Sync status, hub WebView), `ios/MixtapeExtension/` (MV3 Safari Web Extension + native `SafariWebExtensionHandler.swift`), `ios/MixtapeShared/` (Keychain Access Group store, pairing parser, on-device cookie filter & hard blocks, ephemeral `URLSession` hub client), `ios/MixtapeTests/` |
 
 ## Components
-- **mixtape-hub**: runs on whichever machine the user picks. Web UI over Tailscale, git
-  working copies of the knowledge repo and of each registered project repo, the status
-  store, the release builder, the MCP gateway and the keystore.
+- **mixtape-hub**: runs on whichever machine the user picks. Web UI over Tailscale
+  (`auth = "tailscale"`, default) or standalone fail-closed passkey-only mode
+  (`auth = "passkey"`, TCP `bind` and/or Unix socket), git working copies of the knowledge
+  repo and of each registered project repo, the status store, the release builder, the MCP
+  gateway and the keystore.
 - **mixtaped**: one per user account on every machine. Pulls signed releases from the hub,
   verifies them, computes a plan, writes each harness's files, reports status.
 - **Local Mixtape**: `mixtaped ui`, a page mixtaped serves for its own login on `127.0.0.1`
@@ -88,7 +90,7 @@ Built:
 | `mixtape-client` | `mixtaped`: fetch, verify, plan, apply, report; `mixtaped wake`, which starts a pass when the hub stores a newer update; `mixtaped daemon`, which runs the same passes from one process and remembers checked copies in memory; the `mixtaped machines` workstation commands; cookie sync's source and sink (`cookies/`); `mixtaped artifacts` and the Artifacts mirror; and Local Mixtape, the page `mixtaped ui` serves on `127.0.0.1` (axum + askama, built with the hub's stylesheet, script and marks from `crates/mixtape-web/`). |
 | `mixtape-tailscale` | Who a request is from: the login `tailscale serve` sets, believed only on a connection whose user id, as the kernel reports it (`SO_PEERCRED`), is tailscaled's. It doesn't call Tailscale's WhoIs: over a Unix socket the peer's address is only another header. |
 | `mixtape-cli` | `mxtp`: the single release binary and source of truth. Runs client commands everywhere (`mixtape-client`), and on Linux also compiles in `mixtape-hub` (`mxtp hub …`). |
-| `mixtape-hub` | The hub library and binary: configuration, the Unix socket, first run, `mxtp hub` commands. |
+| `mixtape-hub` | The hub library and binary: configuration (`auth = "tailscale"` or `"passkey"`), Unix socket and TCP listeners, first run / bootstrap setup link, `mxtp hub` commands. |
 | `mixtape-keystore` | MCP keys on the hub: one age file per key (X25519, to the hub's own identity), read only into `Secret<T>`; export and restore of an encrypted backup; and `Vault`, opaque blobs encrypted to the same identity under hashed names, which cookie sync uses and `keystore export` leaves out. No serde, no web types. The key files are the default `store` feature; `Secret<T>` alone builds without it, which is how `mixtape-fs` takes it, so mixtaped builds no `age`, scrypt or ML-KEM (`cargo tree -i age -p mixtape-client` finds nothing). |
 | `mixtape-gateway` | The MCP gateway: agents speak Streamable HTTP to it with their machine's gateway token; it checks the token and the server's scope and tool allowlist, adds the key from the keystore and forwards (remote servers) or bridges to a stdio child it runs walled off in a bubblewrap sandbox (hub servers). It reads only `method`, the tool name and `tools/list` results, and logs machine, server, tool and verdict, never arguments or results. |
 
@@ -371,15 +373,23 @@ agent's narrower powers hold whichever front end it came through.
 Planned: `ScopedPath`.
 
 ## Web UI (from phase 1)
-- Reachable only on the hub's Tailscale address, over HTTPS with a ts.net certificate
-  (passkeys require HTTPS). The hub listens on a Unix socket; `tailscale serve` fronts it
-  (`deploy/`).
-- Reading: only Tailscale logins listed in the hub's config, taken from the
-  `Tailscale-User-Login` header that `tailscale serve` sets (decision 0012), and only on
-  connections from tailscaled's user id (`serve_uid`, root by default). A process of the
-  hub's own user that sends the header itself gets a 403 (`mixtape-tailscale`, decision
-  "The login header counts only on tailscaled's connections"). Writing: a passkey session
-  as well (decision 0016).
+- Two access modes (`Access` in `crates/mixtape-web/src/lib.rs`, configured via `auth` in
+  `hub.toml`):
+  - **Tailscale (`auth = "tailscale"`, default):** reachable on the hub's Tailscale address
+    over HTTPS with a ts.net certificate. The hub listens on a Unix socket fronted by
+    `tailscale serve` (`deploy/`). Reading allows Tailscale logins listed in `allowed_logins`
+    from `Tailscale-User-Login` (decision 0012), believed only on connections from
+    tailscaled's user id (`serve_uid`, root by default; a process of the hub's own user
+    forging the header gets `403`, `mixtape-tailscale`). Writing requires a passkey session
+    as well (decision 0016).
+  - **Standalone passkey-only (`auth = "passkey"`):** zero Tailscale dependency; listens on
+    TCP (`bind`, defaulting to `127.0.0.1:7443`) and/or a Unix socket (`socket`) behind an
+    HTTPS reverse proxy, Cloudflare Tunnel, or on loopback for local testing. Fails closed on
+    both reads and writes: unauthenticated browser GETs redirect to `/signin?next=<path>`
+    with zero catalog content, anonymous first-run registration is disabled (first start
+    mints a one-time 15-minute `/setup/<token>` link), `Tailscale-User-Login` and
+    `X-Forwarded-User` headers are ignored, and `/api/*` + `/gateway/*` enforce bearer tokens
+    or rate-limited pairing codes.
 - Strict CSP with no inline script, CSRF tokens (masked afresh in every page),
   `SameSite=Strict` cookies. Pages and JSON are gzip-compressed only for the hub's own
   pages (`Sec-Fetch-Site`), never where a one-time secret or a stream is (`compress.rs`);

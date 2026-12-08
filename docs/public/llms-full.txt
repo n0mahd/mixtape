@@ -135,12 +135,14 @@ git -C ~/Knowledge push -u origin main
 
 Source: https://docs.mixtapeai.dev/install-hub/
 
-The hub (`mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface over Tailscale, signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Linux machine that stays on.
+The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface (over Tailscale or in standalone passkey-only mode behind any HTTPS proxy/tunnel), signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Linux machine that stays on.
 
 ## Requirements
 
-- **Linux with systemd user services.** The hub does not run on macOS or Windows, and containers or WSL without a systemd user session are not supported.
-- **Tailscale** signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page). Passkeys require HTTPS.
+- **Linux with systemd user services** (for the managed service; `mxtp hub` can also be run directly in standalone passkey mode on Linux). The hub does not run on macOS or Windows.
+- **HTTPS transport (choose one):**
+  - **Tailscale mode (`auth = "tailscale"`, default):** Tailscale signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page).
+  - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with any HTTPS reverse proxy (Caddy, nginx) or tunnel (Cloudflare Tunnel), or use `http://localhost:<port>` for local testing. Passkeys require HTTPS (or `localhost`).
 - **`git`** with `user.name` and `user.email` configured (`git config --global user.name …` and `user.email`), because every save creates a commit.
 - **`curl`, `tar`, and `sha256sum`** for prebuilt releases (or Rust via [rustup](https://rustup.rs) matching `rust-toolchain.toml` if building from source).
 - **`bubblewrap` (`bwrap`)** if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap, the hub starts no hub-run MCP servers.
@@ -218,7 +220,22 @@ public_url = "https://hub.example.ts.net:7443"   # passkeys are bound to this or
 ```
 
 > [!IMPORTANT]
-> Passkeys are cryptographically bound to `public_url`. Pick the hostname and port once; omitting `public_url` puts the hub in read-only mode.
+> Passkeys are cryptographically bound to `public_url`. Pick the hostname and port once; omitting `public_url` puts a Tailscale hub in read-only mode (and is refused in `auth = "passkey"` mode).
+
+### Standalone passkey mode (without Tailscale)
+
+To run the hub without Tailscale — behind Caddy, nginx, Cloudflare Tunnel, or on loopback — set `auth = "passkey"` in `~/.config/mixtape/hub.toml` and omit `allowed_logins`:
+
+```toml
+auth = "passkey"
+bind = "127.0.0.1:7443"              # default when neither bind nor socket is set
+knowledge = "~/Knowledge"
+public_url = "https://hub.example.com"  # or "http://localhost:7443" for local testing
+```
+
+- **Fail-closed by default:** unauthenticated browser requests redirect to `/signin` and never see catalog data. `Tailscale-User-Login` and `X-Forwarded-User` headers are ignored; only passkey sessions (for the web UI) and bearer tokens (for `/api/*` and `/gateway/*`) grant access.
+- **One-time bootstrap link:** anonymous browser registration is disabled in passkey mode. When `mxtp hub` starts with zero passkeys, it automatically mints and prints a single-use 15-minute setup URL (`<public_url>/setup/<token>`). Run `mxtp hub setup` anytime to mint a fresh link.
+- **Reverse proxy:** keep `bind` on `127.0.0.1:7443` (or use `socket = "/run/user/1000/mixtape/hub.sock"`) and terminate HTTPS in front of it (for example, `reverse_proxy 127.0.0.1:7443` in Caddy). If you bind a non-loopback address explicitly, the hub warns on startup.
 
 ### Optional Artifacts settings
 
@@ -293,11 +310,12 @@ When you drop newer builds into `dist/`, an owner-signed update carries their SH
 
 ## Passkeys and recovery
 
-- During the first `first_run_minutes` (default 30) while no passkey exists, an allowed Tailscale login can enrol the first passkey in the browser.
+- In **Tailscale mode**, during the first `first_run_minutes` (default 30) while no passkey exists, an allowed Tailscale login can enrol the first passkey in the browser.
+- In **standalone passkey mode (`auth = "passkey"`)**, anonymous browser registration is always disabled: `mxtp hub` prints a one-time 15-minute setup link automatically on first start when no passkey exists.
 - After that window — or if you ever lose your passkeys — run on the hub machine:
 
 ```sh
-mixtape-hub setup
+mxtp hub setup
 ```
 
 This prints a single-use link and QR code valid for 15 minutes. Add a second passkey under **Settings → Passkeys** as a backup.
@@ -2029,12 +2047,21 @@ When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each har
 
 Source: https://docs.mixtapeai.dev/security/
 
-Mixtape distributes instructions, skills, hooks, and MCP servers that shape what your agents execute. Its security model is designed around verifiable updates, strict separation of secrets, and zero exposure to the public internet.
+Mixtape distributes instructions, skills, hooks, and MCP servers that shape what your agents execute. Its security model is designed around verifiable updates, strict separation of secrets, and fail-closed access control.
 
-## Two locks on the hub
+## Locks on the hub
 
-1. **Private Tailscale network (`allowed_logins` + `serve_uid`).** The hub never listens on a public network port. It binds a private Unix socket fronted by `tailscale serve` over Tailscale HTTPS. Only Tailscale logins listed in `allowed_logins` can read the hub; other logins and tagged devices receive `403`. The hub trusts the `Tailscale-User-Login` header **only** on connections whose kernel socket peer UID (`SO_PEERCRED`) matches `serve_uid` (`0` / root by default).
-2. **WebAuthn passkeys.** Every browser write requires an authenticated passkey session (24 hours) and a masked per-response CSRF token. Security-sensitive actions — adding or removing a passkey, creating a CLI token, setting or removing MCP secrets, revoking a machine's gateway token, exporting keystore keys, switching cookie sync to Blocklist or revoking all cookies — require a passkey re-verification, which then covers subsequent sensitive actions in that session for **24 hours**. The desktop app can't use passkeys itself: it signs in and confirms sensitive actions by showing a 6-digit code that you approve with a fresh passkey tap in your browser, and only the app session that asked receives the session or 24-hour verification.
+The hub supports two authentication modes configured via `auth` in `hub.toml`:
+
+1. **Tailscale mode (`auth = "tailscale"`, default — two locks):**
+   - **Private Tailscale network (`allowed_logins` + `serve_uid`).** The hub never listens on a network port. It binds a private Unix socket fronted by `tailscale serve` over Tailscale HTTPS. Only Tailscale logins listed in `allowed_logins` can read the hub; other logins and tagged devices receive `403`. The hub trusts the `Tailscale-User-Login` header **only** on connections whose kernel socket peer UID (`SO_PEERCRED`) matches `serve_uid` (`0` / root by default).
+   - **WebAuthn passkeys** guard every browser write and sensitive action.
+2. **Standalone passkey mode (`auth = "passkey"` — fail-closed, no Tailscale):**
+   - **Passkey sessions for all reads and writes.** Unauthenticated browser requests to hub pages redirect to `/signin` and never see catalog content, hub metadata, or navigation flags. `Tailscale-User-Login` and `X-Forwarded-User` headers are completely ignored, and setting `allowed_logins` or `serve_uid` is rejected at startup.
+   - **No anonymous first-run window.** An exposed hub cannot be hijacked before setup: first-run browser registration without a setup token is disabled (`403`). On first start with zero passkeys, `mxtp hub` mints a single-use, 15-minute `/setup/<token>` link (and `mxtp hub setup` mints fresh ones anytime).
+   - **Loopback by default.** Listens on `127.0.0.1:7443` (or an explicit `bind` / `socket`) behind your HTTPS reverse proxy or tunnel. Non-browser APIs (`/api/*`, `/gateway/*`) enforce their own constant-time hashed bearer tokens or rate-limited pairing codes and return `401` when unauthenticated.
+
+In both modes, every browser write requires an authenticated passkey session (24 hours, `__Host-mixtape` `Secure; HttpOnly; SameSite=Strict` cookie) and a masked per-response CSRF token. Security-sensitive actions — adding or removing a passkey, creating a CLI token, setting or removing MCP secrets, revoking a machine's gateway token, exporting keystore keys, switching cookie sync to Blocklist or revoking all cookies — require a passkey re-verification, which then covers subsequent sensitive actions in that session for **24 hours**. The desktop app can't use passkeys itself: it signs in and confirms sensitive actions by showing a 6-digit code that you approve with a fresh passkey tap in your browser, and only the app session that asked receives the session or 24-hour verification.
 
 ## Passkeys, background sync, and verified updates
 

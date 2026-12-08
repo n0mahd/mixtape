@@ -3853,3 +3853,48 @@ machine fault at all: a global skill whose only project has its own skill of tha
   every nav lamp is visually distinct; gateway denials/errors stand out immediately in red;
   and pending machine proposals on `/memory` appear above the fold even with hundreds of
   notes.
+
+## 00XX · 2026-12-08 · Standalone passkey-only hub mode and TCP listener
+
+- **Context.** `mxtp` clients (`mixtape-client`, `desktop`, `ios`) already communicate with
+  any `hub_url` over plain HTTPS and bearer tokens with zero Tailscale coupling. Only
+  `mixtape-hub` and `mixtape-web`'s `Access` gate required a Tailscale tailnet (`UnixListener`
+  + `SO_PEERCRED` + `Tailscale-User-Login` + non-empty `allowed_logins`). Running the hub on
+  localhost, a LAN, behind Caddy/nginx, behind Cloudflare Tunnel, or behind a consumer relay
+  requires a standalone mode that fails closed without Tailscale.
+- **Decision.**
+  - **Config (`crates/mixtape-hub/src/lib.rs`).** Add `auth = "tailscale" | "passkey"`
+    (optional; defaults to `"tailscale"` for 100% backwards compatibility) and `bind` (TCP
+    `IP:port`, usable alongside or instead of `socket` in passkey mode). When `auth = "passkey"`:
+    - `allowed_logins` and `serve_uid` must be omitted/empty (refused at startup so operators
+      never assume Tailscale headers are checked when they are ignored).
+    - `public_url` is required and must be `https://...` (or `http://localhost:<port>` for
+      local dev/testing; IP addresses are rejected with a clear hint because WebAuthn RP IDs
+      require a domain name).
+    - If neither `bind` nor `socket` is set, the hub defaults to loopback `127.0.0.1:7443`
+      (never silently binding `0.0.0.0`) and warns clearly if a non-loopback `bind` is chosen.
+    - When starting with 0 registered passkeys, `mxtp hub` automatically mints a single-use
+      15-minute setup token via `mixtape_signer::setup::issue` and prints the clickable
+      `<public_url>/setup/<token>` link. `mxtp hub setup` mints fresh links anytime.
+  - **Fail-closed `Access::PasskeyOnly` (`crates/mixtape-web/src/lib.rs`, `edit.rs`).**
+    - Completely ignores `Tailscale-User-Login` and `X-Forwarded-User` headers and `Peer` UIDs.
+    - Fails closed on both reads and writes: unauthenticated browser `GET`/`HEAD` requests to
+      hub pages redirect (`303 See Other`) to `/signin?next=<safe_path>` with zero catalog
+      content; unauthenticated mutations return `401 Unauthorized`.
+    - Only static assets (`/static/*`, `/sw.js`, `/favicon.ico`, `/manifest.webmanifest`),
+      sign-in/setup/auth ceremonies (`/signin`, `/setup/*`, `/auth/*`), self-authenticated
+      bearer/pairing routes (`/api/*`, `/gateway/*`), machine install endpoints (`/install`,
+      `/install/*`), and HMAC-granted sandboxed artifact preview subresources (`/a/~*`) pass
+      through the session gate; every API and gateway endpoint enforces its own constant-time
+      hashed bearer token or rate-limited pairing code.
+    - Anonymous first-run browser registration (`Authority::FirstRun`) is unconditionally
+      disabled in `PasskeyOnly` mode so an exposed hub cannot be hijacked before the owner
+      opens their one-time setup link.
+    - Unauthenticated `/signin` and `/setup/{token}` pages in `PasskeyOnly` mode never read
+      the store or leak hub name, nav flags, projects, machines, or problem counts, and omit
+      Tailscale-specific copy.
+- **Consequences.** Existing Tailscale hubs continue working unchanged with zero config
+  migration. Non-Tailscale deployments can run `mxtp hub` behind any HTTPS reverse proxy,
+  tunnel, or locally on loopback using WebAuthn passkeys and bearer tokens alone. Verified by
+  unit and integration tests in `crates/mixtape-web/src/passkey_only_tests.rs` and
+  `crates/mixtape-hub/src/lib.rs`.
