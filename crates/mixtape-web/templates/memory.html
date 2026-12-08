@@ -35,6 +35,7 @@
 {% endif %}
 
 <div id="results" class="sections">
+  {% include "from_machines.html" %}
   <section class="section" id="in-mixtape" data-fold="memory-mixtape">
     <div class="section-head is-collapsible">
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
@@ -51,9 +52,9 @@
       {% if v.rows.is_empty() %}
       <p class="empty">{% if v.total == 0 %}No memory for this {% if v.project.is_some() %}project{% else %}scope{% endif %} yet.{% else %}No note matches.{% endif %}</p>
       {% else %}
-      <ul class="rows">
+      <ul class="rows"{% if !v.filtered() && v.rows.len() > 15 %} data-capped="15"{% endif %}>
         {% for r in v.rows %}
-        <li{% if v.select && page.signed_in && v.project.is_none() %} class="pick"{% endif %}>
+        <li{% if v.select && page.signed_in && v.project.is_none() %} class="pick"{% endif %}{% if !v.filtered() && loop.index0 >= 15 %} hidden{% endif %}>
           {% if v.select && page.signed_in && v.project.is_none() %}<input class="pick-box" type="checkbox" form="bulk" name="f" value="{{ r.file }}" id="pick-{{ loop.index }}"><label class="sr" for="pick-{{ loop.index }}">Choose {{ r.name }}</label>{% endif %}
           <a class="row" href="{{ r.href }}"{% if !r.description.is_empty() %} title="{{ r.description }}"{% endif %}>
             <span class="row-main">
@@ -67,10 +68,12 @@
         </li>
         {% endfor %}
       </ul>
+      {% if !v.filtered() && v.rows.len() > 15 %}
+      <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{ v.rows.len() - 15 }} remaining)</button></div>
+      {% endif %}
       {% endif %}
     </div>
   </section>
-  {% include "from_machines.html" %}
   {% include "outside_memory.html" %}
 </div>
 {% endblock %}

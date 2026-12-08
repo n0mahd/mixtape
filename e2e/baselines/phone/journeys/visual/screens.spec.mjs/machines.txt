@@ -1,7 +1,9 @@
 Machines
 2 machines · 1 reporting
-Add a machineGives you one command to paste on it. It installs mixtaped and pairs it.
+Add a machineGives you one command to paste on it. It installs mxtp and pairs it.
 Add a machine
+Status refreshes automatically every 10 s.
+Refresh status
 verify-hub
 Hub
 0 agents
@@ -9,4 +11,5 @@ laptop
 Not paired yet
 Remove
 Remove laptop?
+Cancel
 Remove

@@ -1,6 +1,7 @@
 # Slash commands and subagents
 
 ## Routes
+- `POST /settings/subagents`
 - `GET /subagents`
 - `GET /subagents/new`
 - `POST /subagents/new`
@@ -31,18 +32,22 @@
     and reported.
   - Both commands and subagents must pass `installable_text` (<= 256 KiB, UTF-8, no
     external symlink), match the pinned bytes in the signed commit, and parse.
-- **Subagents**: a primary rail section (right after Skills, sharing stripe 1 red) and a
-  Home count tile. **In Mixtape** lists each definition with its description, or its problem
-  with the red "!"; **Outside Mixtape** lists regular `*.md` files in agents' folders on
-  the hub's machine (New, Same, Differs, Blocked), with Import, Compare, and Leave it
-  outside. Non-empty lists show a client-side live filter with Clear.
+- **Subagents**: an opt-in primary rail section (off by default in Settings → Subagents;
+  visiting `/subagents` while off renders the off-state page with a Turn on button). When
+  enabled it sits right after MCP wearing its indigo stripe (`#7C6CF0`) and adds a Home
+  count tile right after MCP. **In Mixtape** lists each definition with its description, or
+  its problem with the red "!"; **Outside Mixtape** lists regular `*.md` files in agents'
+  folders on the hub's machine (New, Same, Differs, Blocked), with Import, Compare, and
+  Leave it outside. Non-empty lists show a client-side live filter with Clear.
 - **Detail, New, Edit, Delete**: rendered sanitised prompt + facts panel; New creates a
   starter file; Edit checks frontmatter (`name` + `description`, <= 256 KB, UTF-8) and
   refuses stale saves (409); every change is one Knowledge commit through `mixtape-web::change`.
 
 ## How to get to it (owner's view)
-Rail **Subagents** (or the Home **Subagents** tile) → **New subagent**, a row, or an outside row's
-drawer. Slash commands are placed on machines by `mixtaped run` (no hub page yet).
+Enable **Settings → Subagents** (or visit `/subagents` and press **Turn on Subagents**),
+then open rail **Subagents** (below **MCP**) or the Home **Subagents** tile → **New subagent**,
+a row, or an outside row's drawer. Slash commands are placed on machines by `mixtaped run` (no
+hub page yet).
 
 ## Journeys
 - `e2e/journeys/catalog/subagents.spec.mjs`: list, create, view, edit, delete, bring in, compare and take theirs, leave outside.

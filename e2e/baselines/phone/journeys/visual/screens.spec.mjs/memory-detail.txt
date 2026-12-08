@@ -5,6 +5,13 @@ Why: status lies.
 Kindfeedback
 Hostall
 File~/Knowledge/memory/verify-outcomes.md
+Confirm what the user sees before claiming a fix worked.
+**Why:** status lies.
+Copy raw markdown
+Duplicate note
+New note name
+Cancel
+Duplicate
 Linked from
 user-tz
 Delete note

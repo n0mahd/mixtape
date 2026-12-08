@@ -6,7 +6,8 @@
 //! Each handler checks the passkey session and CSRF token, calls
 //! [`crate::subagent_ops`] for the change and commits it through
 //! [`crate::change::commit_change`]; reading goes through `mixtape_fs::subagents`.
-//! Subagents sit in the primary rail right after Skills, sharing stripe 1 (red).
+//! Subagents is opt-in (off by default in Settings); when enabled it sits in the primary
+//! rail right after MCP wearing its own indigo stripe.
 
 use std::collections::HashSet;
 
@@ -60,10 +61,64 @@ pub(crate) struct ListView {
 }
 
 #[derive(Template)]
+#[template(path = "subagents_off.html")]
+struct OffPage {
+    page: Page,
+}
+
+#[derive(Template)]
 #[template(path = "subagents.html")]
 struct ListPage {
     page: Page,
     v: ListView,
+}
+
+/// Whether the owner turned Subagents on in Settings.
+pub(crate) fn enabled(s: &AppState) -> bool {
+    s.writer.as_ref().is_some_and(|w| w.settings().subagents)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SwitchForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    next: String,
+}
+
+crate::change::csrf_field!(SwitchForm);
+
+/// POST /settings/subagents: turns the Subagents section on or off.
+pub(crate) async fn settings_save(
+    headers: HeaderMap,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<SwitchForm>>,
+) -> Result<Response, AppError> {
+    let on = match f.mode.as_str() {
+        "on" | "true" | "1" => true,
+        "off" | "false" | "0" => false,
+        _ => {
+            return Ok(crate::change::form_error(
+                &headers,
+                AppError::Bad("Subagents must be on or off.".into()),
+            ));
+        }
+    };
+    if let Err(e) = w.save_settings(crate::edit::Settings {
+        subagents: on,
+        ..w.settings()
+    }) {
+        return Ok(crate::change::form_error(&headers, AppError::Bad(e)));
+    }
+    let next = if f.next.is_empty() {
+        "/settings#subagents".to_owned()
+    } else {
+        crate::auth::safe_next(&f.next)
+    };
+    Ok(crate::edit::settings_saved(&headers, &next))
 }
 
 fn keep_of(s: &AppState) -> Keep {
@@ -126,7 +181,7 @@ fn subagents_detail(stored: usize, outside: usize) -> String {
     }
 }
 
-/// Home's Subagents tile, wearing stripe 1 (red) beside Skills.
+/// Home's Subagents tile, wearing the indigo stripe right after MCP when enabled.
 pub(crate) fn home_tile(s: &AppState) -> crate::views::Tile {
     let v = list_view(s);
     crate::views::Tile {
@@ -158,7 +213,13 @@ pub(crate) async fn list(
     State(s): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<ListQuery>,
-) -> Result<Html<String>, AppError> {
+) -> Result<Response, AppError> {
+    if !enabled(&s) {
+        let frame = s.frame().await?;
+        let mut page = s.page_frame(&headers, LIST, "Subagents", &frame);
+        q.apply(&mut page, &s);
+        return Ok(Html(OffPage { page }.render()?).into_response());
+    }
     let snap = s.snapshot().await?;
     let v = list_view(&s);
     let mut page = s.page(&headers, LIST, "Subagents", &snap, &Scope::Global, false);
@@ -168,7 +229,7 @@ pub(crate) async fn list(
         v.outside.len()
     );
     q.apply(&mut page, &s);
-    Ok(Html(ListPage { page, v }.render()?))
+    Ok(Html(ListPage { page, v }.render()?).into_response())
 }
 
 // ---------------------------------------------------------------- one definition

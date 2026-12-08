@@ -161,6 +161,17 @@
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
   </section>
+  <section class="section" id="subagents">
+    <div class="section-head"><h2>Subagents</h2><span class="count">{% if subagents %}On{% else %}Off{% endif %}</span></div>
+    <form method="post" action="/settings/subagents" class="setting-row">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="mode" value="{% if subagents %}off{% else %}on{% endif %}">
+      <input type="hidden" name="next" value="/settings#subagents">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ subagents }}" aria-describedby="info-subagents"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Subagents</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{% if subagents %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Subagents" aria-expanded="false" aria-controls="info-subagents">i</button><span class="info-pop" role="tooltip" id="info-subagents">Sync custom subagent definitions for Claude Code and Codex across your machines. Turning it off hides the Subagents section from the hub; existing definitions stay untouched.</span></span></span>
+      {% if subagents %}<a class="button-plain button-small" href="/subagents">Open Subagents</a>{% endif %}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
   {% if let Some(on) = cookies %}
   <section class="section" id="browser-signins">
     <div class="section-head"><h2>Cookies</h2><span class="count">{% if on %}On{% else %}Off{% endif %}</span></div>

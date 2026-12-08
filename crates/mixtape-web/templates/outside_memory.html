@@ -19,9 +19,9 @@
   {% for g in outside.groups %}
   <h3 class="sub-head">{{ g.project }} <span class="mono muted">{{ crate::views::breakable(g.folder)|safe }}</span></h3>
   {% if let Some(p) = g.problem %}<p class="marginalia warn-note">{{ p }}</p>{% endif %}
-  <ul class="rows">
+  <ul class="rows"{% if g.rows.len() > 15 %} data-capped="15"{% endif %}>
     {% for n in g.rows %}
-    <li><div class="row static">
+    <li{% if loop.index0 >= 15 %} hidden{% endif %}><div class="row static">
       <span class="row-main"><span class="row-name mono-name">{{ n.file }}</span></span>
       <span class="row-kind{% if n.state == "differs" %} warn{% endif %}">{{ n.label }}</span>
       {% if page.signed_in && n.state != "same" %}
@@ -45,14 +45,20 @@
     </div></li>
     {% endfor %}
   </ul>
+  {% if g.rows.len() > 15 %}
+  <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{ g.rows.len() - 15 }} remaining)</button></div>
+  {% endif %}
   {% endfor %}
   {% if !outside.stray.is_empty() %}
   <h3 class="sub-head">Projects Mixtape doesn't know <details class="info"><summary aria-label="How to bring these in">i</summary><p>Add the project to Mixtape to bring these in.</p></details></h3>
-  <ul class="rows">
+  <ul class="rows"{% if outside.stray.len() > 15 %} data-capped="15"{% endif %}>
     {% for (name, key, n) in outside.stray %}
-    <li><div class="row static" title="{{ key }}"><span class="row-main"><span class="row-name mono-name">{{ name }}</span></span><span class="row-meta">{{ n }} {% if *n == 1 %}note{% else %}notes{% endif %}</span></div></li>
+    <li{% if loop.index0 >= 15 %} hidden{% endif %}><div class="row static" title="{{ key }}"><span class="row-main"><span class="row-name mono-name">{{ name }}</span></span><span class="row-meta">{{ n }} {% if *n == 1 %}note{% else %}notes{% endif %}</span></div></li>
     {% endfor %}
   </ul>
+  {% if outside.stray.len() > 15 %}
+  <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{ outside.stray.len() - 15 }} remaining)</button></div>
+  {% endif %}
   {% endif %}
   {% if !page.signed_in && page.can_sign_in && outside.new > 0 %}<p><a class="link-cap" href="/signin?next=/memory">Sign in to import</a></p>{% endif %}
   </div>

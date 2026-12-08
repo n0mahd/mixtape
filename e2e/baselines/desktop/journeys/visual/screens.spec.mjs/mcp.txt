@@ -4,6 +4,9 @@ On
 Skipped
 Problem
 Not for this agent
+Activity log
+Unified lazy MCP endpoint: http://localhost:PORT/gateway/all Copy
+Stdio clients: mxtp mcp-proxy all Copy
 SecretsiEncrypted on the hub and never committed to git. Store API keys, tokens or sensitive env vars here, then reference one as {secret:name}. Plain non-secret env vars go directly in a server's Env field.0
 Add secret
 Name

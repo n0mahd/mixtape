@@ -451,6 +451,7 @@ async fn hook_changes_need_a_session_and_its_csrf_token() {
 const PLANNER: &str = "---\nname: planner\ndescription: Plans work\n---\nPlan.\n";
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // covers both off and on states for Subagents
 async fn the_subagents_page_lists_mixtape_s_and_this_machine_s() {
     let theirs = "---\nname: reviewer\ndescription: Mine\n---\nMy way.\n";
     let hub = hub(
@@ -469,22 +470,62 @@ async fn the_subagents_page_lists_mixtape_s_and_this_machine_s() {
             ("Odd Name.md", "---\nname: x\ndescription: d\n---\n"),
         ],
     );
-    let skills = get(&hub, "/skills").await;
+    // Off by default: hidden from nav rail and Home tiles; /subagents shows off-state page.
+    let skills_off = get(&hub, "/skills").await;
     assert!(
-        skills.contains(r#"href="/subagents" title="Subagents""#),
-        "{skills}"
+        !skills_off.contains(r#"href="/subagents" title="Subagents""#),
+        "Subagents hidden from nav while off"
+    );
+    let home_off = get(&hub, "/").await;
+    assert!(
+        !home_off.contains(r#"href="/subagents""#),
+        "Subagents hidden from Home while off"
+    );
+    let off_page = get(&hub, "/subagents").await;
+    assert!(off_page.contains("Subagents are off"), "{off_page}");
+    assert!(
+        off_page.contains("action=\"/settings/subagents\"")
+            && off_page.contains("Turn on Subagents"),
+        "signed-in off page offers a one-click Turn on button"
+    );
+    assert!(
+        off_page.contains("title-stripe stripe-subagents"),
+        "off page still wears the indigo title stripe"
+    );
+    let (_, _, signed_out_off) = get_as(&hub, "/subagents", false).await;
+    assert!(signed_out_off.contains("Sign in") && !signed_out_off.contains("Turn on Subagents"));
+
+    // Turn Subagents on via Settings toggle.
+    let (status, location, body) = post(
+        &hub,
+        "/settings/subagents",
+        &[("mode", "on"), ("next", "/subagents")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(location, "/subagents");
+
+    // On: appears in nav immediately below MCP (before Machines) and on Home right after MCP.
+    let skills = get(&hub, "/skills").await;
+    let mcp_at = skills.find(r#"href="/mcp" title="MCP""#).unwrap();
+    let sub_at = skills
+        .find(r#"href="/subagents" title="Subagents""#)
+        .unwrap();
+    let machines_at = skills.find(r#"href="/machines" title="Machines""#).unwrap();
+    assert!(
+        mcp_at < sub_at && sub_at < machines_at,
+        "Subagents sits immediately below MCP and before Machines"
     );
     let home = get(&hub, "/").await;
-    assert!(
-        home.contains(r#"href="/subagents""#) && home.contains("Subagents"),
-        "{home}"
-    );
+    let home_mcp = home.find(r#"href="/mcp""#).unwrap();
+    let home_sub = home.find(r#"href="/subagents""#).unwrap();
+    assert!(home_mcp < home_sub, "Home Subagents tile sits after MCP");
 
     let page = get(&hub, "/subagents").await;
     assert!(page.contains("<h1>Subagents</h1>"));
     assert!(
         page.contains("stripe-subagents"),
-        "top-level section wears stripe 1"
+        "top-level section wears the indigo stripe"
     );
     assert!(
         page.contains(r#"id="subagents-filter""#),
@@ -509,6 +550,13 @@ async fn the_subagents_page_lists_mixtape_s_and_this_machine_s() {
     let (_, _, signed_out) = get_as(&hub, "/subagents", false).await;
     assert!(!signed_out.contains("href=\"/subagents/new\""));
     assert!(!signed_out.contains("action=\"/import/subagent\""));
+
+    // Turn back off: hidden again cleanly without touching files.
+    let (status, location, _) = post(&hub, "/settings/subagents", &[("mode", "off")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/settings#subagents");
+    assert!(get(&hub, "/subagents").await.contains("Subagents are off"));
+    assert!(hub.knowledge.join("agents/reviewer.md").exists());
 }
 
 #[tokio::test]
@@ -738,6 +786,8 @@ async fn bring_in_compare_take_theirs_and_leave_outside() {
         placements.contains("subagent:~/.claude/agents/scratch.md"),
         "{placements}"
     );
+    let (status, _, _) = post(&hub, "/settings/subagents", &[("mode", "on")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
     let page = get(&hub, "/subagents").await;
     assert!(
         !page.contains(&key("scratch.md")),
@@ -771,6 +821,7 @@ async fn subagent_changes_need_a_session_and_its_csrf_token() {
     );
     let key = "subagent:~/.claude/agents/planner.md";
     for (path, fields) in [
+        ("/settings/subagents", vec![("mode", "on")]),
         ("/subagents/new", vec![("name", "x"), ("description", "d")]),
         (
             "/subagents/reviewer/edit",

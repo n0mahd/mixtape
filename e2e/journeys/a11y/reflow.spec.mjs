@@ -77,7 +77,7 @@ for (const width of [412, 390, 360, 320]) {
       await settle(owner);
       await shot(owner, `top bar at ${width}px`);
       const bar = owner.locator("nav.rail");
-      for (const name of ["Mixtape home", "Skills", "Subagents", "Instructions", "Memory", "Hooks", "MCP", "Machines", "Settings", "Sign out"]) {
+      for (const name of ["Mixtape home", "Skills", "Instructions", "Memory", "Hooks", "MCP", "Machines", "Settings", "Sign out"]) {
         const target = bar.getByRole(name === "Sign out" ? "button" : "link", { name });
         await expect(target, `${name} in the top bar`).toBeVisible();
         const box = await target.boundingBox();
@@ -103,11 +103,14 @@ for (const width of [412, 390, 360, 320]) {
   });
 }
 
-test("the top bar keeps Settings and Sign out unclipped with 12 icons (Cookies + Artifacts enabled) at 390px and 320px", async ({ owner }, info) => {
+test("the top bar keeps Settings and Sign out unclipped with 12 icons (Subagents + Cookies + Artifacts enabled) at 390px and 320px", async ({ owner }, info) => {
   test.skip(info.project.name !== "phone", "mobile top bar check");
   const full = info.project.use.viewport;
   try {
-    // Turn on Cookies (passkey confirm) and Artifacts in Settings so all 12 nav items appear.
+    // Turn on Subagents, Cookies (passkey confirm), and Artifacts in Settings so all 12 nav items appear.
+    await owner.goto("/settings#subagents");
+    await owner.locator("#subagents").getByRole("switch", { name: /Subagents/ }).click();
+    await expect(owner.locator("#subagents").getByRole("switch", { name: /Subagents/ })).toHaveAttribute("aria-checked", "true");
     await owner.goto("/cookies");
     await owner.getByRole("button", { name: "Turn on…" }).click();
     await expect(owner.getByRole("heading", { name: "Machines", level: 2 })).toBeVisible();
@@ -142,7 +145,7 @@ test("the top bar keeps Settings and Sign out unclipped with 12 icons (Cookies +
         expect(navOverflow, `nav overflow at ${width}px`).toBe(0);
       }
       // Every section link is reachable (scrolling .nav if needed at <= 360px).
-      for (const name of ["Cookies", "Artifacts"]) {
+      for (const name of ["Subagents", "Cookies", "Artifacts"]) {
         const link = bar.getByRole("link", { name });
         await link.scrollIntoViewIfNeeded();
         await expect(link, `${name} reachable at ${width}px`).toBeVisible();

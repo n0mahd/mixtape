@@ -3809,3 +3809,47 @@ machine fault at all: a global skill whose only project has its own skill of tha
   ever leave a source device or linger in hub state. Verified by unit and integration tests
   in `mixtape-core`, `mixtape-client`, and `crates/mixtape-web/tests/cookies.rs`, and the
   `expose_sites` invariant in `crates/mixtape-gateway/tests/expose_sites.rs`.
+
+## 00XX · 2026-12-08 · Opt-in Subagents, distinct spectral nav stripes, and scalable Activity & Memory views
+
+- **Context.** Real-scale hub usage surfaced three UX issues:
+  1. Showing **Subagents** unconditionally beside Skills gave three nav items the same red
+     lamp (`#FF4436`), crowded the sidebar for owners who don't use custom subagents, and
+     left a 7-tile orphan row on Home when Cookies was enabled.
+  2. `/mcp/activity` reused `.mcp-grid` (40px centered matrix columns), crushing timestamps
+     into multi-line stacks, rendering `Denied` and `Error` in the same teal pill as
+     `Allowed`, and dumping 200 rows unpaginated.
+  3. `/memory` dumped 150+ unpaginated rows in `In Mixtape`, burying `From your machines`
+     proposals and `Outside Mixtape` notes thousands of pixels below the fold.
+- **Decision.**
+  - **Opt-in Subagents (`Settings::subagents`, default `false`).** Persisted in
+    `<state>/settings.json` alongside `cookies`, toggled via `POST /settings/subagents`
+    from **Settings → Subagents** (or `/api/admin/settings`). Off by default: hidden from
+    the rail, mobile nav, and Home count tiles; visiting `/subagents` directly renders
+    `subagents_off.html` with a one-click Turn on button. When enabled, Subagents sits
+    immediately below **MCP** in the rail (`Skills`, `Instructions`, `Memory`, `Hooks`,
+    `MCP`, `Subagents`, `Cookies`, divider, `Machines`, `Artifacts`) and right after MCP on
+    Home. Direct detail/edit/API routes stay compatible so existing links and agent review
+    tools never break.
+  - **Distinct spectral nav stripes.** Keep the 3px top cassette trim and emblem strictly
+    on the five brand cassette colours (`--brand-1..5`: `#FF4436`, `#FF8A1F`, `#FFB800`,
+    `#3DBE7A`, `#3EC6E0`). Give every primary nav section its own unique stripe colour in
+    spectral order: Skills `#FF4436`, Instructions `#FF8A1F`, Memory `#FFB800`, Hooks
+    `#3DBE7A`, MCP `#3EC6E0`, Subagents `#7C6CF0` (indigo), and Cookies `#D85AA8`
+    (magenta) — zero duplicate red lamps.
+  - **Full-width `/mcp/activity` table, semantic verdict badges, and pagination.** Replace
+    `.mcp-grid` on `/mcp/activity` with a dedicated full-width `.activity-table` (single-line
+    `white-space: nowrap` timestamps on desktop, clean stacked cards with zero horizontal
+    overflow at `<= 720px`), distinct semantic badges (`badge-ok` for Allowed/Approved,
+    `badge-problem` in `--problem` red for Denied/Declined/Error, `badge-warn` in amber for
+    Needs approval), and 25-row progressive pagination (`.rows-more`, bypassed while filters
+    are active so search surfaces every matching entry across the full log).
+  - **Paginated `/memory` and inbox-first proposals.** Render `From your machines` above
+    `In Mixtape` whenever pending proposals exist (`> 0`), progressively paginate
+    `In Mixtape` (first 15 rows, revealing 30 per click via `.rows-more`; live filtering
+    searches all rows and shows every match) and paginate `Outside Mixtape` groups past 15
+    rows.
+- **Consequences.** Home stays a balanced 5-tile (or 3×2 with Cookies) grid by default;
+  every nav lamp is visually distinct; gateway denials/errors stand out immediately in red;
+  and pending machine proposals on `/memory` appear above the fold even with hundreds of
+  notes.

@@ -181,6 +181,24 @@
       toggleAutoRefresh(autoBtn);
       return;
     }
+    var moreBtn = event.target.closest("[data-show-more]");
+    if (moreBtn) {
+      var wrap = moreBtn.parentElement;
+      var prev = wrap && wrap.previousElementSibling;
+      var list = prev && (prev.matches("[data-capped]") ? prev : prev.querySelector("[data-capped]"));
+      if (list) {
+        var step = parseInt(moreBtn.getAttribute("data-show-more"), 10) || 10;
+        var hidden = Array.prototype.filter.call(list.children, function (el) { return el.hidden; });
+        for (var i = 0; i < step && i < hidden.length; i++) hidden[i].hidden = false;
+        var left = hidden.length - step;
+        if (left > 0) moreBtn.textContent = "Show more (" + left + " remaining)";
+        else wrap.remove();
+        document.querySelectorAll("[data-select-count]").forEach(function (el) {
+          syncBulk(el.getAttribute("data-select-count"));
+        });
+      }
+      return;
+    }
   });
 
   // Pickers marked data-autosubmit submit their form when changed; bulk checkboxes update counts.
@@ -792,22 +810,6 @@
   });
   document.addEventListener("DOMContentLoaded", note);
 })();
-
-// Show more for long lists in Settings (capped at 10 rows initially).
-document.addEventListener("click", function (event) {
-  var button = event.target.closest("[data-show-more]");
-  if (!button) return;
-  var wrap = button.parentElement;
-  var prev = wrap && wrap.previousElementSibling;
-  var list = prev && (prev.matches("[data-capped]") ? prev : prev.querySelector("[data-capped]"));
-  if (!list) return;
-  var step = parseInt(button.getAttribute("data-show-more"), 10) || 10;
-  var hidden = Array.prototype.filter.call(list.children, function (el) { return el.hidden; });
-  for (var i = 0; i < step && i < hidden.length; i++) hidden[i].hidden = false;
-  var left = hidden.length - step;
-  if (left > 0) button.textContent = "Show more (" + left + " remaining)";
-  else wrap.remove();
-});
 
 // Drawers that wait until opened (decision "Immutable static assets, BREACH-gated
 // compression, SVG sprites, lazy drawers, and POST fragment settles"). A closed skill row on

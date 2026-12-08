@@ -1,8 +1,4 @@
 Subagents
-1 in Mixtape · 0 outside
-Claude Code's subagents, linked into ~/.claude/agents on every machine.
-New subagent
-IIn Mixtape1
-reviewerReviews a diff for bugs
-IIOutside Mixtape0
-No agent on this machine has subagents of its own.
+Subagents are offiSync custom subagent definitions for Claude Code and Codex across your machines. Turning it off hides the Subagents section from the hub; existing definitions stay untouched.
+Subagents are hidden until you turn them onTurn on Subagents to create, edit, and import custom subagent definitions for Claude Code and Codex. You can also manage this in Settings.
+Turn on Subagents

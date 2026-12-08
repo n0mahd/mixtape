@@ -52,36 +52,35 @@
     {% if rows.is_empty() %}
     <p class="empty">{% if self.has_filters() %}No matching gateway calls. <a class="link-cap" href="/mcp/activity">Clear filters</a>{% else %}No gateway calls recorded yet.{% endif %}</p>
     {% else %}
-    <div class="grid-wrap">
-      <table class="mcp-grid">
+    <div class="activity-table-wrap">
+      <table class="activity-table">
         <thead>
           <tr>
-            <th scope="col">When</th>
-            <th scope="col">Ref</th>
-            <th scope="col">Machine</th>
-            <th scope="col">Server</th>
-            <th scope="col">Tool</th>
-            <th scope="col">Verdict</th>
-            <th scope="col">Duration</th>
-            <th scope="col">Detail</th>
+            <th scope="col" class="col-when">When</th>
+            <th scope="col" class="col-tool">Server · Tool</th>
+            <th scope="col" class="col-machine">Machine</th>
+            <th scope="col" class="col-verdict">Verdict</th>
+            <th scope="col" class="col-duration">Duration</th>
+            <th scope="col" class="col-detail">Detail</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody{% if !self.has_filters() %} data-capped="25"{% endif %}>
           {% for r in rows %}
-          <tr>
-            <td>{{ r.when }}</td>
-            <td class="mono">{% if r.call_ref.is_empty() %}—{% else %}{{ r.call_ref }}{% endif %}</td>
-            <td>{{ r.machine }}</td>
-            <td class="mono">{{ r.server }}</td>
-            <td class="mono">{{ r.tool }}</td>
-            <td><span class="badge">{{ r.verdict_label }}</span></td>
-            <td class="mono">{{ r.duration }}</td>
-            <td>{{ r.reason }}</td>
+          <tr{% if !self.has_filters() && loop.index0 >= 25 %} hidden{% endif %}>
+            <td class="col-when mono muted">{{ r.when }}</td>
+            <td class="col-tool"><span class="activity-server mono">{{ r.server }}</span><span class="activity-sep" aria-hidden="true">·</span><span class="activity-tool mono">{{ r.tool }}</span></td>
+            <td class="col-machine">{{ r.machine }}</td>
+            <td class="col-verdict"><span class="badge {{ r.verdict_class }}">{{ r.verdict_label }}</span></td>
+            <td class="col-duration mono muted">{{ r.duration }}</td>
+            <td class="col-detail{% if r.reason.is_empty() && r.call_ref.is_empty() %} col-detail-empty{% endif %}">{% if !r.reason.is_empty() %}<span class="activity-reason">{{ r.reason }}</span>{% endif %}{% if !r.call_ref.is_empty() %}<span class="activity-ref mono muted">{{ r.call_ref }}</span>{% endif %}{% if r.reason.is_empty() && r.call_ref.is_empty() %}<span class="muted">—</span>{% endif %}</td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
+    {% if !self.has_filters() && rows.len() > 25 %}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="25">Show more ({{ rows.len() - 25 }} remaining)</button></div>
+    {% endif %}
     {% endif %}
     </div>
   </section>

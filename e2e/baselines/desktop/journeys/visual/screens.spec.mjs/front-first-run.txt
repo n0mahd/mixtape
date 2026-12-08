@@ -7,8 +7,8 @@ Import what's here4 skills, 3 notes and 1 hook in Mixtape
 3
 Add a machineEach one takes every update you send
 Add
-4Skills3 global, 1 in projects
-2Instructionsfiles
-3Memorynotes in Mixtape
-1Hooks0 outside Mixtape
-0MCP servers0 local, 0 through the hub
+4Skills3 global · 1 in projects
+2InstructionsGlobal + 1 project
+3MemoryNotes in Mixtape
+1HooksIn Mixtape
+0MCP serversNone configured yet

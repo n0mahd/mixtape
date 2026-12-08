@@ -108,7 +108,7 @@ mixtaped skills updates apply --all
 
 Mixtape also stores cross-agent subagents and slash commands once in Claude Code's markdown format inside your knowledge repo:
 
-- **Subagents:** `<knowledge>/agents/<name>.md` (YAML frontmatter requiring `name` matching the filename and a `description`, plus the system prompt body).
+- **Subagents:** `<knowledge>/agents/<name>.md` (YAML frontmatter requiring `name` matching the filename and a `description`, plus the system prompt body). Enable **Settings → Subagents** on the hub to show the **Subagents** section below **MCP** in the navigation rail and on Home; while off, visiting `/subagents` offers a one-click button to turn it on, and existing definitions stay untouched.
 - **Slash commands:** `<knowledge>/commands/<name>.md`.
 
 `mixtaped` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into `~/.local/share/mixtape/sources/rendered/` for others (such as Codex `.toml` subagents and OpenCode `.md` subagents). See [Supported Agents & File Paths](/harnesses/#slash-commands-and-subagents) for exact details.

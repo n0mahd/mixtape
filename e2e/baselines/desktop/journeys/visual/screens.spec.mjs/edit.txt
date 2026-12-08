@@ -1,5 +1,8 @@
 Edit deploy
 ~/Knowledge/skills/deploy/SKILL.md
+Edit
+Preview
+Copy raw markdown
 Cancel
 Save
 File text

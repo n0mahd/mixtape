@@ -693,8 +693,17 @@ struct ActivityRow {
     server: String,
     tool: String,
     verdict_label: &'static str,
+    verdict_class: &'static str,
     duration: String,
     reason: String,
+}
+
+const fn verdict_class(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Allowed | Verdict::Approved => "badge-ok",
+        Verdict::ApprovalPending => "badge-warn",
+        Verdict::Denied | Verdict::Declined | Verdict::Error => "badge-problem",
+    }
 }
 
 /// `GET /mcp/activity`
@@ -727,7 +736,7 @@ pub(crate) async fn activity_page(
         server: (!q.server.trim().is_empty()).then(|| q.server.clone()),
         machine: (!q.machine.trim().is_empty()).then(|| q.machine.clone()),
         verdict: Verdict::from_slug(q.verdict.trim()),
-        limit: 200,
+        limit: mixtape_gateway::log::KEEP,
     };
     let rows: Vec<ActivityRow> = gw
         .log
@@ -746,6 +755,7 @@ pub(crate) async fn activity_page(
                     e.tool
                 },
                 verdict_label: v.label(),
+                verdict_class: verdict_class(v),
                 duration: e
                     .duration_ms
                     .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms")),

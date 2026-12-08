@@ -37,6 +37,9 @@
   --accent-soft: rgba(26, 111, 130, 0.09);
   --problem: #BA2A20;
   --problem-soft: rgba(186, 42, 32, 0.08);
+  --warn-ink: #8A5A00;
+  --warn-bg: rgba(255, 184, 0, 0.14);
+  --warn-border: rgba(180, 122, 0, 0.55);
   --button-bg: #17171A;
   --button-fg: #FFF4DC;
   --button-hover: #34323A;
@@ -78,15 +81,20 @@
   --rail-active-fg: #FFFFFF;
   --rail-accent: #3EC6E0;
   --rail-problem: #FF6B60;
-  /* The five stripes, in the logo's order: decoration only, never text.
-     Skills and Instructions share red; Memory, Hooks and MCP shift up; Cookies takes cyan. */
-  --stripe-skills: #FF4436;
-  --stripe-subagents: #FF4436;
-  --stripe-instructions: #FF4436;
-  --stripe-memory: #FF8A1F;
-  --stripe-hooks: #FFB800;
-  --stripe-mcp: #3DBE7A;
-  --stripe-cookies: #3EC6E0;
+  /* The five brand cassette colours, always in this order on the emblem and 3px top trim. */
+  --brand-1: #FF4436;
+  --brand-2: #FF8A1F;
+  --brand-3: #FFB800;
+  --brand-4: #3DBE7A;
+  --brand-5: #3EC6E0;
+  /* Distinct nav section stripes in spectral order (zero duplicates; decoration only, never text). */
+  --stripe-skills: var(--brand-1);
+  --stripe-instructions: var(--brand-2);
+  --stripe-memory: var(--brand-3);
+  --stripe-hooks: var(--brand-4);
+  --stripe-mcp: var(--brand-5);
+  --stripe-subagents: #7C6CF0;
+  --stripe-cookies: #D85AA8;
   --ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --display: "Alfa Slab One", "Rockwell", serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -125,6 +133,9 @@
     --accent-soft: rgba(62, 198, 224, 0.10);
     --problem: #FF6B60;
     --problem-soft: rgba(255, 107, 96, 0.12);
+    --warn-ink: #FFCB47;
+    --warn-bg: rgba(255, 184, 0, 0.14);
+    --warn-border: rgba(255, 203, 71, 0.50);
     --button-bg: #FFF4DC;
     --button-fg: #0A0A0C;
     --button-hover: #FFFFFF;
@@ -181,6 +192,9 @@
   --accent-soft: rgba(62, 198, 224, 0.10);
   --problem: #FF6B60;
   --problem-soft: rgba(255, 107, 96, 0.12);
+  --warn-ink: #FFCB47;
+  --warn-bg: rgba(255, 184, 0, 0.14);
+  --warn-border: rgba(255, 203, 71, 0.50);
   --button-bg: #FFF4DC;
   --button-fg: #0A0A0C;
   --button-hover: #FFFFFF;
@@ -235,12 +249,12 @@ a:hover { color: var(--accent-deep); }
 .warn { color: var(--problem); }
 .nowrap { white-space: nowrap; display: inline-flex; align-items: baseline; gap: 6px; }
 
-/* The cassette trim: the five stripes, 3px along the top edge of every page. */
+/* The cassette trim: the five brand cassette colours, 3px along the top edge of every page. */
 body::before {
   content: ""; position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 40; pointer-events: none;
   background: linear-gradient(90deg,
-    var(--stripe-skills) 0 20%, var(--stripe-memory) 20% 40%, var(--stripe-hooks) 40% 60%,
-    var(--stripe-mcp) 60% 80%, var(--stripe-cookies) 80% 100%);
+    var(--brand-1) 0 20%, var(--brand-2) 20% 40%, var(--brand-3) 40% 60%,
+    var(--brand-4) 60% 80%, var(--brand-5) 80% 100%);
 }
 
 /* The stripe colours, worn by a rail dash, a tile bar and a title dash. */
@@ -648,10 +662,14 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 }
 .ledger-sum { margin-left: auto; font-family: var(--mono); font-size: 11.5px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
 .badge {
-  font-family: var(--mono); font-size: 10.5px; font-weight: 500;
+  display: inline-flex; align-items: center; white-space: nowrap;
+  font-family: var(--mono); font-size: 10.5px; font-weight: 500; line-height: 1.35;
   color: var(--accent); background: var(--accent-soft);
-  border: 1px solid var(--accent); border-radius: 99px; padding: 1px 7px;
+  border: 1px solid var(--accent); border-radius: 99px; padding: 1px 8px;
 }
+.badge-ok { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+.badge-problem { color: var(--problem); background: var(--problem-soft); border-color: var(--problem); }
+.badge-warn { color: var(--warn-ink); background: var(--warn-bg); border-color: var(--warn-border); }
 .ledger .rows > li:last-child { border-bottom: 0; }
 .ledger.unpaired .ledger-head { background: var(--surface); border-bottom: 0; color: var(--muted); }
 .ledger.unpaired h2 { color: var(--muted); }
@@ -1607,7 +1625,63 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .activity-filters .key-form { margin: 0; }
 .activity-filters .key-form > label:first-child { flex: 1 1 220px; }
 .activity-filters .key-form > label:first-child input { width: 100%; }
-#activity-results .grid-wrap { padding: 0 14px 8px; }
+.activity-table-wrap { width: 100%; overflow-x: auto; }
+.activity-table { width: 100%; border-collapse: collapse; font-size: 13px; color: var(--ink); }
+.activity-table th {
+  text-align: left; font-family: var(--ui); font-size: 11.5px; font-weight: 600; color: var(--muted);
+  padding: 8px 10px; border-bottom: 1px solid var(--hair-strong); background: var(--surface-head); white-space: nowrap;
+}
+.activity-table td { padding: 9px 10px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+.activity-table th:first-child, .activity-table td:first-child { padding-left: 14px; }
+.activity-table th:last-child, .activity-table td:last-child { padding-right: 14px; }
+.activity-table tbody tr:last-child td { border-bottom: 0; }
+.activity-table tbody tr[hidden] { display: none; }
+.activity-table .col-when { white-space: nowrap; width: 1%; font-size: 11.5px; }
+.activity-table .col-tool { min-width: 160px; overflow-wrap: anywhere; }
+.activity-table .col-machine { white-space: nowrap; width: 1%; }
+.activity-table .col-verdict { white-space: nowrap; width: 1%; }
+.activity-table .col-duration { white-space: nowrap; width: 1%; text-align: right; font-size: 11.5px; }
+.activity-table th.col-duration { text-align: right; }
+.activity-table .col-detail { overflow-wrap: anywhere; color: var(--ink-soft); }
+.activity-server { font-weight: 500; color: var(--ink); }
+.activity-sep { margin: 0 5px; color: var(--muted); }
+.activity-tool { color: var(--ink-soft); }
+.activity-reason { margin-right: 8px; }
+.activity-ref { font-size: 11px; white-space: nowrap; }
+@media (max-width: 720px) {
+  .activity-filters .key-form { flex-direction: column; align-items: stretch; gap: 8px; }
+  .activity-filters .key-form > label,
+  .activity-filters .key-form > label:first-child { flex: 0 0 auto; width: 100%; min-width: 0; }
+  .activity-filters .key-form input, .activity-filters .key-form select { width: 100%; max-width: 100%; }
+  .activity-table-wrap { overflow-x: visible; }
+  .activity-table thead { display: none; }
+  .activity-table, .activity-table tbody { display: block; width: 100%; }
+  .activity-table tbody tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px;
+    padding: 10px 14px; border-bottom: 1px solid var(--hair);
+  }
+  .activity-table tbody tr[hidden] { display: none; }
+  .activity-table tbody tr:last-child { border-bottom: 0; }
+  .activity-table td {
+    display: block; padding: 0; border: 0; width: auto; min-width: 0;
+    text-align: left; overflow-wrap: anywhere;
+  }
+  .activity-table th:first-child, .activity-table td:first-child,
+  .activity-table th:last-child, .activity-table td:last-child { padding-left: 0; padding-right: 0; }
+  .activity-table .col-when,
+  .activity-table .col-tool,
+  .activity-table .col-machine,
+  .activity-table .col-verdict,
+  .activity-table .col-duration,
+  .activity-table .col-detail { width: auto; min-width: 0; }
+  .activity-table .col-tool { grid-column: 1; grid-row: 1; }
+  .activity-table .col-verdict { grid-column: 2; grid-row: 1; justify-self: end; }
+  .activity-table .col-when { grid-column: 1; grid-row: 2; white-space: nowrap; }
+  .activity-table .col-duration { grid-column: 2; grid-row: 2; text-align: right; white-space: nowrap; }
+  .activity-table .col-machine { grid-column: 1 / -1; grid-row: 3; white-space: normal; font-size: 12px; color: var(--muted); }
+  .activity-table .col-detail { grid-column: 1 / -1; grid-row: 4; font-size: 12.5px; }
+  .activity-table .col-detail-empty { display: none; }
+}
 .list-filter { padding: 10px 14px; border-bottom: 1px solid var(--hair); }
 .list-filter .filter-wrap { max-width: 420px; }
 .filter-wrap { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 0; }
