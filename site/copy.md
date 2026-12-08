@@ -28,11 +28,11 @@ only for the wordmark and the tagline.
 
 ## 1. Hero (Act 1 · Record)
 
-- **Header:** cassette mark + `MIXTAPE` wordmark · links `How it works`, `Drift`, `The Hub`, `Docs` (`https://docs.mixtapeai.dev/`), `GitHub`
+- **Header:** cassette mark + `MIXTAPE` wordmark · links `How it works`, `Drift`, `The Hub`, `Download` (`/download/`), `Docs` (`https://docs.mixtapeai.dev/`), `GitHub`
 - **Tagline:** `RECORD ONCE · PLAY EVERYWHERE`
 - **Heading:** `One setup for every AI agent, on every machine.`
 - **Subhead:** `One git repo on your own hub, written into each agent's own files.`
-- **Buttons:** `View on GitHub` (with the live star count), `How it works` (jumps to Act 2)
+- **Buttons:** `View on GitHub` (with the live star count), `Download` (`/download/`)
 - **Trust strip:** `Self-hosted` · `Git-backed` · `Passkey-signed` · `Works offline`
 - **Cassette & five ribbon lanes** (colours from `documents/design.md`, fixed top-to-bottom order):
   1. **Skills** (red) · `SKILL.md`
@@ -88,4 +88,15 @@ only for the wordmark and the tagline.
 - **Brand sign-off:** cassette mark, `MIXTAPE`, `RECORD ONCE · PLAY EVERYWHERE`,
   `One tape loop keeps every machine current while keys never leave the hub.`
 - **Rotating hub core:** `mixtape-hub` · `commit · sign · sync`
-- **Footer:** `Open source under the MIT licence · Docs · Source on GitHub`
+- **Footer:** `Open source under the MIT licence · Download · Docs · Source on GitHub`
+
+---
+
+## 6. Download page (`/download/`)
+
+Target: `https://mixtapeai.dev/download/` (`site/public/download/index.html`). Plain-English, consumer-friendly entry point following Tactile Studio in both light and dark themes (`prefers-color-scheme`). Uses `mxtp` exclusively in technical disclosures; never legacy binary names.
+
+- **Hero:** `Get Mixtape on your devices.` with an interactive OS switcher (`macOS`, `Linux`, `iPhone & iPad`, `Windows`) that auto-detects the visitor's OS and architecture, highlights the best action for the current device, degrades cleanly with no JavaScript, and sits above a multi-device reassurance strip.
+- **Every device in your setup:** two primary computer cards (`macOS` Apple Silicon/Intel, `Linux` x86_64/ARM64) above three ecosystem cards (`Self-hosted Hub`, `iPhone & iPad` Safari web + Xcode source, `Windows` honest WSL 2 status) plus a quiet note on browser PWA / `desktop/` tray app source.
+- **How your devices stay in sync:** 3-step sequence (Start one private hub → Pair your other computers → Work anywhere, even offline).
+- **Terminal install, checksums & self-hosting:** collapsible `<details>` disclosures for the Linux hub one-line installer (`deploy/get.sh`), full `mxtp` release file & `SHA256SUMS` table, and building from source with Rust.
