@@ -705,6 +705,7 @@ async fn render_detail(
         .collect();
     let listener = s.artifact_rt.config.listener();
     let mut page = frame(s, headers, a.title.clone()).await?;
+    page.is_detail = true;
     page.back_href = Some("/artifacts".to_owned());
     page.totals = slug.to_string();
     let public_urls = public_urls(&a, &all_domains);

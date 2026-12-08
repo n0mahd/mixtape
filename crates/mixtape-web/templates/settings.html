@@ -27,8 +27,8 @@
       <span class="count">{{ updates.len() }}</span>
       {% endif %}
     </div>
-    {% if let Some(sy) = sync %}
-    <div class="settings-sub" id="sync" data-sync="{{ sy.state.key() }}">
+    <div class="settings-sub" id="sync"{% if let Some(sy) = sync %} data-sync="{{ sy.state.key() }}"{% endif %}>
+      {% if let Some(sy) = sync %}
       {% if sy.state.on() %}
       <form method="post" action="/settings/sync/pause" class="setting-row">
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
@@ -63,15 +63,15 @@
         <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ auto_update_all }}" aria-describedby="auto-update-why"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto-update tracked skills</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{% if auto_update_all %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Auto-update tracked skills" aria-expanded="false" aria-controls="auto-update-why">i</button><span class="info-pop" role="tooltip" id="auto-update-why">Checks GitHub every 6 hours and commits only clean, unedited, unflagged updates. Edited, flagged and script updates wait in Home's To review. Each skill can opt out.</span></span></span>
         <p class="marginalia warn-note" data-error hidden role="alert"></p>
       </form>
-    </div>
-    {% endif %}
-    <div class="settings-sub" id="updates" data-passkey data-next="/settings?flash=sent#updates" data-back="/settings#updates">
-      <div class="section-head sub-head"><h3>Updates</h3><span class="count">{{ updates.len() }}</span></div>
+      {% endif %}
       <form method="post" action="/settings" class="setting-row" data-optimistic="autosave">
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
         <span class="toggle-line"><label class="toggle"><input type="checkbox" name="push_after_save" value="1" role="switch"{% if push_after_save %} checked{% endif %} aria-describedby="info-push"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Push project repos</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{% if push_after_save %}On{% else %}Off{% endif %}</span></label><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Push project repos" aria-expanded="false" aria-controls="info-push">i</button><span class="info-pop" role="tooltip" id="info-push">After saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.</span></span></span>
         <noscript><button class="button-plain" type="submit">Save</button></noscript>
       </form>
+    </div>
+    <div class="settings-sub" id="updates" data-passkey data-next="/settings?flash=sent#updates" data-back="/settings#updates">
+      <div class="section-head sub-head"><h3>Updates</h3><span class="count">{{ updates.len() }}</span></div>
       {% if offers_send %}
       <form method="post" action="/send/review" class="setting-row" data-send-update>
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
@@ -86,13 +86,13 @@
       {% if !offers_send %}{% if let Some(b) = builds_waiting %}<p class="marginalia" data-builds-waiting>{{ b }}</p>{% endif %}{% endif %}
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
       {% if !updates.is_empty() %}
-      <ul class="rows" data-capped="10">
+      <ul class="rows" data-capped="5">
         {% for u in updates %}
-        <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static"><span class="row-main"><span class="row-name plain">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}{% if u.auto_synced %} <span class="muted">· Auto-synced</span>{% endif %}</span></span></div></li>
+        <li{% if loop.index0 >= 5 %} hidden{% endif %}><div class="row static"><span class="row-main">{% if !u.summary.is_empty() %}<span class="row-name wrap">{{ u.summary }}</span><span class="row-desc">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}{% if u.auto_synced %} · Auto-synced{% endif %}</span>{% else %}<span class="row-name plain">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}{% if u.auto_synced %} <span class="muted">· Auto-synced</span>{% endif %}</span>{% endif %}</span></div></li>
         {% endfor %}
       </ul>
-      {% if updates.len() > 10 %}
-      <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ updates.len() - 10 }} remaining)</button></div>
+      {% if updates.len() > 5 %}
+      <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10" data-more-label="Show older updates">Show older updates ({{ updates.len() - 5 }} remaining)</button></div>
       {% endif %}
       {% endif %}
     </div>
@@ -114,6 +114,7 @@
     {% endif %}
     {% if keys.len() < 2 %}<p class="marginalia">Add a second passkey, such as your phone or a security key, so losing one doesn't lock you out.</p>{% endif %}
     <div class="setting-row">
+      <span class="row-main"><span class="row-name">Add a passkey<span class="info-wrap"><button type="button" class="info-btn" aria-label="About adding a passkey" aria-expanded="false" aria-controls="info-add-passkey">i</button><span class="info-pop" role="tooltip" id="info-add-passkey">Add a backup passkey on your phone, laptop, or security key so losing one device won't lock you out.</span></span></span><span class="row-desc">Backup device or security key</span></span>
       <label class="field grow"><span class="sr">Name the new passkey</span><input class="search" name="name" placeholder="Name the new passkey" maxlength="60"></label>
       <button class="button-plain" type="button" data-action="enrol">Add a passkey</button>
     </div>

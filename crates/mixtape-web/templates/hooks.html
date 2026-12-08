@@ -61,6 +61,12 @@ harnesses = ["claude-code"]</pre>
               {% if !h.also.is_empty() %}<dt>Also names</dt><dd class="mono">{{ crate::views::breakable(h.also)|safe }}</dd>{% endif %}
               <dt>File</dt><dd class="mono">{{ crate::views::breakable(h.path)|safe }}</dd>
             </dl>
+            {% if !h.script_preview.is_empty() %}
+            <div class="hook-preview">
+              <div class="hook-preview-head"><span class="mono">{{ h.run }}</span></div>
+              <pre class="ink-block wrap hook-script-body">{{ h.script_preview }}</pre>
+            </div>
+            {% endif %}
             {% if !h.machines_problem.is_empty() %}<p class="problem-line">{% include "problem_icon.html" %}<span>It {{ h.machines_problem }}.</span></p>{% endif %}
             {% if !h.calls_outside.is_empty() %}<p class="problem-line">{% include "problem_icon.html" %}<span>Calls <span class="mono">{{ crate::views::breakable(h.calls_outside)|safe }}</span>, outside Mixtape; see To review on Home.</span></p>{% endif %}
             {% if page.signed_in %}

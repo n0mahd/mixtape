@@ -415,6 +415,10 @@ h1 {
   margin: 0; font-family: var(--display); font-weight: 400; font-size: 24px;
   line-height: 1.15; letter-spacing: 0.03em; text-transform: uppercase; overflow-wrap: anywhere;
 }
+h1.detail-title {
+  font-family: var(--ui); font-weight: 700; font-size: 24px;
+  line-height: 1.2; letter-spacing: -0.02em; text-transform: none;
+}
 .title-stripe { flex: none; display: block; width: 16px; height: 6px; border-radius: 1.5px; }
 .title-totals { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
 .scope {
@@ -1059,6 +1063,14 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .instr-readers .ok { color: var(--ink); }
 .instr-readers .warn { color: var(--problem); }
 .instr-readers .muted { color: var(--muted); }
+.instr-uninstalled { margin-top: 8px; }
+.instr-uninstalled > summary {
+  list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 500; color: var(--muted); padding: 4px 0;
+}
+.instr-uninstalled > summary::-webkit-details-marker { display: none; }
+.instr-uninstalled > summary:hover { color: var(--ink); }
+.instr-uninstalled > .instr-readers { margin-top: 6px; }
 .instr-agent { font-weight: 500; }
 .instr-confirm { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
 .instr-confirm p { margin: 0; }
@@ -1254,8 +1266,13 @@ form.row.static { margin: 0; }
     width: auto; height: 44px; min-width: 36px; padding: 0 4px; flex-direction: column; justify-content: center; gap: 2px;
     background: transparent; border-color: transparent; box-shadow: none; color: var(--muted); font-weight: 500;
   }
-  .rail .foot-link:hover, .rail .foot-button:hover, .rail .foot-link.active {
+  .rail .foot-link:hover, .rail .foot-button:hover {
     background: var(--well); border-color: transparent; box-shadow: none; transform: none; color: var(--ink);
+  }
+  .rail .foot-link.active {
+    background: var(--surface); border-color: var(--nav-bezel);
+    box-shadow: inset 0 1px 0 var(--bevel), 0 1px 2px rgba(0, 0, 0, 0.12);
+    transform: none; color: var(--ink);
   }
   .nav {
     flex-direction: row; align-items: center; flex: 1 1 auto; min-width: 0;
@@ -1280,10 +1297,15 @@ form.row.static { margin: 0; }
   .nav li.nav-sep { margin-top: 0; padding-top: 0; border-top: 0; }
   .nav a {
     width: auto; height: 44px; min-width: 36px; padding: 0 5px; flex-direction: column; justify-content: center; gap: 3px;
-    background: transparent; border-color: transparent; box-shadow: none; font-weight: 500;
+    background: transparent; border-color: transparent; box-shadow: none; color: var(--muted); font-weight: 500;
   }
-  .nav a:hover, .nav a.active {
-    background: var(--well); border-color: transparent; box-shadow: none; transform: none;
+  .nav a:hover {
+    background: var(--well); border-color: transparent; box-shadow: none; transform: none; color: var(--ink);
+  }
+  .nav a.active {
+    background: var(--surface); border-color: var(--nav-bezel);
+    box-shadow: inset 0 1px 0 var(--bevel), 0 1px 2px rgba(0, 0, 0, 0.12);
+    transform: none; color: var(--ink); font-weight: 600;
   }
   .nav a:has(.stripe[class*="stripe-"]) .nav-icon, .nav .nav-icon { display: block; }
   .stripe { width: 12px; height: 3px; order: 2; opacity: 1; }
@@ -1571,6 +1593,11 @@ a.button-ink, a.button-plain { text-decoration: none; }
 .found-item { display: flex; flex-direction: column; }
 .found-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 0 14px 10px 41px; }
 .aside-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 14px; }
+.agent-fact { display: inline-flex; align-items: center; gap: 6px; }
+.import-inline { display: inline-flex; align-items: center; gap: 6px; }
+.hook-preview { margin-top: 10px; }
+.hook-preview-head { font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+.hook-script-body { max-height: 240px; overflow: auto; margin: 0; font-size: 12px; line-height: 1.45; }
 .aside-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: -4px 0 14px; }
 .aside-action { flex: 0 1 auto; }
 .aside-action[open] { flex: 1 1 100%; border-top: 1px solid var(--hair); padding-top: 10px; }

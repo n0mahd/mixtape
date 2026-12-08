@@ -13,7 +13,6 @@
 
 use std::collections::BTreeSet;
 
-use mixtape_core::kernel::Scope;
 use mixtape_fs::outside::{HookOwner, NoteState};
 
 use crate::AppState;
@@ -325,7 +324,7 @@ pub(crate) fn machines(paired: &[String]) -> Vec<String> {
 #[must_use]
 pub(crate) fn held(snap: &Snapshot) -> String {
     let c = &snap.catalog;
-    let notes = c.memory.iter().filter(|m| m.scope == Scope::Global).count();
+    let notes = c.memory.iter().filter(|m| m.in_store()).count();
     let words = counted(c.skills.len(), notes, c.hooks.len());
     let servers = c.mcp_servers.len() + c.mcp_gateway.len();
     if !words.is_empty() {

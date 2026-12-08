@@ -517,10 +517,16 @@ async fn a_hook_becomes_a_valid_hook_toml_and_script() {
 
     // Once brought in, the hand-made entry is no longer offered outside Mixtape, so a
     // second Bring all in commits nothing instead of creating a "-2" duplicate.
+    // (In Mixtape's own drawer now previews the carried run.sh script.)
     let page = get(&hub, "/hooks").await;
+    let outside = page.split_once(r#"id="outside""#).map_or("", |(_, s)| s);
     assert!(
-        !page.contains("no-worktrees.py"),
+        !outside.contains("no-worktrees.py"),
         "already-imported hook should leave Outside Mixtape"
+    );
+    assert!(
+        page.contains("hook-script-body"),
+        "brought-in hook shows its inline script preview"
     );
     let before = commits(&hub.knowledge);
     let (_, location, _) = post(&hub, "/import/hooks", &[]).await;

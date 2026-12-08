@@ -27,7 +27,8 @@ const ALWAYS = [
   { sel: ".brand-word", check: (s) => SLAB(s) && s.color === "rgb(22, 22, 26)", what: "the brand wordmark is the ink slab on light plate" },
 ];
 const WHEN_PRESENT = [
-  { sel: ".masthead h1", check: (s) => s.fontSize === "24px" && SLAB(s) && s.textTransform === "uppercase", what: "the title is a 24px uppercase Alfa Slab One h1" },
+  { sel: ".masthead h1:not(.detail-title)", check: (s) => s.fontSize === "24px" && SLAB(s) && s.textTransform === "uppercase", what: "section masthead title is a 24px uppercase Alfa Slab One h1" },
+  { sel: ".masthead h1.detail-title", check: (s) => s.fontSize === "24px" && SANS(s) && s.textTransform === "none", what: "detail page title is a 24px calm Inter h1" },
   { sel: ".tile .stripe-bar", check: (s) => s.width === "28px" && s.height === "4px", what: "count tiles wear their stripe bar" },
   { sel: ".title-stripe", check: (s) => s.width === "16px" && s.height === "6px", what: "section titles carry their stripe dash" },
   { sel: ".section", check: (s) => s.borderTopLeftRadius === "8px" && s.borderTopStyle === "solid" && s.borderTopWidth === "1px", what: "sections are 8px rounded sheets with a 1px border" },

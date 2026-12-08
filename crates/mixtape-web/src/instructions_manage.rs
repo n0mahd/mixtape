@@ -449,6 +449,7 @@ pub(crate) async fn detail(
         &scope,
         false,
     );
+    page.is_detail = true;
     q.apply(&mut page, &s);
     extra_flash(&mut page, &extra);
     page.edit_href = (s.writer.is_some() && v.editable)

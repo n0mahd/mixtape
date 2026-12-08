@@ -2805,6 +2805,37 @@ impl Repo {
         Ok(entries)
     }
 
+    /// The first line (subject) of `commit`'s message, or `None` when the commit isn't in
+    /// this repo or has no message. Uses the handle's batched `cat-file` session when
+    /// [`Self::with_objects`] attached one.
+    ///
+    /// # Errors
+    /// `InvalidPath` when `commit` isn't a full SHA-1 object id, or git fails.
+    pub fn commit_subject(&self, commit: &str) -> Result<Option<String>, GitError> {
+        const MAX_COMMIT_BYTES: u64 = 64 * 1024;
+        check_oid(commit)?;
+        if let Some(found) = self.object(commit, MAX_COMMIT_BYTES) {
+            return match found {
+                Ok(Object::Found {
+                    kind,
+                    data: Some(data),
+                    ..
+                }) if kind == "commit" => Ok(parse_commit_subject(&data)),
+                Ok(Object::Missing | Object::Found { .. }) | Err(GitError::TooLarge(..)) => {
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            };
+        }
+        let out = match self.git(&["log", "-1", "--format=%s", commit], LOCAL_TIMEOUT) {
+            Ok(out) => out,
+            Err(GitError::Command { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let subject = trimmed(&out.stdout);
+        Ok((!subject.is_empty()).then_some(subject))
+    }
+
     /// Reads blob `oid` up to `max_bytes`.
     ///
     /// # Errors
@@ -3949,6 +3980,15 @@ fn nul_split(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
 
 fn os(s: &str) -> &OsStr {
     OsStr::new(s)
+}
+
+fn parse_commit_subject(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    let (_, body) = text.split_once("\n\n")?;
+    body.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn trimmed(bytes: &[u8]) -> String {

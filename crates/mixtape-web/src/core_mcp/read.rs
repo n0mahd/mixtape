@@ -140,7 +140,7 @@ pub(crate) async fn mixtape_status(s: &AppState) -> ToolOutcome {
         .iter()
         .filter(|sk| matches!(sk.home, SkillHome::Project(_)))
         .count();
-    let store_memory = c.memory.iter().filter(|m| m.scope == Scope::Global).count();
+    let store_memory = c.memory.iter().filter(|m| m.in_store()).count();
     let paired_count = s.writer.as_ref().map_or(0, |w| w.clients.list().len());
     let latest_update = s
         .writer
@@ -589,7 +589,7 @@ pub(crate) async fn list_memory(s: &AppState, args: Value) -> ToolOutcome {
     let notes: Vec<Value> = catalog
         .memory
         .iter()
-        .filter(|m| m.scope == Scope::Global)
+        .filter(|m| m.in_store())
         .filter(|m| kind_f.is_empty() || m.kind.label().eq_ignore_ascii_case(kind_f))
         .filter(|m| host_f.is_empty() || m.host.eq_ignore_ascii_case(host_f))
         .filter(|m| {
@@ -630,9 +630,11 @@ pub(crate) async fn read_memory(s: &AppState, args: Value) -> ToolOutcome {
     let Ok(catalog) = s.catalog().await else {
         return ToolOutcome::err("snapshot failed", "Couldn't read the Mixtape store.");
     };
-    let Some(page) = catalog.memory.iter().find(|m| {
-        m.scope == Scope::Global && (m.name == needle || (!m.file.is_empty() && m.file == needle))
-    }) else {
+    let Some(page) = catalog
+        .memory
+        .iter()
+        .find(|m| m.in_store() && (m.name == needle || (!m.file.is_empty() && m.file == needle)))
+    else {
         return ToolOutcome::err(
             "not found",
             format!("Memory note {needle:?} was not found."),

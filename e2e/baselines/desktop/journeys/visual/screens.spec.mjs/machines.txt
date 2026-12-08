@@ -9,6 +9,7 @@ Hub
 0 agents
 laptop
 Not paired yet
+Pair
 Remove
 Remove laptop?
 Cancel

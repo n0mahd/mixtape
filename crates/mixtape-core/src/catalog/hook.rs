@@ -103,6 +103,8 @@ pub struct HookDef {
     /// The one command its script runs, when the script only wraps a command (what Bring
     /// in writes; [`super::hook_command::wrapper_line`]).
     pub script_line: Option<String>,
+    /// Bounded read-only text preview of the script named in `run`, when present and UTF-8.
+    pub script_preview: Option<String>,
     /// What the content scanner found in `hook.toml` and the script.
     pub flags: Vec<crate::scan::Flag>,
 }

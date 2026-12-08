@@ -1210,6 +1210,7 @@ struct MachinesList {
     page: Page,
     machines: Vec<views::Machine>,
     confirm_forget: String,
+    builds: bool,
 }
 
 /// Extra state rendered on `/machines` after a form post.
@@ -1575,6 +1576,7 @@ async fn skill_detail(
     // A link from a project's list carries it, so "This project only" means that one.
     let scope = views::resolve_scope(&snap, if q.scope.is_empty() { &home } else { &q.scope });
     let mut page = s.page(&headers, "/skills", v.name.clone(), &snap, &scope, false);
+    page.is_detail = true;
     q.apply(&mut page, &s);
     page.edit_href = s
         .writer
@@ -1659,10 +1661,13 @@ async fn memory_detail(
     let scope = views::resolve_scope(&snap, &q.scope);
     let v = views::memory_detail(&snap, &scope, &name).ok_or(AppError::NotFound)?;
     let mut page = s.page(&headers, "/memory", v.name.clone(), &snap, &scope, false);
+    page.is_detail = true;
     q.apply(&mut page, &s);
-    // Agents' own per-repo notes aren't in git, so only store notes can be edited.
-    page.edit_href =
-        (s.writer.is_some() && scope == Scope::Global).then(|| format!("/memory/{name}/edit"));
+    // Any store-backed note (global or imported `memory/projects/<project>/...`) can be edited.
+    page.edit_href = (s.writer.is_some() && v.can_delete).then(|| match &scope {
+        Scope::Global => format!("/memory/{name}/edit"),
+        Scope::Project(p) => format!("/memory/{name}/edit?scope={p}"),
+    });
     Ok(Html(MemoryDetailPage { page, v }.render()?))
 }
 
@@ -1718,6 +1723,7 @@ async fn machines_list(
             page,
             machines,
             confirm_forget: String::new(),
+            builds: has_builds(&s),
         }
         .render()?,
     )

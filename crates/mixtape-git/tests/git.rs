@@ -1407,3 +1407,38 @@ fn many_files_are_read_at_a_commit_in_one_go() {
         "every file is either read or listed as skipped"
     );
 }
+
+#[test]
+fn commit_subject_reads_with_and_without_objects_session() {
+    let dir = fixture();
+    let p = dir.path();
+    fs::write(p.join("note.md"), "hello\n").unwrap();
+    sh(p, &["add", "-A"]);
+    sh(
+        p,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "Edit memory deploy-notes in Mixtape\n\nMixtape-Change: hub",
+        ],
+    );
+    let head = sh(p, &["rev-parse", "HEAD"]).trim().to_owned();
+    let plain = Repo::open(p).unwrap();
+    let batched = plain.with_objects();
+
+    assert_eq!(
+        plain.commit_subject(&head).unwrap().as_deref(),
+        Some("Edit memory deploy-notes in Mixtape")
+    );
+    assert_eq!(
+        batched.commit_subject(&head).unwrap().as_deref(),
+        Some("Edit memory deploy-notes in Mixtape")
+    );
+    assert_eq!(
+        batched
+            .commit_subject("0000000000000000000000000000000000000000")
+            .unwrap(),
+        None
+    );
+}
