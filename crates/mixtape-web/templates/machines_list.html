@@ -70,7 +70,7 @@
             <span class="row-name agent-name">{{ h.name }}</span>
             <span class="cell">{{ h.skills }}{% if !h.skills_outside.is_empty() %} · {{ h.skills_outside }}{% endif %}{% if !h.skills_broken.is_empty() %} · <span{% if !h.skills_broken_class.is_empty() %} class="{{ h.skills_broken_class }}"{% endif %}>{{ h.skills_broken }}</span>{% endif %}</span>
             <span class="cell{% if !h.instructions_class.is_empty() %} {{ h.instructions_class }}{% endif %}">{{ h.instructions }}</span>
-            <span class="cell muted">{{ h.hooks }}</span>
+            <span class="cell muted">{% if !h.hooks.is_empty() %}{% for part in h.hooks.split(" · ") %}{% if !loop.first %} · {% endif %}<span class="cell-part">{{ part }}</span>{% endfor %}{% endif %}</span>
             <span class="chev" aria-hidden="true"></span>
           </summary>
           <div class="drawer"><ul class="list-plain mono muted">{% for d in h.dirs %}<li>{{ d }}</li>{% endfor %}</ul></div>

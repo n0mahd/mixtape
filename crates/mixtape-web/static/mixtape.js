@@ -152,10 +152,26 @@
         event.preventDefault();
         var origLabel = refreshBtn.getAttribute("data-refresh-label") || refreshBtn.textContent;
         refreshBtn.setAttribute("data-refresh-label", origLabel);
+        var seq = (parseInt(refreshBtn.getAttribute("data-refresh-seq"), 10) || 0) + 1;
+        refreshBtn.setAttribute("data-refresh-seq", String(seq));
+        if (refreshBtn._mixtapeTimer) {
+          window.clearTimeout(refreshBtn._mixtapeTimer);
+          refreshBtn._mixtapeTimer = 0;
+        }
         refreshBtn.textContent = "Refreshing…";
         poll(targetEl, true, function (ok) {
-          refreshBtn.textContent = ok ? "Refreshed" : origLabel;
-          window.setTimeout(function () { refreshBtn.textContent = origLabel; }, 1200);
+          if (refreshBtn.getAttribute("data-refresh-seq") !== String(seq)) return;
+          if (!ok) {
+            refreshBtn.textContent = origLabel;
+            return;
+          }
+          refreshBtn.textContent = "Refreshed";
+          refreshBtn._mixtapeTimer = window.setTimeout(function () {
+            refreshBtn._mixtapeTimer = 0;
+            if (refreshBtn.getAttribute("data-refresh-seq") === String(seq)) {
+              refreshBtn.textContent = origLabel;
+            }
+          }, 1200);
         });
         return;
       }
@@ -392,11 +408,18 @@
     loadAll(scope);
   }
   // GETs url (same origin only) for the slot named key, cancelling that slot's last
-  // request; hands the page's HTML to done, or follows a redirect with a full load.
-  function get(key, url, done, isFragment) {
-    if (!window.fetch || !window.AbortController) return;
+  // request; hands the page's HTML to done, or calls onFail on error/abort/non-HTML,
+  // or follows a redirect with a full load.
+  function get(key, url, done, isFragment, onFail) {
+    if (!window.fetch || !window.AbortController) {
+      if (onFail) onFail();
+      return;
+    }
     var u = sameOrigin(url);
-    if (!u) return;
+    if (!u) {
+      if (onFail) onFail();
+      return;
+    }
     if (live.pending[key]) live.pending[key].abort();
     var ctl = new AbortController();
     live.pending[key] = ctl;
@@ -418,8 +441,10 @@
       .then(function (html) {
         if (live.pending[key] === ctl) delete live.pending[key];
         if (html !== null && html !== undefined) done(html);
+        else if (onFail) onFail();
       }, function () {
         if (live.pending[key] === ctl) delete live.pending[key];
+        if (onFail) onFail();
       });
   }
   function liveUrl(form) {
@@ -522,15 +547,20 @@
       old.replaceWith(fresh);
       settle(fresh);
       if (done) done(true);
-    }, true);
+    }, true, function () {
+      if (done) done(false);
+    });
   }
   function pollAll() {
     if (document.hidden) return;
     document.querySelectorAll("[data-poll]").forEach(function (el) { poll(el, false); });
-    autoRefreshAll();
   }
   window.setInterval(pollAll, 10000);
-  document.addEventListener("visibilitychange", pollAll);
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) return;
+    pollAll();
+    autoRefreshAll();
+  });
 
   // Optional per-page Auto-refresh toggle (e.g. /mcp/activity): off by default, polls
   // same-origin current URL via get() + fragment() (strips <script>).
@@ -602,9 +632,31 @@
     });
   }
 
+  // Mobile nav overflow edge fade affordance: marks .rail .nav when icons scroll horizontally.
+  function syncNavOverflow() {
+    var nav = document.querySelector(".rail .nav");
+    if (!nav) return;
+    var left = nav.scrollLeft > 1;
+    var right = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 1;
+    if (left) nav.setAttribute("data-overflow-left", "");
+    else nav.removeAttribute("data-overflow-left");
+    if (right) nav.setAttribute("data-overflow-right", "");
+    else nav.removeAttribute("data-overflow-right");
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     applyTheme(currentTheme());
     settle(document);
+    var nav = document.querySelector(".rail .nav");
+    if (nav) {
+      var active = nav.querySelector("a.active");
+      if (active && nav.scrollWidth > nav.clientWidth + 1 && active.scrollIntoView) {
+        active.scrollIntoView({ inline: "nearest", block: "nearest" });
+      }
+      syncNavOverflow();
+      nav.addEventListener("scroll", syncNavOverflow, { passive: true });
+      window.addEventListener("resize", syncNavOverflow, { passive: true });
+    }
   });
 })();
 

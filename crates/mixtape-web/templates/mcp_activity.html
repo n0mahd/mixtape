@@ -50,7 +50,7 @@
     </div>
     <div id="activity-results">
     {% if rows.is_empty() %}
-    <p class="empty">No matching gateway calls.{% if self.has_filters() %} <a class="link-cap" href="/mcp/activity">Clear filters</a>{% endif %}</p>
+    <p class="empty">{% if self.has_filters() %}No matching gateway calls. <a class="link-cap" href="/mcp/activity">Clear filters</a>{% else %}No gateway calls recorded yet.{% endif %}</p>
     {% else %}
     <div class="grid-wrap">
       <table class="mcp-grid">

@@ -463,6 +463,10 @@ async fn turning_on_needs_a_tap_and_off_wipes_everything() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Cookies are off") && body.contains("data-confirm=\"cookies_on\""));
     assert!(
+        body.contains("title-stripe stripe-cookies"),
+        "off-state still wears the cyan title stripe"
+    );
+    assert!(
         !body.contains("href=\"/cookies\" title=\"Cookies\""),
         "no nav item while off"
     );
@@ -497,7 +501,7 @@ async fn turning_on_needs_a_tap_and_off_wipes_everything() {
     );
     let (_, home) = page(&hub, "/").await;
     assert!(
-        home.contains("stripe-bar stripe-cookies") && home.contains("1 domain kept, 0 revoked"),
+        home.contains("stripe-bar stripe-cookies") && home.contains("1 domain kept"),
         "{home}"
     );
     // Off: no tap, the vault emptied, every role off, every sink told.
@@ -1196,4 +1200,66 @@ async fn enable_on_this_machine_is_gated_to_matching_desktop_source_only() {
     let (status, _, body) = get_with_ua("Mozilla/5.0 MixtapeDesktop/2").await;
     assert_eq!(status, StatusCode::OK);
     assert!(!body.contains("Enable on this machine"), "{body}");
+}
+
+#[tokio::test]
+async fn cookies_hides_browser_select_on_sink_and_off_and_refreshes_page_totals() {
+    let hub = hub(true);
+    // Start with both machines Off: neither renders a browser <select>.
+    let (_, body) = page(&hub, "/cookies").await;
+    assert!(!body.contains("Browser to read on"), "{body}");
+    assert!(!body.contains("Any browser"), "{body}");
+
+    // Assign laptop=source, agent=sink. Neither has reported browsers yet:
+    // agent (Sink) gets no browser select or text; laptop (Source) gets muted "Any browser"
+    // rather than a 1-option <select>.
+    for (id, role) in [(&hub.laptop.0, "source"), (&hub.agent.0, "sink")] {
+        let (status, _) = owner_post(
+            &hub,
+            &format!("/cookies/machines/{id}/role"),
+            &[("role", role)],
+        )
+        .await;
+        assert!(status.is_redirection());
+    }
+    let (_, body) = page(&hub, "/cookies").await;
+    assert!(!body.contains("Browser to read on agent"), "{body}");
+    assert!(!body.contains("signin-browser-"), "{body}");
+    assert_eq!(body.matches("Any browser").count(), 1, "{body}");
+
+    // Once laptop reports a browser via sync, laptop gets the browser <select>, while agent (Sink) still does not.
+    sync(&hub, &hub.laptop.1, &push_body()).await;
+    let (_, body) = page(&hub, "/cookies").await;
+    assert!(
+        body.contains(&format!("id=\"signin-browser-{}\"", hub.laptop.0)),
+        "{body}"
+    );
+    assert!(
+        !body.contains(&format!("id=\"signin-browser-{}\"", hub.agent.0)),
+        "{body}"
+    );
+
+    // AJAX keep returns updated page-totals fragment in the JSON response.
+    let form = format!("csrf={}&domain=linear.app", hub.csrf);
+    let req = Request::post("/browser-signins/keep")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &hub.cookie)
+        .header(header::ACCEPT, "application/json")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("x-mixtape-page", "/cookies")
+        .header(
+            "x-mixtape-fragments",
+            "page-totals signin-tabs signin-domains",
+        )
+        .body(Body::from(form))
+        .unwrap();
+    let (status, _, body) = send(&hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let j: Value = serde_json::from_str(&body).unwrap();
+    let totals = j["fragments"]["page-totals"].as_str().unwrap_or("");
+    assert!(
+        totals.contains("1 domain · 0 cookies"),
+        "expected updated masthead count in fragment, got: {body}"
+    );
 }

@@ -17,7 +17,10 @@
   <a class="button-plain button-small" href="/mcp/activity">Activity log</a>
 </div>
 {% if !v.meta_url.is_empty() %}
-<p class="marginalia">Unified lazy MCP endpoint: <span class="mono">{{ v.meta_url }}</span> (<span class="mono">mxtp mcp-proxy all</span> for stdio clients).</p>
+<div class="marginalia mcp-endpoint">
+  <span>Unified lazy MCP endpoint: <code class="mono">{{ v.meta_url }}</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ v.meta_url }}" aria-label="Copy unified MCP endpoint URL" hidden>Copy</button></span>
+  <span>Stdio clients: <code class="mono">mxtp mcp-proxy all</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp mcp-proxy all" aria-label="Copy stdio proxy command" hidden>Copy</button></span>
+</div>
 {% endif %}
 {% if !v.pending_approvals.is_empty() %}
 <section class="section" id="approvals">

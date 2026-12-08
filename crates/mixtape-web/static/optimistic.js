@@ -61,11 +61,22 @@
     text.className = "opt-text";
     var button = document.createElement("button");
     button.type = "button";
-    button.className = "button-plain";
+    button.className = "button-plain opt-action";
     button.hidden = true;
+    var dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "opt-dismiss";
+    dismiss.setAttribute("aria-label", "Dismiss");
+    dismiss.textContent = "\u00d7";
+    dismiss.onclick = function () {
+      clearTimeout(fadeTimer);
+      pillEl.hidden = true;
+      pillEl.classList.remove("fading");
+    };
     pillEl.appendChild(dot);
     pillEl.appendChild(text);
     pillEl.appendChild(button);
+    pillEl.appendChild(dismiss);
     document.body.appendChild(pillEl);
     return pillEl;
   }
@@ -78,10 +89,12 @@
     p.hidden = false;
     p.setAttribute("data-state", state);
     p.querySelector(".opt-text").textContent = message;
-    var button = p.querySelector("button");
+    var button = p.querySelector(".opt-action");
     button.hidden = !action;
     button.onclick = action ? action.run : null;
     if (action) button.textContent = action.label;
+    var dismiss = p.querySelector(".opt-dismiss");
+    if (dismiss) dismiss.hidden = state === "saving";
     if (state === "synced" || state === "saved") fadeTimer = setTimeout(fade, 1500);
     if (state === "error") fadeTimer = setTimeout(fade, 8000);
   }
@@ -448,11 +461,19 @@
     if (!form || form.getAttribute("data-optimistic") !== "autosave" || form.dataset.plain) return;
     if (!field.matches("input[type=checkbox], input[type=radio], select")) return;
     // A refused save puts the field back to what the hub last saved.
+    var toggle = field.type === "checkbox" && field.closest ? field.closest(".toggle") : null;
+    var state = toggle ? toggle.querySelector(".toggle-state[data-on-text]") : null;
+    var syncToggleState = function () {
+      if (state) state.textContent = field.checked ? state.getAttribute("data-on-text") : state.getAttribute("data-off-text");
+    };
+    syncToggleState();
     var undo = [function () {
       var last = field.getAttribute("data-saved-value");
       if (last === null) return;
-      if (field.type === "checkbox") field.checked = last === "true";
-      else field.value = last;
+      if (field.type === "checkbox") {
+        field.checked = last === "true";
+        syncToggleState();
+      } else field.value = last;
     }];
     enqueue(form, new FormData(form), undo);
   });

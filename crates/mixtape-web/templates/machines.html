@@ -28,11 +28,13 @@
     <p class="editor-note">Single-use, valid for 15 minutes. Appears below once it finishes.</p>
   </section>
   {% else %}
-  <form method="post" action="/machines/pair" class="setting-row">
-    <input type="hidden" name="csrf" value="{{ page.csrf }}">
-    <span class="row-main"><span class="row-name">Add a machine</span><span class="row-desc">Gives you one command to paste on it. It installs mxtp and pairs it.</span></span>
-    <button class="button-ink" type="submit">Add a machine</button>
-  </form>
+  <section class="section">
+    <form method="post" action="/machines/pair" class="setting-row">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <span class="row-main"><span class="row-name">Add a machine</span><span class="row-desc">Gives you one command to paste on it. It installs mxtp and pairs it.</span></span>
+      <button class="button-ink" type="submit">Add a machine</button>
+    </form>
+  </section>
   {% endif %}
   {% if let Some(cmd) = pair_command %}
   <details class="row other-ways">

@@ -102,3 +102,55 @@ for (const width of [412, 390, 360, 320]) {
     }
   });
 }
+
+test("the top bar keeps Settings and Sign out unclipped with 12 icons (Cookies + Artifacts enabled) at 390px and 320px", async ({ owner }, info) => {
+  test.skip(info.project.name !== "phone", "mobile top bar check");
+  const full = info.project.use.viewport;
+  try {
+    // Turn on Cookies (passkey confirm) and Artifacts in Settings so all 12 nav items appear.
+    await owner.goto("/cookies");
+    await owner.getByRole("button", { name: "Turn on…" }).click();
+    await expect(owner.getByRole("heading", { name: "Machines", level: 2 })).toBeVisible();
+    await owner.goto("/settings#artifacts");
+    await owner.locator("#artifacts").getByRole("switch", { name: /Artifacts/ }).click();
+    await expect(owner.locator("#artifacts").getByRole("switch", { name: /Artifacts/ })).toHaveAttribute("aria-checked", "true");
+
+    await owner.goto("/skills");
+    await settle(owner);
+    const bar = owner.locator("nav.rail");
+    await expect(bar.locator(".nav > li")).toHaveCount(9);
+
+    for (const [width, height] of [
+      [390, 844],
+      [360, 640],
+      [320, 568],
+    ]) {
+      await owner.setViewportSize({ width, height });
+      await settle(owner);
+      // Brand, Settings, and Sign out must remain fully visible and unclipped at every width.
+      for (const name of ["Mixtape home", "Settings", "Sign out"]) {
+        const target = bar.getByRole(name === "Sign out" ? "button" : "link", { name });
+        await expect(target, `${name} at ${width}px`).toBeVisible();
+        const box = await target.boundingBox();
+        expect(box.width, `${name} width at ${width}px`).toBeGreaterThanOrEqual(32);
+        expect(box.x, `${name} left at ${width}px`).toBeGreaterThanOrEqual(-1);
+        expect(box.x + box.width, `${name} right at ${width}px`).toBeLessThanOrEqual(width + 1);
+      }
+      // At 390px all 12 icons fit simultaneously without even scrolling .nav.
+      if (width >= 390) {
+        const navOverflow = await bar.locator(".nav").evaluate((e) => e.scrollWidth - e.clientWidth);
+        expect(navOverflow, `nav overflow at ${width}px`).toBe(0);
+      }
+      // Every section link is reachable (scrolling .nav if needed at <= 360px).
+      for (const name of ["Cookies", "Artifacts"]) {
+        const link = bar.getByRole("link", { name });
+        await link.scrollIntoViewIfNeeded();
+        await expect(link, `${name} reachable at ${width}px`).toBeVisible();
+      }
+      expect(await bar.evaluate((e) => e.scrollWidth - e.clientWidth), `rail overflow at ${width}px`).toBe(0);
+      expect((await sideways(owner)).scroll, `page overflow at ${width}px`).toBeLessThanOrEqual(width);
+    }
+  } finally {
+    await owner.setViewportSize(full);
+  }
+});
