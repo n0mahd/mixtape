@@ -1017,3 +1017,96 @@ async fn bulk_and_new_skill_refusals_answer_the_page_script_in_json() {
     assert!(!plain.body.starts_with('{'));
     assert_eq!(commits(&hub.knowledge), before);
 }
+
+#[tokio::test]
+async fn markdown_preview_requires_auth_strips_frontmatter_and_sanitises() {
+    let hub = hub();
+    // Markdown editors offer the Edit/Preview tabs; non-markdown skill scripts do not.
+    let md_edit = get(&hub, "/skills/private/pdf/edit").await;
+    assert_eq!(md_edit.status, StatusCode::OK);
+    assert!(
+        md_edit
+            .body
+            .contains(r#"data-md-editor="/preview/markdown""#),
+        "{}",
+        md_edit.body
+    );
+    let sh_edit = get(&hub, "/skills/private/pdf/edit/scripts/run.sh").await;
+    assert_eq!(sh_edit.status, StatusCode::OK);
+    assert!(
+        !sh_edit.body.contains("data-md-editor="),
+        "non-markdown script should not show preview tab"
+    );
+
+    // Valid authenticated preview renders sanitized markdown without YAML frontmatter.
+    let preview = post(
+        &hub,
+        "/preview/markdown",
+        &[(
+            "text",
+            "---\nname: pdf\ndescription: Reads PDFs\n---\n# Preview Heading\n\n<script>alert(1)</script>\n\n**bold**\n",
+        )],
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK);
+    assert!(
+        preview.body.contains("<h1>Preview Heading</h1>"),
+        "{}",
+        preview.body
+    );
+    assert!(
+        preview.body.contains("<strong>bold</strong>"),
+        "{}",
+        preview.body
+    );
+    assert!(!preview.body.contains("<script"), "{}", preview.body);
+    assert!(
+        !preview.body.contains("description: Reads PDFs"),
+        "{}",
+        preview.body
+    );
+
+    // Blank markdown answers with the empty preview notice.
+    let blank = post(&hub, "/preview/markdown", &[("text", "   \n")]).await;
+    assert_eq!(blank.status, StatusCode::OK);
+    assert!(blank.body.contains("Nothing to preview yet."));
+
+    // Bad CSRF is refused with 403.
+    let stale = "0".repeat(64);
+    let refused = post_with(
+        &hub,
+        "/preview/markdown",
+        &[("text", "# Hi")],
+        &stale,
+        false,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn ux_slice_3_settings_noscript_and_muted_machine_context() {
+    let hub = hub();
+    let skills = get(&hub, "/skills").await;
+    assert_eq!(skills.status, StatusCode::OK);
+    assert!(
+        skills
+            .body
+            .contains(r#"class="scope-machine">test-hub</span>"#),
+        "{}",
+        skills.body
+    );
+    assert!(
+        !skills.body.contains(r#"id="machine-pick""#),
+        "no disabled-only machine dropdown"
+    );
+
+    let settings = get(&hub, "/settings").await;
+    assert_eq!(settings.status, StatusCode::OK);
+    assert!(
+        settings.body.contains(
+            r#"<noscript><button class="button-plain" type="submit">Save</button></noscript>"#
+        ),
+        "Push project repos Save button is noscript-only"
+    );
+}

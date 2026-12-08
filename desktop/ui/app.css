@@ -140,11 +140,29 @@ input, textarea, pre, code, dd { -webkit-user-select: text; user-select: text; }
     var(--stripe-hooks) 60% 80%, var(--stripe-mcp) 80% 100%);
 }
 
-/* Header: mark, wordmark and where this machine syncs, the LED, the theme switch. */
+/* Sticky header: mark, wordmark and where this machine syncs, the LED, the theme switch,
+   plus a persistent Back to Hub navigation strip whenever paired. */
 .top {
-  display: flex; align-items: center; gap: 10px;
-  padding: 14px 16px 12px;
+  position: sticky; top: 3px; z-index: 9;
+  background: var(--surface-head);
   border-bottom: 1px solid var(--hair);
+  box-shadow: inset 0 1px 0 var(--bevel), 0 2px 6px rgba(0, 0, 0, 0.05);
+}
+.top-bar {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 16px;
+}
+.top-nav {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 16px 8px;
+  border-top: 1px solid var(--hair);
+  background: var(--ground);
+}
+.back-hub { padding: 0 10px 0 8px; font-weight: 550; }
+.back-hub svg { width: 14px; height: 14px; color: var(--ink-soft); }
+.view-context {
+  font-size: 12px; font-weight: 500; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .mark { flex: none; display: block; }
 .who { display: flex; flex-direction: column; min-width: 0; flex: 1; }
@@ -223,6 +241,7 @@ em { font-style: normal; font-weight: 400; }
 .key.primary:active:not(:disabled) { box-shadow: inset 0 1px 0 var(--button-rim), 0 1px 0 var(--button-edge); }
 .key:disabled { opacity: 0.45; cursor: not-allowed; }
 .key.small { min-height: 28px; padding: 0 10px; font-size: 12.5px; white-space: nowrap; }
+.key.full-width { width: 100%; }
 .key.ghost { box-shadow: none; background: transparent; border-color: transparent; color: var(--muted); }
 .key.ghost:hover:not(:disabled) { color: var(--ink); }
 .key svg { width: 12px; height: 12px; color: var(--muted); }
@@ -342,12 +361,34 @@ em { font-style: normal; font-weight: 400; }
 .actions .key.primary svg { color: currentColor; opacity: 0.85; }
 
 .consent-rows { display: flex; flex-direction: column; gap: 10px; }
-@keyframes focus-pulse { 0% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: none; } }
+@keyframes focus-pulse {
+  0% { box-shadow: var(--sheet-shadow), 0 0 0 3px var(--accent); }
+  100% { box-shadow: var(--sheet-shadow); }
+}
 .focus-pulse { animation: focus-pulse 1.4s ease-out; }
-.consent-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; border-top: 1px solid var(--hair); }
+.consent-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 10px; border-top: 1px solid var(--hair); }
 .consent-row:first-child { padding-top: 0; border-top: 0; }
 .consent-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.consent-title { font-weight: 550; font-size: 13px; }
+.consent-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 550; font-size: 13px; }
+.role-tag {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+  font: 500 11px/1.3 var(--mono); color: var(--muted);
+  background: var(--well); box-shadow: var(--well-shadow);
+}
+.focus-footer { display: flex; flex-direction: column; gap: 10px; }
+
+/* Focused Browser sign-ins view: arrived from Hub /cookies "Enable on this machine". */
+#dashboard.cookies-focus > :not(#browser-signins-card):not(#cookies-focus-footer) { display: none; }
+#dashboard.cookies-focus #browser-signins-card {
+  position: relative;
+  border-color: color-mix(in srgb, var(--stripe-mcp) 40%, var(--hair));
+}
+#dashboard.cookies-focus #browser-signins-card::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+  background: var(--stripe-mcp);
+}
+#dashboard.cookies-focus #browser-signins-card .sheet-head,
+#dashboard.cookies-focus #browser-signins-card .sheet-body { padding-left: 15px; }
 .toggle {
   flex: none; display: inline-flex; align-items: center; gap: 7px;
   min-height: 30px; padding: 0 10px 0 6px;

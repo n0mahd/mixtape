@@ -1,10 +1,19 @@
 {% extends "base.html" %}
 {% block content %}
+{% if page.signed_in || !v.stored.is_empty() || !v.outside.is_empty() %}
 <div class="toolbar toolbar-end">
-  <p class="toolbar-note">Claude Code's subagents, linked into <span class="mono">~/.claude/agents</span> on every machine.</p>
+  {% if !v.stored.is_empty() || !v.outside.is_empty() %}
+  <div class="filter-wrap" role="search" data-js-only>
+    <label class="sr" for="subagents-filter">Filter subagents</label>
+    <input id="subagents-filter" class="search" type="search" data-filter-list="#subagents-sections ul.rows[data-filterable]" placeholder="Filter subagents…" autocomplete="off">
+    <button type="button" class="button-plain button-small filter-clear" data-filter-clear="subagents-filter" hidden>Clear</button>
+  </div>
+  {% endif %}
   {% if page.signed_in %}<span class="tools"><a class="tool tool-primary" href="/subagents/new">New subagent</a></span>{% endif %}
 </div>
-<div class="sections">
+{% endif %}
+<p class="toolbar-note page-note">Claude Code's subagents, linked into <span class="mono">~/.claude/agents</span> on every machine.</p>
+<div id="subagents-sections" class="sections">
   <section class="section" id="in-mixtape" data-fold="subagents-mixtape">
     <div class="section-head is-collapsible">
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
@@ -16,9 +25,9 @@
     {% if v.stored.is_empty() %}
     <p class="empty">No subagents in Mixtape yet.{% if page.signed_in %} Start one with New subagent, or import one below.{% endif %}</p>
     {% else %}
-    <ul class="rows">
+    <ul class="rows" data-filterable>
       {% for d in v.stored %}
-      <li><a class="row" id="subagent-{{ d.name }}" href="/subagents/{{ d.name }}">
+      <li data-filter-text="{{ d.name }} {{ d.description }} {{ d.problem }}"><a class="row" id="subagent-{{ d.name }}" href="/subagents/{{ d.name }}">
         <span class="row-main"><span class="row-name">{{ d.name }}</span>{% if d.problem.is_empty() %}<span class="row-desc">{{ d.description }}</span>{% else %}<span class="row-desc warn">{{ d.problem }}</span>{% endif %}</span>
         {% if !d.problem.is_empty() %}{% include "problem_icon.html" %}{% endif %}
         <span class="chev right" aria-hidden="true"></span>
@@ -40,9 +49,9 @@
     {% if v.outside.is_empty() %}
     <p class="empty">No agent on this machine has subagents of its own.{% if v.kept > 0 %} {{ v.kept }} left outside by choice.{% endif %}</p>
     {% else %}
-    <ul class="rows">
+    <ul class="rows" data-filterable>
       {% for o in v.outside %}
-      <li>
+      <li data-filter-text="{{ o.name }} {{ o.agent }} {{ o.shown }} {{ o.state }}">
         <details class="row" data-state="{{ o.state }}">
           <summary>
             <span class="mark lead" role="img" aria-label="{{ o.agent }}" title="{{ o.agent }}">{{ o.icon|safe }}</span>

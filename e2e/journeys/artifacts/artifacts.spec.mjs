@@ -282,7 +282,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       expect(at, `nav: ${hrefs.join(" ")}`).toBeGreaterThan(sepAt);
       expect(await owner.locator(".rail .nav > li.nav-sep").count(), "one divider").toBe(1);
       expect(await items.nth(at).locator(".stripe").getAttribute("class")).toBe("stripe");
-      expect(await owner.locator(".rail .nav .stripe[class*='stripe-']").count(), "still five striped sections: no sixth").toBe(5);
+      expect(await owner.locator(".rail .nav .stripe[class*='stripe-']").count(), "still six striped sections: no seventh").toBe(6);
       const tile = owner.locator(".tiles a.tile[href='/artifacts']");
       await expect(tile).toHaveClass(/unstriped/);
       await expect(tile.locator(".stripe-bar")).toHaveCount(0);

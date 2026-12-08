@@ -75,7 +75,7 @@
     <form method="post" action="/settings" class="setting-row" data-optimistic="autosave">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <span class="switch-line"><label class="switch"><input type="checkbox" name="push_after_save" value="1"{% if push_after_save %} checked{% endif %} aria-describedby="info-push"><span class="switch-track" aria-hidden="true"></span><span class="row-main"><span class="row-name">Push project repos</span></span></label><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Push project repos" aria-expanded="false" aria-controls="info-push">i</button><span class="info-pop" role="tooltip" id="info-push">After saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.</span></span></span>
-      <button class="button-plain" type="submit">Save</button>
+      <noscript><button class="button-plain" type="submit">Save</button></noscript>
     </form>
     {% if offers_send %}
     <form method="post" action="/send/review" class="setting-row" data-send-update>

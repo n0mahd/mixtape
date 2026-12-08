@@ -206,10 +206,11 @@ test("the settings switches save and change what Save does", async ({ owner }) =
   const push = owner.getByRole("checkbox", { name: /Push project repos/ });
   await expect(push).not.toBeChecked();
 
+  await expect(owner.locator("#updates").getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
+  const saveOn = owner.waitForResponse((r) => new URL(r.url()).pathname === "/settings" && r.request().method() === "POST" && r.ok());
   await owner.locator("label.switch", { hasText: "Push project repos" }).click();
   await expect(push).toBeChecked();
-  await owner.locator("#updates").getByRole("button", { name: "Save", exact: true }).click();
-  await expect(owner.locator(".flash")).toHaveText("Settings saved.");
+  await saveOn;
   await owner.reload();
   await expect(push).toBeChecked();
   await shot(owner, "settings saved");
@@ -222,9 +223,9 @@ test("the settings switches save and change what Save does", async ({ owner }) =
   await shot(owner, "editor notes");
 
   await owner.goto("/settings");
+  const saveOff = owner.waitForResponse((r) => new URL(r.url()).pathname === "/settings" && r.request().method() === "POST" && r.ok());
   await owner.locator("label.switch", { hasText: "Push project repos" }).click();
-  await owner.locator("#updates").getByRole("button", { name: "Save", exact: true }).click();
-  await expect(owner.locator(".flash")).toHaveText("Settings saved.");
+  await saveOff;
   await expect(push).not.toBeChecked();
 });
 

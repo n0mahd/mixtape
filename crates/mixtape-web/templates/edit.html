@@ -1,18 +1,27 @@
 {% extends "base.html" %}
 {% block content %}
-<form class="editor" method="post"{% if send_on_save %} data-send-on-save{% endif %}>
+<form class="editor" method="post"{% if send_on_save %} data-send-on-save{% endif %}{% if preview %} data-md-editor="/preview/markdown"{% endif %}>
   <input type="hidden" name="csrf" value="{{ page.csrf }}">
   <input type="hidden" name="base" value="{{ base }}">
   <div class="editor-bar">
     <span class="mono muted">{{ crate::views::breakable(shown)|safe }}</span>
-    <span class="editor-actions">
+    <div class="editor-actions">
+      {% if preview %}
+      <div class="segmented two editor-tabs" role="tablist" aria-label="Editor mode" data-js-only>
+        <button type="button" role="tab" id="tab-edit" aria-selected="true" aria-controls="editor-text" data-md-tab="edit">Edit</button>
+        <button type="button" role="tab" id="tab-preview" aria-selected="false" aria-controls="editor-preview" data-md-tab="preview">Preview</button>
+      </div>
+      {% endif %}
       <a class="link-cap" href="{{ back }}">Cancel</a>
       <button class="button-ink" type="submit" title="Save (Ctrl+S / ⌘S)">Save</button>
-    </span>
+    </div>
   </div>
   {% if !error.is_empty() %}<p class="marginalia warn-note" role="alert">{{ error }}</p>{% endif %}
   <label class="sr" for="editor-text">File text</label>
   <textarea id="editor-text" name="text" spellcheck="false" autocapitalize="off" autocomplete="off">{{ text }}</textarea>
+  {% if preview %}
+  <div id="editor-preview" class="prose editor-preview" role="tabpanel" aria-labelledby="tab-preview" hidden data-md-preview></div>
+  {% endif %}
   <p class="editor-note">{{ note }}</p>
 </form>
 {% endblock %}

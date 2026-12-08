@@ -1,12 +1,21 @@
 {% extends "base.html" %}
 {% block content %}
-{% if page.signed_in %}
+{% if page.signed_in || !v.mixtape.is_empty() || !outside.rows.is_empty() %}
 <div class="toolbar toolbar-end">
-  <p class="toolbar-note">Global hooks run for every project. A project's own live in its repo.</p>
-  <span class="tools"><a class="tool tool-primary" href="/hooks/new">New hook</a></span>
+  {% if !v.mixtape.is_empty() || !outside.rows.is_empty() %}
+  <div class="filter-wrap" role="search" data-js-only>
+    <label class="sr" for="hooks-filter">Filter hooks</label>
+    <input id="hooks-filter" class="search" type="search" data-filter-list="#hooks-sections ul.rows[data-filterable]" placeholder="Filter hooks…" autocomplete="off">
+    <button type="button" class="button-plain button-small filter-clear" data-filter-clear="hooks-filter" hidden>Clear</button>
+  </div>
+  {% endif %}
+  {% if page.signed_in %}<span class="tools"><a class="tool tool-primary" href="/hooks/new">New hook</a></span>{% endif %}
 </div>
 {% endif %}
-<div class="sections">
+{% if page.signed_in %}
+<p class="toolbar-note page-note">Global hooks run for every project. A project's own live in its repo.</p>
+{% endif %}
+<div id="hooks-sections" class="sections">
   <section class="section" data-fold="hooks-mixtape">
     <div class="section-head is-collapsible">
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
@@ -30,9 +39,9 @@ harnesses = ["claude-code"]</pre>
       </div>
     </details>
     {% else %}
-    <ul class="rows">
+    <ul class="rows" data-filterable>
       {% for h in v.mixtape %}
-      <li id="hook-{{ h.scope_key }}-{{ h.name }}">
+      <li id="hook-{{ h.scope_key }}-{{ h.name }}" data-filter-text="{{ h.name }} {{ h.description }} {{ h.event }} {{ h.scope_label }} {{ h.matcher }} {{ h.harnesses }} {{ h.run }}">
         <details class="row">
           <summary>
             <span class="row-main"><span class="row-name">{{ h.name }}</span></span>

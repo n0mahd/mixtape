@@ -55,11 +55,10 @@ test("the list shows every global skill, and the filter narrows it", async ({ ow
   await expect(rowNames(owner, "global")).toHaveCount(3);
 });
 
-test("Showing picks a project's skills; the machine picker lists unpaired machines", async ({ owner }) => {
+test("Showing picks a project's skills; non-switchable machine renders as muted context", async ({ owner }) => {
   await owner.goto("/skills");
-  const machine = owner.getByLabel("Machine");
-  await expect(machine.locator("option:checked")).toHaveText("verify-hub");
-  await expect(machine.locator("option", { hasText: "laptop (not paired)" })).toBeDisabled();
+  await expect(owner.locator("#machine-pick")).toHaveCount(0);
+  await expect(owner.locator(".scope-machine")).toHaveText("verify-hub");
 
   await owner.getByLabel("Scope").selectOption("shop");
   await expect(owner).toHaveURL(/[?&]scope=shop/);

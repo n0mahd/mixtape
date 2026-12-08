@@ -1,6 +1,13 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="toolbar mcp-bar">
+  {% if !v.keys.is_empty() || !v.servers.is_empty() || !v.gateway.is_empty() || !v.outside.is_empty() %}
+  <div class="filter-wrap" role="search" data-js-only>
+    <label class="sr" for="mcp-filter">Filter MCP servers</label>
+    <input id="mcp-filter" class="search" type="search" data-filter-list="#mcp-sections ul.rows[data-filterable]" placeholder="Filter servers and secrets…" autocomplete="off">
+    <button type="button" class="button-plain button-small filter-clear" data-filter-clear="mcp-filter" hidden>Clear</button>
+  </div>
+  {% endif %}
   <ul class="legend" aria-label="Key">
     <li class="st ok">{{ v.st_ok|safe }}<span>On</span></li>
     <li class="st skipped">{{ v.st_skipped|safe }}<span>Skipped</span></li>
@@ -26,7 +33,7 @@
 </section>
 {% endif %}
 {% for p in v.problems %}<p class="marginalia warn-note">{{ p }}</p>{% endfor %}
-<div class="sections">
+<div id="mcp-sections" class="sections">
   <section class="section" id="keys">
     <div class="section-head with-panel"><h2>Secrets</h2><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Secrets" aria-expanded="false" aria-controls="info-secrets">i</button><span class="info-pop" role="tooltip" id="info-secrets">Encrypted on the hub and never committed to git. Store API keys, tokens or sensitive env vars here, then reference one as <code>{secret:name}</code>. Plain non-secret env vars go directly in a server's Env field.</span></span><span class="count">{{ v.keys.len() }}</span>
       {% if page.signed_in %}
@@ -46,9 +53,9 @@
     {% if v.keys.is_empty() %}
     <p class="empty">No secrets yet.</p>
     {% else %}
-    <ul class="rows">
+    <ul class="rows" data-filterable>
       {% for k in v.keys %}
-      <li><div class="row static key-row" id="key-{{ k.name }}">
+      <li data-filter-text="{{ k.name }} {% for u in k.used_by %}{{ u }} {% endfor %}"><div class="row static key-row" id="key-{{ k.name }}">
         <span class="row-main"><span class="row-name mono-name">{{ k.name }}</span><span class="row-desc">{% if k.used_by.is_empty() %}Not used{% else %}{% for u in k.used_by %}{{ u }}{% if !loop.last %}, {% endif %}{% endfor %}{% endif %}</span></span>
         {% if !k.set %}<span class="row-flag-icon" role="img" aria-label="Not set" title="Not set"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{% endif %}
         {% if page.signed_in %}
@@ -114,9 +121,9 @@ tools = ["search"]</pre>
       </div>
     </details>
     {% else %}
-    <ul class="rows">
+    <ul class="rows" data-filterable>
       {% for r in v.servers %}
-      <li id="server-{{ r.name }}">
+      <li id="server-{{ r.name }}" data-filter-text="{{ r.name }} {{ r.description }} local {{ r.runs }}">
         <details class="row" data-key="{{ r.name }}">
           <summary>
             <span class="row-main"><span class="row-name">{{ r.name }}</span>{% if !r.description.is_empty() %}<span class="row-desc">{{ r.description }}</span>{% endif %}</span>
@@ -165,7 +172,7 @@ tools = ["search"]</pre>
       </li>
       {% endfor %}
       {% for r in v.gateway %}
-      <li id="server-{{ r.name }}">
+      <li id="server-{{ r.name }}" data-filter-text="{{ r.name }} {{ r.description }} {{ r.kind }} {{ r.runs }}">
         <details class="row" data-key="{{ r.name }}">
           <summary>
             <span class="row-main"><span class="row-name">{{ r.name }}</span>{% if !r.description.is_empty() %}<span class="row-desc">{{ r.description }}</span>{% endif %}</span>
@@ -242,9 +249,9 @@ tools = ["search"]</pre>
     {% else if v.outside.is_empty() %}
     <p class="empty">No agent on {{ page.hub }} has servers of its own.</p>
     {% else %}
-    <ul class="rows">
+    <ul class="rows" data-filterable>
       {% for o in v.outside %}
-      <li>
+      <li data-filter-text="{{ o.name }} {{ o.agent.name }} {{ o.machine }} {{ o.file }}">
         <details class="row" data-key="{{ o.agent.id }}/{{ o.name }}">
           <summary>
             <span class="mark lead" role="img" aria-label="{{ o.agent.name }}" title="{{ o.agent.name }}">{{ o.agent.icon|safe }}</span>

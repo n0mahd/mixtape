@@ -471,13 +471,25 @@ async fn the_subagents_page_lists_mixtape_s_and_this_machine_s() {
     );
     let skills = get(&hub, "/skills").await;
     assert!(
-        skills.contains("href=\"/subagents\">Subagents <span class=\"tool-count\">3</span>"),
+        skills.contains(r#"href="/subagents" title="Subagents""#),
         "{skills}"
+    );
+    let home = get(&hub, "/").await;
+    assert!(
+        home.contains(r#"href="/subagents""#) && home.contains("Subagents"),
+        "{home}"
     );
 
     let page = get(&hub, "/subagents").await;
     assert!(page.contains("<h1>Subagents</h1>"));
-    assert!(page.contains("aria-label=\"Back\""), "a sub-page of Skills");
+    assert!(
+        page.contains("stripe-subagents"),
+        "top-level section wears stripe 1"
+    );
+    assert!(
+        page.contains(r#"id="subagents-filter""#),
+        "live filter shown when subagents list is non-empty"
+    );
     assert!(page.contains("3 in Mixtape · 4 outside"), "{page}");
     assert!(page.contains("href=\"/subagents/reviewer\""));
     assert!(page.contains("Reviews diffs"));

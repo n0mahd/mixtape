@@ -16,9 +16,9 @@
   {% if outside.rows.is_empty() %}
   <p class="empty">No agent on this machine has hooks of its own.</p>
   {% else %}
-  <ul class="rows">
+  <ul class="rows" data-filterable>
     {% for f in outside.rows %}
-    <li>
+    <li data-filter-text="{{ f.name }} {{ f.command }} {{ f.harness }} {{ f.event }} {{ f.config }}">
       <details class="row">
         <summary>
           <span class="mark lead" role="img" aria-label="{{ f.harness }}" title="{{ f.harness }}">{{ f.icon|safe }}</span>

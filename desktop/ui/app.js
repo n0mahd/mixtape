@@ -10,6 +10,7 @@
   var POLL_MS = 15000;
   var status = null;
   var onboardingForced = false;
+  var cookiesFocused = window.location.hash === "#browser-signins";
   var pairBusy = false;
   var parsed = null;
 
@@ -101,13 +102,34 @@
       : "This machine");
 
     var onboarding = !s.paired || onboardingForced;
-    show($("back-hub"), !onboarding && !!s.hub_url);
+    show($("top-nav"), !onboarding && !!s.hub_url);
     show($("onboarding"), onboarding);
     show($("dashboard"), !onboarding);
     show($("no-mixtaped"), !s.mixtaped_found);
     show($("to-dashboard"), s.paired && onboardingForced);
     updatePairButton();
     if (!onboarding) renderDashboard(s);
+  }
+
+  function applyCookiesFocus(s) {
+    var dash = $("dashboard");
+    var focused = !!(cookiesFocused && s && s.paired && !onboardingForced);
+    dash.classList.toggle("cookies-focus", focused);
+    show($("cookies-focus-footer"), focused);
+    text($("view-context"), focused ? "Browser sign-ins" : "This machine");
+    text($("cookies-heading"), focused
+      ? (s.machine_name ? "Browser sign-ins on " + s.machine_name : "Browser sign-ins on this machine")
+      : "Browser sign-ins");
+    text($("cookies-intro"), focused
+      ? "These switches control this computer only. Turn on what you want this machine to send or receive — sites and roles are managed in your Hub."
+      : "Control whether this computer can send or receive kept browser sign-ins. Sites and roles are managed in your Hub.");
+  }
+
+  function setCookiesFocus(on) {
+    cookiesFocused = !!on;
+    if (cookiesFocused && status && status.paired) onboardingForced = false;
+    if (status) render(status);
+    window.scrollTo(0, 0);
   }
 
   function ledWord(led) {
@@ -145,6 +167,8 @@
     $("cookies-launch").disabled = !s.mixtaped_found || cookieBusy || !c.sink;
     $("cookies-sync").disabled = !s.mixtaped_found || cookieBusy || (!c.source && !c.sink);
     $("cookies-hub").disabled = !s.hub_url;
+    $("cookies-done").disabled = !s.hub_url;
+    applyCookiesFocus(s);
 
     var list = $("problems");
     list.textContent = "";
@@ -399,7 +423,7 @@
       cookieBusy = false;
       $("cookies-sync").classList.remove("busy");
       var l = $("cookies-sync").querySelector(".label-text");
-      if (l) text(l, "Sync now");
+      if (l) text(l, "Sync sign-ins");
       return refresh();
     });
   }
@@ -438,21 +462,26 @@
     $("hub-open-first-run").addEventListener("click", function () {
       invoke("open_hub_first_run").catch(function (e) { toast(errorText(e)); });
     });
+    function returnToHub(path) {
+      var call = path
+        ? invoke("open_hub_path", { path: path })
+        : invoke("open_hub");
+      call.then(function () {
+        if (cookiesFocused) setCookiesFocus(false);
+      }, function (e) { toast(errorText(e)); });
+    }
+
     $("sync-go").addEventListener("click", syncNow);
-    $("back-hub").addEventListener("click", function () {
-      invoke("open_hub").catch(function (e) { toast(errorText(e)); });
-    });
-    $("act-hub").addEventListener("click", function () {
-      invoke("open_hub").catch(function (e) { toast(errorText(e)); });
-    });
+    $("back-hub").addEventListener("click", function () { returnToHub(null); });
+    $("act-hub").addEventListener("click", function () { returnToHub(null); });
+    $("cookies-done").addEventListener("click", function () { returnToHub(null); });
+    $("show-all-details").addEventListener("click", function () { setCookiesFocus(false); });
     $("act-cli").addEventListener("click", cliStatus);
     $("cookie-source-toggle").addEventListener("click", function () { toggleCookieRole("source"); });
     $("cookie-sink-toggle").addEventListener("click", function () { toggleCookieRole("sink"); });
     $("cookies-launch").addEventListener("click", launchCookieBrowser);
     $("cookies-sync").addEventListener("click", syncCookiesNow);
-    $("cookies-hub").addEventListener("click", function () {
-      invoke("open_hub_path", { path: "/cookies" }).catch(function (e) { toast(errorText(e)); });
-    });
+    $("cookies-hub").addEventListener("click", function () { returnToHub("/cookies"); });
     $("to-dashboard").addEventListener("click", function () {
       onboardingForced = false;
       choosePath(null);
@@ -465,10 +494,15 @@
     });
 
     listen("status-changed", refresh);
+    listen("show-dashboard", function () {
+      setCookiesFocus(false);
+      refresh();
+    });
     listen("focus-cookies", function () {
+      setCookiesFocus(true);
+      refresh();
       var card = $("browser-signins-card");
       if (!card) return;
-      card.scrollIntoView({ behavior: "smooth", block: "center" });
       card.classList.remove("focus-pulse");
       void card.offsetWidth;
       card.classList.add("focus-pulse");

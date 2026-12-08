@@ -2454,6 +2454,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mixtape-cli"
+version = "0.1.0"
+dependencies = [
+ "mixtape-client",
+ "mixtape-hub",
+]
+
+[[package]]
 name = "mixtape-client"
 version = "0.1.0"
 dependencies = [

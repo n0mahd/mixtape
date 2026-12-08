@@ -28,7 +28,7 @@ Mixtape's synced sections everywhere (rail, tiles, page titles, open rows):
 
 | Stripe | Colour | Section(s) |
 |---|---|---|
-| 1 | `#FF4436` red | Skills, Instructions |
+| 1 | `#FF4436` red | Skills, Subagents, Instructions |
 | 2 | `#FF8A1F` orange | Memory |
 | 3 | `#FFB800` amber | Hooks |
 | 4 | `#3DBE7A` green | MCP servers |
@@ -93,7 +93,7 @@ Treat reading and attention as currency: show only what is needed to scan at a g
 extra text behind an intentional expand or click.
 - Left side banner (`nav.rail`): sticky `204px` brushed faceplate (`184px` below `1000px`)
   under the 3px stripe trim, with the cassette mark and `MIXTAPE` slab wordmark at the top,
-  full-width beveled hardware keys for the striped sections (Skills, Instructions, Memory,
+  full-width beveled hardware keys for the striped sections (Skills, Subagents, Instructions, Memory,
   Hooks, MCP, and Cookies when enabled — each wearing its glowing stripe lamp) plus a
   horizontal divider and unstriped icon keys for Machines (and Artifacts when enabled), and a
   bottom-pinned footer holding the sync key (LED and word, to Settings → Background sync),

@@ -3,17 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Download Mixtape (mxtp) — Linux, macOS &amp; Windows</title>
-<meta name="description" content="Download mxtp, the single Mixtape binary for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (via WSL 2). Static builds with SHA-256 checksums.">
-<meta name="theme-color" content="#0A0A0C">
+<title>Download Mixtape — macOS, Linux, iPhone &amp; Self-Hosted Hub</title>
+<meta name="description" content="Get Mixtape across your devices. Set up one private hub on Linux and keep your AI agents' skills, instructions, memory, hooks, and MCP servers in sync on macOS, Linux, Windows (WSL 2), and iPhone.">
+<meta name="theme-color" content="#0A0A0C" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#F5F2EB" media="(prefers-color-scheme: light)">
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="canonical" href="https://mixtapeai.dev/download/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mixtape">
 <meta property="og:url" content="https://mixtapeai.dev/download/">
-<meta property="og:title" content="Download Mixtape (mxtp) — Linux, macOS &amp; Windows">
-<meta property="og:description" content="Download mxtp, the single Mixtape binary for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (via WSL 2).">
+<meta property="og:title" content="Download Mixtape — macOS, Linux, iPhone &amp; Self-Hosted Hub">
+<meta property="og:description" content="Set up one private hub on Linux and sync your AI agents across macOS, Linux, Windows (WSL 2), and iPhone.">
 <meta property="og:image" content="https://mixtapeai.dev/logo-512.png">
 <meta property="og:image:width" content="512">
 <meta property="og:image:height" content="512">
@@ -26,203 +27,753 @@
 @font-face { font-family: "Inter"; src: url("/fonts/inter.woff2") format("woff2"); font-weight: 400 900; font-display: swap; }
 @font-face { font-family: "Alfa Slab One"; src: url("/fonts/alfa-slab-one.woff2") format("woff2"); font-weight: 400; font-display: swap; }
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/ibm-plex-mono-400.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+
 :root {
-  --tape: #0A0A0C; --ground: #0F0E11; --surface: #18171B; --surface-2: #1D1C21; --hair: #2A282E; --hair-strong: #45424C;
-  --ink: #EDEAE4; --soft: #CFCAD5; --muted: #A9A4B1; --cream: #FFF4DC; --problem: #FF6B60;
-  --red: #FF4436; --orange: #FF8A1F; --amber: #FFB800; --green: #3DBE7A; --cyan: #3EC6E0;
+  --tape: #0A0A0C;
+  --ground: #0D0C10;
+  --grain: rgba(255, 244, 220, .032);
+  --surface: #18171D;
+  --surface-head: #1F1E25;
+  --well: #09080C;
+  --well-shadow: inset 0 1.5px 4px rgba(0, 0, 0, .72), 0 1px 0 rgba(255, 244, 220, .05);
+  --bevel: rgba(255, 244, 220, .085);
+  --sheet-shadow: inset 0 1px 0 var(--bevel), 0 8px 24px rgba(0, 0, 0, .44);
+  --nav-plate: #0A0A0C;
+  --nav-ink: #FFF4DC;
+  --nav-soft: #CFCAD5;
+  --key-bg: linear-gradient(180deg, #2A2A32, #1F1F26);
+  --key-bg-hover: linear-gradient(180deg, #33333D, #25252E);
+  --key-border: #383742;
+  --key-border-hover: #535161;
+  --key-shadow: inset 0 1px 0 rgba(255, 244, 220, .10), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, .45);
+  --key-active-shadow: inset 0 2px 4px rgba(0, 0, 0, .65);
+  --ink: #EDEAE4;
+  --heading: #FFF4DC;
+  --soft: #CBC6CF;
+  --muted: #A29DAA;
+  --hair: #2B2930;
+  --hair-strong: #413E49;
+  --btn-bg: #FFF4DC;
+  --btn-bg-hover: #FFFFFF;
+  --btn-fg: #0A0A0C;
+  --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 2px 0 #B6AB95, 0 4px 12px rgba(0, 0, 0, .35);
+  --accent: #3EC6E0;
+  --accent-soft: rgba(62, 198, 224, .12);
+  --ok: #3DBE7A;
+  --ok-soft: rgba(61, 190, 122, .13);
+  --warn: #FFB800;
+  --warn-soft: rgba(255, 184, 0, .13);
+  --code-bg: #0A0A0C;
+  --code-fg: #EDEAE4;
+  --code-border: #2B2930;
+  --inline-code-bg: rgba(255, 244, 220, .08);
+  --cream: #FFF4DC;
+  --red: #FF4436;
+  --orange: #FF8A1F;
+  --amber: #FFB800;
+  --green: #3DBE7A;
+  --cyan: #3EC6E0;
   --stripes: linear-gradient(90deg, var(--red) 0 20%, var(--orange) 20% 40%, var(--amber) 40% 60%, var(--green) 60% 80%, var(--cyan) 80%);
-  --ui: "Inter", system-ui, sans-serif; --display: "Alfa Slab One", Georgia, serif; --mono: "IBM Plex Mono", ui-monospace, monospace;
-  --max: 960px; --gl: 48px; --gr: 48px;
+  --hero-glow: radial-gradient(ellipse at 50% 0%, rgba(255, 244, 220, .06) 0%, transparent 62%);
+  --ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --display: "Alfa Slab One", Georgia, serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --max: 1040px;
+  --gutter: 32px;
   color-scheme: dark;
 }
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --ground: #F5F2EB;
+    --grain: rgba(23, 23, 26, .03);
+    --surface: #FFFFFF;
+    --surface-head: #FAF7F0;
+    --well: #EAE5DA;
+    --well-shadow: inset 0 1.5px 3px rgba(23, 23, 26, .11), 0 1px 0 rgba(255, 255, 255, .85);
+    --bevel: rgba(255, 255, 255, .92);
+    --sheet-shadow: inset 0 1px 0 var(--bevel), 0 2px 10px rgba(23, 23, 26, .06);
+    --nav-plate: #E8E6E0;
+    --nav-ink: #17171A;
+    --nav-soft: #43404B;
+    --key-bg: linear-gradient(180deg, #F8F7F4, #E5E3DC);
+    --key-bg-hover: linear-gradient(180deg, #FFFFFF, #ECEAE3);
+    --key-border: #B5B2AA;
+    --key-border-hover: #8F8B82;
+    --key-shadow: inset 0 1px 0 rgba(255, 255, 255, .88), 0 2px 0 #9D9A91, 0 3px 5px rgba(0, 0, 0, .09);
+    --key-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .18);
+    --ink: #17171A;
+    --heading: #17171A;
+    --soft: #3B3842;
+    --muted: #5C5866;
+    --hair: #E4E0D7;
+    --hair-strong: #C9C4B9;
+    --btn-bg: #17171A;
+    --btn-bg-hover: #27262C;
+    --btn-fg: #FFF4DC;
+    --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, .14), 0 2px 0 #050506, 0 4px 10px rgba(23, 23, 26, .18);
+    --accent: #1A6F82;
+    --accent-soft: rgba(26, 111, 130, .10);
+    --ok: #1E7E4A;
+    --ok-soft: rgba(30, 126, 74, .10);
+    --warn: #946200;
+    --warn-soft: rgba(255, 184, 0, .18);
+    --code-bg: #17171A;
+    --code-fg: #EDEAE4;
+    --code-border: #2E2C34;
+    --inline-code-bg: rgba(23, 23, 26, .065);
+    --hero-glow: radial-gradient(ellipse at 50% 0%, rgba(255, 255, 255, .65) 0%, transparent 65%);
+    color-scheme: light;
+  }
+}
+
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
-body { margin: 0; background: var(--ground); color: var(--ink); font-family: var(--ui); font-size: 16px; line-height: 1.5; overflow-x: clip; }
+
+body {
+  margin: 0;
+  background-color: var(--ground);
+  background-image: radial-gradient(var(--grain) 1px, transparent 0);
+  background-size: 4px 4px;
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 16px;
+  line-height: 1.55;
+  overflow-x: clip;
+}
+
 a { color: inherit; }
-button { font: inherit; }
-:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; border-radius: 4px; }
+button { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 5px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.wrap { max-width: calc(var(--max) + var(--gl) + var(--gr)); margin: 0 auto; padding: 0 var(--gr) 0 var(--gl); }
+.wrap { max-width: calc(var(--max) + var(--gutter) * 2); margin: 0 auto; padding: 0 var(--gutter); }
 
-/* brand bar */
-.top { background: var(--tape); border-bottom: 1px solid var(--hair); }
-.bar { display: flex; align-items: center; gap: 28px; height: 56px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; color: var(--cream); }
-.brand svg { width: 30px; height: 30px; }
-.brand span { font-family: var(--display); font-size: 20px; letter-spacing: .5px; text-shadow: 0 0 10px rgba(255, 236, 200, .35); }
-.nav { display: flex; gap: 24px; margin-left: auto; }
-.nav a { font-size: 14px; color: var(--soft); text-decoration: none; }
-.nav a:hover, .nav a[aria-current="page"] { color: var(--cream); }
-.nav a[aria-current="page"] { font-weight: 600; }
-.pill { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border: 1px solid var(--hair-strong); border-radius: 6px; font-size: 14px; font-weight: 600; color: var(--cream); text-decoration: none; }
-.pill:hover { border-color: var(--cream); }
-.pill svg { width: 16px; height: 16px; }
+/* 3px five-stripe cassette trim */
+.stripe-trim { height: 3px; background: var(--stripes); }
 
-/* hero + single spotlight card */
-.dl-hero { position: relative; overflow: hidden; background: radial-gradient(ellipse at 70% 18%, #1D1B21 0%, var(--tape) 64%); border-bottom: 1px solid var(--hair); padding: 48px 0 56px; }
-.dl-hero::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(180deg, rgba(0, 0, 0, .28) 0 1px, transparent 1px 3px); }
-.dl-hero .wrap { position: relative; z-index: 2; }
-.eyebrow { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
-.eyebrow::before { content: ""; width: 28px; height: 4px; border-radius: 1px; background: var(--stripes); flex: none; }
-h1 { margin: 0; font-size: 44px; line-height: 1.08; letter-spacing: -.026em; font-weight: 750; color: var(--cream); text-wrap: balance; }
-.sub { margin: 12px 0 0; font-size: 17px; color: var(--soft); max-width: 40em; text-wrap: pretty; }
+/* top bar */
+.top { background: var(--nav-plate); border-bottom: 1px solid var(--hair-strong); }
+.bar { display: flex; align-items: center; gap: 24px; height: 58px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; color: var(--nav-ink); flex: none; }
+.brand svg { width: 30px; height: 30px; flex: none; }
+.brand span { font-family: var(--display); font-size: 20px; letter-spacing: .5px; line-height: 1; }
+.nav { display: flex; align-items: center; gap: 22px; margin-left: auto; }
+.nav a { font-size: 14px; font-weight: 500; color: var(--nav-soft); text-decoration: none; white-space: nowrap; }
+.nav a:hover, .nav a[aria-current="page"] { color: var(--nav-ink); }
+.nav a[aria-current="page"] { font-weight: 650; }
+.pill {
+  display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 12px;
+  border: 1px solid var(--key-border); border-radius: 6px; background: var(--key-bg);
+  box-shadow: var(--key-shadow); font-size: 13.5px; font-weight: 600; color: var(--nav-ink);
+  text-decoration: none; white-space: nowrap; flex: none;
+}
+.pill:hover { background: var(--key-bg-hover); border-color: var(--key-border-hover); }
+.pill:active { transform: translateY(1px); box-shadow: var(--key-active-shadow); }
+.pill svg { width: 15px; height: 15px; flex: none; }
 
-.spotlight { margin-top: 28px; padding: 26px 28px; border: 1px solid var(--hair-strong); border-radius: 12px; background: rgba(24, 23, 27, .94); box-shadow: 0 14px 40px rgba(0, 0, 0, .35); }
-.spot-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.spot-title { display: flex; align-items: center; gap: 10px; }
-.spot-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); flex: none; }
-.spot-dot.warn { background: var(--amber); }
-.spotlight h2 { margin: 0; font-size: 22px; font-weight: 700; color: var(--cream); }
-.arch-tag { font-family: var(--mono); font-size: 12px; padding: 3px 9px; border-radius: 5px; background: var(--surface-2); border: 1px solid var(--hair-strong); color: var(--soft); white-space: nowrap; }
-.spot-desc { margin: 10px 0 0; font-size: 15px; color: var(--soft); max-width: 48em; }
-.spot-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 20px; }
-.spot-note { margin: 14px 0 0; font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
-.spot-other { margin: 18px 0 0; font-size: 14px; color: var(--muted); }
-.spot-other a { color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
-.spot-other a:hover { color: var(--cream); }
-
-/* buttons */
-.btn { display: inline-flex; align-items: center; gap: 9px; min-height: 44px; padding: 0 18px; border-radius: 7px; font-weight: 600; font-size: 15px; text-decoration: none; cursor: pointer; }
+/* tactile buttons */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+  min-height: 44px; padding: 0 18px; border-radius: 7px;
+  font-weight: 600; font-size: 15px; line-height: 1.2; text-decoration: none;
+  cursor: pointer; border: 1px solid transparent; white-space: nowrap;
+}
 .btn svg { width: 17px; height: 17px; flex: none; }
-.btn-primary { background: var(--cream); color: var(--tape); border: 0; }
-.btn-primary:hover { background: #fff; }
-.btn-ghost { background: transparent; border: 1px solid var(--hair-strong); color: var(--cream); }
-.btn-ghost:hover { border-color: var(--cream); }
+.btn-primary { background: var(--btn-bg); color: var(--btn-fg); box-shadow: var(--btn-shadow); }
+.btn-primary:hover { background: var(--btn-bg-hover); }
+.btn-primary:active { transform: translateY(1px); box-shadow: var(--key-active-shadow); }
+.btn-key {
+  background: var(--key-bg); color: var(--ink); border-color: var(--key-border);
+  box-shadow: var(--key-shadow);
+}
+.btn-key:hover { background: var(--key-bg-hover); border-color: var(--key-border-hover); }
+.btn-key:active { transform: translateY(1px); box-shadow: var(--key-active-shadow); }
+.btn-sm { min-height: 38px; padding: 0 14px; font-size: 14px; }
 
-/* code blocks */
-.cmd-box { display: flex; align-items: center; gap: 12px; padding: 13px 16px; border: 1px solid var(--hair); border-radius: 8px; background: var(--tape); margin-top: 16px; }
-.cmd-box[hidden] { display: none; }
-.cmd-box pre { margin: 0; flex: 1; overflow-x: auto; font-family: var(--mono); font-size: 13px; line-height: 1.55; color: var(--ink); }
-.copy-btn { flex: none; height: 32px; padding: 0 12px; border: 1px solid var(--hair-strong); border-radius: 5px; background: var(--surface); color: var(--cream); font-size: 13px; font-weight: 600; cursor: pointer; }
-.copy-btn:hover { border-color: var(--cream); }
+/* hero */
+.hero {
+  background-image: var(--hero-glow);
+  border-bottom: 1px solid var(--hair);
+  padding: 52px 0 48px;
+}
+.hero-intro { max-width: 680px; }
+h1 {
+  margin: 0; font-size: clamp(34px, 5vw, 48px); line-height: 1.07;
+  letter-spacing: -.028em; font-weight: 750; color: var(--heading); text-wrap: balance;
+}
+.hero-sub {
+  margin: 14px 0 0; font-size: 17.5px; line-height: 1.55;
+  color: var(--soft); max-width: 58ch; text-wrap: pretty;
+}
 
-/* lower sections */
-.main { padding: 56px 0 80px; }
-.section { margin-top: 52px; }
+/* recessed OS switcher well */
+.switcher-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 14px 20px; margin-top: 30px;
+}
+.os-well {
+  display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px;
+  border-radius: 9px; background: var(--well); border: 1px solid var(--hair);
+  box-shadow: var(--well-shadow);
+}
+.os-tab {
+  display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px;
+  border: 1px solid transparent; border-radius: 6px; background: transparent;
+  color: var(--muted); font-size: 14px; font-weight: 600; cursor: pointer;
+  text-decoration: none; white-space: nowrap;
+}
+.os-tab svg { width: 16px; height: 16px; flex: none; }
+.os-tab:hover { color: var(--ink); }
+.os-tab[aria-selected="true"] {
+  background: var(--key-bg); border-color: var(--key-border); color: var(--heading);
+  box-shadow: var(--key-shadow);
+}
+.os-tab .det-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--ok);
+  box-shadow: 0 0 6px var(--ok); display: none; flex: none;
+}
+.os-tab[data-detected="true"] .det-dot { display: inline-block; }
+.all-jump {
+  font-size: 14px; font-weight: 500; color: var(--accent);
+  text-decoration: none; white-space: nowrap;
+}
+.all-jump:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* hero spotlight sheet */
+.spotlight {
+  margin-top: 16px; border-radius: 11px; border: 1px solid var(--hair-strong);
+  background: var(--surface); box-shadow: var(--sheet-shadow); overflow: hidden;
+}
+.spot-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
+  padding: 14px 24px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+}
+.spot-id { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.spot-icon {
+  display: grid; place-items: center; width: 34px; height: 34px; border-radius: 7px;
+  background: var(--well); border: 1px solid var(--hair); color: var(--heading); flex: none;
+}
+.spot-icon svg { width: 18px; height: 18px; }
+.spot-id h2 { margin: 0; font-size: 19px; line-height: 1.2; font-weight: 700; color: var(--heading); }
+.spot-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+.badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+  border-radius: 999px; font-size: 12.5px; font-weight: 600; line-height: 1.4;
+  white-space: nowrap;
+}
+.badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.badge-ok { background: var(--ok-soft); color: var(--ok); }
+.badge-ok::before { background: var(--ok); }
+.badge-warn { background: var(--warn-soft); color: var(--warn); }
+.badge-warn::before { background: var(--warn); }
+.badge-info { background: var(--accent-soft); color: var(--accent); }
+.badge-info::before { background: var(--accent); }
+.badge-device {
+  background: var(--well); color: var(--soft); border: 1px solid var(--hair);
+  font-family: var(--mono); font-size: 11.5px; font-weight: 400;
+}
+.badge-device::before { display: none; }
+
+.spot-body { padding: 24px; }
+.spot-lead { margin: 0; font-size: 16px; line-height: 1.55; color: var(--soft); max-width: 62ch; }
+.spot-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 20px; }
+.spot-secondary-note { margin: 14px 0 0; font-size: 14px; color: var(--muted); }
+.spot-secondary-note a { color: var(--accent); text-decoration: none; font-weight: 500; }
+.spot-secondary-note a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.spot-foot {
+  display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 20px; padding-top: 16px;
+  border-top: 1px solid var(--hair); font-size: 13.5px; color: var(--muted);
+}
+.spot-foot span { display: inline-flex; align-items: center; gap: 7px; }
+.spot-foot svg { width: 15px; height: 15px; color: var(--ok); flex: none; }
+
+/* reassurance strip */
+.reassure {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+  margin-top: 22px; font-size: 13.5px; color: var(--muted);
+}
+.reassure-label { font-weight: 600; color: var(--soft); }
+.reassure-list { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.reassure-list a {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border-radius: 6px; border: 1px solid var(--hair); background: var(--surface);
+  font-size: 13px; font-weight: 500; color: var(--soft); text-decoration: none;
+}
+.reassure-list a:hover { border-color: var(--hair-strong); color: var(--heading); }
+.reassure-list svg { width: 14px; height: 14px; flex: none; color: var(--muted); }
+
+/* main sections */
+.main { padding: 56px 0 84px; }
+.section { margin-top: 64px; scroll-margin-top: 24px; }
 .section:first-of-type { margin-top: 0; }
-.section h2 { margin: 0; font-size: 24px; line-height: 1.2; letter-spacing: -.015em; font-weight: 700; color: var(--cream); }
-.lede { margin: 8px 0 20px; font-size: 15.5px; color: var(--soft); max-width: 48em; }
-.lede a { color: var(--cream); text-decoration: underline; text-underline-offset: 3px; }
+.section-head { max-width: 640px; margin-bottom: 24px; }
+.section h2 {
+  margin: 0; font-size: clamp(24px, 3vw, 30px); line-height: 1.18;
+  letter-spacing: -.02em; font-weight: 700; color: var(--heading);
+}
+.section-lede { margin: 8px 0 0; font-size: 16px; color: var(--soft); text-wrap: pretty; }
 
-/* matrix table */
-.table-wrap { overflow-x: auto; border: 1px solid var(--hair); border-radius: 10px; background: var(--surface); }
-table { width: 100%; border-collapse: collapse; font-size: 14px; }
-th { font-family: var(--mono); font-size: 11.5px; font-weight: 500; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--hair); white-space: nowrap; }
-td { padding: 13px 16px; border-bottom: 1px solid var(--hair); color: var(--soft); vertical-align: middle; }
+/* platform grid: 2 primary computer cards on top, 3 ecosystem cards underneath */
+.grid-primary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.grid-secondary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 18px; }
+
+.card {
+  display: flex; flex-direction: column; border-radius: 10px;
+  border: 1px solid var(--hair); background: var(--surface);
+  box-shadow: var(--sheet-shadow); overflow: hidden; scroll-margin-top: 24px;
+}
+.card.is-current { border-color: var(--accent); }
+.card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 13px 18px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+}
+.card-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.card-title svg { width: 18px; height: 18px; color: var(--heading); flex: none; }
+.card-title h3 { margin: 0; font-size: 16.5px; font-weight: 700; color: var(--heading); }
+.card-body { display: flex; flex-direction: column; flex: 1; padding: 18px; }
+.card-desc { margin: 0; font-size: 14.5px; line-height: 1.55; color: var(--soft); }
+.card-meta { margin: 12px 0 0; font-size: 13px; color: var(--muted); }
+.card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: auto; padding-top: 18px; }
+.card-links { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; font-size: 13.5px; color: var(--muted); }
+.card-links a { color: var(--accent); text-decoration: none; font-weight: 500; }
+.card-links a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* quiet companion callout for desktop tray / web app */
+.companion-strip {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px;
+  margin-top: 18px; padding: 16px 20px; border-radius: 10px;
+  border: 1px solid var(--hair); background: var(--surface-head);
+}
+.companion-strip p { margin: 0; font-size: 14.5px; color: var(--soft); max-width: 68ch; }
+.companion-strip strong { color: var(--heading); font-weight: 650; }
+.companion-strip a { color: var(--accent); font-weight: 600; text-decoration: none; white-space: nowrap; font-size: 14px; }
+.companion-strip a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* how devices connect: 3-step sequence */
+.steps {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px;
+  list-style: none; margin: 0; padding: 0;
+}
+.step {
+  padding: 20px; border-radius: 10px; border: 1px solid var(--hair);
+  background: var(--surface); box-shadow: var(--sheet-shadow);
+}
+.step-num {
+  display: inline-grid; place-items: center; width: 28px; height: 28px;
+  border-radius: 6px; background: var(--well); border: 1px solid var(--hair-strong);
+  font-family: var(--mono); font-size: 12.5px; font-weight: 400; color: var(--heading);
+}
+.step h3 { margin: 12px 0 6px; font-size: 16.5px; font-weight: 700; color: var(--heading); }
+.step p { margin: 0; font-size: 14.5px; line-height: 1.55; color: var(--soft); }
+
+/* developer / self-hosting accordion */
+.dev-stack { display: flex; flex-direction: column; gap: 12px; }
+.dev-item {
+  border-radius: 10px; border: 1px solid var(--hair); background: var(--surface);
+  box-shadow: var(--sheet-shadow); overflow: hidden;
+}
+.dev-item summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 16px 20px; cursor: pointer; list-style: none; font-weight: 650;
+  font-size: 15.5px; color: var(--heading); background: var(--surface-head);
+}
+.dev-item summary::-webkit-details-marker { display: none; }
+.dev-item summary:hover { color: var(--accent); }
+.dev-sum-left { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.dev-sum-hint { font-size: 13.5px; font-weight: 400; color: var(--muted); }
+.dev-chev { width: 18px; height: 18px; flex: none; color: var(--muted); transition: transform .18s ease; }
+.dev-item[open] .dev-chev { transform: rotate(180deg); }
+.dev-body { padding: 18px 20px 20px; border-top: 1px solid var(--hair); }
+.dev-body p { margin: 0 0 12px; font-size: 14.5px; color: var(--soft); max-width: 68ch; }
+.dev-body p:last-child { margin-bottom: 0; }
+.dev-body a { color: var(--accent); font-weight: 500; text-decoration: none; }
+.dev-body a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.dev-body code {
+  padding: 1px 6px; border-radius: 4px; background: var(--inline-code-bg);
+  font-family: var(--mono); font-size: 13px; color: var(--heading);
+}
+
+/* command blocks (dark terminal surface in both themes, per design.md) */
+.cmd-box {
+  display: flex; align-items: center; gap: 12px; padding: 12px 14px;
+  border: 1px solid var(--code-border); border-radius: 8px; background: var(--code-bg);
+  color: var(--code-fg); margin: 12px 0;
+}
+.cmd-box:last-child { margin-bottom: 0; }
+.cmd-box pre {
+  margin: 0; flex: 1; min-width: 0; overflow-x: auto;
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.55; color: var(--code-fg);
+}
+.cmd-box pre code { padding: 0; background: transparent; color: inherit; font-size: inherit; }
+.copy-btn {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  height: 32px; padding: 0 11px; border: 1px solid #3D3B46; border-radius: 6px;
+  background: #23222A; color: #FFF4DC; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.copy-btn:hover { border-color: #FFF4DC; background: #2D2B36; }
+.copy-btn svg { width: 14px; height: 14px; flex: none; }
+
+/* compact developer table */
+.table-wrap { overflow-x: auto; border: 1px solid var(--hair); border-radius: 8px; margin: 14px 0; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+th {
+  font-size: 12.5px; font-weight: 600; color: var(--muted); text-align: left;
+  padding: 10px 14px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+  white-space: nowrap;
+}
+td { padding: 11px 14px; border-bottom: 1px solid var(--hair); color: var(--soft); vertical-align: middle; }
 tr:last-child td { border-bottom: 0; }
-tr.is-current td { background: rgba(255, 244, 220, .035); }
-td code { font-family: var(--mono); font-size: 12.5px; color: var(--ink); }
-td a { color: var(--cream); text-decoration: underline; text-underline-offset: 3px; }
-.status-ok { color: var(--green); font-family: var(--mono); font-size: 12.5px; }
-.status-wsl { color: var(--amber); font-family: var(--mono); font-size: 12.5px; }
+td code { padding: 1px 5px; border-radius: 4px; background: var(--inline-code-bg); font-family: var(--mono); font-size: 12px; color: var(--heading); }
+td a { color: var(--accent); font-weight: 500; text-decoration: none; }
+td a:hover { text-decoration: underline; text-underline-offset: 3px; }
 
 /* footer */
-.foot { border-top: 1px solid var(--hair); background: var(--tape); padding: 36px 0; }
-.foot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
+.foot { border-top: 1px solid var(--hair-strong); background: var(--nav-plate); padding: 32px 0; }
+.foot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 24px; }
 .foot-links { margin: 0; font-size: 14px; color: var(--muted); }
-.foot-links a { color: var(--soft); text-decoration: none; }
-.foot-links a:hover { color: var(--cream); text-decoration: underline; }
+.foot-links a { color: var(--nav-soft); text-decoration: none; }
+.foot-links a:hover { color: var(--nav-ink); text-decoration: underline; text-underline-offset: 3px; }
 
 @media (max-width: 900px) {
-  :root { --gl: 24px; --gr: 24px; }
+  :root { --gutter: 24px; }
+  .grid-secondary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-secondary .card:last-child { grid-column: 1 / -1; }
+  .steps { grid-template-columns: minmax(0, 1fr); }
 }
-@media (max-width: 640px) {
-  .bar { gap: 14px; }
-  .nav { gap: 14px; }
+
+@media (max-width: 680px) {
+  :root { --gutter: 16px; }
+  .bar { gap: 10px; }
+  .brand { gap: 8px; }
+  .brand svg { width: 26px; height: 26px; }
+  .brand span { font-size: 18px; }
+  .nav { gap: 12px; }
   .nav a.hide-sm { display: none; }
-  h1 { font-size: 32px; }
-  .spotlight { padding: 20px; }
+  .pill { padding: 0 10px; font-size: 13px; }
+  .hero { padding: 36px 0 36px; }
+  .hero-sub { font-size: 16px; }
+  .os-well { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .os-tab { justify-content: center; padding: 0 10px; }
+  .spot-bar { padding: 14px 16px; }
+  .spot-body { padding: 18px 16px; }
+  .spot-actions { flex-direction: column; align-items: stretch; }
+  .spot-actions .btn { width: 100%; }
+  .grid-primary, .grid-secondary { grid-template-columns: minmax(0, 1fr); }
+  .grid-secondary .card:last-child { grid-column: auto; }
+  .card-actions { flex-direction: column; align-items: stretch; }
+  .card-actions .btn { width: 100%; }
   .cmd-box { flex-direction: column; align-items: stretch; }
   .copy-btn { align-self: flex-end; }
+  .main { padding: 40px 0 64px; }
+  .section { margin-top: 48px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dev-chev { transition: none; }
+  .btn:active, .pill:active { transform: none; }
 }
 </style>
+<noscript><style>.switcher-row { display: none; }</style></noscript>
 </head>
 <body>
 <svg class="sr" aria-hidden="true" focusable="false"><defs>
 <symbol id="mark" viewBox="0 0 64 64"><rect x="5" y="13" width="54" height="38" rx="5" fill="#FFF4DC"/><rect x="5" y="16" width="54" height="2.6" fill="#FF4436"/><rect x="5" y="19.3" width="54" height="2.6" fill="#FF8A1F"/><rect x="5" y="22.6" width="54" height="2.6" fill="#FFB800"/><rect x="5" y="25.9" width="54" height="2.6" fill="#3DBE7A"/><rect x="5" y="29.2" width="54" height="2.6" fill="#3EC6E0"/><rect x="17" y="35" width="30" height="10" rx="5" fill="#0A0A0C"/><circle cx="24.5" cy="40" r="3.2" fill="#FFF4DC"/><circle cx="39.5" cy="40" r="3.2" fill="#FFF4DC"/></symbol>
 <symbol id="gh" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol>
 <symbol id="ic-dl" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></g></symbol>
+<symbol id="ic-mac" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M2 19.5h20"/></g></symbol>
+<symbol id="ic-linux" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m8 9.5 3 2.5-3 2.5"/><path d="M13.5 14.5H16.5"/></g></symbol>
+<symbol id="ic-hub" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="17" height="7" rx="1.8"/><path d="M7.5 7h.01M7.5 17h.01M12 7h4.5M12 17h4.5"/></g></symbol>
+<symbol id="ic-ios" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M10.5 5.5h3M11.5 18.5h1"/></g></symbol>
+<symbol id="ic-win" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1"/><rect x="13" y="3.5" width="7.5" height="7.5" rx="1"/><rect x="3.5" y="13" width="7.5" height="7.5" rx="1"/><rect x="13" y="13" width="7.5" height="7.5" rx="1"/></g></symbol>
+<symbol id="ic-check" viewBox="0 0 24 24"><path d="M5 12.5 9.5 17 19 7.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ic-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></g></symbol>
+<symbol id="ic-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ic-book" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/></g></symbol>
 </defs></svg>
 
+<div class="stripe-trim" aria-hidden="true"></div>
 <header class="top">
   <div class="wrap bar">
     <a class="brand" href="/" aria-label="Mixtape home"><svg aria-hidden="true"><use href="#mark"/></svg><span>MIXTAPE</span></a>
     <nav class="nav" aria-label="Site">
       <a class="hide-sm" href="/#how">How it works</a>
       <a class="hide-sm" href="/#the-hub">The Hub</a>
-      <a href="/download/" aria-current="page">Download</a>
+      <a class="hide-sm" href="/download/" aria-current="page">Download</a>
       <a href="https://docs.mixtapeai.dev/">Docs</a>
     </nav>
     <a class="pill" href="https://github.com/n0mahd/mixtape"><svg aria-hidden="true"><use href="#gh"/></svg>GitHub</a>
   </div>
 </header>
 
-<section class="dl-hero">
+<section class="hero" aria-labelledby="dl-h1">
   <div class="wrap">
-    <p class="eyebrow">DOWNLOAD MIXTAPE</p>
-    <h1>One binary: <code>mxtp</code>.</h1>
-    <p class="sub">Sync your agents on any machine with <code>mxtp</code>, and run your hub on any Linux machine with <code>mxtp hub</code>. Verified with SHA-256 checksums and GitHub build provenance.</p>
-
-    <div class="spotlight" id="spotlight">
-      <div class="spot-head">
-        <div class="spot-title">
-          <span class="spot-dot" id="spot-dot" aria-hidden="true"></span>
-          <h2 id="spot-heading">Linux x86_64</h2>
-        </div>
-        <span class="arch-tag" id="spot-tag">Intel / AMD 64-bit · static</span>
-      </div>
-      <p class="spot-desc" id="spot-desc">Single static binary for Linux x86_64 — includes both the client (mxtp) and the hub (mxtp hub).</p>
-      <div class="spot-actions" id="spot-actions">
-        <a class="btn btn-primary" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download mxtp for Linux x86_64</a>
-      </div>
-      <div class="cmd-box" id="spot-cmd">
-        <pre><code id="spot-cmd-code">curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s -- https://&lt;your-hub&gt;.&lt;tailnet&gt;.ts.net:7443</code></pre>
-        <button class="copy-btn" type="button" id="spot-cmd-copy" data-copy="curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s -- https://<your-hub>.<tailnet>.ts.net:7443">Copy</button>
-      </div>
-      <p class="spot-note" id="spot-note">Target: x86_64-unknown-linux-musl · Client + Hub · Verified via SHA256SUMS</p>
+    <div class="hero-intro">
+      <h1 id="dl-h1">Get Mixtape on your devices.</h1>
+      <p class="hero-sub">Run one private hub on a Linux machine, then keep your AI agents' skills, instructions, memory, hooks, and MCP servers in sync across every Mac, Linux machine, and browser you use.</p>
     </div>
 
-    <p class="spot-other">Downloading for another machine or architecture? <a href="#all-platforms">See all platforms &amp; builds ↓</a></p>
+    <div class="switcher-row">
+      <div class="os-well" role="tablist" aria-label="Choose a platform" id="os-tabs">
+        <button class="os-tab" type="button" role="tab" id="tab-macos" aria-selected="false" aria-controls="spotlight-panel" data-os="macos"><svg aria-hidden="true"><use href="#ic-mac"/></svg>macOS<span class="det-dot" aria-hidden="true"></span></button>
+        <button class="os-tab" type="button" role="tab" id="tab-linux" aria-selected="false" aria-controls="spotlight-panel" data-os="linux"><svg aria-hidden="true"><use href="#ic-linux"/></svg>Linux<span class="det-dot" aria-hidden="true"></span></button>
+        <button class="os-tab" type="button" role="tab" id="tab-ios" aria-selected="false" aria-controls="spotlight-panel" data-os="ios"><svg aria-hidden="true"><use href="#ic-ios"/></svg>iPhone &amp; iPad<span class="det-dot" aria-hidden="true"></span></button>
+        <button class="os-tab" type="button" role="tab" id="tab-windows" aria-selected="false" aria-controls="spotlight-panel" data-os="windows"><svg aria-hidden="true"><use href="#ic-win"/></svg>Windows<span class="det-dot" aria-hidden="true"></span></button>
+      </div>
+      <a class="all-jump" href="#all-devices">Compare all platforms</a>
+    </div>
+
+    <div class="spotlight" id="spotlight-panel" role="tabpanel" aria-labelledby="spot-heading">
+      <div class="spot-bar">
+        <div class="spot-id">
+          <span class="spot-icon" id="spot-icon" aria-hidden="true"><svg><use href="#ic-dl"/></svg></span>
+          <h2 id="spot-heading">Choose your platform</h2>
+        </div>
+        <div class="spot-badges">
+          <span class="badge badge-ok" id="spot-status">Available</span>
+          <span class="badge badge-device" id="spot-device" hidden></span>
+        </div>
+      </div>
+      <div class="spot-body">
+        <p class="spot-lead" id="spot-lead">Download Mixtape for Mac or Linux directly, or start with a private Linux hub. Already running a hub? Pair any new machine in one step from your hub's Machines page.</p>
+        <div class="spot-actions" id="spot-actions">
+          <a class="btn btn-primary" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download for Mac (Apple Silicon)</a>
+          <a class="btn btn-key" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download for Linux (x86_64)</a>
+          <a class="btn btn-key" href="https://docs.mixtapeai.dev/quick-start/"><svg aria-hidden="true"><use href="#ic-book"/></svg>Set up a Linux hub</a>
+        </div>
+        <p class="spot-secondary-note" id="spot-note">Need another architecture or device? <a href="#all-devices">View every option below</a>.</p>
+        <div class="spot-foot">
+          <span><svg aria-hidden="true"><use href="#ic-check"/></svg>Free &amp; open source (MIT)</span>
+          <span><svg aria-hidden="true"><use href="#ic-check"/></svg>Passkey-signed updates</span>
+          <span><svg aria-hidden="true"><use href="#ic-check"/></svg>Keeps working offline</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="reassure">
+      <span class="reassure-label">Supported across your setup:</span>
+      <ul class="reassure-list">
+        <li><a href="#card-macos"><svg aria-hidden="true"><use href="#ic-mac"/></svg>macOS</a></li>
+        <li><a href="#card-linux"><svg aria-hidden="true"><use href="#ic-linux"/></svg>Linux</a></li>
+        <li><a href="#card-hub"><svg aria-hidden="true"><use href="#ic-hub"/></svg>Self-hosted Hub</a></li>
+        <li><a href="#card-ios"><svg aria-hidden="true"><use href="#ic-ios"/></svg>iPhone &amp; iPad</a></li>
+        <li><a href="#card-windows"><svg aria-hidden="true"><use href="#ic-win"/></svg>Windows (WSL 2)</a></li>
+      </ul>
+    </div>
   </div>
 </section>
 
 <main class="main">
   <div class="wrap">
-    <section class="section" id="all-platforms">
-      <h2>All platforms &amp; builds</h2>
-      <p class="lede">Every tagged release on <a href="https://github.com/n0mahd/mixtape/releases">GitHub Releases</a> publishes one <code>mxtp</code> binary per platform alongside <code>SHA256SUMS</code> and GitHub build-provenance attestations.</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th scope="col">Platform</th><th scope="col">Architecture</th><th scope="col">Includes</th><th scope="col">Status</th><th scope="col">Download</th></tr>
-          </thead>
-          <tbody>
-            <tr data-row="linux-x86_64"><td>Linux</td><td>x86_64 (Intel / AMD)</td><td>Client + Hub (<code>mxtp hub</code>)</td><td><span class="status-ok">Native (static)</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><code>mxtp-linux-x86_64</code></a></td></tr>
-            <tr data-row="linux-aarch64"><td>Linux</td><td>ARM64 (aarch64)</td><td>Client + Hub (<code>mxtp hub</code>)</td><td><span class="status-ok">Native (static)</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><code>mxtp-linux-aarch64</code></a></td></tr>
-            <tr data-row="macos-aarch64"><td>macOS</td><td>Apple Silicon (arm64)</td><td>Client</td><td><span class="status-ok">Native</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><code>mxtp-macos-aarch64</code></a></td></tr>
-            <tr data-row="macos-x86_64"><td>macOS</td><td>Intel (x86_64)</td><td>Client</td><td><span class="status-ok">Native</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-x86_64"><code>mxtp-macos-x86_64</code></a></td></tr>
-            <tr data-row="windows-x86_64"><td>Windows</td><td>x64 (via WSL 2)</td><td>Client</td><td><span class="status-wsl">WSL 2</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><code>mxtp-linux-x86_64</code></a> (inside WSL 2 with systemd)</td></tr>
-            <tr data-row="windows-aarch64"><td>Windows</td><td>ARM64 (via WSL 2)</td><td>Client</td><td><span class="status-wsl">WSL 2</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><code>mxtp-linux-aarch64</code></a> (inside WSL 2 with systemd)</td></tr>
-            <tr><td>Linux</td><td>Any</td><td>Hub installer + systemd unit</td><td><span class="status-ok">Archive</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-deploy.tar.gz"><code>mixtape-deploy.tar.gz</code></a></td></tr>
-            <tr><td>All</td><td>All</td><td>Checksums</td><td><span class="status-ok">SHA-256</span></td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td></tr>
-          </tbody>
-        </table>
+    <section class="section" id="all-devices" aria-labelledby="all-devices-h">
+      <div class="section-head">
+        <h2 id="all-devices-h">Every device in your setup</h2>
+        <p class="section-lede">Mixtape pairs one private Linux hub with lightweight clients on the computers you work from. Your files stay on your own machines.</p>
+      </div>
+
+      <div class="grid-primary">
+        <article class="card" id="card-macos" data-card="macos">
+          <div class="card-head">
+            <div class="card-title"><svg aria-hidden="true"><use href="#ic-mac"/></svg><h3>macOS</h3></div>
+            <span class="badge badge-ok">Available</span>
+          </div>
+          <div class="card-body">
+            <p class="card-desc">Keeps every installed AI agent on your MacBook or Mac desktop in sync with your hub. Runs quietly in the background and works offline when you travel.</p>
+            <p class="card-meta">Native client for Apple Silicon (M1–M4) and Intel Macs.</p>
+            <div class="card-actions">
+              <a class="btn btn-primary btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Apple Silicon</a>
+              <a class="btn btn-key btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Intel Mac</a>
+            </div>
+            <div class="card-links">
+              <a href="https://docs.mixtapeai.dev/add-a-machine/">Pairing guide</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card" id="card-linux" data-card="linux">
+          <div class="card-head">
+            <div class="card-title"><svg aria-hidden="true"><use href="#ic-linux"/></svg><h3>Linux</h3></div>
+            <span class="badge badge-ok">Available</span>
+          </div>
+          <div class="card-body">
+            <p class="card-desc">Use Mixtape on Linux laptops, desktops, and servers. One self-contained file includes both the everyday client and the self-hosted hub.</p>
+            <p class="card-meta">Standalone static builds for Intel/AMD (x86_64) and ARM64.</p>
+            <div class="card-actions">
+              <a class="btn btn-primary btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Linux x86_64</a>
+              <a class="btn btn-key btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Linux ARM64</a>
+            </div>
+            <div class="card-links">
+              <a href="https://docs.mixtapeai.dev/add-a-machine/">Add a machine</a>
+              <a href="#dev-tools" data-open-dev="dev-hub-cli">Terminal hub installer</a>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="grid-secondary">
+        <article class="card" id="card-hub" data-card="hub">
+          <div class="card-head">
+            <div class="card-title"><svg aria-hidden="true"><use href="#ic-hub"/></svg><h3>Self-hosted Hub</h3></div>
+            <span class="badge badge-ok">Linux</span>
+          </div>
+          <div class="card-body">
+            <p class="card-desc">Pick one Linux machine that stays on — a home box, desktop, or small VPS. It holds your git-backed setup, private web interface, and encrypted MCP keystore over Tailscale.</p>
+            <p class="card-meta">Takes about five minutes. No cloud account needed.</p>
+            <div class="card-actions">
+              <a class="btn btn-key btn-sm" href="https://docs.mixtapeai.dev/quick-start/"><svg aria-hidden="true"><use href="#ic-book"/></svg>Read hub setup guide</a>
+            </div>
+            <div class="card-links">
+              <a href="#dev-tools" data-open-dev="dev-hub-cli">Copy quick-install command</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card" id="card-ios" data-card="ios">
+          <div class="card-head">
+            <div class="card-title"><svg aria-hidden="true"><use href="#ic-ios"/></svg><h3>iPhone &amp; iPad</h3></div>
+            <span class="badge badge-info">Web + Source</span>
+          </div>
+          <div class="card-body">
+            <p class="card-desc">Open your hub in Safari over Tailscale with Face ID passkeys to check machines or edit skills anywhere. An optional SwiftUI companion app with Safari cookie sync is ready to build from source.</p>
+            <p class="card-meta">App Store release not published yet; build locally in Xcode.</p>
+            <div class="card-actions">
+              <a class="btn btn-key btn-sm" href="https://github.com/n0mahd/mixtape/tree/main/ios"><svg aria-hidden="true"><use href="#gh"/></svg>View iOS app source</a>
+            </div>
+            <div class="card-links">
+              <a href="https://docs.mixtapeai.dev/cookies/">Safari cookie sync guide</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card" id="card-windows" data-card="windows">
+          <div class="card-head">
+            <div class="card-title"><svg aria-hidden="true"><use href="#ic-win"/></svg><h3>Windows</h3></div>
+            <span class="badge badge-warn">Via WSL 2</span>
+          </div>
+          <div class="card-body">
+            <p class="card-desc">Native Windows builds aren't shipped yet. Today you can sync agents inside WSL 2 (with systemd enabled) using the Linux build, and manage your hub from any Windows browser.</p>
+            <p class="card-meta">Native Windows support is tracked on GitHub.</p>
+            <div class="card-actions">
+              <a class="btn btn-key btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>WSL 2 x64</a>
+              <a class="btn btn-key btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>WSL 2 ARM64</a>
+            </div>
+            <div class="card-links">
+              <a href="https://github.com/n0mahd/mixtape">Follow progress on GitHub</a>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="companion-strip">
+        <p><strong>Prefer a dedicated desktop window?</strong> Install your hub as a web app from Chrome, Brave, or Edge on any OS, or try the early native tray app from source.</p>
+        <a href="https://github.com/n0mahd/mixtape/tree/main/desktop">Desktop app source on GitHub</a>
       </div>
     </section>
 
-    <section class="section" id="verify">
-      <h2>Verify or build from source</h2>
-      <p class="lede">Check any download against <code>SHA256SUMS</code>, or build straight from source with Rust (also the way to install before the first tagged release is published).</p>
-      <div class="cmd-box">
-        <pre><code>curl -fsSLO https://github.com/n0mahd/mixtape/releases/latest/download/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS</code></pre>
-        <button class="copy-btn" type="button" data-copy="curl -fsSLO https://github.com/n0mahd/mixtape/releases/latest/download/SHA256SUMS&#10;sha256sum -c --ignore-missing SHA256SUMS">Copy</button>
+    <section class="section" id="how-devices-connect" aria-labelledby="connect-h">
+      <div class="section-head">
+        <h2 id="connect-h">How your devices stay in sync</h2>
+        <p class="section-lede">Record once on your hub, play everywhere. No cloud account, no copying dotfiles by hand.</p>
       </div>
-      <div class="cmd-box">
-        <pre><code>git clone https://github.com/n0mahd/mixtape.git
+
+      <ol class="steps">
+        <li class="step">
+          <span class="step-num" aria-hidden="true">1</span>
+          <h3>Start one private hub</h3>
+          <p>Install the hub on a Linux machine you already own and enrol a passkey. Your hub stays private on your Tailscale network.</p>
+        </li>
+        <li class="step">
+          <span class="step-num" aria-hidden="true">2</span>
+          <h3>Pair your other computers</h3>
+          <p>Open <strong>Machines &rarr; Add a machine</strong> on your hub. Each Mac, Linux machine, or WSL 2 workspace pairs with a one-time code.</p>
+        </li>
+        <li class="step">
+          <span class="step-num" aria-hidden="true">3</span>
+          <h3>Work anywhere, even offline</h3>
+          <p>Every change commits to git and updates each agent's own files automatically. Local copies stay ready when you disconnect.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="section" id="dev-tools" aria-labelledby="dev-h">
+      <div class="section-head">
+        <h2 id="dev-h">Terminal install, checksums &amp; self-hosting</h2>
+        <p class="section-lede">Everything for command-line setup, SHA-256 verification, and building <code>mxtp</code> from source.</p>
+      </div>
+
+      <div class="dev-stack">
+        <details class="dev-item" id="dev-hub-cli">
+          <summary>
+            <span class="dev-sum-left">
+              <span>Quick-install a Linux Hub from the terminal</span>
+              <span class="dev-sum-hint">One-line installer + deploy archive</span>
+            </span>
+            <svg class="dev-chev" aria-hidden="true"><use href="#ic-chev"/></svg>
+          </summary>
+          <div class="dev-body">
+            <p>Run this on a Linux machine signed in to Tailscale with HTTPS certificates enabled. It downloads <code>mxtp</code>, verifies <code>SHA256SUMS</code>, sets up the systemd user service for <code>mxtp hub</code>, and prints a one-time setup link.</p>
+            <div class="cmd-box">
+              <pre><code>curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s -- https://&lt;your-hub&gt;.&lt;tailnet&gt;.ts.net:7443</code></pre>
+              <button class="copy-btn" type="button" data-copy="curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s -- https://<your-hub>.<tailnet>.ts.net:7443" aria-label="Copy hub install command"><svg aria-hidden="true"><use href="#ic-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p>Want to inspect the hub installer and unit files first? Download <a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-deploy.tar.gz"><code>mixtape-deploy.tar.gz</code></a> or follow the <a href="https://docs.mixtapeai.dev/install-hub/">full hub installation guide</a>.</p>
+          </div>
+        </details>
+
+        <details class="dev-item" id="dev-checksums">
+          <summary>
+            <span class="dev-sum-left">
+              <span>All release binaries &amp; SHA-256 verification</span>
+              <span class="dev-sum-hint">Static builds + GitHub provenance</span>
+            </span>
+            <svg class="dev-chev" aria-hidden="true"><use href="#ic-chev"/></svg>
+          </summary>
+          <div class="dev-body">
+            <p>Every tagged release on <a href="https://github.com/n0mahd/mixtape/releases">GitHub Releases</a> publishes the single <code>mxtp</code> binary for each supported platform alongside <code>SHA256SUMS</code> and GitHub build-provenance attestations.</p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th scope="col">Platform</th><th scope="col">Target</th><th scope="col">Includes</th><th scope="col">File</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>macOS Apple Silicon</td><td><code>aarch64-apple-darwin</code></td><td>Client (<code>mxtp</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><code>mxtp-macos-aarch64</code></a></td></tr>
+                  <tr><td>macOS Intel</td><td><code>x86_64-apple-darwin</code></td><td>Client (<code>mxtp</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-x86_64"><code>mxtp-macos-x86_64</code></a></td></tr>
+                  <tr><td>Linux x86_64 (static)</td><td><code>x86_64-unknown-linux-musl</code></td><td>Client + Hub (<code>mxtp hub</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><code>mxtp-linux-x86_64</code></a></td></tr>
+                  <tr><td>Linux ARM64 (static)</td><td><code>aarch64-unknown-linux-musl</code></td><td>Client + Hub (<code>mxtp hub</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><code>mxtp-linux-aarch64</code></a></td></tr>
+                  <tr><td>Linux Hub bundle</td><td>systemd + example config</td><td>Installer archive</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-deploy.tar.gz"><code>mixtape-deploy.tar.gz</code></a></td></tr>
+                  <tr><td>Checksums</td><td>All release files</td><td>SHA-256 digests</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p>Verify any downloaded file against the release checksums:</p>
+            <div class="cmd-box">
+              <pre><code>curl -fsSLO https://github.com/n0mahd/mixtape/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS</code></pre>
+              <button class="copy-btn" type="button" data-copy="curl -fsSLO https://github.com/n0mahd/mixtape/releases/latest/download/SHA256SUMS&#10;sha256sum -c --ignore-missing SHA256SUMS" aria-label="Copy checksum verification command"><svg aria-hidden="true"><use href="#ic-copy"/></svg><span>Copy</span></button>
+            </div>
+          </div>
+        </details>
+
+        <details class="dev-item" id="dev-source">
+          <summary>
+            <span class="dev-sum-left">
+              <span>Build from source with Rust</span>
+              <span class="dev-sum-hint">Compile mxtp locally or before a release tag</span>
+            </span>
+            <svg class="dev-chev" aria-hidden="true"><use href="#ic-chev"/></svg>
+          </summary>
+          <div class="dev-body">
+            <p>Clone the repository and compile <code>mxtp</code> locally with Rust. This is also the way to install on a machine before a prebuilt tag is published.</p>
+            <div class="cmd-box">
+              <pre><code>git clone https://github.com/n0mahd/mixtape.git
 cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&lt;tailnet&gt;.ts.net:7443</code></pre>
-        <button class="copy-btn" type="button" data-copy="git clone https://github.com/n0mahd/mixtape.git&#10;cd mixtape &amp;&amp; bash deploy/install.sh --build https://<your-hub>.<tailnet>.ts.net:7443">Copy</button>
+              <button class="copy-btn" type="button" data-copy="git clone https://github.com/n0mahd/mixtape.git&#10;cd mixtape && bash deploy/install.sh --build https://<your-hub>.<tailnet>.ts.net:7443" aria-label="Copy build from source command"><svg aria-hidden="true"><use href="#ic-copy"/></svg><span>Copy</span></button>
+            </div>
+            <p>See <a href="https://docs.mixtapeai.dev/install-hub/">Installing the Hub</a> and <a href="https://docs.mixtapeai.dev/add-a-machine/">Adding a Machine</a> for manual systemd, launchd, and cross-compilation instructions.</p>
+          </div>
+        </details>
       </div>
     </section>
   </div>
@@ -231,152 +782,247 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
 <footer class="foot">
   <div class="wrap foot-row">
     <a class="brand" href="/" aria-label="Mixtape home"><svg aria-hidden="true"><use href="#mark"/></svg><span>MIXTAPE</span></a>
-    <p class="foot-links">Open source under the MIT licence · <a href="/download/">Download</a> · <a href="https://docs.mixtapeai.dev/">Docs</a> · <a href="https://github.com/n0mahd/mixtape">Source on GitHub</a></p>
+    <p class="foot-links">Open source under the MIT licence &middot; <a href="/download/">Download</a> &middot; <a href="https://docs.mixtapeai.dev/">Docs</a> &middot; <a href="https://github.com/n0mahd/mixtape">Source on GitHub</a></p>
   </div>
 </footer>
 
 <script>
 (function () {
+  "use strict";
   var BASE = "https://github.com/n0mahd/mixtape/releases/latest/download/";
-  var HUB_CMD = "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s -- https://<your-hub>.<tailnet>.ts.net:7443";
-  var ICON = '<svg aria-hidden="true"><use href="#ic-dl"/></svg>';
-
-  var PROFILES = {
-    "linux-x86_64": {
-      heading: "Linux x86_64",
-      tag: "Intel / AMD 64-bit · static",
-      desc: "Single static binary for Linux x86_64 — includes both the client (mxtp) and the hub (mxtp hub). Or run the one-line hub installer below.",
-      buttons: [
-        { label: "Download mxtp for Linux x86_64", href: BASE + "mxtp-linux-x86_64", primary: true }
-      ],
-      cmd: HUB_CMD,
-      note: "Target: x86_64-unknown-linux-musl · Client + Hub · Verified via SHA256SUMS"
-    },
-    "linux-aarch64": {
-      heading: "Linux ARM64",
-      tag: "aarch64 · static",
-      desc: "Single static binary for Linux ARM64 (Asahi / Omarchy, Raspberry Pi, ARM servers) — includes both the client (mxtp) and the hub (mxtp hub).",
-      buttons: [
-        { label: "Download mxtp for Linux ARM64", href: BASE + "mxtp-linux-aarch64", primary: true }
-      ],
-      cmd: HUB_CMD,
-      note: "Target: aarch64-unknown-linux-musl · Client + Hub · Verified via SHA256SUMS"
-    },
-    "macos-aarch64": {
-      heading: "macOS · Apple Silicon",
-      tag: "M1 / M2 / M3 / M4 (arm64)",
-      desc: "Native Apple Silicon binary of mxtp. Once your Linux hub is running, Machines → Add a machine also gives a one-line command that installs and configures launchd automatically.",
-      buttons: [
-        { label: "Download mxtp (Apple Silicon)", href: BASE + "mxtp-macos-aarch64", primary: true },
-        { label: "Need Intel instead?", href: BASE + "mxtp-macos-x86_64", primary: false }
-      ],
-      cmd: null,
-      note: "Target: aarch64-apple-darwin · Client · Hub runs on Linux"
-    },
-    "macos-x86_64": {
-      heading: "macOS · Intel",
-      tag: "x86_64",
-      desc: "Native Intel binary of mxtp. Once your Linux hub is running, Machines → Add a machine also gives a one-line command that installs and configures launchd automatically.",
-      buttons: [
-        { label: "Download mxtp (Intel)", href: BASE + "mxtp-macos-x86_64", primary: true },
-        { label: "Need Apple Silicon?", href: BASE + "mxtp-macos-aarch64", primary: false }
-      ],
-      cmd: null,
-      note: "Target: x86_64-apple-darwin · Client · Hub runs on Linux"
-    },
-    "windows-x86_64": {
-      heading: "Windows x64 (via WSL 2)",
-      tag: "Intel / AMD · WSL 2",
-      desc: "Native Windows builds aren't shipped yet. Run mxtp inside WSL 2 (with systemd=true in /etc/wsl.conf) using the static Linux x86_64 build below.",
-      buttons: [
-        { label: "Download mxtp for WSL 2 (x86_64)", href: BASE + "mxtp-linux-x86_64", primary: true }
-      ],
-      cmd: null,
-      note: "Runs inside WSL 2 · Native Windows support tracked on GitHub",
-      warn: true
-    },
-    "windows-aarch64": {
-      heading: "Windows ARM64 (via WSL 2)",
-      tag: "Snapdragon / ARM64 · WSL 2",
-      desc: "Native Windows builds aren't shipped yet. Run mxtp inside WSL 2 (with systemd=true in /etc/wsl.conf) using the static Linux ARM64 build below.",
-      buttons: [
-        { label: "Download mxtp for WSL 2 (ARM64)", href: BASE + "mxtp-linux-aarch64", primary: true }
-      ],
-      cmd: null,
-      note: "Runs inside WSL 2 · Native Windows support tracked on GitHub",
-      warn: true
-    }
+  var ICONS = {
+    dl: '<svg aria-hidden="true"><use href="#ic-dl"/></svg>',
+    book: '<svg aria-hidden="true"><use href="#ic-book"/></svg>',
+    gh: '<svg aria-hidden="true"><use href="#gh"/></svg>',
+    mac: '<svg><use href="#ic-mac"/></svg>',
+    linux: '<svg><use href="#ic-linux"/></svg>',
+    ios: '<svg><use href="#ic-ios"/></svg>',
+    win: '<svg><use href="#ic-win"/></svg>'
   };
 
-  function render(key) {
-    var p = PROFILES[key] || PROFILES["linux-x86_64"];
-    document.getElementById("spot-heading").textContent = p.heading;
-    document.getElementById("spot-tag").textContent = p.tag;
-    document.getElementById("spot-desc").textContent = p.desc;
-    document.getElementById("spot-note").textContent = p.note;
-    var dot = document.getElementById("spot-dot");
-    dot.classList.toggle("warn", Boolean(p.warn));
+  function makeProfiles(arch) {
+    var isArm = arch === "arm";
+    var isMacIntel = arch === "x86";
+    return {
+      macos: {
+        icon: ICONS.mac,
+        heading: "Mixtape for Mac",
+        status: "Available",
+        statusClass: "badge-ok",
+        deviceLabel: isMacIntel ? "Intel Mac" : "Apple Silicon",
+        lead: "Keep every AI agent on your Mac in sync with your private hub. Once your Linux hub is running, you can also pair your Mac in one step from your hub's Machines page.",
+        actions: isMacIntel ? [
+          { label: "Download for Intel Mac", href: BASE + "mxtp-macos-x86_64", icon: ICONS.dl, primary: true },
+          { label: "Apple Silicon (M1–M4)", href: BASE + "mxtp-macos-aarch64", icon: ICONS.dl, primary: false }
+        ] : [
+          { label: "Download for Apple Silicon", href: BASE + "mxtp-macos-aarch64", icon: ICONS.dl, primary: true },
+          { label: "Intel Mac", href: BASE + "mxtp-macos-x86_64", icon: ICONS.dl, primary: false }
+        ],
+        noteHtml: 'Need a hub first? The hub runs on Linux — <a href="https://docs.mixtapeai.dev/quick-start/">see the 5-minute hub setup guide</a>.'
+      },
+      linux: {
+        icon: ICONS.linux,
+        heading: "Mixtape for Linux",
+        status: "Available",
+        statusClass: "badge-ok",
+        deviceLabel: isArm ? "ARM64 (aarch64)" : "Intel / AMD (x86_64)",
+        lead: "Run Mixtape on your Linux laptop, desktop, or server. One self-contained file handles both syncing your local AI agents and running your private hub.",
+        actions: isArm ? [
+          { label: "Download for Linux (ARM64)", href: BASE + "mxtp-linux-aarch64", icon: ICONS.dl, primary: true },
+          { label: "Linux x86_64", href: BASE + "mxtp-linux-x86_64", icon: ICONS.dl, primary: false },
+          { label: "Set up a Linux hub", href: "#dev-hub-cli", icon: ICONS.book, primary: false, openDev: "dev-hub-cli" }
+        ] : [
+          { label: "Download for Linux (x86_64)", href: BASE + "mxtp-linux-x86_64", icon: ICONS.dl, primary: true },
+          { label: "Linux ARM64", href: BASE + "mxtp-linux-aarch64", icon: ICONS.dl, primary: false },
+          { label: "Set up a Linux hub", href: "#dev-hub-cli", icon: ICONS.book, primary: false, openDev: "dev-hub-cli" }
+        ],
+        noteHtml: 'Setting up a new hub? <a href="#dev-hub-cli" data-open-dev="dev-hub-cli">Copy the one-line hub installer</a> or <a href="https://docs.mixtapeai.dev/quick-start/">read the quick start</a>.'
+      },
+      ios: {
+        icon: ICONS.ios,
+        heading: "Mixtape on iPhone & iPad",
+        status: "Web + Source",
+        statusClass: "badge-info",
+        deviceLabel: "Safari + Xcode",
+        lead: "Open your hub directly in Safari over Tailscale with Face ID passkeys — no app install needed. Want to sync Safari logins to your agent machines too? Build the native iOS companion from source.",
+        actions: [
+          { label: "View iOS app source", href: "https://github.com/n0mahd/mixtape/tree/main/ios", icon: ICONS.gh, primary: true },
+          { label: "Safari cookie sync guide", href: "https://docs.mixtapeai.dev/cookies/", icon: ICONS.book, primary: false }
+        ],
+        noteHtml: 'App Store &amp; TestFlight builds are not published yet. Ready to set up your hub? <a href="https://docs.mixtapeai.dev/quick-start/">Start on Linux</a>.'
+      },
+      windows: {
+        icon: ICONS.win,
+        heading: "Mixtape on Windows",
+        status: "Via WSL 2",
+        statusClass: "badge-warn",
+        deviceLabel: isArm ? "ARM64 · WSL 2" : "x64 · WSL 2",
+        lead: "Native Windows builds aren't shipped yet. Today you can run Mixtape inside WSL 2 (with systemd enabled in /etc/wsl.conf) using the Linux build below, and open your hub in any Windows browser.",
+        actions: isArm ? [
+          { label: "Download for WSL 2 (ARM64)", href: BASE + "mxtp-linux-aarch64", icon: ICONS.dl, primary: true },
+          { label: "WSL 2 (x86_64)", href: BASE + "mxtp-linux-x86_64", icon: ICONS.dl, primary: false }
+        ] : [
+          { label: "Download for WSL 2 (x86_64)", href: BASE + "mxtp-linux-x86_64", icon: ICONS.dl, primary: true },
+          { label: "WSL 2 (ARM64)", href: BASE + "mxtp-linux-aarch64", icon: ICONS.dl, primary: false }
+        ],
+        noteHtml: 'Native Windows support is tracked on <a href="https://github.com/n0mahd/mixtape">GitHub</a>. Need a hub first? <a href="https://docs.mixtapeai.dev/quick-start/">See the Linux hub guide</a>.'
+      }
+    };
+  }
 
-    var actions = document.getElementById("spot-actions");
-    actions.innerHTML = "";
-    p.buttons.forEach(function (b) {
-      var a = document.createElement("a");
-      a.className = "btn " + (b.primary ? "btn-primary" : "btn-ghost");
-      a.href = b.href;
-      a.innerHTML = ICON;
-      a.appendChild(document.createTextNode(b.label));
-      actions.appendChild(a);
-    });
+  var detectedOs = "linux";
+  var detectedArch = "";
+  var activeOs = "linux";
 
-    var cmdBox = document.getElementById("spot-cmd");
-    if (p.cmd) {
-      document.getElementById("spot-cmd-code").textContent = p.cmd;
-      document.getElementById("spot-cmd-copy").setAttribute("data-copy", p.cmd);
-      cmdBox.hidden = false;
+  var tabs = Array.prototype.slice.call(document.querySelectorAll(".os-tab[data-os]"));
+  var iconEl = document.getElementById("spot-icon");
+  var headingEl = document.getElementById("spot-heading");
+  var statusEl = document.getElementById("spot-status");
+  var deviceEl = document.getElementById("spot-device");
+  var leadEl = document.getElementById("spot-lead");
+  var actionsEl = document.getElementById("spot-actions");
+  var noteEl = document.getElementById("spot-note");
+
+  function openDevSection(id) {
+    var el = document.getElementById(id);
+    if (el && el.tagName === "DETAILS") {
+      el.open = true;
+      el.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+    }
+  }
+
+  function render(osKey) {
+    activeOs = osKey;
+    var archForOs = osKey === detectedOs ? detectedArch : "";
+    var p = makeProfiles(archForOs)[osKey] || makeProfiles("")["linux"];
+
+    iconEl.innerHTML = p.icon;
+    headingEl.textContent = p.heading;
+    statusEl.textContent = p.status;
+    statusEl.className = "badge " + p.statusClass;
+
+    if (osKey === detectedOs) {
+      deviceEl.textContent = "This device · " + p.deviceLabel;
+      deviceEl.hidden = false;
     } else {
-      cmdBox.hidden = true;
+      deviceEl.textContent = p.deviceLabel;
+      deviceEl.hidden = false;
     }
 
-    document.querySelectorAll("tr[data-row]").forEach(function (tr) {
-      tr.classList.toggle("is-current", tr.getAttribute("data-row") === key);
+    leadEl.textContent = p.lead;
+    actionsEl.innerHTML = "";
+    p.actions.forEach(function (item) {
+      var a = document.createElement("a");
+      a.className = "btn " + (item.primary ? "btn-primary" : "btn-key");
+      a.href = item.href;
+      if (item.openDev) a.setAttribute("data-open-dev", item.openDev);
+      a.innerHTML = item.icon;
+      a.appendChild(document.createTextNode(item.label));
+      actionsEl.appendChild(a);
+    });
+    noteEl.innerHTML = p.noteHtml;
+
+    tabs.forEach(function (tab) {
+      var key = tab.getAttribute("data-os");
+      var isSelected = key === osKey;
+      tab.setAttribute("aria-selected", isSelected ? "true" : "false");
+      tab.setAttribute("tabindex", isSelected ? "0" : "-1");
+      tab.setAttribute("data-detected", key === detectedOs ? "true" : "false");
+    });
+
+    document.querySelectorAll("[data-card]").forEach(function (card) {
+      card.classList.toggle("is-current", card.getAttribute("data-card") === osKey);
     });
   }
+
+  tabs.forEach(function (tab, index) {
+    tab.addEventListener("click", function () {
+      render(tab.getAttribute("data-os"));
+    });
+    tab.addEventListener("keydown", function (event) {
+      var next = null;
+      if (event.key === "ArrowRight") next = tabs[(index + 1) % tabs.length];
+      else if (event.key === "ArrowLeft") next = tabs[(index - 1 + tabs.length) % tabs.length];
+      else if (event.key === "Home") next = tabs[0];
+      else if (event.key === "End") next = tabs[tabs.length - 1];
+      if (next) {
+        event.preventDefault();
+        next.focus();
+        render(next.getAttribute("data-os"));
+      }
+    });
+  });
 
   var ua = navigator.userAgent || "";
   var plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
-  var os = "linux";
-  if (/mac/i.test(plat) || /mac os x/i.test(ua)) os = "macos";
-  else if (/win/i.test(plat) || /windows/i.test(ua)) os = "windows";
+  var touchMac = /mac/i.test(plat) && navigator.maxTouchPoints > 1;
+
+  if (/iphone|ipad|ipod/i.test(ua) || touchMac) detectedOs = "ios";
+  else if (/mac/i.test(plat) || /mac os x/i.test(ua)) detectedOs = "macos";
+  else if (/win/i.test(plat) || /windows/i.test(ua)) detectedOs = "windows";
+  else detectedOs = "linux";
 
   function applyArch(archName) {
-    var arm = /arm|aarch64/i.test(archName || "");
-    if (os === "macos") {
-      render(archName ? (arm ? "macos-aarch64" : "macos-x86_64") : "macos-aarch64");
-    } else if (os === "windows") {
-      render(arm ? "windows-aarch64" : "windows-x86_64");
-    } else {
-      render(arm ? "linux-aarch64" : "linux-x86_64");
-    }
+    if (/arm|aarch64|armv8/i.test(archName || "")) detectedArch = "arm";
+    else if (/x86|amd64|x64|win64/i.test(archName || "")) detectedArch = "x86";
+    else detectedArch = "";
+    render(detectedOs);
   }
+
+  var uaArchHint = /aarch64|arm64|armv8/i.test(ua + " " + plat) ? "arm" : (detectedOs === "macos" ? "" : "x86");
+  applyArch(uaArchHint);
 
   if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
     navigator.userAgentData.getHighEntropyValues(["architecture"]).then(function (v) {
-      applyArch(v && v.architecture);
-    }).catch(function () {
-      applyArch(/aarch64|arm64|armv8/i.test(ua + " " + plat) ? "arm" : (os === "macos" ? "" : "x86"));
+      if (v && v.architecture) applyArch(v.architecture);
+    }).catch(function () {});
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy") ? resolve() : reject(new Error("copy failed"));
+      } catch (err) {
+        reject(err);
+      } finally {
+        document.body.removeChild(ta);
+      }
     });
-  } else {
-    applyArch(/aarch64|arm64|armv8/i.test(ua + " " + plat) ? "arm" : (os === "macos" ? "" : "x86"));
   }
 
   document.addEventListener("click", function (event) {
+    var devLink = event.target.closest("[data-open-dev]");
+    if (devLink) {
+      event.preventDefault();
+      openDevSection(devLink.getAttribute("data-open-dev"));
+      return;
+    }
+
     var btn = event.target.closest("[data-copy]");
-    if (!btn || !navigator.clipboard) return;
-    navigator.clipboard.writeText(btn.getAttribute("data-copy")).then(function () {
-      var prev = btn.textContent;
-      btn.textContent = "Copied";
-      setTimeout(function () { btn.textContent = prev; }, 1600);
-    });
+    if (!btn) return;
+    var text = btn.getAttribute("data-copy");
+    var label = btn.querySelector("span") || btn;
+    var orig = btn.getAttribute("data-orig-label") || label.textContent;
+    btn.setAttribute("data-orig-label", orig);
+    copyText(text).then(function () {
+      label.textContent = "Copied";
+      btn.setAttribute("data-copied", "true");
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(function () {
+        label.textContent = orig;
+        btn.removeAttribute("data-copied");
+      }, 1600);
+    }).catch(function () {});
   });
 })();
 </script>

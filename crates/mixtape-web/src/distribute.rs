@@ -3892,12 +3892,8 @@ pub(crate) mod tests {
         let (status, body) = call(&hub.app, do_pair).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let paired: mixtape_core::distribution::PairResponse = serde_json::from_str(&body).unwrap();
-        let (_, skills_html) = call(&hub.app, hub.get("/skills")).await;
-        assert!(
-            skills_html.contains("workstation (paired)"),
-            "{skills_html}"
-        );
-        assert!(!skills_html.contains("workstation (not paired)"));
+        let (_, machines_html) = call(&hub.app, hub.get("/machines")).await;
+        assert!(machines_html.contains("workstation") && machines_html.contains("Paired"));
         assert_eq!(
             call(
                 &hub.app,
