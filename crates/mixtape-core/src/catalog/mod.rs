@@ -62,6 +62,8 @@ pub struct Catalog {
     pub mcp_servers: Vec<LocalServer>,
     /// Hub and remote servers in `mcp.toml`, reached through the hub's gateway.
     pub mcp_gateway: Vec<GatewayServer>,
+    /// How `mixtaped` wires gateway servers into each harness (`per-server` or `unified`).
+    pub mcp_gateway_mode: mcp::GatewayMode,
     /// Why `placements` is the default although the file is there: it is invalid (or
     /// can't be read). Pages turn the switches off until it is fixed.
     pub placements_error: Option<String>,

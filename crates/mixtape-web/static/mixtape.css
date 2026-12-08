@@ -1459,9 +1459,11 @@ form.row.static { margin: 0; }
 .st.ok .st-icon { fill: var(--accent); }
 .st.skipped .st-icon { fill: var(--muted); }
 .st.warn .st-icon { fill: var(--problem); }
-.st.off .st-icon, .st.wait .st-icon { fill: none; stroke: var(--muted); }
+.st.off .st-icon { fill: none; stroke: var(--muted); }
+.st.wait .st-icon { fill: none; stroke: var(--accent); }
 .legend .st-icon { stroke: var(--ground); }
 .legend .st.off .st-icon { stroke: var(--muted); }
+.legend .st.wait .st-icon { stroke: var(--accent); }
 .grid-wrap { max-width: 100%; overflow-x: auto; }
 .mcp-grid { border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; color: var(--ink); margin: 10px 0 6px; }
 .mcp-grid th, .mcp-grid td { height: 30px; padding: 0; border-bottom: 1px solid var(--hair); }
@@ -1509,9 +1511,10 @@ a.button-ink, a.button-plain { text-decoration: none; }
 .key-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; margin: 10px 0 4px; }
 .key-form .field { width: auto; }
 .key-flash { margin: 8px 14px 0; font-size: 14px; color: var(--ink); }
-.key-row { flex-wrap: wrap; }
-.key-row .row-actions { margin-left: auto; }
-.key-row:has(.confirm-remove[open]) .row-actions { flex-basis: 100%; }
+.key-row, .token-row { flex-wrap: wrap; }
+.key-row .row-actions, .token-row .row-actions { margin-left: auto; }
+.key-row:has(.confirm-remove[open]) .row-actions,
+.token-row:has(.confirm-remove[open]) .row-actions { flex-basis: 100%; }
 
 /* Hook editor and Subagents: forms in sheets, a toolbar note beside the page's one action. */
 .toolbar-end { justify-content: space-between; }
@@ -1576,6 +1579,12 @@ a.button-ink, a.button-plain { text-decoration: none; }
 .duplicate-box input { width: 100%; }
 .confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .dup-error { border-left-color: var(--problem); color: var(--problem); background: var(--problem-soft); }
+.scope-badge { flex: none; font-size: 10.5px; }
+.review-group + .review-group { border-top: 1px solid var(--hair); }
+.review-group-head {
+  margin: 0; padding: 7px 14px; font-family: var(--ui); font-size: 11.5px; font-weight: 600;
+  color: var(--muted); background: var(--surface-head); border-bottom: 1px solid var(--hair);
+}
 .row-kind.ok { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .row-kind.warn { display: inline-flex; align-items: center; gap: 4px; }
 .setting-row > .toggle-why { flex: 1 1 100%; }

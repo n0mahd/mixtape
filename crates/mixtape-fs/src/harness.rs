@@ -59,6 +59,14 @@ impl SkillHomes {
         if let Some(public) = &sources.public_skills {
             add(public.clone(), SkillHome::Public);
         }
+        // On the hub machine itself, mixtaped links agent folders into its own checked-out
+        // copies under ~/.local/share/mixtape/sources/, not the hub's working repo.
+        let mixtaped_sources = sources.home.join(".local/share/mixtape/sources");
+        add(
+            mixtaped_sources.join("knowledge/skills"),
+            SkillHome::Private,
+        );
+        add(mixtaped_sources.join("public-skills"), SkillHome::Public);
         for p in &sources.projects {
             add(
                 p.root.join(".agents/skills"),
@@ -145,11 +153,19 @@ fn is_mcp_plugin(name: &str, path: &Path) -> bool {
 }
 
 fn scan_instruction(sources: &Sources, file: &Path) -> InstructionView {
-    let store = fs::canonicalize(sources.knowledge.join("AGENTS.md")).ok();
+    let stores: Vec<PathBuf> = [
+        sources.knowledge.join("AGENTS.md"),
+        sources
+            .home
+            .join(".local/share/mixtape/sources/knowledge/AGENTS.md"),
+    ]
+    .into_iter()
+    .filter_map(|p| fs::canonicalize(p).ok())
+    .collect();
     let link = match fs::symlink_metadata(file) {
         Err(_) => InstructionLink::Missing,
         Ok(meta) if meta.file_type().is_symlink() => {
-            if fs::canonicalize(file).is_ok_and(|c| Some(c) == store) {
+            if fs::canonicalize(file).is_ok_and(|c| stores.contains(&c)) {
                 InstructionLink::Linked
             } else {
                 InstructionLink::Separate
@@ -159,7 +175,7 @@ fn scan_instruction(sources: &Sources, file: &Path) -> InstructionView {
         Ok(meta) if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES => InstructionLink::Separate,
         Ok(_) => {
             let text = fs::read_to_string(file).unwrap_or_default();
-            if imports(sources, &text, store.as_deref()) {
+            if imports(sources, &text, &stores) {
                 InstructionLink::Imports
             } else {
                 InstructionLink::Separate
@@ -173,15 +189,17 @@ fn scan_instruction(sources: &Sources, file: &Path) -> InstructionView {
 }
 
 /// Whether a file has an `@path` import line that resolves to the store's instructions.
-fn imports(sources: &Sources, text: &str, store: Option<&Path>) -> bool {
-    let Some(store) = store else { return false };
+fn imports(sources: &Sources, text: &str, stores: &[PathBuf]) -> bool {
+    if stores.is_empty() {
+        return false;
+    }
     text.lines()
         .filter_map(|l| l.trim().strip_prefix('@'))
         .any(|target| {
             let path = target
                 .strip_prefix("~/")
                 .map_or_else(|| PathBuf::from(target), |rest| sources.home.join(rest));
-            fs::canonicalize(path).ok().as_deref() == Some(store)
+            fs::canonicalize(path).is_ok_and(|c| stores.contains(&c))
         })
 }
 

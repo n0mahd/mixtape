@@ -19,7 +19,7 @@ use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Response};
 use mixtape_core::catalog::MCP_FILE;
 use mixtape_core::catalog::edit::RepoKind;
-use mixtape_core::catalog::mcp::{HarnessFilter, LocalServer};
+use mixtape_core::catalog::mcp::{GatewayMode, HarnessFilter, LocalServer, UNIFIED_GATEWAY_ENTRY};
 use mixtape_core::catalog::mcp_gateway::{EnvValue, GatewayKind, GatewayServer};
 use mixtape_core::catalog::secret::{HIDDEN, mask_command, secret_env};
 use mixtape_core::kernel::{HarnessKind, Scope};
@@ -42,6 +42,7 @@ pub(crate) const MCP_AGENTS: [HarnessKind; 5] = [
 const ST_OK: &str = r#"<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="6"/><path d="M3.3 6.2 5.1 8l3.6-4" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const ST_SKIPPED: &str = r#"<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="6"/><path d="M3.5 6h5" fill="none" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
 const ST_WARN: &str = r#"<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="6"/><path d="M6 3.1v3.6M6 8.9v.05" fill="none" stroke-width="1.7" stroke-linecap="round"/></svg>"#;
+const ST_WAIT: &str = r#"<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="none" stroke-width="1.4" stroke-dasharray="2.3 1.7"/></svg>"#;
 const ST_OFF: &str = r#"<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="5.1" fill="none" stroke-width="1.2"/></svg>"#;
 const K_LOCAL: &str = r#"<svg class="kind-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="12" x="3" y="4" rx="1"/><path d="M2 20h20"/></svg>"#;
 const KEY: &str = r#"<svg class="chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>"#;
@@ -201,7 +202,9 @@ pub(crate) struct McpView {
     pub st_ok: &'static str,
     pub st_skipped: &'static str,
     pub st_warn: &'static str,
+    pub st_wait: &'static str,
     pub st_off: &'static str,
+    pub unified_gateway: bool,
     pub k_local: &'static str,
     /// What a hub-run server can reach, on its "Hub" mark.
     pub hub_reach: &'static str,
@@ -300,6 +303,8 @@ fn mode_and_marks(server: &LocalServer) -> (&'static str, Vec<Agent>) {
 /// Where `server` is set up, one row per paired login, from its last report.
 fn grid(
     name: &str,
+    is_gateway: bool,
+    allows_machine: &dyn Fn(&str) -> bool,
     wants: &dyn Fn(HarnessKind) -> bool,
     clients: &[crate::clients::Client],
     hub: &str,
@@ -316,6 +321,7 @@ fn grid(
             } else {
                 c.machine.clone()
             };
+            let machine_ok = allows_machine(&c.machine);
             let cells = MCP_AGENTS
                 .iter()
                 .map(|&kind| {
@@ -331,18 +337,24 @@ fn grid(
                     let Some(h) = report.harnesses.iter().find(|h| h.kind == kind) else {
                         return cell("none", "", "not set up here");
                     };
+                    let has_entry = h
+                        .mcp_servers
+                        .iter()
+                        .any(|n| n == name || (is_gateway && n == UNIFIED_GATEWAY_ENTRY));
                     if !h.present {
                         cell("none", "", "not set up here")
+                    } else if !machine_ok {
+                        cell("off", ST_OFF, "not for this machine")
                     } else if !wants(kind) {
                         cell("off", ST_OFF, "not for this agent")
                     } else if report.mcp_skipped.iter().any(|n| n == name) {
                         cell("skipped", ST_SKIPPED, "skipped: needs a missing file")
                     } else if h.mcp_by_hand.iter().any(|n| n == name) {
                         cell("warn", ST_WARN, "also set up by hand")
-                    } else if h.mcp_servers.iter().any(|n| n == name) {
+                    } else if has_entry {
                         cell("ok", ST_OK, "on")
                     } else {
-                        cell("wait", ST_OFF, "not there yet")
+                        cell("wait", ST_WAIT, "not there yet")
                     }
                 })
                 .collect();
@@ -413,7 +425,14 @@ pub(crate) fn view(
         .iter()
         .map(|sv| {
             let (mode, marks) = mode_and_marks(sv);
-            let grid = grid(sv.name.as_str(), &|k| sv.wants(k), &clients, hub);
+            let grid = grid(
+                sv.name.as_str(),
+                false,
+                &|_| true,
+                &|k| sv.wants(k),
+                &clients,
+                hub,
+            );
             let skipped_on: Vec<&str> = clients
                 .iter()
                 .filter(|c| {
@@ -464,7 +483,8 @@ pub(crate) fn view(
             }
         })
         .collect();
-    let (gateway, keys) = gateway_rows(s, &snap.catalog.mcp_gateway, &clients, hub);
+    let gateway_mode = snap.catalog.mcp_gateway_mode;
+    let (gateway, keys) = gateway_rows(s, &snap.catalog.mcp_gateway, gateway_mode, &clients, hub);
     let names: Vec<&str> = servers
         .iter()
         .map(|r| r.name.as_str())
@@ -516,7 +536,9 @@ pub(crate) fn view(
         st_ok: ST_OK,
         st_skipped: ST_SKIPPED,
         st_warn: ST_WARN,
+        st_wait: ST_WAIT,
         st_off: ST_OFF,
+        unified_gateway: gateway_mode == GatewayMode::Unified,
         k_local: K_LOCAL,
         hub_reach: crate::review::mcp::HUB_REACH,
         key: KEY,
@@ -530,6 +552,7 @@ pub(crate) fn view(
 fn gateway_rows(
     s: &AppState,
     servers: &[GatewayServer],
+    gateway_mode: GatewayMode,
     clients: &[crate::clients::Client],
     hub: &str,
 ) -> (Vec<GatewayRow>, Vec<KeyRow>) {
@@ -655,7 +678,12 @@ fn gateway_rows(
                 },
                 grid: grid(
                     sv.name.as_str(),
-                    &|k| sv.wants(k) && GATEWAY_AGENTS.contains(&k),
+                    true,
+                    &|m| sv.allows_machine(m),
+                    &|k| {
+                        sv.wants(k)
+                            && (gateway_mode == GatewayMode::Unified || GATEWAY_AGENTS.contains(&k))
+                    },
                     clients,
                     hub,
                 ),
@@ -1601,6 +1629,135 @@ mod tests {
         assert_eq!(
             row("shared", &["alpha", "beta"]).usage_note(),
             "Used by alpha, beta"
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_gateway_server_shows_on_for_configured_agents_and_off_for_excluded() {
+        let hub = SendHub::new();
+        std::fs::write(
+            hub.knowledge.join("mcp.toml"),
+            concat!(
+                "version = 1\n",
+                "gateway_mode = \"unified\"\n",
+                "[servers.linear]\n",
+                "kind = \"remote\"\n",
+                "url = \"https://mcp.example.test/linear\"\n",
+                "harnesses = { only = [\"claude-code\", \"codex\", \"pi\"] }\n",
+                "machines = [\"laptop\"]\n",
+            ),
+        )
+        .unwrap();
+        git(&hub.knowledge, &["add", "-A"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "unified gateway"]);
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id: lap_id, .. } = clients.pair("laptop", "me", None).unwrap();
+        let crate::clients::Paired { id: desk_id, .. } =
+            clients.pair("desktop", "me", None).unwrap();
+        let harness = |kind: &str, servers: &[&str]| {
+            serde_json::json!({
+                "kind": kind, "present": true, "skills_from_mixtape": 0, "skills_outside": 0,
+                "broken": 0, "instructions": "missing", "hooks_managed": 0,
+                "mcp_from_mixtape": servers.len(), "mcp_servers": servers, "mcp_by_hand": [],
+            })
+        };
+        let unified = &["mixtape", "mixtape-gateway"];
+        let make_report = || {
+            serde_json::from_value(serde_json::json!({
+                "release": 1, "at": 0, "problems": [],
+                "harnesses": [
+                    harness("claude-code", unified),
+                    harness("codex", unified),
+                    harness("open-code", unified),
+                    harness("pi", unified),
+                    harness("antigravity", unified),
+                ],
+            }))
+            .unwrap()
+        };
+        clients
+            .record(
+                &lap_id,
+                Some(make_report()),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        clients
+            .record(
+                &desk_id,
+                Some(make_report()),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        let body = page(&hub).await;
+        for expected in [
+            "<td class=\"st ok\" title=\"Claude Code on laptop: on\"",
+            "<td class=\"st ok\" title=\"Codex on laptop: on\"",
+            "<td class=\"st off\" title=\"OpenCode on laptop: not for this agent\"",
+            "<td class=\"st ok\" title=\"Pi on laptop: on\"",
+            "<td class=\"st off\" title=\"Antigravity on laptop: not for this agent\"",
+            "<td class=\"st off\" title=\"Claude Code on desktop: not for this machine\"",
+        ] {
+            assert!(body.contains(expected), "{expected}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_local_server_distinguishes_wait_from_not_for_this_agent() {
+        let hub = SendHub::new();
+        std::fs::write(
+            hub.knowledge.join("mcp.toml"),
+            concat!(
+                "version = 1\n",
+                "[servers.docs]\n",
+                "kind = \"local\"\n",
+                "command = \"docs-mcp\"\n",
+                "harnesses = { only = [\"claude-code\", \"codex\", \"pi\"] }\n",
+            ),
+        )
+        .unwrap();
+        git(&hub.knowledge, &["add", "-A"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "local mcp"]);
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id, .. } = clients.pair("laptop", "me", None).unwrap();
+        let harness = |kind: &str| {
+            serde_json::json!({
+                "kind": kind, "present": true, "skills_from_mixtape": 0, "skills_outside": 0,
+                "broken": 0, "instructions": "missing", "hooks_managed": 0,
+                "mcp_from_mixtape": 0, "mcp_servers": [], "mcp_by_hand": [],
+            })
+        };
+        let report = serde_json::from_value(serde_json::json!({
+            "release": 1, "at": 0, "problems": [],
+            "harnesses": [
+                harness("claude-code"),
+                harness("codex"),
+                harness("open-code"),
+                harness("pi"),
+                harness("antigravity"),
+            ],
+        }))
+        .unwrap();
+        clients
+            .record(&id, Some(report), &crate::clients::Build::default())
+            .unwrap();
+        let body = page(&hub).await;
+        assert!(
+            body.contains("Pending sync"),
+            "legend includes pending sync"
+        );
+        for expected in [
+            "<td class=\"st wait\" title=\"Claude Code on laptop: not there yet\"",
+            "<td class=\"st wait\" title=\"Codex on laptop: not there yet\"",
+            "<td class=\"st off\" title=\"OpenCode on laptop: not for this agent\"",
+            "<td class=\"st wait\" title=\"Pi on laptop: not there yet\"",
+            "<td class=\"st off\" title=\"Antigravity on laptop: not for this agent\"",
+        ] {
+            assert!(body.contains(expected), "{expected}: {body}");
+        }
+        assert!(
+            body.contains("stroke-dasharray="),
+            "pending sync icon must visually differ from solid off circle"
         );
     }
 }

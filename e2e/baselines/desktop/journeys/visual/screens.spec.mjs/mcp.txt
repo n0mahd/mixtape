@@ -11,7 +11,7 @@ Value
 Save
 No secrets yet.
 IIn Mixtape0
-iOnSkippedProblemNot for this agent
+iOnPending syncSkippedProblemNot for this agent
 Add a server
 No MCP servers in Mixtape yetHow to add one
 Add one here, import one from below, or write it in mcp.toml in your knowledge repo:

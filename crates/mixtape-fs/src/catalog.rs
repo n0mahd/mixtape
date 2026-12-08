@@ -724,6 +724,7 @@ impl Reader<'_> {
                 }
                 self.catalog.mcp_servers = list.servers;
                 self.catalog.mcp_gateway = list.gateway;
+                self.catalog.mcp_gateway_mode = list.gateway_mode;
             }
             Err(e) => self.problem(&shown, format!("mcp.toml isn't valid: {e}")),
         }

@@ -82,7 +82,8 @@ test("no secret is written where it shouldn't be", async ({ owner, world, auth }
 
 test("a CLI token revoked in Settings stops working", async ({ owner, world }) => {
   await owner.goto("/settings#cli-tokens");
-  await owner.getByRole("button", { name: "Revoke workstation" }).click();
+  await owner.locator("#cli-tokens summary", { hasText: "Revoke" }).click();
+  await owner.getByRole("button", { name: "Confirm revoke workstation" }).click();
   await expect(owner.getByText("CLI token revoked.")).toBeVisible();
   await shot(owner, "CLI token revoked");
   const res = await request(world, { path: "/api/admin/machines", headers: { authorization: `Bearer ${s.cli}` } });

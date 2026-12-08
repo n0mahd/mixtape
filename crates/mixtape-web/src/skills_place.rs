@@ -690,11 +690,11 @@ fn next_href(
     back: Back,
     home: &SkillHome,
     name: &Slug,
-    scope: &Scope,
+    scope: &views::ViewScope,
     did: &str,
     keep_open: bool,
 ) -> String {
-    let scope_key = scope.project().map_or("global", Slug::as_str);
+    let scope_key = scope.key();
     match back {
         Back::Page => format!("/skills/{}/{name}?scope={scope_key}&{did}", home.key()),
         Back::List if keep_open => {
@@ -704,8 +704,8 @@ fn next_href(
     }
 }
 
-fn back_href(back: Back, skill: &Skill, scope: &Scope) -> String {
-    let scope_key = scope.project().map_or("global", Slug::as_str);
+fn back_href(back: Back, skill: &Skill, scope: &views::ViewScope) -> String {
+    let scope_key = scope.key();
     match back {
         Back::Page => format!(
             "/skills/{}/{}?scope={scope_key}",
@@ -824,7 +824,7 @@ async fn agents(
         "0" => false,
         _ => return Err(bad("Say on or off. Nothing changed.")),
     };
-    let scope = views::resolve_scope(&snap, &f.scope);
+    let scope = views::resolve_view_scope(&snap, &f.scope);
     let back = Back::parse(&f.back);
     let back_to = back_href(back, skill, &scope);
 
@@ -980,12 +980,12 @@ async fn use_in(
         }
         _ => return Err(bad("Choose where to use it. Nothing changed.")),
     };
-    let scope = views::resolve_scope(&snap, field("scope"));
+    let scope = views::resolve_view_scope(&snap, field("scope"));
     let back = Back::parse(field("back"));
     let back_to = back_href(back, skill, &scope);
     // After moving into a project, the list shows that project.
     let to_scope = match &choice {
-        UseChoice::Project(p) => Scope::Project(p.clone()),
+        UseChoice::Project(p) => views::ViewScope::Project(p.clone()),
         _ => scope,
     };
     let used = format!("used={}", choice.word());

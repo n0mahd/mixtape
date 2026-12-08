@@ -382,28 +382,19 @@ impl AppState {
         Ok(snapshot::Frame { projects, problems })
     }
 
-    /// This machine's agent folders and its count of skills outside Mixtape, for the
-    /// Machines page, without reading the store or comparing any folder.
+    /// This machine's agent folders, for the Machines page, without reading the store or
+    /// comparing any folder.
     async fn machine_facts(&self) -> Result<Arc<snapshot::MachineFacts>, AppError> {
         self.watch();
         let sources = Arc::clone(&self.sources);
         let read: snapshot::Read<snapshot::MachineFacts> = Arc::new(move || {
             let sources = Arc::clone(&sources);
             Box::pin(async move {
-                let s = Arc::clone(&sources);
-                let harnesses = tokio::task::spawn_blocking(move || mixtape_fs::scan_harnesses(&s));
-                let s = Arc::clone(&sources);
-                let outside = tokio::task::spawn_blocking(move || {
-                    mixtape_fs::outside::skills_outside_count(
-                        &s,
-                        &mixtape_fs::outside::Rules::default(),
-                    )
-                });
-                let (harnesses, outside_skills) = tokio::join!(harnesses, outside);
-                Some(snapshot::MachineFacts {
-                    harnesses: harnesses.ok()?,
-                    outside_skills: outside_skills.ok()?,
-                })
+                let harnesses =
+                    tokio::task::spawn_blocking(move || mixtape_fs::scan_harnesses(&sources))
+                        .await
+                        .ok()?;
+                Some(snapshot::MachineFacts { harnesses })
             })
         });
         self.slices
@@ -471,12 +462,31 @@ impl AppState {
         scope: &Scope,
         scoped: bool,
     ) -> Page {
+        self.page_scoped(
+            headers,
+            section,
+            title,
+            snap,
+            &views::ViewScope::from(scope),
+            scoped,
+        )
+    }
+
+    fn page_scoped(
+        &self,
+        headers: &HeaderMap,
+        section: &'static str,
+        title: impl Into<String>,
+        snap: &Snapshot,
+        scope: &views::ViewScope,
+        scoped: bool,
+    ) -> Page {
         let others = self.known_machines();
         let clients = self
             .writer
             .as_ref()
             .map_or_else(Vec::new, |w| w.clients.list());
-        let mut page = Page::new(
+        let mut page = Page::new_scoped(
             section,
             title,
             &self.hub,
@@ -1020,6 +1030,53 @@ struct OverviewPage {
     held: Vec<AutoReviewItem>,
 }
 
+impl OverviewPage {
+    fn review_count(&self) -> usize {
+        self.v.flagged.len()
+            + self.v.notices.len()
+            + self.v.problems.len()
+            + self.v.repairs.len()
+            + self.held.len()
+            + usize::from(self.sync_notice.is_some())
+    }
+
+    fn has_sync(&self) -> bool {
+        self.sync_notice.is_some()
+            || self
+                .v
+                .notices
+                .iter()
+                .any(|n| n.category == views::NoticeCategory::Sync)
+    }
+
+    fn has_attention(&self) -> bool {
+        !self.v.flagged.is_empty()
+            || !self.v.repairs.is_empty()
+            || !self.v.problems.is_empty()
+            || self
+                .v
+                .notices
+                .iter()
+                .any(|n| n.category == views::NoticeCategory::Attention)
+    }
+
+    fn has_incoming(&self) -> bool {
+        !self.held.is_empty()
+            || self
+                .v
+                .notices
+                .iter()
+                .any(|n| n.category == views::NoticeCategory::Incoming)
+    }
+
+    fn show_review_groups(&self) -> bool {
+        usize::from(self.has_sync())
+            + usize::from(self.has_attention())
+            + usize::from(self.has_incoming())
+            >= 2
+    }
+}
+
 #[derive(Template)]
 #[template(path = "skills.html")]
 struct SkillsPage {
@@ -1334,7 +1391,8 @@ async fn overview(
         v.notices.push(views::Notice {
             text,
             href: "/settings#updates".to_owned(),
-            action: "Send",
+            action: "Send update",
+            category: views::NoticeCategory::Sync,
         });
     }
     // Subagents is opt-in; when on, its tile sits right after MCP (wearing indigo).
@@ -1365,6 +1423,7 @@ async fn overview(
                 text,
                 href: "/cookies?show=new".to_owned(),
                 action: "Review",
+                category: views::NoticeCategory::Incoming,
             });
         }
     }
@@ -1391,7 +1450,7 @@ async fn skills(
     open: Option<axum::Extension<fragments::Open>>,
 ) -> PageResult {
     let snap = s.snapshot().await?;
-    let scope = views::resolve_scope(&snap, &q.scope);
+    let scope = views::resolve_view_scope(&snap, &q.scope);
     let mut v = views::skills_library(
         &snap,
         &scope,
@@ -1404,11 +1463,12 @@ async fn skills(
         .as_ref()
         .map_or_else(Vec::new, |w| w.clients.list());
     views::annotate_skill_skips(&mut v, &clients, &s.hub);
-    let mut page = s.page(&headers, "/skills", "Skills", &snap, &scope, true);
-    page.totals = format!("{} skills", v.total);
+    let mut page = s.page_scoped(&headers, "/skills", "Skills", &snap, &scope, true);
+    page.totals = views::plural(v.total, "skill", "skills");
     q.apply(&mut page, &s);
     let outside = import::skills_outside(&snap, &scope, &q.q);
-    let place = skills_place::list(&s, &snap, &scope, &page, &q.open)
+    let place_scope = scope.as_scope();
+    let place = skills_place::list(&s, &snap, &place_scope, &page, &q.open)
         .with_eager(open.map_or_else(Vec::new, |o| o.0.0));
     let auto = updates::AutoUpdates::of(&s, &snap, page.signed_in);
     let add_github_href = scope.project().map_or_else(
@@ -1455,7 +1515,7 @@ async fn skill_drawer(
         .iter()
         .find(|k| k.home.key() == home && k.name.as_str() == name)
         .ok_or(AppError::NotFound)?;
-    let scope = views::resolve_scope(&snap, &q.scope);
+    let scope = views::resolve_view_scope(&snap, &q.scope);
     let key = format!("{home}/{name}");
     // The list narrowed to this name, so only its rows are built.
     let mut v = views::skills_library(&snap, &scope, &name, q.attention.is_some(), false);
@@ -1475,8 +1535,9 @@ async fn skill_drawer(
         .ok_or(AppError::NotFound)?;
     let mut drawer_headers = headers;
     drawer_headers.insert(crate::fragments::INTERNAL, HeaderValue::from_static("1"));
-    let page = s.page(&drawer_headers, "/skills", "Skills", &snap, &scope, true);
-    let place = skills_place::list_one(&s, &snap, skill, &scope, &page);
+    let page = s.page_scoped(&drawer_headers, "/skills", "Skills", &snap, &scope, true);
+    let place_scope = scope.as_scope();
+    let place = skills_place::list_one(&s, &snap, skill, &place_scope, &page);
     let auto = updates::AutoUpdates::of(&s, &snap, page.signed_in);
     Ok(Html(
         SkillDrawer {
@@ -1551,7 +1612,7 @@ async fn memory(
     let scope = views::resolve_scope(&snap, &q.scope);
     let v = views::memory(&snap, &scope, &q.q, &q.kind, &q.host, q.select.is_some());
     let mut page = s.page(&headers, "/memory", "Memory", &snap, &scope, true);
-    page.totals = format!("{} notes", v.total);
+    page.totals = views::plural(v.total, "note", "notes");
     q.apply(&mut page, &s);
     let pending = proposal_review::pending_notes(&s);
     let outside = import::memory_outside(&snap, &scope, &s.sources.home, &pending);
@@ -1677,7 +1738,7 @@ async fn machines_data(
     let others = s.known_machines();
     let unsigned_builds = distribute::builds_waiting(s).await.is_some();
     let mut machines = views::machines(
-        (&facts.harnesses, facts.outside_skills),
+        &facts.harnesses,
         &s.hub,
         &others,
         &clients,

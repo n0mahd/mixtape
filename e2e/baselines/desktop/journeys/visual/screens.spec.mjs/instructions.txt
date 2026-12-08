@@ -1,8 +1,8 @@
 Instructions
-1 files
+1 file
 Showing
 Scope
-Globalshop
+AllGlobalshop
 on
 verify-hub
 <button type="submit">Go</button>

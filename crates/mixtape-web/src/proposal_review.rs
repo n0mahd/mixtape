@@ -299,6 +299,7 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
                 },
                 href: "/memory#from-machines".to_owned(),
                 action: "Review",
+                category: crate::views::NoticeCategory::Incoming,
             });
         }
         let total: usize = others.values().sum();
@@ -313,6 +314,7 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
                 text: format!("{what} from {machine} {verb} for you"),
                 href: "/proposals".to_owned(),
                 action: "Review",
+                category: crate::views::NoticeCategory::Incoming,
             });
         }
     }

@@ -132,7 +132,9 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
 
   // Removing the token locks the CLI out, with the way back in.
   await owner.goto("/settings#cli-tokens");
-  await owner.getByRole("button", { name: "Revoke workstation" }).click();
+  await owner.locator("#cli-tokens summary", { hasText: "Revoke" }).click();
+  await owner.getByRole("button", { name: "Confirm revoke workstation" }).click();
+  await expect(owner.locator(".flash")).toHaveText("CLI token revoked.");
   const locked = await mixtaped(ws, ["skills", "list"]);
   expect(locked.code).not.toBe(0);
   expect(locked.out).toContain("mxtp login");

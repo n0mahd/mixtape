@@ -1381,3 +1381,107 @@ async fn memory_paginates_in_mixtape_and_surfaces_pending_proposals_above() {
     assert!(!in_section.contains(" hidden>"));
     assert!(!in_section.contains("Show more"));
 }
+
+#[tokio::test]
+async fn wave_c_all_scope_grammar_to_review_groups_and_controls() {
+    let hub = hub();
+    // Create a Claude marker so More settings renders on /instructions.
+    fs::create_dir_all(hub.home.join(".claude")).unwrap();
+    // Seed an active outside hook + flagged file (pdf already has <script> in references/notes.md).
+    write(
+        &hub.home.join(".claude/settings.json"),
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo wave-c"}]}]}}"#,
+    );
+    // Home: 2+ categories in To review (Flags & problems for flagged pdf + Incoming & updates for outside hook)
+    // -> shows category sub-headers and unified action verbs (never "Show").
+    let home = get(&hub, "/").await;
+    assert_eq!(home.status, StatusCode::OK);
+    assert!(
+        home.body.contains(r#"href="/skills?scope=all""#),
+        "Home Skills tile links to ?scope=all when projects exist"
+    );
+    assert!(
+        home.body.contains(r#"href="/instructions?scope=all""#),
+        "Home Instructions tile links to ?scope=all when projects exist"
+    );
+    assert!(
+        home.body.contains("Flags &amp; problems"),
+        "Home To review shows Flags & problems sub-header: {}",
+        home.body
+    );
+    assert!(
+        home.body.contains("Incoming &amp; updates"),
+        "Home To review shows Incoming & updates sub-header: {}",
+        home.body
+    );
+    assert!(
+        !home.body.contains(r#"<span class="link-cap">Show</span>"#),
+        "Home To review must not use vague Show action label"
+    );
+    assert!(
+        home.body
+            .contains(r#"<span class="link-cap">Review</span>"#),
+        "Flagged item uses Review action label"
+    );
+
+    // /instructions (Global) shows singular "1 file" and hides Save button inside <noscript>.
+    let instr_global = get(&hub, "/instructions").await;
+    assert_eq!(instr_global.status, StatusCode::OK);
+    assert!(
+        instr_global.body.contains(">1 file<"),
+        "expected singular '1 file', got: {}",
+        instr_global.body
+    );
+    assert!(
+        !instr_global.body.contains(">1 files<"),
+        "must not render '1 files'"
+    );
+    assert!(
+        instr_global.body.contains(r#"data-optimistic="autosave""#)
+            && instr_global.body.contains(
+                r#"<noscript><button class="button-plain" type="submit">Save</button></noscript>"#
+            ),
+        "More settings select autosaves and hides Save inside <noscript>"
+    );
+
+    // /instructions?scope=all shows both Global and shop AGENTS.md with scope badges.
+    let instr_all = get(&hub, "/instructions?scope=all").await;
+    assert_eq!(instr_all.status, StatusCode::OK);
+    assert!(instr_all.body.contains(">2 files<"));
+    assert!(
+        instr_all
+            .body
+            .contains(r#"<span class="badge scope-badge">Global</span>"#)
+    );
+    assert!(
+        instr_all
+            .body
+            .contains(r#"<span class="badge scope-badge">shop</span>"#)
+    );
+
+    // /skills?scope=all shows all 6 skills (5 global + 1 shop) with scope badges.
+    let skills_all = get(&hub, "/skills?scope=all").await;
+    assert_eq!(skills_all.status, StatusCode::OK);
+    assert!(skills_all.body.contains(">6 skills<"));
+    assert!(
+        skills_all
+            .body
+            .contains(r#"<span class="badge scope-badge">Global</span>"#)
+    );
+    assert!(
+        skills_all
+            .body
+            .contains(r#"<span class="badge scope-badge">shop</span>"#)
+    );
+
+    // Settings CLI token row uses inline details.confirm-remove with Cancel & Confirm revoke.
+    let state_dir = hub.home.join("state");
+    let tokens_store = mixtape_web::tokens::CliTokens::open(&state_dir);
+    let _ = tokens_store.create("dev-laptop").unwrap();
+    let settings = get(&hub, "/settings").await;
+    assert_eq!(settings.status, StatusCode::OK);
+    assert!(settings.body.contains("dev-laptop"));
+    assert!(settings.body.contains(r#"data-key="revoke-token/"#));
+    assert!(settings.body.contains("Confirm revoke"));
+    assert!(settings.body.contains("data-close-details>Cancel</button>"));
+}

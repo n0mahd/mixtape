@@ -1053,3 +1053,49 @@ fn the_page_cache_reads_the_store_as_a_fresh_read_would() {
     assert_eq!(all_flags(&load_catalog_with(&sources, Some(&cache))), fresh);
     assert!(fresh.contains("Script or HTML"), "{fresh}");
 }
+
+#[test]
+fn scan_harnesses_recognizes_mixtaped_source_copies_as_from_mixtape() {
+    let (_tmp, sources) = fixture();
+    let home = &sources.home;
+    let copy_skill = home.join(".local/share/mixtape/sources/knowledge/skills/synced-skill");
+    write(
+        &copy_skill.join("SKILL.md"),
+        "---\nname: synced-skill\ndescription: Synced by mixtaped\n---\n",
+    );
+    let copy_agents = home.join(".local/share/mixtape/sources/knowledge/AGENTS.md");
+    write(&copy_agents, "# Global\n");
+
+    let claude = home.join(".claude");
+    fs::create_dir_all(claude.join("skills")).unwrap();
+    symlink(&copy_skill, claude.join("skills/synced-skill")).unwrap();
+    write(
+        &claude.join("skills/custom-skill/SKILL.md"),
+        "---\nname: custom-skill\ndescription: Local\n---\n",
+    );
+    symlink(&copy_agents, claude.join("CLAUDE.md")).unwrap();
+
+    let views = scan_harnesses(&sources);
+    let cc = views
+        .iter()
+        .find(|v| v.kind == HarnessKind::ClaudeCode)
+        .unwrap();
+    assert!(cc.present);
+    let entries: Vec<&InstalledSkill> = cc.skill_dirs.iter().flat_map(|d| &d.entries).collect();
+    assert!(
+        entries.iter().any(|e| matches!(
+            e,
+            InstalledSkill::FromMixtape { name, .. } if name.as_str() == "synced-skill"
+        )),
+        "mixtaped copy link must classify as FromMixtape, got {entries:?}"
+    );
+    let outside: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| match e {
+            InstalledSkill::Outside { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outside, vec!["custom-skill"]);
+    assert_eq!(cc.instructions[0].link, InstructionLink::Linked);
+}
