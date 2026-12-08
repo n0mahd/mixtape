@@ -148,7 +148,8 @@ async fn pair_machine(
     shared.syncing.store(false, Ordering::SeqCst);
     changed(&app);
     if result.as_ref().is_ok_and(|r| r.pair.ok) {
-        show_hub(&app);
+        hub_window::reset(&app);
+        show_mixtape(&app);
     }
     result
 }
@@ -192,22 +193,20 @@ async fn open_hub(app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// Navigates the desktop hub window to a validated same-origin `path` (such as `/cookies`)
+/// and swaps focus back from "This machine", keeping in-app hub links inside the desktop app.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
-fn open_hub_path(shared: State<'_, Handles>, path: String) -> Result<(), String> {
-    if !path.starts_with('/')
-        || path.starts_with("//")
-        || !path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
-    {
-        return Err("Invalid hub path.".to_owned());
-    }
-    let url = shared
-        .snapshot()
+fn open_hub_path(app: AppHandle, shared: State<'_, Handles>, path: String) -> Result<(), String> {
+    let snap = shared.snapshot();
+    let url = snap
         .hub_url()
         .ok_or("This machine isn't paired with a hub yet.")?;
-    browser::open(&format!("{url}{path}"))
+    hub_window::show_path(&app, &url, snap.client_id(), &path)?;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    Ok(())
 }
 
 fn friendly_cookie_output(out: RunOutput) -> RunOutput {
@@ -290,10 +289,11 @@ fn changed(app: &AppHandle) {
 
 /// Shows the hub window; false when there's no hub to show.
 fn show_hub(app: &AppHandle) -> bool {
-    let Some(url) = app.state::<Handles>().snapshot().hub_url() else {
+    let snap = app.state::<Handles>().snapshot();
+    let Some(url) = snap.hub_url() else {
         return false;
     };
-    if let Err(e) = hub_window::show(app, &url) {
+    if let Err(e) = hub_window::show(app, &url, snap.client_id()) {
         eprintln!("mixtape: couldn't open the hub window: {e}");
         return false;
     }
@@ -383,7 +383,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_mixtape(app),
-            "machine" => show_window(app),
+            "machine" => {
+                show_window(app);
+                let _ = app.emit("show-dashboard", ());
+            }
             "hub" => {
                 let url = app.state::<Handles>().snapshot().hub_url();
                 if let Some(url) = url {

@@ -12,26 +12,32 @@
   <div class="trim" aria-hidden="true"></div>
 
   <header class="top">
-    <button type="button" class="back" id="back-hub" hidden aria-label="Back to Mixtape" title="Back to Mixtape">
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
-    </button>
-    <img class="mark" src="mark.svg" alt="" width="34" height="34">
-    <div class="who">
-      <span class="wordmark">MIXTAPE</span>
-      <span class="sub" id="who-sub">This machine</span>
+    <div class="top-bar">
+      <img class="mark" src="mark.svg" alt="" width="30" height="30">
+      <div class="who">
+        <span class="wordmark">MIXTAPE</span>
+        <span class="sub" id="who-sub">This machine</span>
+      </div>
+      <span class="led" id="led" data-led="not-paired"><span class="dot" aria-hidden="true"></span><span id="led-word">Not paired</span></span>
+      <div class="seg" role="group" aria-label="Theme">
+        <button type="button" data-theme-choice="system" aria-label="System theme" title="System">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.5"/><path d="M6 13.5h4"/></svg>
+        </button>
+        <button type="button" data-theme-choice="light" aria-label="Light theme" title="Light">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
+        </button>
+        <button type="button" data-theme-choice="dark" aria-label="Dark theme" title="Dark">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z"/></svg>
+        </button>
+      </div>
     </div>
-    <span class="led" id="led" data-led="not-paired"><span class="dot" aria-hidden="true"></span><span id="led-word">Not paired</span></span>
-    <div class="seg" role="group" aria-label="Theme">
-      <button type="button" data-theme-choice="system" aria-label="System theme" title="System">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.5"/><path d="M6 13.5h4"/></svg>
+    <nav class="top-nav" id="top-nav" hidden aria-label="Window navigation">
+      <button type="button" class="key small back-hub" id="back-hub">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3.5 5 8l4.5 4.5"/><path d="M5.5 8h6.5"/></svg>
+        <span>Back to Hub</span>
       </button>
-      <button type="button" data-theme-choice="light" aria-label="Light theme" title="Light">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
-      </button>
-      <button type="button" data-theme-choice="dark" aria-label="Dark theme" title="Dark">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z"/></svg>
-      </button>
-    </div>
+      <span class="view-context" id="view-context">This machine</span>
+    </nav>
   </header>
 
   <main>
@@ -150,7 +156,7 @@
 
     <!-- Paired: how this machine syncs. -->
     <section id="dashboard" hidden>
-      <div class="sheet">
+      <div class="sheet" id="sync-card">
         <div class="sheet-head">
           <h2>Sync</h2>
           <span class="pill mono" id="dash-update">—</span>
@@ -184,7 +190,7 @@
         <ul class="sheet-body problems" id="problems"></ul>
       </div>
 
-      <div class="actions">
+      <div class="actions" id="dashboard-actions">
         <button type="button" class="key primary" id="act-hub">
           Open Mixtape
         </button>
@@ -197,28 +203,28 @@
 
       <div class="sheet" id="browser-signins-card">
         <div class="sheet-head">
-          <h2>Browser sign-ins</h2>
+          <h2 id="cookies-heading">Browser sign-ins</h2>
           <span class="pill" id="cookies-pill">Off</span>
         </div>
         <div class="sheet-body">
-          <p class="muted small">Let this machine share or receive kept browser sign-ins. Websites and roles are chosen in your hub.</p>
+          <p class="muted small" id="cookies-intro">Control whether this computer can send or receive kept browser sign-ins. Sites and roles are managed in your Hub.</p>
           <div class="consent-rows">
             <div class="consent-row">
               <div class="consent-text">
-                <span class="consent-title">Share from this machine (Source)</span>
-                <span class="muted small">Reads kept sites from this machine's browser.</span>
+                <span class="consent-title">Send sign-ins from this computer <span class="role-tag">Source</span></span>
+                <span class="muted small">Reads kept sites from this computer's browser.</span>
               </div>
-              <button type="button" class="toggle" id="cookie-source-toggle" role="switch" aria-checked="false" aria-label="Share browser sign-ins from this machine">
+              <button type="button" class="toggle" id="cookie-source-toggle" role="switch" aria-checked="false" aria-label="Send browser sign-ins from this computer (Source)">
                 <span class="switch-track" aria-hidden="true"></span>
                 <span class="toggle-state" id="cookie-source-state">Off</span>
               </button>
             </div>
             <div class="consent-row">
               <div class="consent-text">
-                <span class="consent-title">Receive on this machine (Sink)</span>
+                <span class="consent-title">Receive sign-ins on this computer <span class="role-tag">Sink</span></span>
                 <span class="muted small" id="cookie-sink-desc">Injects kept sites into local Chromium (port 9223).</span>
               </div>
-              <button type="button" class="toggle" id="cookie-sink-toggle" role="switch" aria-checked="false" aria-label="Receive browser sign-ins on this machine">
+              <button type="button" class="toggle" id="cookie-sink-toggle" role="switch" aria-checked="false" aria-label="Receive browser sign-ins on this computer (Sink)">
                 <span class="switch-track" aria-hidden="true"></span>
                 <span class="toggle-state" id="cookie-sink-state">Off</span>
               </button>
@@ -229,11 +235,11 @@
               <span class="spinner" aria-hidden="true"></span><span class="label-text">Open browser</span>
             </button>
             <button type="button" class="key small" id="cookies-sync" disabled>
-              <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync now</span>
+              <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync sign-ins</span>
             </button>
-            <button type="button" class="key small" id="cookies-hub">
-              Manage sites
-              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11"/></svg>
+            <button type="button" class="key small" id="cookies-hub" title="Open Browser sign-ins in Hub">
+              <span>Manage sites</span>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
             </button>
           </div>
           <details class="drawer" id="cookies-output-wrap" hidden>
@@ -243,7 +249,14 @@
         </div>
       </div>
 
-      <div class="sheet">
+      <div class="focus-footer" id="cookies-focus-footer" hidden>
+        <button type="button" class="key primary full-width" id="cookies-done">Done · Back to Hub</button>
+        <p class="foot">
+          <button type="button" class="link" id="show-all-details">Show all machine details</button>
+        </p>
+      </div>
+
+      <div class="sheet" id="agents-card">
         <div class="sheet-head">
           <h2>Agents on this machine</h2>
           <span class="pill mono" id="agents-count">0</span>
@@ -254,7 +267,7 @@
         </div>
       </div>
 
-      <p class="foot">
+      <p class="foot" id="dashboard-foot">
         <button type="button" class="link" id="reconfigure">Pair again or switch hubs</button>
       </p>
     </section>
