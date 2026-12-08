@@ -81,6 +81,7 @@
   /* The five stripes, in the logo's order: decoration only, never text.
      Skills and Instructions share red; Memory, Hooks and MCP shift up; Cookies takes cyan. */
   --stripe-skills: #FF4436;
+  --stripe-subagents: #FF4436;
   --stripe-instructions: #FF4436;
   --stripe-memory: #FF8A1F;
   --stripe-hooks: #FFB800;
@@ -244,6 +245,7 @@ body::before {
 
 /* The stripe colours, worn by a rail dash, a tile bar and a title dash. */
 .stripe-skills { background: var(--stripe-skills); }
+.stripe-subagents { background: var(--stripe-subagents); }
 .stripe-instructions { background: var(--stripe-instructions); }
 .stripe-memory { background: var(--stripe-memory); }
 .stripe-hooks { background: var(--stripe-hooks); }
@@ -304,6 +306,7 @@ body::before {
 .nav a:hover .stripe { opacity: 0.92; }
 .nav a.active .stripe { opacity: 1; }
 .nav a.active .stripe-skills { box-shadow: 0 0 7px var(--stripe-skills); }
+.nav a.active .stripe-subagents { box-shadow: 0 0 7px var(--stripe-subagents); }
 .nav a.active .stripe-instructions { box-shadow: 0 0 7px var(--stripe-instructions); }
 .nav a.active .stripe-memory { box-shadow: 0 0 7px var(--stripe-memory); }
 .nav a.active .stripe-hooks { box-shadow: 0 0 7px var(--stripe-hooks); }
@@ -417,6 +420,8 @@ h1 {
 }
 .scope select:hover { border-color: var(--hair-strong); }
 .scope select option { background: var(--surface); color: var(--ink); font-family: var(--ui); }
+.scope-machine { font-weight: 500; color: var(--ink-soft); }
+html:not(.js) [data-js-only] { display: none; }
 
 /* ------------------------------------------------------------ toolbar */
 
@@ -588,6 +593,7 @@ details.row[open]::before {
 }
 main { --page-stripe: var(--accent); }
 main[data-stripe="skills"] { --page-stripe: var(--stripe-skills); }
+main[data-stripe="subagents"] { --page-stripe: var(--stripe-subagents); }
 main[data-stripe="instructions"] { --page-stripe: var(--stripe-instructions); }
 main[data-stripe="memory"] { --page-stripe: var(--stripe-memory); }
 main[data-stripe="hooks"] { --page-stripe: var(--stripe-hooks); }
@@ -834,6 +840,16 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
   font-family: var(--mono); font-size: 13px; line-height: 1.6; tab-size: 2;
 }
 .editor textarea:focus { border-color: var(--accent); outline: none; }
+.editor textarea[hidden], .instr-text[hidden], .editor-preview[hidden] { display: none; }
+.editor-tabs { height: 32px; }
+.editor-tabs button { min-height: 26px; padding: 0 11px; font-size: 12.5px; }
+.editor-tabs button[aria-selected="true"] {
+  background: var(--track-on); color: var(--ink); font-weight: 600;
+  box-shadow: inset 0 1px 0 var(--bevel), 0 1px 2px rgba(0, 0, 0, 0.15);
+}
+.editor-preview { max-width: none; min-height: calc(100vh - 230px); }
+.instr-confirm .editor-preview { min-height: 40vh; }
+.editor-preview > .empty { margin: 0; }
 .editor-note { margin: 0; font-size: 12.5px; color: var(--muted); }
 
 .signin {
@@ -1274,8 +1290,8 @@ form.row.static { margin: 0; }
   .nav { justify-content: space-around; }
 }
 @media (max-width: 389px) {
-  /* Nine targets at least 32px wide fit at 320px: the gaps between them go. */
-  .rail-inner { padding: 0 2px; gap: 0; }
+  /* Ten targets at least 32px wide fit at 320px: the padding and gaps go. */
+  .rail-inner { padding: 0; gap: 0; }
   .nav { gap: 0; }
   .rail .rail-foot { gap: 0; }
   .nav a, .rail .foot-link, .rail .foot-button { min-width: 32px; padding: 0; }
@@ -1523,7 +1539,13 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .activity-filters .key-form > label:first-child { flex: 1 1 220px; }
 .activity-filters .key-form > label:first-child input { width: 100%; }
 .list-filter { padding: 10px 14px; border-bottom: 1px solid var(--hair); }
-.list-filter .search { width: 100%; max-width: 360px; }
+.list-filter .filter-wrap { max-width: 420px; }
+.filter-wrap { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 0; }
+.filter-wrap .search { min-width: 0; flex: 1 1 160px; }
+.filter-clear { flex: none; }
+.filter-clear[hidden] { display: none; }
+.mcp-bar .filter-wrap { flex: 1 1 240px; max-width: 360px; }
+.page-note { margin: -6px 0 14px; }
 .add-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 14px; border-top: 1px solid var(--hair); background: var(--surface-head); }
 .add-foot .editor-note { flex: 1 1 260px; }
 #discovered form > .warn-note { margin: 0 14px 12px; }

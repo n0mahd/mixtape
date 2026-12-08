@@ -62,6 +62,16 @@ test("a hand-made agent hook shows outside Mixtape", async ({ owner, world }) =>
     await row.locator("summary").click();
     await expect(row.locator(".drawer")).toContainText("~/.claude/settings.json");
     await expect(row.locator(".drawer")).toContainText("times out after");
+    // Live filter narrows across In Mixtape and Outside Mixtape; Clear restores both.
+    const filter = owner.getByLabel("Filter hooks");
+    const clear = owner.locator('[data-filter-clear="hooks-filter"]');
+    await filter.fill("guard");
+    await expect(clear).toBeVisible();
+    await expect(section(owner, "In Mixtape").locator("li:not([hidden])")).toHaveCount(0);
+    await expect(section(owner, "Outside Mixtape").locator("li:not([hidden])")).toHaveCount(1);
+    await clear.click();
+    await expect(clear).toBeHidden();
+    await expect(section(owner, "In Mixtape").locator("li:not([hidden])")).toHaveCount(1);
     await shot(owner, "hook outside Mixtape");
   } finally {
     fs.rmSync(claude, { recursive: true, force: true });

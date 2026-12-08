@@ -1263,6 +1263,8 @@ struct EditPage {
     note: String,
     /// Saving also sends the change (the page's script asks for the passkey).
     send_on_save: bool,
+    /// Whether to offer the Edit / Preview toggle for rendered markdown.
+    preview: bool,
 }
 
 /// Where an edit's form lives and where to go after saving.
@@ -1420,6 +1422,7 @@ async fn render_edit(
                 error,
                 note,
                 send_on_save,
+                preview: true,
             }
             .render()?,
         ),
@@ -1596,7 +1599,35 @@ pub fn hours_minutes(minutes: u64) -> String {
     }
 }
 
-crate::change::csrf_field!(SettingsForm, TokenForm, RemoveKeyForm);
+#[derive(Deserialize)]
+pub struct PreviewForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    text: String,
+}
+
+/// `POST /preview/markdown`: renders markdown from an open editor as sanitised HTML.
+/// Authenticated and CSRF-checked via [`Owner`]; never writes anything.
+pub(crate) async fn preview_markdown(
+    State(s): State<AppState>,
+    Owner { body: Form(f), .. }: Owner<Form<PreviewForm>>,
+) -> Result<Response, AppError> {
+    let catalog = s.catalog().await?;
+    let names: std::collections::HashSet<&str> =
+        catalog.memory.iter().map(|m| m.name.as_str()).collect();
+    let rendered = crate::markdown::render_preview(&f.text, &names);
+    let html = if rendered.is_empty() {
+        r#"<p class="empty">Nothing to preview yet.</p>"#.to_owned()
+    } else {
+        rendered
+    };
+    let mut res = Html(html).into_response();
+    res.extensions_mut().insert(crate::compress::NoCompress);
+    Ok(res)
+}
+
+crate::change::csrf_field!(SettingsForm, TokenForm, RemoveKeyForm, PreviewForm);
 
 #[cfg(test)]
 mod tests {

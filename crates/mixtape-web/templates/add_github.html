@@ -44,9 +44,12 @@
       <input type="hidden" name="git_ref" value="{{ discovered_ref }}">
       <input type="hidden" name="target" value="{{ target }}">
       {% if skills.len() > 5 %}
-      <div class="list-filter">
-        <label class="sr" for="add-github-filter">Filter discovered skills</label>
-        <input id="add-github-filter" class="search" type="search" data-filter-list="#add-github-list" data-filter-form="add-github-install" placeholder="Filter discovered skills…" autocomplete="off">
+      <div class="list-filter" data-js-only>
+        <div class="filter-wrap">
+          <label class="sr" for="add-github-filter">Filter discovered skills</label>
+          <input id="add-github-filter" class="search" type="search" data-filter-list="#add-github-list" data-filter-form="add-github-install" placeholder="Filter discovered skills…" autocomplete="off">
+          <button type="button" class="button-plain button-small filter-clear" data-filter-clear="add-github-filter" hidden>Clear</button>
+        </div>
       </div>
       {% endif %}
       <ul id="add-github-list" class="rows">

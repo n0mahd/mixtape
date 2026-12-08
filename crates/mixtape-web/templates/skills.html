@@ -7,7 +7,6 @@
   <label class="sr" for="skill-search">Filter skills</label>
   <input id="skill-search" class="search" type="search" name="q" value="{{ v.q }}" placeholder="Filter skills…" autocomplete="off">
   <span class="tools">
-    <a class="tool" href="/subagents">Subagents <span class="tool-count">{{ subagents }}</span></a>
     <a class="tool{% if v.attention %} on{% endif %}" href="{{ v.attention_href }}"{% if v.attention %} aria-current="true"{% endif %}>Needs attention <span class="tool-count{% if v.attention_count > 0 %} warn{% endif %}">{{ v.attention_count }}</span></a>
     {% if page.signed_in %}
     <a class="tool" href="/skills/updates">Updates</a>

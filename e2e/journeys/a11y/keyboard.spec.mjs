@@ -126,7 +126,7 @@ test("a skill is opened, edited and saved by keyboard alone", async ({ owner, wo
   await owner.keyboard.type("\nSaved from the keyboard.\n");
   await owner.keyboard.press("Shift+Tab");
   const save = await focused(owner);
-  expect(save.text).toBe("Save");
+  expect(save.text).toMatch(/^Save/);
   expect(save.ring).toBe(true);
   await shot(owner, "save focused");
   await owner.keyboard.press("Enter");

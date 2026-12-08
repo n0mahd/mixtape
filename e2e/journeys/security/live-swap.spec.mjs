@@ -134,6 +134,13 @@ test("without script, the filter is a plain GET that still works", async ({ owne
     await page.getByLabel("Filter memory").fill("time zone");
     await Promise.all([page.waitForURL(/[?&]q=time\+zone/), page.getByLabel("Filter memory").press("Enter")]);
     await expect(page.locator("#results .row-name")).toHaveText(["user-tz"]);
+    // Without JS, the editor hides the JS-only Preview toggle and still renders the textarea;
+    // Settings exposes the <noscript> Save button for Push project repos.
+    await page.goto("/skills/private/deploy/edit");
+    await expect(page.locator("#editor-text")).toBeVisible();
+    await expect(page.locator(".editor-tabs")).toBeHidden();
+    await page.goto("/settings");
+    await expect(page.locator("#updates").getByRole("button", { name: "Save", exact: true })).toBeVisible();
     await shot(page, "memory filtered without script");
   } finally {
     await context.close();

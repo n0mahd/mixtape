@@ -31,17 +31,17 @@
     and reported.
   - Both commands and subagents must pass `installable_text` (<= 256 KiB, UTF-8, no
     external symlink), match the pinned bytes in the signed commit, and parse.
-- **Skills → Subagents**: the Skills toolbar's **Subagents N** link opens a sub-page of
-  Skills (back button, no stripe; the rail keeps its five stripes). **In Mixtape** lists
-  each definition with its description, or its problem with the red "!"; **Outside Mixtape**
-  lists regular `*.md` files in agents' folders on the hub's machine (New, Same, Differs,
-  Blocked), with Import, Compare, and Leave it outside.
+- **Subagents**: a primary rail section (right after Skills, sharing stripe 1 red) and a
+  Home count tile. **In Mixtape** lists each definition with its description, or its problem
+  with the red "!"; **Outside Mixtape** lists regular `*.md` files in agents' folders on
+  the hub's machine (New, Same, Differs, Blocked), with Import, Compare, and Leave it
+  outside. Non-empty lists show a client-side live filter with Clear.
 - **Detail, New, Edit, Delete**: rendered sanitised prompt + facts panel; New creates a
   starter file; Edit checks frontmatter (`name` + `description`, <= 256 KB, UTF-8) and
   refuses stale saves (409); every change is one Knowledge commit through `mixtape-web::change`.
 
 ## How to get to it (owner's view)
-Rail **Skills** → toolbar **Subagents** → **New subagent**, a row, or an outside row's
+Rail **Subagents** (or the Home **Subagents** tile) → **New subagent**, a row, or an outside row's
 drawer. Slash commands are placed on machines by `mixtaped run` (no hub page yet).
 
 ## Journeys

@@ -838,6 +838,10 @@ pub fn router(state: AppState, access: Access) -> Router {
             "/instructions/{scope}/{file}/edit",
             get(edit::edit_instructions).post(edit::save_instructions),
         )
+        .route(
+            "/preview/markdown",
+            post(edit::preview_markdown).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
+        )
         .route("/static/{*path}", get(assets::serve))
         .route("/sw.js", get(assets::service_worker))
         .fallback(not_found)
@@ -1015,8 +1019,6 @@ struct SkillsPage {
     v: views::SkillsList,
     outside: import::SkillsOutside,
     place: skills_place::ListPlace,
-    /// Subagent definitions in Mixtape, for the Subagents link.
-    subagents: usize,
     /// Auto-update switches for tracked skills' drawers.
     auto: updates::AutoUpdates,
     /// Add from GitHub, keeping the project in view.
@@ -1325,6 +1327,18 @@ async fn overview(
             action: "Send",
         });
     }
+    // Subagents sits beside Skills on Home, sharing stripe 1 (red).
+    if !v.tiles.is_empty() {
+        let sub = subagent_pages::home_tile(&s);
+        let at = v
+            .tiles
+            .iter()
+            .position(|t| t.href == "/skills")
+            .map_or(0, |i| i + 1);
+        v.tiles.insert(at, sub);
+    } else if let Some(sub) = subagent_pages::home_tile_if_any(&s) {
+        v.tiles.push(sub);
+    }
     // Cookie sync's tile (5th stripe: cyan) and the domains sources saw that wait for a decision.
     if let Some(c) = cookies::pages::home(&s).await {
         v.tiles.push(views::Tile {
@@ -1384,7 +1398,6 @@ async fn skills(
     let outside = import::skills_outside(&snap, &scope, &q.q);
     let place = skills_place::list(&s, &snap, &scope, &page, &q.open)
         .with_eager(open.map_or_else(Vec::new, |o| o.0.0));
-    let subagents = subagent_pages::count(&s);
     let auto = updates::AutoUpdates::of(&s, &snap, page.signed_in);
     let add_github_href = scope.project().map_or_else(
         || "/skills/add-github".to_owned(),
@@ -1396,7 +1409,6 @@ async fn skills(
             v,
             outside,
             place,
-            subagents,
             auto,
             add_github_href,
         }

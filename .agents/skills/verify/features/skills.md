@@ -20,6 +20,7 @@
 - `GET /skills/{home}/{name}/rename/{*path}`
 - `GET /skills/{home}/{name}/delete/{*path}`
 - `POST /skills/{home}/{name}/files`
+- `POST /preview/markdown`
 - `POST /send/start`
 - `POST /send/finish`
 - `GET /static/{*path}`
@@ -31,7 +32,8 @@
 - Filter box (`data-live`, matches name and description; "No skill here matches.").
 - **Showing** scope picker: Global or a project; a project adds "This project" first and
   nav links carry `?scope=`. Unknown project names fall back to Global.
-- Machine picker: the hub is selected; other machines are listed disabled "(not paired)".
+- Machine picker: when only the hub is selectable, it renders as muted context (`on <hub>`) instead of a dropdown with disabled options; a `<select>` appears only when switchable alternatives exist.
+- Editor preview: markdown editors (`edit.html`, new instruction creation) offer a JS-only **Edit / Preview** tab backed by `POST /preview/markdown` (authenticated, CSRF-checked, `ammonia`-sanitised HTML, strips YAML frontmatter, resolves `[[wiki]]` links); without JS the form submits normally.
 - Skill page: description, rendered body, "Lives in" (Global private / Global public /
   The <project> repo), file path, extra files, agents. 404 "Not in the mixtape." otherwise.
 - Edit and Save (passkey session): one commit of exactly that file, `Edit skill <name> in

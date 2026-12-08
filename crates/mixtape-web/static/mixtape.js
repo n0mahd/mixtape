@@ -25,6 +25,7 @@
   // Only MixtapeDesktop/2+ intercepts /_desktop/this-machine locally, so older v1 desktop
   // builds never see a link they can't handle.
   applyTheme(currentTheme());
+  root.classList.add("js");
   if (/\bMixtapeDesktop\/([2-9]|\d{2,})\b/.test(navigator.userAgent)) root.classList.add("in-desktop-app");
 
   function setFold(section, folded) {
@@ -109,6 +110,22 @@
       syncBulk(targetId);
       return;
     }
+    var clearBtn = event.target.closest("[data-filter-clear]");
+    if (clearBtn) {
+      var targetId = clearBtn.getAttribute("data-filter-clear");
+      var input = targetId ? document.getElementById(targetId) : null;
+      if (input) {
+        input.value = "";
+        applyFilter(input);
+        input.focus();
+      }
+      return;
+    }
+    var mdTab = event.target.closest("[data-md-tab]");
+    if (mdTab) {
+      switchEditorTab(mdTab);
+      return;
+    }
     var closeDetails = event.target.closest("[data-close-details]");
     if (closeDetails) {
       var det = closeDetails.closest("details");
@@ -146,25 +163,142 @@
     if (el.matches && el.matches('input[type="checkbox"][data-pick]') && el.form && el.form.id) syncBulk(el.form.id);
   });
 
-  // Client-side list filter (e.g. Add from GitHub Step 2).
+  // Client-side list filter (MCP, Hooks, Subagents, Add from GitHub Step 2).
+  function applyFilter(input) {
+    var sel = input.getAttribute("data-filter-list");
+    if (!sel) return;
+    var lists = document.querySelectorAll(sel);
+    var q = (input.value || "").trim().toLowerCase();
+    lists.forEach(function (list) {
+      var shown = 0;
+      list.querySelectorAll(":scope > li[data-filter-text]").forEach(function (li) {
+        var hay = (li.getAttribute("data-filter-text") || "").toLowerCase();
+        var hide = q !== "" && hay.indexOf(q) === -1;
+        li.hidden = hide;
+        if (!hide) shown += 1;
+      });
+      var sec = list.closest("section.section");
+      if (sec) {
+        var count = sec.querySelector(":scope > .section-head .count");
+        if (count) {
+          if (!count.hasAttribute("data-full-count")) count.setAttribute("data-full-count", count.textContent);
+          count.textContent = q !== "" ? String(shown) : count.getAttribute("data-full-count");
+        }
+        if (q !== "" && shown > 0 && sec.getAttribute("data-folded") === "true") setFold(sec, false);
+      }
+      var empty = list.nextElementSibling && list.nextElementSibling.hasAttribute("data-filter-empty") ? list.nextElementSibling : null;
+      if (!empty && q !== "" && shown === 0) {
+        empty = document.createElement("p");
+        empty.className = "empty";
+        empty.setAttribute("data-filter-empty", "");
+        empty.textContent = "No matches.";
+        list.insertAdjacentElement("afterend", empty);
+      }
+      if (empty) empty.hidden = !(q !== "" && shown === 0);
+    });
+    if (input.id) {
+      var safeId = window.CSS && CSS.escape ? CSS.escape(input.id) : input.id;
+      document.querySelectorAll('[data-filter-clear="' + safeId + '"]').forEach(function (btn) {
+        btn.hidden = (input.value || "") === "";
+      });
+    }
+    var formId = input.getAttribute("data-filter-form");
+    if (formId) syncBulk(formId);
+  }
+
   document.addEventListener("input", function (event) {
     var input = event.target;
     if (!input.matches || !input.matches("[data-filter-list]")) return;
-    var list = document.querySelector(input.getAttribute("data-filter-list"));
-    if (!list) return;
-    var q = (input.value || "").trim().toLowerCase();
-    list.querySelectorAll(":scope > li[data-filter-text]").forEach(function (li) {
-      var hay = (li.getAttribute("data-filter-text") || "").toLowerCase();
-      li.hidden = q !== "" && hay.indexOf(q) === -1;
-    });
-    var formId = input.getAttribute("data-filter-form");
-    if (formId) syncBulk(formId);
+    applyFilter(input);
   });
 
-  // Keyboard shortcuts: Cmd/Ctrl+S saves an open editor; Escape closes confirm boxes.
+  // Editor Markdown Preview tab (server-rendered, ammonia-sanitised HTML via POST /preview/markdown).
+  var previewCtl = null;
+  function previewError(pane, msg) {
+    pane.setAttribute("data-preview-error", "");
+    var p = document.createElement("p");
+    p.className = "marginalia warn-note";
+    p.setAttribute("role", "alert");
+    p.textContent = msg;
+    pane.replaceChildren(p);
+  }
+  function switchEditorTab(tab) {
+    var form = tab.closest("[data-md-editor]");
+    if (!form) return;
+    var mode = tab.getAttribute("data-md-tab");
+    var textarea = form.querySelector("textarea");
+    var pane = form.querySelector("[data-md-preview]");
+    if (!textarea || !pane) return;
+    form.querySelectorAll("[data-md-tab]").forEach(function (b) {
+      b.setAttribute("aria-selected", b.getAttribute("data-md-tab") === mode ? "true" : "false");
+    });
+    if (mode === "edit") {
+      pane.hidden = true;
+      textarea.hidden = false;
+      textarea.focus();
+      return;
+    }
+    textarea.hidden = true;
+    pane.hidden = false;
+    var text = textarea.value || "";
+    if (pane.getAttribute("data-preview-for") === text && !pane.hasAttribute("data-preview-error")) return;
+    var url = sameOrigin(form.getAttribute("data-md-editor"));
+    if (!url || !window.fetch || !window.AbortController) {
+      previewError(pane, "Preview isn't available in this browser.");
+      return;
+    }
+    if (previewCtl) previewCtl.abort();
+    previewCtl = new AbortController();
+    var ctl = previewCtl;
+    var loading = document.createElement("p");
+    loading.className = "empty";
+    loading.textContent = "Rendering preview…";
+    pane.replaceChildren(loading);
+    var csrfInput = form.querySelector('input[name="csrf"]');
+    var csrfMeta = document.querySelector('meta[name="mixtape-csrf"]');
+    var csrf = csrfInput ? csrfInput.value : (csrfMeta ? csrfMeta.getAttribute("content") : "");
+    var body = new URLSearchParams();
+    body.set("csrf", csrf || "");
+    body.set("text", text);
+    fetch(url.href, {
+      method: "POST",
+      credentials: "same-origin",
+      redirect: "follow",
+      signal: ctl.signal,
+      headers: { "Accept": "text/html" },
+      body: body
+    })
+      .then(function (res) {
+        if (res.redirected) {
+          var to = sameOrigin(res.url);
+          if (to && to.pathname === "/signin") {
+            to.searchParams.set("next", window.location.pathname + window.location.search);
+            window.location.assign(to.href);
+            return null;
+          }
+        }
+        var type = res.headers.get("Content-Type") || "";
+        if (!res.ok || type.indexOf("text/html") !== 0) throw new Error("status " + res.status);
+        return res.text();
+      })
+      .then(function (html) {
+        if (previewCtl === ctl) previewCtl = null;
+        if (html === null || html === undefined) return;
+        pane.removeAttribute("data-preview-error");
+        pane.setAttribute("data-preview-for", text);
+        pane.replaceChildren(fragment(html));
+      }, function (err) {
+        if (previewCtl === ctl) previewCtl = null;
+        if (err && err.name === "AbortError") return;
+        previewError(pane, "Couldn't render preview. Switch back to Edit to keep writing.");
+      });
+  }
+
+  // Keyboard shortcuts: Cmd/Ctrl+S saves an open editor; Escape clears a focused filter or
+  // closes confirm boxes; Left/Right arrows switch Edit/Preview tabs.
   document.addEventListener("keydown", function (event) {
     if ((event.metaKey || event.ctrlKey) && event.key && event.key.toLowerCase() === "s") {
-      var editor = document.activeElement && document.activeElement.closest ? document.activeElement.closest("form.editor") : document.querySelector("form.editor");
+      var editor = document.activeElement && document.activeElement.closest ? document.activeElement.closest("form.editor, form.instr-confirm") : document.querySelector("form.editor");
       if (editor) {
         event.preventDefault();
         if (editor.requestSubmit) editor.requestSubmit();
@@ -172,7 +306,30 @@
       }
       return;
     }
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      var activeTab = document.activeElement && document.activeElement.matches && document.activeElement.matches("[data-md-tab]") ? document.activeElement : null;
+      if (activeTab) {
+        var list = activeTab.closest('[role="tablist"]');
+        if (list) {
+          var tabs = Array.prototype.slice.call(list.querySelectorAll("[data-md-tab]"));
+          var idx = tabs.indexOf(activeTab);
+          if (idx !== -1 && tabs.length > 1) {
+            var next = tabs[(idx + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+            event.preventDefault();
+            next.focus();
+            switchEditorTab(next);
+          }
+        }
+      }
+      return;
+    }
     if (event.key === "Escape") {
+      var active = document.activeElement;
+      if (active && active.matches && active.matches("[data-filter-list]") && active.value !== "") {
+        active.value = "";
+        applyFilter(active);
+        return;
+      }
       document.querySelectorAll("details.confirm-remove[open]").forEach(function (d) { d.open = false; });
     }
   });

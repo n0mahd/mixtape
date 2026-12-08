@@ -1,12 +1,19 @@
 {% extends "base.html" %}
 {% block content %}
-<form class="instr-confirm" method="post" action="{{ c.action }}"{% if send_on_save %} data-send-on-save{% endif %}>
+<form class="instr-confirm" method="post" action="{{ c.action }}"{% if send_on_save %} data-send-on-save{% endif %}{% if c.create %} data-md-editor="/preview/markdown"{% endif %}>
   <input type="hidden" name="csrf" value="{{ page.csrf }}">
   <input type="hidden" name="base" value="{{ c.base }}">
   {% for l in c.lines %}<p>{{ l }}</p>{% endfor %}
   {% if c.create %}
+  <div class="editor-bar" data-js-only>
+    <div class="segmented two editor-tabs" role="tablist" aria-label="Editor mode">
+      <button type="button" role="tab" id="tab-edit" aria-selected="true" aria-controls="instr-text" data-md-tab="edit">Edit</button>
+      <button type="button" role="tab" id="tab-preview" aria-selected="false" aria-controls="editor-preview" data-md-tab="preview">Preview</button>
+    </div>
+  </div>
   <label class="sr" for="instr-text">The new file's text</label>
   <textarea id="instr-text" class="instr-text" name="text" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+  <div id="editor-preview" class="prose editor-preview" role="tabpanel" aria-labelledby="tab-preview" hidden data-md-preview></div>
   {% else %}{% if !c.preview.is_empty() %}
   <h2 class="aside-head">The text</h2>
   <pre class="instr-preview">{{ c.preview }}</pre>
