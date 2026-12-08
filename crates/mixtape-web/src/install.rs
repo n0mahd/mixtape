@@ -731,6 +731,66 @@ mod tests {
         );
     }
 
+    /// Builds a `sh -c <snippet>` command with `signal` reset to `SIG_DFL`.
+    ///
+    /// When `cargo test` runs under a parent that ignores `SIGHUP` (such as `nohup`,
+    /// background shells, or agent/CI runners), POSIX forbids a non-interactive `sh` from
+    /// trapping an already-ignored signal, so `trap ... HUP` would silently become a no-op.
+    fn sh_with_default_signal(signal: &str, snippet: &str) -> Command {
+        #[derive(Clone, Copy)]
+        enum Reset {
+            Env,
+            Perl,
+            None,
+        }
+        static RESET: std::sync::OnceLock<Reset> = std::sync::OnceLock::new();
+        let reset = *RESET.get_or_init(|| {
+            if Command::new("env")
+                .args(["--default-signal=HUP", "--", "true"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                Reset::Env
+            } else if Command::new("perl")
+                .args(["-e", "exit 0"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                Reset::Perl
+            } else {
+                Reset::None
+            }
+        });
+        match reset {
+            Reset::Env => {
+                let mut cmd = Command::new("env");
+                cmd.args([
+                    &format!("--default-signal={signal}"),
+                    "--",
+                    "sh",
+                    "-c",
+                    snippet,
+                ]);
+                cmd
+            }
+            Reset::Perl => {
+                let mut cmd = Command::new("perl");
+                cmd.args([
+                    "-e",
+                    r#"$SIG{$ARGV[0]} = "DEFAULT"; exec "sh", "-c", $ARGV[1]"#,
+                    signal,
+                    snippet,
+                ]);
+                cmd
+            }
+            Reset::None => {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", snippet]);
+                cmd
+            }
+        }
+    }
+
     /// Runs the part of the script from pairing to the question as `os`, with fakes on
     /// PATH, then sends it `signal`. Returns what the fakes were asked and its stderr.
     fn stopped_by(
@@ -767,13 +827,17 @@ mod tests {
             dir.path().display(),
             std::env::var("PATH").unwrap()
         );
-        let out = Command::new("sh")
-            .args(["-c", &snippet])
+        let out = sh_with_default_signal(signal, &snippet)
             .env("PATH", path)
             .env("HOME", home)
             .output()
             .unwrap();
-        assert!(!String::from_utf8_lossy(&out.stdout).contains("not-stopped"));
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("not-stopped"),
+            "script ignored {signal}; stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
         (
             std::fs::read_to_string(&log).unwrap_or_default(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -841,8 +905,7 @@ mod tests {
             dir.path().display(),
             std::env::var("PATH").unwrap()
         );
-        let out = Command::new("sh")
-            .args(["-c", &snippet])
+        let out = sh_with_default_signal("INT", &snippet)
             .env("PATH", path)
             .output()
             .unwrap();
