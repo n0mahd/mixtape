@@ -135,3 +135,113 @@ fn remove_and_clear() {
     assert_eq!(ks.names().unwrap(), ["search"]);
     assert!(ks.get("search").unwrap().is_some());
 }
+
+#[test]
+fn upgrade_to_post_quantum_reencrypts_cookie_vault_and_explicit_vaults() {
+    const LEGACY_SK: &str =
+        "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
+    const LEGACY_PK: &str = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ks = Keystore::open(tmp.path()).unwrap();
+    let id_path = ks.dir().join("identity.txt");
+    let legacy_id = format!("# public key: {LEGACY_PK}\n{LEGACY_SK}\n");
+    std::fs::write(&id_path, &legacy_id).unwrap();
+    std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Standard hub cookie vault at `<state>/cookies/vault` plus an extra custom vault.
+    let cookie_dir = tmp.path().join("cookies/vault");
+    let cookie_vault = ks.vault(&cookie_dir, 1 << 20).unwrap();
+    let extra_dir = tmp.path().join("extra-vault");
+    let extra_vault = ks.vault(&extra_dir, 1 << 20).unwrap();
+
+    let payload_a: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+    let payload_b = b"custom-vault-binary-\x00\xff-payload".to_vec();
+    cookie_vault.put(NAME, &blob(&payload_a)).unwrap();
+    extra_vault.put(OTHER, &blob(&payload_b)).unwrap();
+    assert_eq!(cookie_vault.names().unwrap(), [NAME]);
+    assert_eq!(extra_vault.names().unwrap(), [OTHER]);
+
+    // Before upgrade: both vaults use legacy X25519.
+    assert!(contains(
+        &std::fs::read(cookie_dir.join(format!("{NAME}.age"))).unwrap(),
+        b"-> X25519 "
+    ));
+    assert!(contains(
+        &std::fs::read(extra_dir.join(format!("{OTHER}.age"))).unwrap(),
+        b"-> X25519 "
+    ));
+
+    // Upgrade re-encrypts both the explicit vault and the auto-discovered cookie vault.
+    assert!(
+        ks.upgrade_to_post_quantum_with_vaults(&[&extra_vault])
+            .unwrap()
+    );
+    assert!(ks.is_post_quantum().unwrap());
+
+    // Both vault files are now pure PQ, mode 0600, and decrypt byte-for-byte identically.
+    for (dir, entry, expected) in [
+        (&cookie_dir, NAME, payload_a.as_slice()),
+        (&extra_dir, OTHER, payload_b.as_slice()),
+    ] {
+        let p = dir.join(format!("{entry}.age"));
+        let ct = std::fs::read(&p).unwrap();
+        assert!(contains(&ct, b"-> mlkem768x25519 "));
+        assert!(!contains(&ct, b"-> X25519 "));
+        assert_eq!(mode(&p), 0o600);
+        assert!(!contains(&ct, expected));
+    }
+    assert_eq!(
+        cookie_vault.get(NAME).unwrap().unwrap().expose().as_slice(),
+        payload_a.as_slice()
+    );
+    assert_eq!(
+        extra_vault.get(OTHER).unwrap().unwrap().expose().as_slice(),
+        payload_b.as_slice()
+    );
+
+    // Legacy X25519 identity can no longer decrypt the upgraded vault entries.
+    let legacy_only = tempfile::tempdir().unwrap();
+    let legacy_ks = Keystore::open(legacy_only.path()).unwrap();
+    std::fs::write(legacy_ks.dir().join("identity.txt"), &legacy_id).unwrap();
+    let legacy_v = legacy_ks
+        .vault(&legacy_only.path().join("v"), 1 << 20)
+        .unwrap();
+    std::fs::copy(
+        cookie_dir.join(format!("{NAME}.age")),
+        legacy_only.path().join(format!("v/{NAME}.age")),
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy_v.get(NAME),
+        Err(KeystoreError::Undecryptable(_))
+    ));
+}
+
+#[test]
+fn upgrade_to_post_quantum_auto_discovers_hub_cookie_vault() {
+    const LEGACY_SK: &str =
+        "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
+    const LEGACY_PK: &str = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ks = Keystore::open(tmp.path()).unwrap();
+    std::fs::write(
+        ks.dir().join("identity.txt"),
+        format!("# public key: {LEGACY_PK}\n{LEGACY_SK}\n"),
+    )
+    .unwrap();
+
+    let cookie_dir = tmp.path().join("cookies/vault");
+    let v = ks.vault(&cookie_dir, 1 << 20).unwrap();
+    v.put(NAME, &blob(CANARY)).unwrap();
+
+    // Plain `upgrade_to_post_quantum()` automatically upgrades `<state>/cookies/vault`.
+    assert!(ks.upgrade_to_post_quantum().unwrap());
+    assert!(ks.is_post_quantum().unwrap());
+    assert!(contains(
+        &std::fs::read(cookie_dir.join(format!("{NAME}.age"))).unwrap(),
+        b"-> mlkem768x25519 "
+    ));
+    assert_eq!(v.get(NAME).unwrap().unwrap().expose().as_slice(), CANARY);
+}

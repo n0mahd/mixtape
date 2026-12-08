@@ -30,7 +30,7 @@ pub const HIDDEN: &str = "••••";
 /// (`pypi-release-notes`) doesn't. The Python package index's is `pypi-AgE`: every token
 /// it issues is a macaroon whose base64 starts so, and plain `pypi-` begins ordinary
 /// package names.
-const PREFIXES: [&str; 33] = [
+const PREFIXES: [&str; 34] = [
     "sk-",
     "sk_live_",
     "sk_test_",
@@ -53,8 +53,9 @@ const PREFIXES: [&str; 33] = [
     "hf_",
     // Tailscale auth and API keys.
     "tskey-",
-    // An age X25519 identity: the hub keystore's own private key.
+    // An age X25519 or hybrid post-quantum identity: the hub keystore's own private key.
     "AGE-SECRET-KEY-1",
+    "AGE-SECRET-KEY-PQ-1",
     // Stripe webhook signing secret.
     "whsec_",
     // SendGrid.
@@ -1838,8 +1839,12 @@ mod tests {
             "AGE-SECRET-KEY-1{}",
             "QZ7X3KP9M2VR8TY4WN6CF1HJ5QZ7X3KP9M2VR8TY4WN6CF1HJ5QZ7XA"
         );
+        let age_pq = format!(
+            "AGE-SECRET-KEY-PQ-1{}",
+            "QZ7X3KP9M2VR8TY4WN6CF1HJ5QZ7X3KP9M2VR8TY4WN6CF1HJ5QZ7XA"
+        );
         let tailscale = format!("tskey-auth-kTEST1CNTRL-{rest}");
-        let mut keys = vec![age.clone(), tailscale.clone()];
+        let mut keys = vec![age.clone(), age_pq.clone(), tailscale.clone()];
         for prefix in [
             "whsec_", "SG.", "gsk_", "xai-", "r8_", "pypi-AgE", "dop_v1_", "lin_api_", "ntn_",
             "sbp_", "shpat_",
@@ -1858,9 +1863,12 @@ mod tests {
             );
             assert!(looks_secret(key), "missed as a value: {key}");
         }
-        // The keystore's own identity file, as `age-keygen` writes it.
+        // The keystore's own identity file (classical X25519 and hybrid PQ), as `age-keygen` writes it.
         let identity = format!("# created: 2026-01-01T00:00:00Z\n# public key: age1xyz\n{age}\n");
         assert_eq!(secret_line(&identity), Some(3));
+        let pq_identity =
+            format!("# created: 2026-01-01T00:00:00Z\n# public key: age1pq1xyz\n{age_pq}\n");
+        assert_eq!(secret_line(&pq_identity), Some(3));
         assert!(looks_secret(&tailscale));
         for prose in [
             "Publish with the pypi-release-workflow from the docs.\n",

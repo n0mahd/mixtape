@@ -14,9 +14,11 @@ store = ["dep:age", "dep:mixtape-core", "dep:thiserror"]
 
 [dependencies]
 mixtape-core = { path = "../mixtape-core", optional = true }
-# Pinned exactly: every stored key and every backup is an age file. X25519 for the hub's
-# own identity, scrypt for passphrase backups; no optional features.
-age = { version = "=0.12.1", default-features = false, optional = true }
+# Pinned exactly: every stored key and every backup is an age file. Hybrid post-quantum
+# (ML-KEM-768 + X25519) for new hub identities, `legacy` for decrypting existing X25519
+# identities and encrypting backups to classical `age1…` recipients, and scrypt for
+# passphrase backups; no other optional features.
+age = { version = "=0.13.0", default-features = false, features = ["legacy"], optional = true }
 thiserror = { workspace = true, optional = true }
 zeroize.workspace = true
 
