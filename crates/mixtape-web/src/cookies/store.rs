@@ -188,7 +188,7 @@ fn record_seen(
     client: &str,
     seen: &[mixtape_core::cookies::SeenDomain],
     partial: bool,
-    empty_snapshot: bool,
+    allow_empty_snapshot: bool,
 ) -> BTreeSet<String> {
     // What the source has, counts only.
     let mut seen_now = BTreeSet::new();
@@ -207,7 +207,7 @@ fn record_seen(
         e.last = cx.now;
         seen_now.insert(d);
     }
-    if !partial && (!seen_now.is_empty() || empty_snapshot) {
+    if !partial && (!seen_now.is_empty() || allow_empty_snapshot) {
         for (d, s) in &mut idx.seen {
             if !seen_now.contains(d) {
                 s.by.remove(client);
@@ -331,16 +331,16 @@ pub(crate) fn push(
     }
     persist = true;
 
-    let empty_allowlist_snapshot =
-        idx.policy.mode == Mode::Allowlist && cookies.is_empty() && req.seen.is_empty();
     let seen_now = record_seen(
         idx,
         cx,
         client,
         &req.seen,
         req.partial,
-        empty_allowlist_snapshot,
+        idx.policy.mode == Mode::Allowlist && cookies.is_empty(),
     );
+    let empty_allowlist_snapshot =
+        idx.policy.mode == Mode::Allowlist && cookies.is_empty() && seen_now.is_empty();
 
     // What it pushed, by domain, one per key (the last one sent wins).
     let mut out = Pushed::default();
@@ -1340,5 +1340,55 @@ mod tests {
         let a = sync(&mut t, "dst", &mut sink_req);
         assert_eq!(values(&a), [CANARY]);
         assert_eq!(t.idx.machines["dst"].sink, sink_req.sink);
+    }
+
+    #[test]
+    fn legacy_allowlist_client_logging_out_of_last_kept_site_still_purges() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+
+        let mut initial = request(
+            vec![cookie("github.com", "sid", CANARY)],
+            Consent {
+                source: true,
+                sink: false,
+            },
+            0,
+        );
+        assert_eq!(sync(&mut t, "src", &mut initial).accepted, 1);
+        assert!(t.idx.domains.contains_key("github.com"));
+
+        // Legacy un-upgraded client logs out of github.com (cookies empty), but still sends
+        // a non-allowlisted domain in `req.seen`. After filtering through `may_observe`,
+        // `seen_now` is empty, so github.com must still be purged from vault and seen.
+        let mut logout = SyncRequest {
+            protocol: 1,
+            consent: Consent {
+                source: true,
+                sink: false,
+            },
+            browsers: vec!["firefox".into()],
+            since: 0,
+            seen: vec![core::SeenDomain {
+                domain: "unkept.example".into(),
+                cookies: 2,
+            }],
+            cookies: Some(Vec::new()),
+            partial: false,
+            sink: None,
+            source: None,
+        };
+        let _ = sync(&mut t, "src", &mut logout);
+        assert!(
+            !t.idx.domains.contains_key("github.com"),
+            "logging out of the last allowlisted site must purge it even when legacy req.seen is non-empty"
+        );
+        assert!(
+            t.idx.seen.get("github.com").is_none_or(|s| s.by.is_empty()),
+            "src must be cleared from github.com's seen map after logout"
+        );
+        assert!(!t.idx.seen.contains_key("unkept.example"));
     }
 }

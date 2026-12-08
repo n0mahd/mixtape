@@ -1138,3 +1138,62 @@ async fn hub_open_prunes_legacy_non_allowlisted_seen_entries() {
         "opening hub in allowlist mode must prune pre-existing non-allowlisted seen domains: {cleaned}"
     );
 }
+
+#[tokio::test]
+async fn enable_on_this_machine_is_gated_to_matching_desktop_source_only() {
+    let hub = hub(true);
+    // Make laptop a Source (needs local consent) and agent a Sink (hub-controlled).
+    for (id, role) in [(&hub.laptop.0, "source"), (&hub.agent.0, "sink")] {
+        let (status, _) = owner_post(
+            &hub,
+            &format!("/cookies/machines/{id}/role"),
+            &[("role", role)],
+        )
+        .await;
+        assert!(status.is_redirection());
+    }
+
+    let get_with_ua = |ua: &str| {
+        let req = Request::get("/cookies")
+            .header("tailscale-user-login", LOGIN)
+            .header(header::COOKIE, &hub.cookie)
+            .header(header::USER_AGENT, ua)
+            .body(Body::empty())
+            .unwrap();
+        send(&hub, req)
+    };
+
+    // Regular browser: no "Enable on this machine", remote wording names laptop, sink says launch.
+    let (status, _, body) = get_with_ua("Mozilla/5.0 Chrome/130.0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Enable on this machine"), "{body}");
+    assert!(body.contains("Open Mixtape on laptop or run"), "{body}");
+    assert!(body.contains("mxtp cookies launch"), "{body}");
+    assert!(
+        !body.contains("Sink ✓") && !body.contains("Sink —"),
+        "{body}"
+    );
+    assert!(body.contains("Sink active"), "{body}");
+
+    // Matching desktop UA for laptop (Source needing consent): renders "Enable on this machine" once,
+    // inside laptop's row only.
+    let laptop_ua = format!(
+        "Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/{}",
+        hub.laptop.0
+    );
+    let (status, _, body) = get_with_ua(&laptop_ua).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.matches("Enable on this machine").count(), 1, "{body}");
+
+    // Desktop UA for agent (Sink): neither laptop (remote) nor agent (sink, no local consent) gets it.
+    let agent_ua = format!("Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/{}", hub.agent.0);
+    let (status, _, body) = get_with_ua(&agent_ua).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Enable on this machine"), "{body}");
+    assert!(body.contains("Open Mixtape on laptop or run"), "{body}");
+
+    // Desktop UA without MixtapeClient/<id>: never shows "Enable on this machine".
+    let (status, _, body) = get_with_ua("Mozilla/5.0 MixtapeDesktop/2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Enable on this machine"), "{body}");
+}

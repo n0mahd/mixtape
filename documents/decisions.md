@@ -3765,7 +3765,7 @@ machine fault at all: a global skill whose only project has its own skill of tha
   `mxtp-macos-aarch64`, `mxtp-macos-x86_64`), one CLI (`mxtp`), no compatibility symlinks
   or dual-name code paths, and effortless hub migration between Linux machines.
 
-## 00XX · 2026-12-07 · Cookies: hub-controlled sinks and strict allowlist privacy
+## 0123 · 2026-12-07 · Cookies: hub-controlled sinks and strict allowlist privacy
 
 - **Context.** Two practical friction and privacy issues emerged under Decision 0110:
   1. Requiring a local `mxtp cookies enable --sink` command on every agent machine before

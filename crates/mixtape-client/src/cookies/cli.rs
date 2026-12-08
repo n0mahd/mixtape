@@ -113,7 +113,7 @@ fn enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     let sink = args.contains(&"--sink");
     if !source && !sink {
         return Err(
-            "say --source (read this machine's browser) or --sink (inject into it)".to_owned(),
+            "say --source (read this machine's browser) or --sink (set sink CDP port; sinks are controlled from the hub)".to_owned(),
         );
     }
     let browsers: Vec<String> = values(args, "--browser")
@@ -231,9 +231,8 @@ fn disable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
         None,
     );
     println!(
-        "Cookie sync on this machine: source {}, sink {}.",
-        if after.source { "on" } else { "off" },
-        if after.sink { "on" } else { "off" }
+        "This machine's source consent: {} (sinks are controlled from the hub).",
+        if after.source { "on" } else { "off" }
     );
     Ok(code)
 }
@@ -266,9 +265,8 @@ fn status(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     println!(
-        "This machine: source {}, sink {} (CDP port {}).",
+        "This machine: source consent {}, sink controlled by hub (CDP port {}).",
         if c.source { "on" } else { "off" },
-        if c.sink { "on" } else { "off" },
         c.cdp_port
     );
     if !c.browsers.is_empty() {

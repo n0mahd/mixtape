@@ -462,8 +462,11 @@ Built (Linux; macOS compiles from the same code but is not yet packaged):
   checks Tailscale, `mixtape-hub` and its service, shows the README's install line, and
   opens the one-time passkey link from `mixtape-hub setup` straight in the system browser
   (`desktop/src/setup.rs`); the window never sees the link.
-- Every passkey tap happens in the system browser (WebKitGTK has no WebAuthn), and the
-  "This machine" window's hub links (`open_hub_path`, such as `/cookies`) open there too. The desktop companion no longer launches Local Mixtape (`mixtaped ui`),
+- Every passkey tap happens in the system browser (WebKitGTK has no WebAuthn), while the
+  "This machine" window's hub links (`open_hub_path`, such as `/cookies`) navigate the
+  desktop `hub` window directly on its validated hub origin (whose WebView `User-Agent`
+  carries `MixtapeDesktop/2 MixtapeClient/<client_id>` so `/cookies` gates local-machine
+  actions to that machine only). The desktop companion no longer launches Local Mixtape (`mixtaped ui`),
   keeping the hub as the single web UI. The window's CSP allows only its own files and
   Tauri's IPC; its capability (`desktop/capabilities/default.json`) grants only the app's
   own commands and listening for events: no shell, file system or opener permission. The

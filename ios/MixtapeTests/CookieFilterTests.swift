@@ -143,4 +143,107 @@ final class CookieFilterTests: XCTestCase {
         XCTAssertEqual(prepared?.keptCookies.first?.name, "sid")
         XCTAssertEqual(prepared?.keptCookies.first?.sameSite, "none")
     }
+
+    func testMayKeepAnyAndMayObserveEnforceStrictAllowlistPrivacy() {
+        let emptyAllowlist = CookiePolicy(mode: .allowlist, rules: [], revoked: [], version: 1)
+        XCTAssertFalse(emptyAllowlist.mayKeepAny)
+        XCTAssertFalse(emptyAllowlist.mayObserve(domain: "example.com", hardBlockHosts: []))
+
+        let revokeOnlyAllowlist = CookiePolicy(
+            mode: .allowlist,
+            rules: [CookieRule(pattern: "example.com", verdict: .revoke)],
+            revoked: [],
+            version: 2
+        )
+        XCTAssertFalse(revokeOnlyAllowlist.mayKeepAny)
+        XCTAssertFalse(revokeOnlyAllowlist.mayObserve(domain: "example.com", hardBlockHosts: []))
+
+        let allowlist = CookiePolicy(
+            mode: .allowlist,
+            rules: [
+                CookieRule(pattern: "github.com", verdict: .keep),
+                CookieRule(pattern: "pay.github.com", verdict: .revoke),
+            ],
+            revoked: [],
+            version: 3
+        )
+        XCTAssertTrue(allowlist.mayKeepAny)
+        XCTAssertTrue(allowlist.mayObserve(domain: "github.com", hardBlockHosts: ["hub.example.ts.net"]))
+        XCTAssertTrue(allowlist.mayObserve(domain: "api.github.com", hardBlockHosts: ["hub.example.ts.net"]))
+        XCTAssertFalse(allowlist.mayObserve(domain: "pay.github.com", hardBlockHosts: ["hub.example.ts.net"]))
+        XCTAssertFalse(allowlist.mayObserve(domain: "private-bank.example", hardBlockHosts: ["hub.example.ts.net"]))
+        XCTAssertFalse(allowlist.mayObserve(domain: "hub.example.ts.net", hardBlockHosts: ["hub.example.ts.net"]))
+
+        let blocklist = CookiePolicy(
+            mode: .blocklist,
+            rules: [CookieRule(pattern: "private-bank.example", verdict: .revoke)],
+            revoked: [],
+            version: 4
+        )
+        XCTAssertTrue(blocklist.mayKeepAny)
+        XCTAssertTrue(blocklist.mayObserve(domain: "github.com", hardBlockHosts: ["hub.example.ts.net"]))
+        XCTAssertTrue(blocklist.mayObserve(domain: "private-bank.example", hardBlockHosts: ["hub.example.ts.net"]))
+        XCTAssertFalse(blocklist.mayObserve(domain: "hub.example.ts.net", hardBlockHosts: ["hub.example.ts.net"]))
+    }
+
+    func testShouldReportSeenAndPrepareSiteSyncHideUnlistedAllowlistSites() {
+        let allowlistPolicy = PolicyAnswer(
+            enabled: true,
+            role: .source,
+            policy: CookiePolicy(
+                mode: .allowlist,
+                rules: [CookieRule(pattern: "linear.app", verdict: .keep)],
+                revoked: [],
+                version: 1
+            ),
+            hardBlockHosts: ["hub.example.ts.net"],
+            hardBlockNames: ["__Host-mixtape"]
+        )
+        XCTAssertTrue(CookieFilter.shouldReportSeen(domain: "linear.app", pairedHubHost: "hub.example.ts.net", policy: allowlistPolicy))
+        XCTAssertTrue(CookieFilter.shouldReportSeen(domain: "app.linear.app", pairedHubHost: "hub.example.ts.net", policy: allowlistPolicy))
+        XCTAssertFalse(CookieFilter.shouldReportSeen(domain: "unlisted.example", pairedHubHost: "hub.example.ts.net", policy: allowlistPolicy))
+        XCTAssertFalse(CookieFilter.shouldReportSeen(domain: "hub.example.ts.net", pairedHubHost: "hub.example.ts.net", policy: allowlistPolicy))
+        XCTAssertFalse(CookieFilter.shouldReportSeen(domain: "127.0.0.1", pairedHubHost: "hub.example.ts.net", policy: allowlistPolicy))
+
+        let unkeptCookies = [
+            BrowserCookie(domain: "unlisted.example", name: "sid", value: "secret", path: "/", hostOnly: true, secure: true, httpOnly: true, sameSite: "lax"),
+        ]
+        let prepared = CookieFilter.prepareSiteSync(
+            pageHost: "unlisted.example",
+            cookies: unkeptCookies,
+            pairedHubHost: "hub.example.ts.net",
+            policy: allowlistPolicy,
+            now: 1_700_000_000
+        )
+        XCTAssertEqual(prepared?.status, .notSynced)
+        XCTAssertEqual(prepared?.totalValidCookies, 0)
+        XCTAssertEqual(prepared?.keptCookies.count, 0)
+
+        let emptyAllowlist = PolicyAnswer(
+            enabled: true,
+            role: .source,
+            policy: CookiePolicy(mode: .allowlist, rules: [], revoked: [], version: 1),
+            hardBlockHosts: ["hub.example.ts.net"],
+            hardBlockNames: ["__Host-mixtape"]
+        )
+        let emptyPrepared = CookieFilter.prepareSiteSync(
+            pageHost: "linear.app",
+            cookies: unkeptCookies,
+            pairedHubHost: "hub.example.ts.net",
+            policy: emptyAllowlist,
+            now: 1_700_000_000
+        )
+        XCTAssertEqual(emptyPrepared?.totalValidCookies, 0)
+        XCTAssertEqual(emptyPrepared?.keptCookies.count, 0)
+
+        let blocklistPolicy = PolicyAnswer(
+            enabled: true,
+            role: .source,
+            policy: CookiePolicy(mode: .blocklist, rules: [], revoked: [], version: 2),
+            hardBlockHosts: ["hub.example.ts.net"],
+            hardBlockNames: ["__Host-mixtape"]
+        )
+        XCTAssertTrue(CookieFilter.shouldReportSeen(domain: "unlisted.example", pairedHubHost: "hub.example.ts.net", policy: blocklistPolicy))
+        XCTAssertFalse(CookieFilter.shouldReportSeen(domain: "hub.example.ts.net", pairedHubHost: "hub.example.ts.net", policy: blocklistPolicy))
+    }
 }

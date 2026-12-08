@@ -66,7 +66,7 @@ pub(crate) async fn list(State(s): State<AppState>, Cli { w, .. }: Cli) -> Respo
         Err(r) => return *r,
     };
     let idx = hub.read().await;
-    let v = pages::view(&idx, hub.hub_host(), &w.clients.list(), "", "all");
+    let v = pages::view(&idx, hub.hub_host(), &w.clients.list(), "", "all", None);
     let domains: Vec<DomainJson> = v
         .rows
         .iter()
@@ -89,7 +89,7 @@ pub(crate) async fn list(State(s): State<AppState>, Cli { w, .. }: Cli) -> Respo
             name: m.name.clone(),
             role: m.role,
             consent_source: m.consent_source,
-            consent_sink: m.consent_sink,
+            consent_sink: idx.machines.get(&m.id).is_some_and(|st| st.consent.sink),
         })
         .collect();
     Json(json!({

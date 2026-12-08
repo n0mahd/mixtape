@@ -60,7 +60,8 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 
 [Cookie sync](/cookies/) is off by default and is the most sensitive thing Mixtape holds.
 
-- **Two keys.** A machine reads or receives cookies only when you gave it a role on the hub *and* it agreed on its own (`mixtaped cookies enable`, stored in its `client.toml`).
+- **Two-key source consent, hub-controlled sinks.** A source machine reads its browser only when you gave it a Source role on the hub *and* it agreed locally (`mxtp cookies enable --source`, stored in its `client.toml`). Receiving cookies as a sink is controlled from the hub while Cookie sync is on, and injects only into Mixtape's dedicated UID-checked local Chromium browser.
+- **Strict Allowlist privacy.** In the default Allowlist mode, non-allowlisted domains and counts never leave a source machine or enter hub state, and empty allowlists skip opening browser cookie databases altogether.
 - **Taps to widen, one click to stop.** Turning cookie sync on, switching to Blocklist mode and **Revoke all** need a fresh passkey tap. Turning it off, switching back to Allowlist and revoking one site never do. A CLI token can only take away.
 - **Never synced:** the hub's own address and its session cookie `__Host-mixtape`, whatever the policy says. The hub and each machine both enforce this. A source drops refused cookies before anything is sent.
 - **Encrypted at rest.** Each kept site's cookies are one age-encrypted file in `<state_dir>/cookies/vault/`, encrypted to the keystore's key and named by a hash. No value goes in git, a page, the CLI's output, a log or `keystore export`. The sync answer is never compressed or cached.
