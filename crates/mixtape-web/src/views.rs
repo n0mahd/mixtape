@@ -1136,15 +1136,22 @@ pub fn skipped_machines_for_skill(
 
 /// Populates per-machine `skipped_machines` on each row of a [`SkillsList`] from the
 /// hub's paired clients. When the hub machine itself skipped a skill due to a missing
-/// `requires` CLI, clears any `"Not in ..."` missing-agent flag so it isn't shown red.
+/// `requires` CLI, clears any `"Not in ..."` missing-agent flag and reason so it isn't
+/// shown red or counted under Needs attention.
 pub fn annotate_skill_skips(list: &mut SkillsList, clients: &[crate::clients::Client], hub: &str) {
-    let apply = |row: &mut SkillRow| {
+    let mut drop_count = 0usize;
+    let mut apply = |row: &mut SkillRow| {
         if row.requires.is_empty() {
             return;
         }
         let skipped = skipped_machines_for_skill(clients, &row.name);
         if skipped.iter().any(|m| m.eq_ignore_ascii_case(hub)) && row.flag.starts_with("Not in ") {
-            row.flag.clear();
+            let cleared = std::mem::take(&mut row.flag);
+            let was_needing = !row.reasons.is_empty();
+            row.reasons.retain(|r| r != &cleared);
+            if was_needing && row.reasons.is_empty() {
+                drop_count += 1;
+            }
         }
         row.skipped_machines = skipped;
     };
@@ -1157,7 +1164,15 @@ pub fn annotate_skill_skips(list: &mut SkillsList, clients: &[crate::clients::Cl
                 apply(r);
             }
         }
+        if list.attention {
+            sec.rows.retain(|r| !r.reasons.is_empty());
+            for g in &mut sec.groups {
+                g.rows.retain(|r| !r.reasons.is_empty());
+            }
+            sec.groups.retain(|g| !g.rows.is_empty());
+        }
     }
+    list.attention_count = list.attention_count.saturating_sub(drop_count);
 }
 
 #[must_use]
@@ -3421,5 +3436,71 @@ mod tests {
             text(33, 4).as_deref(),
             Some("33 notes across 4 projects on laptop aren't in Mixtape yet")
         );
+    }
+
+    #[test]
+    fn skipped_required_skill_is_not_counted_as_needing_attention() {
+        use super::{Risk, SkillRow, SkillSection, SkillsList, annotate_skill_skips};
+
+        let mut client: crate::clients::Client = serde_json::from_value(serde_json::json!({
+            "id": "c1", "machine": "hub-box", "user": "me", "token_hash": "x", "paired": 0,
+            "last_seen": crate::clients::now(),
+            "report": { "release": 1, "at": 0, "failed": false, "problems": [], "harnesses": [] }
+        }))
+        .unwrap();
+        client.report.as_mut().unwrap().problem_items.push(
+            mixtape_core::distribution::ReportedProblem {
+                kind: mixtape_core::distribution::ProblemKind::SkillSkipped {
+                    name: "apple-release".to_owned(),
+                },
+                text: "skill apple-release skipped here: requires xcodebuild".to_owned(),
+            },
+        );
+        let row = SkillRow {
+            name: "apple-release".to_owned(),
+            description: String::new(),
+            href: None,
+            home: "private".to_owned(),
+            flag: "Not in Claude Code, Codex".to_owned(),
+            risk: Risk::default(),
+            marks: Vec::new(),
+            all: false,
+            missing: Vec::new(),
+            agents: Vec::new(),
+            path: String::new(),
+            files: 0,
+            also_global: false,
+            source: None,
+            conflict: false,
+            reasons: vec!["Not in Claude Code, Codex".to_owned()],
+            requires: vec!["xcodebuild".to_owned()],
+            skipped_machines: Vec::new(),
+        };
+        let mut list = SkillsList {
+            sections: vec![SkillSection {
+                id: "global",
+                num: "I",
+                title: "Global".to_owned(),
+                rows: vec![row],
+                notice: None,
+                groups: Vec::new(),
+            }],
+            total: 1,
+            q: String::new(),
+            attention: true,
+            attention_count: 1,
+            select: false,
+            agents: Vec::new(),
+            destinations: Vec::new(),
+            back: String::new(),
+            back_enc: String::new(),
+            attention_href: String::new(),
+            select_href: String::new(),
+            new_href: String::new(),
+            drawer_query: String::new(),
+        };
+        annotate_skill_skips(&mut list, &[client], "hub-box");
+        assert_eq!(list.attention_count, 0);
+        assert!(list.sections[0].rows.is_empty());
     }
 }
