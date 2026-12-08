@@ -828,7 +828,11 @@ mod tests {
         let (status, activity) = call(&hub.app, hub.get("/mcp/activity")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            activity.contains("<td class=\"mono\">delete</td>"),
+            activity.contains(r#"<span class="activity-tool mono">delete</span>"#),
+            "{activity}"
+        );
+        assert!(
+            activity.contains(r#"<span class="badge badge-problem">Denied</span>"#),
             "{activity}"
         );
         assert!(!activity.contains(KEY) && !activity.contains("private words"));

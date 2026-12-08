@@ -20,7 +20,7 @@
 <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/docs.9329e7cb.css">
+<link rel="stylesheet" href="/docs.5c9ba889.css">
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -148,7 +148,7 @@ mixtaped skills scope deploy --global</code></pre></div>
 mixtaped skills updates apply --all</code></pre></div>
 <h2 id="subagents-and-slash-commands">Subagents and slash commands<a class="heading-anchor" href="#subagents-and-slash-commands" aria-label="Link to Subagents and slash commands">#</a></h2>
 <p>Mixtape also stores cross-agent subagents and slash commands once in Claude Code's markdown format inside your knowledge repo:</p>
-<ul><li><strong>Subagents:</strong> <code>&lt;knowledge&gt;/agents/&lt;name&gt;.md</code> (YAML frontmatter requiring <code>name</code> matching the filename and a <code>description</code>, plus the system prompt body).</li><li><strong>Slash commands:</strong> <code>&lt;knowledge&gt;/commands/&lt;name&gt;.md</code>.</li></ul>
+<ul><li><strong>Subagents:</strong> <code>&lt;knowledge&gt;/agents/&lt;name&gt;.md</code> (YAML frontmatter requiring <code>name</code> matching the filename and a <code>description</code>, plus the system prompt body). Enable <strong>Settings → Subagents</strong> on the hub to show the <strong>Subagents</strong> section below <strong>MCP</strong> in the navigation rail and on Home; while off, visiting <code>/subagents</code> offers a one-click button to turn it on, and existing definitions stay untouched.</li><li><strong>Slash commands:</strong> <code>&lt;knowledge&gt;/commands/&lt;name&gt;.md</code>.</li></ul>
 <p><code>mixtaped</code> links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into <code>~/.local/share/mixtape/sources/rendered/</code> for others (such as Codex <code>.toml</code> subagents and OpenCode <code>.md</code> subagents). See <a href="/harnesses/#slash-commands-and-subagents">Supported Agents &amp; File Paths</a> for exact details.</p>
 <h2 id="the-built-in-mixtape-skill">The built-in <code>mixtape</code> skill<a class="heading-anchor" href="#the-built-in-mixtape-skill" aria-label="Link to The built-in mixtape skill">#</a></h2>
 <p>Every paired machine automatically receives a read-only built-in <code>mixtape</code> skill (stored in <code>~/.local/share/mixtape/builtin-skills/mixtape/SKILL.md</code> unless you define your own skill named <code>mixtape</code>). It teaches every agent on that machine to edit skills, instructions, memory, hooks, and MCP servers through the hub rather than modifying local read-only copies.</p>

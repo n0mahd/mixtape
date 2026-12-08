@@ -4,6 +4,13 @@ deploy
 Run the deploy script.
 Lives inGlobal, private
 File~/Knowledge/skills/deploy/SKILL.md
+# deploy
+Run the deploy script.
+Copy raw markdown
+Duplicate skill
+New skill name
+Cancel
+Duplicate
 Who gets it
 No agent set up on this machine reads skill folders.
 Use in…

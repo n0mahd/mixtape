@@ -1115,6 +1115,14 @@ async fn ux_slice_3_settings_noscript_and_muted_machine_context() {
         "Push project repos uses the same .toggle switch frame as sibling settings"
     );
 
+    let subagents_off = get(&hub, "/subagents").await;
+    assert_eq!(subagents_off.status, StatusCode::OK);
+    assert!(
+        subagents_off.body.contains("Subagents are off"),
+        "Subagents is off by default"
+    );
+    let toggle_on = post(&hub, "/settings/subagents", &[("mode", "on")]).await;
+    assert_eq!(toggle_on.status, StatusCode::SEE_OTHER);
     let subagents = get(&hub, "/subagents").await;
     assert_eq!(subagents.status, StatusCode::OK);
     assert!(
@@ -1149,4 +1157,227 @@ async fn ux_slice_3_settings_noscript_and_muted_machine_context() {
             .contains("No matching gateway calls."),
         "filtered empty activity page uses 'No matching gateway calls.'"
     );
+}
+
+#[tokio::test]
+async fn mcp_activity_uses_dedicated_table_semantic_badges_and_pagination() {
+    use mixtape_gateway::log::{Entry, UseLog, Verdict};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().to_path_buf();
+    let knowledge = home.join("Knowledge");
+    repo(&knowledge, &[("AGENTS.md", "# Rules\n")]);
+    let state_dir = home.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let log = UseLog::open(&state_dir);
+    for i in 0..35u64 {
+        let (verdict, allowed, reason, call_ref) = match i {
+            0 => (
+                Verdict::Error,
+                false,
+                "upstream timed out".to_owned(),
+                "call_err00000000001".to_owned(),
+            ),
+            1 => (
+                Verdict::Denied,
+                false,
+                "tool not allowed".to_owned(),
+                "call_den00000000002".to_owned(),
+            ),
+            2 => (
+                Verdict::ApprovalPending,
+                false,
+                "awaiting owner".to_owned(),
+                "call_app00000000003".to_owned(),
+            ),
+            _ => (Verdict::Allowed, true, String::new(), String::new()),
+        };
+        log.record(Entry {
+            at: 1_765_000_000 + i * 60,
+            machine: "laptop".to_owned(),
+            server: "github".to_owned(),
+            tool: format!("tool_{i:02}"),
+            allowed,
+            reason,
+            times: 1,
+            call_ref,
+            verdict: Some(verdict),
+            duration_ms: Some(42 + i),
+            http_status: None,
+        });
+    }
+    log.flush();
+    drop(log);
+
+    let sources = Sources {
+        home: home.clone(),
+        knowledge,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(ORIGIN, &state_dir, std::time::Duration::from_secs(60)).unwrap();
+    let cookie = writer.auth.sign_in("test-key", None);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::COOKIE,
+        format!("{COOKIE}={cookie}").parse().unwrap(),
+    );
+    let csrf = writer.auth.session(&h).unwrap().csrf;
+    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
+    let hub = Hub {
+        _tmp: tmp,
+        home,
+        knowledge: PathBuf::new(),
+        shop: PathBuf::new(),
+        global_lock: PathBuf::new(),
+        app: serve::hub(state, LOGIN),
+        cookie,
+        csrf,
+    };
+
+    let page = get(&hub, "/mcp/activity").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.contains(r#"<table class="activity-table">"#),
+        "uses dedicated .activity-table, not .mcp-grid"
+    );
+    assert!(!page.body.contains(r#"class="mcp-grid""#));
+    assert!(page.body.contains(r#"<tbody data-capped="25">"#));
+    assert!(
+        page.body.contains("Show more (10 remaining)"),
+        "paginates past 25 rows: {}",
+        page.body
+    );
+    assert!(page.body.contains("badge badge-ok"));
+    assert!(page.body.contains("badge badge-problem"));
+    assert!(page.body.contains("badge badge-warn"));
+    assert_eq!(page.body.matches("<tr hidden>").count(), 10);
+
+    // Filtering searches across all rows (including the oldest entry beyond row 25) unpaginated.
+    let filtered = get(&hub, "/mcp/activity?q=tool_00").await;
+    assert_eq!(filtered.status, StatusCode::OK);
+    assert!(filtered.body.contains("tool_00"));
+    assert!(filtered.body.contains("badge badge-problem"));
+    assert!(!filtered.body.contains("<tr hidden>"));
+    assert!(!filtered.body.contains("Show more"));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // seeds 25 notes, 20 outside notes, and a pending machine proposal
+async fn memory_paginates_in_mixtape_and_surfaces_pending_proposals_above() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().to_path_buf();
+    let knowledge = home.join("Knowledge");
+    let mut files: Vec<(String, String)> = vec![("AGENTS.md".into(), "# Rules\n".into())];
+    for i in 0..25 {
+        files.push((
+            format!("memory/note-{i:02}.md"),
+            format!(
+                "---\nname: note-{i:02}\ndescription: Note number {i}\nmetadata:\n  type: reference\n  host: all\n---\nBody {i}.\n"
+            ),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    repo(&knowledge, &refs);
+    let shop = home.join("Projects/shop");
+    repo(&shop, &[("AGENTS.md", "# Shop\n")]);
+    // 20 outside notes in Claude Code's per-repo memory dir for `shop`.
+    let encoded: String = shop
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let claude_mem = home.join(".claude/projects").join(encoded).join("memory");
+    for i in 0..20 {
+        write(&claude_mem.join(format!("outside-{i:02}.md")), "Outside\n");
+    }
+
+    let state_dir = home.join("state");
+    let writer = Writer::open(ORIGIN, &state_dir, std::time::Duration::from_secs(60)).unwrap();
+    let machine_token = writer.clients.pair("laptop", "me", None).unwrap().token;
+    let cookie = writer.auth.sign_in("test-key", None);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::COOKIE,
+        format!("{COOKIE}={cookie}").parse().unwrap(),
+    );
+    let csrf = writer.auth.session(&h).unwrap().csrf;
+    let sources = Sources {
+        home: home.clone(),
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: vec![Project {
+            name: Slug::new("shop").unwrap(),
+            root: shop.clone(),
+        }],
+    };
+    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
+    let hub = Hub {
+        _tmp: tmp,
+        home,
+        knowledge,
+        shop,
+        global_lock: PathBuf::new(),
+        app: serve::hub(state, LOGIN),
+        cookie,
+        csrf,
+    };
+
+    // Submit a pending machine memory proposal via /api/proposals.
+    let prop_body = serde_json::json!({
+        "key": format!("{:032x}", 1),
+        "kind": "note",
+        "name": "incoming-note",
+        "files": [{"path": "incoming-note.md", "content": "RnJvbSBsYXB0b3AuCg=="}],
+        "found": "~/.claude/projects/-home-u-Projects-shop/memory/incoming-note.md",
+        "project": "shop",
+    })
+    .to_string();
+    let submit = send(
+        &hub,
+        Request::post("/api/proposals")
+            .header("tailscale-user-login", LOGIN)
+            .header(header::AUTHORIZATION, format!("Bearer {machine_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(prop_body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(submit.status, StatusCode::CREATED, "{}", submit.body);
+
+    let page = get(&hub, "/memory").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let from_pos = page
+        .body
+        .find(r#"id="from-machines""#)
+        .expect("pending proposals section rendered");
+    let in_mixtape_pos = page
+        .body
+        .find(r#"id="in-mixtape""#)
+        .expect("in-mixtape section rendered");
+    assert!(
+        from_pos < in_mixtape_pos,
+        "From your machines renders above In Mixtape when proposals wait"
+    );
+    assert!(
+        page.body.contains("Show more (10 remaining)"),
+        "In Mixtape paginates 25 notes to 15 + Show more (10 remaining)"
+    );
+    assert!(
+        page.body.contains("Show more (5 remaining)"),
+        "Outside Mixtape paginates 20 notes to 15 + Show more (5 remaining)"
+    );
+
+    // Filtering searches across all 25 notes and reveals note-24 unpaginated.
+    let filtered = get(&hub, "/memory?q=note-24").await;
+    assert_eq!(filtered.status, StatusCode::OK);
+    assert!(filtered.body.contains("note-24"));
+    let in_section = &filtered.body[filtered.body.find(r#"id="in-mixtape""#).unwrap()
+        ..filtered.body.find(r#"id="outside""#).unwrap()];
+    assert!(!in_section.contains(" hidden>"));
+    assert!(!in_section.contains("Show more"));
 }

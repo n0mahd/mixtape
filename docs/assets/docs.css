@@ -48,13 +48,19 @@
   --inline-code-bg: rgba(23, 23, 26, 0.06);
   --cream: #FFF4DC;
   --tape: #0A0A0C;
-  --stripe-skills: #FF4436;
-  --stripe-instructions: #FF4436;
-  --stripe-memory: #FF8A1F;
-  --stripe-hooks: #FFB800;
-  --stripe-mcp: #3DBE7A;
-  --stripe-cookies: #3EC6E0;
-  --stripes: linear-gradient(90deg, var(--stripe-skills) 0 20%, var(--stripe-memory) 20% 40%, var(--stripe-hooks) 40% 60%, var(--stripe-mcp) 60% 80%, var(--stripe-cookies) 80%);
+  --brand-1: #FF4436;
+  --brand-2: #FF8A1F;
+  --brand-3: #FFB800;
+  --brand-4: #3DBE7A;
+  --brand-5: #3EC6E0;
+  --stripe-skills: var(--brand-1);
+  --stripe-instructions: var(--brand-2);
+  --stripe-memory: var(--brand-3);
+  --stripe-hooks: var(--brand-4);
+  --stripe-mcp: var(--brand-5);
+  --stripe-subagents: #7C6CF0;
+  --stripe-cookies: #D85AA8;
+  --stripes: linear-gradient(90deg, var(--brand-1) 0 20%, var(--brand-2) 20% 40%, var(--brand-3) 40% 60%, var(--brand-4) 60% 80%, var(--brand-5) 80%);
   --ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --display: "Alfa Slab One", Georgia, serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -491,9 +497,9 @@ button { font: inherit; color: inherit; }
   letter-spacing: 0.04em; text-transform: uppercase; color: var(--accent);
 }
 .callout > :last-child { margin-bottom: 0; }
-.callout-tip { border-left-color: var(--stripe-mcp); background: var(--ok-soft); }
+.callout-tip { border-left-color: var(--brand-4); background: var(--ok-soft); }
 .callout-tip .callout-title { color: var(--ok); }
-.callout-important { border-left-color: var(--stripe-memory); background: var(--warn-soft); }
+.callout-important { border-left-color: var(--brand-2); background: var(--warn-soft); }
 .callout-important .callout-title { color: var(--warn); }
 .callout-warning, .callout-caution { border-left-color: var(--problem); background: var(--problem-soft); }
 .callout-warning .callout-title, .callout-caution .callout-title { color: var(--problem); }

@@ -626,7 +626,8 @@ async fn a_previews_own_files_load_under_its_grant_and_nothing_else_reaches_them
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert_eq!(r.header("access-control-allow-origin"), "");
     // A grant that was tampered with is no grant.
-    let bad = format!("{}A", &grant[..53]);
+    let last = if grant.ends_with('A') { 'B' } else { 'A' };
+    let bad = format!("{}{last}", &grant[..53]);
     let r = send(
         &hub.app,
         browser_get(

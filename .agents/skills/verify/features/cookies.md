@@ -53,7 +53,7 @@ forms and drawers target so browser cookie-banner blockers don't hide Mixtape's 
 
 ## How to get to it (user POV)
 - Left side banner → **Settings** → **Cookies** switch (turn on with a fresh passkey tap).
-- Once enabled: left side banner → **Cookies** (5th stripe, cyan, right after MCP) or the cyan-striped **Cookies** tile on Home.
+- Once enabled: left side banner → **Cookies** (magenta stripe, after MCP / Subagents) or the magenta-striped **Cookies** tile on Home.
 - Terminal: `mxtp cookies status|list|sync|revoke|off`.
 
 ## Driving it with control-mixtape

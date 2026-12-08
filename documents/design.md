@@ -18,33 +18,40 @@ Refinement (2026-12-06): **Left side banner and shifted stripes**. As optional s
 (Cookies, Artifacts) grew, the top navigation bar became crowded; navigation moves to a sticky
 left side banner (`204px`, brushed warm faceplate in light mode, dark studio plate in dark
 mode) with full-width hardware keycaps, collapsing to a compact top bar on phones (`<= 720px`).
-Skills and Instructions share stripe 1 (red), Memory/Hooks/MCP shift up to orange/amber/green,
-and Cookies joins the primary striped section wearing stripe 5 (cyan).
 
-## The five stripes
+Refinement (2026-12-08): **Distinct spectral stripes and opt-in Subagents**. Every primary
+section wears its own distinct stripe colour in clean spectral order (zero duplicate red
+lamps), while the 3px top cassette trim and emblem keep strictly the five brand cassette
+colours (`--brand-1..5`). **Subagents** becomes an opt-in section (off by default in
+Settings), appearing immediately below **MCP** when enabled.
 
-The five cassette colours always run in this order on the brand trim and logo, and map to
-Mixtape's synced sections everywhere (rail, tiles, page titles, open rows):
+## The five brand stripes and nav section colours
 
-| Stripe | Colour | Section(s) |
+The five brand cassette colours (`--brand-1` through `--brand-5`) always run in this order on
+the 3px top trim and cassette emblem. Primary nav sections wear those five colours in order,
+followed by distinct indigo and magenta accents for opt-in **Subagents** and **Cookies**:
+
+| Section | Token | Colour |
 |---|---|---|
-| 1 | `#FF4436` red | Skills, Subagents, Instructions |
-| 2 | `#FF8A1F` orange | Memory |
-| 3 | `#FFB800` amber | Hooks |
-| 4 | `#3DBE7A` green | MCP servers |
-| 5 | `#3EC6E0` cyan | Cookies (when enabled) |
+| Skills | `--stripe-skills` (`--brand-1`) | `#FF4436` red |
+| Instructions | `--stripe-instructions` (`--brand-2`) | `#FF8A1F` orange |
+| Memory | `--stripe-memory` (`--brand-3`) | `#FFB800` amber |
+| Hooks | `--stripe-hooks` (`--brand-4`) | `#3DBE7A` green |
+| MCP servers | `--stripe-mcp` (`--brand-5`) | `#3EC6E0` cyan |
+| Subagents *(opt-in)* | `--stripe-subagents` | `#7C6CF0` indigo |
+| Cookies *(opt-in)* | `--stripe-cookies` | `#D85AA8` magenta |
 
 In the app a stripe shows as a short 12×4 px lamp beside its section in the side banner, a
 28×4 px bar on top of its count tile, a 16×6 px dash before the page title, and a 3px bar down
-the left edge of an open row on its section's pages. All five run as a 3px trim along the top
-edge of every page. Stripes are decoration only: never the only way something is told apart,
-and never text colour.
+the left edge of an open row on its section's pages. The five brand colours run as a 3px trim
+along the top edge of every page. Stripes are decoration only: never the only way something is
+told apart, and never text colour.
 
-The emblem and trim keep exactly these five colours, in this order. Sections that aren't one of
-the synced resource types wear no stripe (`stripe: ""`): **Machines**, and optional **Artifacts**
-(which appears only while switched on in Settings). They sit after the nav divider (Machines,
-Artifacts), wearing their monochrome icons instead of stripe lamps, and Artifacts' Home tile is
-unstriped.
+The emblem and trim keep strictly the five brand colours (`--brand-1..5`), in order. Sections
+that aren't one of the synced resource types wear no stripe (`stripe: ""`): **Machines**, and
+optional **Artifacts** (which appears only while switched on in Settings). They sit after the
+nav divider (Machines, Artifacts), wearing their monochrome icons instead of stripe lamps, and
+Artifacts' Home tile is unstriped.
 
 ## Tokens
 
@@ -93,9 +100,10 @@ Treat reading and attention as currency: show only what is needed to scan at a g
 extra text behind an intentional expand or click.
 - Left side banner (`nav.rail`): sticky `204px` brushed faceplate (`184px` below `1000px`)
   under the 3px stripe trim, with the cassette mark and `MIXTAPE` slab wordmark at the top,
-  full-width beveled hardware keys for the striped sections (Skills, Subagents, Instructions, Memory,
-  Hooks, MCP, and Cookies when enabled — each wearing its glowing stripe lamp) plus a
-  horizontal divider and unstriped icon keys for Machines (and Artifacts when enabled), and a
+  full-width beveled hardware keys for the striped sections (Skills, Instructions, Memory,
+  Hooks, MCP, plus opt-in Subagents and Cookies when enabled — each wearing its own distinct
+  glowing stripe lamp) plus a horizontal divider and unstriped icon keys for Machines (and
+  Artifacts when enabled), and a
   bottom-pinned footer holding the sync key (LED and word, to Settings → Background sync),
   Settings / Sign out (or Sign in), and a full-width recessed System / Light / Dark switch. On
   phones (`<= 720px`) it collapses into a compact horizontal icon-first top bar with Settings

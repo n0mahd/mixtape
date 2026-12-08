@@ -90,9 +90,9 @@ pub(crate) fn join_names(kinds: &[HarnessKind]) -> String {
 
 // ---------------------------------------------------------------- page chrome
 
-/// The brand stripe a section wears, one per thing Mixtape carries, in the logo's order
-/// (`documents/design.md`). Skills and Instructions share red; Memory, Hooks, MCP shift up;
-/// Cookies takes the 5th stripe (cyan). Sections like Machines and Artifacts have none.
+/// The distinct spectral stripe a section wears (`documents/design.md`): the five brand
+/// cassette colours for Skills, Instructions, Memory, Hooks, and MCP, followed by indigo
+/// for Subagents and magenta for Cookies. Sections like Machines and Artifacts have none.
 #[must_use]
 pub fn stripe(section: &str) -> &'static str {
     match section {
@@ -220,7 +220,6 @@ impl Page {
         };
         let items = [
             ("Skills", "/skills", true),
-            ("Subagents", "/subagents", false),
             ("Instructions", "/instructions", true),
             ("Memory", "/memory", true),
             ("Hooks", "/hooks", false),
@@ -375,8 +374,40 @@ impl AgentState {
 }
 
 impl Page {
-    /// Adds Cookies to the primary striped section (right after MCP, before the divider and
-    /// Machines) while cookie sync is on, wearing the 5th stripe (cyan; `design.md`).
+    /// Adds Subagents to the primary striped section (immediately below MCP, before Cookies
+    /// and the Machines divider) while enabled in Settings, wearing indigo (`design.md`).
+    pub fn with_subagents(&mut self, enabled: bool) {
+        if !enabled || self.nav.iter().any(|n| n.href == "/subagents") {
+            return;
+        }
+        let at = self.nav.iter().position(|n| n.href == "/mcp").map_or_else(
+            || {
+                self.nav
+                    .iter()
+                    .position(|n| n.href == "/machines")
+                    .unwrap_or(self.nav.len())
+            },
+            |i| i + 1,
+        );
+        let active = self.section == "/subagents";
+        self.nav.insert(
+            at,
+            NavItem {
+                stripe: stripe("/subagents"),
+                icon: icons::section("Subagents"),
+                label: "Subagents",
+                href: "/subagents".to_owned(),
+                active,
+                sep: false,
+            },
+        );
+        if active && self.title != "Subagents" {
+            self.back_href = Some("/subagents".to_owned());
+        }
+    }
+
+    /// Adds Cookies to the primary striped section (right after MCP/Subagents, before the
+    /// divider and Machines) while cookie sync is on, wearing magenta (`design.md`).
     pub fn with_cookies(&mut self, enabled: bool) {
         if !enabled || self.nav.iter().any(|n| n.href == "/cookies") {
             return;
@@ -428,8 +459,10 @@ impl Page {
         if let Some(n) = self.nav.iter().find(|n| n.active && n.label == self.title) {
             return n.stripe;
         }
-        if self.section == "/cookies" && self.title == "Cookies" {
-            return stripe("/cookies");
+        if (self.section == "/cookies" && self.title == "Cookies")
+            || (self.section == "/subagents" && self.title == "Subagents")
+        {
+            return stripe(self.section);
         }
         ""
     }
@@ -1828,6 +1861,16 @@ pub struct MemoryList {
     pub select: bool,
     pub select_href: String,
     pub back: String,
+}
+
+impl MemoryList {
+    /// Whether the owner has narrowed the list with a search query, kind or host filter.
+    #[must_use]
+    pub fn filtered(&self) -> bool {
+        !self.q.trim().is_empty()
+            || self.kinds.iter().any(|c| c.checked && c.value != "all")
+            || self.hosts.iter().any(|c| c.checked && c.value != "all")
+    }
 }
 
 const fn kind_class(kind: &MemoryKind) -> &'static str {

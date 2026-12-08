@@ -6,33 +6,39 @@ Light
 Dark
 Install appiOpens Mixtape in its own window, from your dock or home screen. In Chrome, Edge or Brave, press Install. In Safari on a Mac, choose File → Add to Dock; on an iPhone or iPad, Share → Add to Home Screen. Nothing is stored offline: the app always reads your hub live.Your own window for this hub.
 Install
-IBackground syncSynced
+I
+Sync & updates
+Synced
 Syncing automaticallyiLike your phone's cloud sync: check your passkey once and every change you save reaches your machines on its own, signed by a key that check creates. Pause sync stops it at once and retires that key on every machine.Syncs on its ownSkills, instructions, memory, hooks and MCP serversScripts, projects, and commits made in a terminal or by an agentClean skill updates from GitHub (flagged ones wait in To review)Always asks for your passkeySigning in from a new browserAdding or removing a passkey, CLI tokens, keystore exportA new passkey list or a new mxtp build reaching your machinesResuming sync after you paused itEvery change you save syncs to your machines in the background.
 Pause sync
 Auto-update tracked skillsOffiChecks GitHub every 6 hours and commits only clean, unedited, unflagged updates. Edited, flagged and script updates wait in Home's To review. Each skill can opt out.
-CookiesOff
-Sync browser sign-insOffiCopies the sign-in cookies of sites you keep from a source machine's browser to your agent machines' browsers, encrypted on the hub. Each machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.
-IIUpdates1
-Push project reposiAfter saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.
-Save
-A new mixtaped build for linux-x86_64 is ready. It goes out with your next passkey-signed update.
+Updates1
+Push project reposOffiAfter saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.
+<button class="button-plain" type="submit">Save</button>
+A new mxtp build for linux-x86_64 is ready. It goes out with your next passkey-signed update.
 Send update
 Update 1 · DATE · Verify laptop (delegated)
-IIIPasskeys1
+IIPasskeys1
 Verify laptop[masked]
 Add a second passkey, such as your phone or a security key, so losing one doesn't lock you out.
 Name the new passkey
 Add a passkey
 Sign out everywhereiEnds every passkey session, this one too. Each browser signs in again with a passkey.
 Sign out all
-IVCLI tokens0
+IIICLI tokens0
 Create a CLI tokeniLets another computer add and remove machines from its terminal. The token is shown once; revoke it here when that computer no longer needs it.
 Name the CLI token
 Create token
+SubagentsOff
+SubagentsOffiSync custom subagent definitions for Claude Code and Codex across your machines. Turning it off hides the Subagents section from the hub; existing definitions stay untouched.
+CookiesOff
+Sync browser sign-insOffiCopies the sign-in cookies of sites you keep from a source machine's browser to your agent machines' browsers, encrypted on the hub. Each machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.
 ArtifactsOff
 ArtifactsOffiPublish HTML and Markdown pages from the hub, keep their versions, and share them. Off hides every artifact page and stops serving them; nothing is deleted.
 Public listener[masked]
 Share links[masked]
 Storage0 B of 5.4 GB (0%)
-VGateway use0
-No tool calls yet.
+IVGateway use0
+No tool calls yet
+Tool calls through the hub's MCP gateway are logged here, newest first. Never arguments or results.
+Open activity log →

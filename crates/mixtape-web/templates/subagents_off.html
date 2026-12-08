@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section" aria-labelledby="subagents-off">
+  <div class="section-head"><h2 id="subagents-off">Subagents are off<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Subagents" aria-expanded="false" aria-controls="info-subagents-off">i</button><span class="info-pop" role="tooltip" id="info-subagents-off">Sync custom subagent definitions for Claude Code and Codex across your machines. Turning it off hides the Subagents section from the hub; existing definitions stay untouched.</span></span></h2></div>
+  {% if page.signed_in %}
+  <form method="post" action="/settings/subagents" class="setting-row">
+    <input type="hidden" name="csrf" value="{{ page.csrf }}">
+    <input type="hidden" name="mode" value="on">
+    <input type="hidden" name="next" value="/subagents">
+    <span class="row-main"><span class="row-name plain">Subagents are hidden until you turn them on</span><span class="row-desc">Turn on Subagents to create, edit, and import custom subagent definitions for Claude Code and Codex. You can also manage this in <a href="/settings#subagents">Settings</a>.</span></span>
+    <button class="button-ink" type="submit">Turn on Subagents</button>
+  </form>
+  {% else %}
+  <p class="empty"><a href="/signin?next=/subagents">Sign in</a> to turn Subagents on in <a href="/settings#subagents">Settings</a>.</p>
+  {% endif %}
+</section>
+{% endblock %}

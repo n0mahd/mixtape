@@ -35,6 +35,9 @@ pub struct Settings {
     /// Cookie sync (decision 0110). Turning it on takes a passkey tap; off, never.
     #[serde(default)]
     pub cookies: bool,
+    /// Show the Subagents section in the hub nav and Home tiles (opt-in, default off).
+    #[serde(default)]
+    pub subagents: bool,
 }
 
 /// Everything writes need. Absent when the hub has no public address configured, in
@@ -868,6 +871,7 @@ pub(crate) async fn signout_everywhere(
 
 #[derive(Template)]
 #[template(path = "settings.html")]
+#[allow(clippy::struct_excessive_bools)] // independent template toggle flags
 struct SettingsPage {
     page: Page,
     keys: Vec<KeyRow>,
@@ -877,6 +881,8 @@ struct SettingsPage {
     push_after_save: bool,
     /// Cookie sync's switch: None on a hub without a cookie store.
     cookies: Option<bool>,
+    /// Subagents' opt-in switch.
+    subagents: bool,
     /// "3 changes aren't on your machines yet", when some are waiting.
     waiting: Option<String>,
     /// Offer Send (one passkey tap over the update): sync is paused or off, or an update
@@ -1098,6 +1104,7 @@ async fn render_settings(
             token_error,
             push_after_save: settings.push_after_save,
             cookies: s.cookies.is_some().then_some(settings.cookies),
+            subagents: settings.subagents,
             waiting,
             offers_send,
             needs_tap,
@@ -1201,7 +1208,7 @@ pub(crate) async fn settings_save(
 
 /// The answer to a saved setting: JSON for the page script, which saves each switch in the
 /// background as it changes, or the settings page again.
-fn settings_saved(headers: &HeaderMap, next: &str) -> Response {
+pub(crate) fn settings_saved(headers: &HeaderMap, next: &str) -> Response {
     if wants_json(headers) {
         return axum::Json(crate::change::Done::saved(next.to_owned())).into_response();
     }

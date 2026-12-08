@@ -1,7 +1,9 @@
 Hooks
 1 in Mixtape · 0 outside
-Global hooks run for every project. A project's own live in its repo.
+Filter hooks
+Clear
 New hook
+Global hooks run for every project. A project's own live in its repo.
 IIn Mixtape1
 no-rm
 Block rm -rf

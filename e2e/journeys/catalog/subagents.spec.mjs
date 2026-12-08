@@ -23,6 +23,16 @@ test("Subagents: rail discovery, live filter, bring in, compare and take this ma
   fs.writeFileSync(path.join(agents, "reviewer.md"), THEIRS);
   fs.writeFileSync(path.join(agents, "scratch.md"), SCRATCH);
   try {
+    // Subagents is off by default: hidden from the rail and /subagents offers a one-click Turn on button.
+    await owner.goto("/skills");
+    await expect(owner.locator("nav.rail").getByRole("link", { name: "Subagents" })).toHaveCount(0);
+    await owner.goto("/subagents");
+    await expect(owner.getByRole("heading", { name: "Subagents are off" })).toBeVisible();
+    await owner.getByRole("button", { name: "Turn on Subagents" }).click();
+    await expect(owner).toHaveURL(/\/subagents$/);
+    // Once enabled, Subagents sits in the rail immediately below MCP.
+    const hrefs = await owner.locator(".rail .nav > li a").evaluateAll((as) => as.map((a) => a.getAttribute("href")));
+    expect(hrefs.indexOf("/subagents")).toBe(hrefs.indexOf("/mcp") + 1);
     await owner.goto("/skills");
     await owner.locator("nav.rail").getByRole("link", { name: "Subagents" }).click();
     await expect(owner).toHaveURL(/\/subagents$/);
@@ -83,6 +93,8 @@ test("Subagents: rail discovery, live filter, bring in, compare and take this ma
 
 test("New subagent, edit its prompt, delete it", async ({ owner, world }) => {
   await owner.goto("/subagents");
+  const turnOn = owner.getByRole("button", { name: "Turn on Subagents" });
+  if (await turnOn.count()) await turnOn.click();
   await owner.getByRole("link", { name: "New subagent" }).click();
   await expect(title(owner)).toHaveText("New subagent");
   await shot(owner, "new subagent form");

@@ -1095,6 +1095,9 @@ pub(crate) struct SettingsJson {
     pub push_after_save: bool,
     /// `[updates] auto-update-all` in `mixtape/placements.toml`.
     pub auto_update_all: bool,
+    /// Opt-in Subagents section visibility.
+    #[serde(default)]
+    pub subagents: bool,
 }
 
 fn settings_json(s: &AppState, w: &Writer) -> SettingsJson {
@@ -1104,6 +1107,7 @@ fn settings_json(s: &AppState, w: &Writer) -> SettingsJson {
     SettingsJson {
         push_after_save: now.push_after_save,
         auto_update_all: auto,
+        subagents: now.subagents,
     }
 }
 
@@ -1118,6 +1122,8 @@ struct SettingsPatch {
     push_after_save: Option<bool>,
     #[serde(default)]
     auto_update_all: Option<bool>,
+    #[serde(default)]
+    subagents: Option<bool>,
     /// Gone with decision 0108 (every save syncs; background sync has no expiry). Still
     /// accepted from older CLIs, and ignored.
     #[serde(default, rename = "send_on_save")]
@@ -1134,6 +1140,7 @@ async fn settings_patch(
     let now = w.settings();
     let next = Settings {
         push_after_save: p.push_after_save.unwrap_or(now.push_after_save),
+        subagents: p.subagents.unwrap_or(now.subagents),
         ..now.clone()
     };
     if next != now

@@ -4,8 +4,7 @@ Showing
 Scope
 Globalshop
 on
-Machine
-verify-hublaptop (not paired)
+verify-hub
 <button type="submit">Go</button>
 Filter memory
 Host

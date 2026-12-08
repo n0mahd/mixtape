@@ -486,6 +486,7 @@ impl AppState {
             scope,
             scoped,
         );
+        page.with_subagents(subagent_pages::enabled(self));
         page.with_cookies(cookies::pages::enabled(self));
         artifacts::pages::decorate_nav(&mut page, self, section);
         edit::decorate(&mut page, self, headers);
@@ -515,6 +516,7 @@ impl AppState {
             &Scope::Global,
             false,
         );
+        page.with_subagents(subagent_pages::enabled(self));
         page.with_cookies(cookies::pages::enabled(self));
         artifacts::pages::decorate_nav(&mut page, self, section);
         edit::decorate(&mut page, self, headers);
@@ -654,6 +656,7 @@ fn catalog_routes() -> Router<AppState> {
         .route("/import/subagent", post(subagent_pages::bring_in))
         .route("/import/subagent/keep", post(subagent_pages::keep))
         .route("/import/subagent/compare", get(subagent_pages::compare))
+        .route("/settings/subagents", post(subagent_pages::settings_save))
         .route("/subagents", get(subagent_pages::list))
         .route(
             "/subagents/new",
@@ -1332,19 +1335,21 @@ async fn overview(
             action: "Send",
         });
     }
-    // Subagents sits beside Skills on Home, sharing stripe 1 (red).
-    if !v.tiles.is_empty() {
-        let sub = subagent_pages::home_tile(&s);
-        let at = v
-            .tiles
-            .iter()
-            .position(|t| t.href == "/skills")
-            .map_or(0, |i| i + 1);
-        v.tiles.insert(at, sub);
-    } else if let Some(sub) = subagent_pages::home_tile_if_any(&s) {
-        v.tiles.push(sub);
+    // Subagents is opt-in; when on, its tile sits right after MCP (wearing indigo).
+    if subagent_pages::enabled(&s) {
+        if !v.tiles.is_empty() {
+            let sub = subagent_pages::home_tile(&s);
+            let at = v
+                .tiles
+                .iter()
+                .position(|t| t.href == "/mcp")
+                .map_or(v.tiles.len(), |i| i + 1);
+            v.tiles.insert(at, sub);
+        } else if let Some(sub) = subagent_pages::home_tile_if_any(&s) {
+            v.tiles.push(sub);
+        }
     }
-    // Cookie sync's tile (5th stripe: cyan) and the domains sources saw that wait for a decision.
+    // Cookie sync's tile (magenta) and the domains sources saw that wait for a decision.
     if let Some(c) = cookies::pages::home(&s).await {
         v.tiles.push(views::Tile {
             stripe: views::stripe("/cookies"),
