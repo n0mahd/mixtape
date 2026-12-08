@@ -8,11 +8,11 @@ use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::Secret;
-use crate::store::{Keystore, KeystoreError, decrypt, encrypt, read_private, write_private};
+use crate::store::{Keystore, KeystoreError, encrypt, read_private, write_private};
 
 const SUFFIX: &str = ".age";
 /// age's header and stream overhead on top of the plaintext, generously.
-const OVERHEAD: usize = 64 * 1024;
+pub(crate) const OVERHEAD: usize = 64 * 1024;
 
 /// One folder of encrypted blobs, sharing the keystore's identity.
 #[derive(Debug, Clone)]
@@ -28,6 +28,20 @@ fn valid(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Lists sorted valid vault entry names (32 lowercase hex characters) in `dir`.
+pub(crate) fn list_entry_names(dir: &Path) -> Result<Vec<String>, KeystoreError> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let file = e.file_name().into_string().ok()?;
+            let name = file.strip_suffix(SUFFIX)?;
+            valid(name).then(|| name.to_owned())
+        })
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 impl Keystore {
@@ -64,6 +78,19 @@ impl Vault {
         &self.dir
     }
 
+    /// Directory and ciphertext read cap for post-quantum upgrade re-encryption.
+    pub(crate) fn upgrade_spec(&self) -> (PathBuf, usize) {
+        (self.dir.clone(), self.max.saturating_add(OVERHEAD))
+    }
+
+    /// The names of the stored entries, sorted. Nothing is decrypted.
+    ///
+    /// # Errors
+    /// If the folder can't be read.
+    pub fn names(&self) -> Result<Vec<String>, KeystoreError> {
+        list_entry_names(&self.dir)
+    }
+
     /// Sets or replaces the entry `name` (mode 0600, written atomically).
     ///
     /// # Errors
@@ -74,8 +101,8 @@ impl Vault {
         if bytes.len() > self.max {
             return Err(KeystoreError::TooLarge(self.max));
         }
-        let recipient = self.keystore.identity()?.to_public();
-        let ciphertext = encrypt(bytes, &recipient)?;
+        let recipient = self.keystore.identity()?.primary_recipient();
+        let ciphertext = encrypt(bytes, recipient.as_ref())?;
         write_private(&path, &ciphertext)?;
         Ok(())
     }
@@ -91,8 +118,9 @@ impl Vault {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let identity = self.keystore.identity()?;
-        let mut plain = decrypt(&ciphertext, &identity)
+        let identities = self.keystore.identity()?;
+        let mut plain = identities
+            .decrypt(&ciphertext)
             .ok_or_else(|| KeystoreError::Undecryptable(name.to_owned()))?;
         // Moved out of the zeroing buffer, not copied: the Secret owns the only plaintext.
         Ok(Some(Secret::new(std::mem::take(&mut *plain))))
