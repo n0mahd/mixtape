@@ -495,7 +495,15 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         })
 }
 
-/// Starts a fresh passkey tap for one sensitive action, by the signed-in owner.
+/// Cross-session desktop hand-offs always require a fresh browser passkey tap, even when
+/// the browser session is already within its 24-hour sensitive-action window.
+fn requires_fresh_tap(action: &str) -> bool {
+    action.starts_with("app_signin:") || action.starts_with("app_confirm:")
+}
+
+/// Starts a confirmation for one sensitive action, by the signed-in owner. If this session
+/// already passed a passkey re-verification within the last 24 hours (and the action isn't a
+/// cross-session desktop approval), returns a single-use grant immediately without prompting.
 pub(crate) async fn confirm_start(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -521,6 +529,12 @@ pub(crate) async fn confirm_start(
     if !known {
         return Err(AppError::Bad("Nothing to confirm.".into()));
     }
+    if !requires_fresh_tap(&req.action) && w.auth.is_verified(&session) {
+        return Ok(Json(Granted {
+            grant: w.auth.grant(&session, &req.action),
+        })
+        .into_response());
+    }
     let Some((options, state)) = w
         .signer
         .start_sign_in()
@@ -542,6 +556,7 @@ struct Granted {
 }
 
 /// Checks the tap and answers a grant: single-use, for that action and session only.
+/// For ordinary sensitive actions, also marks this session verified for 24 hours.
 pub(crate) async fn confirm_finish(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -564,6 +579,9 @@ pub(crate) async fn confirm_finish(
     }
     if w.signer.finish_sign_in(&req.credential, &state).is_err() {
         return Ok(forbidden("That passkey didn't check out.\n"));
+    }
+    if !requires_fresh_tap(&action) {
+        w.auth.mark_verified(&session);
     }
     Ok(Json(Granted {
         grant: w.auth.grant(&session, &action),
@@ -2456,7 +2474,7 @@ mod tests {
         }
     }
 
-    /// One fresh tap for `action`; the grant, or the refusal's status.
+    /// One confirmation for `action`; uses a fresh tap or reuses the session's 24h window.
     async fn confirm(
         hub: &Hub,
         browser: &Browser,
@@ -2472,6 +2490,16 @@ mod tests {
         .await;
         if status != StatusCode::OK {
             return Err(status);
+        }
+        if let Some(grant) = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("grant")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+        {
+            return Ok(grant);
         }
         let (flow, opts) = options(&body);
         let credential = key.assert(&opts);
@@ -2767,6 +2795,7 @@ mod tests {
     /// A signed-in desktop app confirms a sensitive action through a dedicated browser
     /// confirmation page: only the desktop session that started it gets the single-use grant.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn the_desktop_app_confirms_sensitive_actions_through_an_approving_browser() {
         let hub = hub();
         let mut laptop = Authenticator::new(44, Kind::Es256, ORIGIN);
@@ -2868,6 +2897,113 @@ mod tests {
         let (status, _, settings) = page_as(&hub, &location, &desktop).await;
         assert_eq!(status, StatusCode::OK);
         assert!(settings.contains("via-handoff"), "{settings}");
+
+        // Now that the desktop session re-verified, a second sensitive action within 24h
+        // returns a grant directly from /auth/app/confirm/start with no browser hand-off.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").and_then(serde_json::Value::as_str).is_some(),
+            "{body}"
+        );
+        assert!(
+            v.get("approve").is_none(),
+            "no second browser hand-off within 24h"
+        );
+    }
+
+    /// Re-verifying once covers subsequent sensitive actions in the same session for 24 hours,
+    /// while cross-session desktop approvals always require a fresh browser passkey tap.
+    #[tokio::test]
+    async fn sensitive_action_verification_lasts_24_hours_and_desktop_approvals_still_tap() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(45, Kind::Es256, ORIGIN);
+        let owner = first_passkey(&hub, &mut laptop).await;
+
+        // First sensitive action after sign-in asks for a WebAuthn passkey tap (no direct grant).
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("grant").is_none(), "first sensitive action must tap");
+        let (flow, opts) = options(&body);
+        let cred = laptop.assert(&opts);
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/finish",
+            &serde_json::json!({ "flow": flow, "credential": cred }),
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Second sensitive action within 24 hours gets a single-use grant immediately.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/start",
+            &serde_json::json!({ "action": "enrol" }),
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").and_then(serde_json::Value::as_str).is_some(),
+            "reuses 24h verification: {body}"
+        );
+        assert!(v.get("options").is_none(), "no second passkey prompt");
+
+        // Cross-session desktop sign-in approval STILL demands a fresh browser passkey tap.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/start",
+            &serde_json::json!({ "next": "/" }),
+            &Browser::default(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let approve = serde_json::from_str::<serde_json::Value>(&body).unwrap()["approve"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let id = approve.rsplit('/').next().unwrap();
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/start",
+            &serde_json::json!({ "action": format!("app_signin:{id}") }),
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("grant").is_none(), "desktop approval always taps");
+        assert!(v.get("options").is_some(), "{body}");
+
+        // A fresh sign-in starts unverified and requires its own passkey re-verification.
+        let fresh = with_csrf(&hub, sign_in_with(&hub, &mut laptop).await.cookie).await;
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &fresh,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("grant").is_none(), "fresh session must re-verify");
+        assert!(v.get("options").is_some(), "{body}");
     }
 
     #[tokio::test]

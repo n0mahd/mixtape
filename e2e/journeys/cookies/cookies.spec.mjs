@@ -525,18 +525,27 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(rows.first().locator(".row-name")).toHaveText(SITE);
     });
 
-    await test.step("desktop app Blocklist confirmation hands off cleanly with context instead of hijacking", async () => {
+    await test.step("desktop app Blocklist confirmation hands off cleanly with context, then stays verified for 24h", async () => {
       const desktopCtx = await browser.newContext({
         baseURL: world.url,
         viewport: { width: 1366, height: 900 },
         userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
       });
       try {
-        await desktopCtx.addCookies(await owner.context().cookies());
+        // Sign in a fresh desktop session (unverified for sensitive actions until first confirm).
         const dpage = await desktopCtx.newPage();
+        await dpage.goto("/signin?next=%2Fcookies");
+        const signInPopup = dpage.waitForEvent("popup");
+        await dpage.getByRole("button", { name: "Sign in through your browser" }).click();
+        await (await signInPopup).close();
+        const signInApprove = await dpage.locator("[data-handoff]").getByRole("link", { name: "Open it again" }).getAttribute("href");
+        await owner.goto(signInApprove);
+        await owner.getByRole("button", { name: "Approve with a passkey" }).click();
+        await expect(owner.locator(".signin-lede")).toContainText("Approved");
+        await dpage.waitForURL(/\/cookies$/);
+
         let unexpectedPopup = false;
         dpage.on("popup", () => { unexpectedPopup = true; });
-        await dpage.goto("/cookies");
         await dpage.locator("#policy").getByRole("button", { name: "Blocklist", exact: true }).click();
         const handoff = dpage.locator("#policy [data-handoff]");
         await expect(handoff).toBeVisible();
@@ -562,6 +571,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         await owner.goto(approveHref);
         await expect(owner.locator(".confirm-summary")).toContainText("Blocklist mode");
         await expect(owner.locator(".app-code")).toHaveText(code);
+        await expect(owner.locator(".confirm")).toContainText("24 hours");
         const browserShotLight = path.join(SHOTS, "cookies-browser-confirm-action-light.png");
         await owner.screenshot({ path: browserShotLight, fullPage: true });
         await info.attach("cookies browser confirm action light", { path: browserShotLight, contentType: "image/png" });
@@ -579,6 +589,13 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Blocklist", { timeout: 10_000 });
 
         // Switch back to Allowlist directly inside the desktop app (no passkey needed).
+        await dpage.locator("#policy").getByRole("button", { name: "Allowlist", exact: true }).click();
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Allowlist");
+
+        // Second sensitive action in the desktop app within 24h completes directly with no browser hand-off.
+        await dpage.locator("#policy").getByRole("button", { name: "Blocklist", exact: true }).click();
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Blocklist");
+        await expect(dpage.locator("#policy [data-handoff]")).toHaveCount(0);
         await dpage.locator("#policy").getByRole("button", { name: "Allowlist", exact: true }).click();
         await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Allowlist");
       } finally {
@@ -665,7 +682,8 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await start;
       await owner.waitForURL((u) => u.pathname === "/cookies");
       await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Revoked");
-      expect((await auth.credentials())[0].signCount).toBeGreaterThan(before);
+      // Already re-verified within 24 hours from turning cookies on: no second passkey tap needed.
+      expect((await auth.credentials())[0].signCount).toBe(before);
       const vault = path.join(world.state, "cookies/vault");
       expect(fs.existsSync(vault) ? fs.readdirSync(vault).filter((f) => f.endsWith(".age")) : [], "the vault is empty").toEqual([]);
 

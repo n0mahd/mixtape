@@ -15,9 +15,11 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use mixtape_signer::{PasskeyAuthentication, PasskeyRegistration};
 
 pub const COOKIE: &str = "__Host-mixtape";
-const SESSION_TTL: Duration = Duration::from_hours(12);
+const SESSION_TTL: Duration = Duration::from_hours(24);
+/// How long one passkey re-verification covers subsequent sensitive actions in this session.
+pub const VERIFY_TTL: Duration = Duration::from_hours(24);
 const FLOW_TTL: Duration = Duration::from_mins(5);
-/// How long a fresh passkey tap stands for the one action it was made for.
+/// How long a confirmation grant stands for the one action it was made for.
 const GRANT_TTL: Duration = Duration::from_mins(2);
 
 /// A random token: two v4 UUIDs, 244 random bits.
@@ -42,6 +44,9 @@ pub struct Session {
     /// Shown once on the next page, such as "A passkey was added: …".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<String>,
+    /// Unix seconds until which sensitive actions in this session need no extra passkey tap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_until: Option<u64>,
 }
 
 /// Sessions are kept under the SHA-256 of their cookie token, so the file on disk can't
@@ -241,6 +246,7 @@ impl Auth {
                     expires: now + SESSION_TTL.as_secs(),
                     credential: credential.to_owned(),
                     notice,
+                    verified_until: None,
                 },
             );
             self.save(&sessions);
@@ -307,6 +313,41 @@ impl Auth {
         let notice = sessions.get_mut(&stored_key(&id))?.notice.take()?;
         self.save(&sessions);
         Some(notice)
+    }
+
+    /// Marks `session_key` as freshly re-verified for sensitive actions for [`VERIFY_TTL`].
+    pub fn mark_verified(&self, session_key: &str) {
+        if let Ok(mut sessions) = self.sessions.lock()
+            && let Some(s) = sessions.get_mut(session_key)
+        {
+            let now = crate::clients::now();
+            if s.expires > now {
+                s.verified_until = Some(now + VERIFY_TTL.as_secs());
+                self.save(&sessions);
+            }
+        }
+    }
+
+    /// Whether `session_key` is live and still within its 24-hour sensitive-action verification window.
+    #[must_use]
+    pub fn is_verified(&self, session_key: &str) -> bool {
+        let Ok(sessions) = self.sessions.lock() else {
+            return false;
+        };
+        let now = crate::clients::now();
+        sessions
+            .get(session_key)
+            .is_some_and(|s| s.expires > now && s.verified_until.is_some_and(|u| u > now))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_verification(&self, session_key: &str) {
+        if let Ok(mut sessions) = self.sessions.lock()
+            && let Some(s) = sessions.get_mut(session_key)
+        {
+            s.verified_until = Some(crate::clients::now().saturating_sub(1));
+            self.save(&sessions);
+        }
     }
 
     /// Records a fresh passkey tap for `action` by `session`, and returns its id.
@@ -643,5 +684,30 @@ mod tests {
         assert!(!auth.use_grant(&first, "s", "a"), "the oldest was dropped");
         assert!(auth.use_grant(&rest[MAX_PENDING - 1], "s", "a"));
         assert!(auth.use_grant(&rest[1], "s", "a"));
+    }
+
+    #[test]
+    fn sensitive_action_verification_persists_and_expires() {
+        let tmp = std::env::temp_dir().join(format!("mixtape-verify-test-{}", token()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let auth = Auth::open(&tmp);
+        let id = auth.sign_in("cred-1", None);
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, format!("{COOKIE}={id}").parse().unwrap());
+        let key = auth.session_key(&h).unwrap();
+        assert!(!auth.is_verified(&key), "fresh sign-in starts unverified");
+
+        auth.mark_verified(&key);
+        assert!(auth.is_verified(&key));
+
+        // Persists across hub restarts.
+        let reopened = Auth::open(&tmp);
+        assert!(reopened.is_verified(&key));
+
+        // Expiry clears the 24h window.
+        reopened.expire_verification(&key);
+        assert!(!reopened.is_verified(&key));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

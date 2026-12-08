@@ -76,10 +76,11 @@
     };
   }
 
-  // A fresh tap from an enrolled passkey for one sensitive action; resolves to a grant
-  // the action's request carries. The hub accepts it once, for that action only.
+  // A passkey confirmation for one sensitive action; if this session already re-verified
+  // within the last 24 hours, /auth/confirm/start returns the single-use grant directly.
   async function confirmAction(action) {
     var start = await post("/auth/confirm/start", { action: action });
+    if (start.grant) return start.grant;
     var credential = await assertion(start.options.publicKey);
     var done = await post("/auth/confirm/finish", { flow: start.flow, credential: credential });
     return done.grant;
@@ -162,6 +163,7 @@
   // with the single-use grant once approved there.
   async function confirmHandOff(form, button, action) {
     var start = await post("/auth/app/confirm/start", { action: action });
+    if (start.grant) return start.grant;
     var old = form.querySelector("[data-handoff]");
     if (old) old.remove();
     var err = form.querySelector("[data-error]");

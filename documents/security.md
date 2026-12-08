@@ -49,7 +49,7 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
 ## Signing in and what your passkey signs
 
 - **Passkeys only.** Signing in, adding or removing a passkey and making a CLI token
-  each need a passkey tap with the user present and verified (WebAuthn UP and UV). Sessions last 12 hours; their ids are stored hashed.
+  each need a passkey tap with the user present and verified (WebAuthn UP and UV). Sessions last 24 hours; their ids are stored hashed. Once a session re-verifies for a sensitive action, that verification stays valid for subsequent sensitive actions in the same session for 24 hours (cross-session desktop approvals always take a fresh browser tap).
 - **What machines trust is signed.** A machine applies an update only if your passkey
   signed it, or background sync's key signed it under a delegation your passkey signed
   (decision 0108). That key can carry content and config, but never a new list of your

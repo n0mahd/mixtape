@@ -6,7 +6,7 @@
   {% else %}{% match pending %}{% when Some with (p) %}
   <p class="signin-lede">The Mixtape desktop app asks to confirm this action:</p>
   <p class="confirm-summary"><strong>{{ p.summary }}</strong></p>
-  <p>Approve only if the app on your computer shows this code and you just asked for this:</p>
+  <p>Approve only if the app on your computer shows this code and you just asked for this. Approving also verifies sensitive actions in the desktop app for 24 hours.</p>
   <p class="app-code mono" aria-label="Code {{ p.code }}">{{ p.code }}</p>
   <form class="confirm-actions" method="post" action="/auth/app/confirm/{{ id }}" data-confirm="app_confirm:{{ id }}">
     <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value="">

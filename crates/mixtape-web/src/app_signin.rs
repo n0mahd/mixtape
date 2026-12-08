@@ -525,6 +525,10 @@ pub(crate) async fn confirm_start(
     if !w.signer.has_keys() {
         return Ok(refused(StatusCode::FORBIDDEN, "No passkey yet."));
     }
+    if w.auth.is_verified(&session) {
+        let grant = w.auth.grant(&session, &body.action);
+        return Ok(Json(serde_json::json!({ "grant": grant })).into_response());
+    }
     let summary = describe_action(w, &body.action);
     let (poll, id, code) = w
         .auth
@@ -560,6 +564,7 @@ pub(crate) async fn confirm_poll(
             "That confirmation expired. Try again.",
         )),
         ConfirmPolled::Approved { action } => {
+            w.auth.mark_verified(&session);
             let grant = w.auth.grant(&session, &action);
             Ok(Json(serde_json::json!({ "grant": grant })).into_response())
         }
