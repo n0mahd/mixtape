@@ -30,16 +30,24 @@ fn valid(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Lists sorted valid vault entry names (32 lowercase hex characters) in `dir`.
+/// Lists sorted valid vault entry names (32 lowercase hex characters, regular files only,
+/// never following symlinks) in `dir`. Propagates directory entry errors so callers fail
+/// closed.
 pub(crate) fn list_entry_names(dir: &Path) -> Result<Vec<String>, KeystoreError> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let file = e.file_name().into_string().ok()?;
-            let name = file.strip_suffix(SUFFIX)?;
-            valid(name).then(|| name.to_owned())
-        })
-        .collect();
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else {
+            continue;
+        };
+        let Some(name) = file.strip_suffix(SUFFIX) else {
+            continue;
+        };
+        if valid(name) && entry.file_type()?.is_file() {
+            names.push(name.to_owned());
+        }
+    }
     names.sort();
     Ok(names)
 }
@@ -88,6 +96,7 @@ impl Vault {
     /// # Errors
     /// If the folder can't be read.
     pub fn names(&self) -> Result<Vec<String>, KeystoreError> {
+        let _lock = self.keystore.lock_shared()?;
         list_entry_names(&self.dir)
     }
 
@@ -101,6 +110,7 @@ impl Vault {
         if bytes.len() > self.max {
             return Err(KeystoreError::TooLarge(self.max));
         }
+        let _lock = self.keystore.lock_shared()?;
         let recipient = self.keystore.identity()?.primary_recipient();
         let ciphertext = encrypt(bytes, recipient.as_ref())?;
         write_private(&path, &ciphertext)?;
@@ -113,6 +123,7 @@ impl Vault {
     /// A bad name, an unreadable file, or one this hub's identity can't open.
     pub fn get(&self, name: &str) -> Result<Option<Secret<Vec<u8>>>, KeystoreError> {
         let path = self.path(name)?;
+        let _lock = self.keystore.lock_shared()?;
         let ciphertext = match read_private(&path, self.max.saturating_add(OVERHEAD)) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -131,7 +142,9 @@ impl Vault {
     /// # Errors
     /// A bad name or the file can't be removed.
     pub fn remove(&self, name: &str) -> Result<bool, KeystoreError> {
-        match std::fs::remove_file(self.path(name)?) {
+        let path = self.path(name)?;
+        let _lock = self.keystore.lock_shared()?;
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
@@ -144,6 +157,7 @@ impl Vault {
     /// # Errors
     /// If the folder can't be read or a file can't be removed.
     pub fn clear(&self) -> Result<usize, KeystoreError> {
+        let _lock = self.keystore.lock_shared()?;
         let mut n = 0;
         for e in std::fs::read_dir(&self.dir)? {
             let e = e?;

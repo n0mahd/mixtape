@@ -17,6 +17,7 @@ pub const MAX_VALUE: usize = 16 * 1024;
 pub const MAX_NAME: usize = 64;
 
 const IDENTITY: &str = "identity.txt";
+const LOCK: &str = ".lock";
 /// The most of the identity file read: a PQ public key comment plus secret key lines is
 /// a few kilobytes.
 const IDENTITY_CAP: usize = 4 * MAX_VALUE;
@@ -25,6 +26,12 @@ const SUFFIX: &str = ".age";
 const BUNDLE_MAGIC: &[u8] = b"mixtape-keystore-bundle 1\n";
 /// Ciphertext read cap when auto-upgrading `<state>/cookies/vault` without a `Vault` handle.
 const DEFAULT_VAULT_UPGRADE_CAP: usize = (16 * 1024 * 1024) + VAULT_OVERHEAD;
+
+/// Holds an advisory shared or exclusive lock on `<state>/keystore/.lock`.
+/// Dropping the guard closes the file handle and releases the lock.
+pub(crate) struct LockGuard {
+    _file: std::fs::File,
+}
 
 /// One hub identity key: hybrid post-quantum (`ML-KEM-768 + X25519`) or legacy X25519.
 pub(crate) enum HubIdentity {
@@ -348,6 +355,17 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Returns `Ok(true)` only when `path` is an actual directory (never a symlink),
+/// `Ok(false)` when it is missing or a symlink/non-directory, and propagates other I/O
+/// errors (such as permission errors) so callers fail closed.
+fn real_dir_if_present(path: &Path) -> Result<bool, KeystoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Ok(m.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Keystore {
     /// The keystore under `state_dir/keystore`, made (mode 0700) if it's missing. The
     /// folder, and the identity when there is one, are closed to others here, once, rather
@@ -362,11 +380,51 @@ impl Keystore {
             .mode(0o700)
             .create(&dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        let identity = dir.join(IDENTITY);
-        if std::fs::symlink_metadata(&identity).is_ok_and(|m| m.is_file()) {
-            std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))?;
+        for private_file in [IDENTITY, LOCK] {
+            let p = dir.join(private_file);
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+            }
         }
         Ok(Self { dir })
+    }
+
+    fn open_lock_file(&self) -> Result<std::fs::File, KeystoreError> {
+        let path = self.dir.join(LOCK);
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.is_file()
+        {
+            return Err(KeystoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "keystore lock path is not a regular file",
+            )));
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(f)
+    }
+
+    /// Acquires a shared lock on `<state>/keystore/.lock` so normal reads and writes can
+    /// proceed concurrently with each other while serializing against an exclusive
+    /// post-quantum upgrade.
+    pub(crate) fn lock_shared(&self) -> Result<LockGuard, KeystoreError> {
+        let f = self.open_lock_file()?;
+        f.lock_shared()?;
+        Ok(LockGuard { _file: f })
+    }
+
+    /// Acquires an exclusive lock on `<state>/keystore/.lock` for the full duration of a
+    /// post-quantum upgrade (Phases 1–3).
+    fn lock_exclusive(&self) -> Result<LockGuard, KeystoreError> {
+        let f = self.open_lock_file()?;
+        f.lock()?;
+        Ok(LockGuard { _file: f })
     }
 
     /// The folder the keystore lives in.
@@ -432,6 +490,7 @@ impl Keystore {
     /// # Errors
     /// If `identity.txt` can't be read or isn't valid.
     pub fn is_post_quantum(&self) -> Result<bool, KeystoreError> {
+        let _lock = self.lock_shared()?;
         let path = self.dir.join(IDENTITY);
         match read_private(&path, IDENTITY_CAP) {
             Ok(bytes) => Ok(parse_identities(&bytes)
@@ -450,12 +509,15 @@ impl Keystore {
     /// file yet), and `Ok(true)` if an upgrade (or resume of an interrupted upgrade)
     /// completed.
     ///
-    /// Crash safety: Phase 1 atomically writes the new PQ identity together with the legacy
+    /// Crash & concurrency safety: holds an exclusive lock on `<state>/keystore/.lock`
+    /// across all three phases so concurrent reads/writes and concurrent upgrades serialize
+    /// cleanly. Phase 1 atomically writes the new PQ identity together with the legacy
     /// X25519 fallback to `identity.txt` (`write_private`, mode 0600, synced). Phase 2
-    /// atomically re-encrypts every key and vault entry to the PQ recipient. Phase 3 drops
-    /// the legacy fallback from `identity.txt` only after every file succeeds. A crash at
-    /// any point leaves every secret readable, and calling this method again resumes with
-    /// the same PQ identity.
+    /// atomically re-encrypts every regular `.age` key and vault entry to the PQ recipient
+    /// (failing closed on directory errors and never following symlinks). Phase 3 drops the
+    /// legacy fallback from `identity.txt` only after every file succeeds. A crash at any
+    /// point leaves every secret readable, and calling this method again resumes with the
+    /// same PQ identity.
     ///
     /// # Errors
     /// If `identity.txt` is invalid, a key or vault entry can't be decrypted, or a file
@@ -475,6 +537,7 @@ impl Keystore {
         &self,
         vaults: &[&Vault],
     ) -> Result<bool, KeystoreError> {
+        let _lock = self.lock_exclusive()?;
         let identity_path = self.dir.join(IDENTITY);
         let current = match read_private(&identity_path, IDENTITY_CAP) {
             Ok(bytes) => parse_identities(&bytes).ok_or(KeystoreError::BadIdentity)?,
@@ -508,8 +571,9 @@ impl Keystore {
         };
         let pq_recipient = pq.to_public();
 
-        // Phase 2a: atomically re-encrypt every keystore key to the PQ recipient.
-        for name in self.names()? {
+        // Phase 2a: atomically re-encrypt every regular keystore `.age` file to the PQ
+        // recipient, failing closed on any directory enumeration error.
+        for name in self.names_unlocked()? {
             let file_path = self.path(&name)?;
             let ciphertext = match std::fs::read(&file_path) {
                 Ok(b) => b,
@@ -523,21 +587,25 @@ impl Keystore {
             write_private(&file_path, &new_ct)?;
         }
 
-        // Phase 2b: atomically re-encrypt every entry in caller-supplied vaults plus the
-        // standard hub cookie vault `<state>/cookies/vault` (when present).
+        // Phase 2b: atomically re-encrypt every regular entry in caller-supplied vaults
+        // plus the standard hub cookie vault `<state>/cookies/vault` (when present as real
+        // non-symlink directories).
         let mut vault_specs: Vec<(PathBuf, usize)> = Vec::new();
         for vault in vaults {
             let (dir, cap) = vault.upgrade_spec();
-            if !vault_specs.iter().any(|(d, _)| same_dir(d, &dir)) {
+            if real_dir_if_present(&dir)? && !vault_specs.iter().any(|(d, _)| same_dir(d, &dir)) {
                 vault_specs.push((dir, cap));
             }
         }
         if let Some(state_dir) = self.dir.parent() {
-            let cookies_vault = state_dir.join("cookies").join("vault");
-            if cookies_vault.is_dir()
-                && !vault_specs.iter().any(|(d, _)| same_dir(d, &cookies_vault))
-            {
-                vault_specs.push((cookies_vault, DEFAULT_VAULT_UPGRADE_CAP));
+            let cookies_dir = state_dir.join("cookies");
+            if real_dir_if_present(&cookies_dir)? {
+                let cookies_vault = cookies_dir.join("vault");
+                if real_dir_if_present(&cookies_vault)?
+                    && !vault_specs.iter().any(|(d, _)| same_dir(d, &cookies_vault))
+                {
+                    vault_specs.push((cookies_vault, DEFAULT_VAULT_UPGRADE_CAP));
+                }
             }
         }
 
@@ -569,11 +637,7 @@ impl Keystore {
         Ok(true)
     }
 
-    /// Sets or replaces the key `name`.
-    ///
-    /// # Errors
-    /// A bad name or value, or the file can't be written.
-    pub fn set(&self, name: &str, value: &Secret<String>) -> Result<(), KeystoreError> {
+    fn set_unlocked(&self, name: &str, value: &Secret<String>) -> Result<(), KeystoreError> {
         let path = self.path(name)?;
         if mixtape_core::catalog::secret::looks_secret(name) {
             return Err(KeystoreError::NameLooksLikeKey);
@@ -587,11 +651,16 @@ impl Keystore {
         Ok(())
     }
 
-    /// The key `name`, or None if there is none.
+    /// Sets or replaces the key `name`.
     ///
     /// # Errors
-    /// A bad name, an unreadable file, or one this hub's identity can't open.
-    pub fn get(&self, name: &str) -> Result<Option<Secret<String>>, KeystoreError> {
+    /// A bad name or value, or the file can't be written.
+    pub fn set(&self, name: &str, value: &Secret<String>) -> Result<(), KeystoreError> {
+        let _lock = self.lock_shared()?;
+        self.set_unlocked(name, value)
+    }
+
+    fn get_unlocked(&self, name: &str) -> Result<Option<Secret<String>>, KeystoreError> {
         let path = self.path(name)?;
         let ciphertext = match std::fs::read(&path) {
             Ok(b) => b,
@@ -607,10 +676,40 @@ impl Keystore {
             .ok_or_else(|| KeystoreError::Undecryptable(name.to_owned()))
     }
 
+    /// The key `name`, or None if there is none.
+    ///
+    /// # Errors
+    /// A bad name, an unreadable file, or one this hub's identity can't open.
+    pub fn get(&self, name: &str) -> Result<Option<Secret<String>>, KeystoreError> {
+        let _lock = self.lock_shared()?;
+        self.get_unlocked(name)
+    }
+
     /// Whether a key named `name` is stored, without decrypting it.
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
         self.path(name).is_ok_and(|p| p.is_file())
+    }
+
+    /// Lists sorted valid keystore key names (regular files only, never following
+    /// symlinks). Propagates directory entry errors so callers fail closed.
+    fn names_unlocked(&self) -> Result<Vec<String>, KeystoreError> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some(file) = file.to_str() else {
+                continue;
+            };
+            let Some(name) = file.strip_suffix(SUFFIX) else {
+                continue;
+            };
+            if valid_name(name) && entry.file_type()?.is_file() {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
     }
 
     /// The names of the stored keys, sorted. Nothing is decrypted.
@@ -618,16 +717,8 @@ impl Keystore {
     /// # Errors
     /// If the folder can't be read.
     pub fn names(&self) -> Result<Vec<String>, KeystoreError> {
-        let mut names: Vec<String> = std::fs::read_dir(&self.dir)?
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let file = e.file_name().into_string().ok()?;
-                let name = file.strip_suffix(SUFFIX)?;
-                valid_name(name).then(|| name.to_owned())
-            })
-            .collect();
-        names.sort();
-        Ok(names)
+        let _lock = self.lock_shared()?;
+        self.names_unlocked()
     }
 
     /// Removes the key `name`. Returns whether there was one.
@@ -635,7 +726,9 @@ impl Keystore {
     /// # Errors
     /// A bad name or the file can't be removed.
     pub fn remove(&self, name: &str) -> Result<bool, KeystoreError> {
-        match std::fs::remove_file(self.path(name)?) {
+        let path = self.path(name)?;
+        let _lock = self.lock_shared()?;
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
@@ -659,10 +752,11 @@ impl Keystore {
             }
             BackupTo::Recipient(r) => parse_recipient(r)?,
         };
-        let names = self.names()?;
+        let _lock = self.lock_shared()?;
+        let names = self.names_unlocked()?;
         let mut keys = Vec::with_capacity(names.len());
         for name in &names {
-            if let Some(value) = self.get(name)? {
+            if let Some(value) = self.get_unlocked(name)? {
                 keys.push((name.as_str(), value));
             }
         }
@@ -697,16 +791,17 @@ impl Keystore {
                 decrypt(bundle, &identity)
             }
             RestoreWith::Identity(text) => {
-                let identities = parse_identities(text.expose().as_bytes())
+                let identities = parse_restore_identities(text.expose().as_bytes())
                     .ok_or(KeystoreError::WrongBackupKey)?;
                 identities.decrypt(bundle)
             }
         }
         .ok_or(KeystoreError::WrongBackupKey)?;
         let entries = parse_bundle(&plain).ok_or(KeystoreError::NotABundle)?;
+        let _lock = self.lock_shared()?;
         let mut restored = Vec::with_capacity(entries.len());
         for (name, value) in entries {
-            self.set(&name, &value)?;
+            self.set_unlocked(&name, &value)?;
             restored.push(name);
         }
         Ok(restored)
@@ -729,8 +824,8 @@ fn parse_recipient(s: &str) -> Result<Box<dyn age::Recipient>, KeystoreError> {
     Err(KeystoreError::BadRecipient)
 }
 
-/// Parses all `AGE-SECRET-KEY-PQ-1…` and `AGE-SECRET-KEY-1…` lines in an identity file.
-/// Blank lines and `#` comments are ignored; any non-identity line fails parsing.
+/// Strictly parses `identity.txt`: blank lines and `#` comments are ignored, and every
+/// other line must be a valid `AGE-SECRET-KEY-PQ-1…` or `AGE-SECRET-KEY-1…` identity.
 fn parse_identities(bytes: &[u8]) -> Option<HubIdentities> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut identities = Vec::new();
@@ -740,6 +835,20 @@ fn parse_identities(bytes: &[u8]) -> Option<HubIdentities> {
         }
         identities.push(HubIdentity::parse_line(line)?);
     }
+    (!identities.is_empty()).then_some(HubIdentities { identities })
+}
+
+/// Leniently parses an owner's backup identity file for [`RestoreWith::Identity`]:
+/// extracts all valid `AGE-SECRET-KEY-PQ-1…` and `AGE-SECRET-KEY-1…` lines while ignoring
+/// comments, blank lines, and unrelated entries such as `AGE-PLUGIN-…` lines.
+fn parse_restore_identities(bytes: &[u8]) -> Option<HubIdentities> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let identities: Vec<HubIdentity> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(HubIdentity::parse_line)
+        .collect();
     (!identities.is_empty()).then_some(HubIdentities { identities })
 }
 

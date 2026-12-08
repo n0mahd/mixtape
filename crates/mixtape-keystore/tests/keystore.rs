@@ -505,3 +505,200 @@ fn backup_and_restore_support_both_pq_and_classical_x25519_recipients() {
     assert!(matches!(err, KeystoreError::BadRecipient));
     assert!(err.to_string().contains("age1pq1"));
 }
+
+#[test]
+fn restore_identity_ignores_plugin_lines_while_hub_identity_stays_strict() {
+    let src = tempfile::tempdir().unwrap();
+    let from = Keystore::open(src.path()).unwrap();
+    from.set("search", &secret(KEY)).unwrap();
+
+    let owner = tempfile::tempdir().unwrap();
+    let offline = Keystore::open(owner.path()).unwrap();
+    offline.set("init", &secret(KEY)).unwrap();
+    let pq_id = std::fs::read_to_string(offline.dir().join("identity.txt")).unwrap();
+    let pq_recipient = pq_id
+        .lines()
+        .find_map(|l| l.strip_prefix("# public key: "))
+        .unwrap()
+        .to_owned();
+
+    let (bundle, _) = from.export(&BackupTo::Recipient(pq_recipient)).unwrap();
+
+    // Owner's personal keys.txt containing a hardware plugin line alongside the PQ key.
+    let personal_keys = format!(
+        "# hardware key\nAGE-PLUGIN-YUBIKEY-1FAKEPLUGINENTRY0000000000000000000000\n{pq_id}"
+    );
+    let dst = tempfile::tempdir().unwrap();
+    let to = Keystore::open(dst.path()).unwrap();
+    to.restore(&bundle, &RestoreWith::Identity(secret(&personal_keys)))
+        .unwrap();
+    assert_eq!(to.get("search").unwrap().unwrap().expose(), KEY);
+
+    // By contrast, the hub's own identity.txt stays strict and fails closed on unknown lines.
+    let corrupt = tempfile::tempdir().unwrap();
+    let corrupt_ks = Keystore::open(corrupt.path()).unwrap();
+    std::fs::write(corrupt_ks.dir().join("identity.txt"), &personal_keys).unwrap();
+    assert!(matches!(
+        corrupt_ks.is_post_quantum(),
+        Err(KeystoreError::BadIdentity)
+    ));
+}
+
+#[test]
+fn upgrade_never_follows_symlinks_in_keystore_or_cookies_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let victim_key = outside.path().join("victim.age");
+    std::fs::write(&victim_key, b"untouched-outside-file").unwrap();
+    let victim_vault_dir = outside.path().join("outside-vault");
+    std::fs::create_dir_all(&victim_vault_dir).unwrap();
+    let victim_vault_entry = victim_vault_dir.join("0123456789abcdef0123456789abcdef.age");
+    std::fs::write(&victim_vault_entry, b"untouched-outside-vault").unwrap();
+
+    let ks = Keystore::open(tmp.path()).unwrap();
+    write_legacy_identity(&ks);
+    ks.set("real", &secret(KEY)).unwrap();
+
+    // Symlink a `.age` entry inside keystore and symlink `<state>/cookies` outside.
+    std::os::unix::fs::symlink(&victim_key, ks.dir().join("linked.age")).unwrap();
+    std::os::unix::fs::symlink(&victim_vault_dir, tmp.path().join("cookies")).unwrap();
+
+    // `names()` skips symlinks, and `upgrade_to_post_quantum()` never follows them.
+    assert_eq!(ks.names().unwrap(), ["real"]);
+    assert!(ks.upgrade_to_post_quantum().unwrap());
+    assert!(ks.is_post_quantum().unwrap());
+    assert_eq!(ks.get("real").unwrap().unwrap().expose(), KEY);
+    assert_eq!(
+        std::fs::read(&victim_key).unwrap(),
+        b"untouched-outside-file"
+    );
+    assert_eq!(
+        std::fs::read(&victim_vault_entry).unwrap(),
+        b"untouched-outside-vault"
+    );
+
+    // Also test a real `<state>/cookies` directory whose `vault` child is a symlink.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let ks2 = Keystore::open(tmp2.path()).unwrap();
+    write_legacy_identity(&ks2);
+    ks2.set("real", &secret(KEY)).unwrap();
+    std::fs::create_dir_all(tmp2.path().join("cookies")).unwrap();
+    std::os::unix::fs::symlink(&victim_vault_dir, tmp2.path().join("cookies/vault")).unwrap();
+    assert!(ks2.upgrade_to_post_quantum().unwrap());
+    assert_eq!(
+        std::fs::read(&victim_vault_entry).unwrap(),
+        b"untouched-outside-vault"
+    );
+}
+
+#[test]
+fn concurrent_reads_writes_and_vault_puts_serialize_safely_across_pq_upgrade() {
+    use std::sync::{Arc, Barrier};
+
+    const ENTRY_A: &str = "0123456789abcdef0123456789abcdef";
+    const ENTRY_B: &str = "fedcba9876543210fedcba9876543210";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ks = Keystore::open(tmp.path()).unwrap();
+    write_legacy_identity(&ks);
+    ks.set("alpha", &secret("val-init")).unwrap();
+    ks.set("beta", &secret("val-init")).unwrap();
+    let vault = ks
+        .vault(&tmp.path().join("cookies/vault"), 1 << 20)
+        .unwrap();
+    vault
+        .put(ENTRY_A, &Secret::new(b"vault-init".to_vec()))
+        .unwrap();
+
+    let barrier = Arc::new(Barrier::new(5));
+
+    // Thread 1: repeatedly updates keystore secrets.
+    let ks1 = ks.clone();
+    let b1 = Arc::clone(&barrier);
+    let key_writer = std::thread::spawn(move || {
+        b1.wait();
+        for i in 0..40u32 {
+            let val = format!("val-{i:02}");
+            ks1.set("alpha", &secret(&val)).unwrap();
+            ks1.set("gamma", &secret(&val)).unwrap();
+        }
+    });
+
+    // Thread 2: repeatedly reads and exports keystore secrets.
+    let ks2 = ks.clone();
+    let b2 = Arc::clone(&barrier);
+    let key_reader = std::thread::spawn(move || {
+        b2.wait();
+        for _ in 0..40 {
+            let v = ks2.get("alpha").unwrap().expect("alpha must exist");
+            assert!(v.expose().starts_with("val-"));
+            let b = ks2.get("beta").unwrap().expect("beta must exist");
+            assert_eq!(b.expose(), "val-init");
+        }
+    });
+
+    // Thread 3: repeatedly writes and reads cookie vault entries.
+    let v3 = vault.clone();
+    let b3 = Arc::clone(&barrier);
+    let vault_worker = std::thread::spawn(move || {
+        b3.wait();
+        for i in 0..40u32 {
+            let payload = format!("vault-{i:02}").into_bytes();
+            v3.put(ENTRY_B, &Secret::new(payload.clone())).unwrap();
+            let got_a = v3.get(ENTRY_A).unwrap().expect("ENTRY_A must exist");
+            assert_eq!(got_a.expose().as_slice(), b"vault-init");
+            let got_b = v3.get(ENTRY_B).unwrap().expect("ENTRY_B must exist");
+            assert_eq!(got_b.expose().as_slice(), payload.as_slice());
+        }
+    });
+
+    // Threads 4 & 5: two concurrent callers attempt upgrade simultaneously.
+    let ks4 = ks.clone();
+    let v4 = vault.clone();
+    let b4 = Arc::clone(&barrier);
+    let upgrader1 = std::thread::spawn(move || {
+        b4.wait();
+        ks4.upgrade_to_post_quantum_with_vaults(&[&v4]).unwrap()
+    });
+
+    let ks5 = ks.clone();
+    let v5 = vault.clone();
+    let b5 = Arc::clone(&barrier);
+    let upgrader2 = std::thread::spawn(move || {
+        b5.wait();
+        ks5.upgrade_to_post_quantum_with_vaults(&[&v5]).unwrap()
+    });
+
+    key_writer.join().unwrap();
+    key_reader.join().unwrap();
+    vault_worker.join().unwrap();
+    let u1 = upgrader1.join().unwrap();
+    let u2 = upgrader2.join().unwrap();
+    // Exactly one upgrader performed the migration; the other observed pure PQ.
+    assert_ne!(u1, u2);
+
+    // Final state: pure PQ, zero lost writes, zero stranded legacy ciphertexts, private lock.
+    assert!(ks.is_post_quantum().unwrap());
+    assert_eq!(mode(&ks.dir().join(".lock")), 0o600);
+    assert_eq!(ks.get("alpha").unwrap().unwrap().expose(), "val-39");
+    assert_eq!(ks.get("beta").unwrap().unwrap().expose(), "val-init");
+    assert_eq!(ks.get("gamma").unwrap().unwrap().expose(), "val-39");
+    assert_eq!(
+        vault.get(ENTRY_A).unwrap().unwrap().expose().as_slice(),
+        b"vault-init"
+    );
+    assert_eq!(
+        vault.get(ENTRY_B).unwrap().unwrap().expose().as_slice(),
+        b"vault-39"
+    );
+    for name in ["alpha", "beta", "gamma"] {
+        let ct = std::fs::read(ks.dir().join(format!("{name}.age"))).unwrap();
+        assert!(contains(&ct, "-> mlkem768x25519 "));
+        assert!(!contains(&ct, "-> X25519 "));
+    }
+    for entry in [ENTRY_A, ENTRY_B] {
+        let ct = std::fs::read(vault.dir().join(format!("{entry}.age"))).unwrap();
+        assert!(contains(&ct, "-> mlkem768x25519 "));
+        assert!(!contains(&ct, "-> X25519 "));
+    }
+}
