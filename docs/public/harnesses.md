@@ -2,7 +2,7 @@
 
 > Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.
 
-Source: https://docs.mixtapeai.dev/harnesses/
+Source: https://docs.mxtp.dev/harnesses/
 
 Mixtape never patches an agent binary. It only writes each agent's own documented config files, and only the specific entries Mixtape manages — leaving your own files and hand edits intact.
 

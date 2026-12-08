@@ -1,6 +1,6 @@
 # Mixtape user guide
 
-> The published, searchable documentation site (including agent-ready `/llms.txt`, `/llms-full.txt`, and `.md` endpoints) lives at [docs.mixtapeai.dev](https://docs.mixtapeai.dev/) (source in `docs/content/`).
+> The published, searchable documentation site (including agent-ready `/llms.txt`, `/llms-full.txt`, and `.md` endpoints) lives at [docs.mxtp.dev](https://docs.mxtp.dev/) (source in `docs/content/`).
 
 Mixtape keeps your whole agent setup in one place: skills, instruction files, memory, hooks
 and MCP servers. You edit it once, on your hub (or from the CLI or built-in MCP server),
@@ -35,9 +35,9 @@ Mixtape is early software by one developer: expect breaking changes.
 
 Optional features are documented on the docs site:
 
-- [Cookies](https://docs.mixtapeai.dev/cookies/): carry browser sign-ins to your agent
+- [Cookies](https://docs.mxtp.dev/cookies/): carry browser sign-ins to your agent
   machines' Chromium, site by site.
-- [Artifacts](https://docs.mixtapeai.dev/artifacts/): publish pages and small sites from
+- [Artifacts](https://docs.mxtp.dev/artifacts/): publish pages and small sites from
   your agents to the hub, keep every version, and share them.
 
 ## What works today

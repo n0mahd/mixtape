@@ -2,7 +2,7 @@
 
 > How Mixtape protects your agents, passkeys, git repos, MCP secrets, and client machines — and what its boundaries are.
 
-Source: https://docs.mixtapeai.dev/security/
+Source: https://docs.mxtp.dev/security/
 
 Mixtape distributes instructions, skills, hooks, and MCP servers that shape what your agents execute. Its security model is designed around verifiable updates, strict separation of secrets, and fail-closed access control.
 

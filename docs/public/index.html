@@ -8,19 +8,19 @@
 <meta name="theme-color" content="#0D0C10">
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="canonical" href="https://docs.mixtapeai.dev/">
-<link rel="alternate" type="text/markdown" title="Mixtape Documentation (Markdown)" href="https://docs.mixtapeai.dev/index.md">
+<link rel="canonical" href="https://docs.mxtp.dev/">
+<link rel="alternate" type="text/markdown" title="Mixtape Documentation (Markdown)" href="https://docs.mxtp.dev/index.md">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mixtape Docs">
-<meta property="og:url" content="https://docs.mixtapeai.dev/">
+<meta property="og:url" content="https://docs.mxtp.dev/">
 <meta property="og:title" content="Mixtape Docs — Setup, Usage, CLI &amp; Agent Reference">
 <meta property="og:description" content="One self-hosted git hub for your AI agents&#39; skills, instructions, memory, hooks, and MCP servers — written into each agent&#39;s own files on every machine.">
-<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta property="og:image" content="https://docs.mxtp.dev/logo-512.png">
 <meta name="twitter:card" content="summary">
 <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/docs.5c9ba889.css">
+<link rel="stylesheet" href="/docs.aa3f8a4c.css">
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -41,7 +41,7 @@
     </button>
     <div class="topbar-right">
       <a class="key hide-md" href="/llms.txt">llms.txt</a>
-      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://mxtp.dev/">mxtp.dev</a>
       <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
       <div class="theme-switch" role="group" aria-label="Theme">
         <button type="button" data-theme-set="system" aria-pressed="true">System</button>
@@ -77,7 +77,7 @@
       <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
     </div>
     <div class="sidebar-ext-links">
-      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://mxtp.dev/">mxtp.dev</a>
       <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
     </div>
   </div>
@@ -165,7 +165,7 @@
 <h2 id="how-the-pieces-fit-together">How the pieces fit together<a class="heading-anchor" href="#how-the-pieces-fit-together" aria-label="Link to How the pieces fit together">#</a></h2>
 <div class="table-wrap"><table><thead><tr><th>Component</th><th>Where it runs</th><th>What it does</th></tr></thead><tbody><tr><td><strong>mixtape-hub</strong></td><td>One Linux machine with systemd</td><td>Serves the private web UI over Tailscale HTTPS, commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore.</td></tr><tr><td><strong>mixtaped</strong></td><td>Every Linux or macOS machine (one per login)</td><td>Pulls and verifies updates, checks out read-only local copies, writes only the entries Mixtape manages in each agent's own config files, and reports machine status.</td></tr><tr><td><strong>Local Mixtape</strong> (<code>mixtaped ui</code>)</td><td>On any paired machine (<code>127.0.0.1</code>)</td><td>Shows what Mixtape manages locally, previews pending updates, toggles machine-only overrides, and sends local items back to the hub as proposals.</td></tr><tr><td><strong>Mixtape desktop</strong></td><td>Optional tray app (<code>desktop/</code>)</td><td>Tray indicator, first-run pairing window, and local browser sign-in opt-in toggles built with Tauri v2 that delegate all work to <code>mixtaped</code> and open the hub in your system browser.</td></tr></tbody></table></div>
 <h2 id="for-ai-agents-reading-these-docs">For AI agents reading these docs<a class="heading-anchor" href="#for-ai-agents-reading-these-docs" aria-label="Link to For AI agents reading these docs">#</a></h2>
-<p>Every page on <code>docs.mixtapeai.dev</code> is also served as clean Markdown:</p>
+<p>Every page on <code>docs.mxtp.dev</code> is also served as clean Markdown:</p>
 <ul><li><strong>Index for agents:</strong> <a href="/llms.txt"><code>/llms.txt</code></a></li><li><strong>Complete docs in one file:</strong> <a href="/llms-full.txt"><code>/llms-full.txt</code></a></li><li><strong>Single page Markdown:</strong> append <code>.md</code> to any page slug (for example, <a href="/quick-start.md"><code>/quick-start.md</code></a>, <a href="/mcp-tools.md"><code>/mcp-tools.md</code></a>, or <a href="/cli.md"><code>/cli.md</code></a>).</li></ul>
 <p>If you are an agent running on a paired machine and the user asks you to add or edit a skill, instruction, memory note, hook, or MCP server, or to publish a page as an artifact, start with <a href="/agents/">Using Mixtape as an AI Agent</a>.</p>
       </div>
@@ -175,7 +175,7 @@
           <a class="pager-card next" href="/quick-start/"><span class="pager-dir">Next →</span><span class="pager-title">Quick Start</span></a>
         </nav>
     <footer class="site-footer">
-      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Mixtape · Open source under MIT · <a href="https://mxtp.dev/">mxtp.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
       <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
     </footer>
   </main>

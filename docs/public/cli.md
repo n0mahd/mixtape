@@ -2,7 +2,7 @@
 
 > Complete command reference for mxtp (local sync, Local Mixtape, remote hub management, and hub server commands).
 
-Source: https://docs.mixtapeai.dev/cli/
+Source: https://docs.mxtp.dev/cli/
 
 Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …`. Add `--json` to hub read commands for structured output suitable for scripts and agents.
 

@@ -2,7 +2,7 @@
 
 > Publish HTML, Markdown and SVG pages or small static sites to your hub, keep every version, and share them with a link or on your own domain.
 
-Source: https://docs.mixtapeai.dev/artifacts/
+Source: https://docs.mxtp.dev/artifacts/
 
 Artifacts are pages and small static sites that you or your agents publish to the hub: a report, a chart, a prototype, a few linked HTML files. Instead of handing you a file path on a machine you may not be at, an agent publishes the page and gives you a hub link.
 

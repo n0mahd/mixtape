@@ -3,7 +3,7 @@
 One place for your complete agent setup: skills, instruction files, memory, hooks and MCP
 servers, carried to every machine, harness and login.
 
-**Documentation:** [docs.mixtapeai.dev](https://docs.mixtapeai.dev/) (and [`llms.txt`](https://docs.mixtapeai.dev/llms.txt) / [`llms-full.txt`](https://docs.mixtapeai.dev/llms-full.txt) for AI agents).
+**Documentation:** [docs.mxtp.dev](https://docs.mxtp.dev/) (and [`llms.txt`](https://docs.mxtp.dev/llms.txt) / [`llms-full.txt`](https://docs.mxtp.dev/llms-full.txt) for AI agents).
 
 The hub runs on Linux. mixtaped, the client, runs on Linux (x86_64 and ARM) and macOS
 (Apple silicon and Intel).
@@ -18,10 +18,10 @@ The hub runs on Linux. mixtaped, the client, runs on Linux (x86_64 and ARM) and 
 
 Two optional features, off until you turn them on in the hub's Settings:
 
-- **[Cookies](https://docs.mixtapeai.dev/cookies/):** carry browser sign-ins from the machine
+- **[Cookies](https://docs.mxtp.dev/cookies/):** carry browser sign-ins from the machine
   you browse on to your agent machines' Chromium, site by site. Values are encrypted on the
   hub and never go in git.
-- **[Artifacts](https://docs.mixtapeai.dev/artifacts/):** you or your agents publish HTML,
+- **[Artifacts](https://docs.mxtp.dev/artifacts/):** you or your agents publish HTML,
   Markdown and SVG pages or small static sites to the hub. Every version is kept; share
   them with a link or on your own domain.
 
@@ -63,10 +63,10 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/m
    **Machines → Add a machine** in the hub, then run the command it shows.
 3. Edit a skill in the hub and press Save. Your machines have it within a minute.
 
-The full documentation lives at [docs.mixtapeai.dev](https://docs.mixtapeai.dev/) (source in
+The full documentation lives at [docs.mxtp.dev](https://docs.mxtp.dev/) (source in
 `docs/content/`, built with `node docs/build.mjs`), alongside the in-repo
 [user guide](documents/guide/README.md). The design is in `documents/` (strategy,
-architecture, decisions) and setup files are in `deploy/`. The public site (mixtapeai.dev)
+architecture, decisions) and setup files are in `deploy/`. The public site (mxtp.dev)
 is in `site/`.
 
 ```sh

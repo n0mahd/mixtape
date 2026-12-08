@@ -2,7 +2,7 @@
 
 > Configure local stdio, sandboxed hub-run, and remote MCP servers in mcp.toml while keeping every API key encrypted in the hub keystore.
 
-Source: https://docs.mixtapeai.dev/mcp/
+Source: https://docs.mxtp.dev/mcp/
 
 Mixtape manages your MCP servers in one file (`<knowledge>/mcp.toml`) and keeps API keys out of git and off your client machines.
 

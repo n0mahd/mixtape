@@ -2,7 +2,7 @@
 
 > Full guide to installing, configuring, backing up, and removing mixtape-hub on Linux.
 
-Source: https://docs.mixtapeai.dev/install-hub/
+Source: https://docs.mxtp.dev/install-hub/
 
 The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface (over Tailscale or in standalone passkey-only mode behind any HTTPS proxy/tunnel), signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Linux machine that stays on.
 

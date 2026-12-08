@@ -2,7 +2,7 @@
 
 > Practical fixes for hub installation, pairing errors, passkey issues, sync delays, saving refusals, and MCP sandbox problems.
 
-Source: https://docs.mixtapeai.dev/troubleshooting/
+Source: https://docs.mxtp.dev/troubleshooting/
 
 ## Hub installation
 

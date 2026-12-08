@@ -2,7 +2,7 @@
 
 > Store git-backed memory notes in your knowledge repo and bring notes written on other machines back through reviewed proposals.
 
-Source: https://docs.mixtapeai.dev/memory/
+Source: https://docs.mxtp.dev/memory/
 
 Memory holds durable context your agents should remember across sessions and machines: personal preferences, project architecture notes, operational procedures, and feedback from past corrections.
 

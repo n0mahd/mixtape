@@ -2,7 +2,7 @@
 
 > Operating rules and workflows for AI agents reading or modifying a user's shared Mixtape setup via MCP, CLI, or Markdown docs.
 
-Source: https://docs.mixtapeai.dev/agents/
+Source: https://docs.mxtp.dev/agents/
 
 Mixtape is designed to work cleanly with AI agents. Every paired machine receives a built-in `mixtape` skill and connects supporting agents to the built-in `mixtape` MCP server at `<hub>/gateway/mixtape`.
 
@@ -12,9 +12,9 @@ When you need up-to-date Mixtape documentation, fetch plain Markdown instead of 
 
 | Endpoint | Purpose |
 |---|---|
-| `https://docs.mixtapeai.dev/llms.txt` | Compact index of every page and its `.md` URL |
-| `https://docs.mixtapeai.dev/llms-full.txt` | Entire documentation site in a single Markdown document |
-| `https://docs.mixtapeai.dev/<slug>.md` | Raw Markdown for one page (e.g. `/mcp-tools.md`, `/cli.md`, `/harnesses.md`) |
+| `https://docs.mxtp.dev/llms.txt` | Compact index of every page and its `.md` URL |
+| `https://docs.mxtp.dev/llms-full.txt` | Entire documentation site in a single Markdown document |
+| `https://docs.mxtp.dev/<slug>.md` | Raw Markdown for one page (e.g. `/mcp-tools.md`, `/cli.md`, `/harnesses.md`) |
 
 ## Rule 1: Never edit local read-only copies
 

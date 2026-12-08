@@ -2,7 +2,7 @@
 
 > One self-hosted git hub for your AI agents' skills, instructions, memory, hooks, and MCP servers — written into each agent's own files on every machine.
 
-Source: https://docs.mixtapeai.dev/
+Source: https://docs.mxtp.dev/
 
 Mixtape keeps your complete AI agent setup in one private, git-backed hub (`mixtape-hub`) and syncs it to every machine and user account you pair (`mixtaped`). Every save is a git commit, every update is signed by your passkey (or your hub's passkey-authorised background sync), and every agent keeps working offline from local copies when the hub is unreachable.
 
@@ -23,7 +23,7 @@ Two optional features build on the hub. Both are off until you turn them on in *
 
 ## For AI agents reading these docs
 
-Every page on `docs.mixtapeai.dev` is also served as clean Markdown:
+Every page on `docs.mxtp.dev` is also served as clean Markdown:
 
 - **Index for agents:** [`/llms.txt`](/llms.txt)
 - **Complete docs in one file:** [`/llms-full.txt`](/llms-full.txt)

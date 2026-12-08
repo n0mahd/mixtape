@@ -8,19 +8,19 @@
 <meta name="theme-color" content="#0D0C10">
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="canonical" href="https://docs.mixtapeai.dev/agents/">
-<link rel="alternate" type="text/markdown" title="Using Mixtape as an AI Agent (Markdown)" href="https://docs.mixtapeai.dev/agents.md">
+<link rel="canonical" href="https://docs.mxtp.dev/agents/">
+<link rel="alternate" type="text/markdown" title="Using Mixtape as an AI Agent (Markdown)" href="https://docs.mxtp.dev/agents.md">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mixtape Docs">
-<meta property="og:url" content="https://docs.mixtapeai.dev/agents/">
+<meta property="og:url" content="https://docs.mxtp.dev/agents/">
 <meta property="og:title" content="Using Mixtape as an AI Agent — Mixtape Docs">
 <meta property="og:description" content="Operating rules and workflows for AI agents reading or modifying a user&#39;s shared Mixtape setup via MCP, CLI, or Markdown docs.">
-<meta property="og:image" content="https://docs.mixtapeai.dev/logo-512.png">
+<meta property="og:image" content="https://docs.mxtp.dev/logo-512.png">
 <meta name="twitter:card" content="summary">
 <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/docs.5c9ba889.css">
+<link rel="stylesheet" href="/docs.aa3f8a4c.css">
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -41,7 +41,7 @@
     </button>
     <div class="topbar-right">
       <a class="key hide-md" href="/llms.txt">llms.txt</a>
-      <a class="key hide-md" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key hide-md" href="https://mxtp.dev/">mxtp.dev</a>
       <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
       <div class="theme-switch" role="group" aria-label="Theme">
         <button type="button" data-theme-set="system" aria-pressed="true">System</button>
@@ -77,7 +77,7 @@
       <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
     </div>
     <div class="sidebar-ext-links">
-      <a class="key" href="https://mixtapeai.dev/">mixtapeai.dev</a>
+      <a class="key" href="https://mxtp.dev/">mxtp.dev</a>
       <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
     </div>
   </div>
@@ -100,7 +100,7 @@
         <p>Mixtape is designed to work cleanly with AI agents. Every paired machine receives a built-in <code>mixtape</code> skill and connects supporting agents to the built-in <code>mixtape</code> MCP server at <code>&lt;hub&gt;/gateway/mixtape</code>.</p>
 <h2 id="machine-readable-documentation-endpoints">Machine-readable documentation endpoints<a class="heading-anchor" href="#machine-readable-documentation-endpoints" aria-label="Link to Machine-readable documentation endpoints">#</a></h2>
 <p>When you need up-to-date Mixtape documentation, fetch plain Markdown instead of scraping HTML:</p>
-<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead><tbody><tr><td><code>https://docs.mixtapeai.dev/llms.txt</code></td><td>Compact index of every page and its <code>.md</code> URL</td></tr><tr><td><code>https://docs.mixtapeai.dev/llms-full.txt</code></td><td>Entire documentation site in a single Markdown document</td></tr><tr><td><code>https://docs.mixtapeai.dev/&lt;slug&gt;.md</code></td><td>Raw Markdown for one page (e.g. <code>/mcp-tools.md</code>, <code>/cli.md</code>, <code>/harnesses.md</code>)</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead><tbody><tr><td><code>https://docs.mxtp.dev/llms.txt</code></td><td>Compact index of every page and its <code>.md</code> URL</td></tr><tr><td><code>https://docs.mxtp.dev/llms-full.txt</code></td><td>Entire documentation site in a single Markdown document</td></tr><tr><td><code>https://docs.mxtp.dev/&lt;slug&gt;.md</code></td><td>Raw Markdown for one page (e.g. <code>/mcp-tools.md</code>, <code>/cli.md</code>, <code>/harnesses.md</code>)</td></tr></tbody></table></div>
 <h2 id="rule-1-never-edit-local-read-only-copies">Rule 1: Never edit local read-only copies<a class="heading-anchor" href="#rule-1-never-edit-local-read-only-copies" aria-label="Link to Rule 1: Never edit local read-only copies">#</a></h2>
 <p>When a user asks you to add, edit, toggle, or remove a skill, global instruction, memory note, hook, or MCP server, <strong>make the change on the hub</strong>, never in local agent folders.</p>
 <p>These paths are managed copies or symlinks maintained by <code>mixtaped</code>:</p>
@@ -139,7 +139,7 @@ mixtaped status</code></pre></div>
           <a class="pager-card next" href="/mcp-tools/"><span class="pager-dir">Next →</span><span class="pager-title">MCP tools reference</span></a>
         </nav>
     <footer class="site-footer">
-      <span>Mixtape · Open source under MIT · <a href="https://mixtapeai.dev/">mixtapeai.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Mixtape · Open source under MIT · <a href="https://mxtp.dev/">mxtp.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
       <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
     </footer>
   </main>
