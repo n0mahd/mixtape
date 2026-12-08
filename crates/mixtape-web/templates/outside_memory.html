@@ -17,13 +17,13 @@
   </div>
   <div class="section-body">
   {% for g in outside.groups %}
-  <h3 class="sub-head">{{ g.project }} <span class="mono muted">{{ crate::views::breakable(g.folder)|safe }}</span></h3>
+  <h3 class="sub-head" title="{{ g.folder }}">{{ g.project }} <span class="muted">· Claude Code</span></h3>
   {% if let Some(p) = g.problem %}<p class="marginalia warn-note">{{ p }}</p>{% endif %}
   <ul class="rows"{% if g.rows.len() > 15 %} data-capped="15"{% endif %}>
     {% for n in g.rows %}
     <li{% if loop.index0 >= 15 %} hidden{% endif %}><div class="row static">
-      <span class="row-main"><span class="row-name mono-name">{{ n.file }}</span></span>
-      <span class="row-kind{% if n.state == "differs" %} warn{% endif %}">{{ n.label }}</span>
+      <span class="row-main"><span class="row-title-line"><span class="row-name mono-name">{{ n.file }}</span>{% if n.file == "MEMORY.md" %}<span class="badge proposal-scope">{{ g.project }}</span>{% endif %}</span></span>
+      {% if !n.label.is_empty() %}<span class="row-kind{% if n.state == "differs" %} warn{% endif %}">{{ n.label }}</span>{% endif %}
       {% if page.signed_in && n.state != "same" %}
       <form class="inline-form" method="post" action="/import/note" data-send-on-save>
         <input type="hidden" name="csrf" value="{{ page.csrf }}">

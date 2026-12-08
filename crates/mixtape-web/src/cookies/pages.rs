@@ -57,7 +57,15 @@ fn ago(at: Option<i64>) -> String {
     })
 }
 
-/// Actionable readiness hint for a machine configured as a source or sink.
+/// Grouping key for sink-browser readiness hints so identical warnings across multiple
+/// machines consolidate into one shared notice instead of repeating per card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SinkHintKind {
+    NotListening(u16),
+    ReadyToReceive,
+}
+
+/// Actionable readiness hint for a machine configured to share or receive sign-ins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MachineHint {
     pub text: String,
@@ -68,6 +76,7 @@ pub(crate) struct MachineHint {
     pub warn: bool,
     /// True only when this row is the matching local desktop machine and needs local Source consent.
     pub enable_here: bool,
+    sink_kind: Option<SinkHintKind>,
 }
 
 /// One paired client on the Machines sheet.
@@ -107,13 +116,23 @@ impl MachineRow {
     pub(crate) fn roles(&self) -> Vec<(&'static str, &'static str, bool)> {
         [
             ("off", "Off"),
-            ("source", "Source"),
-            ("sink", "Sink"),
+            ("source", "Shares sign-ins"),
+            ("sink", "Receives sign-ins"),
             ("both", "Both"),
         ]
         .into_iter()
         .map(|(v, l)| (v, l, v == self.role))
         .collect()
+    }
+
+    /// Plain-English label for the machine's current role (for read-only display).
+    pub(crate) fn role_label(&self) -> &'static str {
+        match self.role {
+            "source" => "Shares sign-ins",
+            "sink" => "Receives sign-ins",
+            "both" => "Both",
+            _ => "Off",
+        }
     }
 }
 
@@ -172,12 +191,14 @@ pub(crate) struct CookiesView {
     pub cookies_kept: usize,
     pub revoked: usize,
     pub machines: Vec<MachineRow>,
+    /// Identical sink-browser hints shared by two or more machines, shown once under Machines.
+    pub shared_hints: Vec<MachineHint>,
     pub blocklist: bool,
     pub hub_host: String,
     pub rows: Vec<DomainRow>,
     pub q: String,
     pub shows: Vec<Choice>,
-    /// True when at least one source machine is configured on the hub but still has a
+    /// True when at least one sharing machine is configured on the hub but still has a
     /// readiness hint (e.g. waiting for local consent or keyring access).
     pub sources_waiting: bool,
 }
@@ -235,6 +256,7 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
             suffix: "",
             warn: true,
             enable_here: false,
+            sink_kind: None,
         });
     }
     if src.no_browsers {
@@ -245,6 +267,7 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
             suffix: "",
             warn: true,
             enable_here: false,
+            sink_kind: None,
         });
     }
     if src.undecryptable > 0 {
@@ -257,14 +280,15 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
             suffix: "",
             warn: true,
             enable_here: false,
+            sink_kind: None,
         });
     }
     None
 }
 
-/// Actionable readiness hint when a configured source or sink machine is blocked on local
-/// source consent, keyring decryption, missing browsers, or an unreachable sink CDP port.
-/// Receiving cookies as a sink is hub-controlled and needs no local consent step.
+/// Actionable readiness hint when a configured sharing or receiving machine is blocked on local
+/// consent, keyring decryption, missing browsers, or an unreachable sink CDP port.
+/// Receiving cookies is hub-controlled and needs no local consent step.
 fn machine_hint(
     m: &super::MachineState,
     machine: &str,
@@ -276,13 +300,13 @@ fn machine_hint(
     if m.role.sources() && !m.consent.source {
         return Some(if is_this_machine {
             MachineHint {
-                text:
-                    "Waiting for this machine to agree to share. Enable Source in This machine or run"
-                        .to_owned(),
+                text: "Waiting for this machine to agree to share. Enable sharing in This machine or run"
+                    .to_owned(),
                 command: "mxtp cookies enable --source".to_owned(),
                 suffix: "",
                 warn: false,
                 enable_here: true,
+                sink_kind: None,
             }
         } else {
             MachineHint {
@@ -293,6 +317,7 @@ fn machine_hint(
                 suffix: "there",
                 warn: false,
                 enable_here: false,
+                sink_kind: None,
             }
         });
     }
@@ -316,6 +341,7 @@ fn machine_hint(
                         suffix: "",
                         warn: false,
                         enable_here: false,
+                        sink_kind: Some(SinkHintKind::NotListening(port)),
                     }
                 } else {
                     MachineHint {
@@ -326,6 +352,7 @@ fn machine_hint(
                         suffix: "there",
                         warn: false,
                         enable_here: false,
+                        sink_kind: Some(SinkHintKind::NotListening(port)),
                     }
                 });
             }
@@ -338,6 +365,7 @@ fn machine_hint(
                         suffix: "",
                         warn: false,
                         enable_here: false,
+                        sink_kind: Some(SinkHintKind::ReadyToReceive),
                     }
                 } else {
                     MachineHint {
@@ -348,6 +376,7 @@ fn machine_hint(
                         suffix: "there",
                         warn: false,
                         enable_here: false,
+                        sink_kind: Some(SinkHintKind::ReadyToReceive),
                     }
                 });
             }
@@ -357,13 +386,14 @@ fn machine_hint(
     None
 }
 
-/// The Machines sheet: one row per paired client.
+/// The Machines sheet: one row per paired client, plus any consolidated sink-browser hints
+/// shared by two or more machines so identical warnings aren't repeated on every card.
 fn machine_rows(
     idx: &Index,
     clients: &[crate::clients::Client],
     local_client_id: Option<&str>,
-) -> Vec<MachineRow> {
-    clients
+) -> (Vec<MachineRow>, Vec<MachineHint>) {
+    let mut rows: Vec<MachineRow> = clients
         .iter()
         .map(|c| {
             let m = idx.machines.get(&c.id).cloned().unwrap_or_default();
@@ -393,13 +423,20 @@ fn machine_rows(
             };
             let is_this_machine = local_client_id.is_some_and(|id| id == c.id);
             let hint = machine_hint(&m, &name, is_this_machine);
+            // Don't repeat "Browser not open" in the status line when the card's own hint
+            // already explains that no Chromium browser is listening.
+            let show_sink_line = m.role.sinks()
+                && !matches!(
+                    hint.as_ref().and_then(|h| h.sink_kind),
+                    Some(SinkHintKind::NotListening(_))
+                );
             MachineRow {
                 id: c.id.clone(),
                 name,
                 consent_source: m.consent.source,
                 role: m.role.slug(),
                 browsers,
-                sink_line: if m.role.sinks() {
+                sink_line: if show_sink_line {
                     sink_line(&m)
                 } else {
                     String::new()
@@ -407,10 +444,50 @@ fn machine_rows(
                 hint,
             }
         })
-        .collect()
+        .collect();
+
+    // Consolidate identical sink-browser hints shared across two or more machines.
+    let mut groups: std::collections::BTreeMap<SinkHintKind, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(kind) = row.hint.as_ref().and_then(|h| h.sink_kind) {
+            groups.entry(kind).or_default().push(i);
+        }
+    }
+    let mut shared_hints = Vec::new();
+    for (kind, idxs) in groups {
+        if idxs.len() < 2 {
+            continue;
+        }
+        let names: Vec<String> = idxs.iter().map(|&i| rows[i].name.clone()).collect();
+        let list = names.join(", ");
+        for &i in &idxs {
+            rows[i].hint = None;
+            if matches!(kind, SinkHintKind::NotListening(_)) {
+                "Browser not open".clone_into(&mut rows[i].sink_line);
+            }
+        }
+        let text = match kind {
+            SinkHintKind::NotListening(port) => format!(
+                "No Chromium browser listening on 127.0.0.1:{port} on {list}. Open one in Mixtape on those machines or run"
+            ),
+            SinkHintKind::ReadyToReceive => format!(
+                "Ready to receive on {list} once a synced Chromium browser is open. Open one in Mixtape on those machines or run"
+            ),
+        };
+        shared_hints.push(MachineHint {
+            text,
+            command: "mxtp cookies launch".to_owned(),
+            suffix: "there",
+            warn: false,
+            enable_here: false,
+            sink_kind: Some(kind),
+        });
+    }
+    (rows, shared_hints)
 }
 
-/// The Kept / Revoked / All filter (plus Not synced when any exist, and New in Blocklist mode).
+/// The Synced / Blocked / All filter (plus Not synced when any exist, and New in blocklist mode).
 fn show_choices(
     show: &str,
     blocklist: bool,
@@ -419,11 +496,11 @@ fn show_choices(
     revoked: usize,
     all: usize,
 ) -> Vec<Choice> {
-    let mut counts = vec![("kept", "Kept", kept)];
+    let mut counts = vec![("kept", "Synced", kept)];
     if not_synced > 0 {
         counts.push(("not", "Not synced", not_synced));
     }
-    counts.push(("revoked", "Revoked", revoked));
+    counts.push(("revoked", "Blocked", revoked));
     counts.push(("all", "All", all));
     let show = if (blocklist && show == "new") || counts.iter().any(|(v, _, _)| *v == show) {
         show
@@ -587,7 +664,7 @@ pub(crate) fn view(
             .cmp(&status_rank(b.status))
             .then_with(|| a.domain.cmp(&b.domain))
     });
-    let machines = machine_rows(idx, clients, local_client_id);
+    let (machines, shared_hints) = machine_rows(idx, clients, local_client_id);
     let sources_waiting = machines.iter().any(|m| m.is_source() && m.hint.is_some());
     let shows = show_choices(
         effective_show,
@@ -602,6 +679,7 @@ pub(crate) fn view(
         cookies_kept,
         revoked,
         machines,
+        shared_hints,
         blocklist,
         hub_host: hub_host.to_owned(),
         rows,
@@ -651,10 +729,10 @@ pub(crate) async fn home(s: &AppState) -> Option<HomeFacts> {
         "domains"
     };
     let detail = match (v.domains_kept, v.revoked) {
-        (0, 0) => "No domains kept yet".to_owned(),
-        (kept, 0) => format!("{kept} {kept_word} kept"),
-        (0, revoked) => format!("{revoked} revoked"),
-        (kept, revoked) => format!("{kept} {kept_word} kept · {revoked} revoked"),
+        (0, 0) => "No domains synced yet".to_owned(),
+        (kept, 0) => format!("{kept} {kept_word} synced"),
+        (0, revoked) => format!("{revoked} blocked"),
+        (kept, revoked) => format!("{kept} {kept_word} synced · {revoked} blocked"),
     };
     Some(HomeFacts {
         cookies: v.cookies_kept,
@@ -1109,7 +1187,7 @@ pub(crate) async fn policy(
         _ => {
             return Ok(form_error(
                 &headers,
-                AppError::Bad("Choose Allowlist or Blocklist.".to_owned()),
+                AppError::Bad("Choose Only allowed sites or All except blocked.".to_owned()),
             ));
         }
     };
@@ -1122,7 +1200,7 @@ pub(crate) async fn policy(
             .use_grant(&f.grant, &session, CONFIRM_COOKIES_BLOCKLIST)
         {
             return Ok(forbidden(
-                "Confirm with your passkey to sync every site (Blocklist).\n",
+                "Confirm with your passkey to sync all sites except blocked ones.\n",
             ));
         }
         tracing::warn!("cookie policy widened to a blocklist");
@@ -1158,7 +1236,7 @@ pub(crate) async fn role(
     let Some(role) = Role::from_slug(asked) else {
         return Ok(form_error(
             &headers,
-            AppError::Bad("Choose Off, Source, Sink or Both.".to_owned()),
+            AppError::Bad("Choose Off, Shares sign-ins, Receives sign-ins, or Both.".to_owned()),
         ));
     };
     let browser = match f.browser.as_str() {
@@ -1349,5 +1427,55 @@ mod tests {
         let h = machine_hint(&m, "laptop", true).unwrap();
         assert_eq!(h.command, "mxtp cookies enable --source");
         assert!(h.enable_here);
+    }
+
+    #[test]
+    fn identical_sink_browser_errors_deduplicate_per_card_and_across_machines() {
+        use super::super::MachineState;
+        use crate::clients::Clients;
+        use mixtape_core::cookies::{Consent, SinkStatus};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Clients::open(tmp.path());
+        let m1 = store.pair("box-a", "dev", None).unwrap().id;
+        let one = store.list();
+        let closed_sink = || MachineState {
+            role: Role::Sink,
+            consent: Consent::default(),
+            sink: Some(SinkStatus {
+                browser: Browser::Chromium,
+                open: false,
+                injected_at: None,
+                cdp_port: Some(9223),
+            }),
+            ..MachineState::default()
+        };
+
+        // Single sink machine: inline hint once, without duplicating "Browser not open" in sink_line.
+        let mut idx = Index::default();
+        idx.machines.insert(m1, closed_sink());
+        let (rows, shared) = machine_rows(&idx, &one, None);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].sink_line.is_empty(), "{:?}", rows[0].sink_line);
+        assert!(rows[0].hint.is_some());
+        assert_eq!(shared.len(), 0);
+
+        // Two sink machines with identical port-9223 error: consolidated into one shared hint.
+        let m2 = store.pair("box-b", "dev", None).unwrap().id;
+        let two = store.list();
+        idx.machines.insert(m2, closed_sink());
+        let (rows, shared) = machine_rows(&idx, &two, None);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].hint.is_none());
+        assert!(rows[1].hint.is_none());
+        assert_eq!(rows[0].sink_line, "Browser not open");
+        assert_eq!(rows[1].sink_line, "Browser not open");
+        assert_eq!(shared.len(), 1);
+        assert!(
+            shared[0].text.contains("box-a, box-b"),
+            "{}",
+            shared[0].text
+        );
+        assert_eq!(shared[0].command, "mxtp cookies launch");
     }
 }

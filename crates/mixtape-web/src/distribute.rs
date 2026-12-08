@@ -86,6 +86,7 @@ pub(crate) struct UpdateRow {
     pub number: u64,
     pub date: String,
     pub passkey: String,
+    pub auto_synced: bool,
 }
 
 /// Verifies an already-stored delegated release against the hub's currently enrolled
@@ -161,25 +162,29 @@ pub(crate) fn history(w: &Writer) -> Vec<UpdateRow> {
         .rev()
         .filter_map(|n| w.releases.get(*n))
         .map(|r| {
-            let passkey = if let Some(sig) = &r.signature {
-                names
-                    .get(&sig.credential_id)
-                    .cloned()
-                    .unwrap_or_else(|| "a removed passkey".to_owned())
+            let (passkey, auto_synced) = if let Some(sig) = &r.signature {
+                (
+                    names
+                        .get(&sig.credential_id)
+                        .cloned()
+                        .unwrap_or_else(|| "a removed passkey".to_owned()),
+                    false,
+                )
             } else if let Some(del) = &r.delegated {
                 let owner = names
                     .get(&del.delegation.signature.credential_id)
                     .cloned()
                     .unwrap_or_else(|| "a removed passkey".to_owned());
-                format!("{owner} (delegated)")
+                (owner, true)
             } else {
-                "unknown".to_owned()
+                ("unknown".to_owned(), false)
             };
             UpdateRow {
                 number: r.number,
                 date: decode_manifest(&r)
                     .map_or_else(String::new, |m| crate::edit::day_month(m.created)),
                 passkey,
+                auto_synced,
             }
         })
         .collect()

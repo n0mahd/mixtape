@@ -47,17 +47,22 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    /// Outside skills, notes and hooks the owner hasn't decided on yet.
+    /// Outside skills, notes and hooks not already waiting in `From your machines`.
     #[must_use]
-    pub fn of(snap: &Snapshot) -> Self {
+    pub fn of(snap: &Snapshot, pending: &crate::proposal_review::PendingNotes) -> Self {
         let o = &snap.outside;
         Self {
             skills: crate::import::outside_count(snap),
             notes: o
                 .memory
                 .iter()
-                .flat_map(|p| &p.notes)
-                .filter(|n| !n.kept && n.state == NoteState::New)
+                .flat_map(|p| {
+                    p.notes.iter().filter(|n| {
+                        !n.kept
+                            && n.state == NoteState::New
+                            && !pending.contains(p.project.as_str(), &n.file, &p.shown)
+                    })
+                })
                 .count(),
             hooks: o
                 .hooks
@@ -333,14 +338,19 @@ pub(crate) fn held(snap: &Snapshot) -> String {
 }
 
 /// Gathers [`Facts`] for Home. None on a read-only hub, which can't sign or send.
-pub(crate) fn facts(s: &AppState, snap: &Snapshot, signed_in: bool) -> Option<Facts> {
+pub(crate) fn facts(
+    s: &AppState,
+    snap: &Snapshot,
+    signed_in: bool,
+    pending: &crate::proposal_review::PendingNotes,
+) -> Option<Facts> {
     let w = s.writer.as_ref()?;
     let now = crate::clients::now();
     Some(Facts {
         has_passkey: w.signer.has_keys(),
         signed_in,
         held: held(snap),
-        found: Found::of(snap),
+        found: Found::of(snap, pending),
         machines: machines(&s.paired_machines()),
         sync_settled: w.delegation.is_active(now) || w.delegation.is_paused(),
     })

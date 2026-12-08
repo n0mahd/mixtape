@@ -39,6 +39,9 @@ pub struct Row {
     pub title: String,
     /// The project a note belongs to; empty for Global.
     pub project: String,
+    /// Human-readable project or scope badge shown on the summary row (e.g. `alpha` or `Global`
+    /// for notes so multiple `MEMORY.md` rows are always clearly disambiguated).
+    pub scope_label: String,
     pub machine: String,
     /// Where the machine found it (`~/...`).
     pub found: String,
@@ -184,6 +187,21 @@ fn row(s: &AppState, stored: &Stored) -> Row {
     } else {
         proposal::destination(p)
     };
+    let project = p
+        .project
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string);
+    let scope_label = if p.kind == Kind::Note {
+        if !project.is_empty() {
+            project.clone()
+        } else if p.found.contains(".claude/projects/") {
+            crate::import::claude_project_label(&p.found, &s.sources.home)
+        } else {
+            "Global".to_owned()
+        }
+    } else {
+        project.clone()
+    };
     Row {
         id: stored.id.clone(),
         kind: p.kind.word(),
@@ -194,10 +212,8 @@ fn row(s: &AppState, stored: &Stored) -> Row {
         } else {
             p.name.clone()
         },
-        project: p
-            .project
-            .as_ref()
-            .map_or_else(String::new, ToString::to_string),
+        project,
+        scope_label,
         machine: stored.machine.clone(),
         found: p.found.clone(),
         dest: if goes_to.is_empty() {
@@ -299,6 +315,82 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
                 action: "Review",
             });
         }
+    }
+    out
+}
+
+/// Notes currently waiting in `From your machines`, used to suppress duplicate rows in
+/// `Outside Mixtape` and keep counts consistent with Home's To review.
+#[derive(Debug, Default, Clone)]
+pub struct PendingNotes {
+    project_files: HashSet<(String, String)>,
+    found_paths: HashSet<String>,
+    stray_files: BTreeMap<String, HashSet<String>>,
+}
+
+impl PendingNotes {
+    /// Whether an outside note for `project` (`shown_folder`/`file`) already has a waiting
+    /// proposal in `From your machines`.
+    #[must_use]
+    pub fn contains(&self, project: &str, file: &str, shown_folder: &str) -> bool {
+        self.project_files
+            .contains(&(project.to_owned(), file.to_owned()))
+            || self.found_paths.contains(&format!("{shown_folder}/{file}"))
+    }
+
+    /// How many distinct note files inside an unregistered `.claude/projects/<key>/memory`
+    /// folder already have waiting proposals.
+    #[must_use]
+    pub fn stray_count(&self, key: &str) -> usize {
+        self.stray_files.get(key).map_or(0, HashSet::len)
+    }
+
+    /// Records one pending note proposal (project slug if any, filename, and `found` path).
+    pub fn insert(&mut self, project: Option<&str>, file: &str, found: &str) {
+        if let Some(proj) = project {
+            self.project_files
+                .insert((proj.to_owned(), file.to_owned()));
+        }
+        if !found.is_empty() {
+            self.found_paths.insert(found.to_owned());
+            if let Some(rest) = found.split_once(".claude/projects/").map(|(_, r)| r)
+                && let Some((key, tail)) = rest.split_once('/')
+                && !key.is_empty()
+            {
+                let name = tail.rsplit('/').next().unwrap_or(file);
+                if !name.is_empty() {
+                    self.stray_files
+                        .entry(key.to_owned())
+                        .or_default()
+                        .insert(name.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Every waiting note proposal currently in `From your machines`.
+pub(crate) fn pending_notes(s: &AppState) -> PendingNotes {
+    let mut out = PendingNotes::default();
+    for stored in waiting(s) {
+        if stored.proposal.kind != Kind::Note {
+            continue;
+        }
+        let file = stored
+            .proposal
+            .files
+            .first()
+            .map_or(stored.proposal.name.as_str(), |f| f.path.as_str());
+        out.insert(
+            stored
+                .proposal
+                .project
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            file,
+            &stored.proposal.found,
+        );
     }
     out
 }

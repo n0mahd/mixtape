@@ -111,7 +111,7 @@ Every `kind = "hub"` server runs inside a `bubblewrap` (`bwrap`) sandbox:
 | **Codex** | Yes (`~/.codex/config.toml`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
 | **Antigravity** | Yes (`~/.gemini/config/mcp_config.json`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
 
-## Unified lazy endpoint (`/gateway/all`) and `mixtaped mcp-proxy`
+## Shared hub endpoint (`/gateway/all`) and `mixtaped mcp-proxy`
 
 Instead of loading dozens of MCP servers and hundreds of tool schemas into every agent session upfront, set **`gateway_mode = "unified"`** at the top of `mcp.toml` (default is `"per-server"`):
 

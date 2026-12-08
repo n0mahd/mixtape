@@ -8,18 +8,13 @@
     <button type="button" class="button-plain button-small filter-clear" data-filter-clear="mcp-filter" hidden>Clear</button>
   </div>
   {% endif %}
-  <ul class="legend" aria-label="Key">
-    <li class="st ok">{{ v.st_ok|safe }}<span>On</span></li>
-    <li class="st skipped">{{ v.st_skipped|safe }}<span>Skipped</span></li>
-    <li class="st warn">{{ v.st_warn|safe }}<span>Problem</span></li>
-    <li class="st off">{{ v.st_off|safe }}<span>Not for this agent</span></li>
-  </ul>
   <a class="button-plain button-small" href="/mcp/activity">Activity log</a>
 </div>
 {% if !v.meta_url.is_empty() %}
 <div class="marginalia mcp-endpoint">
-  <span>Unified lazy MCP endpoint: <code class="mono">{{ v.meta_url }}</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ v.meta_url }}" aria-label="Copy unified MCP endpoint URL" hidden>Copy</button></span>
-  <span>Stdio clients: <code class="mono">mxtp mcp-proxy all</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp mcp-proxy all" aria-label="Copy stdio proxy command" hidden>Copy</button></span>
+  <span class="mcp-endpoint-note">Mixtape connects your agents to your MCP tools through one shared hub endpoint while keeping API keys on the hub.</span>
+  <span>Shared hub endpoint: <code class="mono" data-endpoint-url>{{ v.meta_url }}</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ v.meta_url }}" aria-label="Copy shared hub MCP endpoint URL" hidden>Copy</button></span>
+  <span>Terminal command: <code class="mono">mxtp mcp-proxy all</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp mcp-proxy all" aria-label="Copy terminal MCP proxy command" hidden>Copy</button></span>
 </div>
 {% endif %}
 {% if !v.pending_approvals.is_empty() %}
@@ -59,7 +54,7 @@
     <ul class="rows" data-filterable>
       {% for k in v.keys %}
       <li data-filter-text="{{ k.name }} {% for u in k.used_by %}{{ u }} {% endfor %}"><div class="row static key-row" id="key-{{ k.name }}">
-        <span class="row-main"><span class="row-name mono-name">{{ k.name }}</span><span class="row-desc">{% if k.used_by.is_empty() %}Not used{% else %}{% for u in k.used_by %}{{ u }}{% if !loop.last %}, {% endif %}{% endfor %}{% endif %}</span></span>
+        <span class="row-main"><span class="row-name mono-name">{{ k.name }}</span>{% let note = k.usage_note() %}{% if !note.is_empty() %}<span class="row-desc">{{ note }}</span>{% endif %}</span>
         {% if !k.set %}<span class="row-flag-icon" role="img" aria-label="Not set" title="Not set"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{% endif %}
         {% if page.signed_in %}
         <span class="row-actions">
@@ -96,6 +91,7 @@
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
         <span class="num" aria-hidden="true">I</span><h2>In Mixtape</h2><span class="count">{{ v.servers.len() + v.gateway.len() }}</span>
       </button>
+      <span class="info-wrap end"><button type="button" class="info-btn" aria-label="About status icons" aria-expanded="false" aria-controls="info-mcp-legend">i</button><span class="info-pop" role="tooltip" id="info-mcp-legend"><span class="legend" aria-label="Status icon key"><span class="st ok">{{ v.st_ok|safe }}<span>On</span></span><span class="st skipped">{{ v.st_skipped|safe }}<span>Skipped</span></span><span class="st warn">{{ v.st_warn|safe }}<span>Problem</span></span><span class="st off">{{ v.st_off|safe }}<span>Not for this agent</span></span></span></span></span>
       {% if page.signed_in %}<a class="head-action button-ink button-small" href="/mcp/new">Add a server</a>{% endif %}
       <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand In Mixtape"><span class="chev" aria-hidden="true"></span></button>
     </div>
@@ -141,7 +137,7 @@ tools = ["search"]</pre>
             {% for n in r.notes %}<p class="marginalia warn-note">{{ n }}</p>{% endfor %}
             <dl class="facts">
               <dt>Runs</dt><dd class="mono">{{ r.runs }}</dd>
-              {% if !r.env.is_empty() %}<dt>Env</dt><dd><ul class="chips">{% for e in r.env %}<li class="chip">{{ v.key|safe }}<span class="chip-name">{{ e.0 }} = {{ e.1 }}</span></li>{% endfor %}</ul></dd>{% endif %}
+              {% if !r.env.is_empty() %}<dt>Env</dt><dd><ul class="chips">{% for e in r.env %}<li class="chip"><span class="chip-name">{{ e.0 }} = {{ e.1 }}</span></li>{% endfor %}</ul></dd>{% endif %}
               {% if !r.needs.is_empty() %}<dt>Needs</dt><dd class="mono">{{ r.needs }}</dd>{% endif %}
               <dt>Agents</dt><dd>{% if r.mode == "all" %}Every agent{% else %}<span class="except">{% if r.mode == "only" %}Only{% else %}All except{% endif %} {% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.name }}" title="{{ m.name }}">{{ m.icon|safe }}</span>{% endfor %}</span>{% endif %}</dd>
               <dt>File</dt><dd class="mono">mcp.toml · [servers.{{ r.name }}]</dd>
@@ -266,7 +262,7 @@ tools = ["search"]</pre>
           <div class="drawer">
             <dl class="facts">
               {% if !o.shown.is_empty() %}<dt>Runs</dt><dd class="mono">{{ o.shown }}</dd>{% endif %}
-              {% if !o.env_names.is_empty() %}<dt>Env</dt><dd><ul class="chips">{% for n in o.env_names %}<li class="chip" title="Name only">{{ v.key|safe }}<span class="chip-name">{{ n }}</span></li>{% endfor %}</ul></dd>{% endif %}
+              {% if !o.env_names.is_empty() %}<dt>Env</dt><dd><ul class="chips">{% for n in o.env_names %}<li class="chip" title="Name only"><span class="chip-name">{{ n }}</span></li>{% endfor %}</ul></dd>{% endif %}
               <dt>File</dt><dd class="mono">{{ o.file }}</dd>
             </dl>
             {% if o.keyed && !o.also_in_mixtape %}

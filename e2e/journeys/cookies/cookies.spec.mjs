@@ -286,8 +286,8 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
     await test.step("roles set before local consent show actionable hints, Copy button, and desktop-only This machine controls", async () => {
       await owner.goto("/cookies");
       for (const [name, role] of [
-        ["cookie-source", "Source"],
-        ["cookie-sink", "Sink"],
+        ["cookie-source", "Shares sign-ins"],
+        ["cookie-sink", "Receives sign-ins"],
       ]) {
         const row = machineRow(owner, name);
         const saved = owner.waitForResponse((r) => /\/(?:cookies|browser-signins)\/machines\/[^/]+\/role$/.test(r.url()) && r.request().method() === "POST");
@@ -306,7 +306,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(snk.locator(".signin-hint")).toContainText("mxtp cookies launch");
       await expect(snk.locator(".signin-hint")).not.toContainText("mxtp cookies enable --sink");
       await expect(snk.locator(".signin-hint button[data-copy]")).toBeVisible();
-      await expect(snk.locator(".consent-mark")).toHaveText(["Sink active"]);
+      await expect(snk.locator(".consent-mark")).toHaveText(["Receiving sign-ins"]);
       // Regular browser hides desktop-only "This machine" links and never renders "Enable on this machine".
       await expect(owner.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeHidden();
       await expect(owner.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
@@ -419,11 +419,11 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await owner.goto("/cookies");
       const src = machineRow(owner, "cookie-source");
       const snk = machineRow(owner, "cookie-sink");
-      await expect(src.getByRole("button", { name: "Source", exact: true })).toHaveAttribute("aria-pressed", "true");
-      await expect(snk.getByRole("button", { name: "Sink", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(src.getByRole("button", { name: "Shares sign-ins", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(snk.getByRole("button", { name: "Receives sign-ins", exact: true })).toHaveAttribute("aria-pressed", "true");
       // Source shows local consent checkmark; Sink shows hub-active badge (no stale Sink ✓/—).
-      await expect(src.locator(".consent-mark")).toHaveText(["Source ✓"]);
-      await expect(snk.locator(".consent-mark")).toHaveText(["Sink active"]);
+      await expect(src.locator(".consent-mark")).toHaveText(["Shares sign-ins ✓"]);
+      await expect(snk.locator(".consent-mark")).toHaveText(["Receiving sign-ins"]);
       await expect(src.locator(".signin-hint")).toHaveCount(0);
       await expect(snk.locator(".signin-hint")).toHaveCount(0);
       await shot(owner, "roles set: consent marks");
@@ -437,7 +437,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       for (const d of [SITE, UNKEPT, HUB_HOST]) {
         await expect(domainRow(owner, d), `${d} must not appear while Allowlist is empty`).toHaveCount(0);
       }
-      await expect(owner.locator("#signin-domains .empty")).toContainText("In Allowlist mode, nothing is read from your browsers until you add a website above.");
+      await expect(owner.locator("#signin-domains .empty")).toContainText("In Only allowed sites mode, nothing is read from your browsers until you add a website above.");
       await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" })).toHaveCount(0);
       // The hub's host is shown locked in Policy.
       await expect(owner.locator("#policy .chip.locked")).toHaveText(HUB_HOST);
@@ -469,9 +469,9 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       const addForm = owner.locator("#signin-domains form.signin-add");
       await addForm.locator("input[name='domain']").fill(SITE);
       await addForm.getByRole("button", { name: "Add website" }).click();
-      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Kept");
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Synced");
       await expect(domainRow(owner, UNKEPT)).toHaveCount(0);
-      await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Kept (1)" })).toBeVisible();
+      await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Synced (1)" })).toBeVisible();
       await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" })).toHaveCount(0);
 
       const sent = await run(source, ["cookies", "sync"]);
@@ -538,11 +538,11 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(owner.locator("#signin-domains .empty")).toHaveText("No domains match.");
       await owner.locator("#signin-search").fill("");
       await expect(rows).toHaveCount(1);
-      await owner.locator("fieldset.tabs label.tab", { hasText: "Kept" }).click();
+      await owner.locator("fieldset.tabs label.tab", { hasText: "Synced" }).click();
       await expect(rows).toHaveCount(1);
       await expect(rows.first().locator(".row-name")).toHaveText(SITE);
       await expect(owner).toHaveURL(/show=kept/);
-      await owner.locator("fieldset.tabs label.tab", { hasText: "Revoked" }).click();
+      await owner.locator("fieldset.tabs label.tab", { hasText: "Blocked" }).click();
       await expect(rows).toHaveCount(0);
       await expect(owner.locator("#signin-domains .empty")).toHaveText("No domains match.");
       await expect(owner).toHaveURL(/show=revoked/);
@@ -573,11 +573,11 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
 
         let unexpectedPopup = false;
         dpage.on("popup", () => { unexpectedPopup = true; });
-        await dpage.locator("#policy").getByRole("button", { name: "Blocklist", exact: true }).click();
+        await dpage.locator("#policy").getByRole("button", { name: "All except blocked", exact: true }).click();
         const handoff = dpage.locator("#policy [data-handoff]");
         await expect(handoff).toBeVisible();
         await expect(handoff).toContainText("Needs a passkey tap in your browser");
-        expect(unexpectedPopup, "clicking Blocklist does not steal focus to the browser unannounced").toBe(false);
+        expect(unexpectedPopup, "clicking All except blocked does not steal focus to the browser unannounced").toBe(false);
         const code = (await handoff.locator("code").textContent()).trim();
         expect(code).toMatch(/^\d{3} \d{3}$/);
         const approveHref = await handoff.getByRole("link", { name: "Confirm in browser" }).getAttribute("href");
@@ -596,7 +596,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
 
         // Open the dedicated confirmation page in the owner's passkey-capable browser.
         await owner.goto(approveHref);
-        await expect(owner.locator(".confirm-summary")).toContainText("Blocklist mode");
+        await expect(owner.locator(".confirm-summary")).toContainText("All except blocked mode");
         await expect(owner.locator(".app-code")).toHaveText(code);
         await expect(owner.locator(".confirm")).toContainText("24 hours");
         const browserShotLight = path.join(SHOTS, "cookies-browser-confirm-action-light.png");
@@ -612,19 +612,19 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         await owner.getByRole("button", { name: "Approve with a passkey" }).click();
         await expect(owner.locator(".signin-lede")).toContainText("Approved");
 
-        // The desktop app receives the grant and finishes switching to Blocklist automatically.
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Blocklist", { timeout: 10_000 });
+        // The desktop app receives the grant and finishes switching to All except blocked automatically.
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("All except blocked", { timeout: 10_000 });
 
-        // Switch back to Allowlist directly inside the desktop app (no passkey needed).
-        await dpage.locator("#policy").getByRole("button", { name: "Allowlist", exact: true }).click();
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Allowlist");
+        // Switch back to Only allowed sites directly inside the desktop app (no passkey needed).
+        await dpage.locator("#policy").getByRole("button", { name: "Only allowed sites", exact: true }).click();
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Only allowed sites");
 
         // Second sensitive action in the desktop app within 24h completes directly with no browser hand-off.
-        await dpage.locator("#policy").getByRole("button", { name: "Blocklist", exact: true }).click();
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Blocklist");
+        await dpage.locator("#policy").getByRole("button", { name: "All except blocked", exact: true }).click();
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("All except blocked");
         await expect(dpage.locator("#policy [data-handoff]")).toHaveCount(0);
-        await dpage.locator("#policy").getByRole("button", { name: "Allowlist", exact: true }).click();
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Allowlist");
+        await dpage.locator("#policy").getByRole("button", { name: "Only allowed sites", exact: true }).click();
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Only allowed sites");
       } finally {
         await desktopCtx.close();
       }
@@ -682,8 +682,8 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         `Removes it from Mixtape and your agent machines' browsers. The session stays valid at ${SITE} until you sign out there.`,
       );
       await shot(owner, "revoke: the honest confirm");
-      await box.getByRole("button", { name: "Revoke", exact: true }).click();
-      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Revoked");
+      await box.getByRole("button", { name: "Block", exact: true }).click();
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Blocked");
 
       const out = await run(sink, ["cookies", "sync"]);
       expect(out).toMatch(/Cookies: injected 0 into .*, removed 1\./);
@@ -696,8 +696,8 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
     await test.step("Keep again, then Revoke all with a fresh tap (cookies_revoke_all)", async () => {
       await owner.goto("/cookies");
       const row = await openDomain(owner, SITE);
-      await row.getByRole("button", { name: `Keep ${SITE}` }).click();
-      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Kept");
+      await row.getByRole("button", { name: `Allow ${SITE}` }).click();
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Synced");
       expect(await run(source, ["cookies", "sync"])).toContain("Cookies: sent 1 for 1 site");
       expect(await run(sink, ["cookies", "sync"])).toMatch(/injected 1 into/);
       expect((await sinkCookies()).find((c) => c.name === "session_canary")?.value).toBe(CANARY);
@@ -708,7 +708,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await owner.getByRole("button", { name: "Revoke all…" }).click();
       await start;
       await owner.waitForURL((u) => u.pathname === "/cookies");
-      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Revoked");
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Blocked");
       // Already re-verified within 24 hours from turning cookies on: no second passkey tap needed.
       expect((await auth.credentials())[0].signCount).toBe(before);
       const vault = path.join(world.state, "cookies/vault");
@@ -723,9 +723,9 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       const addForm = owner.locator("#signin-domains form.signin-add");
       await addForm.locator("input[name='domain']").fill("https://www.Linear.App/team/inbox");
       await addForm.getByRole("button", { name: "Add website" }).click();
-      await expect(domainRow(owner, "linear.app").locator(".chip.status")).toHaveText("Kept");
+      await expect(domainRow(owner, "linear.app").locator(".chip.status")).toHaveText("Synced");
       await expect(owner.locator("#page-totals")).toHaveText("1 domain · 0 cookies");
-      await expect(domainRow(owner, "linear.app")).toContainText("Waiting for source browser to sync");
+      await expect(domainRow(owner, "linear.app")).toContainText("Waiting for sharing browser to sync");
       await expect(addForm.locator("input[name='domain']")).toHaveValue("");
       const row = await openDomain(owner, "linear.app");
       await row.getByRole("button", { name: "Remove linear.app" }).click();
@@ -737,8 +737,8 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       // Kept and injected once more, so turning off has something to take back.
       await owner.goto("/cookies");
       const row = await openDomain(owner, SITE);
-      await row.getByRole("button", { name: `Keep ${SITE}` }).click();
-      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Kept");
+      await row.getByRole("button", { name: `Allow ${SITE}` }).click();
+      await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Synced");
       await run(source, ["cookies", "sync"]);
       await run(sink, ["cookies", "sync"]);
       expect((await sinkCookies()).map((c) => c.name)).toEqual(["session_canary"]);

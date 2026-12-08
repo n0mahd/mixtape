@@ -501,7 +501,7 @@ async fn turning_on_needs_a_tap_and_off_wipes_everything() {
     );
     let (_, home) = page(&hub, "/").await;
     assert!(
-        home.contains("stripe-bar stripe-cookies") && home.contains("1 domain kept"),
+        home.contains("stripe-bar stripe-cookies") && home.contains("1 domain synced"),
         "{home}"
     );
     // Off: no tap, the vault emptied, every role off, every sink told.
@@ -1177,7 +1177,7 @@ async fn enable_on_this_machine_is_gated_to_matching_desktop_source_only() {
         !body.contains("Sink ✓") && !body.contains("Sink —"),
         "{body}"
     );
-    assert!(body.contains("Sink active"), "{body}");
+    assert!(body.contains("Receiving sign-ins"), "{body}");
 
     // Matching desktop UA for laptop (Source needing consent): renders "Enable on this machine" once,
     // inside laptop's row only.

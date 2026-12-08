@@ -27,7 +27,7 @@ export const SCREENS = [
   { name: "subagents", path: "/subagents" },
   { name: "subagent-detail", path: "/subagents/reviewer" },
   { name: "subagent-new", path: "/subagents/new" },
-  { name: "mcp", path: "/mcp" },
+  { name: "mcp", path: "/mcp", mask: ["[data-endpoint-url]"] },
   { name: "machines", path: "/machines" },
   { name: "settings", path: "/settings", mask: [".row-desc.mono"] },
   { name: "edit", path: "/skills/private/deploy/edit" },

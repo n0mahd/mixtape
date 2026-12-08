@@ -520,6 +520,7 @@ pub struct Notice {
 /// bring in (decision 0089); `returning` names the clients that send their notes as
 /// proposals, whose own lines say so instead.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn overview(
     snap: &Snapshot,
     paired: &[String],
@@ -528,6 +529,7 @@ pub fn overview(
     hub: &str,
     clients: &[crate::clients::Client],
     returning: &[String],
+    pending: &crate::proposal_review::PendingNotes,
 ) -> Overview {
     let c = &snap.catalog;
     // A machine limit that holds a paired machine is the owner's choice working (the Hooks
@@ -551,7 +553,7 @@ pub fn overview(
             })
             .chain(hook_problems)
             .collect(),
-        notices: notices(snap, bringing_in, hub, clients, returning),
+        notices: notices(snap, bringing_in, hub, clients, returning, pending),
         flagged: flagged_items(c),
     }
 }
@@ -664,6 +666,7 @@ fn notices(
     hub: &str,
     clients: &[crate::clients::Client],
     returning: &[String],
+    pending: &crate::proposal_review::PendingNotes,
 ) -> Vec<Notice> {
     let mut notices = Vec::new();
     if !bringing_in {
@@ -675,15 +678,17 @@ fn notices(
             });
         }
         // Outside notes and the owner's own hooks wait for a decision: bring in or leave.
-        let found = crate::home::Found::of(snap);
+        let found = crate::home::Found::of(snap, pending);
         let projects = snap
             .outside
             .memory
             .iter()
             .filter(|p| {
-                p.notes
-                    .iter()
-                    .any(|n| !n.kept && n.state == mixtape_fs::outside::NoteState::New)
+                p.notes.iter().any(|n| {
+                    !n.kept
+                        && n.state == mixtape_fs::outside::NoteState::New
+                        && !pending.contains(p.project.as_str(), &n.file, &p.shown)
+                })
             })
             .count();
         notices.extend(notes_notice(hub, found.notes, projects));
@@ -3234,7 +3239,16 @@ mod tests {
 
         // Laptop's notes wait on Home, one line for the machine, with Bring in.
         let clients = [laptop, broken, reporting("hub", NOT_FAULTS)];
-        let home = overview(&snap, &[], &Err(String::new()), false, "hub", &clients, &[]);
+        let home = overview(
+            &snap,
+            &[],
+            &Err(String::new()),
+            false,
+            "hub",
+            &clients,
+            &[],
+            &crate::proposal_review::PendingNotes::default(),
+        );
         let notes: Vec<(&str, &str, &str)> = home
             .notices
             .iter()
@@ -3477,6 +3491,7 @@ mod tests {
             "hub",
             std::slice::from_ref(&laptop),
             &[],
+            &crate::proposal_review::PendingNotes::default(),
         );
         let notes: Vec<&str> = home.notices.iter().map(|n| n.text.as_str()).collect();
         assert_eq!(

@@ -399,6 +399,7 @@ fn problem_items(s: &AppState, snap: &views::Snapshot) -> Vec<Value> {
         .writer
         .as_ref()
         .map_or_else(Vec::new, |w| w.clients.list());
+    let pending = crate::proposal_review::pending_notes(s);
     let overview = views::overview(
         snap,
         &paired,
@@ -407,6 +408,7 @@ fn problem_items(s: &AppState, snap: &views::Snapshot) -> Vec<Value> {
         &s.hub,
         &clients,
         &crate::proposal_review::returning(s),
+        &pending,
     );
     let mut out: Vec<Value> = overview
         .problems
