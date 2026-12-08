@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::Stream;
@@ -32,8 +32,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::tunnel_ws::{
-    BODY_CHUNK_SIZE, HEALTH_PATH, ReqHead, ResHead, SUBDOMAIN_HEADER, TUNNEL_PATH, TunnelFrame,
-    WsEvent, accept_key, is_hop_by_hop, is_valid_subdomain, split_ws,
+    BODY_CHUNK_SIZE, HEALTH_PATH, MAX_TOKEN_BYTES, ReqHead, ResHead, SUBDOMAIN_HEADER, TUNNEL_PATH,
+    TunnelFrame, WsEvent, accept_key, filter_request_headers, filter_response_headers,
+    header_contains_token, is_valid_subdomain, split_ws,
 };
 
 /// Default loopback bind address for `mxtp relay`.
@@ -46,8 +47,6 @@ pub const DEFAULT_MAX_STREAMS: usize = 128;
 const WS_OUTBOX_CAP: usize = 256;
 /// Per-stream response body chunk queue depth.
 const RES_BODY_CAP: usize = 32;
-/// Maximum raw bearer token bytes accepted in `Authorization`.
-const MAX_TOKEN_BYTES: usize = 4096;
 
 pub const USAGE: &str = "usage: mxtp relay --domain <domain> --tokens-file <path> [--bind <addr>] [--max-body-mb <N>] [--max-streams <N>]
        mxtp relay hash-token
@@ -221,6 +220,8 @@ pub struct RelayConfig {
     pub max_body_bytes: usize,
     pub max_streams_per_hub: usize,
     pub response_header_timeout: Duration,
+    pub request_body_idle_timeout: Duration,
+    pub request_body_total_timeout: Duration,
     pub ping_interval: Duration,
     pub pong_timeout: Duration,
 }
@@ -238,6 +239,8 @@ impl RelayConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_streams_per_hub: DEFAULT_MAX_STREAMS,
             response_header_timeout: Duration::from_secs(60),
+            request_body_idle_timeout: Duration::from_secs(30),
+            request_body_total_timeout: Duration::from_secs(300),
             ping_interval: Duration::from_secs(20),
             pong_timeout: Duration::from_secs(10),
         })
@@ -260,10 +263,33 @@ fn normalize_domain(raw: &str) -> Result<String, String> {
     Ok(d)
 }
 
-/// Extracts the single `<subdomain>` label from a `Host` header for `base_domain`.
-fn subdomain_from_host<'a>(host_header: &'a str, base_domain: &str) -> Option<&'a str> {
-    let host = host_header.trim().split(':').next()?.trim_end_matches('.');
-    // Case-insensitive suffix check against `.{base_domain}`.
+/// Extracts and lowercases the single `<subdomain>` label from a `Host` header for
+/// `base_domain`. Enforces ASCII input, valid optional `:u16` port, at most one trailing
+/// dot, and RFC 1123 single-label rules.
+fn subdomain_from_host(host_header: &str, base_domain: &str) -> Option<String> {
+    if !host_header.is_ascii() {
+        return None;
+    }
+    let trimmed = host_header.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return None;
+    }
+    let host_no_port = if let Some((h, port_str)) = trimmed.split_once(':') {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().is_err()
+        {
+            return None;
+        }
+        h
+    } else {
+        trimmed
+    };
+    // Allow at most one trailing DNS root dot; reject double dots like `example.com..`.
+    let host = host_no_port.strip_suffix('.').unwrap_or(host_no_port);
+    if host.ends_with('.') {
+        return None;
+    }
     let suffix_len = base_domain.len() + 1;
     if host.len() <= suffix_len {
         return None;
@@ -273,7 +299,8 @@ fn subdomain_from_host<'a>(host_header: &'a str, base_domain: &str) -> Option<&'
     if !suffix.starts_with('.') || !suffix[1..].eq_ignore_ascii_case(base_domain) {
         return None;
     }
-    is_valid_subdomain(prefix).then_some(prefix)
+    let slug = prefix.to_ascii_lowercase();
+    is_valid_subdomain(&slug).then_some(slug)
 }
 
 enum RelayOutbound {
@@ -437,6 +464,9 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn handle_tunnel_upgrade(state: &Arc<RelayState>, req: Request) -> Response {
+    if req.method() != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, "expected GET").into_response();
+    }
     let Some(slug) = req
         .headers()
         .get(SUBDOMAIN_HEADER)
@@ -473,6 +503,17 @@ fn handle_tunnel_upgrade(state: &Arc<RelayState>, req: Request) -> Response {
         .get(header::UPGRADE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let has_conn_upgrade = req
+        .headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| header_contains_token(v, "upgrade"));
+    let has_version_13 = req
+        .headers()
+        .get("sec-websocket-version")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "13");
     let Some(ws_key) = req
         .headers()
         .get("sec-websocket-key")
@@ -483,8 +524,8 @@ fn handle_tunnel_upgrade(state: &Arc<RelayState>, req: Request) -> Response {
     else {
         return (StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key").into_response();
     };
-    if !is_ws {
-        return (StatusCode::BAD_REQUEST, "expected WebSocket upgrade").into_response();
+    if !is_ws || !has_conn_upgrade || !has_version_13 {
+        return (StatusCode::BAD_REQUEST, "invalid WebSocket upgrade headers").into_response();
     }
 
     let accept = accept_key(&ws_key);
@@ -572,7 +613,7 @@ async fn run_tunnel_connection(
                             tracing::warn!("hub {subdomain:?} sent invalid tunnel frame; closing");
                             break;
                         };
-                        dispatch_hub_frame(&tunnel, frame).await;
+                        dispatch_hub_frame(&tunnel, frame);
                     }
                     Err(e) => {
                         tracing::debug!("hub tunnel {subdomain:?} read ended: {e}");
@@ -610,7 +651,21 @@ async fn run_tunnel_connection(
     tracing::info!("hub tunnel offline: {subdomain} (conn #{conn_id})");
 }
 
-async fn dispatch_hub_frame(tunnel: &ActiveTunnel, frame: TunnelFrame) {
+fn send_rst_only(out_tx: &mpsc::Sender<RelayOutbound>, id: u32, reason: &str) {
+    if let Ok(encoded) = (TunnelFrame::Rst {
+        id,
+        reason: reason.to_owned(),
+    })
+    .encode()
+    {
+        let _ = out_tx.try_send(RelayOutbound::Binary(encoded));
+    }
+}
+
+/// Dispatches one frame received from the hub without ever awaiting on a per-stream or
+/// outbox channel: a stalled consumer resets only its own stream and never blocks the
+/// shared tunnel reader loop.
+fn dispatch_hub_frame(tunnel: &ActiveTunnel, frame: TunnelFrame) {
     match frame {
         TunnelFrame::ResHead { id, head } => {
             let tx = {
@@ -622,6 +677,8 @@ async fn dispatch_hub_frame(tunnel: &ActiveTunnel, frame: TunnelFrame) {
             };
             if let Some(tx) = tx {
                 let _ = tx.send(Ok(head));
+            } else {
+                send_rst_only(&tunnel.out_tx, id, "unknown stream");
             }
         }
         TunnelFrame::ResBody { id, data } => {
@@ -632,17 +689,21 @@ async fn dispatch_hub_frame(tunnel: &ActiveTunnel, frame: TunnelFrame) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.get(&id).map(|s| s.body_tx.clone())
             };
-            if let Some(tx) = tx
-                && tx.send(Ok(Bytes::from(data))).await.is_err()
-            {
-                tunnel.remove_stream(id);
-                if let Ok(encoded) = (TunnelFrame::Rst {
-                    id,
-                    reason: "client disconnected".to_owned(),
-                })
-                .encode()
-                {
-                    let _ = tunnel.out_tx.try_send(RelayOutbound::Binary(encoded));
+            let Some(tx) = tx else {
+                // If an earlier Rst was dropped when out_tx was saturated, re-signal Rst
+                // immediately so the hub stops streaming into an abandoned slot.
+                send_rst_only(&tunnel.out_tx, id, "unknown stream");
+                return;
+            };
+            match tx.try_send(Ok(Bytes::from(data))) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tunnel.remove_stream(id);
+                    send_rst_only(&tunnel.out_tx, id, "slow client");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tunnel.remove_stream(id);
+                    send_rst_only(&tunnel.out_tx, id, "client disconnected");
                 }
             }
         }
@@ -661,6 +722,37 @@ async fn dispatch_hub_frame(tunnel: &ActiveTunnel, frame: TunnelFrame) {
             }
         }
         TunnelFrame::ReqHead { .. } | TunnelFrame::ReqBody { .. } | TunnelFrame::ReqEnd { .. } => {}
+    }
+}
+
+/// RAII cleanup guard active from the moment a stream is inserted into `tunnel.streams`
+/// until ownership transfers to [`TunnelResponseStream`]. Guarantees pre-header client
+/// disconnects never leak relay stream slots or hub proxy tasks.
+struct StreamGuard {
+    id: u32,
+    tunnel: Arc<ActiveTunnel>,
+    armed: bool,
+}
+
+impl StreamGuard {
+    fn new(id: u32, tunnel: Arc<ActiveTunnel>) -> Self {
+        Self {
+            id,
+            tunnel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            send_rst(&self.tunnel, self.id, "client disconnected");
+        }
     }
 }
 
@@ -707,20 +799,30 @@ async fn stream_request_body(
     id: u32,
     mut req_body: Body,
     tunnel: &ActiveTunnel,
-    max_body_bytes: usize,
+    config: &RelayConfig,
 ) -> Result<(), (StatusCode, &'static str)> {
     let mut total_bytes: usize = 0;
-    while let Some(frame_res) = req_body.frame().await {
+    let deadline = Instant::now() + config.request_body_total_timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err((StatusCode::REQUEST_TIMEOUT, "request body timed out"));
+        }
+        let wait = config.request_body_idle_timeout.min(remaining);
+        let Ok(next) = tokio::time::timeout(wait, req_body.frame()).await else {
+            return Err((StatusCode::REQUEST_TIMEOUT, "request body timed out"));
+        };
+        let Some(frame_res) = next else {
+            break;
+        };
         let Ok(frame) = frame_res else {
-            send_rst(tunnel, id, "client body read error");
             return Err((StatusCode::BAD_REQUEST, "failed reading request body"));
         };
         let Ok(data) = frame.into_data() else {
             continue;
         };
         total_bytes = total_bytes.saturating_add(data.len());
-        if total_bytes > max_body_bytes {
-            send_rst(tunnel, id, "request body too large");
+        if total_bytes > config.max_body_bytes {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
         }
         for slice in data.chunks(BODY_CHUNK_SIZE) {
@@ -735,7 +837,6 @@ async fn stream_request_body(
                     .await
                     .is_err()
             {
-                tunnel.remove_stream(id);
                 return Err((StatusCode::BAD_GATEWAY, "hub tunnel closed"));
             }
         }
@@ -747,7 +848,6 @@ async fn stream_request_body(
             .await
             .is_err()
     {
-        tunnel.remove_stream(id);
         return Err((StatusCode::BAD_GATEWAY, "hub tunnel closed"));
     }
     Ok(())
@@ -755,32 +855,23 @@ async fn stream_request_body(
 
 fn send_rst(tunnel: &ActiveTunnel, id: u32, reason: &str) {
     tunnel.remove_stream(id);
-    if let Ok(rst) = (TunnelFrame::Rst {
-        id,
-        reason: reason.to_owned(),
-    })
-    .encode()
-    {
-        let _ = tunnel.out_tx.try_send(RelayOutbound::Binary(rst));
-    }
+    send_rst_only(&tunnel.out_tx, id, reason);
 }
 
 fn build_tunnel_response(
     id: u32,
     tunnel: Arc<ActiveTunnel>,
     permit: OwnedSemaphorePermit,
-    res_head: ResHead,
+    res_head: &ResHead,
     body_rx: mpsc::Receiver<Result<Bytes, io::Error>>,
 ) -> Response {
     let status = StatusCode::from_u16(res_head.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
-    for (k, v) in res_head.headers {
-        if !is_hop_by_hop(&k)
-            && let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(&v),
-            )
-        {
+    for (k, v) in filter_response_headers(&res_head.headers) {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
             builder = builder.header(name, val);
         }
     }
@@ -796,19 +887,28 @@ fn build_tunnel_response(
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
+fn single_host_header(headers: &HeaderMap) -> Result<&str, (StatusCode, &'static str)> {
+    let mut all = headers.get_all(header::HOST).iter();
+    let Some(first) = all.next() else {
+        return Err((StatusCode::BAD_REQUEST, "missing Host header"));
+    };
+    if all.next().is_some() {
+        return Err((StatusCode::BAD_REQUEST, "multiple Host headers"));
+    }
+    first
+        .to_str()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid Host header"))
+}
+
 async fn forward_http(state: Arc<RelayState>, req: Request) -> Response {
-    let Some(host) = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-    else {
-        return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
+    let host = match single_host_header(req.headers()) {
+        Ok(h) => h.to_owned(),
+        Err(e) => return e.into_response(),
     };
     let Some(slug) = subdomain_from_host(&host, &state.config.domain) else {
         return (StatusCode::NOT_FOUND, "unknown host").into_response();
     };
-    let Some(tunnel) = state.get_tunnel(slug) else {
+    let Some(tunnel) = state.get_tunnel(&slug) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "hub offline").into_response();
     };
     let Ok(permit) = Arc::clone(&tunnel.permits).try_acquire_owned() else {
@@ -830,12 +930,12 @@ async fn forward_http(state: Arc<RelayState>, req: Request) -> Response {
         .uri()
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
-    let headers: Vec<(String, String)> = req
+    let raw_headers: Vec<(String, String)> = req
         .headers()
         .iter()
-        .filter(|(n, _)| !is_hop_by_hop(n.as_str()))
         .filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned())))
         .collect();
+    let headers = filter_request_headers(&raw_headers);
 
     let id = tunnel.alloc_stream_id();
     let (head_tx, head_rx) = oneshot::channel();
@@ -851,6 +951,7 @@ async fn forward_http(state: Arc<RelayState>, req: Request) -> Response {
                 body_tx,
             },
         );
+    let mut guard = StreamGuard::new(id, Arc::clone(&tunnel));
 
     let Ok(head_encoded) = (TunnelFrame::ReqHead {
         id,
@@ -861,7 +962,6 @@ async fn forward_http(state: Arc<RelayState>, req: Request) -> Response {
         },
     })
     .encode() else {
-        tunnel.remove_stream(id);
         return (StatusCode::BAD_REQUEST, "request headers too large").into_response();
     };
     if tunnel
@@ -870,29 +970,25 @@ async fn forward_http(state: Arc<RelayState>, req: Request) -> Response {
         .await
         .is_err()
     {
-        tunnel.remove_stream(id);
         return (StatusCode::BAD_GATEWAY, "hub tunnel closed").into_response();
     }
 
-    if let Err(err) =
-        stream_request_body(id, req.into_body(), &tunnel, state.config.max_body_bytes).await
-    {
+    if let Err(err) = stream_request_body(id, req.into_body(), &tunnel, &state.config).await {
         return err.into_response();
     }
 
     let res_head = match tokio::time::timeout(state.config.response_header_timeout, head_rx).await {
         Ok(Ok(Ok(head))) => head,
         Ok(Ok(Err(_)) | Err(_)) => {
-            tunnel.remove_stream(id);
             return (StatusCode::BAD_GATEWAY, "hub did not return a response").into_response();
         }
         Err(_) => {
-            send_rst(&tunnel, id, "response header timeout");
             return (StatusCode::GATEWAY_TIMEOUT, "hub response timed out").into_response();
         }
     };
 
-    build_tunnel_response(id, tunnel, permit, res_head, body_rx)
+    guard.disarm();
+    build_tunnel_response(id, tunnel, permit, &res_head, body_rx)
 }
 
 #[derive(Debug)]
@@ -1119,26 +1215,90 @@ mod tests {
     }
 
     #[test]
-    fn subdomain_extraction_requires_single_valid_label() {
+    fn subdomain_extraction_enforces_strict_host_parsing() {
         assert_eq!(
-            subdomain_from_host("alice.hub.example.com", "hub.example.com"),
+            subdomain_from_host("alice.hub.example.com", "hub.example.com").as_deref(),
             Some("alice")
         );
         assert_eq!(
-            subdomain_from_host("alice.hub.example.com:8443", "hub.example.com"),
+            subdomain_from_host("alice.hub.example.com:8443", "hub.example.com").as_deref(),
             Some("alice")
         );
+        // Uppercase DNS hostnames normalize to lowercase slug.
         assert_eq!(
-            subdomain_from_host("hub.example.com", "hub.example.com"),
-            None
+            subdomain_from_host("ALICE.Hub.Example.COM.", "hub.example.com").as_deref(),
+            Some("alice")
+        );
+        // Invalid ports, double trailing dots, extra labels, and non-matching hosts fail.
+        for bad in [
+            "hub.example.com",
+            "a.b.hub.example.com",
+            "evil.other.com",
+            "alice.hub.example.com:bogus",
+            "alice.hub.example.com:80@evil.com",
+            "alice.hub.example.com:99999",
+            "alice.hub.example.com:",
+            "alice.hub.example.com..",
+            "alíce.hub.example.com",
+        ] {
+            assert_eq!(
+                subdomain_from_host(bad, "hub.example.com"),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_host_header_rejects_missing_and_duplicate() {
+        let mut h = HeaderMap::new();
+        assert_eq!(
+            single_host_header(&h).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        h.append(
+            header::HOST,
+            HeaderValue::from_static("alice.hub.example.com"),
+        );
+        assert_eq!(single_host_header(&h).unwrap(), "alice.hub.example.com");
+
+        h.append(
+            header::HOST,
+            HeaderValue::from_static("bob.hub.example.com"),
         );
         assert_eq!(
-            subdomain_from_host("a.b.hub.example.com", "hub.example.com"),
-            None
+            single_host_header(&h).unwrap_err().0,
+            StatusCode::BAD_REQUEST
         );
-        assert_eq!(
-            subdomain_from_host("evil.other.com", "hub.example.com"),
-            None
+    }
+
+    #[test]
+    fn dispatch_unknown_res_body_triggers_rst() {
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let (close_tx, _close_rx) = watch::channel(false);
+        let tunnel = ActiveTunnel {
+            conn_id: 1,
+            next_stream_id: AtomicU32::new(1),
+            out_tx,
+            streams: Mutex::new(HashMap::new()),
+            permits: Arc::new(Semaphore::new(4)),
+            close_tx,
+        };
+        dispatch_hub_frame(
+            &tunnel,
+            TunnelFrame::ResBody {
+                id: 99,
+                data: b"stray".to_vec(),
+            },
         );
+        let msg = out_rx.try_recv().expect("must emit Rst for unknown stream");
+        let RelayOutbound::Binary(raw) = msg else {
+            panic!("expected binary frame");
+        };
+        assert!(matches!(
+            TunnelFrame::decode(&raw).unwrap(),
+            TunnelFrame::Rst { id: 99, .. }
+        ));
     }
 }

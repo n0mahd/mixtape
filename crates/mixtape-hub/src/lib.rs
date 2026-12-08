@@ -590,7 +590,9 @@ async fn serve_passkey(
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let tunnel_handle = match (prepared_tunnel, bound_tcp) {
-        (Some(t), Some(local_addr)) => Some(t.spawn(local_addr, stop_rx.clone())),
+        (Some(t), Some(local_addr)) => {
+            Some(t.spawn(tunnel::normalize_local_addr(local_addr), stop_rx.clone()))
+        }
         (Some(_), None) => fail("[tunnel] requires a TCP bind listener"),
         (None, _) => None,
     };

@@ -641,3 +641,293 @@ async fn relay_streams_sse_chunks_without_buffering() {
     let _ = tokio::time::timeout(Duration::from_secs(3), up_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
 }
+
+/// Regression tests for Findings #2, #4, #5, #6:
+/// - Slow client isolation (no head-of-line tunnel deadlock)
+/// - Pre-header client disconnect frees stream permit and cancels hub task
+/// - Slowloris request body hits idle timeout (`408`) and frees stream permit
+/// - Identity, `Proxy-*`, and `Connection`-nominated headers are stripped end-to-end
+/// - Duplicate `Host` headers return `400`, uppercase `Host` normalizes cleanly
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn relay_hardening_regressions_hol_disconnect_timeout_headers_and_host() {
+    use axum::body::Body;
+    use axum::http::HeaderMap;
+    use axum::response::Response;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "harden-token-0123456789";
+    let tokens = TokenStore::from_digests([("alice", hash_token_hex(token))]).unwrap();
+    let mut relay_cfg = RelayConfig::new("hub.example.test", tokens).unwrap();
+    relay_cfg.max_streams_per_hub = 2;
+    relay_cfg.request_body_idle_timeout = Duration::from_millis(250);
+    relay_cfg.request_body_total_timeout = Duration::from_secs(2);
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let (relay_stop_tx, relay_stop_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(async move {
+        serve_relay(relay_listener, relay_cfg, relay_stop_rx)
+            .await
+            .unwrap();
+    });
+
+    let slow_started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let slow_started_clone = std::sync::Arc::clone(&slow_started);
+
+    let upstream_app = axum::Router::new()
+        .route("/fast", axum::routing::get(|| async { "fast-ok" }))
+        .route(
+            "/echo-headers",
+            axum::routing::get(|headers: HeaderMap| async move {
+                let mut names: Vec<String> = headers
+                    .keys()
+                    .map(|k| k.as_str().to_ascii_lowercase())
+                    .collect();
+                names.sort();
+                names.join(",")
+            }),
+        )
+        .route(
+            "/slow-header",
+            axum::routing::get(move || {
+                let notify = std::sync::Arc::clone(&slow_started_clone);
+                async move {
+                    notify.notify_one();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    "late"
+                }
+            }),
+        )
+        .route(
+            "/flood",
+            axum::routing::get(|| async {
+                // Streams 64 chunks of 16 KiB (> RES_BODY_CAP=32) without pausing.
+                let (tx, rx) =
+                    tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    for _ in 0..64 {
+                        if tx
+                            .send(Ok(bytes::Bytes::from(vec![b'A'; 16 * 1024])))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                let stream = futures_util::stream::unfold(rx, |mut r| async move {
+                    r.recv().await.map(|item| (item, r))
+                });
+                Response::builder().body(Body::from_stream(stream)).unwrap()
+            }),
+        )
+        .route(
+            "/echo",
+            axum::routing::post(|body: String| async move { body }),
+        );
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let (up_stop_tx, mut up_stop_rx) = watch::channel(false);
+    let up_task = tokio::spawn(async move {
+        axum::serve(up_listener, upstream_app)
+            .with_graceful_shutdown(async move {
+                let _ = up_stop_rx.wait_for(|v| *v).await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let tok_file = tmp.path().join("alice.token");
+    write_mode(&tok_file, token, 0o600);
+    let relay_base = format!("http://{relay_addr}");
+    let prepared = PreparedTunnel::prepare(
+        tmp.path(),
+        &TunnelConfig::Relay {
+            relay_url: relay_base.clone(),
+            subdomain: "alice".to_owned(),
+            token_file: tok_file.to_str().unwrap().to_owned(),
+        },
+    )
+    .unwrap();
+    let (tun_stop_tx, tun_stop_rx) = watch::channel(false);
+    let tun_task = prepared.spawn(up_addr, tun_stop_rx);
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut online = false;
+    for _ in 0..40 {
+        let r = http
+            .get(format!("{relay_base}/fast"))
+            .header("host", "alice.hub.example.test")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == reqwest::StatusCode::OK {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(online, "tunnel failed to connect");
+
+    // 1. Finding #2: Stalled HTTP reader on `/flood` must NOT block `/fast`.
+    let mut stalled = TcpStream::connect(relay_addr).await.unwrap();
+    stalled
+        .write_all(
+            b"GET /flood HTTP/1.1\r\nHost: alice.hub.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    // Give `/flood` time to fill RES_BODY_CAP and trigger slow-client stream reset.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fast_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        http.get(format!("{relay_base}/fast"))
+            .header("host", "alice.hub.example.test")
+            .send(),
+    )
+    .await
+    .expect("stalled client must not deadlock tunnel")
+    .unwrap();
+    assert_eq!(fast_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(fast_resp.text().await.unwrap(), "fast-ok");
+    drop(stalled);
+
+    // 2. Finding #4a: Pre-header disconnect frees stream slots (`max_streams_per_hub = 2`).
+    for _ in 0..3 {
+        let mut s = TcpStream::connect(relay_addr).await.unwrap();
+        s.write_all(
+            b"GET /slow-header HTTP/1.1\r\nHost: alice.hub.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+            .await
+            .expect("upstream should start handling /slow-header");
+        drop(s);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_drop = http
+        .get(format!("{relay_base}/fast"))
+        .header("host", "alice.hub.example.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_drop.status(), reqwest::StatusCode::OK);
+
+    // 3. Finding #4b: Slowloris request body hits `408 Request Timeout` and frees slot.
+    let mut slow_post = TcpStream::connect(relay_addr).await.unwrap();
+    slow_post
+        .write_all(
+            b"POST /echo HTTP/1.1\r\nHost: alice.hub.example.test\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+    let mut resp_buf = vec![0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), slow_post.read(&mut resp_buf))
+        .await
+        .expect("slowloris POST must time out")
+        .unwrap();
+    let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+    assert!(
+        resp_head.starts_with("HTTP/1.1 408"),
+        "expected 408 Request Timeout, got {resp_head:?}"
+    );
+    drop(slow_post);
+
+    // 4. Finding #5: Identity, `Proxy-*`, and `Connection`-nominated headers are stripped.
+    let mut raw_hdr = TcpStream::connect(relay_addr).await.unwrap();
+    raw_hdr
+        .write_all(
+            b"GET /echo-headers HTTP/1.1\r\n\
+              Host: ALICE.hub.example.test\r\n\
+              Connection: close, X-Custom-Hop\r\n\
+              X-Custom-Hop: secret-hop\r\n\
+              Proxy-Connection: keep-alive\r\n\
+              Tailscale-User-Login: owner@github\r\n\
+              X-Forwarded-User: owner\r\n\
+              X-Keep-Me: yes\r\n\
+              \r\n",
+        )
+        .await
+        .unwrap();
+    let mut hdr_resp = String::new();
+    raw_hdr.read_to_string(&mut hdr_resp).await.unwrap();
+    // Finding #6: Uppercase `ALICE.hub.example.test` routed cleanly to `alice`!
+    assert!(
+        hdr_resp.starts_with("HTTP/1.1 200"),
+        "uppercase Host should route to alice, got {hdr_resp:?}"
+    );
+    let body = hdr_resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    assert!(body.contains("x-keep-me"), "normal header lost: {body}");
+    for forbidden in [
+        "tailscale-user-login",
+        "x-forwarded-user",
+        "proxy-connection",
+        "x-custom-hop",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "header {forbidden:?} leaked across tunnel: {body}"
+        );
+    }
+
+    // 5. Finding #6: Duplicate `Host` headers return `400 Bad Request`.
+    let mut dup_host = TcpStream::connect(relay_addr).await.unwrap();
+    dup_host
+        .write_all(
+            b"GET /fast HTTP/1.1\r\n\
+              Host: alice.hub.example.test\r\n\
+              Host: bob.hub.example.test\r\n\
+              Connection: close\r\n\
+              \r\n",
+        )
+        .await
+        .unwrap();
+    let mut dup_resp = String::new();
+    dup_host.read_to_string(&mut dup_resp).await.unwrap();
+    assert!(
+        dup_resp.starts_with("HTTP/1.1 400"),
+        "duplicate Host must return 400, got {dup_resp:?}"
+    );
+
+    let _ = tun_stop_tx.send(true);
+    let _ = up_stop_tx.send(true);
+    let _ = relay_stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), tun_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), up_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+/// Regression test (Finding #8): bracketed IPv6 loopback relay URL `http://[::1]:<port>`
+/// dials cleanly and upgrades to WebSocket.
+#[tokio::test]
+async fn relay_connects_over_bracketed_ipv6_loopback() {
+    let Ok(relay_listener) = TcpListener::bind("[::1]:0").await else {
+        // Skip only if the test host kernel has IPv6 loopback disabled.
+        return;
+    };
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let token = "ipv6-token-12345";
+    let tokens = TokenStore::from_digests([("v6", hash_token_hex(token))]).unwrap();
+    let relay_cfg = RelayConfig::new("hub.example.test", tokens).unwrap();
+    let (relay_stop_tx, relay_stop_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(async move {
+        serve_relay(relay_listener, relay_cfg, relay_stop_rx)
+            .await
+            .unwrap();
+    });
+
+    let relay_url = url::Url::parse(&format!("http://[::1]:{}", relay_addr.port())).unwrap();
+    let (mut ws_rx, mut ws_tx) = mixtape_hub::tunnel_ws::connect_websocket(&relay_url, "v6", token)
+        .await
+        .expect("bracketed IPv6 relay_url must connect and upgrade");
+    ws_tx.write_close().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), ws_rx.next_event()).await;
+
+    let _ = relay_stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}

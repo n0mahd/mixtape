@@ -9,9 +9,9 @@
 //! restarts and are intentionally unsupported.
 
 use std::collections::HashMap;
-use std::io;
-use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{self, Read as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -21,11 +21,11 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::tunnel_ws::{
     BODY_CHUNK_SIZE, ConnectError, ReqHead, ResHead, TunnelFrame, WsEvent, connect_websocket,
-    is_hop_by_hop, is_valid_subdomain,
+    filter_request_headers, filter_response_headers, is_valid_subdomain, validate_tunnel_token,
 };
 
 /// Maximum token file size accepted (8 KiB).
@@ -162,15 +162,44 @@ pub fn validate_relay_url(raw: &str) -> Result<url::Url, String> {
     }
 }
 
-/// Checks Unix file permissions (`0600`: no group or world bits) and reads a trimmed secret
-/// token from `path`.
+/// Normalizes an unspecified bind address (`0.0.0.0` or `[::]`) to its loopback
+/// counterpart (`127.0.0.1` or `[::1]`) so the local tunnel proxy always dials a valid
+/// local destination.
+#[must_use]
+pub fn normalize_local_addr(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
+        }
+        _ => addr,
+    }
+}
+
+/// Opens `path` without following symlinks (`O_NOFOLLOW`), checks Unix `0600` permissions
+/// and file size on the opened file descriptor (eliminating stat-then-read TOCTOU), and
+/// reads a bounded, zeroized secret token.
 ///
 /// # Errors
-/// Refuses missing files, non-regular files, files readable by group/others, oversized
-/// files, or empty tokens.
+/// Refuses missing files, symlinks, non-regular files, files readable by group/others,
+/// oversized files, invalid UTF-8, or empty/control-character tokens.
 pub fn read_token_file(path: &Path) -> Result<Zeroizing<String>, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("can't read tunnel token file {}: {e}", path.display()))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                format!("tunnel token file {} must not be a symlink", path.display())
+            } else {
+                format!("can't read tunnel token file {}: {e}", path.display())
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("can't inspect tunnel token file {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!(
             "tunnel token file {} must be a regular file",
@@ -193,18 +222,31 @@ pub fn read_token_file(path: &Path) -> Result<Zeroizing<String>, String> {
             meta.len()
         ));
     }
-    let raw = std::fs::read_to_string(path)
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("can't read tunnel token file {}: {e}", path.display()))?;
-    let token = Zeroizing::new(raw.trim().to_owned());
-    if token.is_empty() {
-        return Err(format!("tunnel token file {} is empty", path.display()));
-    }
-    if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
         return Err(format!(
-            "tunnel token file {} contains invalid control characters",
+            "tunnel token file {} is too large (> {MAX_TOKEN_FILE_BYTES} bytes)",
             path.display()
         ));
     }
+    let raw_vec = std::mem::take(&mut *bytes);
+    let raw = match String::from_utf8(raw_vec) {
+        Ok(s) => Zeroizing::new(s),
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            bad.zeroize();
+            return Err(format!(
+                "tunnel token file {} is not valid UTF-8",
+                path.display()
+            ));
+        }
+    };
+    let token = Zeroizing::new(raw.trim().to_owned());
+    validate_tunnel_token(&token)
+        .map_err(|reason| format!("tunnel token file {}: {reason}", path.display()))?;
     Ok(token)
 }
 
@@ -306,7 +348,11 @@ impl PreparedTunnel {
                 subdomain,
                 token,
             } => tokio::spawn(supervise_relay(
-                relay_url, subdomain, token, local_addr, stop_rx,
+                relay_url,
+                subdomain,
+                token,
+                normalize_local_addr(local_addr),
+                stop_rx,
             )),
         }
     }
@@ -420,6 +466,7 @@ pub async fn run_relay_once(
         }
     });
 
+    let local_addr = normalize_local_addr(local_addr);
     let base_local = Arc::new(format!("http://{local_addr}"));
     let mut active: HashMap<u32, ActiveStream> = HashMap::new();
 
@@ -447,7 +494,7 @@ pub async fn run_relay_once(
                             &client,
                             &base_local,
                             &out_tx,
-                        ).await;
+                        );
                     }
                     Err(e) => {
                         break Err(ConnectError::Transport(format!("tunnel read error: {e}")));
@@ -502,7 +549,20 @@ async fn send_frame(out_tx: &mpsc::Sender<WsOutbound>, frame: &TunnelFrame) {
     }
 }
 
-async fn handle_incoming_frame(
+fn try_send_rst(out_tx: &mpsc::Sender<WsOutbound>, id: u32, reason: &str) {
+    if let Ok(encoded) = (TunnelFrame::Rst {
+        id,
+        reason: reason.to_owned(),
+    })
+    .encode()
+    {
+        let _ = out_tx.try_send(WsOutbound::Binary(encoded));
+    }
+}
+
+/// Dispatches an incoming tunnel frame without ever blocking the shared WebSocket reader
+/// loop: per-stream backpressure or overflow resets only that stream.
+fn handle_incoming_frame(
     frame: TunnelFrame,
     active: &mut HashMap<u32, ActiveStream>,
     client: &reqwest::Client,
@@ -515,14 +575,7 @@ async fn handle_incoming_frame(
     match frame {
         TunnelFrame::ReqHead { id, head } => {
             if active.len() >= MAX_CONCURRENT_STREAMS {
-                send_frame(
-                    out_tx,
-                    &TunnelFrame::Rst {
-                        id,
-                        reason: "hub stream limit reached".to_owned(),
-                    },
-                )
-                .await;
+                try_send_rst(out_tx, id, "hub stream limit reached");
                 return;
             }
             if active.contains_key(&id) {
@@ -545,27 +598,28 @@ async fn handle_incoming_frame(
             );
         }
         TunnelFrame::ReqBody { id, data } => {
-            let mut overflow = false;
+            let mut reset_reason: Option<&'static str> = None;
             if let Some(stream) = active.get_mut(&id) {
                 stream.body_bytes = stream.body_bytes.saturating_add(data.len());
                 if stream.body_bytes > MAX_REQUEST_BODY_BYTES {
-                    overflow = true;
+                    reset_reason = Some("request body exceeds limit");
                 } else if let Some(tx) = &stream.body_tx {
-                    let _ = tx.send(Ok(Bytes::from(data))).await;
+                    match tx.try_send(Ok(Bytes::from(data))) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            reset_reason = Some("stream request buffer full");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            reset_reason = Some("upstream closed");
+                        }
+                    }
                 }
             }
-            if overflow {
+            if let Some(reason) = reset_reason {
                 if let Some(s) = active.remove(&id) {
                     s.task.abort();
                 }
-                send_frame(
-                    out_tx,
-                    &TunnelFrame::Rst {
-                        id,
-                        reason: "request body exceeds limit".to_owned(),
-                    },
-                )
-                .await;
+                try_send_rst(out_tx, id, reason);
             }
         }
         TunnelFrame::ReqEnd { id } => {
@@ -636,13 +690,11 @@ async fn proxy_request(
         format!("/{}", head.uri)
     };
     let mut req = client.request(method, format!("{base_local}{uri}"));
-    for (k, v) in head.headers {
-        if !is_hop_by_hop(&k)
-            && let (Ok(name), Ok(val)) = (
-                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-                reqwest::header::HeaderValue::from_str(&v),
-            )
-        {
+    for (k, v) in filter_request_headers(&head.headers) {
+        if let (Ok(name), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&v),
+        ) {
             req = req.header(name, val);
         }
     }
@@ -661,12 +713,12 @@ async fn proxy_request(
     };
 
     let status = resp.status().as_u16();
-    let headers: Vec<(String, String)> = resp
+    let raw_headers: Vec<(String, String)> = resp
         .headers()
         .iter()
-        .filter(|(n, _)| !is_hop_by_hop(n.as_str()))
         .filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned())))
         .collect();
+    let headers = filter_response_headers(&raw_headers);
     send_frame(
         &out_tx,
         &TunnelFrame::ResHead {
@@ -836,6 +888,28 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let tok = read_token_file(&path).unwrap();
         assert_eq!(tok.as_str(), "super-secret-token");
+
+        // Regression test (Finding #7): symlinks are refused via O_NOFOLLOW.
+        let link = dir.path().join("link.token");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let sym_err = read_token_file(&link).unwrap_err();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+    }
+
+    #[test]
+    fn normalize_local_addr_maps_unspecified_to_loopback() {
+        assert_eq!(
+            normalize_local_addr("0.0.0.0:7443".parse().unwrap()),
+            "127.0.0.1:7443".parse().unwrap()
+        );
+        assert_eq!(
+            normalize_local_addr("[::]:7443".parse().unwrap()),
+            "[::1]:7443".parse().unwrap()
+        );
+        assert_eq!(
+            normalize_local_addr("127.0.0.1:8080".parse().unwrap()),
+            "127.0.0.1:8080".parse().unwrap()
+        );
     }
 
     #[test]

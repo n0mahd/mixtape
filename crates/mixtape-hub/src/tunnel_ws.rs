@@ -2,14 +2,16 @@
 //! the hub's outbound relay adapter (`tunnel.rs`) and the `mxtp relay` server (`relay.rs`).
 //!
 //! Uses only crates already present in the workspace lockfile (`tokio`, `tokio-rustls`,
-//! `rustls-platform-verifier`, `sha1`, `base64`, `serde_json`, `getrandom`).
+//! `rustls-platform-verifier`, `sha1`, `base64`, `serde_json`, `getrandom`, `bytes`).
 
+use std::collections::HashSet;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
+use bytes::{Buf as _, BytesMut};
 use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
@@ -30,6 +32,10 @@ pub const SUBDOMAIN_HEADER: &str = "x-mixtape-subdomain";
 
 /// Maximum single WebSocket frame or reassembled binary message (256 KiB).
 pub const MAX_WS_FRAME: usize = 256 * 1024;
+/// Maximum number of fragments allowed in a single fragmented WebSocket message.
+pub const MAX_FRAGMENTS: usize = 64;
+/// Maximum raw tunnel bearer token length (bytes).
+pub const MAX_TOKEN_BYTES: usize = 4096;
 /// Maximum HTTP upgrade handshake response bytes (16 KiB).
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 /// Maximum serialized request/response header block (64 KiB).
@@ -85,21 +91,103 @@ pub fn is_valid_subdomain(slug: &str) -> bool {
     !matches!(slug, "www" | "relay" | "admin")
 }
 
-/// Returns true for RFC 9110 §7.6.1 hop-by-hop headers that must not be forwarded across
-/// proxy boundaries.
+/// Validates a raw bearer token before placing it in an HTTP `Authorization` header.
+///
+/// # Errors
+/// Empty token, oversized token, or any ASCII control characters (including CR/LF/NUL).
+pub fn validate_tunnel_token(token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Err("tunnel token cannot be empty".to_owned());
+    }
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err("tunnel token is too long".to_owned());
+    }
+    if token.bytes().any(|b| b.is_ascii_control() || b == 0x7f) {
+        return Err("tunnel token contains invalid control characters".to_owned());
+    }
+    Ok(())
+}
+
+/// Returns true for RFC 9110 §7.6.1 hop-by-hop headers (including all `proxy-*` headers)
+/// that must not be forwarded across proxy boundaries.
 #[must_use]
 pub fn is_hop_by_hop(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-    )
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("proxy-")
+        || matches!(
+            lower.as_str(),
+            "connection" | "keep-alive" | "te" | "trailers" | "transfer-encoding" | "upgrade"
+        )
+}
+
+/// Returns true for proxy/Tailscale identity headers that must be stripped at untrusted
+/// tunnel boundaries as defense in depth.
+#[must_use]
+pub fn is_stripped_identity_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("tailscale-") || lower == "x-forwarded-user"
+}
+
+/// Collects lowercase header names nominated in any `Connection` header values per
+/// RFC 9110 §7.6.1 so they are stripped alongside standard hop-by-hop headers.
+#[must_use]
+pub fn connection_nominated<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> HashSet<String> {
+    let mut nominated = HashSet::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let clean = token.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    nominated.insert(clean);
+                }
+            }
+        }
+    }
+    nominated
+}
+
+/// Filters HTTP request headers for forwarding across a tunnel boundary: strips RFC 9110
+/// hop-by-hop headers (`proxy-*`, `connection`, `Connection`-nominated headers) AND
+/// untrusted identity headers (`tailscale-*`, `x-forwarded-user`).
+#[must_use]
+pub fn filter_request_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let nominated = connection_nominated(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !is_hop_by_hop(&lower)
+                && !nominated.contains(&lower)
+                && !is_stripped_identity_header(&lower)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Filters HTTP response headers for forwarding across a tunnel boundary: strips RFC 9110
+/// hop-by-hop headers (`proxy-*`, `connection`, `Connection`-nominated headers).
+#[must_use]
+pub fn filter_response_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let nominated = connection_nominated(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !is_hop_by_hop(&lower) && !nominated.contains(&lower)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Returns true if a comma-separated `Connection` header value contains `token`
+/// (case-insensitive).
+#[must_use]
+pub fn header_contains_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
 /// Returns true if `host` is a known ephemeral random-subdomain tunnel host whose hostname
@@ -290,16 +378,25 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncIo for T {}
 /// Boxed async stream returned by [`connect_websocket`].
 pub type BoxedIo = Pin<Box<dyn AsyncIo>>;
 
-/// Reads RFC 6455 WebSocket frames from an async reader.
+/// Cancellation-safe reader of RFC 6455 WebSocket frames.
+///
+/// Buffers partial reads in `buf` via `AsyncReadExt::read_buf` and stores in-progress
+/// fragmented message state across interleaved control frames so `next_event()` is safe
+/// to poll inside `tokio::select!`.
 pub struct WsReader<R> {
     reader: R,
+    buf: BytesMut,
     expect_masked: bool,
+    assembled: Option<Vec<u8>>,
+    fragments: usize,
 }
 
 impl<R> std::fmt::Debug for WsReader<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WsReader")
             .field("expect_masked", &self.expect_masked)
+            .field("buffered_bytes", &self.buf.len())
+            .field("fragments", &self.fragments)
             .finish_non_exhaustive()
     }
 }
@@ -328,7 +425,10 @@ pub fn split_ws<S: AsyncRead + AsyncWrite + Unpin>(
     (
         WsReader {
             reader: r,
+            buf: BytesMut::with_capacity(8192),
             expect_masked: !is_client,
+            assembled: None,
+            fragments: 0,
         },
         WsWriter {
             writer: w,
@@ -337,130 +437,184 @@ pub fn split_ws<S: AsyncRead + AsyncWrite + Unpin>(
     )
 }
 
-impl<R: AsyncRead + Unpin> WsReader<R> {
-    async fn read_raw_frame(&mut self, allow_eof: bool) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
-        let mut header = [0u8; 2];
-        match self.reader.read_exact(&mut header).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && allow_eof => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        let fin = header[0] & 0x80 != 0;
-        if header[0] & 0x70 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected WebSocket RSV bits",
-            ));
-        }
-        let opcode = header[0] & 0x0f;
-        let masked = header[1] & 0x80 != 0;
-        if masked != self.expect_masked {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "WebSocket frame masking mismatch",
-            ));
-        }
-        let len: usize = match header[1] & 0x7f {
-            n @ 0..=125 => usize::from(n),
-            126 => {
-                let mut ext = [0u8; 2];
-                self.reader.read_exact(&mut ext).await?;
-                usize::from(u16::from_be_bytes(ext))
+/// Attempts to parse one complete RFC 6455 frame from `buf` without advancing `buf` unless
+/// the entire frame is present. Rejects invalid headers/oversized frames immediately.
+fn try_parse_frame(
+    buf: &mut BytesMut,
+    expect_masked: bool,
+) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let fin = buf[0] & 0x80 != 0;
+    if buf[0] & 0x70 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected WebSocket RSV bits",
+        ));
+    }
+    let opcode = buf[0] & 0x0f;
+    let masked = buf[1] & 0x80 != 0;
+    if masked != expect_masked {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebSocket frame masking mismatch",
+        ));
+    }
+    let len_code = buf[1] & 0x7f;
+    let (len, mut offset): (usize, usize) = match len_code {
+        n @ 0..=125 => (usize::from(n), 2),
+        126 => {
+            if buf.len() < 4 {
+                return Ok(None);
             }
-            127 => {
-                let mut ext = [0u8; 8];
-                self.reader.read_exact(&mut ext).await?;
-                usize::try_from(u64::from_be_bytes(ext)).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame too large")
-                })?
+            (usize::from(u16::from_be_bytes([buf[2], buf[3]])), 4)
+        }
+        127 => {
+            if buf.len() < 10 {
+                return Ok(None);
             }
-            _ => unreachable!(),
-        };
-        if len > MAX_WS_FRAME {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "WebSocket frame exceeds limit",
-            ));
+            let raw = u64::from_be_bytes([
+                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            ]);
+            let len = usize::try_from(raw).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame too large")
+            })?;
+            (len, 10)
         }
-        let mask = if masked {
-            let mut m = [0u8; 4];
-            self.reader.read_exact(&mut m).await?;
-            Some(m)
-        } else {
-            None
-        };
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            self.reader.read_exact(&mut payload).await?;
-        }
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i & 3];
-            }
-        }
-        Ok(Some((fin, opcode, payload)))
+        _ => unreachable!(),
+    };
+    if len > MAX_WS_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebSocket frame exceeds limit",
+        ));
+    }
+    let mask_len = if masked { 4 } else { 0 };
+    let total = offset
+        .checked_add(mask_len)
+        .and_then(|v| v.checked_add(len))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame overflow"))?;
+    if buf.len() < total {
+        return Ok(None);
     }
 
-    /// Reads the next WebSocket event (reassembling fragmented binary messages up to
-    /// [`MAX_WS_FRAME`]). Returns `Ok(None)` on clean EOF.
+    let mask = if masked {
+        let m = [
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ];
+        offset += 4;
+        Some(m)
+    } else {
+        None
+    };
+
+    let mut payload = buf[offset..offset + len].to_vec();
+    buf.advance(total);
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Ok(Some((fin, opcode, payload)))
+}
+
+impl<R: AsyncRead + Unpin> WsReader<R> {
+    /// Reads the next WebSocket event in a cancellation-safe manner (reassembling
+    /// fragmented binary messages up to [`MAX_WS_FRAME`] and [`MAX_FRAGMENTS`], even when
+    /// control frames are interleaved). Returns `Ok(None)` on clean EOF.
     ///
     /// # Errors
-    /// Protocol violation, oversized frame, or underlying I/O error.
+    /// Protocol violation, oversized frame, excessive fragments, or underlying I/O error.
     pub async fn next_event(&mut self) -> io::Result<Option<WsEvent>> {
-        let mut assembled: Option<Vec<u8>> = None;
         loop {
-            let Some((fin, opcode, payload)) = self.read_raw_frame(assembled.is_none()).await?
-            else {
-                return Ok(None);
-            };
-            // Control frames may be interleaved with fragmented data frames (RFC 6455 §5.5).
-            match opcode {
-                OP_PING if fin && payload.len() <= 125 => return Ok(Some(WsEvent::Ping(payload))),
-                OP_PONG if fin && payload.len() <= 125 => return Ok(Some(WsEvent::Pong(payload))),
-                OP_PING | OP_PONG => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid WebSocket control frame",
-                    ));
+            if let Some((fin, opcode, payload)) =
+                try_parse_frame(&mut self.buf, self.expect_masked)?
+            {
+                if let Some(event) = self.handle_frame(fin, opcode, payload)? {
+                    return Ok(Some(event));
                 }
-                OP_CLOSE => return Ok(Some(WsEvent::Close)),
-                OP_BINARY => {
-                    if assembled.is_some() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "nested fragmented WebSocket message",
-                        ));
-                    }
-                    if fin {
-                        return Ok(Some(WsEvent::Binary(payload)));
-                    }
-                    assembled = Some(payload);
-                }
-                OP_CONTINUATION => {
-                    let Some(buf) = assembled.as_mut() else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "unexpected WebSocket continuation frame",
-                        ));
-                    };
-                    if buf.len().saturating_add(payload.len()) > MAX_WS_FRAME {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "fragmented WebSocket message exceeds limit",
-                        ));
-                    }
-                    buf.extend_from_slice(&payload);
-                    if fin {
-                        return Ok(Some(WsEvent::Binary(assembled.take().unwrap_or_default())));
-                    }
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unsupported WebSocket opcode {opcode:#x}"),
-                    ));
-                }
+                continue;
             }
+            let n = self.reader.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                if self.buf.is_empty() && self.assembled.is_none() {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated WebSocket frame at EOF",
+                ));
+            }
+        }
+    }
+
+    fn handle_frame(
+        &mut self,
+        fin: bool,
+        opcode: u8,
+        payload: Vec<u8>,
+    ) -> io::Result<Option<WsEvent>> {
+        // Control frames (Ping, Pong, Close) must never be fragmented and must be <= 125 bytes
+        // per RFC 6455 §5.5, and may interleave with fragmented data frames.
+        match opcode {
+            OP_PING if fin && payload.len() <= 125 => Ok(Some(WsEvent::Ping(payload))),
+            OP_PONG if fin && payload.len() <= 125 => Ok(Some(WsEvent::Pong(payload))),
+            OP_CLOSE if fin && payload.len() <= 125 => Ok(Some(WsEvent::Close)),
+            OP_PING | OP_PONG | OP_CLOSE => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid WebSocket control frame",
+            )),
+            OP_BINARY => {
+                if self.assembled.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "nested fragmented WebSocket message",
+                    ));
+                }
+                if fin {
+                    return Ok(Some(WsEvent::Binary(payload)));
+                }
+                self.assembled = Some(payload);
+                self.fragments = 1;
+                Ok(None)
+            }
+            OP_CONTINUATION => {
+                let Some(buf) = self.assembled.as_mut() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected WebSocket continuation frame",
+                    ));
+                };
+                self.fragments += 1;
+                if self.fragments > MAX_FRAGMENTS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "fragmented WebSocket message exceeds fragment limit",
+                    ));
+                }
+                if buf.len().saturating_add(payload.len()) > MAX_WS_FRAME {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "fragmented WebSocket message exceeds limit",
+                    ));
+                }
+                buf.extend_from_slice(&payload);
+                if fin {
+                    self.fragments = 0;
+                    return Ok(Some(WsEvent::Binary(
+                        self.assembled.take().unwrap_or_default(),
+                    )));
+                }
+                Ok(None)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported WebSocket opcode {opcode:#x}"),
+            )),
         }
     }
 }
@@ -630,14 +784,25 @@ async fn verify_handshake_response(io: &mut BoxedIo, key: &str) -> Result<(), Co
         )));
     }
     let want_accept = accept_key(key);
-    let accepted = lines.any(|l| {
-        l.split_once(':').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == want_accept
-        })
-    });
-    if !accepted {
+    let mut got_accept = false;
+    let mut got_upgrade = false;
+    let mut got_connection = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("sec-websocket-accept") && v == want_accept {
+                got_accept = true;
+            } else if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
+                got_upgrade = true;
+            } else if k.eq_ignore_ascii_case("connection") && header_contains_token(v, "upgrade") {
+                got_connection = true;
+            }
+        }
+    }
+    if !got_accept || !got_upgrade || !got_connection {
         return Err(ConnectError::Transport(
-            "relay sent invalid Sec-WebSocket-Accept".to_owned(),
+            "relay sent incomplete WebSocket upgrade headers".to_owned(),
         ));
     }
     Ok(())
@@ -645,14 +810,24 @@ async fn verify_handshake_response(io: &mut BoxedIo, key: &str) -> Result<(), Co
 
 /// Opens an authenticated outbound WebSocket tunnel connection to `relay_url`.
 ///
+/// Validates `subdomain` and `token` (preventing CRLF header injection) and handles
+/// bracketed IPv6 literals such as `http://[::1]:8443`.
+///
 /// # Errors
 /// Returns [`ConnectError::Rejected`] on `401`/`403` and [`ConnectError::Transport`] on
-/// network, TLS, or WebSocket handshake failures.
+/// invalid parameters, network, TLS, or WebSocket handshake failures.
 pub async fn connect_websocket(
     relay_url: &url::Url,
     subdomain: &str,
     token: &str,
 ) -> Result<(WsReader<ReadHalf<BoxedIo>>, WsWriter<WriteHalf<BoxedIo>>), ConnectError> {
+    if !is_valid_subdomain(subdomain) {
+        return Err(ConnectError::Transport(format!(
+            "invalid subdomain {subdomain:?}"
+        )));
+    }
+    validate_tunnel_token(token).map_err(ConnectError::Transport)?;
+
     let use_tls = match relay_url.scheme() {
         "https" => true,
         "http" => false,
@@ -662,26 +837,30 @@ pub async fn connect_websocket(
             )));
         }
     };
-    let host = relay_url
+    let raw_host = relay_url
         .host_str()
         .ok_or_else(|| ConnectError::Transport("relay_url has no host".to_owned()))?;
+    // `url::Url::host_str()` includes `[` and `]` around IPv6 literals. Keep brackets for
+    // the HTTP `Host` header, but strip them for `TcpStream::connect` and TLS `ServerName`.
+    let dial_host = raw_host.trim_matches(['[', ']']);
     let port = relay_url.port().unwrap_or(if use_tls { 443 } else { 80 });
     let host_header = if relay_url.port().is_some() {
-        format!("{host}:{port}")
+        format!("{raw_host}:{port}")
     } else {
-        host.to_owned()
+        raw_host.to_owned()
     };
     let request_path = format!("{}{TUNNEL_PATH}", relay_url.path().trim_end_matches('/'));
 
     let connect_fut = async {
-        let tcp = TcpStream::connect((host, port))
+        let tcp = TcpStream::connect((dial_host, port))
             .await
-            .map_err(|e| ConnectError::Transport(format!("connect {host}:{port}: {e}")))?;
+            .map_err(|e| ConnectError::Transport(format!("connect {dial_host}:{port}: {e}")))?;
         let _ = tcp.set_nodelay(true);
         let mut io: BoxedIo = if use_tls {
             let connector = build_tls_connector().map_err(ConnectError::Transport)?;
-            let server_name = ServerName::try_from(host.to_owned())
-                .map_err(|e| ConnectError::Transport(format!("invalid TLS host {host:?}: {e}")))?;
+            let server_name = ServerName::try_from(dial_host.to_owned()).map_err(|e| {
+                ConnectError::Transport(format!("invalid TLS host {dial_host:?}: {e}"))
+            })?;
             let tls = connector
                 .connect(server_name, tcp)
                 .await
@@ -726,6 +905,20 @@ pub async fn connect_websocket(
 mod tests {
     use super::*;
 
+    fn raw_unmasked_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f));
+        let len = payload.len();
+        if len < 126 {
+            out.push(u8::try_from(len).unwrap());
+        } else {
+            out.push(0x7e);
+            out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
     #[test]
     fn rfc6455_accept_key_vector() {
         assert_eq!(
@@ -763,6 +956,32 @@ mod tests {
         assert!(!is_ephemeral_tunnel_host("hub.example.com"));
         assert!(!is_ephemeral_tunnel_host("alice.hub.mixtapeai.dev"));
         assert!(!is_ephemeral_tunnel_host("localhost"));
+    }
+
+    #[test]
+    fn header_filtering_strips_identity_proxy_and_connection_nominated_headers() {
+        let raw = vec![
+            ("host".to_owned(), "alice.hub.example.com".to_owned()),
+            (
+                "connection".to_owned(),
+                "keep-alive, X-Custom-Hop".to_owned(),
+            ),
+            ("x-custom-hop".to_owned(), "drop-me".to_owned()),
+            ("proxy-connection".to_owned(), "keep-alive".to_owned()),
+            ("tailscale-user-login".to_owned(), "owner@github".to_owned()),
+            ("tailscale-user-name".to_owned(), "Owner".to_owned()),
+            ("x-forwarded-user".to_owned(), "owner".to_owned()),
+            ("cookie".to_owned(), "__Host-mixtape=abc".to_owned()),
+        ];
+        let req_filtered = filter_request_headers(&raw);
+        let keys: Vec<&str> = req_filtered.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["host", "cookie"]);
+
+        let resp_filtered = filter_response_headers(&raw);
+        let resp_keys: Vec<&str> = resp_filtered.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(!resp_keys.contains(&"connection"));
+        assert!(!resp_keys.contains(&"x-custom-hop"));
+        assert!(!resp_keys.contains(&"proxy-connection"));
     }
 
     #[test]
@@ -839,5 +1058,130 @@ mod tests {
 
         cw.write_close().await.unwrap();
         assert_eq!(sr.next_event().await.unwrap(), Some(WsEvent::Close));
+    }
+
+    /// Regression test (Finding #1): cancelling `next_event()` mid-frame inside
+    /// `tokio::select!` must preserve already-read bytes and never desynchronize framing.
+    #[tokio::test]
+    async fn ws_reader_is_cancellation_safe_mid_frame() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let (mut cr, _cw) = split_ws(client_io, true);
+
+        let full_frame = raw_unmasked_frame(true, OP_BINARY, b"hello-cancellation-safe-world!");
+        let split_at = 7;
+
+        // Write only the first 7 bytes (header + partial payload).
+        server_io.write_all(&full_frame[..split_at]).await.unwrap();
+
+        // Race `cr.next_event()` against a short timer so it reads partial bytes and gets cancelled!
+        tokio::select! {
+            _ = cr.next_event() => panic!("frame is incomplete, must not complete yet"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+
+        // Now write the rest of the frame plus a second frame back-to-back.
+        server_io.write_all(&full_frame[split_at..]).await.unwrap();
+        server_io
+            .write_all(&raw_unmasked_frame(true, OP_BINARY, b"second-frame"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cr.next_event().await.unwrap(),
+            Some(WsEvent::Binary(b"hello-cancellation-safe-world!".to_vec()))
+        );
+        assert_eq!(
+            cr.next_event().await.unwrap(),
+            Some(WsEvent::Binary(b"second-frame".to_vec()))
+        );
+    }
+
+    /// Regression test (Finding #3): fragmented binary messages survive interleaved
+    /// Ping/Pong control frames; invalid `OP_CLOSE` and >`MAX_FRAGMENTS` are rejected.
+    #[tokio::test]
+    async fn ws_reader_handles_interleaved_pings_and_enforces_close_and_fragment_limits() {
+        // 1. Fragmented message with interleaved Ping and Pong.
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let (mut cr, _cw) = split_ws(client_io, true);
+        server_io
+            .write_all(&raw_unmasked_frame(false, OP_BINARY, b"part1-"))
+            .await
+            .unwrap();
+        server_io
+            .write_all(&raw_unmasked_frame(true, OP_PING, b"p1"))
+            .await
+            .unwrap();
+        server_io
+            .write_all(&raw_unmasked_frame(false, OP_CONTINUATION, b"part2-"))
+            .await
+            .unwrap();
+        server_io
+            .write_all(&raw_unmasked_frame(true, OP_PONG, b"p2"))
+            .await
+            .unwrap();
+        server_io
+            .write_all(&raw_unmasked_frame(true, OP_CONTINUATION, b"part3"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cr.next_event().await.unwrap(),
+            Some(WsEvent::Ping(b"p1".to_vec()))
+        );
+        assert_eq!(
+            cr.next_event().await.unwrap(),
+            Some(WsEvent::Pong(b"p2".to_vec()))
+        );
+        assert_eq!(
+            cr.next_event().await.unwrap(),
+            Some(WsEvent::Binary(b"part1-part2-part3".to_vec()))
+        );
+
+        // 2. Fragmented OP_CLOSE (`!fin`) is rejected.
+        let (c2, mut s2) = tokio::io::duplex(1024);
+        let (mut r2, _) = split_ws(c2, true);
+        s2.write_all(&raw_unmasked_frame(false, OP_CLOSE, b""))
+            .await
+            .unwrap();
+        assert!(r2.next_event().await.is_err());
+
+        // 3. Oversized OP_CLOSE (`> 125` bytes) is rejected.
+        let (c3, mut s3) = tokio::io::duplex(1024);
+        let (mut r3, _) = split_ws(c3, true);
+        s3.write_all(&raw_unmasked_frame(true, OP_CLOSE, &[b'x'; 126]))
+            .await
+            .unwrap();
+        assert!(r3.next_event().await.is_err());
+
+        // 4. Exceeding MAX_FRAGMENTS (e.g. 0-byte continuation flood) is rejected.
+        let (c4, mut s4) = tokio::io::duplex(8192);
+        let (mut r4, _) = split_ws(c4, true);
+        s4.write_all(&raw_unmasked_frame(false, OP_BINARY, b"a"))
+            .await
+            .unwrap();
+        for _ in 0..MAX_FRAGMENTS {
+            s4.write_all(&raw_unmasked_frame(false, OP_CONTINUATION, b""))
+                .await
+                .unwrap();
+        }
+        assert!(r4.next_event().await.is_err());
+    }
+
+    /// Regression test (Finding #8): `connect_websocket` rejects CRLF tokens and invalid
+    /// subdomains before dialing.
+    #[tokio::test]
+    async fn connect_websocket_rejects_crlf_token_and_bad_subdomain() {
+        let url = url::Url::parse("http://127.0.0.1:1").unwrap();
+        assert!(
+            connect_websocket(&url, "alice", "good\r\nX-Injected: 1")
+                .await
+                .is_err()
+        );
+        assert!(
+            connect_websocket(&url, "alice\r\nEvil: 1", "token")
+                .await
+                .is_err()
+        );
+        assert!(connect_websocket(&url, "BAD_SLUG", "token").await.is_err());
     }
 }

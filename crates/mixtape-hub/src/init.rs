@@ -218,20 +218,7 @@ fn parse_args(args: &[String]) -> Result<InitOptions, String> {
 }
 
 fn toml_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    toml::Value::String(value.to_owned()).to_string()
 }
 
 fn render_toml(
@@ -304,7 +291,7 @@ pub fn run_init(home: &Path, args: &[String]) -> Result<InitReport, String> {
         .config
         .as_deref()
         .map_or_else(|| crate::config_path(home), |p| expand(home, p));
-    if config_path.exists() && !opts.force {
+    if config_path.symlink_metadata().is_ok() && !opts.force {
         return Err(format!(
             "{} already exists (pass --force to overwrite)",
             config_path.display()
@@ -429,4 +416,37 @@ pub fn run_cli(home: &Path, args: &[String]) {
         "\nNext step:\n\n  mxtp hub\n\nOn first start with no passkey yet, `mxtp hub` prints a one-time 15-minute setup link for {}.",
         report.public_url
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test (Finding #9): TOML escaping handles control characters safely and
+    /// `--force` refuses overwriting a dangling symlink.
+    #[test]
+    fn toml_escaping_handles_control_chars_and_refuses_dangling_symlink() {
+        let escaped = toml_string("a\x08b\x0cc\"d\\e");
+        let parsed: toml::Value = toml::from_str(&format!("v = {escaped}")).unwrap();
+        assert_eq!(parsed["v"].as_str(), Some("a\x08b\x0cc\"d\\e"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dangling = tmp.path().join("hub.toml");
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist"), &dangling).unwrap();
+        assert!(!dangling.exists());
+        assert!(dangling.symlink_metadata().is_ok());
+
+        let args: Vec<String> = [
+            "--local",
+            "--config",
+            dangling.to_str().unwrap(),
+            "--knowledge",
+            tmp.path().join("Knowledge").to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let err = run_init(tmp.path(), &args).unwrap_err();
+        assert!(err.contains("--force"), "{err}");
+    }
 }
