@@ -159,7 +159,8 @@ fn source_commit<'a>(manifest: &'a Manifest, id: &SourceId) -> Option<&'a str> {
 
 fn compact_summary(raw: &str) -> String {
     const MAX_CHARS: usize = 96;
-    let clean: String = raw
+    let masked = mixtape_core::catalog::secret::mask_secrets(raw);
+    let clean: String = masked
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
@@ -4941,6 +4942,19 @@ pub(crate) mod tests {
             machines_page.contains(r#"aria-label="Pair workstation""#),
             "{machines_page}"
         );
+    }
+
+    #[test]
+    fn compact_summary_masks_secrets_in_commit_subjects() {
+        let token = format!("ghp_{}", "a1b2c3".repeat(6));
+        let raw = format!("Update config with {token} and API_KEY=topsecret123");
+        let out = super::compact_summary(&raw);
+        assert!(!out.contains(&token), "secret leaked in summary: {out}");
+        assert!(
+            !out.contains("topsecret123"),
+            "env secret leaked in summary: {out}"
+        );
+        assert!(out.contains("Update config with"), "{out}");
     }
 }
 crate::change::csrf_field!(ReviewForm, PairForm, MachineNameForm);

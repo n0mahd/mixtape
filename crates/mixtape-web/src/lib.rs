@@ -1664,9 +1664,10 @@ async fn memory_detail(
     page.is_detail = true;
     q.apply(&mut page, &s);
     // Any store-backed note (global or imported `memory/projects/<project>/...`) can be edited.
+    let name_pct = library::pct(&name);
     page.edit_href = (s.writer.is_some() && v.can_delete).then(|| match &scope {
-        Scope::Global => format!("/memory/{name}/edit"),
-        Scope::Project(p) => format!("/memory/{name}/edit?scope={p}"),
+        Scope::Global => format!("/memory/{name_pct}/edit"),
+        Scope::Project(p) => format!("/memory/{name_pct}/edit?scope={p}"),
     });
     Ok(Html(MemoryDetailPage { page, v }.render()?))
 }

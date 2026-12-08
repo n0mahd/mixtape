@@ -99,17 +99,26 @@ pub(crate) fn resolve_single(
     file: &str,
 ) -> Result<DeleteTarget, String> {
     let page = if file.is_empty() {
-        catalog
+        let mut matches = catalog
             .memory
             .iter()
-            .find(|m| m.in_store() && m.name == name)
+            .filter(|m| m.in_store() && m.name == name);
+        let first = matches
+            .next()
+            .ok_or_else(|| "That note isn't in Mixtape any more.".to_owned())?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "More than one note is named {name}; specify its file path."
+            ));
+        }
+        first
     } else {
         catalog
             .memory
             .iter()
             .find(|m| m.in_store() && m.name == name && m.file == file)
-    }
-    .ok_or_else(|| "That note isn't in Mixtape any more.".to_owned())?;
+            .ok_or_else(|| "That note isn't in Mixtape any more.".to_owned())?
+    };
     if !validate_memory_rel(&page.file) {
         return Err("That note can't be deleted here.".to_owned());
     }

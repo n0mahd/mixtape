@@ -1326,11 +1326,15 @@ fn memory_item(
             matches!(&m.scope, Scope::Project(p) if p.as_str() == scope_raw)
         }
     })?;
+    let name_pct = crate::library::pct(name);
     let (view, edit) = match &page.scope {
-        Scope::Global => (format!("/memory/{name}"), format!("/memory/{name}/edit")),
+        Scope::Global => (
+            format!("/memory/{name_pct}"),
+            format!("/memory/{name_pct}/edit"),
+        ),
         Scope::Project(p) => (
-            format!("/memory/{name}?scope={p}"),
-            format!("/memory/{name}/edit?scope={p}"),
+            format!("/memory/{name_pct}?scope={p}"),
+            format!("/memory/{name_pct}/edit?scope={p}"),
         ),
     };
     Some(Item {

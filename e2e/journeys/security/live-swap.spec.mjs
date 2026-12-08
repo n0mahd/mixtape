@@ -140,7 +140,7 @@ test("without script, the filter is a plain GET that still works", async ({ owne
     await expect(page.locator("#editor-text")).toBeVisible();
     await expect(page.locator(".editor-tabs")).toBeHidden();
     await page.goto("/settings");
-    await expect(page.locator("#updates").getByRole("button", { name: "Save", exact: true })).toBeVisible();
+    await expect(page.locator("#sync").getByRole("button", { name: "Save", exact: true })).toBeVisible();
     await shot(page, "memory filtered without script");
   } finally {
     await context.close();

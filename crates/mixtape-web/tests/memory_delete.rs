@@ -778,3 +778,171 @@ async fn local_only_claude_note_shows_icon_provenance_and_one_click_import() {
         "{imported_detail}"
     );
 }
+
+/// Same note slug across Global, `alpha`, and `beta`: Edit, Duplicate, and Delete on `alpha`
+/// never touch Global or `beta`, and omitting `file` on an ambiguous slug fails closed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn same_slug_across_scopes_is_isolated_and_ambiguous_delete_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let knowledge = home.join("Knowledge");
+    let alpha = home.join("Projects/alpha");
+    let beta = home.join("Projects/beta");
+    repo(&alpha, &[("AGENTS.md", "# Alpha\n")]);
+    repo(&beta, &[("AGENTS.md", "# Beta\n")]);
+    repo(
+        &knowledge,
+        &[
+            ("AGENTS.md", "# Rules\n"),
+            ("memory/index.md", "# Index\n"),
+            (
+                "memory/foo.md",
+                "---\nname: foo\ndescription: Global foo\n---\nGlobal body.\n",
+            ),
+            (
+                "memory/projects/alpha/foo.md",
+                "---\nname: foo\ndescription: Alpha foo\n---\nAlpha body.\n",
+            ),
+            (
+                "memory/projects/beta/foo.md",
+                "---\nname: foo\ndescription: Beta foo\n---\nBeta body.\n",
+            ),
+        ],
+    );
+    let sources = Sources {
+        home: home.clone(),
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: vec![
+            mixtape_fs::Project {
+                name: mixtape_core::kernel::Slug::new("alpha").unwrap(),
+                root: alpha,
+            },
+            mixtape_fs::Project {
+                name: mixtape_core::kernel::Slug::new("beta").unwrap(),
+                root: beta,
+            },
+        ],
+    };
+    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
+    let (cookie, csrf) = writer.test_session();
+    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
+    let app = serve::hub(state, LOGIN);
+    let hub = Hub {
+        _tmp: tmp,
+        knowledge,
+        app,
+        cookie,
+        csrf,
+    };
+
+    // Omitting `file` on an ambiguous slug fails closed for both delete and duplicate.
+    let (status, _, body) = send(
+        &hub,
+        post(&hub, "/memory/foo/delete", &[("csrf", &hub.csrf)], true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("More than one note is named foo"), "{body}");
+    let (status, _, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/foo/duplicate",
+            &[("csrf", &hub.csrf), ("new_name", "foo-copy")],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("More than one note is named foo"), "{body}");
+    assert!(hub.knowledge.join("memory/foo.md").exists());
+    assert!(hub.knowledge.join("memory/projects/alpha/foo.md").exists());
+    assert!(hub.knowledge.join("memory/projects/beta/foo.md").exists());
+
+    // Editing alpha's `foo` only modifies alpha's file.
+    let (status, _, edit_page) = send(&hub, get(&hub, "/memory/foo/edit?scope=alpha", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    let base = input_value(&edit_page, "base");
+    let (status, _, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/foo/edit?scope=alpha",
+            &[
+                ("csrf", &hub.csrf),
+                ("base", &base),
+                (
+                    "text",
+                    "---\nname: foo\ndescription: Alpha foo\n---\nAlpha updated.\n",
+                ),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        fs::read_to_string(hub.knowledge.join("memory/projects/alpha/foo.md"))
+            .unwrap()
+            .contains("Alpha updated.")
+    );
+    assert!(
+        fs::read_to_string(hub.knowledge.join("memory/foo.md"))
+            .unwrap()
+            .contains("Global body.")
+    );
+    assert!(
+        fs::read_to_string(hub.knowledge.join("memory/projects/beta/foo.md"))
+            .unwrap()
+            .contains("Beta body.")
+    );
+
+    // Duplicating alpha's `foo` with explicit `file` only writes under alpha.
+    let (status, _, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/foo/duplicate",
+            &[
+                ("csrf", &hub.csrf),
+                ("file", "memory/projects/alpha/foo.md"),
+                ("new_name", "foo-alpha-copy"),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        hub.knowledge
+            .join("memory/projects/alpha/foo-alpha-copy.md")
+            .exists()
+    );
+    assert!(!hub.knowledge.join("memory/foo-alpha-copy.md").exists());
+    assert!(
+        !hub.knowledge
+            .join("memory/projects/beta/foo-alpha-copy.md")
+            .exists()
+    );
+
+    // Deleting alpha's `foo` with explicit `file` leaves Global and beta untouched.
+    let (status, _, body) = send(
+        &hub,
+        post(
+            &hub,
+            "/memory/foo/delete",
+            &[
+                ("csrf", &hub.csrf),
+                ("file", "memory/projects/alpha/foo.md"),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(!hub.knowledge.join("memory/projects/alpha/foo.md").exists());
+    assert!(hub.knowledge.join("memory/foo.md").exists());
+    assert!(hub.knowledge.join("memory/projects/beta/foo.md").exists());
+}
