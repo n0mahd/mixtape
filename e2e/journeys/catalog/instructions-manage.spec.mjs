@@ -177,14 +177,16 @@ test("a new CLAUDE.local.md is written in the project but kept out of git", asyn
   expect(clean(world, shop(world)), "git doesn't see it").toBe(true);
 });
 
-test("Claude Code's AGENTS.md option is one commit of placements.toml", async ({ owner, world }) => {
+test("Claude Code's AGENTS.md option autosaves on change as one commit of placements.toml", async ({ owner, world }) => {
   await owner.goto("/instructions");
   const option = section(owner, "More settings");
   await expect(option).toBeVisible();
+  await expect(option.getByRole("button", { name: "Save" })).toHaveCount(0);
   await shot(owner, "Claude's option");
   const select = option.getByLabel("Claude Code reads a project's AGENTS.md");
   await select.selectOption("alongside");
-  await press(owner, option.getByRole("button", { name: "Save" }), /\/instructions/);
+  await expect(owner.locator("[data-optimistic-status]")).toContainText(/Synced|Saved/);
+  await owner.reload();
   await expect(section(owner, "More settings").getByLabel("Claude Code reads a project's AGENTS.md")).toHaveValue("alongside");
   await shot(owner, "Claude reads AGENTS.md alongside");
 

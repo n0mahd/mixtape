@@ -245,6 +245,14 @@ fn project_facts(sources: &Sources, root: &Path) -> ProjectFacts {
     facts
 }
 
+/// Which project facts [`read_facts_for`] reads and caches per snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FactsKey {
+    Global,
+    All,
+    Project(Slug),
+}
+
 /// Reads what the Instructions pages show about this machine: the agents' home files,
 /// Claude's AGENTS.md option, and the files of `project` only (none for Global), since
 /// a project's facts cost a git run. Blocking. `placed` is the owner's Claude choice from
@@ -254,6 +262,15 @@ pub fn read_facts(
     sources: &Sources,
     placed: Option<ClaudeAgentsMd>,
     project: Option<&Slug>,
+) -> InstructionFacts {
+    let key = project.map_or(FactsKey::Global, |p| FactsKey::Project(p.clone()));
+    read_facts_for(sources, placed, &key)
+}
+
+fn read_facts_for(
+    sources: &Sources,
+    placed: Option<ClaudeAgentsMd>,
+    key: &FactsKey,
 ) -> InstructionFacts {
     let globals = globals(sources);
     let mut out = InstructionFacts::default();
@@ -281,7 +298,11 @@ pub fn read_facts(
         }
         out.homes.insert(layout.kind, agent);
     }
-    for p in sources.projects.iter().filter(|p| Some(&p.name) == project) {
+    for p in sources.projects.iter().filter(|p| match key {
+        FactsKey::All => true,
+        FactsKey::Global => false,
+        FactsKey::Project(want) => &p.name == want,
+    }) {
         out.projects
             .insert(p.name.clone(), project_facts(sources, &p.root));
     }
@@ -293,10 +314,10 @@ pub fn read_facts(
     out
 }
 
-/// [`read_facts`] results kept with one snapshot ([`AppState::snapshot`]'s cache), by the
-/// project they cover (`None`: Global only), so the pages read them once per snapshot and
-/// a save, which drops the snapshot, drops them too.
-pub(crate) type FactsSlot = Arc<tokio::sync::Mutex<BTreeMap<Option<Slug>, Arc<InstructionFacts>>>>;
+/// [`read_facts_for`] results kept with one snapshot ([`AppState::snapshot`]'s cache), by the
+/// scope they cover (`Global`, `Project(slug)`, or `All`), so the pages read them once per
+/// snapshot and a save, which drops the snapshot, drops them too.
+pub(crate) type FactsSlot = Arc<tokio::sync::Mutex<BTreeMap<FactsKey, Arc<InstructionFacts>>>>;
 
 /// The snapshot and the facts for the scope `scope_key` names, read once per snapshot.
 async fn facts(
@@ -304,19 +325,23 @@ async fn facts(
     scope_key: &str,
 ) -> Result<(Arc<views::Snapshot>, Arc<InstructionFacts>), AppError> {
     let (snap, slot) = s.cached().await?;
-    let project = views::resolve_scope(&snap, scope_key).project().cloned();
+    let key = match views::resolve_view_scope(&snap, scope_key) {
+        views::ViewScope::All => FactsKey::All,
+        views::ViewScope::Global => FactsKey::Global,
+        views::ViewScope::Project(p) => FactsKey::Project(p),
+    };
     let mut slot = slot.lock().await;
-    if let Some(f) = slot.get(&project) {
+    if let Some(f) = slot.get(&key) {
         return Ok((snap, Arc::clone(f)));
     }
     let sources = Arc::clone(&s.sources);
     let placed = snap.catalog.placements.instructions.claude_reads_agents_md;
-    let p = project.clone();
-    let f = tokio::task::spawn_blocking(move || read_facts(&sources, placed, p.as_ref()))
+    let k = key.clone();
+    let f = tokio::task::spawn_blocking(move || read_facts_for(&sources, placed, &k))
         .await
         .map(Arc::new)
         .map_err(|_| AppError::Internal)?;
-    slot.insert(project, Arc::clone(&f));
+    slot.insert(key, Arc::clone(&f));
     Ok((snap, f))
 }
 
@@ -390,9 +415,9 @@ pub(crate) async fn list(
     Query(q): Query<ListQuery>,
 ) -> PageResult {
     let (snap, facts) = facts(&s, &q.scope).await?;
-    let scope = views::resolve_scope(&snap, &q.scope);
+    let scope = views::resolve_view_scope(&snap, &q.scope);
     let v = views::instructions(&snap, &scope, &facts);
-    let mut page = s.page(
+    let mut page = s.page_scoped(
         &headers,
         "/instructions",
         "Instructions",
@@ -401,7 +426,7 @@ pub(crate) async fn list(
         true,
     );
     q.apply(&mut page, &s);
-    page.totals = format!("{} files", v.files);
+    page.totals = views::plural(v.files, "file", "files");
     Ok(Html(ListPage { page, v }.render()?))
 }
 

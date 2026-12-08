@@ -91,7 +91,7 @@
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
         <span class="num" aria-hidden="true">I</span><h2>In Mixtape</h2><span class="count">{{ v.servers.len() + v.gateway.len() }}</span>
       </button>
-      <span class="info-wrap end"><button type="button" class="info-btn" aria-label="About status icons" aria-expanded="false" aria-controls="info-mcp-legend">i</button><span class="info-pop" role="tooltip" id="info-mcp-legend"><span class="legend" aria-label="Status icon key"><span class="st ok">{{ v.st_ok|safe }}<span>On</span></span><span class="st skipped">{{ v.st_skipped|safe }}<span>Skipped</span></span><span class="st warn">{{ v.st_warn|safe }}<span>Problem</span></span><span class="st off">{{ v.st_off|safe }}<span>Not for this agent</span></span></span></span></span>
+      <span class="info-wrap end"><button type="button" class="info-btn" aria-label="About status icons" aria-expanded="false" aria-controls="info-mcp-legend">i</button><span class="info-pop" role="tooltip" id="info-mcp-legend"><span class="legend" aria-label="Status icon key"><span class="st ok">{{ v.st_ok|safe }}<span>On</span></span><span class="st wait">{{ v.st_wait|safe }}<span>Pending sync</span></span><span class="st skipped">{{ v.st_skipped|safe }}<span>Skipped</span></span><span class="st warn">{{ v.st_warn|safe }}<span>Problem</span></span><span class="st off">{{ v.st_off|safe }}<span>Not for this agent</span></span></span></span></span>
       {% if page.signed_in %}<a class="head-action button-ink button-small" href="/mcp/new">Add a server</a>{% endif %}
       <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand In Mixtape"><span class="chev" aria-hidden="true"></span></button>
     </div>
@@ -190,7 +190,7 @@ tools = ["search"]</pre>
               {% if !r.approve.is_empty() %}<dt>Approvals</dt><dd>{{ r.approve }}</dd>{% endif %}
               <dt>Health</dt><dd><span class="row-flag {{ r.health_class }}">{{ r.health_label }}</span></dd>
               <dt>Machines</dt><dd>{{ r.machines }}</dd>
-              <dt>Agents</dt><dd>{% if r.mode == "all" %}Claude Code, OpenCode, Pi{% else %}<span class="except">{% if r.mode == "only" %}Only{% else %}All except{% endif %} {% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.name }}" title="{{ m.name }}">{{ m.icon|safe }}</span>{% endfor %}</span>{% endif %}</dd>
+              <dt>Agents</dt><dd>{% if r.mode == "all" %}{% if v.unified_gateway %}Every agent{% else %}Claude Code, OpenCode, Pi{% endif %}{% else %}<span class="except">{% if r.mode == "only" %}Only{% else %}All except{% endif %} {% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.name }}" title="{{ m.name }}">{{ m.icon|safe }}</span>{% endfor %}</span>{% endif %}</dd>
               <dt>File</dt><dd class="mono">mcp.toml · [servers.{{ r.name }}]</dd>
             </dl>
             {% if !r.grid.is_empty() %}

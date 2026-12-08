@@ -2,7 +2,7 @@ Skills
 3 skills
 Showing
 Scope
-Globalshop
+AllGlobalshop
 on
 verify-hub
 <button type="submit">Go</button>

@@ -65,7 +65,8 @@ test("a CLI token from Settings drives mixtaped machines and pair-code", async (
 
   // Revoking the token in Settings locks the CLI out.
   await owner.goto("/settings#cli-tokens");
-  await owner.getByRole("button", { name: "Revoke workstation" }).click();
+  await owner.locator("#cli-tokens summary", { hasText: "Revoke" }).click();
+  await owner.getByRole("button", { name: "Confirm revoke workstation" }).click();
   await expect(owner.locator(".flash")).toHaveText("CLI token revoked.");
   await shot(owner, "cli token revoked");
   const locked = await mixtaped(ws, ["machines", "list"]);

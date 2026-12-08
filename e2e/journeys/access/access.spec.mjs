@@ -265,7 +265,15 @@ test("a CLI token is shown once, works, and stops working when revoked", async (
   await expect(owner.locator("#cli-tokens ul.rows .row-name")).toHaveText(["workstation"]);
   await shot(owner, "token listed, secret gone");
 
-  await owner.getByRole("button", { name: "Revoke workstation" }).click();
+  // Revoking asks for inline confirmation; Escape/Cancel leaves the token active.
+  await owner.locator("#cli-tokens summary", { hasText: "Revoke" }).click();
+  await expect(owner.getByRole("button", { name: "Confirm revoke workstation" })).toBeVisible();
+  await owner.keyboard.press("Escape");
+  await expect(owner.getByRole("button", { name: "Confirm revoke workstation" })).toBeHidden();
+  expect((await api(raw)).status()).toBe(200);
+
+  await owner.locator("#cli-tokens summary", { hasText: "Revoke" }).click();
+  await owner.getByRole("button", { name: "Confirm revoke workstation" }).click();
   await expect(owner.locator(".flash")).toHaveText("CLI token revoked.");
   await expect(owner.locator("#cli-tokens ul.rows .row-name")).toHaveCount(0);
   await shot(owner, "token revoked");

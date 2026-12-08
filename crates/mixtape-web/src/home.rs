@@ -67,7 +67,9 @@ impl Found {
             hooks: o
                 .hooks
                 .iter()
-                .filter(|h| !h.kept && h.owner == HookOwner::Owner)
+                .filter(|h| {
+                    crate::import::is_visible_outside_hook(h) && h.owner == HookOwner::Owner
+                })
                 .count(),
         }
     }

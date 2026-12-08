@@ -11,5 +11,7 @@ Add
 1HooksIn Mixtape
 0MCP serversNone configured yet
 §To review2
+Sync
+A new mxtp build for linux-x86_64 is ready. It goes out with your next passkey-signed update.Send update
+Incoming & updates
 1 project skillTidy up
-A new mxtp build for linux-x86_64 is ready. It goes out with your next passkey-signed update.Send

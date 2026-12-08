@@ -206,12 +206,12 @@ pub(crate) fn plain_import(item: &OutsideSkill) -> bool {
 }
 
 #[must_use]
-pub(crate) fn skills_outside(snap: &Snapshot, scope: &Scope, q: &str) -> SkillsOutside {
+pub(crate) fn skills_outside(snap: &Snapshot, scope: &views::ViewScope, q: &str) -> SkillsOutside {
     let o = &snap.outside;
     let q = q.trim().to_lowercase();
     let wanted = |name: &str| q.is_empty() || name.to_lowercase().contains(&q);
     SkillsOutside {
-        show: scope == &Scope::Global,
+        show: matches!(scope, views::ViewScope::Global | views::ViewScope::All),
         rows: o
             .skills
             .iter()
@@ -455,13 +455,31 @@ pub(crate) fn hook_blocked(h: &OutsideHook, machine: &Result<String, String>) ->
     })
 }
 
+/// Whether an outside hook is shown in `/hooks`'s "Outside Mixtape" list and counted on
+/// Home's `Hooks` tile.
+#[must_use]
+pub(crate) const fn is_visible_outside_hook(h: &OutsideHook) -> bool {
+    !h.kept
+}
+
+/// How many outside hooks are visible on this machine — the single source of truth shared
+/// by Home's `Hooks` tile and `/hooks`.
+#[must_use]
+pub(crate) fn outside_hooks_count(snap: &Snapshot) -> usize {
+    snap.outside
+        .hooks
+        .iter()
+        .filter(|h| is_visible_outside_hook(h))
+        .count()
+}
+
 #[must_use]
 pub(crate) fn hooks_outside(snap: &Snapshot, machine: &Result<String, String>) -> HooksOutside {
     let rows: Vec<HookRow> = snap
         .outside
         .hooks
         .iter()
-        .filter(|h| !h.kept)
+        .filter(|h| is_visible_outside_hook(h))
         .map(|h| {
             let flag = hook_blocked(h, machine);
             HookRow {

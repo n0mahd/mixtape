@@ -174,8 +174,6 @@ pub(crate) struct Frame {
 #[derive(Debug, Default)]
 pub(crate) struct MachineFacts {
     pub harnesses: Vec<HarnessView>,
-    /// Skills outside Mixtape the owner hasn't chosen to keep.
-    pub outside_skills: usize,
 }
 
 /// The full snapshot, and the Instructions pages' facts, read on first use with it and

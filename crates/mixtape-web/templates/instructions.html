@@ -12,7 +12,7 @@
       <li>
         <a class="row" href="{{ r.href }}">
           <span class="row-main">
-            <span class="row-name">{{ r.name }}</span>
+            <span class="row-title-line"><span class="row-name">{{ r.name }}</span>{% if !r.scope_label.is_empty() %}<span class="badge scope-badge">{{ r.scope_label }}</span>{% endif %}</span>
           </span>
           {% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% else if !r.flag.is_empty() %}<span class="row-flag">{{ r.flag }}</span>{% endif %}
           <span class="marks">{% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.label }}" title="{{ m.label }}">{{ m.icon|safe }}</span>{% endfor %}</span>
@@ -53,10 +53,10 @@
     <form method="post" action="/instructions/claude-agents-md" class="setting-row"{% if page.signed_in %} data-send-on-save data-optimistic="autosave"{% endif %}>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <label class="row-main" for="claude-agents-md"><span class="row-name">Claude Code reads a project's AGENTS.md</span></label>
-      <select id="claude-agents-md" class="select instr-select" name="value">
+      <select id="claude-agents-md" class="select instr-select" name="value"{% if !page.signed_in %} disabled title="Sign in to change it"{% endif %}>
         {% for ch in c.choices %}<option value="{{ ch.value }}"{% if ch.checked %} selected{% endif %}>{{ ch.label }}</option>{% endfor %}
       </select>
-      <button class="button-plain" type="submit"{% if !page.signed_in %} disabled title="Sign in to change it"{% endif %}>Save</button>
+      {% if page.signed_in %}<noscript><button class="button-plain" type="submit">Save</button></noscript>{% endif %}
       <p class="marginalia warn-note instr-error" data-error hidden role="alert"></p>
     </form>
     {% if !c.note.is_empty() %}<p class="marginalia">{{ c.note }}</p>{% endif %}
