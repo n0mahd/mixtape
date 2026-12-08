@@ -87,6 +87,95 @@ pub(crate) async fn create_skill(
     plan.commit(s, headers, csrf).await
 }
 
+/// Duplicates an existing skill folder (all regular files, with `SKILL.md`'s frontmatter
+/// `name:` updated to `new_name`) in one atomic git commit. Public skills duplicate into
+/// Global private so nothing new lands in the public repo automatically. Refuses secrets,
+/// symlinks, missing sources, or taken names.
+pub(crate) async fn duplicate_skill(
+    s: &AppState,
+    headers: &HeaderMap,
+    csrf: &str,
+    from: SkillHome,
+    source_name: Slug,
+    new_name: Slug,
+) -> Result<(SkillHome, Outcome), ChangeError> {
+    authorise(s, headers, csrf)?;
+    let dest_home = match &from {
+        SkillHome::Public => SkillHome::Private,
+        other => other.clone(),
+    };
+    let snap = s
+        .snapshot()
+        .await
+        .map_err(|_| refused("Mixtape couldn't read the store."))?;
+    if let Some(at) = name_taken(&snap, new_name.as_str()) {
+        return Err(ChangeError::Refused(format!(
+            "A skill named {new_name} already exists ({at}). Pick another name; agents tell skills apart by name."
+        )));
+    }
+    let st = s.clone();
+    let dest_clone = dest_home.clone();
+    let new_clone = new_name.clone();
+    let plan = blocking(move || {
+        let src = home_at(&st, &from)?;
+        if !src.has(source_name.as_str()) {
+            return Err(ChangeError::Refused(format!(
+                "{source_name} isn't a folder in {} any more.",
+                src.shown
+            )));
+        }
+        let dest = home_at(&st, &dest_clone)?;
+        if dest.occupied(new_clone.as_str()) {
+            return Err(ChangeError::Refused(format!(
+                "{new_clone} already exists in {}.",
+                dest.shown
+            )));
+        }
+        let src_dir = src.root.join(src.rel(source_name.as_str()));
+        let mut tree = library::read_tree(&src_dir)
+            .map_err(|e| ChangeError::Refused(format!("Couldn't read {source_name}: {e}.")))?;
+        if !tree.skipped.is_empty() {
+            return Err(refused(
+                "This skill folder contains links or special files and can't be duplicated automatically.",
+            ));
+        }
+        for file in &mut tree.files {
+            if file.rel == Path::new("SKILL.md") {
+                let text = std::str::from_utf8(&file.bytes)
+                    .map_err(|_| refused("SKILL.md isn't valid UTF-8 text."))?;
+                let updated = crate::views::rewrite_frontmatter_name(text, new_clone.as_str());
+                crate::change::no_secret("SKILL.md", &updated).map_err(ChangeError::Refused)?;
+                file.bytes = updated.into_bytes();
+            } else if let Ok(text) = std::str::from_utf8(&file.bytes) {
+                let label = file.rel.to_string_lossy();
+                crate::change::no_secret(&label, text).map_err(ChangeError::Refused)?;
+            }
+        }
+        let dest_rel = dest.rel(new_clone.as_str());
+        let mut plan = Plan::new(format!(
+            "Duplicate skill {source_name} as {new_clone} in Mixtape"
+        ));
+        plan.touch(&dest.kind, &dest.root, &dest_rel);
+        plan.writes.push(Write::NewTree {
+            root: dest.root.clone(),
+            rel: dest_rel,
+            tree,
+        });
+        plan.placement(
+            &st,
+            PlacementOp::Forget {
+                home: dest_clone,
+                name: new_clone,
+            },
+        );
+        plan.close(&st);
+        Ok(plan)
+    })
+    .await?;
+    let outcome = plan.commit(s, headers, csrf).await?;
+    Ok((dest_home, outcome))
+}
+
 /// Deletes skills' folders and their placement entries, as one change (one commit per
 /// repo it touches), for the owner's page, the owner's CLI or an agent (`actor`).
 /// mixtaped removes the links on each machine with the next update.

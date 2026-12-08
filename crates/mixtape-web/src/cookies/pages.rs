@@ -637,18 +637,20 @@ pub(crate) async fn home(s: &AppState) -> Option<HomeFacts> {
             format!("{n} new {what} seen on {m}")
         })
         .collect();
+    let kept_word = if v.domains_kept == 1 {
+        "domain"
+    } else {
+        "domains"
+    };
+    let detail = match (v.domains_kept, v.revoked) {
+        (0, 0) => "No domains kept yet".to_owned(),
+        (kept, 0) => format!("{kept} {kept_word} kept"),
+        (0, revoked) => format!("{revoked} revoked"),
+        (kept, revoked) => format!("{kept} {kept_word} kept · {revoked} revoked"),
+    };
     Some(HomeFacts {
         cookies: v.cookies_kept,
-        detail: format!(
-            "{} {} kept, {} revoked",
-            v.domains_kept,
-            if v.domains_kept == 1 {
-                "domain"
-            } else {
-                "domains"
-            },
-            v.revoked
-        ),
+        detail,
         new,
     })
 }

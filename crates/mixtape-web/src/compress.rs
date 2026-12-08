@@ -67,6 +67,7 @@ fn never(path: &str) -> bool {
         "/api/admin/pair-code",
         "/settings/tokens",
         "/machines/pair",
+        "/preview/markdown",
     ];
     EXACT.contains(&path) || PREFIXES.iter().any(|p| path.starts_with(p))
 }
@@ -258,6 +259,7 @@ mod tests {
             "/setup/token",
             "/settings/tokens",
             "/machines/pair",
+            "/preview/markdown",
         ] {
             assert!(!may_compress(path, &same), "{path}");
         }

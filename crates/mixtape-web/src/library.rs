@@ -14,12 +14,18 @@ use mixtape_fs::skill_folder::{self, Copy};
 
 use crate::views::{Choice, SkillGroup, SkillRow, SkillSection, Snapshot};
 
+#[derive(Debug, Clone)]
+struct TrackedSource {
+    slug: String,
+    github_url: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Index {
-    /// `owner/repo` of Global skills, by name (the CLI's global lock).
-    global_sources: HashMap<String, String>,
-    /// `owner/repo` of project skills, by project then name (each `skills-lock.json`).
-    project_sources: HashMap<String, HashMap<String, String>>,
+    /// `owner/repo` and validated GitHub URL of Global skills, by name (the CLI's global lock).
+    global_sources: HashMap<String, TrackedSource>,
+    /// `owner/repo` and validated GitHub URL of project skills, by project then name (each `skills-lock.json`).
+    project_sources: HashMap<String, HashMap<String, TrackedSource>>,
     /// Names held in more than one place, with each copy's fingerprint.
     copies: BTreeMap<String, Vec<Copy>>,
 }
@@ -41,7 +47,22 @@ impl Index {
                 .map_or_else(HashMap::new, |l| {
                     l.records
                         .iter()
-                        .filter_map(|(name, r)| Some((name.clone(), r.github()?.slug())))
+                        .filter_map(|(name, r)| {
+                            let g = r.github()?;
+                            let github_url = crate::updates::discover::github_url(
+                                &g.owner,
+                                &g.repo,
+                                g.git_ref.as_deref(),
+                                g.folder.as_deref(),
+                            );
+                            Some((
+                                name.clone(),
+                                TrackedSource {
+                                    slug: g.slug(),
+                                    github_url,
+                                },
+                            ))
+                        })
                         .collect()
                 })
         };
@@ -68,7 +89,17 @@ impl Index {
             SkillHome::Private | SkillHome::Public => self.global_sources.get(name),
             SkillHome::Project(p) => self.project_sources.get(p.as_str())?.get(name),
         }
-        .map(String::as_str)
+        .map(|t| t.slug.as_str())
+    }
+
+    /// Validated `https://github.com/...` URL for a GitHub-tracked skill, if any.
+    #[must_use]
+    pub fn github_url(&self, home: &SkillHome, name: &str) -> Option<&str> {
+        match home {
+            SkillHome::Private | SkillHome::Public => self.global_sources.get(name),
+            SkillHome::Project(p) => self.project_sources.get(p.as_str())?.get(name),
+        }
+        .and_then(|t| t.github_url.as_deref())
     }
 
     /// For the copy at `shown`: the other copies whose `SKILL.md` differs, as words.
@@ -196,6 +227,10 @@ fn reasons_for(snap: &Snapshot, skill: &Skill, row: &mut SkillRow) {
     row.source = snap
         .library
         .source(&skill.home, skill.name.as_str())
+        .map(str::to_owned);
+    row.github_url = snap
+        .library
+        .github_url(&skill.home, skill.name.as_str())
         .map(str::to_owned);
     let shown = folder_shown(skill);
     if let SkillHome::Project(_) = skill.home {

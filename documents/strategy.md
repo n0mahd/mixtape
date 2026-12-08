@@ -517,8 +517,8 @@ Then the standing items:
 - The hub's hook editor rewrites `hook.toml` from its fields, so comments in it are lost
   (as with `placements.toml`). The hub checks a subagent's frontmatter before saving it,
   mixtaped doesn't (decision 0028): a definition made outside Mixtape with a bad header
-  still links, and the hub lists it with the reason. The Subagents page and the Skills
-  page's Subagents count read `<knowledge>/agents` on every request rather than the shared
+  still links, and the hub lists it with the reason. The Subagents page and Home's
+  Subagents tile read `<knowledge>/agents` on every request rather than the shared
   snapshot; cheap at today's sizes (500 files at most).
 - The hook editor edits Global hooks only; a project's hooks (`.agents/hooks`) are edited
   in its repo by hand. Its secret check is the script detector Bring in uses, with the same

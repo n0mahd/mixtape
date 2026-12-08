@@ -119,19 +119,22 @@ pub(crate) fn list_view(s: &AppState) -> ListView {
     }
 }
 
+fn subagents_detail(stored: usize, outside: usize) -> String {
+    match (stored, outside) {
+        (0, 0) => "None yet".to_owned(),
+        (_, 0) => "In Mixtape".to_owned(),
+        (_, out) => format!("{out} outside Mixtape"),
+    }
+}
+
 /// Home's Subagents tile, wearing stripe 1 (red) beside Skills.
 pub(crate) fn home_tile(s: &AppState) -> crate::views::Tile {
     let v = list_view(s);
-    let detail = if v.outside.is_empty() {
-        "in Mixtape".to_owned()
-    } else {
-        format!("{} outside Mixtape", v.outside.len())
-    };
     crate::views::Tile {
         stripe: crate::views::stripe(LIST),
         label: "Subagents",
         count: v.stored.len(),
-        detail,
+        detail: subagents_detail(v.stored.len(), v.outside.len()),
         href: LIST,
     }
 }
@@ -142,16 +145,11 @@ pub(crate) fn home_tile_if_any(s: &AppState) -> Option<crate::views::Tile> {
     if v.stored.is_empty() && v.outside.is_empty() {
         return None;
     }
-    let detail = if v.outside.is_empty() {
-        "in Mixtape".to_owned()
-    } else {
-        format!("{} outside Mixtape", v.outside.len())
-    };
     Some(crate::views::Tile {
         stripe: crate::views::stripe(LIST),
         label: "Subagents",
         count: v.stored.len(),
-        detail,
+        detail: subagents_detail(v.stored.len(), v.outside.len()),
         href: LIST,
     })
 }

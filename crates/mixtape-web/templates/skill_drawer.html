@@ -26,6 +26,7 @@
         <span class="mono muted">{% if !r.path.is_empty() %}{{ crate::views::breakable(r.path)|safe }}{% if r.files == 1 %} · 1 more file{% else if r.files > 1 %} · {{ r.files }} more files{% endif %}{% endif %}{% if !r.requires.is_empty() %} · needs {{ r.requires|join(", ") }}{% endif %}{% if r.also_global %} · also global{% endif %}{% if let Some(p) = place_row %}{% if let Some(b) = p.badge %} · used in {{ b|lower }}{% endif %}{% endif %}</span>
         <span class="drawer-links">
           {% if let Some(href) = r.href %}<a class="link-cap" href="{{ href }}">Read the skill</a>{% endif %}
+          {% if let Some(url) = r.github_url %}<a class="link-cap" href="{{ url }}" target="_blank" rel="noopener noreferrer">Open on GitHub</a><button type="button" class="link-cap link-button" data-copy="{{ url }}" data-js-only>Copy URL</button>{% endif %}
           {% if page.signed_in && !r.home.is_empty() && r.home != "public" %}<a class="link-cap warn" href="/skills/confirm?action=delete&amp;s={{ r.home }}%2F{{ r.name }}&amp;back={{ v.back_enc }}">Delete…</a>{% endif %}
         </span>
       </div>

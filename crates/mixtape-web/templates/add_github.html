@@ -56,21 +56,29 @@
         {% for sk in skills %}
         <li data-filter-text="{{ sk.slug }} {{ sk.folder }} {{ sk.description }}">
           <input type="hidden" name="pin" value="{{ sk.tree_sha }}:{{ sk.folder }}">
-          <label class="found-row{% if sk.already_exists %} taken{% endif %}">
-            <input type="checkbox" name="skill" value="{{ sk.folder }}" data-pick{% if sk.already_exists %} disabled{% else if sk.flags.is_empty() %} checked{% endif %}>
-            <span class="row-main">
-              <span class="row-name">{{ sk.slug }}</span>
-              {% if !sk.description.is_empty() %}<span class="row-desc">{{ sk.description }}</span>{% endif %}
-              <span class="found-meta"><span class="row-meta mono">{{ sk.folder }} · {{ sk.file_count }} file{% if sk.file_count != 1 %}s{% endif %}</span>{% if sk.already_exists %}<span class="row-kind">Already in Mixtape</span>{% else if sk.flags.is_empty() %}<span class="row-kind ok">Clean</span>{% else %}<span class="row-kind warn"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>Flagged</span>{% endif %}</span>
-              {% if !sk.flags.is_empty() %}
-              <ul class="flags">
-                {% for f in sk.flags %}
-                <li>{{ f }}</li>
-                {% endfor %}
-              </ul>
-              {% endif %}
-            </span>
-          </label>
+          <div class="found-item{% if sk.already_exists %} taken{% endif %}">
+            <label class="found-row{% if sk.already_exists %} taken{% endif %}">
+              <input type="checkbox" name="skill" value="{{ sk.folder }}" data-pick{% if sk.already_exists %} disabled{% else if sk.flags.is_empty() %} checked{% endif %}>
+              <span class="row-main">
+                <span class="row-name">{{ sk.slug }}</span>
+                {% if !sk.description.is_empty() %}<span class="row-desc">{{ sk.description }}</span>{% endif %}
+                <span class="found-meta"><span class="row-meta mono">{{ sk.folder }} · {{ sk.file_count }} file{% if sk.file_count != 1 %}s{% endif %}</span>{% if sk.already_exists %}<span class="row-kind">Already in Mixtape</span>{% else if sk.flags.is_empty() %}<span class="row-kind ok">Clean</span>{% else %}<span class="row-kind warn"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>Flagged</span>{% endif %}</span>
+                {% if !sk.flags.is_empty() %}
+                <ul class="flags">
+                  {% for f in sk.flags %}
+                  <li>{{ f }}</li>
+                  {% endfor %}
+                </ul>
+                {% endif %}
+              </span>
+            </label>
+            {% if let Some(url) = sk.github_url %}
+            <div class="found-links">
+              <a class="link-cap" href="{{ url }}" target="_blank" rel="noopener noreferrer">Open on GitHub</a>
+              <button type="button" class="link-cap link-button" data-copy="{{ url }}" data-js-only>Copy URL</button>
+            </div>
+            {% endif %}
+          </div>
         </li>
         {% endfor %}
       </ul>

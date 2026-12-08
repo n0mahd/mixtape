@@ -56,6 +56,10 @@
   {% endif %}
   {% endif %}
   {% endif %}
+  <div class="machines-bar">
+    <span class="row-desc muted">Status refreshes automatically every 10 s.</span>
+    <a class="button-plain button-small" href="/machines" data-refresh-poll="machine-list">Refresh status</a>
+  </div>
   {% include "machines_list.html" %}
 </div>
 {% endblock %}

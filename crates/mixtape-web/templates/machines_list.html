@@ -25,17 +25,24 @@
     </div>
     {% for c in m.clients %}
     <div class="row static client-row">
-      <div class="row-main"><span class="row-name">{{ c.user }}</span><span class="row-desc {{ c.class }}">{{ c.status }}</span>{% if !c.next.is_empty() %}<span class="row-desc muted">{{ c.next }}</span>{% endif %}{% if !c.version.is_empty() %}<span class="row-desc muted client-version">{{ c.version }}</span>{% endif %}{% if !c.kept_edits.is_empty() %}<span class="row-desc" title="In ~/.local/state/mixtape-client/replaced. Make the change in Mixtape to keep it.">{{ c.kept_edits }}</span>{% endif %}{#- Only faults to fix on that machine (views::ClientMessage, decision 0089), each in a few words that open to the whole sentence. -#}{% for p in c.problems %}{% if p.whole %}<p class="problem-line fault">{% include "problem_icon.html" %}<span>{{ p.headline }}</span></p>{% else %}<details class="fault" data-key="fault/{{ c.id }}/{{ loop.index }}"><summary class="problem-line">{% include "problem_icon.html" %}<span>{{ p.headline }}</span><span class="chev" aria-hidden="true"></span></summary><p class="fault-detail">{{ p.detail() }}</p></details>{% endif %}{% endfor %}</div>
-      {% if page.signed_in %}
-      <details class="confirm-remove" data-key="unpair/{{ c.id }}">
-        <summary class="button-plain button-sm" title="Unpair {{ c.user }} on {{ m.name }}" aria-label="Unpair {{ c.user }} on {{ m.name }}">Unpair</summary>
-        <form method="post" action="/machines/{{ c.id }}/remove" class="confirm-box">
-          <input type="hidden" name="csrf" value="{{ page.csrf }}">
-          <span class="confirm-text">Unpair <strong>{{ c.user }}</strong>? Its token stops working; files stay.</span>
-          <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
-          <button class="button-plain button-sm warn-btn" type="submit">Unpair</button>
-        </form>
-      </details>
+      <div class="row-main"><span class="row-name">{{ c.user }}</span><span class="row-desc {{ c.class }}">{{ c.status }}</span>{% if !c.next.is_empty() %}<span class="row-desc muted">{{ c.next }}</span>{% endif %}{% if !c.version.is_empty() %}<span class="row-desc muted client-version">{{ c.version }}</span>{% endif %}{% if !c.kept_edits.is_empty() %}<span class="row-desc" title="In ~/.local/state/mixtape-client/replaced. Make the change in Mixtape to keep it.">{{ c.kept_edits }}</span>{% endif %}{% if c.suggest_run %}<noscript><span class="row-desc muted">Run <code class="mono">mxtp run</code> on {{ m.name }} to sync now.</span></noscript>{% endif %}{#- Only faults to fix on that machine (views::ClientMessage, decision 0089), each in a few words that open to the whole sentence. -#}{% for p in c.problems %}{% if p.whole %}<p class="problem-line fault">{% include "problem_icon.html" %}<span>{{ p.headline }}</span></p>{% else %}<details class="fault" data-key="fault/{{ c.id }}/{{ loop.index }}"><summary class="problem-line">{% include "problem_icon.html" %}<span>{{ p.headline }}</span><span class="chev" aria-hidden="true"></span></summary><p class="fault-detail">{{ p.detail() }}</p></details>{% endif %}{% endfor %}</div>
+      {% if c.suggest_run || page.signed_in %}
+      <div class="client-actions">
+        {% if c.suggest_run %}
+        <button class="button-plain button-sm" type="button" data-copy="mxtp run" data-js-only title="Copy command to run an immediate sync pass on {{ m.name }}" aria-label="Copy mxtp run for {{ m.name }}">Copy <span class="mono">mxtp run</span></button>
+        {% endif %}
+        {% if page.signed_in %}
+        <details class="confirm-remove" data-key="unpair/{{ c.id }}">
+          <summary class="button-plain button-sm" title="Unpair {{ c.user }} on {{ m.name }}" aria-label="Unpair {{ c.user }} on {{ m.name }}">Unpair</summary>
+          <form method="post" action="/machines/{{ c.id }}/remove" class="confirm-box">
+            <input type="hidden" name="csrf" value="{{ page.csrf }}">
+            <span class="confirm-text">Unpair <strong>{{ c.user }}</strong>? Its token stops working; files stay.</span>
+            <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
+            <button class="button-plain button-sm warn-btn" type="submit">Unpair</button>
+          </form>
+        </details>
+        {% endif %}
+      </div>
       {% endif %}
     </div>
     <div class="row static gateway-row">

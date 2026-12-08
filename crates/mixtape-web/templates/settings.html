@@ -17,92 +17,88 @@
       <button type="button" class="button-plain" data-install hidden>Install</button>
     </div>
   </section>
-  {% if let Some(sy) = sync %}
-  <section class="section" id="sync" data-sync="{{ sy.state.key() }}">
-    <div class="section-head"><span class="num" aria-hidden="true">I</span><h2>Background sync</h2><span class="count sync-pill"><span class="led {{ sy.state.led() }}" aria-hidden="true"></span>{{ sy.state.word() }}</span></div>
-    {% if sy.state.on() %}
-    <form method="post" action="/settings/sync/pause" class="setting-row">
-      <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <input type="hidden" name="next" value="/settings#sync">
-      <span class="led {{ sy.state.led() }}" aria-hidden="true"></span>
-      <span class="row-main"><span class="row-name">Syncing automatically{% include "info_live_sync.html" %}</span><span class="row-desc">Every change you save syncs to your machines in the background.</span></span>
-      <button class="button-plain" type="submit">Pause sync</button>
-    </form>
-    {% else %}
-    <div class="setting-row" data-delegation>
-      <span class="led locked" aria-hidden="true"></span>
-      <span class="row-main"><span class="row-name">{% if sy.state == crate::delegation::SyncState::Paused %}Paused{% else %}Needs one passkey check{% endif %}{% include "info_live_sync.html" %}</span><span class="row-desc">{% if sy.state == crate::delegation::SyncState::Paused %}Changes you save stay on the hub until you resume. One passkey tap turns sync back on.{% else %}One passkey tap turns on background sync for good: every change you save then reaches your machines on its own.{% endif %}</span></span>
-      <button class="button-ink" type="button" data-delegation-unlock>{% if sy.state == crate::delegation::SyncState::Paused %}Resume sync{% else %}Turn on background sync{% endif %}</button>
-      <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
+  <section class="section" id="sync-and-updates">
+    <div class="section-head">
+      <span class="num" aria-hidden="true">I</span>
+      <h2>Sync &amp; updates</h2>
+      {% if let Some(sy) = sync %}
+      <span class="count sync-pill"><span class="led {{ sy.state.led() }}" aria-hidden="true"></span>{{ sy.state.word() }}</span>
+      {% else %}
+      <span class="count">{{ updates.len() }}</span>
+      {% endif %}
+    </div>
+    {% if let Some(sy) = sync %}
+    <div class="settings-sub" id="sync" data-sync="{{ sy.state.key() }}">
+      {% if sy.state.on() %}
+      <form method="post" action="/settings/sync/pause" class="setting-row">
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="next" value="/settings#sync">
+        <span class="led {{ sy.state.led() }}" aria-hidden="true"></span>
+        <span class="row-main"><span class="row-name">Syncing automatically{% include "info_live_sync.html" %}</span><span class="row-desc">Every change you save syncs to your machines in the background.</span></span>
+        <button class="button-plain" type="submit">Pause sync</button>
+      </form>
+      {% else %}
+      <div class="setting-row" data-delegation>
+        <span class="led locked" aria-hidden="true"></span>
+        <span class="row-main"><span class="row-name">{% if sy.state == crate::delegation::SyncState::Paused %}Paused{% else %}Needs one passkey check{% endif %}{% include "info_live_sync.html" %}</span><span class="row-desc">{% if sy.state == crate::delegation::SyncState::Paused %}Changes you save stay on the hub until you resume. One passkey tap turns sync back on.{% else %}One passkey tap turns on background sync for good: every change you save then reaches your machines on its own.{% endif %}</span></span>
+        <button class="button-ink" type="button" data-delegation-unlock>{% if sy.state == crate::delegation::SyncState::Paused %}Resume sync{% else %}Turn on background sync{% endif %}</button>
+        <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
+      </div>
+      {% endif %}
+      {% if sy.routine_only %}
+      <div class="setting-row" data-delegation>
+        <span class="led locked" aria-hidden="true"></span>
+        <span class="row-main"><span class="row-name">Older routine-only sync</span><span class="row-desc">Agent writes, hooks and MCP changes wait for Send update. One passkey tap upgrades to full background sync.</span></span>
+        <button class="button-ink" type="button" data-delegation-unlock>Upgrade sync</button>
+        <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
+      </div>
+      {% endif %}
+      {% if let Some(p) = sy.problem %}<p class="marginalia warn-note" role="status" data-sync-problem>{{ p }}</p>{% endif %}
+      {% if let Some(t) = sy.needs_tap %}<p class="marginalia warn-note" role="status" data-sync-needs-tap>{{ t }} <a class="link-cap" href="#updates">Send update</a></p>{% endif %}
+      <form method="post" action="/skills/updates/auto" class="setting-row" data-send-on-save id="auto-update-all" data-optimistic>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="scope" value="all">
+        <input type="hidden" name="mode" value="{% if auto_update_all %}off{% else %}on{% endif %}" data-flip>
+        <input type="hidden" name="next" value="/settings#sync">
+        <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ auto_update_all }}" aria-describedby="auto-update-why"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto-update tracked skills</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{% if auto_update_all %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Auto-update tracked skills" aria-expanded="false" aria-controls="auto-update-why">i</button><span class="info-pop" role="tooltip" id="auto-update-why">Checks GitHub every 6 hours and commits only clean, unedited, unflagged updates. Edited, flagged and script updates wait in Home's To review. Each skill can opt out.</span></span></span>
+        <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      </form>
     </div>
     {% endif %}
-    {% if sy.routine_only %}
-    <div class="setting-row" data-delegation>
-      <span class="led locked" aria-hidden="true"></span>
-      <span class="row-main"><span class="row-name">Older routine-only sync</span><span class="row-desc">Agent writes, hooks and MCP changes wait for Send update. One passkey tap upgrades to full background sync.</span></span>
-      <button class="button-ink" type="button" data-delegation-unlock>Upgrade sync</button>
-      <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
+    <div class="settings-sub" id="updates" data-passkey data-next="/settings?flash=sent#updates" data-back="/settings#updates">
+      <div class="section-head sub-head"><h3>Updates</h3><span class="count">{{ updates.len() }}</span></div>
+      <form method="post" action="/settings" class="setting-row" data-optimistic="autosave">
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <span class="switch-line"><label class="switch"><input type="checkbox" name="push_after_save" value="1"{% if push_after_save %} checked{% endif %} aria-describedby="info-push"><span class="switch-track" aria-hidden="true"></span><span class="row-main"><span class="row-name">Push project repos</span></span></label><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Push project repos" aria-expanded="false" aria-controls="info-push">i</button><span class="info-pop" role="tooltip" id="info-push">After saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.</span></span></span>
+        <noscript><button class="button-plain" type="submit">Save</button></noscript>
+      </form>
+      {% if offers_send %}
+      <form method="post" action="/send/review" class="setting-row" data-send-update>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="next" value="/settings?flash=sent#updates">
+        <input type="hidden" name="back" value="/settings#updates">
+        <span class="row-main"><span class="row-name plain">{% if let Some(t) = needs_tap %}{{ t }}{% else if let Some(w) = waiting %}{{ w }}{% else if let Some(b) = builds_waiting %}{{ b }}{% else %}Your machines have every saved change{% endif %}</span></span>
+        <button class="button-ink" type="submit" data-action="send">Send update</button>
+      </form>
+      {% else if let Some(w) = waiting %}
+      <div class="setting-row"><span class="row-main"><span class="row-name plain">{{ w }}</span><span class="row-desc">Background sync is sending it.</span></span></div>
+      {% endif %}
+      {% if !offers_send %}{% if let Some(b) = builds_waiting %}<p class="marginalia" data-builds-waiting>{{ b }}</p>{% endif %}{% endif %}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      {% if !updates.is_empty() %}
+      <ul class="rows" data-capped="10">
+        {% for u in updates %}
+        <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static"><span class="row-main"><span class="row-name plain">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}</span></span></div></li>
+        {% endfor %}
+      </ul>
+      {% if updates.len() > 10 %}
+      <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ updates.len() - 10 }} remaining)</button></div>
+      {% endif %}
+      {% endif %}
     </div>
-    {% endif %}
-    {% if let Some(p) = sy.problem %}<p class="marginalia warn-note" role="status" data-sync-problem>{{ p }}</p>{% endif %}
-    {% if let Some(t) = sy.needs_tap %}<p class="marginalia warn-note" role="status" data-sync-needs-tap>{{ t }} <a class="link-cap" href="#updates">Send update</a></p>{% endif %}
-    <form method="post" action="/skills/updates/auto" class="setting-row" data-send-on-save id="auto-update-all" data-optimistic>
-      <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <input type="hidden" name="scope" value="all">
-      <input type="hidden" name="mode" value="{% if auto_update_all %}off{% else %}on{% endif %}" data-flip>
-      <input type="hidden" name="next" value="/settings#sync">
-      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ auto_update_all }}" aria-describedby="auto-update-why"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto-update tracked skills</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{% if auto_update_all %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Auto-update tracked skills" aria-expanded="false" aria-controls="auto-update-why">i</button><span class="info-pop" role="tooltip" id="auto-update-why">Checks GitHub every 6 hours and commits only clean, unedited, unflagged updates. Edited, flagged and script updates wait in Home's To review. Each skill can opt out.</span></span></span>
-      <p class="marginalia warn-note" data-error hidden role="alert"></p>
-    </form>
-  </section>
-  {% endif %}
-  {% if let Some(on) = cookies %}
-  <section class="section" id="browser-signins">
-    <div class="section-head"><h2>Cookies</h2><span class="count">{% if on %}On{% else %}Off{% endif %}</span></div>
-    <form method="post" action="/settings/browser-signins" class="setting-row"{% if !on %} data-confirm="cookies_on"{% endif %}>
-      <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <input type="hidden" name="grant" value="">
-      <input type="hidden" name="on" value="{% if on %}0{% else %}1{% endif %}">
-      <input type="hidden" name="next" value="/settings#browser-signins">
-      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ on }}" aria-describedby="info-browser-signins"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Sync browser sign-ins</span><span class="toggle-state">{% if on %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in sync" aria-expanded="false" aria-controls="info-browser-signins">i</button><span class="info-pop" role="tooltip" id="info-browser-signins">Copies the sign-in cookies of sites you keep from a source machine's browser to your agent machines' browsers, encrypted on the hub. Each machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.</span></span></span>
-      {% if on %}<a class="button-plain button-small" href="/cookies">Open Cookies</a>{% endif %}
-      <p class="marginalia warn-note" data-error hidden role="alert"></p>
-    </form>
-  </section>
-  {% endif %}
-  <section class="section" id="updates" data-passkey data-next="/settings?flash=sent#updates" data-back="/settings#updates">
-    <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}II{% else %}I{% endif %}</span><h2>Updates</h2><span class="count">{{ updates.len() }}</span></div>
-    <form method="post" action="/settings" class="setting-row" data-optimistic="autosave">
-      <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <span class="switch-line"><label class="switch"><input type="checkbox" name="push_after_save" value="1"{% if push_after_save %} checked{% endif %} aria-describedby="info-push"><span class="switch-track" aria-hidden="true"></span><span class="row-main"><span class="row-name">Push project repos</span></span></label><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Push project repos" aria-expanded="false" aria-controls="info-push">i</button><span class="info-pop" role="tooltip" id="info-push">After saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.</span></span></span>
-      <noscript><button class="button-plain" type="submit">Save</button></noscript>
-    </form>
-    {% if offers_send %}
-    <form method="post" action="/send/review" class="setting-row" data-send-update>
-      <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <input type="hidden" name="next" value="/settings?flash=sent#updates">
-      <input type="hidden" name="back" value="/settings#updates">
-      <span class="row-main"><span class="row-name plain">{% if let Some(t) = needs_tap %}{{ t }}{% else if let Some(w) = waiting %}{{ w }}{% else if let Some(b) = builds_waiting %}{{ b }}{% else %}Your machines have every saved change{% endif %}</span></span>
-      <button class="button-ink" type="submit" data-action="send">Send update</button>
-    </form>
-    {% else if let Some(w) = waiting %}
-    <div class="setting-row"><span class="row-main"><span class="row-name plain">{{ w }}</span><span class="row-desc">Background sync is sending it.</span></span></div>
-    {% endif %}
-    {% if !offers_send %}{% if let Some(b) = builds_waiting %}<p class="marginalia" data-builds-waiting>{{ b }}</p>{% endif %}{% endif %}
-    <p class="marginalia warn-note" data-error hidden role="alert"></p>
-    {% if !updates.is_empty() %}
-    <ul class="rows" data-capped="10">
-      {% for u in updates %}
-      <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static"><span class="row-main"><span class="row-name plain">Update {{ u.number }} · {{ u.date }} · {{ u.passkey }}</span></span></div></li>
-      {% endfor %}
-    </ul>
-    {% if updates.len() > 10 %}
-    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ updates.len() - 10 }} remaining)</button></div>
-    {% endif %}
-    {% endif %}
   </section>
   <section class="section" id="passkeys" data-passkey data-confirm="enrol" data-next="/settings">
-    <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}III{% else %}II{% endif %}</span><h2>Passkeys</h2><span class="count">{{ keys.len() }}</span></div>
+    <div class="section-head"><span class="num" aria-hidden="true">II</span><h2>Passkeys</h2><span class="count">{{ keys.len() }}</span></div>
     <ul class="rows" data-capped="10">
       {% for k in keys %}
       <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static">
@@ -129,7 +125,7 @@
     </form>
   </section>
   <section class="section" id="cli-tokens">
-    <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}IV{% else %}III{% endif %}</span><h2>CLI tokens</h2><span class="count">{{ tokens.len() }}</span></div>
+    <div class="section-head"><span class="num" aria-hidden="true">III</span><h2>CLI tokens</h2><span class="count">{{ tokens.len() }}</span></div>
     {% if let Some(t) = new_token %}
     <p class="marginalia" role="status">Token for <strong>{{ t.name }}</strong> (shown once). Run this on that machine and paste the token when it asks, so it stays out of your shell history:</p>
     <div class="code-row">
@@ -165,6 +161,20 @@
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
   </section>
+  {% if let Some(on) = cookies %}
+  <section class="section" id="browser-signins">
+    <div class="section-head"><h2>Cookies</h2><span class="count">{% if on %}On{% else %}Off{% endif %}</span></div>
+    <form method="post" action="/settings/browser-signins" class="setting-row"{% if !on %} data-confirm="cookies_on"{% endif %}>
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="on" value="{% if on %}0{% else %}1{% endif %}">
+      <input type="hidden" name="next" value="/settings#browser-signins">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ on }}" aria-describedby="info-browser-signins"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Sync browser sign-ins</span><span class="toggle-state">{% if on %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in sync" aria-expanded="false" aria-controls="info-browser-signins">i</button><span class="info-pop" role="tooltip" id="info-browser-signins">Copies the sign-in cookies of sites you keep from a source machine's browser to your agent machines' browsers, encrypted on the hub. Each machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.</span></span></span>
+      {% if on %}<a class="button-plain button-small" href="/cookies">Open Cookies</a>{% endif %}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
+  {% endif %}
   {% if let Some(ar) = artifacts %}
   <section class="section" id="artifacts">
     <div class="section-head"><h2>Artifacts</h2><span class="count">{% if ar.enabled %}On{% else %}Off{% endif %}</span></div>
@@ -186,25 +196,19 @@
   </section>
   {% endif %}
   <section class="section" id="gateway-log">
-    <div class="section-head"><span class="num" aria-hidden="true">{% if sync.is_some() %}V{% else %}IV{% endif %}</span><h2>Gateway use</h2><span class="count">{{ gateway_log.len() }}</span><a class="head-action button-plain button-small" href="/mcp/activity">Activity log</a></div>
-    {% if gateway_log.is_empty() %}
-    <p class="empty">No tool calls yet.</p>
-    {% else %}
-    <div class="table-wrap">
-      <table class="ledger-table">
-        <caption class="sr">Tool calls through the hub's MCP gateway, newest first. Never what was sent or returned.</caption>
-        <thead><tr><th scope="col">When</th><th scope="col">Machine</th><th scope="col">Server</th><th scope="col">Tool</th><th scope="col">Result</th></tr></thead>
-        <tbody data-capped="10">
-          {% for e in gateway_log %}
-          <tr{% if loop.index0 >= 10 %} hidden{% endif %}><td class="mono">{{ e.when }}</td><td>{{ e.machine }}</td><td class="mono">{{ e.server }}</td><td class="mono">{{ e.tool }}</td><td>{% if e.allowed %}<span class="ok">Allowed</span>{% else %}<span class="refused"><span class="row-flag-icon" role="img" aria-label="Refused: {{ e.reason }}" title="{{ e.reason }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>Refused</span>{% endif %}</td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
+    <div class="section-head"><span class="num" aria-hidden="true">IV</span><h2>Gateway use</h2><span class="count">{{ gateway_summary.total }}</span></div>
+    <div class="setting-row">
+      <span class="row-main">
+        {% if gateway_summary.total == 0 %}
+        <span class="row-name plain">No tool calls yet</span>
+        <span class="row-desc">Tool calls through the hub's MCP gateway are logged here, newest first. Never arguments or results.</span>
+        {% else %}
+        <span class="row-name plain">{{ gateway_summary.headline() }}</span>
+        <span class="row-desc wrap">Latest: <span class="mono">{{ gateway_summary.latest_server }}</span> · <span class="mono">{{ gateway_summary.latest_tool }}</span> · {{ gateway_summary.latest_when }} · {% if gateway_summary.latest_allowed %}<span class="ok">Allowed</span>{% else %}<span class="refused">Refused</span>{% endif %}</span>
+        {% endif %}
+      </span>
+      <a class="button-plain button-small" href="/mcp/activity">Open activity log →</a>
     </div>
-    {% if gateway_log.len() > 10 %}
-    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ gateway_log.len() - 10 }} remaining)</button></div>
-    {% endif %}
-    {% endif %}
   </section>
 </div>
 {% endblock %}

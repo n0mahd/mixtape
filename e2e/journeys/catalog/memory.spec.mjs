@@ -139,3 +139,18 @@ test("saving a host's note commits it under that host's folder", async ({ owner,
   expect(commit.files).toEqual(["memory/hosts/laptop/disk.md"]);
   expect(atHead(world, world.knowledge, path.posix.join("memory/hosts/laptop/disk.md"))).toContain("2 TB");
 });
+
+test("Duplicate note copies a memory note in one commit and Copy raw markdown is present", async ({ owner, world }) => {
+  await owner.goto("/memory/disk");
+  await expect(owner.getByRole("button", { name: "Copy raw markdown" })).toBeVisible();
+  const dup = owner.locator('details[data-key="duplicate-memory"]');
+  await dup.locator("summary").click();
+  await dup.locator('input[name="new_name"]').fill("disk-backup");
+  await dup.getByRole("button", { name: "Duplicate", exact: true }).click();
+  await owner.waitForURL(/\/memory\/disk-backup(\?|$)/);
+  await expect(title(owner)).toHaveText("disk-backup");
+  const commit = lastCommit(world, world.knowledge);
+  expect(commit.subject).toBe("Duplicate memory disk as disk-backup in Mixtape");
+  expect(commit.files).toEqual(["memory/hosts/laptop/disk-backup.md"]);
+  expect(atHead(world, world.knowledge, "memory/hosts/laptop/disk-backup.md")).toContain("name: disk-backup");
+});

@@ -327,6 +327,20 @@ test("Select with nothing chosen is refused in place", async ({ owner, world }) 
   expect(lastCommit(world, world.knowledge).sha).toBe(before);
 });
 
+test("Duplicate skill copies its folder in one commit and Copy raw markdown is present", async ({ owner, world }) => {
+  await owner.goto("/skills/private/deploy");
+  await expect(owner.getByRole("button", { name: "Copy raw markdown" })).toBeVisible();
+  const dup = owner.locator('details[data-key="duplicate-skill"]');
+  await dup.locator("summary").click();
+  await dup.locator('input[name="name"]').fill("deploy-clone");
+  await press(owner, dup.getByRole("button", { name: "Duplicate", exact: true }), /\/skills\/private\/deploy-clone(\?|$)/);
+  await expect(title(owner)).toHaveText("deploy-clone");
+  const commit = lastCommit(world, world.knowledge);
+  expect(commit.subject).toBe("Duplicate skill deploy as deploy-clone in Mixtape");
+  expect(fs.readFileSync(path.join(world.knowledge, "skills/deploy-clone/SKILL.md"), "utf8")).toContain("name: deploy-clone");
+  expect(fs.existsSync(path.join(world.knowledge, "skills/deploy-clone/scripts/run.sh"))).toBe(true);
+});
+
 /** A GET through the identity proxy with the path exactly as written, with the owner's cookies. */
 async function rawGet(world, p, page) {
   const cookies = (await page.context().cookies(world.url)).map((c) => `${c.name}=${c.value}`).join("; ");

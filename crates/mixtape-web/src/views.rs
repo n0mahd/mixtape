@@ -520,14 +520,55 @@ pub fn overview(
 /// One tile per stripe, in the logo's order; none while the hub holds and finds nothing.
 fn tiles(snap: &Snapshot) -> Vec<Tile> {
     let c = &snap.catalog;
-    let global = c
+    let global_skills = c
         .skills
         .iter()
         .filter(|s| s.home.scope() == Scope::Global)
         .count();
+    let project_skills = c.skills.len().saturating_sub(global_skills);
+    let skills_detail = match (global_skills, project_skills) {
+        (0, 0) => "None yet".to_owned(),
+        (_, 0) => "Global only".to_owned(),
+        (0, _) => "In projects only".to_owned(),
+        (g, p) => format!("{g} global · {p} in projects"),
+    };
+    let has_global_instr = c.instructions.iter().any(|i| i.scope == Scope::Global);
+    let instr_projects = c
+        .instructions
+        .iter()
+        .filter_map(|i| i.scope.project())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let instr_detail = match (has_global_instr, instr_projects) {
+        (false, 0) => "None yet".to_owned(),
+        (true, 0) => "Global only".to_owned(),
+        (false, 1) => "1 project".to_owned(),
+        (false, p) => format!("{p} projects"),
+        (true, 1) => "Global + 1 project".to_owned(),
+        (true, p) => format!("Global + {p} projects"),
+    };
     let store_memory = c.memory.iter().filter(|m| m.scope == Scope::Global).count();
+    let memory_detail = match store_memory {
+        0 => "None yet".to_owned(),
+        1 => "Note in Mixtape".to_owned(),
+        _ => "Notes in Mixtape".to_owned(),
+    };
     let found_hooks: usize = snap.harnesses.iter().map(|h| h.hooks.len()).sum();
-    let servers = c.mcp_servers.len() + c.mcp_gateway.len();
+    let hooks_detail = match (c.hooks.len(), found_hooks) {
+        (0, 0) => "None yet".to_owned(),
+        (_, 0) => "In Mixtape".to_owned(),
+        (0, f) => format!("{f} outside Mixtape"),
+        (m, f) => format!("{m} in Mixtape · {f} outside"),
+    };
+    let local_mcp = c.mcp_servers.len();
+    let hub_mcp = c.mcp_gateway.len();
+    let servers = local_mcp + hub_mcp;
+    let mcp_detail = match (hub_mcp, local_mcp) {
+        (0, 0) => "None configured yet".to_owned(),
+        (h, 0) => format!("{h} through the hub"),
+        (0, l) => format!("{l} local"),
+        (h, l) => format!("{h} through the hub · {l} local"),
+    };
     let empty = c.skills.is_empty()
         && c.instructions.is_empty()
         && c.memory.is_empty()
@@ -541,39 +582,35 @@ fn tiles(snap: &Snapshot) -> Vec<Tile> {
         Tile {
             label: "Skills",
             count: c.skills.len(),
-            detail: format!("{global} global, {} in projects", c.skills.len() - global),
+            detail: skills_detail,
             href: "/skills",
             stripe: stripe("/skills"),
         },
         Tile {
             label: "Instructions",
             count: c.instructions.len(),
-            detail: "files".to_owned(),
+            detail: instr_detail,
             href: "/instructions",
             stripe: stripe("/instructions"),
         },
         Tile {
             label: "Memory",
             count: store_memory,
-            detail: "notes in Mixtape".to_owned(),
+            detail: memory_detail,
             href: "/memory",
             stripe: stripe("/memory"),
         },
         Tile {
             label: "Hooks",
             count: c.hooks.len() + found_hooks,
-            detail: format!("{found_hooks} outside Mixtape"),
+            detail: hooks_detail,
             href: "/hooks",
             stripe: stripe("/hooks"),
         },
         Tile {
             label: "MCP servers",
             count: servers,
-            detail: format!(
-                "{} local, {} through the hub",
-                c.mcp_servers.len(),
-                c.mcp_gateway.len()
-            ),
+            detail: mcp_detail,
             href: "/mcp",
             stripe: stripe("/mcp"),
         },
@@ -710,6 +747,8 @@ pub struct SkillRow {
     pub home: String,
     /// Where the `skills` CLI installed it from, as `owner/repo`.
     pub source: Option<String>,
+    /// Validated `https://github.com/...` URL when installed from GitHub.
+    pub github_url: Option<String>,
     /// A same-named copy elsewhere has different text.
     pub conflict: bool,
     /// Why it needs attention, in plain words; empty when it doesn't.
@@ -877,6 +916,7 @@ fn global_row(snap: &Snapshot, skill: &Skill, present: &[HarnessKind]) -> SkillR
     SkillRow {
         home: skill.home.key().to_owned(),
         source: None,
+        github_url: None,
         conflict: false,
         reasons: risk.lines(),
         risk,
@@ -943,6 +983,7 @@ fn project_section(snap: &Snapshot, view: &ProjectView, present: &[HarnessKind])
             SkillRow {
                 home: s.home.key().to_owned(),
                 source: None,
+                github_url: None,
                 conflict: false,
                 reasons: risk.lines(),
                 risk,
@@ -1102,18 +1143,93 @@ pub fn skills_library(
     list
 }
 
+/// Default copy slug for the Duplicate form, guaranteed to be a valid <= 64 char slug.
+#[must_use]
+pub fn default_copy_slug(name: &str) -> String {
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            base.push(lower);
+            prev_dash = false;
+        } else if !base.is_empty() && !prev_dash {
+            base.push('-');
+            prev_dash = true;
+        }
+    }
+    while base.ends_with('-') {
+        base.pop();
+    }
+    if base.len() > 59 {
+        base.truncate(59);
+        while base.ends_with('-') {
+            base.pop();
+        }
+    }
+    if base.is_empty() {
+        "copy".to_owned()
+    } else {
+        format!("{base}-copy")
+    }
+}
+
+/// Rewrites the top-level `name:` line inside YAML frontmatter, leaving everything else
+/// (other frontmatter fields and the markdown body) byte-for-byte intact.
+#[must_use]
+pub(crate) fn rewrite_frontmatter_name(raw: &str, new_name: &str) -> String {
+    let Some(rest) = raw
+        .strip_prefix("---\n")
+        .or_else(|| raw.strip_prefix("---\r\n"))
+    else {
+        return raw.to_owned();
+    };
+    let open_len = raw.len() - rest.len();
+    let open = &raw[..open_len];
+    let mut out = String::with_capacity(raw.len() + new_name.len());
+    out.push_str(open);
+    let mut pos = 0;
+    let mut replaced = false;
+    while pos < rest.len() {
+        let line_end = rest[pos..].find('\n').map_or(rest.len(), |i| pos + i + 1);
+        let line = &rest[pos..line_end];
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" {
+            out.push_str(&rest[pos..]);
+            return out;
+        }
+        if !replaced && line.starts_with("name:") {
+            let eol = &line[trimmed.len()..];
+            out.push_str("name: ");
+            out.push_str(new_name);
+            out.push_str(eol);
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+        pos = line_end;
+    }
+    // Unclosed frontmatter: leave untouched.
+    raw.to_owned()
+}
+
 #[derive(Debug)]
 pub struct SkillDetail {
+    pub home: String,
     pub name: String,
+    pub copy_slug: String,
     pub description: String,
     pub declared_name: Option<String>,
     pub lives_in: String,
     pub path: String,
+    pub source: Option<String>,
+    pub github_url: Option<String>,
     pub files: Vec<String>,
     pub requires: Vec<String>,
     pub skipped_machines: Vec<String>,
     pub agents: Vec<AgentState>,
     pub body_html: String,
+    pub raw_markdown: String,
     pub risk: Risk,
 }
 
@@ -1200,7 +1316,9 @@ pub fn skill_detail(snap: &Snapshot, home: &str, name: &str) -> Option<SkillDeta
         _ => global_row(snap, skill, &present).agents,
     };
     Some(SkillDetail {
+        home: skill.home.key().to_owned(),
         name: skill.name.to_string(),
+        copy_slug: default_copy_slug(skill.name.as_str()),
         description: skill.description.clone(),
         declared_name: skill.declared_name.clone(),
         lives_in: match &skill.home {
@@ -1209,11 +1327,20 @@ pub fn skill_detail(snap: &Snapshot, home: &str, name: &str) -> Option<SkillDeta
             SkillHome::Project(p) => format!("The {p} repo"),
         },
         path: skill.path.clone(),
+        source: snap
+            .library
+            .source(&skill.home, skill.name.as_str())
+            .map(str::to_owned),
+        github_url: snap
+            .library
+            .github_url(&skill.home, skill.name.as_str())
+            .map(str::to_owned),
         files: skill.files.clone(),
         requires: skill.requires.clone(),
         skipped_machines: Vec::new(),
         agents,
         body_html: markdown::render(&skill.body, &memory_names(&snap.catalog)),
+        raw_markdown: skill.body.raw().as_str().to_owned(),
         risk: Risk::of(&skill.flags),
     })
 }
@@ -1548,6 +1675,7 @@ pub struct InstructionDetail {
     pub path: String,
     pub agents: Vec<AgentState>,
     pub body_html: String,
+    pub raw_markdown: String,
     pub actions: Vec<ActionLink>,
     /// The hub's editor can open it (it is in git).
     pub editable: bool,
@@ -1611,6 +1739,7 @@ pub fn instruction_detail(
             path: f.path.clone(),
             agents,
             body_html: markdown::render(&f.body, &memory),
+            raw_markdown: f.body.raw().as_str().to_owned(),
             actions,
             editable: true,
             risk: Risk::of(&f.flags),
@@ -1658,6 +1787,7 @@ pub fn instruction_detail(
         path: shown.unwrap_or_else(|| format!("{project}/{name}")),
         agents,
         body_html: markdown::render(&Untrusted::new(Markdown(text.to_owned())), &memory),
+        raw_markdown: text.to_owned(),
         actions,
         editable,
         risk: project_flags(snap, &project, name),
@@ -1838,6 +1968,7 @@ pub struct LinkRow {
 #[derive(Debug)]
 pub struct MemoryDetail {
     pub name: String,
+    pub copy_slug: String,
     pub file: String,
     pub can_delete: bool,
     pub description: String,
@@ -1848,6 +1979,7 @@ pub struct MemoryDetail {
     pub links: Vec<LinkRow>,
     pub backlinks: Vec<String>,
     pub body_html: String,
+    pub raw_markdown: String,
     pub risk: Risk,
 }
 
@@ -1858,6 +1990,7 @@ pub fn memory_detail(snap: &Snapshot, scope: &Scope, name: &str) -> Option<Memor
     let names = memory_names(&snap.catalog);
     Some(MemoryDetail {
         name: page.name.clone(),
+        copy_slug: default_copy_slug(&page.name),
         file: page.file.clone(),
         can_delete: page.scope == Scope::Global && !page.file.is_empty(),
         description: page.description.clone(),
@@ -1879,6 +2012,7 @@ pub fn memory_detail(snap: &Snapshot, scope: &Scope, name: &str) -> Option<Memor
             .map(|m| m.name.clone())
             .collect(),
         body_html: markdown::render(&page.body, &names),
+        raw_markdown: page.body.raw().as_str().to_owned(),
         risk: Risk::of(&page.flags),
     })
 }
@@ -2327,6 +2461,9 @@ pub struct PairedClient {
     pub gateway: String,
     /// It holds a live gateway token, which can be revoked.
     pub gateway_live: bool,
+    /// True when the machine is behind, asleep/offline, never seen, or has sync faults, so
+    /// showing a quick `mxtp run` copy command helps the owner trigger an immediate pass.
+    pub suggest_run: bool,
 }
 
 /// The hub itself, from a live look at its own harness folders.
@@ -2599,6 +2736,12 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>, unsigned_builds: bool
         (true, false, true) => "Applies at the next check, within a minute",
         (true, false, false) => "Applies when this machine next checks in",
     };
+    let problems: Vec<ClientNote> = lines
+        .iter()
+        .filter(|l| l.message == ClientMessage::Fault && !waits_for_build(l))
+        .map(|l| ClientNote::fault(l.text.to_owned(), l.kind))
+        .collect();
+    let suggest_run = behind || !checking || !problems.is_empty();
     PairedClient {
         id: c.id.clone(),
         user: c.user.clone(),
@@ -2606,11 +2749,7 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>, unsigned_builds: bool
         version: version_line(c),
         next,
         class,
-        problems: lines
-            .iter()
-            .filter(|l| l.message == ClientMessage::Fault && !waits_for_build(l))
-            .map(|l| ClientNote::fault(l.text.to_owned(), l.kind))
-            .collect(),
+        problems,
         kept_edits: c
             .report
             .as_ref()
@@ -2618,6 +2757,7 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>, unsigned_builds: bool
         reporting: c.report.is_some(),
         gateway: String::new(),
         gateway_live: false,
+        suggest_run,
     }
 }
 
@@ -3476,6 +3616,7 @@ mod tests {
             files: 0,
             also_global: false,
             source: None,
+            github_url: None,
             conflict: false,
             reasons: vec!["Not in Claude Code, Codex".to_owned()],
             requires: vec!["xcodebuild".to_owned()],
@@ -3532,5 +3673,121 @@ mod tests {
             disabled: false,
         });
         assert!(page.has_selectable_machines());
+    }
+
+    #[test]
+    fn copy_slug_and_frontmatter_name_rewrite_stay_valid() {
+        assert_eq!(super::default_copy_slug("pdf-tools"), "pdf-tools-copy");
+        let long = "a".repeat(64);
+        let slug = super::default_copy_slug(&long);
+        assert!(slug.len() <= 64);
+        assert!(slug.ends_with("-copy"));
+        assert!(mixtape_core::kernel::Slug::new(&slug).is_ok());
+
+        let doc = "---\nname: old-name\ndescription: \"Keep me\"\n---\n\n# Body\nname: untouched\n";
+        let updated = super::rewrite_frontmatter_name(doc, "new-name");
+        assert!(updated.starts_with("---\nname: new-name\ndescription: \"Keep me\"\n---\n"));
+        assert!(updated.contains("\nname: untouched\n"));
+        assert_eq!(
+            super::rewrite_frontmatter_name("# No frontmatter\n", "x"),
+            "# No frontmatter\n"
+        );
+    }
+
+    #[test]
+    fn home_tile_subtitles_read_naturally_for_zero_one_and_many() {
+        use super::{Catalog, Markdown, Scope, Slug, Snapshot, Untrusted};
+        let mut cat = Catalog::default();
+        cat.instructions
+            .push(mixtape_core::catalog::InstructionFile {
+                scope: Scope::Global,
+                file_name: "AGENTS.md".to_owned(),
+                path: "~/Knowledge/AGENTS.md".to_owned(),
+                body: Untrusted::new(Markdown("# Global".to_owned())),
+                flags: Vec::new(),
+            });
+        let snap = Snapshot {
+            catalog: std::sync::Arc::new(cat),
+            harnesses: Vec::new(),
+            projects: Vec::new(),
+            library: crate::library::Index::default(),
+            outside: mixtape_fs::outside::Outside::default(),
+            delivered: true,
+        };
+        let list = super::tiles(&snap);
+        let detail = |label: &str| {
+            list.iter()
+                .find(|t| t.label == label)
+                .unwrap()
+                .detail
+                .as_str()
+        };
+        assert_eq!(detail("Skills"), "None yet");
+        assert_eq!(detail("Instructions"), "Global only");
+        assert_eq!(detail("Memory"), "None yet");
+        assert_eq!(detail("Hooks"), "None yet");
+        assert_eq!(detail("MCP servers"), "None configured yet");
+
+        let mut cat2 = Catalog::default();
+        let proj = Slug::new("shop").unwrap();
+        cat2.instructions
+            .push(mixtape_core::catalog::InstructionFile {
+                scope: Scope::Global,
+                file_name: "AGENTS.md".to_owned(),
+                path: "~/Knowledge/AGENTS.md".to_owned(),
+                body: Untrusted::new(Markdown("# Global".to_owned())),
+                flags: Vec::new(),
+            });
+        cat2.instructions
+            .push(mixtape_core::catalog::InstructionFile {
+                scope: Scope::Project(proj),
+                file_name: "AGENTS.md".to_owned(),
+                path: "~/shop/AGENTS.md".to_owned(),
+                body: Untrusted::new(Markdown("# Shop".to_owned())),
+                flags: Vec::new(),
+            });
+        cat2.mcp_servers.push(mixtape_core::catalog::LocalServer {
+            name: Slug::new("fs").unwrap(),
+            description: None,
+            command: "npx".to_owned(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            harnesses: None,
+            requires: Vec::new(),
+        });
+        cat2.mcp_gateway.push(mixtape_core::catalog::GatewayServer {
+            name: Slug::new("gh").unwrap(),
+            description: None,
+            kind: mixtape_core::catalog::mcp_gateway::GatewayKind::Remote {
+                url: "https://example.test/mcp".to_owned(),
+                key: None,
+                header: mixtape_core::catalog::mcp_gateway::KeyHeader::Bearer,
+                oauth: None,
+            },
+            tools: None,
+            harnesses: None,
+            machines: None,
+            approve_tools: std::collections::BTreeSet::new(),
+            approve_destructive: false,
+        });
+        let snap2 = Snapshot {
+            catalog: std::sync::Arc::new(cat2),
+            harnesses: Vec::new(),
+            projects: Vec::new(),
+            library: crate::library::Index::default(),
+            outside: mixtape_fs::outside::Outside::default(),
+            delivered: true,
+        };
+        let list2 = super::tiles(&snap2);
+        let detail2 = |label: &str| {
+            list2
+                .iter()
+                .find(|t| t.label == label)
+                .unwrap()
+                .detail
+                .as_str()
+        };
+        assert_eq!(detail2("Instructions"), "Global + 1 project");
+        assert_eq!(detail2("MCP servers"), "1 through the hub · 1 local");
     }
 }

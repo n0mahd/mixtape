@@ -40,6 +40,41 @@ impl GitHubRepoSpec {
     }
 }
 
+/// Builds a strictly validated `https://github.com/...` URL for a GitHub repo or skill
+/// folder. Returns `None` if any component fails `mixtape_fs::lock` validation.
+#[must_use]
+pub(crate) fn github_url(
+    owner: &str,
+    repo: &str,
+    git_ref: Option<&str>,
+    folder: Option<&str>,
+) -> Option<String> {
+    if !lock::is_owner(owner) || !lock::is_repo(repo) {
+        return None;
+    }
+    let git_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(r) = git_ref
+        && !lock::is_ref(r)
+    {
+        return None;
+    }
+    let folder = folder.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(f) = folder
+        && !lock::is_safe_rel(f)
+    {
+        return None;
+    }
+    let pct_ref = git_ref.map(crate::library_pages::pct_path);
+    let pct_folder = folder.map(crate::library_pages::pct_path);
+    let url = match (pct_ref.as_deref(), pct_folder.as_deref()) {
+        (Some(r), Some(f)) => format!("https://github.com/{owner}/{repo}/tree/{r}/{f}"),
+        (None, Some(f)) => format!("https://github.com/{owner}/{repo}/tree/HEAD/{f}"),
+        (Some(r), None) => format!("https://github.com/{owner}/{repo}/tree/{r}"),
+        (None, None) => format!("https://github.com/{owner}/{repo}"),
+    };
+    url.starts_with("https://github.com/").then_some(url)
+}
+
 /// Parses user input for **Add from GitHub**:
 /// - `owner/repo` (with optional `.git`)
 /// - `https://github.com/owner/repo` (with optional `.git` or trailing `/`)
@@ -1031,5 +1066,29 @@ mod tests {
         }
         assert!(parse_github_input("acme/skills", Some("-opt")).is_err());
         assert!(parse_github_input("acme/skills", Some("a..b")).is_err());
+    }
+
+    #[test]
+    fn builds_only_validated_github_urls() {
+        assert_eq!(
+            github_url("acme", "skills", None, None).as_deref(),
+            Some("https://github.com/acme/skills")
+        );
+        assert_eq!(
+            github_url("acme", "skills", Some("main"), Some("skills/pdf")).as_deref(),
+            Some("https://github.com/acme/skills/tree/main/skills/pdf")
+        );
+        assert_eq!(
+            github_url("acme", "skills", None, Some("skills/pdf")).as_deref(),
+            Some("https://github.com/acme/skills/tree/HEAD/skills/pdf")
+        );
+        assert_eq!(
+            github_url("acme", "skills", Some("v1.0"), Some("")).as_deref(),
+            Some("https://github.com/acme/skills/tree/v1.0")
+        );
+        assert!(github_url("../evil", "skills", None, None).is_none());
+        assert!(github_url("acme", "..", None, None).is_none());
+        assert!(github_url("acme", "skills", Some("-badref"), None).is_none());
+        assert!(github_url("acme", "skills", Some("main"), Some("../escape")).is_none());
     }
 }

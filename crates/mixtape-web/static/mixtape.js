@@ -144,14 +144,26 @@
       }
       return;
     }
-    var copy = event.target.closest("[data-copy]");
-    if (copy && navigator.clipboard && navigator.clipboard.writeText) {
-      var text = copy.getAttribute("data-copy");
-      var original = copy.textContent;
-      navigator.clipboard.writeText(text).then(function () {
-        copy.textContent = "Copied";
-        window.setTimeout(function () { copy.textContent = original; }, 1500);
-      });
+    var refreshBtn = event.target.closest("[data-refresh-poll]");
+    if (refreshBtn && window.fetch && window.AbortController) {
+      var pollId = refreshBtn.getAttribute("data-refresh-poll");
+      var targetEl = pollId ? document.getElementById(pollId) : null;
+      if (targetEl && targetEl.hasAttribute("data-poll")) {
+        event.preventDefault();
+        var origLabel = refreshBtn.getAttribute("data-refresh-label") || refreshBtn.textContent;
+        refreshBtn.setAttribute("data-refresh-label", origLabel);
+        refreshBtn.textContent = "Refreshing…";
+        poll(targetEl, true, function (ok) {
+          refreshBtn.textContent = ok ? "Refreshed" : origLabel;
+          window.setTimeout(function () { refreshBtn.textContent = origLabel; }, 1200);
+        });
+        return;
+      }
+    }
+    var autoBtn = event.target.closest("[data-auto-refresh]");
+    if (autoBtn) {
+      toggleAutoRefresh(autoBtn);
+      return;
     }
   });
 
@@ -214,6 +226,7 @@
 
   // Editor Markdown Preview tab (server-rendered, ammonia-sanitised HTML via POST /preview/markdown).
   var previewCtl = null;
+  var previewFor = typeof WeakMap === "function" ? new WeakMap() : null;
   function previewError(pane, msg) {
     pane.setAttribute("data-preview-error", "");
     var p = document.createElement("p");
@@ -241,7 +254,7 @@
     textarea.hidden = true;
     pane.hidden = false;
     var text = textarea.value || "";
-    if (pane.getAttribute("data-preview-for") === text && !pane.hasAttribute("data-preview-error")) return;
+    if (previewFor && previewFor.get(pane) === text && !pane.hasAttribute("data-preview-error")) return;
     var url = sameOrigin(form.getAttribute("data-md-editor"));
     if (!url || !window.fetch || !window.AbortController) {
       previewError(pane, "Preview isn't available in this browser.");
@@ -285,7 +298,7 @@
         if (previewCtl === ctl) previewCtl = null;
         if (html === null || html === undefined) return;
         pane.removeAttribute("data-preview-error");
-        pane.setAttribute("data-preview-for", text);
+        if (previewFor) previewFor.set(pane, text);
         pane.replaceChildren(fragment(html));
       }, function (err) {
         if (previewCtl === ctl) previewCtl = null;
@@ -415,15 +428,36 @@
     u.search = new URLSearchParams(new FormData(form)).toString();
     return u;
   }
+  function formHasFilters(form) {
+    var found = false;
+    form.querySelectorAll("input, select").forEach(function (el) {
+      if (el.disabled || el.type === "hidden" || el.type === "submit" || el.type === "button") return;
+      if ((el.type === "checkbox" || el.type === "radio") && !el.checked) return;
+      if (el.value && el.value.trim() !== "") found = true;
+    });
+    return found;
+  }
+  function syncLiveClear(form) {
+    var active = formHasFilters(form);
+    form.querySelectorAll("[data-live-clear]").forEach(function (a) { a.hidden = !active; });
+  }
   function runLive(form) {
     var sel = form.getAttribute("data-live");
     var u = liveUrl(form);
     if (!sel || sel.charAt(0) !== "#" || !u) return;
+    syncLiveClear(form);
     get("live:" + sel, u.href, function (html) {
+      var doc = fragment(html);
       var old = document.querySelector(sel);
-      var fresh = fragment(html).querySelector(sel);
+      var fresh = doc.querySelector(sel);
       if (!old || !fresh) return;
       old.replaceWith(fresh);
+      var countSel = form.getAttribute("data-live-count");
+      if (countSel && countSel.charAt(0) === "#") {
+        var oldCount = document.querySelector(countSel);
+        var freshCount = doc.querySelector(countSel);
+        if (oldCount && freshCount) oldCount.textContent = freshCount.textContent;
+      }
       if (!live.pushed) {
         history.replaceState({ mixtapeLive: true }, "", window.location.href);
         live.pushed = true;
@@ -457,15 +491,28 @@
     if (event.state && event.state.mixtapeLive) window.location.reload();
   });
 
-  function poll(el) {
+  function poll(el, force, done) {
     var src = el.getAttribute("data-poll");
-    if (!src || !el.id) return;
+    if (!src || !el.id) {
+      if (done) done(false);
+      return;
+    }
     var id = el.id;
     get("poll:" + id, src, function (html) {
       var old = document.getElementById(id);
-      if (!old || live.last[id] === html) return;
+      if (!old) {
+        if (done) done(false);
+        return;
+      }
+      if (!force && live.last[id] === html) {
+        if (done) done(true);
+        return;
+      }
       var fresh = fragment(html).firstElementChild;
-      if (!fresh || fresh.id !== id) return;
+      if (!fresh || fresh.id !== id) {
+        if (done) done(false);
+        return;
+      }
       live.last[id] = html;
       var open = [];
       old.querySelectorAll("details[open][data-key]").forEach(function (d) { open.push(d.getAttribute("data-key")); });
@@ -474,14 +521,72 @@
       });
       old.replaceWith(fresh);
       settle(fresh);
+      if (done) done(true);
     }, true);
   }
   function pollAll() {
     if (document.hidden) return;
-    document.querySelectorAll("[data-poll]").forEach(poll);
+    document.querySelectorAll("[data-poll]").forEach(function (el) { poll(el, false); });
+    autoRefreshAll();
   }
   window.setInterval(pollAll, 10000);
   document.addEventListener("visibilitychange", pollAll);
+
+  // Optional per-page Auto-refresh toggle (e.g. /mcp/activity): off by default, polls
+  // same-origin current URL via get() + fragment() (strips <script>).
+  var autoTimers = typeof WeakMap === "function" ? new WeakMap() : null;
+  function runAutoRefresh(btn) {
+    if (document.hidden || btn.getAttribute("aria-checked") !== "true") return;
+    var sel = btn.getAttribute("data-auto-refresh");
+    if (!sel || sel.charAt(0) !== "#") return;
+    var key = "auto-refresh:" + sel;
+    get(key, window.location.href, function (html) {
+      if (btn.getAttribute("aria-checked") !== "true") return;
+      var doc = fragment(html);
+      var old = document.querySelector(sel);
+      var fresh = doc.querySelector(sel);
+      if (!old || !fresh) return;
+      var snap = fresh.innerHTML;
+      if (live.last[key] !== snap) {
+        live.last[key] = snap;
+        old.replaceWith(fresh);
+        settle(fresh);
+      }
+      var countSel = btn.getAttribute("data-refresh-count");
+      if (countSel && countSel.charAt(0) === "#") {
+        var oldCount = document.querySelector(countSel);
+        var freshCount = doc.querySelector(countSel);
+        if (oldCount && freshCount) oldCount.textContent = freshCount.textContent;
+      }
+    });
+  }
+  function autoRefreshAll() {
+    document.querySelectorAll('[data-auto-refresh][aria-checked="true"]').forEach(runAutoRefresh);
+  }
+  function toggleAutoRefresh(btn) {
+    var on = btn.getAttribute("aria-checked") !== "true";
+    btn.setAttribute("aria-checked", on ? "true" : "false");
+    var state = btn.querySelector(".toggle-state");
+    if (state) {
+      state.textContent = on
+        ? (state.getAttribute("data-on-text") || "On")
+        : (state.getAttribute("data-off-text") || "Off");
+    }
+    var prev = autoTimers ? autoTimers.get(btn) : null;
+    if (prev) {
+      window.clearInterval(prev);
+      if (autoTimers) autoTimers.delete(btn);
+    }
+    var sel = btn.getAttribute("data-auto-refresh");
+    if (!on) {
+      if (sel && live.pending["auto-refresh:" + sel]) live.pending["auto-refresh:" + sel].abort();
+      return;
+    }
+    var ms = parseInt(btn.getAttribute("data-refresh-interval"), 10) || 5000;
+    runAutoRefresh(btn);
+    var id = window.setInterval(function () { runAutoRefresh(btn); }, ms);
+    if (autoTimers) autoTimers.set(btn, id);
+  }
 
   var loadSeq = 0;
   function loadAll(scope) {
@@ -503,21 +608,46 @@
   });
 })();
 
-// "Copy path" buttons (hidden until this script can use the clipboard).
+// Clipboard copy buttons: [data-copy="literal"] and [data-copy-from="#target"].
+// Preserves original label/children across rapid clicks and un-hides hidden Copy path buttons.
 (function () {
-  if (!navigator.clipboard) return;
+  if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+  var saved = typeof WeakMap === "function" ? new WeakMap() : null;
   document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll("button[data-copy]").forEach(function (b) { b.hidden = false; });
   });
   document.addEventListener("click", function (event) {
-    var button = event.target.closest("button[data-copy]");
+    var button = event.target.closest("[data-copy], [data-copy-from]");
     if (!button) return;
-    var label = button.textContent;
-    navigator.clipboard.writeText(button.getAttribute("data-copy")).then(function () {
+    var text = null;
+    if (button.hasAttribute("data-copy-from")) {
+      var sel = button.getAttribute("data-copy-from");
+      var src = sel ? document.querySelector(sel) : null;
+      if (!src) return;
+      text = typeof src.value === "string" ? src.value : (src.textContent || "");
+    } else {
+      text = button.getAttribute("data-copy");
+    }
+    if (text === null || text === undefined) return;
+    var state = saved ? saved.get(button) : null;
+    if (!state) {
+      var nodes = Array.prototype.map.call(button.childNodes, function (n) { return n.cloneNode(true); });
+      state = { nodes: nodes, timer: 0 };
+      if (saved) saved.set(button, state);
+    }
+    if (state.timer) window.clearTimeout(state.timer);
+    navigator.clipboard.writeText(text).then(function () {
       button.textContent = "Copied";
-      setTimeout(function () { button.textContent = label; }, 1600);
+      state.timer = window.setTimeout(function () {
+        state.timer = 0;
+        button.replaceChildren.apply(button, state.nodes.map(function (n) { return n.cloneNode(true); }));
+      }, 1500);
     }, function () {
       button.textContent = "Couldn't copy";
+      state.timer = window.setTimeout(function () {
+        state.timer = 0;
+        button.replaceChildren.apply(button, state.nodes.map(function (n) { return n.cloneNode(true); }));
+      }, 2000);
     });
   });
 })();
