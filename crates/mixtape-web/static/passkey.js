@@ -24,7 +24,7 @@
   function noTap() {
     if (!inApp) return "This browser can't use passkeys.";
     window.open(location.href, "_blank");
-    return "Redirected to browser to continue";
+    return "Continue on browser";
   }
   function csrf() {
     var m = document.querySelector('meta[name="mixtape-csrf"]');
