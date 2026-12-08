@@ -116,6 +116,8 @@ impl From<&CookiesFile> for CookiesConsent {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Pairing {
     pub hub: String,
+    #[serde(default)]
+    pub client_id: String,
     pub machine: String,
     #[serde(default)]
     pub token: Token,
@@ -265,6 +267,15 @@ impl Snapshot {
             .as_ref()
             .map(|p| p.token.as_str())
             .filter(|t| !t.is_empty())
+    }
+
+    /// This machine's non-secret paired client id on the hub (from `client.toml`), never a token.
+    #[must_use]
+    pub fn client_id(&self) -> Option<&str> {
+        self.pairing
+            .as_ref()
+            .map(|p| p.client_id.as_str())
+            .filter(|id| !id.is_empty())
     }
 
     #[must_use]
@@ -543,6 +554,7 @@ project_roots = ["~/Projects"]
         write(&f.config, CLIENT);
         let s = Snapshot::read(&f);
         assert_eq!(s.token(), Some("SECRET-MACHINE-TOKEN-1234567890"));
+        assert_eq!(s.client_id(), Some("c-1"));
         let json = status_json(&s);
         assert!(!json.contains("SECRET-MACHINE-TOKEN"), "{json}");
         assert!(!json.to_lowercase().contains("token"), "{json}");
