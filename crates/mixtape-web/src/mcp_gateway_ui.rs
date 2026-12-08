@@ -678,6 +678,15 @@ struct ActivityPage {
     pending_count: usize,
 }
 
+impl ActivityPage {
+    fn has_filters(&self) -> bool {
+        !self.q.trim().is_empty()
+            || !self.server.trim().is_empty()
+            || !self.machine.trim().is_empty()
+            || !self.verdict.trim().is_empty()
+    }
+}
+
 struct ActivityRow {
     when: String,
     call_ref: String,

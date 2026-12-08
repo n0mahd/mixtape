@@ -211,11 +211,20 @@ pub(crate) async fn home_tile(s: &AppState) -> Option<Tile> {
         .iter()
         .filter(|a| a.visibility == Visibility::Public)
         .count();
+    let detail = if all.is_empty() {
+        "None yet".to_owned()
+    } else if public == 0 {
+        "Private only".to_owned()
+    } else if public == all.len() {
+        "All public".to_owned()
+    } else {
+        format!("{public} public")
+    };
     Some(Tile {
         stripe: "",
         label: "Artifacts",
         count: all.len(),
-        detail: format!("{public} public"),
+        detail,
         href: "/artifacts",
     })
 }

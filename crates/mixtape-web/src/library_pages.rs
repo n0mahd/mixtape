@@ -553,6 +553,49 @@ async fn new_skill(s: &AppState, headers: &HeaderMap, f: &NewForm) -> Result<Res
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DuplicateForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// `POST /skills/{home}/{name}/duplicate`: duplicates a skill under a new slug.
+pub(crate) async fn duplicate_skill(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((home, source_name)): Path<(String, String)>,
+    Owner { body: Form(f), .. }: Owner<Form<DuplicateForm>>,
+) -> Response {
+    let Some(from) = parse_home(&s, &home) else {
+        return change::form_error(&headers, AppError::NotFound);
+    };
+    let Ok(source_slug) = Slug::new(&source_name) else {
+        return change::form_error(&headers, AppError::NotFound);
+    };
+    let Ok(new_slug) = Slug::new(f.name.trim()) else {
+        return ChangeError::Refused(
+            "Name it with lowercase letters, digits and single hyphens, such as pdf-tools (at most 64)."
+                .to_owned(),
+        )
+        .into_response(&headers);
+    };
+    match skill_ops::duplicate_skill(&s, &headers, &f.csrf, from, source_slug, new_slug.clone())
+        .await
+    {
+        Ok((dest_home, outcome)) => {
+            let next = format!(
+                "/skills/{}/{}",
+                pct(dest_home.key()),
+                pct(new_slug.as_str())
+            );
+            respond(&s, &headers, &outcome, &next).await
+        }
+        Err(e) => e.into_response(&headers),
+    }
+}
+
 // ---------------------------------------------------------------- files
 
 #[derive(Debug)]
@@ -756,7 +799,7 @@ pub(crate) async fn file_view(
     .into_response())
 }
 
-change::csrf_field!(NewForm, Bulk);
+change::csrf_field!(NewForm, Bulk, DuplicateForm);
 
 #[cfg(test)]
 mod tests {

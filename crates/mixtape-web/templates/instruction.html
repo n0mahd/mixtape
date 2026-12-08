@@ -5,6 +5,10 @@
   <aside class="aside">
     {% include "risk.html" %}
     <dl class="facts"><dt>File</dt><dd class="mono">{{ crate::views::breakable(v.path)|safe }}</dd></dl>
+    <div class="aside-tools">
+      <textarea id="raw-markdown" hidden readonly>{{ v.raw_markdown }}</textarea>
+      <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
+    </div>
     <h2 class="aside-head">Who reads it</h2>
     <ul class="instr-readers">
       {% for a in v.agents %}<li class="agent-note {{ a.class }}">{{ a.icon|safe }}<span><span class="instr-agent">{{ a.name }}</span> {{ a.state }}</span></li>{% endfor %}

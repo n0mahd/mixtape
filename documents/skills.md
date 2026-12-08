@@ -254,7 +254,7 @@ one would still run; it doesn't write Muse's yet).
 
 Claude Code's own `~/.claude/agents/*.md` files (regular files only; links there are
 Mixtape's or left alone) are compared with `<knowledge>/agents/`
-(`mixtape_fs::subagents::outside`) on the Subagents page (Skills → Subagents): new ones come
+(`mixtape_fs::subagents::outside`) on the Subagents page (`/subagents`): new ones come
 in byte for byte, an identical one needs nothing (mixtaped swaps it for Mixtape's link with
 the next update), a different one is compared first and the owner keeps Mixtape's or takes
 this machine's, and Leave it outside records `subagent:~/.claude/agents/<file>` in

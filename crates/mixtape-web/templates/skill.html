@@ -10,10 +10,37 @@
     <dl class="facts">
       <dt>Lives in</dt><dd>{{ v.lives_in }}</dd>
       <dt>File</dt><dd class="mono">{{ crate::views::breakable(v.path)|safe }}</dd>
+      {% if let Some(src) = v.source %}<dt>Source</dt><dd class="mono">{{ src }}</dd>{% endif %}
       {% if !v.requires.is_empty() %}<dt>Needs</dt><dd class="mono">{{ v.requires|join(", ") }}</dd>{% endif %}
       {% if !v.skipped_machines.is_empty() %}<dt>Skipped on</dt><dd class="muted">{{ v.skipped_machines|join(", ") }} (not installed)</dd>{% endif %}
       {% if let Some(d) = v.declared_name %}<dt>Named</dt><dd class="warn">“{{ d }}” in the skill's header</dd>{% endif %}
     </dl>
+    <div class="aside-tools">
+      <textarea id="raw-markdown" hidden readonly>{{ v.raw_markdown }}</textarea>
+      <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
+      {% if page.signed_in %}
+      <details class="confirm-remove aside-action" data-key="duplicate-skill">
+        <summary class="button-plain button-small">Duplicate skill</summary>
+        <form method="post" action="/skills/{{ v.home }}/{{ v.name }}/duplicate" class="confirm-box duplicate-box" data-send-on-save>
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <label class="field" for="dup-skill-name">New skill name
+            <input id="dup-skill-name" class="input-small mono" name="name" value="{{ v.copy_slug }}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" title="Use lowercase letters, digits, and hyphens" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </label>
+          <div class="confirm-actions">
+            <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
+            <button class="button-ink button-sm" type="submit">Duplicate</button>
+          </div>
+          <p class="marginalia dup-error" data-error hidden role="alert"></p>
+        </form>
+      </details>
+      {% endif %}
+    </div>
+    {% if let Some(url) = v.github_url %}
+    <div class="aside-links">
+      <a class="link-cap" href="{{ url }}" target="_blank" rel="noopener noreferrer">Open on GitHub</a>
+      <button type="button" class="link-cap link-button" data-copy="{{ url }}" data-js-only>Copy URL</button>
+    </div>
+    {% endif %}
     <h2 class="aside-head">Who gets it</h2>
     {% include "skill_place.html" %}
     {% if !differs.is_empty() %}

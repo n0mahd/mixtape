@@ -1826,6 +1826,7 @@ struct DiscoveredView {
     file_count: usize,
     flags: Vec<String>,
     already_exists: bool,
+    github_url: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1960,19 +1961,26 @@ fn render_add_github_error(
 }
 
 fn to_discovered_views(
+    spec: &discover::GitHubRepoSpec,
+    resolved_ref: Option<&str>,
     result: discover::DiscoveryResult,
 ) -> (Vec<DiscoveredView>, Vec<RejectedView>, bool) {
     let skills = result
         .skills
         .into_iter()
-        .map(|sk| DiscoveredView {
-            slug: sk.slug.to_string(),
-            description: sk.description,
-            folder: sk.folder,
-            tree_sha: sk.tree_sha,
-            file_count: sk.files.len(),
-            flags: sk.scan.reasons(),
-            already_exists: sk.already_exists,
+        .map(|sk| {
+            let github_url =
+                discover::github_url(&spec.owner, &spec.repo, resolved_ref, Some(&sk.folder));
+            DiscoveredView {
+                slug: sk.slug.to_string(),
+                description: sk.description,
+                folder: sk.folder,
+                tree_sha: sk.tree_sha,
+                file_count: sk.files.len(),
+                flags: sk.scan.reasons(),
+                already_exists: sk.already_exists,
+                github_url,
+            }
         })
         .collect();
     let rejected = result
@@ -2058,7 +2066,11 @@ pub(crate) async fn add_github_discover(
     };
     let resolved_ref = result.resolved_ref.clone().unwrap_or_default();
     let resolved_subpath = result.resolved_subpath.clone().unwrap_or_default();
-    let (skills, rejected, truncated) = to_discovered_views(result);
+    let (skills, rejected, truncated) = to_discovered_views(
+        &spec,
+        (!resolved_ref.is_empty()).then_some(resolved_ref.as_str()),
+        result,
+    );
     Ok(Html(
         AddGitHubPage {
             page,

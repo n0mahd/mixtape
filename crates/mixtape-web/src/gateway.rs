@@ -422,40 +422,59 @@ pub(crate) fn token_line(gw: Option<&Arc<Gateway>>, client: &str) -> (String, bo
     )
 }
 
-/// A row of the use log in Settings.
-pub(crate) struct LogRow {
-    pub when: String,
-    pub machine: String,
-    pub server: String,
-    pub tool: String,
-    pub allowed: bool,
-    pub reason: String,
+/// Concise summary of recent MCP gateway tool calls shown in Settings.
+#[derive(Debug, Default)]
+pub(crate) struct GatewaySummary {
+    pub total: usize,
+    pub allowed: usize,
+    pub refused: usize,
+    pub latest_server: String,
+    pub latest_tool: String,
+    pub latest_when: String,
+    pub latest_allowed: bool,
 }
 
-/// The newest entries of the use log.
-pub(crate) fn log_rows(s: &AppState, n: usize) -> Vec<LogRow> {
-    s.gateway.as_ref().map_or_else(Vec::new, |gw| {
-        gw.log
-            .recent(n)
-            .into_iter()
-            .map(|e| LogRow {
-                when: crate::edit::when(e.at),
-                machine: e.machine,
-                server: e.server,
-                tool: if e.tool.is_empty() {
-                    "—".to_owned()
-                } else {
-                    e.tool
-                },
-                allowed: e.allowed,
-                reason: if e.times > 1 {
-                    format!("{} (×{})", e.reason, e.times)
-                } else {
-                    e.reason
-                },
-            })
-            .collect()
-    })
+impl GatewaySummary {
+    /// Plain-English summary line, e.g. "3 recent calls · 2 allowed, 1 refused".
+    pub(crate) fn headline(&self) -> String {
+        let calls = if self.total == 1 {
+            "1 recent call".to_owned()
+        } else {
+            format!("{} recent calls", self.total)
+        };
+        match (self.allowed, self.refused) {
+            (a, 0) if a > 0 => format!("{calls} · all allowed"),
+            (0, r) if r > 0 => format!("{calls} · {r} refused"),
+            (a, r) => format!("{calls} · {a} allowed, {r} refused"),
+        }
+    }
+}
+
+/// Concise summary of the newest entries in the use log for Settings.
+pub(crate) fn log_summary(s: &AppState, n: usize) -> GatewaySummary {
+    let Some(gw) = s.gateway.as_ref() else {
+        return GatewaySummary::default();
+    };
+    let entries = gw.log.recent(n);
+    if entries.is_empty() {
+        return GatewaySummary::default();
+    }
+    let allowed = entries.iter().filter(|e| e.allowed).count();
+    let refused = entries.len().saturating_sub(allowed);
+    let latest = &entries[0];
+    GatewaySummary {
+        total: entries.len(),
+        allowed,
+        refused,
+        latest_server: latest.server.clone(),
+        latest_tool: if latest.tool.is_empty() {
+            "—".to_owned()
+        } else {
+            latest.tool.clone()
+        },
+        latest_when: crate::edit::when(latest.at),
+        latest_allowed: latest.allowed,
+    }
 }
 
 crate::change::csrf_field!(RevokeForm);
@@ -800,9 +819,19 @@ mod tests {
         let (status, page) = call(&hub.app, hub.get("/settings")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("<h2>Gateway use</h2>"));
-        assert!(page.contains("<td class=\"mono\">delete</td>"), "{page}");
-        assert!(page.contains("Refused"));
+        assert!(page.contains("Open activity log"));
+        assert!(page.contains("search"), "{page}");
+        assert!(page.contains("delete"), "{page}");
+        assert!(page.contains("Refused"), "{page}");
         assert!(!page.contains(KEY) && !page.contains("private words"));
+
+        let (status, activity) = call(&hub.app, hub.get("/mcp/activity")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            activity.contains("<td class=\"mono\">delete</td>"),
+            "{activity}"
+        );
+        assert!(!activity.contains(KEY) && !activity.contains("private words"));
         let log =
             std::fs::read_to_string(hub.writer().state_dir.join("gateway-log.jsonl")).unwrap();
         assert!(!log.contains(KEY) && !log.contains("private words"));

@@ -833,7 +833,7 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 
 .editor { display: flex; flex-direction: column; gap: 10px; }
 .editor-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 14px; }
-.editor-actions { display: inline-flex; align-items: center; gap: 12px; }
+.editor-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .editor textarea {
   width: 100%; min-height: calc(100vh - 230px); padding: 14px 16px; resize: vertical;
   background: var(--field); color: var(--ink); border: 1px solid var(--hair); border-radius: var(--rad-sm);
@@ -1169,7 +1169,8 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .aside-remove > summary { width: fit-content; }
 .confirm-box { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 30px; margin: 0; }
 .confirm-text { flex: 1 1 160px; min-width: 0; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
-.client-row:has(.confirm-remove[open]) > .confirm-remove { flex-basis: 100%; }
+.client-row:has(.confirm-remove[open]) > .confirm-remove,
+.client-row:has(.confirm-remove[open]) > .client-actions { flex-basis: 100%; }
 .code-row { display: flex; align-items: stretch; gap: 8px; margin-top: 6px; }
 .code-row .ink-block { flex: 1 1 auto; min-width: 0; }
 .copy-btn { flex: none; align-self: center; }
@@ -1482,7 +1483,27 @@ a.button-ink, a.button-plain { text-decoration: none; }
 .sync-pill .led { width: 6px; height: 6px; }
 .section > .sync-error { margin: 0 14px 12px; }
 .setting-row > .sync-error, .row > .sync-error, .setting-row > [data-error], .setting-row > [data-handoff], .confirm-box > [data-handoff], .key-form > [data-handoff] { flex-basis: 100%; margin: 0; }
-.section > [data-sync-problem] { margin: 0 14px 12px; }
+.section > [data-sync-problem],
+.settings-sub > [data-sync-problem],
+.settings-sub > [data-sync-needs-tap] { margin: 0 14px 12px; }
+.settings-sub + .settings-sub { border-top: 1px solid var(--hair); }
+.section-head.sub-head { background: var(--surface-head); border-bottom: 1px solid var(--hair); padding-block: 8px; }
+.section-head.sub-head h3 { margin: 0; font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.section-head .toggle.head-action { margin-left: auto; }
+.machines-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.client-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
+.client-actions:has(.confirm-remove[open]) { width: 100%; margin-left: 0; }
+.found-item { display: flex; flex-direction: column; }
+.found-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 0 14px 10px 41px; }
+.aside-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 14px; }
+.aside-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: -4px 0 14px; }
+.aside-action { flex: 0 1 auto; }
+.aside-action[open] { flex: 1 1 100%; border-top: 1px solid var(--hair); padding-top: 10px; }
+.duplicate-box { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.duplicate-box .field { width: 100%; }
+.duplicate-box input { width: 100%; }
+.confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dup-error { border-left-color: var(--problem); color: var(--problem); background: var(--problem-soft); }
 .row-kind.ok { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .row-kind.warn { display: inline-flex; align-items: center; gap: 4px; }
 .setting-row > .toggle-why { flex: 1 1 100%; }
@@ -1543,7 +1564,8 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .filter-wrap { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 0; }
 .filter-wrap .search { min-width: 0; flex: 1 1 160px; }
 .filter-clear { flex: none; }
-.filter-clear[hidden] { display: none; }
+.filter-clear[hidden],
+[data-live-clear][hidden] { display: none; }
 .mcp-bar .filter-wrap { flex: 1 1 240px; max-width: 360px; }
 .page-note { margin: -6px 0 14px; }
 .add-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 14px; border-top: 1px solid var(--hair); background: var(--surface-head); }

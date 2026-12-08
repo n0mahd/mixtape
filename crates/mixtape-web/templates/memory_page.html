@@ -12,6 +12,27 @@
       <dt>Host</dt><dd class="mono">{{ v.host }}</dd>
       <dt>File</dt><dd class="mono">{{ crate::views::breakable(v.path)|safe }}</dd>
     </dl>
+    <div class="aside-tools">
+      <textarea id="raw-markdown" hidden readonly>{{ v.raw_markdown }}</textarea>
+      <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
+      {% if page.signed_in && v.can_delete %}
+      <details class="confirm-remove aside-action" data-key="duplicate-memory">
+        <summary class="button-plain button-small">Duplicate note</summary>
+        <form method="post" action="/memory/{{ v.name }}/duplicate" class="confirm-box duplicate-box" data-send-on-save>
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="file" value="{{ v.file }}">
+          <label class="field" for="dup-memory-name">New note name
+            <input id="dup-memory-name" class="input-small mono" name="new_name" value="{{ v.copy_slug }}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" title="Use lowercase letters, digits, and hyphens" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </label>
+          <div class="confirm-actions">
+            <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
+            <button class="button-ink button-sm" type="submit">Duplicate</button>
+          </div>
+          <p class="marginalia dup-error" data-error hidden role="alert"></p>
+        </form>
+      </details>
+      {% endif %}
+    </div>
     {% if !v.links.is_empty() %}
     <h2 class="aside-head">Links to</h2>
     <ul class="list-plain">{% for l in v.links %}<li>{% if l.exists %}<a href="/memory/{{ l.name }}">{{ l.name }}</a>{% else %}<span class="muted">{{ l.name }} (no page yet)</span>{% endif %}</li>{% endfor %}</ul>

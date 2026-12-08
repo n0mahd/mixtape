@@ -4,6 +4,7 @@
 - `GET /`
 - `GET /skills`
 - `GET /skills/{home}/{name}`
+- `POST /skills/{home}/{name}/duplicate`
 - `GET /skills/{home}/{name}/edit`
 - `POST /skills/{home}/{name}/edit`
 - `GET /skills/new`

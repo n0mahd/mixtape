@@ -888,8 +888,8 @@ struct SettingsPage {
     builds_waiting: Option<String>,
     updates: Vec<crate::distribute::UpdateRow>,
     flash: String,
-    /// The newest uses of the MCP gateway.
-    gateway_log: Vec<crate::gateway::LogRow>,
+    /// Concise summary of recent MCP gateway calls (full table lives on `/mcp/activity`).
+    gateway_summary: crate::gateway::GatewaySummary,
     /// Background sync (timed delegation), for the signed-in owner.
     sync: Option<crate::delegation::SyncView>,
     /// `[updates] auto-update-all` in placements.toml.
@@ -1104,7 +1104,7 @@ async fn render_settings(
             builds_waiting,
             updates: crate::distribute::history(w),
             flash: flash.to_owned(),
-            gateway_log: crate::gateway::log_rows(s, GATEWAY_LOG_ROWS),
+            gateway_summary: crate::gateway::log_summary(s, GATEWAY_LOG_ROWS),
             sync,
             auto_update_all: mixtape_fs::library::read_placements(&s.sources.knowledge)
                 .is_ok_and(|(p, _)| p.updates.auto_update_all),

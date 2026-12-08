@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use mixtape_core::catalog::Catalog;
 use mixtape_core::catalog::edit::RepoKind;
-use mixtape_core::kernel::Scope;
+use mixtape_core::kernel::{Scope, Slug};
 use mixtape_fs::Sources;
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +180,86 @@ pub(crate) fn plan_delete(
     Ok((repo, apply))
 }
 
+/// Plans duplicating one store memory note in Knowledge under `new_name` in one git commit.
+/// Pure of axum and `AppState`.
+///
+/// # Errors
+/// When the source is missing/unreadable/a link, the destination already exists, or the
+/// text holds a secret.
+pub(crate) fn plan_duplicate(
+    sources: &Sources,
+    source: &DeleteTarget,
+    new_name: &Slug,
+) -> Result<(RepoChange, Apply, String), String> {
+    if !validate_memory_rel(&source.file) {
+        return Err(format!("{} isn't a memory note in Mixtape.", source.file));
+    }
+    if new_name.as_str().eq_ignore_ascii_case("index")
+        || new_name.as_str().eq_ignore_ascii_case("memory")
+    {
+        return Err("That name is reserved for memory index files; pick another name.".to_owned());
+    }
+    let parent = Path::new(&source.file)
+        .parent()
+        .and_then(Path::to_str)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("memory");
+    let dest_rel = format!("{parent}/{new_name}.md");
+    if !validate_memory_rel(&dest_rel) {
+        return Err("That note name isn't valid here.".to_owned());
+    }
+    let root = sources.knowledge.clone();
+    let src_full = root.join(&source.file);
+    match std::fs::symlink_metadata(&src_full) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a link and can't be duplicated here.",
+                source.file
+            ));
+        }
+        Ok(m) if m.is_file() => {
+            if m.len() > mixtape_fs::skill_files::MAX_FILE_BYTES {
+                return Err(
+                    "That note is larger than 256 KB and can't be duplicated here.".to_owned(),
+                );
+            }
+        }
+        _ => return Err(format!("{} isn't in Mixtape any more.", source.file)),
+    }
+    if std::fs::symlink_metadata(root.join(&dest_rel)).is_ok() {
+        return Err(format!(
+            "A note named {new_name} already exists here. Pick another name."
+        ));
+    }
+    let bytes = std::fs::read(&src_full).map_err(|e| format!("Couldn't read note: {e}."))?;
+    let raw =
+        String::from_utf8(bytes).map_err(|_| "That note isn't valid UTF-8 text.".to_owned())?;
+    if raw.contains('\0') {
+        return Err("That note contains NUL bytes and can't be duplicated.".to_owned());
+    }
+    let updated = crate::views::rewrite_frontmatter_name(&raw, new_name.as_str());
+    crate::change::no_secret("the note", &updated)?;
+    let repo = RepoChange {
+        kind: RepoKind::Knowledge,
+        root: root.clone(),
+        paths: vec![PathBuf::from(&dest_rel)],
+        message: format!("Duplicate memory {} as {new_name} in Mixtape", source.name),
+    };
+    let dest_for_apply = dest_rel.clone();
+    let dest_name = new_name.to_string();
+    let apply: Apply = Box::new(move || {
+        if std::fs::symlink_metadata(root.join(&dest_for_apply)).is_ok() {
+            return Err(format!(
+                "A note named {dest_name} already exists here. Pick another name."
+            ));
+        }
+        mixtape_fs::library::write_file(&root, &dest_for_apply, updated.as_bytes())
+            .map_err(|e| format!("{e}."))?;
+        Ok(())
+    });
+    Ok((repo, apply, dest_rel))
+}
+
 /// A path back into `/memory`, never anywhere else.
 pub(crate) fn safe_back(back: &str) -> String {
     let ok = back == "/memory" || back.starts_with("/memory?");
@@ -232,6 +312,60 @@ pub(crate) async fn delete_one(
     };
     match change::commit_change(&s, &headers, &f.csrf, vec![repo], apply).await {
         Ok(outcome) => change::respond(&s, &headers, &outcome, "/memory").await,
+        Err(e) => e.into_response(&headers),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DuplicateOneForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    new_name: String,
+}
+
+/// `POST /memory/{name}/duplicate`: duplicates one store memory note in one commit.
+pub(crate) async fn duplicate_one(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Owner { body: Form(f), .. }: Owner<Form<DuplicateOneForm>>,
+) -> Response {
+    s.invalidate().await;
+    let snap = match s.snapshot().await {
+        Ok(snap) => snap,
+        Err(e) => return change::form_error(&headers, e),
+    };
+    let source = match resolve_single(&snap.catalog, &name, &f.file) {
+        Ok(t) => t,
+        Err(msg) => return ChangeError::Refused(msg).into_response(&headers),
+    };
+    let Ok(new_name) = Slug::new(f.new_name.trim()) else {
+        return ChangeError::Refused(
+            "Name it with lowercase letters, digits and single hyphens (at most 64).".to_owned(),
+        )
+        .into_response(&headers);
+    };
+    if snap
+        .catalog
+        .memory
+        .iter()
+        .any(|m| m.scope == Scope::Global && m.name.eq_ignore_ascii_case(new_name.as_str()))
+    {
+        return ChangeError::Refused(format!(
+            "A memory note named {new_name} already exists. Pick another name."
+        ))
+        .into_response(&headers);
+    }
+    let (repo, apply, _) = match plan_duplicate(&s.sources, &source, &new_name) {
+        Ok(p) => p,
+        Err(msg) => return ChangeError::Refused(msg).into_response(&headers),
+    };
+    let next = format!("/memory/{}", pct(new_name.as_str()));
+    match change::commit_change(&s, &headers, &f.csrf, vec![repo], apply).await {
+        Ok(outcome) => change::respond(&s, &headers, &outcome, &next).await,
         Err(e) => e.into_response(&headers),
     }
 }
@@ -394,7 +528,7 @@ pub(crate) async fn confirm(
     .into_response())
 }
 
-change::csrf_field!(DeleteOneForm, Bulk);
+change::csrf_field!(DeleteOneForm, DuplicateOneForm, Bulk);
 
 #[cfg(test)]
 mod tests {
@@ -447,5 +581,57 @@ mod tests {
         assert!(resolve_targets(&cat, &[]).is_err());
         assert!(resolve_targets(&cat, &["memory/missing.md".into()]).is_err());
         assert!(resolve_targets(&cat, &["AGENTS.md".into()]).is_err());
+    }
+
+    #[test]
+    fn plan_duplicate_copies_note_rewrites_name_and_refuses_conflicts_or_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let knowledge = dir.path().join("knowledge");
+        std::fs::create_dir_all(knowledge.join("memory/hosts/laptop")).unwrap();
+        std::fs::write(
+            knowledge.join("memory/hosts/laptop/disk.md"),
+            "---\nname: disk\ndescription: \"Disk space\"\nmetadata:\n  type: reference\n  host: laptop\n---\n\nKeep 20% free.\n",
+        )
+        .unwrap();
+        let sources = Sources {
+            knowledge: knowledge.clone(),
+            public_skills: None,
+            projects: Vec::new(),
+            home: dir.path().to_path_buf(),
+        };
+        let target = DeleteTarget {
+            name: "disk".to_owned(),
+            file: "memory/hosts/laptop/disk.md".to_owned(),
+        };
+        // Reserved names refused.
+        assert!(plan_duplicate(&sources, &target, &Slug::new("index").unwrap()).is_err());
+        assert!(plan_duplicate(&sources, &target, &Slug::new("memory").unwrap()).is_err());
+
+        // Valid duplicate writes sibling file with updated frontmatter name.
+        let (repo, apply, dest_rel) =
+            plan_duplicate(&sources, &target, &Slug::new("disk-copy").unwrap()).unwrap();
+        assert_eq!(dest_rel, "memory/hosts/laptop/disk-copy.md");
+        assert_eq!(repo.paths, vec![PathBuf::from(&dest_rel)]);
+        apply().unwrap();
+        let written = std::fs::read_to_string(knowledge.join(&dest_rel)).unwrap();
+        assert!(written.contains("name: disk-copy\n"), "{written}");
+        assert!(written.contains("Keep 20% free.\n"), "{written}");
+
+        // Existing target refused.
+        assert!(plan_duplicate(&sources, &target, &Slug::new("disk-copy").unwrap()).is_err());
+
+        // Secret-bearing note refused.
+        std::fs::write(
+            knowledge.join("memory/secret.md"),
+            "---\nname: secret\n---\n\nOPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop\n",
+        )
+        .unwrap();
+        let secret_target = DeleteTarget {
+            name: "secret".to_owned(),
+            file: "memory/secret.md".to_owned(),
+        };
+        assert!(
+            plan_duplicate(&sources, &secret_target, &Slug::new("secret-copy").unwrap()).is_err()
+        );
     }
 }

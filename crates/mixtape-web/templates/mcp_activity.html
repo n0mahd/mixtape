@@ -4,11 +4,16 @@
   <section class="section">
     <div class="section-head">
       <h2>Gateway activity</h2>
-      <span class="count">{{ rows.len() }}</span>
+      <span class="count" id="activity-count">{{ rows.len() }}</span>
       {% if pending_count > 0 %}<span class="row-flag warn">{{ pending_count }} waiting approval</span>{% endif %}
+      <button type="button" class="toggle head-action" role="switch" aria-checked="false" data-js-only data-auto-refresh="#activity-results" data-refresh-count="#activity-count">
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="toggle-label">Auto-refresh</span>
+        <span class="toggle-state" data-on-text="On" data-off-text="Off">Off</span>
+      </button>
     </div>
     <div class="activity-filters">
-      <form method="get" action="/mcp/activity" class="key-form" role="search" data-live="#activity-results">
+      <form method="get" action="/mcp/activity" class="key-form" role="search" data-live="#activity-results" data-live-count="#activity-count">
         <label class="field">
           <span>Search or paste call_… ref</span>
           <input class="input-small mono" type="search" name="q" value="{{ q }}" placeholder="call_… or tool/server name" autocomplete="off">
@@ -40,14 +45,12 @@
           </select>
         </label>
         <noscript><button class="button-plain button-small" type="submit">Filter</button></noscript>
-        {% if !q.is_empty() || !server.is_empty() || !machine.is_empty() || !verdict.is_empty() %}
-        <a class="button-plain button-small" href="/mcp/activity">Clear</a>
-        {% endif %}
+        <a class="button-plain button-small" href="/mcp/activity" data-live-clear{% if !self.has_filters() %} hidden{% endif %}>Clear filters</a>
       </form>
     </div>
     <div id="activity-results">
     {% if rows.is_empty() %}
-    <p class="empty">No matching gateway calls.</p>
+    <p class="empty">No matching gateway calls.{% if self.has_filters() %} <a class="link-cap" href="/mcp/activity">Clear filters</a>{% endif %}</p>
     {% else %}
     <div class="grid-wrap">
       <table class="mcp-grid">

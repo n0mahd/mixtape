@@ -5,6 +5,7 @@
 - `GET /memory/confirm`
 - `POST /memory/bulk`
 - `GET /memory/{name}`
+- `POST /memory/{name}/duplicate`
 - `POST /memory/{name}/delete`
 - `GET /memory/{name}/edit`
 - `POST /memory/{name}/edit`

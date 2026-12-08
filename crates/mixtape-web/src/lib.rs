@@ -590,6 +590,10 @@ fn catalog_routes() -> Router<AppState> {
         )
         .route("/skills/tidy", get(tidy::page).post(tidy::run))
         .route("/skills/{home}/{name}", get(skill_detail))
+        .route(
+            "/skills/{home}/{name}/duplicate",
+            post(library_pages::duplicate_skill),
+        )
         .route("/skills/{home}/{name}/drawer", get(skill_drawer))
         .route(
             "/skills/{home}/{name}/agents",
@@ -768,6 +772,7 @@ pub fn router(state: AppState, access: Access) -> Router {
         .route("/memory/confirm", get(memory_ops::confirm))
         .route("/memory/bulk", post(memory_ops::bulk))
         .route("/memory/{name}", get(memory_detail))
+        .route("/memory/{name}/duplicate", post(memory_ops::duplicate_one))
         .route("/memory/{name}/delete", post(memory_ops::delete_one))
         .route("/proposals", get(proposals_page))
         .route("/proposals/{id}/approve", post(proposal_review::approve))

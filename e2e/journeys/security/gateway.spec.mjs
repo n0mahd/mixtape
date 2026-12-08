@@ -184,7 +184,21 @@ test("the use log holds no arguments or results, and keys are in no file, histor
   expect(await r.text()).toContain(RES);
   await owner.goto("/settings#gateway-log");
   await expect(owner.locator("#gateway-log")).toContainText("alpha");
+  await expect(owner.locator("#gateway-log").getByRole("link", { name: /Open activity log/ })).toHaveAttribute("href", "/mcp/activity");
   await shot(owner, "gateway use log");
+  // /mcp/activity offers one-click Clear filters and an off-by-default Auto-refresh toggle.
+  await owner.goto("/mcp/activity");
+  const autoToggle = owner.getByRole("switch", { name: /Auto-refresh/ });
+  await expect(autoToggle).toHaveAttribute("aria-checked", "false");
+  await expect(owner.locator("[data-live-clear]")).toBeHidden();
+  await owner.locator('input[name="q"]').fill("search");
+  await expect(owner.locator("[data-live-clear]")).toBeVisible();
+  await owner.locator("[data-live-clear]").click();
+  await expect(owner).toHaveURL(/\/mcp\/activity$/);
+  await autoToggle.click();
+  await expect(autoToggle).toHaveAttribute("aria-checked", "true");
+  await autoToggle.click();
+  await expect(autoToggle).toHaveAttribute("aria-checked", "false");
   const settings = await owner.content();
   for (const s of [ARG, RES]) {
     expect(settings, `the log page shows no ${s === ARG ? "arguments" : "results"}`).not.toContain(s);
