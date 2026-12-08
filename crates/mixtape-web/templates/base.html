@@ -74,10 +74,14 @@
             {% for c in page.scopes %}<option value="{{ c.value }}"{% if c.checked %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
           </select>
           <span class="nowrap"><span>on</span>
+          {% if page.has_selectable_machines() %}
           <label class="sr" for="machine-pick">Machine</label>
           <select id="machine-pick" name="machine" data-autosubmit>
             {% for m in page.machines %}<option value="{{ m.value }}"{% if m.checked %} selected{% endif %}{% if m.disabled %} disabled{% endif %}>{{ m.label }}</option>{% endfor %}
-          </select></span>
+          </select>
+          {% else %}
+          <span class="scope-machine">{{ page.hub }}</span>
+          {% endif %}</span>
           <noscript><button type="submit">Go</button></noscript>
         </form>
         {% endif %}

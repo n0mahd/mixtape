@@ -79,6 +79,15 @@ test("the owner adds an MCP server and it syncs with no tap", async ({ owner }, 
 
   await owner.locator('[data-key="browser"] > summary').click();
   await expect(owner.locator('[data-key="browser"] .facts')).toContainText('BROWSER_PROFILE = "work"');
+  // Live filter hides non-matching servers and Clear restores them.
+  const mcpFilter = owner.getByLabel("Filter MCP servers");
+  const mcpClear = owner.locator('[data-filter-clear="mcp-filter"]');
+  await mcpFilter.fill("nomatch");
+  await expect(mcpClear).toBeVisible();
+  await expect(owner.locator("#in-mixtape ul.rows > li:not([hidden])")).toHaveCount(0);
+  await mcpClear.click();
+  await expect(mcpClear).toBeHidden();
+  await expect(owner.locator("#in-mixtape ul.rows > li:not([hidden])")).toHaveCount(1);
   await shots(owner, "mcp list");
 });
 

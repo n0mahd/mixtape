@@ -19,6 +19,23 @@ pub fn render_artifact(text: &str) -> String {
     to_clean_html(text)
 }
 
+/// Renders an editor's markdown text for the live Preview tab.
+///
+/// Strips a valid YAML frontmatter block (`---\n...\n---\n`) so skills, subagents and
+/// memory notes preview the same markdown body their detail pages show, with `[[name]]`
+/// wiki links resolved and the HTML sanitised through `ammonia`.
+#[must_use]
+pub fn render_preview(raw: &str, memory_names: &HashSet<&str>) -> String {
+    let body = match mixtape_core::catalog::split_frontmatter(raw) {
+        Ok((_, body)) => body,
+        Err(_) => raw,
+    };
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    render(&Untrusted::new(Markdown(body.to_owned())), memory_names)
+}
+
 fn to_clean_html(text: &str) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
@@ -110,5 +127,22 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("[[unknown]]"));
+    }
+
+    #[test]
+    fn preview_strips_frontmatter_and_sanitises() {
+        let names = HashSet::from(["deploy"]);
+        let raw = "---\nname: demo\ndescription: A demo\n---\n# Title\n\nSee [[deploy]] and <script>alert(1)</script>.\n";
+        let html = render_preview(raw, &names);
+        assert!(html.contains("<h1>Title</h1>"), "{html}");
+        assert!(!html.contains("description: A demo"), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+        assert!(
+            html.contains(r#"<a href="/memory/deploy" rel="noopener noreferrer">deploy</a>"#),
+            "{html}"
+        );
+        assert_eq!(render_preview("---\nname: only\n---\n   \n", &names), "");
+        let unclosed = "---\nname: draft\n# Still typing\n";
+        assert!(render_preview(unclosed, &names).contains("Still typing"));
     }
 }

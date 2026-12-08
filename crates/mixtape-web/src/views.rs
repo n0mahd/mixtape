@@ -97,6 +97,7 @@ pub(crate) fn join_names(kinds: &[HarnessKind]) -> String {
 pub fn stripe(section: &str) -> &'static str {
     match section {
         "/skills" => "skills",
+        "/subagents" => "subagents",
         "/instructions" => "instructions",
         "/memory" => "memory",
         "/hooks" => "hooks",
@@ -219,6 +220,7 @@ impl Page {
         };
         let items = [
             ("Skills", "/skills", true),
+            ("Subagents", "/subagents", false),
             ("Instructions", "/instructions", true),
             ("Memory", "/memory", true),
             ("Hooks", "/hooks", false),
@@ -399,6 +401,12 @@ impl Page {
         if active && self.title != "Cookies" {
             self.back_href = Some("/cookies".to_owned());
         }
+    }
+
+    /// Whether the scope header has more than one selectable (non-disabled) machine.
+    #[must_use]
+    pub fn has_selectable_machines(&self) -> bool {
+        self.machines.iter().filter(|m| !m.disabled).count() > 1
     }
 
     /// The stripe of the section this page belongs to, sub-pages included: an open row
@@ -3499,5 +3507,30 @@ mod tests {
         annotate_skill_skips(&mut list, &[client], "hub-box");
         assert_eq!(list.attention_count, 0);
         assert!(list.sections[0].rows.is_empty());
+    }
+
+    #[test]
+    fn selectable_machines_is_true_only_when_alternatives_exist() {
+        let mut page = super::Page::new(
+            "/skills",
+            "Skills",
+            "hub",
+            &["laptop".to_owned()],
+            &[],
+            (&[], 0),
+            &super::Scope::Global,
+            true,
+        );
+        assert!(
+            !page.has_selectable_machines(),
+            "disabled other machines are not switchable alternatives"
+        );
+        page.machines.push(super::Choice {
+            value: "remote".to_owned(),
+            label: "remote".to_owned(),
+            checked: false,
+            disabled: false,
+        });
+        assert!(page.has_selectable_machines());
     }
 }

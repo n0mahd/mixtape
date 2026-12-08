@@ -151,6 +151,7 @@ struct EditPage {
     error: String,
     note: String,
     send_on_save: bool,
+    preview: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,6 +185,9 @@ async fn render_editor(
     } else {
         StatusCode::CONFLICT
     };
+    let preview = std::path::Path::new(rel)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
     let html = EditPage {
         page,
         shown: format!("{}/{rel}", at.shown),
@@ -193,6 +197,7 @@ async fn render_editor(
         error,
         note,
         send_on_save,
+        preview,
     }
     .render()?;
     Ok((status, Html(html)).into_response())

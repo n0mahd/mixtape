@@ -16,7 +16,7 @@ const PLANNER = "---\nname: planner\ndescription: Plans a change before it is ma
 const THEIRS = "---\nname: reviewer\ndescription: Reviews a diff, my way\n---\nReview it my way.\n";
 const SCRATCH = "---\nname: scratch\ndescription: Throwaway\n---\nScratch.\n";
 
-test("Skills → Subagents: bring one in, compare and take this machine's, leave one outside", async ({ owner, world }) => {
+test("Subagents: rail discovery, live filter, bring in, compare and take this machine's, leave outside", async ({ owner, world }) => {
   const agents = path.join(world.home, ".claude/agents");
   fs.mkdirSync(agents, { recursive: true });
   fs.writeFileSync(path.join(agents, "planner.md"), PLANNER);
@@ -24,13 +24,25 @@ test("Skills → Subagents: bring one in, compare and take this machine's, leave
   fs.writeFileSync(path.join(agents, "scratch.md"), SCRATCH);
   try {
     await owner.goto("/skills");
-    await owner.getByRole("link", { name: /^Subagents/ }).click();
+    await owner.locator("nav.rail").getByRole("link", { name: "Subagents" }).click();
     await expect(owner).toHaveURL(/\/subagents$/);
     await expect(title(owner)).toHaveText("Subagents");
-    await expect(owner.getByRole("link", { name: "Back" })).toHaveAttribute("href", "/skills");
     await expect(owner.locator(".title-totals")).toHaveText("1 in Mixtape · 3 outside");
     await expect(section(owner, "In Mixtape").locator("a.row", { hasText: "reviewer" })).toContainText("Reviews a diff for bugs");
     await shot(owner, "subagents");
+
+    // Live client-side filter narrows both sections and Clear restores them.
+    const filter = owner.getByLabel("Filter subagents");
+    const clear = owner.locator('[data-filter-clear="subagents-filter"]');
+    await expect(clear).toBeHidden();
+    await filter.fill("planner");
+    await expect(clear).toBeVisible();
+    await expect(section(owner, "Outside Mixtape").locator("li:not([hidden])")).toHaveCount(1);
+    await expect(section(owner, "In Mixtape").locator("li:not([hidden])")).toHaveCount(0);
+    await clear.click();
+    await expect(clear).toBeHidden();
+    await expect(section(owner, "Outside Mixtape").locator("li:not([hidden])")).toHaveCount(3);
+    await expect(section(owner, "In Mixtape").locator("li:not([hidden])")).toHaveCount(1);
 
     const outside = section(owner, "Outside Mixtape");
     const planner = outside.locator("details.row", { hasText: "planner" });
@@ -84,6 +96,16 @@ test("New subagent, edit its prompt, delete it", async ({ owner, world }) => {
 
   const text = await openEditor(owner, "helper");
   await expect(text).toHaveValue(/name: helper/);
+  // Edit / Preview tab renders sanitized markdown and switches back cleanly.
+  await text.fill("---\nname: helper\ndescription: Answers questions\nmodel: sonnet\n---\n# Helper Guide\n\nRead the code, then **answer**.\n<script>window.__xss='preview'</script>\n");
+  await owner.getByRole("tab", { name: "Preview" }).click();
+  await expect(owner.locator("#editor-preview")).toBeVisible();
+  await expect(owner.locator("#editor-preview h1")).toHaveText("Helper Guide");
+  await expect(owner.locator("#editor-preview strong")).toHaveText("answer");
+  expect(await owner.locator("#editor-preview script").count()).toBe(0);
+  expect(await owner.evaluate(() => window.__xss)).toBeUndefined();
+  await owner.getByRole("tab", { name: "Edit" }).click();
+  await expect(text).toBeVisible();
   await shot(owner, "subagent editor");
   await saveText(owner, "---\nname: helper\ndescription: Answers questions\nmodel: sonnet\n---\nRead the code, then answer.\n");
   await expect(owner).toHaveURL(/\/subagents\/helper\?.*sent=1/);

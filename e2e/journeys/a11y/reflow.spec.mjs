@@ -55,7 +55,7 @@ for (const { zoom, project } of ZOOMS) {
         const remove = owner.locator("section.ledger details.confirm-remove > summary").first();
         if (await remove.count()) {
           await remove.click();
-          await expect(owner.locator("section.ledger details.confirm-remove[open] .confirm-box button")).toBeVisible();
+          await expect(owner.locator('section.ledger details.confirm-remove[open] .confirm-box button[type="submit"]')).toBeVisible();
           await shot(owner, `${screen.name} remove asked at ${zoom}`);
           for (const c of await clipped(owner)) if (!c.startsWith("nav ")) problems.push(`${screen.path} (Remove asked): ${c}`);
         }
@@ -77,7 +77,7 @@ for (const width of [412, 390, 360, 320]) {
       await settle(owner);
       await shot(owner, `top bar at ${width}px`);
       const bar = owner.locator("nav.rail");
-      for (const name of ["Mixtape home", "Skills", "Instructions", "Memory", "Hooks", "MCP", "Machines", "Settings", "Sign out"]) {
+      for (const name of ["Mixtape home", "Skills", "Subagents", "Instructions", "Memory", "Hooks", "MCP", "Machines", "Settings", "Sign out"]) {
         const target = bar.getByRole(name === "Sign out" ? "button" : "link", { name });
         await expect(target, `${name} in the top bar`).toBeVisible();
         const box = await target.boundingBox();

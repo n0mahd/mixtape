@@ -1,4 +1,4 @@
-//! The Subagents pages (decision 0028): a sub-page of Skills listing Claude Code's
+//! The Subagents pages (decision 0028): listing Claude Code's
 //! subagent definitions in Mixtape (`<knowledge>/agents/<name>.md`) and the ones found in
 //! agents' own folders on the hub's machine; each definition's page; New subagent; the
 //! editor; Delete; Bring in, Take this machine's (after Compare) and Leave outside.
@@ -6,7 +6,7 @@
 //! Each handler checks the passkey session and CSRF token, calls
 //! [`crate::subagent_ops`] for the change and commits it through
 //! [`crate::change::commit_change`]; reading goes through `mixtape_fs::subagents`.
-//! Subagents sit under the Skills rail item, so the rail keeps its five stripes.
+//! Subagents sit in the primary rail right after Skills, sharing stripe 1 (red).
 
 use std::collections::HashSet;
 
@@ -119,9 +119,41 @@ pub(crate) fn list_view(s: &AppState) -> ListView {
     }
 }
 
-/// How many definitions the store holds, for the Skills page's link.
-pub(crate) fn count(s: &AppState) -> usize {
-    subagents::list(&s.sources.knowledge).len()
+/// Home's Subagents tile, wearing stripe 1 (red) beside Skills.
+pub(crate) fn home_tile(s: &AppState) -> crate::views::Tile {
+    let v = list_view(s);
+    let detail = if v.outside.is_empty() {
+        "in Mixtape".to_owned()
+    } else {
+        format!("{} outside Mixtape", v.outside.len())
+    };
+    crate::views::Tile {
+        stripe: crate::views::stripe(LIST),
+        label: "Subagents",
+        count: v.stored.len(),
+        detail,
+        href: LIST,
+    }
+}
+
+/// Home's Subagents tile when the hub otherwise holds nothing yet, only if any subagent exists.
+pub(crate) fn home_tile_if_any(s: &AppState) -> Option<crate::views::Tile> {
+    let v = list_view(s);
+    if v.stored.is_empty() && v.outside.is_empty() {
+        return None;
+    }
+    let detail = if v.outside.is_empty() {
+        "in Mixtape".to_owned()
+    } else {
+        format!("{} outside Mixtape", v.outside.len())
+    };
+    Some(crate::views::Tile {
+        stripe: crate::views::stripe(LIST),
+        label: "Subagents",
+        count: v.stored.len(),
+        detail,
+        href: LIST,
+    })
 }
 
 /// GET /subagents
@@ -132,14 +164,7 @@ pub(crate) async fn list(
 ) -> Result<Html<String>, AppError> {
     let snap = s.snapshot().await?;
     let v = list_view(&s);
-    let mut page = s.page(
-        &headers,
-        "/skills",
-        "Subagents",
-        &snap,
-        &Scope::Global,
-        false,
-    );
+    let mut page = s.page(&headers, LIST, "Subagents", &snap, &Scope::Global, false);
     page.totals = format!(
         "{} in Mixtape · {} outside",
         v.stored.len(),
@@ -212,14 +237,7 @@ pub(crate) async fn detail(
         raw,
     };
     let snap = s.snapshot().await?;
-    let mut page = s.page(
-        &headers,
-        "/skills",
-        v.name.clone(),
-        &snap,
-        &Scope::Global,
-        false,
-    );
+    let mut page = s.page(&headers, LIST, v.name.clone(), &snap, &Scope::Global, false);
     page.back_href = Some(LIST.to_owned());
     "Subagent · Claude Code".clone_into(&mut page.totals);
     page.edit_href = s
@@ -250,14 +268,7 @@ async fn new_page(
     error: String,
 ) -> Result<Response, AppError> {
     let snap = s.snapshot().await?;
-    let mut page = s.page(
-        headers,
-        "/skills",
-        "New subagent",
-        &snap,
-        &Scope::Global,
-        false,
-    );
+    let mut page = s.page(headers, LIST, "New subagent", &snap, &Scope::Global, false);
     page.back_href = Some(LIST.to_owned());
     "Claude Code".clone_into(&mut page.totals);
     let status = if error.is_empty() {
@@ -369,6 +380,7 @@ struct EditPage {
     error: String,
     note: String,
     send_on_save: bool,
+    preview: bool,
 }
 
 const EDIT_NOTE: &str = "Keep the frontmatter's name the file's name and a one-line description: Claude Code reads them to decide when to use the subagent. Other keys (tools, model, color) are kept as written.";
@@ -384,7 +396,7 @@ async fn edit_page(
     let snap = s.snapshot().await?;
     let mut page = s.page(
         headers,
-        "/skills",
+        LIST,
         format!("Edit {name}"),
         &snap,
         &Scope::Global,
@@ -409,6 +421,7 @@ async fn edit_page(
                 error,
                 note: EDIT_NOTE.to_owned(),
                 send_on_save,
+                preview: true,
             }
             .render()?,
         ),
@@ -571,7 +584,7 @@ pub(crate) async fn compare(
     let snap = s.snapshot().await?;
     let mut page = s.page(
         &headers,
-        "/skills",
+        LIST,
         format!("Compare {name}"),
         &snap,
         &Scope::Global,
