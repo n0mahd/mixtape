@@ -462,8 +462,11 @@ Built (Linux; macOS compiles from the same code but is not yet packaged):
   checks Tailscale, `mixtape-hub` and its service, shows the README's install line, and
   opens the one-time passkey link from `mixtape-hub setup` straight in the system browser
   (`desktop/src/setup.rs`); the window never sees the link.
-- Every passkey tap happens in the system browser (WebKitGTK has no WebAuthn), and the
-  "This machine" window's hub links (`open_hub_path`, such as `/cookies`) open there too. The desktop companion no longer launches Local Mixtape (`mixtaped ui`),
+- Every passkey tap happens in the system browser (WebKitGTK has no WebAuthn), while the
+  "This machine" window's hub links (`open_hub_path`, such as `/cookies`) navigate the
+  desktop `hub` window directly on its validated hub origin (whose WebView `User-Agent`
+  carries `MixtapeDesktop/2 MixtapeClient/<client_id>` so `/cookies` gates local-machine
+  actions to that machine only). The desktop companion no longer launches Local Mixtape (`mixtaped ui`),
   keeping the hub as the single web UI. The window's CSP allows only its own files and
   Tauri's IPC; its capability (`desktop/capabilities/default.json`) grants only the app's
   own commands and listening for events: no shell, file system or opener permission. The
@@ -523,7 +526,7 @@ signatures/attestations automatically in the installers.
 | Replay of an old release | Release numbers must increase. |
 | A hub flooding wake events | The stream holds only a number; `mixtaped wake` starts at most one ordinary pass every 5 seconds (three per update), reads 4 KiB lines at most, and never passes anything it hears to a command or the daemon's socket. The daemon reads nothing from a connection, and a flood of pokes is one more pass at most every 5 seconds. Each machine holds at most 4 streams and the hub 64. |
 | Tampering in transit, at the hub's file server or at GitHub | Signature and tree-hash checks in mixtaped; packs from the hub are unpacked with `--strict` in an isolated staging repo and checked against the signed tree hash and tree safety limits before moving into the live copy. |
-| Cookie values (decision 0110) | Capture needs both the hub's role and the machine's own consent; the hub's host and `__Host-mixtape` are hard-blocked; values are `Secret`s, sealed per domain in the vault, read only in the `.expose()` sites the test lists, and `/api/cookies/sync` is never compressed or stored. Not solved: a taken-over hub holds live sessions for every kept domain until the owner signs out there. |
+| Cookie values (decision 0110, amended) | Source capture needs both the hub's role and the machine's own local consent (`[cookies] source = true`); receiving as a sink is hub-controlled while Cookie Sync is enabled and injects only into Mixtape's dedicated UID-checked CDP browser; in Allowlist mode, non-allowlisted domains and counts never leave a source or enter hub state (and empty allowlists skip opening browser DBs); the hub's host and `__Host-mixtape` are hard-blocked; values are `Secret`s, sealed per domain in the vault, read only in the `.expose()` sites the test lists, and `/api/cookies/sync` is never compressed or stored. Not solved: a taken-over hub holds live sessions for every kept domain until the owner signs out there. |
 | A hostile artifact (decision 0111) | The hub's preview runs it in an opaque origin (`sandbox` without `allow-same-origin`) behind a fetch-metadata gate; the public listener holds none of the hub's routes and no cookie; share passwords unlock a signed path grant, not a cookie; an agent's publish to what others see lands in preview. Residual: previews share the hub's origin by URL, and siblings under one wildcard base can toss cookies at each other. |
 | Supply chain | Locked dependencies, pinned toolchain, CI with pinned actions, cargo-deny on every push, and release builds with `SHA256SUMS` and tag-only GitHub build-provenance attestations. Planned: a separate owner signing key checked by the installers. |
 

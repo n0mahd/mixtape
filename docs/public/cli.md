@@ -120,13 +120,13 @@ mxtp settings artifacts on|off   # turn Artifacts on or off on the hub
 
 ### Cookie sync (`mxtp cookies`)
 
-See [Cookie Sync](/cookies/). These commands run on the machine itself and need no CLI token; they set this machine's own consent in `[cookies]` in `client.toml` (the owner's role on the hub is the other key):
+See [Cookie Sync](/cookies/). These commands run on the machine itself and need no CLI token. Source capture requires local consent in `[cookies]` in `client.toml` alongside the hub's Source role; sinks are controlled directly from the hub and inject into the Chromium browser opened by `mxtp cookies launch`:
 
 ```sh
-mxtp cookies enable --source [--browser firefox[:profile]]...   # this machine may send its browser's cookies
-mxtp cookies enable --sink [--cdp-port N]                       # this machine may receive them (default port 9223)
-mxtp cookies disable [--source | --sink]    # withdraw consent; --sink first removes what was injected
-mxtp cookies status [--json]                # consent, hub role, injected count
+mxtp cookies enable --source [--browser firefox[:profile]]...   # allow this machine to read and send kept cookies
+mxtp cookies enable --sink [--cdp-port N]                       # optional: save a custom sink DevTools port (default 9223)
+mxtp cookies disable [--source | --sink]    # turn off local source consent; --sink removes injected cookies locally
+mxtp cookies status [--json]                # source consent, hub role, CDP port, injected count
 mxtp cookies doctor                         # browsers, decryption, DevTools port (counts only)
 mxtp cookies sync                           # run one sync now
 mxtp cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection

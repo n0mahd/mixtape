@@ -19,9 +19,9 @@ pub fn report(paths: &Paths, config: Option<&Config>, os: Os) -> Vec<String> {
     let mut out = Vec::new();
     let local = config.map_or_default(|c| c.cookies.clone());
     out.push(format!(
-        "This machine's consent ([cookies] in client.toml): source {}, sink {}.",
+        "This machine's source consent ([cookies] in client.toml): {} (sinks are controlled from the hub; CDP port {}).",
         on_off(local.source),
-        on_off(local.sink)
+        local.cdp_port
     ));
     match config {
         None => out.push("Not paired with a hub, so its role isn't known.".to_owned()),
@@ -89,7 +89,7 @@ pub fn report(paths: &Paths, config: Option<&Config>, os: Os) -> Vec<String> {
             local.cdp_port, v.browser
         )),
         Err(e) => out.push(format!(
-            "CDP on 127.0.0.1:{}: {e}. Run `mixtaped cookies launch` (or start Chromium with --remote-debugging-port={} and a separate --user-data-dir).",
+            "CDP on 127.0.0.1:{}: {e}. Run `mxtp cookies launch` (or start Chromium with --remote-debugging-port={} and a separate --user-data-dir).",
             local.cdp_port, local.cdp_port
         )),
     }

@@ -86,12 +86,7 @@ pub fn run(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
         "sync" => {
             only(rest, &[])?;
             let config = Config::load(&paths.config)?;
-            if !config.cookies.active() {
-                return Err(
-                    "cookie sync is off on this machine; run `mixtaped cookies enable --source` or `--sink` first".to_owned(),
-                );
-            }
-            let t = super::tick(paths, &config, &mut super::Engine::default());
+            let t = super::tick_explicit(paths, &config, &mut super::Engine::default());
             for l in &t.lines {
                 println!("{l}");
             }
@@ -118,7 +113,7 @@ fn enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     let sink = args.contains(&"--sink");
     if !source && !sink {
         return Err(
-            "say --source (read this machine's browser) or --sink (inject into it)".to_owned(),
+            "say --source (read this machine's browser) or --sink (set sink CDP port; sinks are controlled from the hub)".to_owned(),
         );
     }
     let browsers: Vec<String> = values(args, "--browser")
@@ -190,7 +185,7 @@ fn enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     }
     if sink {
         println!(
-            "This machine may now have kept cookies injected into its browser, once the owner makes it a sink there. Run `mixtaped cookies launch` to open a synced Chromium browser on port {}.",
+            "Sinks are controlled from the hub (set this machine's role to Sink or Both there). Saved CDP port {}; run `mxtp cookies launch` to open a synced Chromium browser.",
             c.cdp_port
         );
     }
@@ -236,9 +231,8 @@ fn disable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
         None,
     );
     println!(
-        "Cookie sync on this machine: source {}, sink {}.",
-        if after.source { "on" } else { "off" },
-        if after.sink { "on" } else { "off" }
+        "This machine's source consent: {} (sinks are controlled from the hub).",
+        if after.source { "on" } else { "off" }
     );
     Ok(code)
 }
@@ -271,9 +265,8 @@ fn status(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     println!(
-        "This machine: source {}, sink {} (CDP port {}).",
+        "This machine: source consent {}, sink controlled by hub (CDP port {}).",
         if c.source { "on" } else { "off" },
-        if c.sink { "on" } else { "off" },
         c.cdp_port
     );
     if !c.browsers.is_empty() {
@@ -329,9 +322,7 @@ fn launch(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
             crate::display(&paths.home, &opened.profile_dir)
         );
     }
-    if let Some(mut cfg) = config
-        && cfg.cookies.sink
-    {
+    if let Some(mut cfg) = config {
         cfg.cookies.cdp_port = opened.port;
         let t = super::tick(paths, &cfg, &mut super::Engine::default());
         for l in &t.lines {
@@ -380,9 +371,10 @@ mod tests {
         let _ = run(&paths, &["disable"]).unwrap();
         let c = Config::load(&paths.config).unwrap().cookies;
         assert!(!c.active());
-        assert!(
-            run(&paths, &["sync"]).is_err(),
-            "nothing to sync with consent off"
+        assert_eq!(
+            run(&paths, &["sync"]).unwrap(),
+            ExitCode::FAILURE,
+            "sync reports failure when hub is unreachable even without local consent"
         );
         assert!(is_local(&["status"]) && is_local(&[]) && !is_local(&["list"]));
     }

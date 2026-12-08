@@ -309,6 +309,20 @@ fn flag(row: &Row, c: Option<usize>) -> bool {
 /// # Errors
 /// The store can't be read.
 pub fn read(path: &Path, keys: &mut Keys) -> Result<Harvest, String> {
+    read_matching(path, keys, |_| true)
+}
+
+/// Cookies in the Chromium store at `path` whose normalized domain satisfies
+/// `allow_domain`. Non-matching rows are skipped before reading or decrypting their
+/// values (so the OS keyring is never touched for them).
+///
+/// # Errors
+/// The store can't be read.
+pub fn read_matching(
+    path: &Path,
+    keys: &mut Keys,
+    allow_domain: impl Fn(&str) -> bool,
+) -> Result<Harvest, String> {
     let db = Db::open(path).map_err(|e| e.to_string())?;
     let t = db.table("cookies").map_err(|e| e.to_string())?;
     let version = version(&db);
@@ -354,6 +368,10 @@ pub fn read(path: &Path, keys: &mut Keys) -> Result<Harvest, String> {
             out.skipped += 1;
             continue;
         };
+        if !allow_domain(&domain) {
+            out.skipped += 1;
+            continue;
+        }
         let encrypted = row.at(enc).bytes();
         let (kind, plain) = if encrypted.is_empty() {
             let mut held = Zeroizing::new(Vec::new());
@@ -414,5 +432,48 @@ pub fn kinds_label(kinds: &BTreeMap<Kind, usize>, os: Os) -> String {
         "no cookies".to_owned()
     } else {
         parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_matching_skips_non_allowlisted_rows_before_decryption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("Cookies");
+        // Put an encrypted v11 cookie on private-bank.example (no key provided!) and a
+        // plain cookie on github.com. If read_matching tried to decrypt non-allowlisted
+        // rows, `undecryptable` would be 1 and `kinds` would include V11.
+        let sql = "\
+CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);\n\
+INSERT INTO meta VALUES ('version', '24');\n\
+CREATE TABLE cookies (host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, has_expires INTEGER, is_secure INTEGER, is_httponly INTEGER, samesite INTEGER);\n\
+INSERT INTO cookies VALUES ('.github.com', '', 'sid', 'ok', X'', '/', 13411699200000000, 1, 1, 1, 1);\n\
+INSERT INTO cookies VALUES ('.private-bank.example', '', 'vault', '', X'76313100112233445566778899aabbccddeeff', '/', 13411699200000000, 1, 1, 1, 1);";
+        let Ok(out) = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(sql)
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut keys = Keys::fixed(Os::Linux, None, None);
+        let h = read_matching(&db, &mut keys, |d| d == "github.com").unwrap();
+        assert_eq!(h.cookies.len(), 1);
+        assert_eq!(h.cookies[0].meta.key.domain, "github.com");
+        assert_eq!(
+            h.undecryptable, 0,
+            "non-allowlisted encrypted rows must never be decrypted"
+        );
+        assert!(!h.kinds.contains_key(&Kind::V11));
+        assert_eq!(h.skipped, 1);
     }
 }

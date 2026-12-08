@@ -62,8 +62,12 @@ fn ago(at: Option<i64>) -> String {
 pub(crate) struct MachineHint {
     pub text: String,
     pub command: String,
+    /// Optional trailing text placed after the command (e.g. `"there"` for remote machines).
+    pub suffix: &'static str,
     /// True when the machine hit a read/decrypt issue rather than just waiting.
     pub warn: bool,
+    /// True only when this row is the matching local desktop machine and needs local Source consent.
+    pub enable_here: bool,
 }
 
 /// One paired client on the Machines sheet.
@@ -72,7 +76,6 @@ pub(crate) struct MachineRow {
     pub id: String,
     pub name: String,
     pub consent_source: bool,
-    pub consent_sink: bool,
     pub role: &'static str,
     pub browsers: Vec<Choice>,
     /// "Injected 4 min ago · Chrome", "Browser not open", or "".
@@ -82,6 +85,16 @@ pub(crate) struct MachineRow {
 }
 
 impl MachineRow {
+    /// Whether the hub assigned this machine a Source role (`source` or `both`).
+    pub(crate) fn is_source(&self) -> bool {
+        matches!(self.role, "source" | "both")
+    }
+
+    /// Whether the hub assigned this machine a Sink role (`sink` or `both`).
+    pub(crate) fn is_sink(&self) -> bool {
+        matches!(self.role, "sink" | "both")
+    }
+
     /// The segmented control's keys: value, label, pressed.
     pub(crate) fn roles(&self) -> Vec<(&'static str, &'static str, bool)> {
         [
@@ -94,6 +107,37 @@ impl MachineRow {
         .map(|(v, l)| (v, l, v == self.role))
         .collect()
     }
+}
+
+/// Whether `ua` carries a `MixtapeDesktop/<major>` token with major version `>= 2`.
+fn is_desktop_v2(ua: &str) -> bool {
+    ua.split_ascii_whitespace().any(|tok| {
+        tok.strip_prefix("MixtapeDesktop/")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 2)
+    })
+}
+
+/// Extracts the paired desktop machine's client id from a `MixtapeDesktop/2+` `User-Agent`
+/// carrying `MixtapeClient/<id>`, strictly validating `^[A-Za-z0-9_-]{1,32}$`.
+pub(crate) fn desktop_client_id(headers: &HeaderMap) -> Option<String> {
+    let ua = headers.get(axum::http::header::USER_AGENT)?.to_str().ok()?;
+    if !is_desktop_v2(ua) {
+        return None;
+    }
+    ua.split_ascii_whitespace().find_map(|tok| {
+        let id = tok.strip_prefix("MixtapeClient/")?;
+        if !id.is_empty()
+            && id.len() <= 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            Some(id.to_owned())
+        } else {
+            None
+        }
+    })
 }
 
 /// One domain in the list.
@@ -180,7 +224,9 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
         return Some(MachineHint {
             text,
             command: command.to_owned(),
+            suffix: "",
             warn: true,
+            enable_here: false,
         });
     }
     if src.no_browsers {
@@ -188,7 +234,9 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
             text: "No supported browser cookie store was found on this machine. Check with"
                 .to_owned(),
             command: "mxtp cookies doctor".to_owned(),
+            suffix: "",
             warn: true,
+            enable_here: false,
         });
     }
     if src.undecryptable > 0 {
@@ -198,44 +246,46 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
                 src.undecryptable
             ),
             command: "mxtp cookies doctor".to_owned(),
+            suffix: "",
             warn: true,
+            enable_here: false,
         });
     }
     None
 }
 
 /// Actionable readiness hint when a configured source or sink machine is blocked on local
-/// consent, keyring decryption, missing browsers, or an unreachable sink CDP port.
-fn machine_hint(m: &super::MachineState) -> Option<MachineHint> {
+/// source consent, keyring decryption, missing browsers, or an unreachable sink CDP port.
+/// Receiving cookies as a sink is hub-controlled and needs no local consent step.
+fn machine_hint(
+    m: &super::MachineState,
+    machine: &str,
+    is_this_machine: bool,
+) -> Option<MachineHint> {
     if m.role == Role::Off {
         return None;
     }
-    let need_source = m.role.sources() && !m.consent.source;
-    let need_sink = m.role.sinks() && !m.consent.sink;
-    if need_source && need_sink {
-        return Some(MachineHint {
-            text: "Waiting for local consent on this machine. Enable in This machine or run"
-                .to_owned(),
-            command: "mxtp cookies enable --source --sink".to_owned(),
-            warn: false,
-        });
-    }
-    if need_source {
-        return Some(MachineHint {
-            text:
-                "Waiting for this machine to agree to share. Enable Source in This machine or run"
-                    .to_owned(),
-            command: "mxtp cookies enable --source".to_owned(),
-            warn: false,
-        });
-    }
-    if need_sink {
-        return Some(MachineHint {
-            text:
-                "Waiting for this machine to agree to receive. Enable Sink in This machine or run"
-                    .to_owned(),
-            command: "mxtp cookies enable --sink".to_owned(),
-            warn: false,
+    if m.role.sources() && !m.consent.source {
+        return Some(if is_this_machine {
+            MachineHint {
+                text:
+                    "Waiting for this machine to agree to share. Enable Source in This machine or run"
+                        .to_owned(),
+                command: "mxtp cookies enable --source".to_owned(),
+                suffix: "",
+                warn: false,
+                enable_here: true,
+            }
+        } else {
+            MachineHint {
+                text: format!(
+                    "Waiting for {machine} to agree to share. Open Mixtape on {machine} or run"
+                ),
+                command: "mxtp cookies enable --source".to_owned(),
+                suffix: "there",
+                warn: false,
+                enable_here: false,
+            }
         });
     }
     if m.role.sources()
@@ -245,24 +295,52 @@ fn machine_hint(m: &super::MachineState) -> Option<MachineHint> {
     {
         return Some(hint);
     }
-    if m.role.sinks() && m.consent.sink {
+    if m.role.sinks() {
         match m.sink {
             Some(sink) if !sink.open => {
                 let port = sink.cdp_port.unwrap_or(9223);
-                return Some(MachineHint {
-                    text: format!(
-                        "No Chromium browser listening on 127.0.0.1:{port}. Open one in This machine or run"
-                    ),
-                    command: "mxtp cookies launch".to_owned(),
-                    warn: false,
+                return Some(if is_this_machine {
+                    MachineHint {
+                        text: format!(
+                            "No Chromium browser listening on 127.0.0.1:{port}. Open one in This machine or run"
+                        ),
+                        command: "mxtp cookies launch".to_owned(),
+                        suffix: "",
+                        warn: false,
+                        enable_here: false,
+                    }
+                } else {
+                    MachineHint {
+                        text: format!(
+                            "No Chromium browser listening on 127.0.0.1:{port} on {machine}. Open one in Mixtape on {machine} or run"
+                        ),
+                        command: "mxtp cookies launch".to_owned(),
+                        suffix: "there",
+                        warn: false,
+                        enable_here: false,
+                    }
                 });
             }
             None => {
-                return Some(MachineHint {
-                    text: "Ready to receive once a synced Chromium browser is open. Open one in This machine or run"
-                        .to_owned(),
-                    command: "mxtp cookies launch".to_owned(),
-                    warn: false,
+                return Some(if is_this_machine {
+                    MachineHint {
+                        text: "Ready to receive once a synced Chromium browser is open. Open one in This machine or run"
+                            .to_owned(),
+                        command: "mxtp cookies launch".to_owned(),
+                        suffix: "",
+                        warn: false,
+                        enable_here: false,
+                    }
+                } else {
+                    MachineHint {
+                        text: format!(
+                            "Ready to receive on {machine} once a synced Chromium browser is open. Open one in Mixtape on {machine} or run"
+                        ),
+                        command: "mxtp cookies launch".to_owned(),
+                        suffix: "there",
+                        warn: false,
+                        enable_here: false,
+                    }
                 });
             }
             Some(_) => {}
@@ -272,7 +350,11 @@ fn machine_hint(m: &super::MachineState) -> Option<MachineHint> {
 }
 
 /// The Machines sheet: one row per paired client.
-fn machine_rows(idx: &Index, clients: &[crate::clients::Client]) -> Vec<MachineRow> {
+fn machine_rows(
+    idx: &Index,
+    clients: &[crate::clients::Client],
+    local_client_id: Option<&str>,
+) -> Vec<MachineRow> {
     clients
         .iter()
         .map(|c| {
@@ -296,15 +378,17 @@ fn machine_rows(idx: &Index, clients: &[crate::clients::Client]) -> Vec<MachineR
                 disabled: false,
             }));
             let same_name = clients.iter().filter(|o| o.machine == c.machine).count() > 1;
+            let name = if same_name {
+                format!("{} · {}", c.machine, c.user)
+            } else {
+                c.machine.clone()
+            };
+            let is_this_machine = local_client_id.is_some_and(|id| id == c.id);
+            let hint = machine_hint(&m, &name, is_this_machine);
             MachineRow {
                 id: c.id.clone(),
-                name: if same_name {
-                    format!("{} · {}", c.machine, c.user)
-                } else {
-                    c.machine.clone()
-                },
+                name,
                 consent_source: m.consent.source,
-                consent_sink: m.consent.sink,
                 role: m.role.slug(),
                 browsers,
                 sink_line: if m.role.sinks() {
@@ -312,27 +396,28 @@ fn machine_rows(idx: &Index, clients: &[crate::clients::Client]) -> Vec<MachineR
                 } else {
                     String::new()
                 },
-                hint: machine_hint(&m),
+                hint,
             }
         })
         .collect()
 }
 
-/// The Kept / Not synced / Revoked / All filter (and New, when Home's link asked for it).
+/// The Kept / Revoked / All filter (plus Not synced when any exist, and New in Blocklist mode).
 fn show_choices(
     show: &str,
+    blocklist: bool,
     kept: usize,
     not_synced: usize,
     revoked: usize,
     all: usize,
 ) -> Vec<Choice> {
-    let counts = [
-        ("kept", "Kept", kept),
-        ("not", "Not synced", not_synced),
-        ("revoked", "Revoked", revoked),
-        ("all", "All", all),
-    ];
-    let show = if show == "new" || counts.iter().any(|(v, _, _)| *v == show) {
+    let mut counts = vec![("kept", "Kept", kept)];
+    if not_synced > 0 {
+        counts.push(("not", "Not synced", not_synced));
+    }
+    counts.push(("revoked", "Revoked", revoked));
+    counts.push(("all", "All", all));
+    let show = if (blocklist && show == "new") || counts.iter().any(|(v, _, _)| *v == show) {
         show
     } else {
         "all"
@@ -350,7 +435,7 @@ fn show_choices(
             disabled: false,
         })
         .collect();
-    if show == "new" {
+    if blocklist && show == "new" {
         shows.push(Choice {
             value: "new".to_owned(),
             label: "New".to_owned(),
@@ -419,7 +504,9 @@ pub(crate) fn view(
     clients: &[crate::clients::Client],
     q: &str,
     show: &str,
+    local_client_id: Option<&str>,
 ) -> CookiesView {
+    let blocklist = idx.policy.mode == Mode::Blocklist;
     let hard = [hub_host];
     let mut names: BTreeSet<&str> = idx.domains.keys().map(String::as_str).collect();
     names.extend(idx.seen.keys().map(String::as_str));
@@ -454,7 +541,10 @@ pub(crate) fn view(
         classified.push((d, status, entry, seen));
     }
     let total = classified.len();
-    let effective_show = if matches!(show, "all" | "kept" | "not" | "revoked" | "new") {
+    let effective_show = if matches!(show, "all" | "kept" | "revoked")
+        || (show == "not" && not_synced > 0)
+        || (show == "new" && blocklist)
+    {
         show
     } else if q.is_empty() && domains_kept > 0 {
         "kept"
@@ -463,8 +553,9 @@ pub(crate) fn view(
     };
     let mut rows = Vec::new();
     for (d, status, entry, seen) in classified {
-        let new =
-            status == Status::NotSynced && seen.is_some_and(|s| !s.reviewed && !s.by.is_empty());
+        let new = blocklist
+            && status == Status::NotSynced
+            && seen.is_some_and(|s| !s.reviewed && !s.by.is_empty());
         let shown = match effective_show {
             "kept" => status == Status::Kept,
             "not" => status == Status::NotSynced,
@@ -488,17 +579,22 @@ pub(crate) fn view(
             .cmp(&status_rank(b.status))
             .then_with(|| a.domain.cmp(&b.domain))
     });
-    let machines = machine_rows(idx, clients);
-    let sources_waiting = machines
-        .iter()
-        .any(|m| (m.role == "source" || m.role == "both") && m.hint.is_some());
-    let shows = show_choices(effective_show, domains_kept, not_synced, revoked, total);
+    let machines = machine_rows(idx, clients, local_client_id);
+    let sources_waiting = machines.iter().any(|m| m.is_source() && m.hint.is_some());
+    let shows = show_choices(
+        effective_show,
+        blocklist,
+        domains_kept,
+        not_synced,
+        revoked,
+        total,
+    );
     CookiesView {
         domains_kept,
         cookies_kept,
         revoked,
         machines,
-        blocklist: idx.policy.mode == Mode::Blocklist,
+        blocklist,
         hub_host: hub_host.to_owned(),
         rows,
         q,
@@ -525,7 +621,7 @@ pub(crate) async fn home(s: &AppState) -> Option<HomeFacts> {
     let w = s.writer.as_ref()?;
     let idx = hub.read().await;
     let clients = w.clients.list();
-    let v = view(&idx, hub.hub_host(), &clients, "", "all");
+    let v = view(&idx, hub.hub_host(), &clients, "", "all", None);
     let mut per: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for r in v.rows.iter().filter(|r| r.new) {
         if let Some(s) = idx.seen.get(&r.domain) {
@@ -625,7 +721,15 @@ pub(crate) async fn page(
         return Ok(Html(OffPage { page }.render()?).into_response());
     };
     let idx = hub.read().await;
-    let v = view(&idx, hub.hub_host(), &w.clients.list(), &q.q, &q.show);
+    let local_client = desktop_client_id(&headers);
+    let v = view(
+        &idx,
+        hub.hub_host(),
+        &w.clients.list(),
+        &q.q,
+        &q.show,
+        local_client.as_deref(),
+    );
     let domains = v.domains_kept;
     page.totals = format!(
         "{domains} {} · {} {}",
@@ -1096,21 +1200,68 @@ mod tests {
     }
 
     #[test]
+    fn desktop_client_id_parses_strict_ua_token_only() {
+        let ua = |s: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::USER_AGENT,
+                HeaderValue::from_str(s).unwrap(),
+            );
+            desktop_client_id(&h)
+        };
+        assert_eq!(
+            ua("Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/a1b2c3d4e5f60708"),
+            Some("a1b2c3d4e5f60708".to_owned())
+        );
+        assert_eq!(
+            ua("Mozilla/5.0 MixtapeDesktop/12 MixtapeClient/c-1_ok"),
+            Some("c-1_ok".to_owned())
+        );
+        // Must have MixtapeDesktop/2+ and a valid 1..=32 [A-Za-z0-9_-] client id.
+        let too_long = format!(
+            "Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/{}",
+            "a".repeat(33)
+        );
+        for bad in [
+            "Mozilla/5.0",
+            "Mozilla/5.0 MixtapeDesktop/2",
+            "Mozilla/5.0 MixtapeDesktop/1 MixtapeClient/c-1",
+            "Mozilla/5.0 MixtapeClient/c-1",
+            "Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/",
+            "Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/bad/slash",
+            "Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/bad;semi",
+            "Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/bad(paren)",
+            &too_long,
+        ] {
+            assert_eq!(ua(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn machine_hint_explains_each_blocking_state() {
         use super::super::MachineState;
         use mixtape_core::cookies::{Consent, SinkStatus, SourceStatus};
 
         // Off never shows a hint.
-        assert!(machine_hint(&MachineState::default()).is_none());
+        assert!(machine_hint(&MachineState::default(), "laptop", true).is_none());
 
-        // Missing local consent.
+        // Missing local source consent: local desktop machine gets enable_here; remote does not.
         let m = MachineState {
             role: Role::Source,
             ..MachineState::default()
         };
-        let h = machine_hint(&m).unwrap();
-        assert_eq!(h.command, "mxtp cookies enable --source");
-        assert!(!h.warn);
+        let local = machine_hint(&m, "laptop", true).unwrap();
+        assert_eq!(local.command, "mxtp cookies enable --source");
+        assert!(!local.warn);
+        assert!(local.enable_here);
+        assert_eq!(local.suffix, "");
+
+        let remote = machine_hint(&m, "workstation", false).unwrap();
+        assert_eq!(remote.command, "mxtp cookies enable --source");
+        assert!(!remote.warn);
+        assert!(!remote.enable_here);
+        assert!(remote.text.contains("workstation"));
+        assert_eq!(remote.suffix, "there");
 
         // Linux keyring tool missing.
         let m = MachineState {
@@ -1127,8 +1278,10 @@ mod tests {
             }),
             ..MachineState::default()
         };
-        let h = machine_hint(&m).unwrap();
-        assert!(h.warn && h.text.contains("secret-tool") && h.text.contains("16"));
+        let h = machine_hint(&m, "laptop", true).unwrap();
+        assert!(
+            h.warn && !h.enable_here && h.text.contains("secret-tool") && h.text.contains("16")
+        );
 
         // macOS Keychain denied.
         let m = MachineState {
@@ -1140,16 +1293,13 @@ mod tests {
             }),
             ..m
         };
-        let h = machine_hint(&m).unwrap();
-        assert!(h.warn && h.text.contains("Keychain"));
+        let h = machine_hint(&m, "laptop", true).unwrap();
+        assert!(h.warn && !h.enable_here && h.text.contains("Keychain"));
 
-        // Sink consented, browser not open.
+        // Sink needs no local consent: browser not open -> launch hint directly (never enable_here).
         let m = MachineState {
             role: Role::Sink,
-            consent: Consent {
-                source: false,
-                sink: true,
-            },
+            consent: Consent::default(),
             sink: Some(SinkStatus {
                 browser: Browser::Chromium,
                 open: false,
@@ -1158,11 +1308,15 @@ mod tests {
             }),
             ..MachineState::default()
         };
-        let h = machine_hint(&m).unwrap();
+        let h = machine_hint(&m, "agent-box", false).unwrap();
         assert_eq!(h.command, "mxtp cookies launch");
-        assert!(h.text.contains("9223"));
+        assert!(!h.enable_here);
+        assert!(h.text.contains("9223") && h.text.contains("agent-box"));
+        let h_local = machine_hint(&m, "agent-box", true).unwrap();
+        assert_eq!(h_local.command, "mxtp cookies launch");
+        assert!(!h_local.enable_here);
 
-        // Sink consented and browser open -> quiet.
+        // Sink without local consent and browser open -> quiet.
         let m = MachineState {
             sink: Some(SinkStatus {
                 browser: Browser::Chromium,
@@ -1172,6 +1326,16 @@ mod tests {
             }),
             ..m
         };
-        assert!(machine_hint(&m).is_none());
+        assert!(machine_hint(&m, "agent-box", true).is_none());
+
+        // Both without local consent only asks for Source consent.
+        let m = MachineState {
+            role: Role::Both,
+            consent: Consent::default(),
+            ..MachineState::default()
+        };
+        let h = machine_hint(&m, "laptop", true).unwrap();
+        assert_eq!(h.command, "mxtp cookies enable --source");
+        assert!(h.enable_here);
     }
 }

@@ -99,7 +99,7 @@ It shuts down automatically after an hour of inactivity. Pass `--print` to print
 
 ## Desktop tray app
 
-The optional Tauri v2 desktop app (`desktop/`) shows your hub in its main window once the machine is paired: the same pages as in a browser. Its tray icon shows this machine's state (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). **This machine** in the tray opens a small window for pairing, sync status and the local **Browser sign-ins** (cookie source/sink) toggles. It runs the real `mixtaped` binary for every action on this machine.
+The optional Tauri v2 desktop app (`desktop/`) shows your hub in its main window once the machine is paired: the same pages as in a browser. Its tray icon shows this machine's state (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). **This machine** in the tray opens a small window for pairing, sync status and local **Browser sign-ins** (source consent and opening a synced browser). It runs the real `mxtp` binary for every action on this machine.
 
 Passkeys work in your system browser, not inside the app. To sign the app in:
 

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <section class="section signins-off" aria-labelledby="signins-off">
-  <div class="section-head"><h2 id="signins-off">Cookies are off<span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in sync" aria-expanded="false" aria-controls="info-signins-off">i</button><span class="info-pop" role="tooltip" id="info-signins-off">Cookie sync copies the sign-in cookies of sites you keep from one machine's browser to your agent machines' browsers, so agents can use sites you're signed in to. Values are encrypted on the hub and never shown. Each machine must also agree on its own before anything is read or injected.</span></span></h2></div>
+  <div class="section-head"><h2 id="signins-off">Cookies are off<span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in sync" aria-expanded="false" aria-controls="info-signins-off">i</button><span class="info-pop" role="tooltip" id="info-signins-off">Cookie sync copies the sign-in cookies of sites you keep from one machine's browser to your agent machines' browsers, so agents can use sites you're signed in to. Values are encrypted on the hub and never shown. Each source machine must also agree on its own before anything is read; sinks are controlled from the hub.</span></span></h2></div>
   {% if page.signed_in %}
   <form method="post" action="/settings/browser-signins" class="setting-row" data-confirm="cookies_on">
     <input type="hidden" name="csrf" value="{{ page.csrf }}">

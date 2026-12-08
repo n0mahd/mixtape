@@ -127,6 +127,18 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             if policy.policy.domainStatus(domain: siteDomain, hardBlockHosts: hardHosts) == .hardBlocked {
                 return ["ok": false, "paired": true, "error": "This site is protected and cannot be synced."]
             }
+            guard CookieFilter.shouldReportSeen(
+                domain: siteDomain,
+                pairedHubHost: paired.hubHost,
+                policy: policy
+            ) else {
+                return [
+                    "ok": true,
+                    "paired": true,
+                    "domain": siteDomain,
+                    "cookiesUrl": paired.cookiesPageURL?.absoluteString ?? paired.hub,
+                ]
+            }
             let count = max(0, min(cookieCount, 5000))
             _ = try await client.reportSeen(paired: paired, domain: siteDomain, cookieCount: count)
             return [
@@ -199,8 +211,15 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             }
 
             if prepared.keptCookies.isEmpty && prepared.status != .kept {
-                // Report metadata-only count so the domain appears on the hub's Cookies page ready to tap Keep.
-                if prepared.totalValidCookies > 0 {
+                // Report metadata-only count only when the policy allows observing this domain
+                // (never for non-allowlisted domains in Allowlist mode).
+                if prepared.totalValidCookies > 0
+                    && CookieFilter.shouldReportSeen(
+                        domain: prepared.siteDomain,
+                        pairedHubHost: paired.hubHost,
+                        policy: policy
+                    )
+                {
                     _ = try? await client.reportSeen(
                         paired: paired,
                         domain: prepared.siteDomain,
@@ -215,7 +234,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     "cookiesUrl": cookiesURL,
                     "error": prepared.status == .revoked
                         ? "\(prepared.siteDomain) is revoked on your hub. Allow it on the Cookies page to sync."
-                        : "\(prepared.siteDomain) isn't kept on your hub yet. Tap Open Cookies to keep it, then tap Sync again.",
+                        : "\(prepared.siteDomain) isn't kept on your hub yet. Tap Open Cookies to add it, then tap Sync again.",
                 ]
             }
 
@@ -227,6 +246,21 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     "accepted": 0,
                     "dropped": 0,
                     "message": "No active cookies found for \(prepared.siteDomain) in Safari.",
+                ]
+            }
+
+            guard CookieFilter.shouldReportSeen(
+                domain: prepared.siteDomain,
+                pairedHubHost: paired.hubHost,
+                policy: policy
+            ) else {
+                return [
+                    "ok": false,
+                    "paired": true,
+                    "reason": prepared.status == .revoked ? "revoked" : "notKept",
+                    "domain": prepared.siteDomain,
+                    "cookiesUrl": cookiesURL,
+                    "error": "\(prepared.siteDomain) isn't kept on your hub yet. Tap Open Cookies to add it, then tap Sync again.",
                 ]
             }
 

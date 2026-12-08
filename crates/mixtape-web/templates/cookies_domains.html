@@ -9,7 +9,7 @@
   </form>
   {% endif %}
   {% if v.rows.is_empty() %}
-  <p class="empty">{% if v.q.is_empty() && show == "all" %}{% if v.sources_waiting %}No domains synced yet. Finish the setup step shown under Machines above (or add a website above) so signed-in sites appear here.{% else %}No domains yet. Add a website above, or make a machine a source so the sites its browser is signed in to appear here for you to keep.{% endif %}{% else %}No domains match.{% endif %}</p>
+  <p class="empty">{% if v.q.is_empty() && show == "all" %}{% if v.blocklist %}{% if v.sources_waiting %}No domains synced yet. Finish the source setup step shown under Machines above so signed-in sites sync here.{% else %}No domains synced yet. Once a source machine syncs, its signed-in sites appear here.{% endif %}{% else if v.sources_waiting %}No domains added yet. Add a website above and finish the source setup step shown under Machines above so its cookies can sync.{% else %}No domains added yet. In Allowlist mode, nothing is read from your browsers until you add a website above.{% endif %}{% else %}No domains match.{% endif %}</p>
   {% else %}
   <ul class="rows">
     {% for r in v.rows %}

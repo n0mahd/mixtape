@@ -298,47 +298,56 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await owner.reload();
       const src = machineRow(owner, "cookie-source");
       const snk = machineRow(owner, "cookie-sink");
+      const sourceId = (await src.getAttribute("id")).replace(/^signin-machine-/, "");
+      const sinkId = (await snk.getAttribute("id")).replace(/^signin-machine-/, "");
+      await expect(src.locator(".signin-hint")).toContainText("Open Mixtape on cookie-source or run");
       await expect(src.locator(".signin-hint")).toContainText("mxtp cookies enable --source");
       await expect(src.locator(".signin-hint button[data-copy]")).toBeVisible();
-      await expect(snk.locator(".signin-hint")).toContainText("mxtp cookies enable --sink");
+      await expect(snk.locator(".signin-hint")).toContainText("mxtp cookies launch");
+      await expect(snk.locator(".signin-hint")).not.toContainText("mxtp cookies enable --sink");
       await expect(snk.locator(".signin-hint button[data-copy]")).toBeVisible();
-      // Regular browser hides desktop-only "This machine" links.
+      await expect(snk.locator(".consent-mark")).toHaveText(["Sink active"]);
+      // Regular browser hides desktop-only "This machine" links and never renders "Enable on this machine".
       await expect(owner.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeHidden();
-      await expect(src.locator("a[href='/_desktop/this-machine#browser-signins']")).toBeHidden();
+      await expect(owner.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
       await shot(owner, "readiness hints before local consent");
 
-      // Older MixtapeDesktop/1 does not intercept /_desktop/this-machine, so links stay hidden.
+      // Older MixtapeDesktop/1 does not intercept /_desktop/this-machine, so links stay hidden/absent.
       const v1Ctx = await browser.newContext({
         baseURL: world.url,
         viewport: { width: 1366, height: 900 },
-        userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1",
+        userAgent: `Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1 MixtapeClient/${sourceId}`,
       });
       try {
         await v1Ctx.addCookies(await owner.context().cookies());
         const v1page = await v1Ctx.newPage();
         await v1page.goto("/cookies");
         await expect(v1page.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeHidden();
-        await expect(machineRow(v1page, "cookie-source").locator("a[href='/_desktop/this-machine#browser-signins']")).toBeHidden();
+        await expect(v1page.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
         // Direct navigation to /_desktop/this-machine renders a helpful 200 fallback, never 404.
         const fallback = await v1page.goto("/_desktop/this-machine");
         expect(fallback?.status()).toBe(200);
         await expect(v1page.getByText("Open This machine")).toBeVisible();
+        await expect(v1page.locator("body")).not.toContainText("mxtp cookies enable --sink");
       } finally {
         await v1Ctx.close();
       }
 
-      // Inside MixtapeDesktop/2, both sidebar "This machine" and inline "Enable on this machine" appear.
-      const desktopCtx = await browser.newContext({
+      // Inside MixtapeDesktop/2 with MixtapeClient/<sourceId>, "Enable on this machine" appears ONLY
+      // on cookie-source's row (the matching local source needing consent) and never on cookie-sink.
+      const desktopSrcCtx = await browser.newContext({
         baseURL: world.url,
         viewport: { width: 1366, height: 900 },
-        userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
+        userAgent: `Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2 MixtapeClient/${sourceId}`,
       });
       try {
-        await desktopCtx.addCookies(await owner.context().cookies());
-        const dpage = await desktopCtx.newPage();
+        await desktopSrcCtx.addCookies(await owner.context().cookies());
+        const dpage = await desktopSrcCtx.newPage();
         await dpage.goto("/cookies");
         await expect(dpage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
         await expect(machineRow(dpage, "cookie-source").locator("a[href='/_desktop/this-machine#browser-signins']")).toBeVisible();
+        await expect(machineRow(dpage, "cookie-sink").locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
+        await expect(dpage.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(1);
         const overflow = await dpage.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
         expect(overflow, "desktop app /cookies has no horizontal overflow").toBe(false);
         fs.mkdirSync(SHOTS, { recursive: true });
@@ -350,7 +359,30 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
           await info.attach(`cookies desktop app hints ${scheme}`, { path: file, contentType: "image/png" });
         }
       } finally {
-        await desktopCtx.close();
+        await desktopSrcCtx.close();
+      }
+
+      // Inside MixtapeDesktop/2 with MixtapeClient/<sinkId> (or without MixtapeClient),
+      // "Enable on this machine" is NEVER rendered on remote source rows or sink rows.
+      for (const ua of [
+        `Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2 MixtapeClient/${sinkId}`,
+        "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
+      ]) {
+        const otherCtx = await browser.newContext({
+          baseURL: world.url,
+          viewport: { width: 1366, height: 900 },
+          userAgent: ua,
+        });
+        try {
+          await otherCtx.addCookies(await owner.context().cookies());
+          const opage = await otherCtx.newPage();
+          await opage.goto("/cookies");
+          await expect(opage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
+          await expect(opage.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
+          await expect(machineRow(opage, "cookie-source").locator(".signin-hint")).toContainText("Open Mixtape on cookie-source or run");
+        } finally {
+          await otherCtx.close();
+        }
       }
       // Phone width readiness hints: check no horizontal overflow and capture screenshot.
       const phoneHintsCtx = await browser.newContext({
@@ -373,53 +405,46 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       }
     });
 
-    await test.step("each machine agrees on its own, and says so in a sync", async () => {
+    await test.step("source agrees locally; hub-controlled sink connects without local sink consent", async () => {
       const said = await run(source, ["cookies", "enable", "--source", "--browser", "firefox"]);
       expect(said).toContain("may now send its browser's cookies");
-      expect(await run(sink, ["cookies", "enable", "--sink", "--cdp-port", String(cdpPort)])).toContain(`port ${cdpPort}`);
+      // Configure only the test CDP port on sink (leaving local consent.sink = false) to prove
+      // hub-controlled sinks receive cookies without local --sink consent.
+      fs.appendFileSync(path.join(sink.home, ".config/mixtape/client.toml"), `\n[cookies]\ncdp-port = ${cdpPort}\n`);
       await run(source, ["cookies", "sync"]);
       await run(sink, ["cookies", "sync"]);
     });
 
-    await test.step("after local consent, consent marks flip to checkmarks and hints clear", async () => {
+    await test.step("after source consent and sink sync, badges update cleanly and hints clear", async () => {
       await owner.goto("/cookies");
       const src = machineRow(owner, "cookie-source");
       const snk = machineRow(owner, "cookie-sink");
       await expect(src.getByRole("button", { name: "Source", exact: true })).toHaveAttribute("aria-pressed", "true");
       await expect(snk.getByRole("button", { name: "Sink", exact: true })).toHaveAttribute("aria-pressed", "true");
-      // Each machine's own consent, as it said in its sync.
-      await expect(src.locator(".consent-mark").nth(0)).toHaveText("Source ✓");
-      await expect(src.locator(".consent-mark").nth(1)).toHaveText("Sink —");
-      await expect(snk.locator(".consent-mark").nth(0)).toHaveText("Source —");
-      await expect(snk.locator(".consent-mark").nth(1)).toHaveText("Sink ✓");
+      // Source shows local consent checkmark; Sink shows hub-active badge (no stale Sink ✓/—).
+      await expect(src.locator(".consent-mark")).toHaveText(["Source ✓"]);
+      await expect(snk.locator(".consent-mark")).toHaveText(["Sink active"]);
       await expect(src.locator(".signin-hint")).toHaveCount(0);
       await expect(snk.locator(".signin-hint")).toHaveCount(0);
       await shot(owner, "roles set: consent marks");
     });
 
-    await test.step("the source reads Firefox: sites appear Not synced, Home asks to review", async () => {
+    await test.step("strict Allowlist privacy: nothing unkept leaves the source or appears on Home", async () => {
       const out = await run(source, ["cookies", "sync"]);
       expect(out, "nothing is kept yet, so no value is sent").not.toContain("Cookies: sent");
       await run(sink, ["cookies", "sync"]);
       await owner.goto("/cookies");
-      for (const d of [SITE, UNKEPT]) {
-        const row = domainRow(owner, d);
-        await expect(row.locator(".chip.status")).toHaveText("Not synced");
-        await expect(row.locator(".badge")).toHaveText("New");
-        await expect(row.locator(".row-desc")).toContainText("seen on cookie-source · stays on device");
+      for (const d of [SITE, UNKEPT, HUB_HOST]) {
+        await expect(domainRow(owner, d), `${d} must not appear while Allowlist is empty`).toHaveCount(0);
       }
-      await expect(domainRow(owner, HUB_HOST), "the hub's own host is never even listed as seen").toHaveCount(0);
+      await expect(owner.locator("#signin-domains .empty")).toContainText("In Allowlist mode, nothing is read from your browsers until you add a website above.");
+      await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" })).toHaveCount(0);
       // The hub's host is shown locked in Policy.
       await expect(owner.locator("#policy .chip.locked")).toHaveText(HUB_HOST);
 
       await owner.goto("/");
-      const notice = owner.locator("a[href='/cookies?show=new']").locator("xpath=ancestor::*[contains(@class,'row')][1]");
-      await expect(owner.getByText("2 new domains seen on cookie-source")).toBeVisible();
-      await expect(notice).toHaveCount(1);
-      await shot(owner, "home: new domains to review");
-      await owner.locator("a[href='/cookies?show=new']").click();
-      await owner.waitForURL(/\/cookies\?show=new/);
-      await expect(owner.locator("#signin-domains li[data-row]")).toHaveCount(2);
+      await expect(owner.locator("a[href='/cookies?show=new']")).toHaveCount(0);
+      await expect(owner.getByText(/new domains? seen/)).toHaveCount(0);
     });
 
     await test.step("the hub's own host can't be kept", async () => {
@@ -439,14 +464,15 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(domainRow(owner, HUB_HOST)).toHaveCount(0);
     });
 
-    await test.step("Keep the site; the source sends it, the sink injects it into real Chromium", async () => {
-      await owner.goto("/cookies?show=all");
-      const row = await openDomain(owner, SITE);
-      await row.getByRole("button", { name: `Keep ${SITE}` }).click();
+    await test.step("Add and keep the site; the source sends it, the sink injects it into real Chromium", async () => {
+      await owner.goto("/cookies");
+      const addForm = owner.locator("#signin-domains form.signin-add");
+      await addForm.locator("input[name='domain']").fill(SITE);
+      await addForm.getByRole("button", { name: "Add website" }).click();
       await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Kept");
-      await expect(domainRow(owner, UNKEPT).locator(".chip.status")).toHaveText("Not synced");
+      await expect(domainRow(owner, UNKEPT)).toHaveCount(0);
       await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Kept (1)" })).toBeVisible();
-      await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Not synced (1)" })).toBeVisible();
+      await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" })).toHaveCount(0);
 
       const sent = await run(source, ["cookies", "sync"]);
       expect(sent).toMatch(/Cookies: sent 1 for 1 site \(the hub kept 1, dropped 0\)\./);
@@ -500,14 +526,18 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       const rows = owner.locator("#signin-domains li[data-row]");
       await expect(rows).toHaveCount(1);
       await expect(rows.first().locator(".row-name")).toHaveText(SITE);
+      await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" })).toHaveCount(0);
       await owner.locator("fieldset.tabs label.tab", { hasText: "All" }).click();
-      await expect(rows).toHaveCount(2);
+      await expect(rows).toHaveCount(1);
       await owner.locator("#signin-search").fill("example-canary");
       await expect(rows).toHaveCount(1);
       await expect(rows.first().locator(".row-name")).toHaveText(SITE);
       await expect(owner).toHaveURL(/q=example-canary/);
+      await owner.locator("#signin-search").fill(UNKEPT);
+      await expect(rows).toHaveCount(0);
+      await expect(owner.locator("#signin-domains .empty")).toHaveText("No domains match.");
       await owner.locator("#signin-search").fill("");
-      await expect(rows).toHaveCount(2);
+      await expect(rows).toHaveCount(1);
       await owner.locator("fieldset.tabs label.tab", { hasText: "Kept" }).click();
       await expect(rows).toHaveCount(1);
       await expect(rows.first().locator(".row-name")).toHaveText(SITE);
@@ -516,9 +546,6 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(rows).toHaveCount(0);
       await expect(owner.locator("#signin-domains .empty")).toHaveText("No domains match.");
       await expect(owner).toHaveURL(/show=revoked/);
-      await owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" }).click();
-      await expect(rows).toHaveCount(1);
-      await expect(rows.first().locator(".row-name")).toHaveText(UNKEPT);
       // A filter by cookie name finds its domain.
       await owner.goto("/cookies?q=session_canary&show=all");
       await expect(rows).toHaveCount(1);

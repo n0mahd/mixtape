@@ -194,10 +194,15 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   from what they swap in, and every such form still works as a plain GET without script.
   Enforced by the tests in `compress.rs`, `crates/mixtape-web/tests/wire.rs`,
   `e2e/journeys/security/headers.spec.mjs` and `e2e/journeys/security/live-swap.spec.mjs`.
-- A cookie's value leaves the hub's vault only toward a consented sink's browser over
-  DevTools, never into git, HTML, a drawer, the admin JSON or a log, and capture starts on
-  a machine only with both keys: the owner's role for it on the hub and its own consent in
-  `client.toml` (decision 0110). The hub's own host and `__Host-mixtape` are never synced.
+- A cookie's value leaves the hub's vault only toward a hub-assigned sink's dedicated
+  Chromium browser over UID-checked DevTools, never into git, HTML, a drawer, the admin
+  JSON or a log. Source capture starts on a machine only with both keys: the owner's
+  `Source`/`Both` role on the hub and its own local consent (`[cookies] source = true` in
+  `client.toml`), while receiving as a sink (`Sink`/`Both`) is hub-controlled while Cookie
+  Sync is enabled (decision 0110, amended by decision 00XX). In Allowlist mode (default),
+  non-allowlisted domains and counts never leave a source device (an empty allowlist skips
+  opening or decrypting browser databases entirely) and are dropped and pruned from hub
+  state. The hub's own host and `__Host-mixtape` are never synced.
   Enforced by `crates/mixtape-web/tests/cookies.rs` (canary values searched for in the
   answers and in every file under the hub's state) and the `.expose()` list in
   `crates/mixtape-gateway/tests/expose_sites.rs`.

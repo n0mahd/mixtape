@@ -148,7 +148,7 @@ Start with `mixtaped cookies doctor` on the machine. It prints counts only, neve
 
 ### Nothing syncs
 
-Both keys must agree. The doctor's first lines show this machine's consent (`source on/off, sink on/off`) and the role the hub gave it. If the consent is off, run `mixtaped cookies enable --source` or `--sink`. If the role is off, set it on the hub's **Cookies** page. In **Allowlist** mode, nothing syncs until you **Keep** at least one site.
+Check `mxtp cookies doctor` first. On a **source** machine, both keys must agree: local source consent (`mxtp cookies enable --source`) and a **Source** or **Both** role on the hub's **Cookies** page. On a **sink** machine, only the hub's **Sink** or **Both** role and an open synced Chromium browser (`mxtp cookies launch`) are needed. In **Allowlist** mode, nothing is read from browsers or synced until you add at least one site with **Add website** on `/cookies`.
 
 ### "CDP on 127.0.0.1:9223: … Run `mixtaped cookies launch` …"
 
