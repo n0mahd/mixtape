@@ -17,11 +17,15 @@ use mixtape_web::{Access, AppState};
 use serde::Deserialize;
 use tokio::net::{TcpListener, UnixListener};
 
+pub mod init;
 mod keystore_cmd;
+pub mod relay;
+pub mod tunnel;
+pub mod tunnel_ws;
 
 /// Default TCP address in `auth = "passkey"` mode when neither `bind` nor `socket` is set.
 /// Always loopback so the hub never silently exposes itself on `0.0.0.0`.
-const DEFAULT_PASSKEY_BIND: &str = "127.0.0.1:7443";
+pub(crate) const DEFAULT_PASSKEY_BIND: &str = "127.0.0.1:7443";
 
 /// How the hub authenticates browser requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -37,7 +41,7 @@ enum AuthMode {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+pub(crate) struct Config {
     /// Authentication mode: `"tailscale"` (default) or `"passkey"`.
     #[serde(default)]
     auth: AuthMode,
@@ -84,11 +88,15 @@ struct Config {
     /// The DNS server domain checks ask, such as `9.9.9.9:53`. Default: the first
     /// `nameserver` in `/etc/resolv.conf`.
     artifact_dns_resolver: Option<String>,
+    /// Optional stable-hostname outbound tunnel (`provider = "cloudflare"` or `"relay"`),
+    /// usable only with `auth = "passkey"` and a TCP `bind` listener.
+    #[serde(default)]
+    tunnel: Option<tunnel::TunnelConfig>,
 }
 
 /// Validated listener configuration derived from [`Config`].
 #[derive(Debug, PartialEq, Eq)]
-enum ListenPlan {
+pub(crate) enum ListenPlan {
     TailscaleSocket {
         serve_uid: u32,
     },
@@ -98,8 +106,42 @@ enum ListenPlan {
     },
 }
 
+/// Validates `public_url` for WebAuthn passkey compatibility: requires a stable domain
+/// over `https://` (or `http://localhost:<port>` for local testing), rejecting bare IPs
+/// and ephemeral random-hostname quick tunnels.
+pub(crate) fn validate_public_url(raw: &str) -> Result<(), String> {
+    let url = mixtape_signer::Url::parse(raw)
+        .map_err(|e| format!("public_url {raw:?} isn't a valid URL: {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("public_url {raw:?} has no host"))?;
+    if host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return Err(
+            "public_url must use a domain name, not an IP address (WebAuthn passkeys require a domain; use http://localhost:<port> for local testing)"
+                .to_owned(),
+        );
+    }
+    if tunnel_ws::is_ephemeral_tunnel_host(host) {
+        return Err(format!(
+            "public_url host {host:?} is an ephemeral tunnel domain that changes on restart; WebAuthn passkeys are cryptographically bound to the hostname (rp_id) and would break. Use a stable domain (a named Cloudflare Tunnel, `mxtp relay`, or your own reverse proxy)"
+        ));
+    }
+    let local = url.scheme() == "http" && host == "localhost";
+    if url.scheme() != "https" && !local {
+        return Err(
+            "public_url must be https://... (or http://localhost:<port> for local testing)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Validates mode-specific config invariants before opening state or binding sockets.
-fn validate_config(config: &Config) -> Result<ListenPlan, String> {
+pub(crate) fn validate_config(config: &Config) -> Result<ListenPlan, String> {
     match config.auth {
         AuthMode::Tailscale => {
             if config.allowed_logins.is_empty() {
@@ -108,6 +150,12 @@ fn validate_config(config: &Config) -> Result<ListenPlan, String> {
             if config.bind.is_some() {
                 return Err(
                     "bind can only be used with auth = \"passkey\" (Tailscale mode listens on a Unix socket so tailscaled's peer UID can be checked)"
+                        .to_owned(),
+                );
+            }
+            if config.tunnel.is_some() {
+                return Err(
+                    "[tunnel] can only be used with auth = \"passkey\" (Tailscale mode uses `tailscale serve`)"
                         .to_owned(),
                 );
             }
@@ -128,12 +176,13 @@ fn validate_config(config: &Config) -> Result<ListenPlan, String> {
                         .to_owned(),
                 );
             }
-            if config.public_url.is_none() {
+            let Some(public_url) = config.public_url.as_deref() else {
                 return Err(
                     "public_url must be set when auth = \"passkey\" (use https://... or http://localhost:<port> for local testing)"
                         .to_owned(),
                 );
-            }
+            };
+            validate_public_url(public_url)?;
             let tcp = match (config.bind.as_deref(), config.socket.as_deref()) {
                 (Some(b), _) => Some(b.parse::<SocketAddr>().map_err(|_| {
                     format!("bind {b:?} isn't a valid IP:port address (such as \"{DEFAULT_PASSKEY_BIND}\")")
@@ -145,6 +194,15 @@ fn validate_config(config: &Config) -> Result<ListenPlan, String> {
                 ),
                 (None, Some(_)) => None,
             };
+            if let Some(t) = &config.tunnel {
+                if tcp.is_none() {
+                    return Err(
+                        "[tunnel] requires a TCP bind address (set bind = \"127.0.0.1:7443\" instead of socket-only)"
+                            .to_owned(),
+                    );
+                }
+                tunnel::validate_tunnel_config(t)?;
+            }
             Ok(ListenPlan::Passkey {
                 tcp,
                 socket: config.socket.clone(),
@@ -218,7 +276,7 @@ fn artifacts(
     ))
 }
 
-fn expand(home: &Path, p: &str) -> PathBuf {
+pub(crate) fn expand(home: &Path, p: &str) -> PathBuf {
     p.strip_prefix("~/")
         .map_or_else(|| PathBuf::from(p), |rest| home.join(rest))
 }
@@ -231,12 +289,12 @@ fn hostname() -> String {
         .unwrap_or_else(|| "hub".to_owned())
 }
 
-fn fail(msg: impl std::fmt::Display) -> ! {
+pub(crate) fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("mixtape-hub: {msg}");
     std::process::exit(1);
 }
 
-fn config_path(home: &Path) -> PathBuf {
+pub(crate) fn config_path(home: &Path) -> PathBuf {
     std::env::var_os("MIXTAPE_HUB_CONFIG")
         .map_or_else(|| home.join(".config/mixtape/hub.toml"), PathBuf::from)
 }
@@ -313,9 +371,11 @@ fn default_state_dir(
 }
 
 const USAGE: &str = "usage: mxtp hub [serve]                    serve the hub (Tailscale or standalone passkey mode)
+       mxtp hub init [options]             initialize hub.toml and starter ~/Knowledge (zero-TOML setup)
        mxtp hub setup                      print a one-time link (and QR code) to add a passkey
        mxtp hub pair-code                  print a one-time command that installs and pairs mxtp
        mxtp hub token <name>               create a CLI token for managing machines remotely
+       mxtp relay [options]                run the self-hostable reverse-tunnel relay server
 
 Auth modes in hub.toml:
   auth = \"tailscale\"  (default) Unix socket behind `tailscale serve` with `allowed_logins`
@@ -390,6 +450,7 @@ fn setup(home: &Path, config: &Config) {
 fn subcommand(home: &Path, args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         None | Some("serve") => return false,
+        Some("init") => init::run_cli(home, &args[1..]),
         Some("setup") => setup(home, &load_config(home)),
         Some("pair-code") => pair_code(home, &load_config(home)),
         Some("token") => {
@@ -418,7 +479,7 @@ fn subcommand(home: &Path, args: &[String]) -> bool {
 /// Logs to stderr at `info`, or as `RUST_LOG` says: `warn`, `mixtape_web=debug`, or
 /// `info,mixtape_gateway=trace` (a level for everything and one per crate). A directive
 /// that doesn't parse is ignored rather than stopping the hub.
-fn init_logging() {
+pub(crate) fn init_logging() {
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
     let filter = std::env::var("RUST_LOG")
@@ -445,12 +506,21 @@ fn log_filter(value: &str) -> Option<tracing_subscriber::filter::Targets> {
 
 /// Runs the hub CLI or server with `args` (excluding `argv[0]` and any leading `hub`).
 pub fn run(args: &[String]) {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| fail("HOME is not set")));
+    if subcommand(&home, args) {
+        return;
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(format!("can't start async runtime: {e}")));
-    rt.block_on(run_async(args));
+    rt.block_on(run_async(&home));
+}
+
+/// Runs the self-hostable reverse-tunnel relay server (`mxtp relay`).
+pub fn run_relay(args: &[String]) {
+    relay::run(args);
 }
 
 fn announce_startup_auth(
@@ -494,10 +564,11 @@ async fn serve_passkey(
     state: AppState,
     tcp: Option<SocketAddr>,
     socket: Option<String>,
+    prepared_tunnel: Option<tunnel::PreparedTunnel>,
 ) {
     let events = state.clone();
     let app = mixtape_web::router(state, Access::passkey_only());
-    let tcp_listener = match tcp {
+    let (tcp_listener, bound_tcp) = match tcp {
         Some(addr) => {
             if !addr.ip().is_loopback() {
                 tracing::warn!(
@@ -509,15 +580,21 @@ async fn serve_passkey(
                 .unwrap_or_else(|e| fail(format!("can't listen on {addr}: {e}")));
             let bound = listener.local_addr().unwrap_or(addr);
             tracing::info!("listening on {bound} (passkey-only mode)");
-            Some(listener)
+            (Some(listener), Some(bound))
         }
-        None => None,
+        None => (None, None),
     };
     let unix_listener = socket
         .as_deref()
         .map(|path| bind_passkey_socket(home, path));
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let tunnel_handle = match (prepared_tunnel, bound_tcp) {
+        (Some(t), Some(local_addr)) => Some(t.spawn(local_addr, stop_rx.clone())),
+        (Some(_), None) => fail("[tunnel] requires a TCP bind listener"),
+        (None, _) => None,
+    };
+
     let stop_task = tokio::spawn(async move {
         shutdown_signal(events).await;
         let _ = stop_tx.send(true);
@@ -555,24 +632,26 @@ async fn serve_passkey(
         }
         (None, None) => fail("passkey mode requires a TCP bind or Unix socket"),
     }
+    if let Some(handle) = tunnel_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await;
+    }
     stop_task.abort();
 }
 
 // Four workers serve the hub's pages and streams; blocking work (git, packs, the scanner)
 // runs on tokio's separate blocking pool, which is not capped by this.
-async fn run_async(args: &[String]) {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| fail("HOME is not set")));
-    if subcommand(&home, args) {
-        return;
-    }
-
+async fn run_async(home: &Path) {
     init_logging();
-    let config = load_config(&home);
+    let config = load_config(home);
     let listen_plan = validate_config(&config).unwrap_or_else(|e| fail(e));
+    let prepared_tunnel = config
+        .tunnel
+        .as_ref()
+        .map(|t| tunnel::PreparedTunnel::prepare(home, t).unwrap_or_else(|e| fail(e)));
 
-    let mut walls = hub_walls(&home, &config);
+    let mut walls = hub_walls(home, &config);
     let projects = config.projects_dir.as_deref().map_or_else(Vec::new, |dir| {
-        let (projects, problems) = discover_projects(&expand(&home, dir));
+        let (projects, problems) = discover_projects(&expand(home, dir));
         for p in problems {
             tracing::warn!("{}: {}", p.path, p.message);
         }
@@ -580,10 +659,10 @@ async fn run_async(args: &[String]) {
     });
     tracing::info!("{} projects registered", projects.len());
     let sources = Sources {
-        knowledge: expand(&home, &config.knowledge),
-        public_skills: config.public_skills.as_deref().map(|p| expand(&home, p)),
+        knowledge: expand(home, &config.knowledge),
+        public_skills: config.public_skills.as_deref().map(|p| expand(home, p)),
         projects,
-        home: home.clone(),
+        home: home.to_path_buf(),
     };
     let hub_name = config.hub_name.clone().unwrap_or_else(hostname);
     let first_run = if config.auth == AuthMode::Passkey {
@@ -596,7 +675,7 @@ async fn run_async(args: &[String]) {
     } else {
         std::time::Duration::from_mins(config.first_run_minutes.unwrap_or(30))
     };
-    let state_path = state_dir(&home, &config);
+    let state_path = state_dir(home, &config);
     let writer = config.public_url.as_deref().map(|url| {
         mixtape_web::Writer::open(url, &state_path, first_run)
             .unwrap_or_else(|e| fail(format!("can't set up passkeys: {e}")))
@@ -604,11 +683,11 @@ async fn run_async(args: &[String]) {
     announce_startup_auth(config.auth, writer.as_ref(), &state_path, first_run);
 
     let xdg_state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
-    let skills_lock = mixtape_fs::lock::global_lock_path(&home, xdg_state.as_deref());
+    let skills_lock = mixtape_fs::lock::global_lock_path(home, xdg_state.as_deref());
     walls
         .hidden
         .extend(sources.projects.iter().map(|p| p.root.clone()));
-    let artifacts = artifacts(&home, &config, writer.is_some());
+    let artifacts = artifacts(home, &config, writer.is_some());
     let mut state = AppState::new(sources, &hub_name, config.machines.clone(), writer)
         .with_skills_lock(skills_lock)
         .with_hub_walls(walls);
@@ -627,13 +706,15 @@ async fn run_async(args: &[String]) {
             let events = state.clone();
             let serve = Serve::new(serve_uid);
             let app = mixtape_web::router(state, Access::new(config.allowed_logins, serve));
-            let listener = bind_socket(&home, config.socket.as_deref(), serve.uid());
+            let listener = bind_socket(home, config.socket.as_deref(), serve.uid());
             axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
                 .with_graceful_shutdown(shutdown_signal(events))
                 .await
                 .unwrap_or_else(|e| fail(e));
         }
-        ListenPlan::Passkey { tcp, socket } => serve_passkey(&home, state, tcp, socket).await,
+        ListenPlan::Passkey { tcp, socket } => {
+            serve_passkey(home, state, tcp, socket, prepared_tunnel).await;
+        }
     }
 }
 

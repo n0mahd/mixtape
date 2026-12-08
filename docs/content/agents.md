@@ -64,7 +64,7 @@ See the full command list in [CLI Reference](/cli/).
 
 ## Rule 4: Sync expectations and security boundaries
 
-- **Background sync:** When the user's hub has background sync enabled, MCP and CLI writes sync to all paired machines automatically (the write response includes `"syncing": true`). Report plainly: *"Saved to your Mixtape hub; it syncs to your machines on its own."* When `syncing` is `false`, relay the answer's `next_step`: background sync is paused, or it is the older routine-only kind, which leaves an agent's changes for the owner's **Send update**.
+- **Background sync:** When the user's hub has background sync enabled, MCP and CLI writes sync to all paired machines automatically (the write response includes `"syncing": true`). Report plainly: *"Saved to your Mixtape hub; it syncs to your machines on its own."* Changes only wait for the owner when background sync is paused (`"syncing": false`), in which case relay the answer's `next_step`.
 - **Paused sync:** If the hub responds that sync is paused, tell the user to resume background sync in **Settings → Background sync** on the hub (a CLI token or MCP call cannot resume sync).
 - **Owner-only boundaries:** Adding or removing passkeys, resuming background sync, and publishing new `mixtaped` binary digests always require the owner's passkey in the hub UI.
 - **Never handle raw secrets:** Never write API keys or tokens into `mcp.toml`, skills, memory notes, hooks, or chat. Instruct the user to store secrets in **MCP → Secrets** on the hub or run `mixtaped mcp secrets set <name>` themselves (it reads from stdin or a hidden prompt), then reference `{secret:<name>}` (for `hub` servers) or `key = "<name>"` (for `remote` servers).

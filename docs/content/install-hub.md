@@ -13,7 +13,7 @@ The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-b
 - **Linux with systemd user services** (for the managed service; `mxtp hub` can also be run directly in standalone passkey mode on Linux). The hub does not run on macOS or Windows.
 - **HTTPS transport (choose one):**
   - **Tailscale mode (`auth = "tailscale"`, default):** Tailscale signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page).
-  - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with any HTTPS reverse proxy (Caddy, nginx) or tunnel (Cloudflare Tunnel), or use `http://localhost:<port>` for local testing. Passkeys require HTTPS (or `localhost`).
+  - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — run `mxtp hub init` to generate `hub.toml` and a starter `~/Knowledge` repo in one command, then front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with a reverse proxy (Caddy, nginx), a named Cloudflare Tunnel (`provider = "cloudflare"`), a self-hosted `mxtp relay` (`provider = "relay"`), or `http://localhost:<port>` for local testing. Passkeys require a **stable** HTTPS domain (or `localhost`).
 - **`git`** with `user.name` and `user.email` configured (`git config --global user.name …` and `user.email`), because every save creates a commit.
 - **`curl`, `tar`, and `sha256sum`** for prebuilt releases (or Rust via [rustup](https://rustup.rs) matching `rust-toolchain.toml` if building from source).
 - **`bubblewrap` (`bwrap`)** if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap, the hub starts no hub-run MCP servers.
@@ -95,11 +95,39 @@ public_url = "https://hub.example.ts.net:7443"   # passkeys are bound to this or
 
 ### Standalone passkey mode (without Tailscale)
 
-To run the hub without Tailscale — behind Caddy, nginx, Cloudflare Tunnel, or on loopback — set `auth = "passkey"` in `~/.config/mixtape/hub.toml` and omit `allowed_logins`:
+Set up a non-Tailscale hub in one command with `mxtp hub init` (zero hand-edited TOML — it creates `~/.config/mixtape/hub.toml` mode `0600` and initializes a starter `~/Knowledge` git repo on `main` if missing):
+
+```sh
+# Local-only testing (http://localhost:7443):
+mxtp hub init --local
+
+# Behind Caddy, nginx, or another HTTPS reverse proxy:
+mxtp hub init --public-url https://hub.example.com
+
+# Behind a named Cloudflare Tunnel (token stored in a 0600 file):
+mxtp hub init \
+  --public-url https://hub.example.com \
+  --tunnel-cloudflare-token-file ~/.config/mixtape/cloudflare-tunnel.token
+
+# Behind a self-hosted Mixtape relay (`mxtp relay`):
+mxtp hub init \
+  --public-url https://alice.hub.example.com \
+  --relay-url https://relay.example.com \
+  --relay-subdomain alice \
+  --relay-token-file ~/.config/mixtape/relay.token
+```
+
+Then start the hub:
+
+```sh
+mxtp hub
+```
+
+The generated `~/.config/mixtape/hub.toml` looks like:
 
 ```toml
 auth = "passkey"
-bind = "127.0.0.1:7443"              # default when neither bind nor socket is set
+bind = "127.0.0.1:7443"                 # default when neither bind nor socket is set
 knowledge = "~/Knowledge"
 public_url = "https://hub.example.com"  # or "http://localhost:7443" for local testing
 ```
@@ -107,6 +135,48 @@ public_url = "https://hub.example.com"  # or "http://localhost:7443" for local t
 - **Fail-closed by default:** unauthenticated browser requests redirect to `/signin` and never see catalog data. `Tailscale-User-Login` and `X-Forwarded-User` headers are ignored; only passkey sessions (for the web UI) and bearer tokens (for `/api/*` and `/gateway/*`) grant access.
 - **One-time bootstrap link:** anonymous browser registration is disabled in passkey mode. When `mxtp hub` starts with zero passkeys, it automatically mints and prints a single-use 15-minute setup URL (`<public_url>/setup/<token>`). Run `mxtp hub setup` anytime to mint a fresh link.
 - **Reverse proxy:** keep `bind` on `127.0.0.1:7443` (or use `socket = "/run/user/1000/mixtape/hub.sock"`) and terminate HTTPS in front of it (for example, `reverse_proxy 127.0.0.1:7443` in Caddy). If you bind a non-loopback address explicitly, the hub warns on startup.
+
+### Outbound tunnels and `mxtp relay` (no port forwarding)
+
+Passkeys are cryptographically bound to the hostname (`rp_id`) of `public_url`. Ephemeral random-subdomain quick tunnels (such as `*.trycloudflare.com`) change hostname on restart and break passkeys — `mxtp hub` rejects them. Instead, configure a **stable-hostname** `[tunnel]` in `hub.toml` (only with `auth = "passkey"` and a TCP `bind`):
+
+**Named Cloudflare Tunnel (`provider = "cloudflare"`):**
+
+```toml
+[tunnel]
+provider = "cloudflare"
+token_file = "~/.config/mixtape/cloudflare-tunnel.token"  # must be chmod 600
+# Or: token_env = "CLOUDFLARE_TUNNEL_TOKEN"
+```
+
+The hub supervises `cloudflared tunnel --no-autoupdate run`, passing the token strictly via the `TUNNEL_TOKEN` environment variable (never on the command line) and refusing group- or world-readable token files. Plaintext tokens in `hub.toml` are rejected.
+
+**Self-hosted Mixtape relay (`provider = "relay"` + `mxtp relay`):**
+
+On a public VPS behind Caddy, nginx, or Cloudflare wildcard TLS (`*.hub.example.com` + `relay.example.com`), create a `tokens.toml` mapping each allowed subdomain to the SHA-256 hash of its hub token (`mxtp relay hash-token`):
+
+```toml
+[subdomains]
+alice = "sha256:<64-hex-chars>"
+```
+
+Start the relay on loopback behind your TLS proxy:
+
+```sh
+mxtp relay --bind 127.0.0.1:8443 --domain hub.example.com --tokens-file /etc/mixtape/tokens.toml
+```
+
+On the hub machine, point `[tunnel]` at the relay (`token_file` mode `0600`):
+
+```toml
+[tunnel]
+provider = "relay"
+relay_url = "https://relay.example.com"
+subdomain = "alice"
+token_file = "~/.config/mixtape/relay.token"
+```
+
+The hub opens an authenticated outbound WebSocket tunnel to the relay and streams HTTP and SSE (`/api/events`) responses back cleanly without port forwarding. The relay authenticates tokens in constant time bound 1:1 to each subdomain (one hub can never hijack another's subdomain) and returns `503` cleanly while a hub is offline.
 
 ### Optional Artifacts settings
 
@@ -177,7 +247,7 @@ cargo build --release -p mixtape-cli
 scp target/release/mxtp <hub>:.local/state/mixtape-hub/dist/mxtp-macos-aarch64
 ```
 
-When you drop newer builds into `dist/`, an owner-signed update carries their SHA-256 digests so paired machines self-update safely with automatic rollback. See [Background Sync & Updates](/sync-and-updates/#signed-self-updating-mixtaped).
+When you drop newer builds into `dist/`, an owner-signed update carries their SHA-256 digests so paired machines self-update safely with automatic rollback. See [Background Sync & Updates](/sync-and-updates/#signed-self-updating-mxtp).
 
 ## Passkeys and recovery
 

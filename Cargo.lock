@@ -2459,6 +2459,7 @@ version = "0.1.0"
 dependencies = [
  "mixtape-client",
  "mixtape-hub",
+ "tempfile",
 ]
 
 [[package]]
@@ -2573,22 +2574,40 @@ name = "mixtape-hub"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
  "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mixtape-core",
  "mixtape-fs",
  "mixtape-gateway",
+ "mixtape-git",
  "mixtape-keystore",
  "mixtape-signer",
  "mixtape-tailscale",
  "mixtape-web",
  "qrcode",
+ "reqwest",
  "rpassword",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.3",
+ "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
