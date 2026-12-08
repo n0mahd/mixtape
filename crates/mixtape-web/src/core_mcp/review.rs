@@ -222,13 +222,14 @@ fn skill_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
 }
 
 fn note_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
+    let pending = crate::proposal_review::pending_notes(s);
     let mut out = Vec::new();
     for group in &snap.outside.memory {
-        for n in group
-            .notes
-            .iter()
-            .filter(|n| !n.kept && n.state == NoteState::New)
-        {
+        for n in group.notes.iter().filter(|n| {
+            !n.kept
+                && n.state == NoteState::New
+                && !pending.contains(group.project.as_str(), &n.file, &group.shown)
+        }) {
             out.push(item(
                 Some(format!("note:{}/{}", group.project, n.file)),
                 "note-outside",
@@ -242,12 +243,16 @@ fn note_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
         }
     }
     for stray in &snap.outside.stray_memory {
+        let remaining = stray.notes.saturating_sub(pending.stray_count(&stray.key));
+        if remaining == 0 {
+            continue;
+        }
         out.push(item(
             None,
             "notes-unknown-project",
             format!(
-                "{} Claude Code notes in ~/.claude/projects/{} on {hub} belong to a repo Mixtape doesn't know",
-                stray.notes, stray.key
+                "{remaining} Claude Code notes in ~/.claude/projects/{} on {hub} belong to a repo Mixtape doesn't know",
+                stray.key
             ),
             OWNER,
             format!(

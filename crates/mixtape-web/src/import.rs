@@ -300,7 +300,12 @@ pub struct MemoryOutside {
 pub(crate) fn claude_project_label(raw: &str, home: &std::path::Path) -> String {
     let key = raw
         .split_once(".claude/projects/")
-        .map_or(raw, |(_, rest)| rest.split('/').next().unwrap_or(rest));
+        .map_or(raw, |(_, rest)| {
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw)
+        });
     for marker in [
         "-Projects-",
         "-projects-",
@@ -1053,6 +1058,7 @@ pub(crate) fn plan_bring_notes(
     scope: &Scope,
     name: Option<&str>,
 ) -> Result<Option<Plan>, String> {
+    let pending = crate::proposal_review::pending_notes(s);
     let mut writes = Vec::new();
     let mut count = 0;
     for group in &snap.outside.memory {
@@ -1063,6 +1069,9 @@ pub(crate) fn plan_bring_notes(
             .notes
             .iter()
             .filter(|n| !n.kept && n.state == NoteState::New)
+            .filter(|n| {
+                name.is_some() || !pending.contains(group.project.as_str(), &n.file, &group.shown)
+            })
             .filter(|n| {
                 name.is_none_or(|w| {
                     n.file == w
