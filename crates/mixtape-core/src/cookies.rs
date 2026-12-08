@@ -157,8 +157,10 @@ impl SameSite {
     }
 }
 
-/// What the owner lets one machine do with cookies. Capture also needs the machine's own
-/// local consent (`Consent`): two keys, one on the hub and one on the machine.
+/// What the owner lets one machine do with cookies. Reading cookies (`Source` / `Both`)
+/// also needs the machine's own local consent (`Consent::source`): two keys, one on the hub
+/// and one on the machine. Receiving cookies (`Sink` / `Both`) is hub-controlled and only
+/// ever injects into Mixtape's dedicated sink browser over UID-checked CDP.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -200,8 +202,10 @@ impl Role {
     }
 }
 
-/// What a machine's owner agreed to on that machine (`mixtaped cookies enable`), reported
-/// with every sync. The hub's role alone never starts capture.
+/// What a machine's owner agreed to on that machine (`mxtp cookies enable`), reported with
+/// every sync. `source` is the mandatory local key for browser cookie capture (the hub's
+/// role alone never starts capture); `sink` is retained for wire/config compatibility while
+/// sinks are controlled from the hub.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Consent {
     #[serde(default)]
@@ -571,6 +575,36 @@ impl Policy {
             .map(|r| r.verdict)
     }
 
+    /// Whether any domain can match this policy.
+    ///
+    /// In [`Mode::Allowlist`], returns `false` when there are no [`Verdict::Keep`] rules so
+    /// a source machine does not even open or decrypt its browser cookie store.
+    #[must_use]
+    pub fn may_keep_any(&self) -> bool {
+        self.mode == Mode::Blocklist || self.rules.iter().any(|r| r.verdict == Verdict::Keep)
+    }
+
+    /// Whether `domain` may be observed or stored in `seen` under this policy.
+    ///
+    /// Hard-blocked hosts are never observed. In [`Mode::Allowlist`], only domains whose
+    /// status is [`Status::Kept`] (matching an active `Keep` rule and not revoked) may be
+    /// observed, so non-allowlisted browsing history never leaves a source or enters hub
+    /// state. In [`Mode::Blocklist`], any non-hard-blocked domain may be observed.
+    #[must_use]
+    pub fn may_observe(&self, domain: &str, hard_block_hosts: &[&str]) -> bool {
+        let domain = domain.to_ascii_lowercase();
+        if hard_block_hosts
+            .iter()
+            .any(|h| within(&domain, &h.to_ascii_lowercase()))
+        {
+            return false;
+        }
+        match self.mode {
+            Mode::Allowlist => self.domain_status(&domain, hard_block_hosts) == Status::Kept,
+            Mode::Blocklist => true,
+        }
+    }
+
     /// Where a whole domain stands: a hard-blocked host or a revoking rule is
     /// [`Status::Revoked`]; a keeping rule (or a blocklist) [`Status::Kept`]; otherwise
     /// [`Status::NotSynced`].
@@ -839,6 +873,53 @@ mod tests {
         assert_eq!(p.domain_status("gitlab.com", &hard), Status::Kept);
         p.rules[0].verdict = Verdict::Revoke;
         assert_eq!(p.domain_status("github.com", &hard), Status::Revoked);
+    }
+
+    #[test]
+    fn allowlist_observes_only_kept_domains_and_skips_when_empty() {
+        let hard = ["hub.example.ts.net"];
+        let mut p = Policy::default();
+        assert!(!p.may_keep_any());
+        assert!(!p.may_observe("github.com", &hard));
+        assert!(!p.may_observe("hub.example.ts.net", &hard));
+
+        // Revoke-only rules in allowlist mode still cannot keep anything.
+        p.rules.push(Rule {
+            pattern: "bank.com".into(),
+            verdict: Verdict::Revoke,
+        });
+        assert!(!p.may_keep_any());
+        assert!(!p.may_observe("bank.com", &hard));
+
+        // Adding a keep rule allows observing that domain and its subdomains only,
+        // unless a more specific revoke or hard block overrides it.
+        p.rules.push(Rule {
+            pattern: "github.com".into(),
+            verdict: Verdict::Keep,
+        });
+        p.rules.push(Rule {
+            pattern: "gist.github.com".into(),
+            verdict: Verdict::Revoke,
+        });
+        p.rules.push(Rule {
+            pattern: "example.ts.net".into(),
+            verdict: Verdict::Keep,
+        });
+        assert!(p.may_keep_any());
+        assert!(p.may_observe("github.com", &hard));
+        assert!(p.may_observe("api.github.com", &hard));
+        assert!(!p.may_observe("gist.github.com", &hard));
+        assert!(!p.may_observe("gitlab.com", &hard));
+        assert!(p.may_observe("example.ts.net", &hard));
+        assert!(!p.may_observe("hub.example.ts.net", &hard));
+        assert!(!p.may_observe("sub.hub.example.ts.net", &hard));
+
+        // Blocklist mode observes any non-hard-blocked domain.
+        p.mode = Mode::Blocklist;
+        assert!(p.may_keep_any());
+        assert!(p.may_observe("gitlab.com", &hard));
+        assert!(p.may_observe("bank.com", &hard));
+        assert!(!p.may_observe("hub.example.ts.net", &hard));
     }
 
     #[test]

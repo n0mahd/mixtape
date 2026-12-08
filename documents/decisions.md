@@ -3764,3 +3764,48 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** One download per platform (`mxtp-linux-x86_64`, `mxtp-linux-aarch64`,
   `mxtp-macos-aarch64`, `mxtp-macos-x86_64`), one CLI (`mxtp`), no compatibility symlinks
   or dual-name code paths, and effortless hub migration between Linux machines.
+
+## 00XX · 2026-12-07 · Cookies: hub-controlled sinks and strict allowlist privacy
+
+- **Context.** Two practical friction and privacy issues emerged under Decision 0110:
+  1. Requiring a local `mxtp cookies enable --sink` command on every agent machine before
+     it could receive cookies added setup friction even though sink injection never reads
+     or modifies the user's main browser profile (it only targets Mixtape's own dedicated,
+     UID-checked loopback CDP sink browser). By contrast, reading a machine's own browser
+     cookies (`Source`) still touches personal sessions and must stay strictly two-key.
+  2. Uploading every browser domain and cookie count in `seen` while in **Allowlist** mode
+     exposed the owner's broader browsing history to hub state even when they explicitly
+     chose manual allowlisting so only selected sites would ever be touched.
+- **Decision.** Amend Decision 0110 with two invariants:
+  - **Hub-controlled Sink, two-key Source.**
+    - Reading cookies (`Source` / `Both`) continues to require **both** keys: the hub role
+      AND local `[cookies] source = true` in `client.toml`.
+    - Receiving cookies (`Sink` / `Both`) is controlled solely from the hub while Cookie
+      Sync is enabled: `mixtape-web::cookies::store::{push, answer}` checks
+      `enabled && role.sinks()` without gating on `req.consent.sink`; `mixtape-client`
+      checks `/api/cookies/policy` (cached by version) on every tick/daemon loop and pulls
+      or cleans up sink cookies whenever the hub role includes `Sink` (or previously
+      injected cookies remain to remove). Existing `client.toml` files and
+      `mxtp cookies enable|disable --sink` remain supported for compatibility and CDP port
+      configuration.
+  - **Strict Allowlist Privacy.**
+    - Add pure rules `Policy::may_keep_any` and `Policy::may_observe` in
+      `crates/mixtape-core/src/cookies.rs` (mirrored in `ios/MixtapeShared/CookieFilter.swift`).
+    - In **Allowlist** mode (the default), a source client (`crates/mixtape-client/src/cookies/`)
+      never uploads non-allowlisted domain names or cookie counts in `seen` or any other
+      payload field. Non-allowlisted rows are skipped before decryption in
+      `chromium::read_matching` and `firefox::read_matching`, and when the allowlist has no
+      `Keep` rules (`!policy.may_keep_any()`), `prepare()` returns immediately without
+      opening or decrypting any browser database.
+    - Defense-in-depth on the hub (`crates/mixtape-web/src/cookies/store.rs`, `mod.rs`):
+      in Allowlist mode, non-allowlisted domains in `seen` are dropped on `push` and never
+      persisted, and any pre-existing non-allowlisted `seen` entries are pruned on
+      `CookieHub::open`, sync, revoke, remove, revoke-all, and switching back to Allowlist.
+    - **Blocklist** mode (explicitly opted into with a passkey tap) continues to work as
+      designed.
+- **Consequences.** Agent machines start receiving allowlisted cookies as soon as the owner
+  assigns them the `Sink` role on the hub and launches a synced Chromium browser, without
+  relaxing Source two-key consent; in Allowlist mode, zero non-allowlisted domains or counts
+  ever leave a source device or linger in hub state. Verified by unit and integration tests
+  in `mixtape-core`, `mixtape-client`, and `crates/mixtape-web/tests/cookies.rs`, and the
+  `expose_sites` invariant in `crates/mixtape-gateway/tests/expose_sites.rs`.

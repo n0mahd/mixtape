@@ -240,9 +240,26 @@ fn mode(p: &Path) -> u32 {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "full canary, consent, and allowlist invariant sweep"
+)]
 async fn values_reach_only_a_consenting_sink() {
     let hub = hub(true);
     arrange(&hub).await;
+
+    // Source strictly requires two-key consent: hub role alone (consent.source = false)
+    // must refuse every cookie and record nothing.
+    let mut unconsented_push = push_body();
+    unconsented_push["consent"]["source"] = json!(false);
+    let (status, _, body) = sync(&hub, &hub.laptop.1, &unconsented_push).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let a: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (a["accepted"].as_u64(), a["dropped"].as_u64()),
+        (Some(0), Some(4)),
+        "source without local consent must never upload cookies"
+    );
 
     let (status, headers, body) = sync(&hub, &hub.laptop.1, &push_body()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -263,8 +280,8 @@ async fn values_reach_only_a_consenting_sink() {
     assert!(!body.contains(KEPT), "a source never gets cookies back");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
 
-    // The sink gets the kept value, and only that one.
-    let (status, _, body) = sync(&hub, &hub.agent.1, &pull_body(0, true)).await;
+    // The hub-assigned sink gets the kept value even WITHOUT local consent.sink = true.
+    let (status, _, body) = sync(&hub, &hub.agent.1, &pull_body(0, false)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let a: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(a["full"], true);
@@ -274,13 +291,31 @@ async fn values_reach_only_a_consenting_sink() {
     for never in [NOT_KEPT, HUB_SESSION, HUB_HOST_VALUE] {
         assert!(!body.contains(never), "{never} reached the sink");
     }
-    // Without its own consent, the same sink gets nothing and is told to remove all.
-    let (_, _, body) = sync(&hub, &hub.agent.1, &pull_body(0, false)).await;
+    // With consent.sink = true it continues working identically (backwards compatibility).
+    let (status, _, body) = sync(&hub, &hub.agent.1, &pull_body(0, true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(KEPT));
+    // Once the owner sets its hub role to Off, it gets nothing and is told to remove all.
+    let (status, _) = owner_post(
+        &hub,
+        &format!("/cookies/machines/{}/role", hub.agent.0),
+        &[("role", "off")],
+    )
+    .await;
+    assert!(status.is_redirection());
+    let (_, _, body) = sync(&hub, &hub.agent.1, &pull_body(0, true)).await;
     assert!(!body.contains(KEPT));
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["delete"],
         json!(["all"])
     );
+    let (status, _) = owner_post(
+        &hub,
+        &format!("/cookies/machines/{}/role", hub.agent.0),
+        &[("role", "sink")],
+    )
+    .await;
+    assert!(status.is_redirection());
 
     // Nothing in the state folder holds a value, and no file name says which site.
     let cookies_dir = hub.state.join("cookies");
@@ -305,8 +340,13 @@ async fn values_reach_only_a_consenting_sink() {
     assert_eq!(vault.len(), 1);
     assert_eq!(mode(&vault[0].path()), 0o600);
 
-    // Pages, the drawer, Home and the CLI's JSON show metadata, never a value.
-    // With a kept domain present, `/cookies` defaults to Kept; `?show=all` includes seen domains.
+    // Pages, the drawer, Home and the CLI's JSON show metadata, never a value,
+    // and in Allowlist mode never record or show non-allowlisted domains (like gitlab.com).
+    let index_text = fs::read_to_string(cookies_dir.join("index.json")).unwrap();
+    assert!(
+        index_text.contains("github.com") && !index_text.contains("gitlab.com"),
+        "non-allowlisted domain must never be persisted in index.json: {index_text}"
+    );
     let (status, list) = page(&hub, "/cookies").await;
     assert_eq!(status, StatusCode::OK);
     assert!(
@@ -316,9 +356,7 @@ async fn values_reach_only_a_consenting_sink() {
     let (status, all_list) = page(&hub, "/cookies?show=all").await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        all_list.contains("github.com")
-            && all_list.contains("gitlab.com")
-            && all_list.contains("seen on laptop · stays on device"),
+        all_list.contains("github.com") && !all_list.contains("gitlab.com"),
         "{all_list}"
     );
     assert!(
@@ -333,7 +371,10 @@ async fn values_reach_only_a_consenting_sink() {
         "{drawer}"
     );
     let (_, home) = page(&hub, "/").await;
-    assert!(home.contains("1 new domain seen on laptop"), "{home}");
+    assert!(
+        !home.contains("new domain seen on laptop"),
+        "allowlist mode must not leak non-allowlisted domains onto Home: {home}"
+    );
     let req = Request::get("/api/admin/cookies")
         .header("tailscale-user-login", LOGIN)
         .header(header::AUTHORIZATION, format!("Bearer {}", hub.cli))
@@ -341,7 +382,7 @@ async fn values_reach_only_a_consenting_sink() {
         .unwrap();
     let (status, _, admin) = send(&hub, req).await;
     assert_eq!(status, StatusCode::OK, "{admin}");
-    assert!(admin.contains("user_session"));
+    assert!(admin.contains("user_session") && !admin.contains("gitlab.com"));
     for text in [&list, &drawer, &home, &admin] {
         for v in [KEPT, NOT_KEPT, HUB_SESSION, HUB_HOST_VALUE] {
             assert!(!text.contains(v));
@@ -879,7 +920,30 @@ mod client_end_to_end {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        // The source: only the kept cookie leaves the machine.
+        // Source WITHOUT local consent.source = true must NOT push anything even though
+        // the hub role is Source.
+        let (unconsented_p, unconsented_c) = machine(
+            &laptop_home,
+            &origin,
+            &hub.laptop.1,
+            CookiesConfig {
+                source: false,
+                sink: false,
+                browsers: vec!["firefox".into()],
+                ..CookiesConfig::default()
+            },
+        );
+        let (t, _) = run(&unconsented_p, &unconsented_c, Engine::default()).await;
+        assert_eq!(t, Ticked::default());
+        assert_eq!(
+            std::fs::read_dir(hub.state.join("cookies/vault"))
+                .unwrap()
+                .count(),
+            0,
+            "unconsented source must never push cookies"
+        );
+
+        // The consented source: only the allowlisted cookie & domain leave the machine.
         let (lp, lc) = machine(
             &laptop_home,
             &origin,
@@ -897,18 +961,26 @@ mod client_end_to_end {
             ["Cookies: sent 1 for 1 site (the hub kept 1, dropped 0)."],
             "the client refused the rest itself"
         );
+        // Non-allowlisted domain (gitlab.com) never reached the hub in Allowlist mode.
+        let index_text = std::fs::read_to_string(hub.state.join("cookies/index.json")).unwrap();
+        assert!(
+            index_text.contains("github.com") && !index_text.contains("gitlab.com"),
+            "non-allowlisted domain leaked into hub index: {index_text}"
+        );
         // Nothing changed: nothing is read or sent again.
         let (t, _) = run(&lp, &lc, engine).await;
         assert_eq!(t, Ticked::default());
 
-        // The sink, with no browser open yet: nothing applied, its place kept.
+        // The hub-assigned sink (WITHOUT local sink = true!), with no browser open yet:
+        // nothing applied, its place kept.
         let agent_home = tmp.path().join("agent");
         let (ap, mut ac) = machine(
             &agent_home,
             &origin,
             &hub.agent.1,
             CookiesConfig {
-                sink: true,
+                source: false,
+                sink: false,
                 cdp_port: closed_port(),
                 ..CookiesConfig::default()
             },
@@ -1007,4 +1079,62 @@ mod client_end_to_end {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn hub_open_prunes_legacy_non_allowlisted_seen_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    fs::create_dir_all(state.join("cookies")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(state.join("cookies"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        state.join("settings.json"),
+        json!({ "cookies": true }).to_string(),
+    )
+    .unwrap();
+    // Seed a legacy index.json containing a non-allowlisted domain in `seen` alongside
+    // an allowlisted domain.
+    let legacy = json!({
+        "generation": 2,
+        "policy": {
+            "mode": "allowlist",
+            "rules": [{ "pattern": "github.com", "verdict": "keep" }],
+            "revoked": [],
+            "version": 2
+        },
+        "machines": {},
+        "domains": {},
+        "seen": {
+            "github.com": { "by": { "m1": 3 }, "first": 10, "last": 20, "reviewed": true },
+            "legacy-bank.example": { "by": { "m1": 5 }, "first": 10, "last": 20, "reviewed": false }
+        },
+        "tombstones": [],
+        "floor": 0
+    });
+    fs::write(state.join("cookies/index.json"), legacy.to_string()).unwrap();
+
+    let home = tmp.path().canonicalize().unwrap();
+    let knowledge = home.join("Knowledge");
+    fs::create_dir_all(&knowledge).unwrap();
+    git(&knowledge, &["init", "-q", "-b", "main"]);
+    git(&knowledge, &["config", "user.name", "Test"]);
+    git(&knowledge, &["config", "user.email", "test@example.com"]);
+    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
+    git(&knowledge, &["add", "-A"]);
+    git(&knowledge, &["commit", "-q", "-m", "start"]);
+    let sources = Sources {
+        home,
+        knowledge,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
+    let _app_state = AppState::new(sources, "hub", Vec::new(), Some(writer));
+    let cleaned = fs::read_to_string(state.join("cookies/index.json")).unwrap();
+    assert!(cleaned.contains("github.com"), "{cleaned}");
+    assert!(
+        !cleaned.contains("legacy-bank.example"),
+        "opening hub in allowlist mode must prune pre-existing non-allowlisted seen domains: {cleaned}"
+    );
 }

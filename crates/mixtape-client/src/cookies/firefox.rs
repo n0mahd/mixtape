@@ -15,6 +15,15 @@ use super::{Cookie, Harvest};
 /// # Errors
 /// The store can't be read.
 pub fn read(path: &Path) -> Result<Harvest, String> {
+    read_matching(path, |_| true)
+}
+
+/// Cookies in the Firefox store at `path` whose normalized domain satisfies `allow_domain`.
+/// Non-matching rows are skipped before reading their cookie values.
+///
+/// # Errors
+/// The store can't be read.
+pub fn read_matching(path: &Path, allow_domain: impl Fn(&str) -> bool) -> Result<Harvest, String> {
     let db = Db::open(path).map_err(|e| e.to_string())?;
     let t = db.table("moz_cookies").map_err(|e| e.to_string())?;
     let c = |n: &str| t.col(n);
@@ -46,6 +55,10 @@ pub fn read(path: &Path) -> Result<Harvest, String> {
             out.skipped += 1;
             continue;
         };
+        if !allow_domain(&domain) {
+            out.skipped += 1;
+            continue;
+        }
         let is_secure = row.at(secure).int().is_some_and(|v| v != 0);
         // 0 is None only when the site said so (rawSameSite, where kept) and the cookie is
         // Secure, as a SameSite=None cookie must be; otherwise no attribute was set.

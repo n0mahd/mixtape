@@ -2,14 +2,18 @@
 //! sends the hub those the owner's policy keeps; a sink injects the hub's kept cookies
 //! into its running Chromium browser through `DevTools`.
 //!
-//! Two keys start either side: this machine's own consent (`[cookies] source` / `sink` in
-//! `client.toml`, set by `mixtaped cookies enable`) and the owner's role for it on the hub.
-//! A source filters with the hub's policy and hard blocks before anything is serialized,
-//! so a refused cookie's value never leaves the machine. Values are held only in
-//! `Secret`s and buffers zeroed when dropped; they are never printed, logged or written to
-//! disk here (`sink_state` keeps keys only). `.expose()` is called in three files only:
-//! `chromium.rs` (decrypting), `wire.rs` (the push) and `cdp.rs` (the injection); a test
-//! in `mixtape-gateway` (`tests/expose_sites.rs`) counts them.
+//! Source capture requires two keys: this machine's own consent (`[cookies] source = true`
+//! in `client.toml`, set by `mxtp cookies enable --source`) and the owner's role for it on
+//! the hub. Receiving cookies as a sink is hub-controlled while Cookie Sync is enabled and
+//! injects only into Mixtape's dedicated Chromium sink browser over UID-checked `DevTools`.
+//! In Allowlist mode, a source skips reading/decrypting browser stores when the allowlist
+//! is empty and never uploads non-allowlisted domains or counts; every source filters with
+//! the hub's policy and hard blocks before anything is serialized, so a refused cookie's
+//! value never leaves the machine. Values are held only in `Secret`s and buffers zeroed
+//! when dropped; they are never printed, logged or written to disk here (`sink_state` keeps
+//! keys only). `.expose()` is called in three files only: `chromium.rs` (decrypting),
+//! `wire.rs` (the push) and `cdp.rs` (the injection); a test in `mixtape-gateway`
+//! (`tests/expose_sites.rs`) counts them.
 //!
 //! - `sqlite`: a read-only SQLite + WAL reader. `discover`: browsers and profiles.
 //! - `firefox`, `chromium` (+ `keyring`): reading each family's store.
@@ -112,9 +116,22 @@ pub struct Harvest {
 /// # Errors
 /// The store can't be read.
 pub fn read_profile(profile: &Profile, keys: &mut chromium::Keys) -> Result<Harvest, String> {
+    read_profile_matching(profile, keys, |_| true)
+}
+
+/// Reads cookies from one profile's store whose normalized domain satisfies `allow_domain`,
+/// skipping non-matching rows before decryption.
+///
+/// # Errors
+/// The store can't be read.
+pub fn read_profile_matching(
+    profile: &Profile,
+    keys: &mut chromium::Keys,
+    allow_domain: impl Fn(&str) -> bool,
+) -> Result<Harvest, String> {
     match profile.browser.family() {
-        BrowserFamily::Firefox => firefox::read(&profile.db),
-        BrowserFamily::Chromium => chromium::read(&profile.db, keys),
+        BrowserFamily::Firefox => firefox::read_matching(&profile.db, allow_domain),
+        BrowserFamily::Chromium => chromium::read_matching(&profile.db, keys, allow_domain),
         BrowserFamily::Safari => Err("Safari syncs from the Mixtape Safari Web Extension".into()),
     }
 }
@@ -247,8 +264,43 @@ fn hard_blocked_host(domain: &str, hosts: &[&str]) -> bool {
         .any(|h| mixtape_core::cookies::rule_matches(h, domain))
 }
 
+/// Reads matching cookies from `profiles`, recording safe source status on `engine`.
+fn harvest_profiles(
+    profiles: &[Profile],
+    engine: &mut Engine,
+    policy: &mixtape_core::cookies::Policy,
+    hosts: &[&str],
+    now: i64,
+) -> Result<BTreeMap<(CookieKey, bool), Cookie>, String> {
+    let mut all: BTreeMap<(CookieKey, bool), Cookie> = BTreeMap::new();
+    let mut undecryptable: usize = 0;
+    let mut keyring_issue: Option<KeyringIssue> = None;
+    for p in profiles {
+        let keys = engine.keys_for(p.browser);
+        keys.clear_missing();
+        let harvest = read_profile_matching(p, keys, |d| policy.may_observe(d, hosts))
+            .map_err(|e| format!("{}: {e}", p.spec()))?;
+        undecryptable = undecryptable.saturating_add(harvest.undecryptable);
+        if keyring_issue.is_none() {
+            keyring_issue = harvest.keyring_issue;
+        }
+        for c in harvest.cookies {
+            all.entry((c.meta.key.clone(), c.meta.host_only))
+                .or_insert(c);
+        }
+    }
+    engine.source_status = Some(SourceStatus {
+        no_browsers: false,
+        undecryptable: u32::try_from(undecryptable).unwrap_or(u32::MAX),
+        keyring_issue,
+        read_at: Some(now),
+    });
+    Ok(all)
+}
+
 /// Reads the source's profiles and filters them with `policy`, or None when nothing
-/// changed since the last push (the stores and the policy both stood still).
+/// changed since the last push (the stores and the policy both stood still) or when the
+/// policy is an empty allowlist (in which case no browser DB is opened or decrypted).
 fn prepare(
     home: &std::path::Path,
     hub: &str,
@@ -257,6 +309,14 @@ fn prepare(
     policy: &PolicyAnswer,
     now: i64,
 ) -> Result<Option<Prepared>, String> {
+    if !policy.policy.may_keep_any() {
+        engine.sent.clear();
+        engine.stamps.clear();
+        engine.sent_policy = Some(policy.policy.version);
+        engine.pushed_once = true;
+        engine.source_status = None;
+        return Ok(None);
+    }
     let profiles = discover::select(home, engine.os, &local.browsers, policy.browser)?;
     if profiles.is_empty() {
         engine.source_status = Some(SourceStatus {
@@ -274,35 +334,16 @@ fn prepare(
     {
         return Ok(None);
     }
-    let mut all: BTreeMap<(CookieKey, bool), Cookie> = BTreeMap::new();
-    let mut undecryptable: usize = 0;
-    let mut keyring_issue: Option<KeyringIssue> = None;
-    for p in &profiles {
-        let keys = engine.keys_for(p.browser);
-        keys.clear_missing();
-        let harvest = read_profile(p, keys).map_err(|e| format!("{}: {e}", p.spec()))?;
-        undecryptable = undecryptable.saturating_add(harvest.undecryptable);
-        if keyring_issue.is_none() {
-            keyring_issue = harvest.keyring_issue;
-        }
-        for c in harvest.cookies {
-            all.entry((c.meta.key.clone(), c.meta.host_only))
-                .or_insert(c);
-        }
-    }
-    engine.source_status = Some(SourceStatus {
-        no_browsers: false,
-        undecryptable: u32::try_from(undecryptable).unwrap_or(u32::MAX),
-        keyring_issue,
-        read_at: Some(now),
-    });
     let (hosts, names) = hard_lists(policy, hub);
     let (hosts, names) = (strs(&hosts), strs(&names));
+    let all = harvest_profiles(&profiles, engine, &policy.policy, &hosts, now)?;
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();
     let mut kept: BTreeMap<String, Vec<Cookie>> = BTreeMap::new();
     for (_, c) in all {
         let domain = &c.meta.key.domain;
-        if hard_blocked_host(domain, &hosts) || mixtape_core::cookies::expired(&c.meta, now) {
+        if !policy.policy.may_observe(domain, &hosts)
+            || mixtape_core::cookies::expired(&c.meta, now)
+        {
             continue;
         }
         *seen.entry(domain.clone()).or_default() += 1;
@@ -384,15 +425,18 @@ fn now() -> i64 {
 
 /// The sync request: this machine's consent and browsers, a source's push, and a sink's
 /// state (whether its browser answers on the CDP port now).
+#[allow(clippy::too_many_arguments, reason = "internal wire request builder")]
 fn request<'a>(
     home: &std::path::Path,
     local: &CookiesConfig,
     os: Os,
     sink: &SinkState,
+    sinking: bool,
+    has_injected: bool,
     prepared: Option<&'a Prepared>,
     source_status: Option<SourceStatus>,
 ) -> SyncRequest<'a> {
-    let status = local.sink.then(|| {
+    let status = (sinking || local.sink).then(|| {
         let v = cdp::version(local.cdp_port).ok();
         SinkStatus {
             browser: sink_browser(local, v.as_ref().map(|v| v.browser.as_str()), home, os),
@@ -408,7 +452,11 @@ fn request<'a>(
             .into_iter()
             .map(|b| b.slug().to_owned())
             .collect(),
-        since: if local.sink { sink.applied_gen } else { 0 },
+        since: if sinking || has_injected {
+            sink.applied_gen
+        } else {
+            0
+        },
         seen: prepared.map_or_default(|p| p.seen.clone()),
         cookies: prepared.map(|p| p.cookies.as_slice()),
         sink: status,
@@ -417,32 +465,82 @@ fn request<'a>(
 }
 
 /// One sync with the hub: a source's push (when both keys allow capture and its store or
-/// the policy changed) and a sink's pull and injection (when both keys allow it). Never
-/// fails outright: what went wrong is in [`Ticked::problems`].
+/// the policy changed) and a sink's pull and injection (whenever Cookie Sync is enabled
+/// and this machine's hub role includes Sink, or when previously injected cookies must be
+/// removed). Never fails outright: what went wrong is in [`Ticked::problems`].
 pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
-    let local = &config.cookies;
-    let mut t = Ticked::default();
-    if !local.active() {
-        return t;
-    }
-    let now = now();
-    if local.source {
-        let known = engine.policy.as_ref().map(|p| p.policy.version);
-        match crate::http::cookie_policy(&config.hub, &config.token, known) {
-            Ok(Some(p)) => engine.policy = Some(p),
-            Ok(None) => {}
-            Err(e) => {
+    tick_inner(paths, config, engine, false)
+}
+
+/// Like [`tick`], but reports hub-unreachable errors even when this machine has no local
+/// cookie consent or cached sink role yet (used by explicit `mxtp cookies sync`).
+pub fn tick_explicit(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
+    tick_inner(paths, config, engine, true)
+}
+
+fn refresh_policy(
+    config: &Config,
+    engine: &mut Engine,
+    report_when_idle: bool,
+    has_injected: bool,
+    t: &mut Ticked,
+) -> bool {
+    let known = engine.policy.as_ref().map(|p| p.policy.version);
+    match crate::http::cookie_policy(&config.hub, &config.token, known) {
+        Ok(Some(p)) => {
+            engine.policy = Some(p);
+            true
+        }
+        Ok(None) => true,
+        Err(e) => {
+            let interested = report_when_idle
+                || config.cookies.active()
+                || has_injected
+                || engine
+                    .policy
+                    .as_ref()
+                    .is_some_and(|p| p.enabled && p.role.sinks());
+            if interested {
                 t.problems
                     .push(format!("cookie sync couldn't reach the hub: {e}"));
-                return t;
             }
+            false
         }
     }
+}
+
+fn tick_inner(
+    paths: &Paths,
+    config: &Config,
+    engine: &mut Engine,
+    report_when_idle: bool,
+) -> Ticked {
+    let local = &config.cookies;
+    let mut t = Ticked::default();
+    let now = now();
+    let state_path = sink_state::path(paths);
+    let mut sink = SinkState::load(&state_path);
+    let has_injected = !sink.injected.is_empty() || sink.applied_gen > 0;
+
+    if !refresh_policy(config, engine, report_when_idle, has_injected, &mut t) {
+        return t;
+    }
+
+    let hub_sinking = engine
+        .policy
+        .as_ref()
+        .is_some_and(|p| p.enabled && p.role.sinks());
+    // Source capture strictly requires two keys: local consent AND hub role.
     let capture = local.source
         && engine
             .policy
             .as_ref()
             .is_some_and(|p| p.enabled && p.role.sources());
+
+    if !local.active() && !hub_sinking && !has_injected {
+        return t;
+    }
+
     let mut prepared = None;
     if capture && let Some(policy) = engine.policy.clone() {
         match prepare(&paths.home, &config.hub, local, engine, &policy, now) {
@@ -463,17 +561,13 @@ pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
         }
     }
 
-    let state_path = sink_state::path(paths);
-    let mut sink = if local.sink {
-        SinkState::load(&state_path)
-    } else {
-        SinkState::default()
-    };
     let req = request(
         &paths.home,
         local,
         engine.os,
         &sink,
+        hub_sinking,
+        has_injected,
         prepared.as_ref(),
         engine.source_status,
     );
@@ -514,7 +608,7 @@ pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
         engine.pushed_once = false;
     }
     engine.policy = Some(answer.policy.clone());
-    if local.sink {
+    if (answer.enabled && answer.role.sinks()) || has_injected {
         apply(config, &answer, &mut sink, &state_path, now, &mut t);
     }
     t
@@ -717,22 +811,29 @@ pub fn report_consent(paths: &Paths, config: &Config, source_status: Option<Sour
     let os = Os::here();
     let local = &config.cookies;
     let sink = SinkState::load(&sink_state::path(paths));
-    let req = request(&paths.home, local, os, &sink, None, source_status);
+    let has_injected = !sink.injected.is_empty() || sink.applied_gen > 0;
+    let req = request(
+        &paths.home,
+        local,
+        os,
+        &sink,
+        local.sink,
+        has_injected,
+        None,
+        source_status,
+    );
     if let Some(body) = req.to_json() {
         let _ = crate::http::cookie_sync(&config.hub, &config.token, body);
     }
 }
 
 /// One tick after a timer's pass: what it did printed, its problems printed only when
-/// they change (`cookies-said.json`, as the pass's own). Nothing when cookie sync is off
-/// here.
+/// they change (`cookies-said.json`, as the pass's own). Checks the hub's cookie policy
+/// so hub-assigned sinks pull without needing local sink consent; stays quiet when off.
 pub fn once(paths: &Paths) {
     let Ok(config) = Config::load(&paths.config) else {
         return;
     };
-    if !config.cookies.active() {
-        return;
-    }
     let t = tick(paths, &config, &mut Engine::default());
     for l in &t.lines {
         println!("{l}");
@@ -749,16 +850,14 @@ pub fn once(paths: &Paths) {
     }
 }
 
-/// `mixtaped daemon`'s cookie thread: a tick every [`TICK`] while either key is on here,
-/// with keyring keys and what it sent kept in memory between ticks. A problem is printed
-/// once, until it changes.
+/// `mixtaped daemon`'s cookie thread: a tick every [`TICK`], with keyring keys, cached
+/// policy version and what it sent kept in memory between ticks. A problem is printed once,
+/// until it changes.
 pub fn serve(paths: &Paths) -> ! {
     let mut engine = Engine::default();
     let mut said: Vec<String> = Vec::new();
     loop {
-        if let Ok(config) = Config::load(&paths.config)
-            && config.cookies.active()
-        {
+        if let Ok(config) = Config::load(&paths.config) {
             let t = tick(paths, &config, &mut engine);
             for l in &t.lines {
                 println!("{l}");
@@ -956,5 +1055,124 @@ mod tests {
         let c = Cookie::new(meta.clone(), b"abc").unwrap();
         assert_eq!(c.len, 3);
         assert!(Cookie::new(meta, &[0xff, 0xfe]).is_none());
+    }
+
+    #[test]
+    fn empty_allowlist_skips_opening_or_reading_browser_databases() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Place a corrupt/unreadable Firefox cookie DB in the home directory: if prepare()
+        // tried to open or read it, prepare() would return Err(...).
+        let prof = tmp.path().join(".mozilla/firefox/abc.default-release");
+        std::fs::create_dir_all(&prof).unwrap();
+        std::fs::write(
+            tmp.path().join(".mozilla/firefox/profiles.ini"),
+            "[Profile0]\nName=default-release\nIsRelative=1\nPath=abc.default-release\nDefault=1\n",
+        )
+        .unwrap();
+        std::fs::write(prof.join("cookies.sqlite"), b"not a valid sqlite database").unwrap();
+
+        let empty_policy = PolicyAnswer {
+            protocol: 1,
+            enabled: true,
+            role: Role::Source,
+            browser: Some(Browser::Firefox),
+            policy: Policy::default(),
+            hard_block_hosts: vec!["hub.example.ts.net".into()],
+            hard_block_names: vec![HUB_COOKIE.into()],
+        };
+        let local = CookiesConfig {
+            source: true,
+            browsers: vec!["firefox".into()],
+            ..CookiesConfig::default()
+        };
+        let mut engine = Engine::new(Os::Linux);
+        // Empty allowlist: returns Ok(None) without ever opening the corrupt DB.
+        let got = prepare(tmp.path(), HUB, &local, &mut engine, &empty_policy, 1_000).unwrap();
+        assert!(got.is_none());
+        assert!(engine.source_status.is_none());
+
+        // Revoke-only allowlist: still cannot keep anything, still skips opening the DB.
+        let mut revoke_only = empty_policy.clone();
+        revoke_only.policy.rules.push(mixtape_core::cookies::Rule {
+            pattern: "bank.example".into(),
+            verdict: Verdict::Revoke,
+        });
+        let got = prepare(tmp.path(), HUB, &local, &mut engine, &revoke_only, 1_000).unwrap();
+        assert!(got.is_none());
+
+        // Adding a Keep rule makes prepare() actually open the DB (which now errors on
+        // the corrupt file, proving the empty-allowlist early return genuinely skipped it).
+        let mut with_keep = empty_policy;
+        with_keep.policy.version = 2;
+        with_keep.policy.rules.push(mixtape_core::cookies::Rule {
+            pattern: "github.com".into(),
+            verdict: Verdict::Keep,
+        });
+        assert!(prepare(tmp.path(), HUB, &local, &mut engine, &with_keep, 1_000).is_err());
+    }
+
+    #[test]
+    fn allowlist_never_reads_or_reports_non_allowlisted_domains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prof = tmp.path().join(".mozilla/firefox/abc.default-release");
+        std::fs::create_dir_all(&prof).unwrap();
+        std::fs::write(
+            tmp.path().join(".mozilla/firefox/profiles.ini"),
+            "[Profile0]\nName=default-release\nIsRelative=1\nPath=abc.default-release\nDefault=1\n",
+        )
+        .unwrap();
+        let db = prof.join("cookies.sqlite");
+        let sql = "\
+CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER, sameSite INTEGER DEFAULT 0, rawSameSite INTEGER DEFAULT 0);\n\
+INSERT INTO moz_cookies(name, value, host, path, expiry, isSecure, isHttpOnly, sameSite, rawSameSite) VALUES ('gh', 'gh-val', '.github.com', '/', 4000000000, 1, 1, 1, 1);\n\
+INSERT INTO moz_cookies(name, value, host, path, expiry, isSecure, isHttpOnly, sameSite, rawSameSite) VALUES ('bank', 'bank-val', '.private-bank.example', '/', 4000000000, 1, 1, 1, 1);\n\
+INSERT INTO moz_cookies(name, value, host, path, expiry, isSecure, isHttpOnly, sameSite, rawSameSite) VALUES ('hub', 'hub-val', 'hub.example.ts.net', '/', 4000000000, 1, 1, 1, 1);";
+        let Ok(out) = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(sql)
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let local = CookiesConfig {
+            source: true,
+            browsers: vec!["firefox".into()],
+            ..CookiesConfig::default()
+        };
+        let policy = PolicyAnswer {
+            protocol: 1,
+            enabled: true,
+            role: Role::Source,
+            browser: Some(Browser::Firefox),
+            policy: Policy {
+                mode: mixtape_core::cookies::Mode::Allowlist,
+                rules: vec![mixtape_core::cookies::Rule {
+                    pattern: "github.com".into(),
+                    verdict: Verdict::Keep,
+                }],
+                revoked: Vec::new(),
+                version: 1,
+            },
+            hard_block_hosts: vec!["hub.example.ts.net".into()],
+            hard_block_names: vec![HUB_COOKIE.into()],
+        };
+        let mut engine = Engine::new(Os::Linux);
+        let prepared = prepare(tmp.path(), HUB, &local, &mut engine, &policy, 1_000)
+            .unwrap()
+            .expect("allowlisted domain produces a push");
+        let seen_domains: Vec<&str> = prepared.seen.iter().map(|s| s.domain.as_str()).collect();
+        assert_eq!(seen_domains, ["github.com"]);
+        let cookie_domains: Vec<&str> = prepared
+            .cookies
+            .iter()
+            .map(|c| c.meta.key.domain.as_str())
+            .collect();
+        assert_eq!(cookie_domains, ["github.com"]);
     }
 }

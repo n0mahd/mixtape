@@ -170,14 +170,25 @@ fn hard_blocked(cx: &Ctx<'_>, domain: &str) -> bool {
     cx.hard.iter().any(|h| core::rule_matches(h, domain))
 }
 
+/// Drops any `seen` entry the current policy doesn't allow observing (hard-blocked hosts,
+/// and in Allowlist mode every domain that isn't kept). Returns true if anything changed.
+pub(crate) fn prune_seen_for_policy(idx: &mut Index, hard: &[&str]) -> bool {
+    let before = idx.seen.len();
+    let policy = &idx.policy;
+    idx.seen.retain(|d, _| policy.may_observe(d, hard));
+    idx.seen.len() != before
+}
+
 /// Records which domains `client` has cookies for (counts only), and forgets it for the
-/// ones it no longer lists. Answers the domains it listed.
+/// ones it no longer lists. In Allowlist mode, non-allowlisted domains are dropped without
+/// ever being stored. Answers the domains it listed and kept.
 fn record_seen(
     idx: &mut Index,
     cx: &Ctx<'_>,
     client: &str,
     seen: &[mixtape_core::cookies::SeenDomain],
     partial: bool,
+    empty_snapshot: bool,
 ) -> BTreeSet<String> {
     // What the source has, counts only.
     let mut seen_now = BTreeSet::new();
@@ -185,7 +196,7 @@ fn record_seen(
         let Ok(d) = core::normalize_domain(&s.domain) else {
             continue;
         };
-        if hard_blocked(cx, &d) {
+        if !idx.policy.may_observe(&d, &cx.hard) {
             continue;
         }
         let e = idx.seen.entry(d.clone()).or_insert_with(|| Seen {
@@ -196,7 +207,7 @@ fn record_seen(
         e.last = cx.now;
         seen_now.insert(d);
     }
-    if !partial && !seen_now.is_empty() {
+    if !partial && (!seen_now.is_empty() || empty_snapshot) {
         for (d, s) in &mut idx.seen {
             if !seen_now.contains(d) {
                 s.by.remove(client);
@@ -258,25 +269,18 @@ fn seal_domain(
     Ok(true)
 }
 
-/// A source's sync: records what it said about itself and its browser, takes what it
-/// pushed when the owner's role and its own consent both allow capture, and seals each
-/// domain that changed. Cookies the policy refuses (the hub's own host and session among
-/// them), expired ones and malformed ones are dropped without a word.
-pub(crate) fn push(
-    idx: &mut Index,
-    cx: &Ctx<'_>,
-    client: &str,
-    req: &mut SyncRequest,
-) -> Done<Pushed> {
+/// Updates a machine's reported consent, browsers, and sink/source readiness. Returns
+/// `(persist, capture)` where `capture` is true only when both keys allow source reading.
+fn update_machine(idx: &mut Index, client: &str, req: &SyncRequest) -> (bool, bool) {
     let browsers = req.browsers();
     let m = idx.machines.entry(client.to_owned()).or_default();
     let mut persist = m.consent != req.consent || m.browsers != browsers;
     m.consent = req.consent;
     m.browsers = browsers;
-    if !req.consent.sink && m.sink.is_some() {
+    if !m.role.sinks() && m.sink.is_some() {
         m.sink = None;
         persist = true;
-    } else if req.sink.is_some() && m.sink != req.sink {
+    } else if m.role.sinks() && req.sink.is_some() && m.sink != req.sink {
         m.sink = req.sink;
         persist = true;
     }
@@ -287,7 +291,22 @@ pub(crate) fn push(
         m.source = req.source;
         persist = true;
     }
-    let capture = m.role.sources() && req.consent.source;
+    (persist, m.role.sources() && req.consent.source)
+}
+
+/// A source's sync: records what it said about itself and its browser, takes what it
+/// pushed when the owner's role and its own consent both allow capture, and seals each
+/// domain that changed. Cookies the policy refuses (the hub's own host and session among
+/// them), expired ones and malformed ones are dropped without a word.
+pub(crate) fn push(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    client: &str,
+    req: &mut SyncRequest,
+) -> Done<Pushed> {
+    let mut persist = prune_seen_for_policy(idx, &cx.hard);
+    let (changed_machine, capture) = update_machine(idx, client, req);
+    persist |= changed_machine;
     let Some(cookies) = req.cookies.take() else {
         return Ok((Pushed::default(), persist));
     };
@@ -307,10 +326,21 @@ pub(crate) fn push(
             core::MAX_DOMAINS
         )));
     }
-    m.last_push = Some(cx.now);
+    if let Some(m) = idx.machines.get_mut(client) {
+        m.last_push = Some(cx.now);
+    }
     persist = true;
 
-    let seen_now = record_seen(idx, cx, client, &req.seen, req.partial);
+    let empty_allowlist_snapshot =
+        idx.policy.mode == Mode::Allowlist && cookies.is_empty() && req.seen.is_empty();
+    let seen_now = record_seen(
+        idx,
+        cx,
+        client,
+        &req.seen,
+        req.partial,
+        empty_allowlist_snapshot,
+    );
 
     // What it pushed, by domain, one per key (the last one sent wins).
     let mut out = Pushed::default();
@@ -351,7 +381,7 @@ pub(crate) fn push(
         idx.generation = generation;
     }
     // A domain this source sent before that its browser no longer has (full snapshots only).
-    if !req.partial && !seen_now.is_empty() {
+    if !req.partial && (!seen_now.is_empty() || empty_allowlist_snapshot) {
         let gone: Vec<String> = idx
             .domains
             .iter()
@@ -367,14 +397,14 @@ pub(crate) fn push(
             }
         }
     }
-    tidy_seen(idx);
+    tidy_seen(idx, &cx.hard);
     prune(idx, cx.now);
     Ok((out, persist))
 }
 
-/// Forgets seen domains no source has any more and Mixtape holds nothing of, and keeps
-/// the inventory bounded.
-fn tidy_seen(idx: &mut Index) {
+/// Forgets seen domains no source has any more and Mixtape holds nothing of (plus anything
+/// the current policy forbids observing), and keeps the inventory bounded.
+fn tidy_seen(idx: &mut Index, hard: &[&str]) {
     let Index {
         seen,
         domains,
@@ -382,7 +412,10 @@ fn tidy_seen(idx: &mut Index) {
         ..
     } = idx;
     seen.retain(|d, s| {
-        !s.by.is_empty() || domains.contains_key(d) || policy.rules.iter().any(|r| r.pattern == *d)
+        policy.may_observe(d, hard)
+            && (!s.by.is_empty()
+                || domains.contains_key(d)
+                || policy.rules.iter().any(|r| r.pattern == *d))
     });
     while seen.len() > SEEN_MAX {
         let oldest = seen
@@ -400,8 +433,9 @@ fn tidy_seen(idx: &mut Index) {
 }
 
 /// What a sink gets: everything (`full`) when it is new, behind the tombstones or ahead
-/// of this hub, else what changed since `since`. A machine the owner hasn't made a sink,
-/// or that hasn't consented, or a hub with cookie sync off, gets only "remove everything
+/// of this hub, else what changed since `since`. Receiving cookies is hub-controlled: any
+/// machine whose hub role is `Sink` or `Both` while cookie sync is enabled gets them; a
+/// machine that isn't a sink, or a hub with cookie sync off, gets only "remove everything
 /// you injected".
 pub(crate) fn answer(
     idx: &mut Index,
@@ -428,7 +462,7 @@ pub(crate) fn answer(
         cookies: Vec::new(),
         delete: Vec::new(),
     };
-    if !(a.enabled && m.role.sinks() && req.consent.sink) {
+    if !(a.enabled && m.role.sinks()) {
         a.delete.push(Tombstone::All);
         return a;
     }
@@ -568,6 +602,7 @@ pub(crate) fn revoke(
         purge_where(idx, cx, |d, _| core::rule_matches(&domain, d))?;
         reviewed(idx, &domain);
     }
+    prune_seen_for_policy(idx, &cx.hard);
     prune(idx, cx.now);
     Ok(((), true))
 }
@@ -592,6 +627,7 @@ pub(crate) fn remove(idx: &mut Index, cx: &Ctx<'_>, domain: &str) -> Done<()> {
     purge_where(idx, cx, |d, _| {
         core::rule_matches(&domain, d) && policy.domain_status(d, &hard) != Status::Kept
     })?;
+    prune_seen_for_policy(idx, &cx.hard);
     prune(idx, cx.now);
     Ok(((), true))
 }
@@ -609,9 +645,7 @@ pub(crate) fn revoke_all(idx: &mut Index, cx: &Ctx<'_>) -> Done<usize> {
     for r in &mut idx.policy.rules {
         r.verdict = Verdict::Revoke;
     }
-    for s in idx.seen.values_mut() {
-        s.reviewed = true;
-    }
+    prune_seen_for_policy(idx, &cx.hard);
     prune(idx, cx.now);
     Ok((n, true))
 }
@@ -628,6 +662,9 @@ pub(crate) fn set_role(
     let m = idx.machines.entry(client.to_owned()).or_default();
     m.role = role;
     m.browser = browser;
+    if !role.sinks() {
+        m.sink = None;
+    }
     bump(idx);
     bump_policy(idx);
     if !role.sources() {
@@ -637,7 +674,8 @@ pub(crate) fn set_role(
     Ok(((), true))
 }
 
-/// Allowlist or blocklist. Moving to an allowlist removes what it no longer keeps.
+/// Allowlist or blocklist. Moving to an allowlist removes what it no longer keeps and
+/// prunes any non-allowlisted `seen` history.
 pub(crate) fn set_mode(idx: &mut Index, cx: &Ctx<'_>, mode: Mode) -> Done<()> {
     idx.policy.mode = mode;
     bump(idx);
@@ -648,6 +686,7 @@ pub(crate) fn set_mode(idx: &mut Index, cx: &Ctx<'_>, mode: Mode) -> Done<()> {
         purge_where(idx, cx, |d, _| {
             policy.domain_status(d, &hard) != Status::Kept
         })?;
+        prune_seen_for_policy(idx, &cx.hard);
     }
     prune(idx, cx.now);
     Ok(((), true))
@@ -663,7 +702,9 @@ pub(crate) fn off(idx: &mut Index, cx: &Ctx<'_>) -> Done<()> {
     stone(idx, cx, Tombstone::All);
     for m in idx.machines.values_mut() {
         m.role = Role::Off;
+        m.sink = None;
     }
+    prune_seen_for_policy(idx, &cx.hard);
     prune(idx, cx.now);
     Ok(((), true))
 }
@@ -673,9 +714,10 @@ pub(crate) fn off(idx: &mut Index, cx: &Ctx<'_>) -> Done<()> {
     clippy::unnecessary_wraps,
     reason = "every operation has the shape `CookieHub::run` takes"
 )]
-pub(crate) fn on(idx: &mut Index, _cx: &Ctx<'_>) -> Done<()> {
+pub(crate) fn on(idx: &mut Index, cx: &Ctx<'_>) -> Done<()> {
     bump(idx);
     bump_policy(idx);
+    prune_seen_for_policy(idx, &cx.hard);
     Ok(((), true))
 }
 
@@ -803,17 +845,18 @@ mod tests {
             0,
         );
         assert_eq!(sync(&mut t, "src", &mut r).accepted, 0);
-        // Both keys, but an empty allowlist keeps nothing; the domain is seen.
+        // Both keys, but an empty allowlist keeps nothing and never records seen domains.
         let mut r = request(vec![cookie("github.com", "s", CANARY)], BOTH, 0);
         let a = sync(&mut t, "src", &mut r);
         assert_eq!((a.accepted, a.dropped), (0, 1));
-        assert!(t.idx.seen.contains_key("github.com"));
-        // Kept: sealed.
+        assert!(!t.idx.seen.contains_key("github.com"));
+        // Kept: sealed and recorded in seen.
         let c = cx(&t.vault);
         keep(&mut t.idx, &c, "github.com", None).unwrap();
         let mut r = request(vec![cookie("github.com", "s", CANARY)], BOTH, 0);
         assert_eq!(sync(&mut t, "src", &mut r).accepted, 1);
         assert!(t.idx.domains.contains_key("github.com"));
+        assert!(t.idx.seen.contains_key("github.com"));
         assert!(!serde_json::to_string(&t.idx).unwrap().contains(CANARY));
     }
 
@@ -957,8 +1000,18 @@ mod tests {
         let a = sync(&mut t, "src", &mut ask);
         assert!(a.cookies.is_empty());
         assert_eq!(a.delete, [Tombstone::All]);
-        // A sink without local consent is told to remove all too.
-        let mut ask = request(vec![], Consent::default(), g);
+        // A hub-assigned sink receives cookies without needing local sink consent.
+        let mut ask = request(vec![], Consent::default(), 0);
+        ask.cookies = None;
+        let a = sync(&mut t, "dst", &mut ask);
+        assert!(a.full);
+        assert_eq!(a.domains, ["gitlab.com"]);
+        assert_eq!(values(&a), ["v2"]);
+        assert_eq!(a.delete, Vec::<Tombstone>::new());
+        // Once its hub role is turned Off, it gets nothing and is told to remove all.
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "dst", Role::Off, None).unwrap();
+        let mut ask = request(vec![], BOTH, g);
         ask.cookies = None;
         let a = sync(&mut t, "dst", &mut ask);
         assert!(a.cookies.is_empty());
@@ -1166,5 +1219,126 @@ mod tests {
                 .iter()
                 .any(|r| r.pattern == "www.legacy.example")
         );
+    }
+
+    #[test]
+    fn allowlist_drops_and_prunes_non_allowlisted_seen_domains() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+
+        // Seed stale pre-existing non-allowlisted history in index.seen.
+        t.idx.seen.insert(
+            "private-bank.example".into(),
+            Seen {
+                by: BTreeMap::from([("src".into(), 4)]),
+                first: 100,
+                last: 200,
+                reviewed: false,
+            },
+        );
+
+        // Push contains both an allowlisted domain and an unkept domain in `seen`.
+        let mut r = request(
+            vec![
+                cookie("github.com", "sid", CANARY),
+                cookie("secret-site.example", "tok", "nope"),
+            ],
+            Consent {
+                source: true,
+                sink: false,
+            },
+            0,
+        );
+        let a = sync(&mut t, "src", &mut r);
+        assert_eq!((a.accepted, a.dropped), (1, 1));
+        assert!(t.idx.seen.contains_key("github.com"));
+        assert!(
+            !t.idx.seen.contains_key("secret-site.example"),
+            "non-allowlisted domain in request must never be stored"
+        );
+        assert!(
+            !t.idx.seen.contains_key("private-bank.example"),
+            "pre-existing non-allowlisted domain must be pruned"
+        );
+
+        // Removing github.com from the allowlist prunes it from seen as well.
+        let c = cx(&t.vault);
+        remove(&mut t.idx, &c, "github.com").unwrap();
+        assert!(!t.idx.seen.contains_key("github.com"));
+
+        // Blocklist mode still records non-hard-blocked domains, and returning to Allowlist
+        // immediately prunes every non-allowlisted seen entry.
+        set_mode(&mut t.idx, &c, Mode::Blocklist).unwrap();
+        let mut r = request(
+            vec![
+                cookie("github.com", "sid", CANARY),
+                cookie("gitlab.com", "tok", "v2"),
+            ],
+            Consent {
+                source: true,
+                sink: false,
+            },
+            0,
+        );
+        sync(&mut t, "src", &mut r);
+        assert!(t.idx.seen.contains_key("github.com"));
+        assert!(t.idx.seen.contains_key("gitlab.com"));
+
+        let c = cx(&t.vault);
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+        set_mode(&mut t.idx, &c, Mode::Allowlist).unwrap();
+        assert!(t.idx.seen.contains_key("github.com"));
+        assert!(
+            !t.idx.seen.contains_key("gitlab.com"),
+            "switching back to allowlist must prune non-allowlisted seen domains"
+        );
+    }
+
+    #[test]
+    fn hub_only_sink_tracks_status_without_local_sink_consent() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        set_role(&mut t.idx, &c, "dst", Role::Sink, None).unwrap();
+        keep(&mut t.idx, &c, "github.com", None).unwrap();
+
+        // Source still strictly requires local consent.source = true.
+        let mut unconsented_src = request(
+            vec![cookie("github.com", "sid", CANARY)],
+            Consent {
+                source: false,
+                sink: true,
+            },
+            0,
+        );
+        let a = sync(&mut t, "src", &mut unconsented_src);
+        assert_eq!((a.accepted, a.dropped), (0, 1));
+        assert!(t.idx.domains.is_empty());
+
+        // Consented source succeeds.
+        let mut consented_src = request(
+            vec![cookie("github.com", "sid", CANARY)],
+            Consent {
+                source: true,
+                sink: false,
+            },
+            0,
+        );
+        assert_eq!(sync(&mut t, "src", &mut consented_src).accepted, 1);
+
+        // Hub-assigned sink receives cookies and persists its SinkStatus with consent.sink = false.
+        let mut sink_req = request(vec![], Consent::default(), 0);
+        sink_req.cookies = None;
+        sink_req.sink = Some(core::SinkStatus {
+            browser: Browser::Chromium,
+            open: true,
+            injected_at: Some(1_000_000),
+            cdp_port: Some(9223),
+        });
+        let a = sync(&mut t, "dst", &mut sink_req);
+        assert_eq!(values(&a), [CANARY]);
+        assert_eq!(t.idx.machines["dst"].sink, sink_req.sink);
     }
 }

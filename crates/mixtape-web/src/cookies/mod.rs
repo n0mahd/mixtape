@@ -12,8 +12,10 @@
 //!
 //! Values are read only in `seal.rs` and `wire.rs` (`tests/expose_sites.rs` in
 //! `mixtape-gateway` counts them). Pages, the CLI's JSON, `index.json` and logs see
-//! metadata only. Two keys start capture on a machine: the owner's role for it here and
-//! its own local consent. The hub's own host and its session cookie (`auth::COOKIE`) are
+//! metadata only. Source capture requires two keys: the owner's role for the machine here
+//! and its own local consent (`[cookies] source = true`). Sinks are hub-controlled while
+//! Cookie Sync is enabled. In Allowlist mode, non-allowlisted domains are never recorded in
+//! `seen` or kept in state. The hub's own host and its session cookie (`auth::COOKIE`) are
 //! refused whatever the policy says.
 //!
 //! - `store`: the operations (push, answer, keep, revoke, …), with no axum types.
@@ -173,17 +175,24 @@ impl CookieHub {
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .map_err(|e| e.to_string())?;
         let path = dir.join("index.json");
-        let index = match std::fs::read(&path) {
+        let mut index = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|_| "the cookie index couldn't be read".to_owned())?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Index::default(),
             Err(e) => return Err(e.to_string()),
         };
+        let hard_block_hosts: Vec<String> = host_of(origin).into_iter().collect();
+        let hard_refs: Vec<&str> = hard_block_hosts.iter().map(String::as_str).collect();
+        if store::prune_seen_for_policy(&mut index, &hard_refs)
+            && let Ok(bytes) = serde_json::to_vec(&index)
+        {
+            let _ = mixtape_fs::atomic::write_private(&path, &bytes);
+        }
         Ok(Self {
             inner: tokio::sync::Mutex::new(index),
             vault,
             path,
-            hard_block_hosts: host_of(origin).into_iter().collect(),
+            hard_block_hosts,
         })
     }
 

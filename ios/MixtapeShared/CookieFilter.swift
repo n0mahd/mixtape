@@ -92,6 +92,28 @@ public struct CookiePolicy: Codable, Equatable, Sendable {
         return best.verdict
     }
 
+    /// Whether any domain can match this policy.
+    /// In `.allowlist` mode, returns `false` when there are no `.keep` rules.
+    public var mayKeepAny: Bool {
+        mode == .blocklist || rules.contains { $0.verdict == .keep }
+    }
+
+    /// Whether `domain` may be observed or reported in `seen` under this policy.
+    /// Hard-blocked hosts are never observed. In `.allowlist` mode, only `.kept` domains
+    /// may be observed so non-allowlisted sites and cookie counts never leave the device.
+    public func mayObserve(domain: String, hardBlockHosts: [String]) -> Bool {
+        let lower = domain.lowercased()
+        if hardBlockHosts.contains(where: { CookieFilter.within(domain: lower, parent: $0.lowercased()) }) {
+            return false
+        }
+        switch mode {
+        case .allowlist:
+            return domainStatus(domain: lower, hardBlockHosts: hardBlockHosts) == .kept
+        case .blocklist:
+            return true
+        }
+    }
+
     public func domainStatus(domain: String, hardBlockHosts: [String]) -> DomainStatus {
         let lower = domain.lowercased()
         if hardBlockHosts.contains(where: { CookieFilter.within(domain: lower, parent: $0.lowercased()) }) {
@@ -348,8 +370,21 @@ public enum CookieFilter {
         return Array(names)
     }
 
+    /// Whether a source may report `domain` in `seen` metadata under `policy`.
+    public static func shouldReportSeen(
+        domain: String,
+        pairedHubHost: String?,
+        policy: PolicyAnswer
+    ) -> Bool {
+        guard let normalized = normalizeDomain(domain) else { return false }
+        let hardHosts = effectiveHardBlockHosts(pairedHubHost: pairedHubHost, policy: policy)
+        return policy.policy.mayObserve(domain: normalized, hardBlockHosts: hardHosts)
+    }
+
     /// Filters a Safari tab's cookies against local safety rules and the hub's policy
     /// so no hard-blocked, invalid, expired, or unkept cookie ever leaves the device.
+    /// In Allowlist mode, non-allowlisted domains are never counted in `totalValidCookies`
+    /// or reported in `seen`.
     public static func prepareSiteSync(
         pageHost: String,
         cookies: [BrowserCookie],
@@ -365,10 +400,10 @@ public enum CookieFilter {
         let hardNames = effectiveHardBlockNames(policy: policy)
         let status = policy.policy.domainStatus(domain: siteDomain, hardBlockHosts: hardHosts)
 
-        if status == .hardBlocked {
+        if status == .hardBlocked || !policy.policy.mayKeepAny {
             return PreparedSiteSync(
                 siteDomain: siteDomain,
-                status: .hardBlocked,
+                status: status,
                 totalValidCookies: 0,
                 keptCookies: [],
                 skippedCount: cookies.count
@@ -420,8 +455,8 @@ public enum CookieFilter {
                 continue
             }
 
-            // Never count or keep hard-blocked cookies.
-            if hardHosts.contains(where: { within(domain: cookieDomain, parent: $0) })
+            // Never count or keep hard-blocked cookies, or non-allowlisted domains in Allowlist mode.
+            if !policy.policy.mayObserve(domain: cookieDomain, hardBlockHosts: hardHosts)
                 || hardNames.contains(where: { $0.caseInsensitiveCompare(raw.name) == .orderedSame })
             {
                 skipped += 1

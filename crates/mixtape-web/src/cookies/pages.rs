@@ -205,36 +205,18 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
 }
 
 /// Actionable readiness hint when a configured source or sink machine is blocked on local
-/// consent, keyring decryption, missing browsers, or an unreachable sink CDP port.
+/// source consent, keyring decryption, missing browsers, or an unreachable sink CDP port.
+/// Receiving cookies as a sink is hub-controlled and needs no local consent step.
 fn machine_hint(m: &super::MachineState) -> Option<MachineHint> {
     if m.role == Role::Off {
         return None;
     }
-    let need_source = m.role.sources() && !m.consent.source;
-    let need_sink = m.role.sinks() && !m.consent.sink;
-    if need_source && need_sink {
-        return Some(MachineHint {
-            text: "Waiting for local consent on this machine. Enable in This machine or run"
-                .to_owned(),
-            command: "mxtp cookies enable --source --sink".to_owned(),
-            warn: false,
-        });
-    }
-    if need_source {
+    if m.role.sources() && !m.consent.source {
         return Some(MachineHint {
             text:
                 "Waiting for this machine to agree to share. Enable Source in This machine or run"
                     .to_owned(),
             command: "mxtp cookies enable --source".to_owned(),
-            warn: false,
-        });
-    }
-    if need_sink {
-        return Some(MachineHint {
-            text:
-                "Waiting for this machine to agree to receive. Enable Sink in This machine or run"
-                    .to_owned(),
-            command: "mxtp cookies enable --sink".to_owned(),
             warn: false,
         });
     }
@@ -245,7 +227,7 @@ fn machine_hint(m: &super::MachineState) -> Option<MachineHint> {
     {
         return Some(hint);
     }
-    if m.role.sinks() && m.consent.sink {
+    if m.role.sinks() {
         match m.sink {
             Some(sink) if !sink.open => {
                 let port = sink.cdp_port.unwrap_or(9223);
@@ -1143,13 +1125,10 @@ mod tests {
         let h = machine_hint(&m).unwrap();
         assert!(h.warn && h.text.contains("Keychain"));
 
-        // Sink consented, browser not open.
+        // Sink needs no local consent: browser not open -> launch hint directly.
         let m = MachineState {
             role: Role::Sink,
-            consent: Consent {
-                source: false,
-                sink: true,
-            },
+            consent: Consent::default(),
             sink: Some(SinkStatus {
                 browser: Browser::Chromium,
                 open: false,
@@ -1162,7 +1141,7 @@ mod tests {
         assert_eq!(h.command, "mxtp cookies launch");
         assert!(h.text.contains("9223"));
 
-        // Sink consented and browser open -> quiet.
+        // Sink without local consent and browser open -> quiet.
         let m = MachineState {
             sink: Some(SinkStatus {
                 browser: Browser::Chromium,
@@ -1173,5 +1152,14 @@ mod tests {
             ..m
         };
         assert!(machine_hint(&m).is_none());
+
+        // Both without local consent only asks for Source consent.
+        let m = MachineState {
+            role: Role::Both,
+            consent: Consent::default(),
+            ..MachineState::default()
+        };
+        let h = machine_hint(&m).unwrap();
+        assert_eq!(h.command, "mxtp cookies enable --source");
     }
 }
