@@ -306,11 +306,20 @@ async fn values_reach_only_a_consenting_sink() {
     assert_eq!(mode(&vault[0].path()), 0o600);
 
     // Pages, the drawer, Home and the CLI's JSON show metadata, never a value.
+    // With a kept domain present, `/cookies` defaults to Kept; `?show=all` includes seen domains.
     let (status, list) = page(&hub, "/cookies").await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        list.contains("github.com") && list.contains("gitlab.com"),
+        list.contains("github.com") && !list.contains("gitlab.com"),
         "{list}"
+    );
+    let (status, all_list) = page(&hub, "/cookies?show=all").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        all_list.contains("github.com")
+            && all_list.contains("gitlab.com")
+            && all_list.contains("seen on laptop · stays on device"),
+        "{all_list}"
     );
     assert!(
         list.contains("Removes it from Mixtape and your agent machines&#39; browsers")

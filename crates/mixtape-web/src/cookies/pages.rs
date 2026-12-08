@@ -107,6 +107,8 @@ pub(crate) struct DomainRow {
     pub sinks: String,
     pub synced: String,
     pub status: Status,
+    /// True when the hub actually holds sealed cookies for this domain.
+    pub in_vault: bool,
     pub new: bool,
     pub has_rule: bool,
 }
@@ -316,24 +318,34 @@ fn machine_rows(idx: &Index, clients: &[crate::clients::Client]) -> Vec<MachineR
         .collect()
 }
 
-/// The All / Kept / Not synced / Revoked filter (and New, when Home's link asked for it).
-fn show_choices(show: &str) -> Vec<Choice> {
-    let shows = [
-        ("all", "All"),
-        ("kept", "Kept"),
-        ("not", "Not synced"),
-        ("revoked", "Revoked"),
+/// The Kept / Not synced / Revoked / All filter (and New, when Home's link asked for it).
+fn show_choices(
+    show: &str,
+    kept: usize,
+    not_synced: usize,
+    revoked: usize,
+    all: usize,
+) -> Vec<Choice> {
+    let counts = [
+        ("kept", "Kept", kept),
+        ("not", "Not synced", not_synced),
+        ("revoked", "Revoked", revoked),
+        ("all", "All", all),
     ];
-    let show = if show == "new" || shows.iter().any(|(v, _)| *v == show) {
+    let show = if show == "new" || counts.iter().any(|(v, _, _)| *v == show) {
         show
     } else {
         "all"
     };
-    let mut shows: Vec<Choice> = shows
+    let mut shows: Vec<Choice> = counts
         .into_iter()
-        .map(|(v, l)| Choice {
+        .map(|(v, l, n)| Choice {
             value: v.to_owned(),
-            label: l.to_owned(),
+            label: if all > 0 {
+                format!("{l} ({n})")
+            } else {
+                l.to_owned()
+            },
             checked: v == show,
             disabled: false,
         })
@@ -347,6 +359,57 @@ fn show_choices(show: &str) -> Vec<Choice> {
         });
     }
     shows
+}
+
+fn status_rank(s: Status) -> u8 {
+    match s {
+        Status::Kept => 0,
+        Status::NotSynced => 1,
+        Status::Revoked => 2,
+    }
+}
+
+fn domain_row(
+    idx: &Index,
+    clients: &[crate::clients::Client],
+    sinks: &[String],
+    d: &str,
+    status: Status,
+    new: bool,
+) -> DomainRow {
+    let entry = idx.domains.get(d);
+    let seen = idx.seen.get(d);
+    let seen_count = seen.map_or(0, |s| s.by.values().copied().max().unwrap_or(0));
+    let source = match (entry, seen) {
+        (Some(e), _) => machine_name(clients, &e.source),
+        (None, Some(s)) => {
+            s.by.keys()
+                .map(|id| machine_name(clients, id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+        _ => String::new(),
+    };
+    let has_rule = idx.policy.rules.iter().any(|r| r.pattern == d)
+        || idx.policy.revoked.iter().any(|k| k.domain == d);
+    DomainRow {
+        domain: d.to_owned(),
+        id: format!("cd-{}", entry_name(d)),
+        count: entry.map_or(usize::try_from(seen_count).unwrap_or(0), |e| {
+            e.cookies.len()
+        }),
+        source,
+        sinks: if status == Status::Kept {
+            sinks.join(", ")
+        } else {
+            String::new()
+        },
+        synced: ago(entry.map(|e| e.updated)),
+        status,
+        in_vault: entry.is_some(),
+        new,
+        has_rule,
+    }
 }
 
 /// Builds the page's view from the index and the paired clients.
@@ -374,8 +437,8 @@ pub(crate) fn view(
         .map(|(id, _)| machine_name(clients, id))
         .collect();
     let q = q.trim().to_ascii_lowercase();
-    let mut rows = Vec::new();
-    let (mut domains_kept, mut cookies_kept, mut revoked) = (0, 0, 0);
+    let (mut domains_kept, mut cookies_kept, mut not_synced, mut revoked) = (0, 0, 0, 0);
+    let mut classified = Vec::with_capacity(names.len());
     for d in names {
         let status = idx.policy.domain_status(d, &hard);
         let entry = idx.domains.get(d);
@@ -386,11 +449,23 @@ pub(crate) fn view(
                 cookies_kept += entry.map_or(0, |e| e.cookies.len());
             }
             Status::Revoked => revoked += 1,
-            Status::NotSynced => {}
+            Status::NotSynced => not_synced += 1,
         }
+        classified.push((d, status, entry, seen));
+    }
+    let total = classified.len();
+    let effective_show = if matches!(show, "all" | "kept" | "not" | "revoked" | "new") {
+        show
+    } else if q.is_empty() && domains_kept > 0 {
+        "kept"
+    } else {
+        "all"
+    };
+    let mut rows = Vec::new();
+    for (d, status, entry, seen) in classified {
         let new =
             status == Status::NotSynced && seen.is_some_and(|s| !s.reviewed && !s.by.is_empty());
-        let shown = match show {
+        let shown = match effective_show {
             "kept" => status == Status::Kept,
             "not" => status == Status::NotSynced,
             "revoked" => status == Status::Revoked,
@@ -404,45 +479,20 @@ pub(crate) fn view(
                     .iter()
                     .any(|c| c.key.name.to_ascii_lowercase().contains(&q))
             });
-        if !shown || !matches {
-            continue;
+        if shown && matches {
+            rows.push(domain_row(idx, clients, &sinks, d, status, new));
         }
-        let seen_count = seen.map_or(0, |s| s.by.values().copied().max().unwrap_or(0));
-        let source = match (entry, seen) {
-            (Some(e), _) => machine_name(clients, &e.source),
-            (None, Some(s)) => {
-                s.by.keys()
-                    .map(|id| machine_name(clients, id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-            _ => String::new(),
-        };
-        let has_rule = idx.policy.rules.iter().any(|r| r.pattern == d)
-            || idx.policy.revoked.iter().any(|k| k.domain == d);
-        rows.push(DomainRow {
-            domain: d.to_owned(),
-            id: format!("cd-{}", entry_name(d)),
-            count: entry.map_or(usize::try_from(seen_count).unwrap_or(0), |e| {
-                e.cookies.len()
-            }),
-            source,
-            sinks: if status == Status::Kept {
-                sinks.join(", ")
-            } else {
-                String::new()
-            },
-            synced: ago(entry.map(|e| e.updated)),
-            status,
-            new,
-            has_rule,
-        });
     }
+    rows.sort_by(|a, b| {
+        status_rank(a.status)
+            .cmp(&status_rank(b.status))
+            .then_with(|| a.domain.cmp(&b.domain))
+    });
     let machines = machine_rows(idx, clients);
     let sources_waiting = machines
         .iter()
         .any(|m| (m.role == "source" || m.role == "both") && m.hint.is_some());
-    let shows = show_choices(show);
+    let shows = show_choices(effective_show, domains_kept, not_synced, revoked, total);
     CookiesView {
         domains_kept,
         cookies_kept,

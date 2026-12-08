@@ -142,6 +142,8 @@ pub struct Auth {
     grants: Mutex<HashMap<String, Grant>>,
     /// Desktop app sign-ins waiting for the owner's browser (decision "The desktop app shows the hub itself and signs in through the browser").
     pub handoffs: crate::app_signin::Handoffs,
+    /// Desktop app sensitive-action confirmations waiting for a browser passkey tap.
+    pub confirm_handoffs: crate::app_signin::ConfirmHandoffs,
     path: Option<PathBuf>,
 }
 
@@ -166,6 +168,7 @@ impl Auth {
             flows: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
             handoffs: crate::app_signin::Handoffs::default(),
+            confirm_handoffs: crate::app_signin::ConfirmHandoffs::default(),
             path: None,
         }
     }
@@ -186,6 +189,7 @@ impl Auth {
             flows: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
             handoffs: crate::app_signin::Handoffs::default(),
+            confirm_handoffs: crate::app_signin::ConfirmHandoffs::default(),
             path: Some(path),
         }
     }

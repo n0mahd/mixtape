@@ -1,7 +1,7 @@
 <section class="section" id="signin-domains" aria-labelledby="signin-domains-head">
   <div class="section-head"><h2 id="signin-domains-head">Domains</h2><span class="count">{{ v.rows.len() }}</span></div>
   {% if page.signed_in %}
-  <form class="setting-row signin-add" method="post" action="/browser-signins/keep" data-optimistic data-refresh="signin-domains">
+  <form class="setting-row signin-add" method="post" action="/browser-signins/keep" data-optimistic data-refresh="signin-tabs signin-domains">
     <input type="hidden" name="csrf" value="{{ page.csrf }}">
     <label class="field grow"><span class="sr">Add a website</span><input class="search" name="domain" placeholder="Add a website (e.g. github.com or https://linear.app)" autocomplete="off" spellcheck="false" required></label>
     <button class="button-ink" type="submit">Add website</button>
@@ -15,7 +15,7 @@
     {% for r in v.rows %}
     <li data-row="{{ r.id }}"><details class="row" data-key="{{ r.id }}">
       <summary>
-        <span class="row-main"><span class="row-name mono">{{ r.domain }}</span><span class="row-desc">{% if !r.source.is_empty() %}from {{ r.source }}{% if !r.sinks.is_empty() %} → {{ r.sinks }}{% endif %}{% if !r.synced.is_empty() %} · synced {{ r.synced }}{% endif %}{% else if r.status == mixtape_core::cookies::Status::Kept %}Waiting for source browser to sync{% if !r.sinks.is_empty() %} → {{ r.sinks }}{% endif %}{% endif %}</span></span>
+        <span class="row-main"><span class="row-name mono">{{ r.domain }}</span><span class="row-desc">{% if r.in_vault %}from {{ r.source }}{% if !r.sinks.is_empty() %} → {{ r.sinks }}{% endif %}{% if !r.synced.is_empty() %} · synced {{ r.synced }}{% endif %}{% else if r.status == mixtape_core::cookies::Status::Kept %}Waiting for source browser to sync{% if !r.sinks.is_empty() %} → {{ r.sinks }}{% endif %}{% else if !r.source.is_empty() %}seen on {{ r.source }} · stays on device{% endif %}</span></span>
         {% if r.new %}<span class="badge">New</span>{% endif %}
         <span class="count" title="Cookies">{{ r.count }}</span>
         <span class="chip status status-{{ r.status.slug() }}"><span class="chip-name">{{ r.status.label() }}</span></span>
@@ -26,7 +26,7 @@
       <div class="drawer signin-actions">
         <div class="drawer-foot">
           {% if r.status != mixtape_core::cookies::Status::Kept %}
-          <form method="post" action="/browser-signins/keep" data-optimistic data-refresh="signin-domains">
+          <form method="post" action="/browser-signins/keep" data-optimistic data-refresh="signin-tabs signin-domains">
             <input type="hidden" name="csrf" value="{{ page.csrf }}">
             <input type="hidden" name="domain" value="{{ r.domain }}">
             <button class="button-ink button-small" type="submit" aria-label="Keep {{ r.domain }}">Keep</button>
@@ -36,7 +36,7 @@
           {% if r.status != mixtape_core::cookies::Status::Revoked %}
           <details class="confirm-remove">
             <summary class="button-plain button-small warn-btn" aria-label="Revoke {{ r.domain }}">Revoke</summary>
-            <form method="post" action="/browser-signins/revoke" class="confirm-box" data-optimistic data-refresh="signin-domains">
+            <form method="post" action="/browser-signins/revoke" class="confirm-box" data-optimistic data-refresh="signin-tabs signin-domains">
               <input type="hidden" name="csrf" value="{{ page.csrf }}">
               <input type="hidden" name="domain" value="{{ r.domain }}">
               <span class="confirm-text">Removes it from Mixtape and your agent machines' browsers. The session stays valid at <strong class="mono">{{ r.domain }}</strong> until you sign out there.</span>
@@ -46,7 +46,7 @@
           </details>
           {% endif %}
           {% if r.has_rule %}
-          <form method="post" action="/browser-signins/remove" data-optimistic data-refresh="signin-domains">
+          <form method="post" action="/browser-signins/remove" data-optimistic data-refresh="signin-tabs signin-domains">
             <input type="hidden" name="csrf" value="{{ page.csrf }}">
             <input type="hidden" name="domain" value="{{ r.domain }}">
             <button class="button-plain button-small" type="submit" aria-label="Remove {{ r.domain }}">Remove</button>

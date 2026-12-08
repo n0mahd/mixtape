@@ -16,15 +16,27 @@
     for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
     return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
-  // The desktop app's webview can't use passkeys (decision "The desktop app shows the hub itself and signs in through the browser"): it signs in through the
-  // owner's browser, and opens there any page that needs a tap. Its links that open a new
-  // window go to the system browser.
+  // The desktop app's webview can't use passkeys (decision "The desktop app shows the hub itself and signs in through the browser"):
+  // sign-in and form[data-confirm] actions hand off with a code to a dedicated approval page
+  // in the browser, and any other passkey action explains why and offers an explicit link
+  // rather than jumping out of the app unannounced.
   var inApp = /\bMixtapeDesktop\//.test(navigator.userAgent);
   function canTap() { return !!window.PublicKeyCredential && !inApp; }
-  function noTap() {
-    if (!inApp) return "This browser can't use passkeys.";
-    window.open(location.href, "_blank");
-    return "Passkeys work in your browser, so this page just opened there. Finish it there.";
+  function showNoTap(el) {
+    if (!el) return;
+    el.hidden = false;
+    if (!inApp) {
+      el.textContent = "This browser can't use passkeys.";
+      return;
+    }
+    el.textContent = "Passkeys only work in your browser. ";
+    var link = document.createElement("a");
+    link.href = location.href;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.className = "link-cap";
+    link.textContent = "Open this page in your browser";
+    el.append(link, " to finish.");
   }
   function csrf() {
     var m = document.querySelector('meta[name="mixtape-csrf"]');
@@ -145,6 +157,59 @@
     throw new Error("That sign-in expired. Try again.");
   }
 
+  // Desktop app hand-off for any form[data-confirm]: explains inline why a browser tap is
+  // needed, lets the owner open the dedicated confirmation page (or cancel), and resolves
+  // with the single-use grant once approved there.
+  async function confirmHandOff(form, button, action) {
+    var start = await post("/auth/app/confirm/start", { action: action });
+    var old = form.querySelector("[data-handoff]");
+    if (old) old.remove();
+    var err = form.querySelector("[data-error]");
+    if (err) err.hidden = true;
+    var line = document.createElement("p");
+    line.className = "signin-hint";
+    line.setAttribute("role", "status");
+    line.setAttribute("data-handoff", "");
+    var cancelled = false;
+    var code = document.createElement("code");
+    code.className = "mono";
+    code.textContent = start.code;
+    var open = document.createElement("a");
+    open.href = start.approve;
+    open.target = "_blank";
+    open.rel = "noopener";
+    open.className = "button-plain button-sm";
+    open.textContent = "Confirm in browser";
+    var cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "button-plain button-sm";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", function () {
+      cancelled = true;
+      line.remove();
+      if (button) button.disabled = false;
+    });
+    var note = document.createElement("span");
+    note.textContent = "Needs a passkey tap in your browser (code ";
+    note.append(code, "): ");
+    line.append(note, open, " ", cancel);
+    if (err && err.parentNode === form) form.insertBefore(line, err);
+    else form.appendChild(line);
+    var until = Date.now() + 5 * 60 * 1000;
+    while (!cancelled && Date.now() < until) {
+      await new Promise(function (r) { setTimeout(r, 1500); });
+      if (cancelled) return null;
+      var polled = await post("/auth/app/confirm/poll", { poll: start.poll });
+      if (polled.grant) {
+        line.remove();
+        return polled.grant;
+      }
+    }
+    if (cancelled) return null;
+    line.remove();
+    throw new Error("That confirmation expired. Try again.");
+  }
+
   async function signIn(box) {
     if (inApp) return handOff(box);
     var done = await signInTo(box.dataset.next || "/");
@@ -233,7 +298,10 @@
       error.textContent = message;
       error.hidden = false;
     };
-    if (!canTap() || !window.fetch) return fail(noTap());
+    if (!canTap() || !window.fetch) {
+      showNoTap(error);
+      return;
+    }
     if (error) error.hidden = true;
     button.disabled = true;
     // The page then shows sync on, and anything waiting already on its way.
@@ -325,14 +393,31 @@
   });
 
   // A form that changes who can act (remove a passkey, create a CLI token) first asks for
-  // a fresh tap, then submits with the grant.
+  // a fresh tap, then submits with the grant. In the desktop app, hands off to a dedicated
+  // confirmation page in the browser and completes right here once approved.
   document.addEventListener("submit", function (event) {
     var form = event.target;
     if (!form.matches("form[data-confirm]") || form.dataset.confirmed) return;
     event.preventDefault();
-    var button = form.querySelector('[type="submit"]');
-    if (!canTap() || !window.fetch) {
-      refused(form, button, noTap());
+    var button = event.submitter || form.querySelector('[type="submit"]');
+    if (!window.fetch) {
+      refused(form, button, "This browser can't confirm with a passkey.");
+      return;
+    }
+    if (!canTap()) {
+      if (!inApp) {
+        refused(form, button, "This browser can't use passkeys.");
+        return;
+      }
+      if (button) button.disabled = true;
+      confirmHandOff(form, button, form.dataset.confirm).then(function (grant) {
+        if (!grant) return;
+        form.querySelector('[name="grant"]').value = grant;
+        form.dataset.confirmed = "1";
+        form.submit();
+      }).catch(function (e) {
+        refused(form, button, e && e.message ? e.message : String(e));
+      });
       return;
     }
     if (button) button.disabled = true;
@@ -366,8 +451,7 @@
     var error = box.querySelector("[data-error]");
     var action = button.dataset.action;
     if (!(action === "signin" && inApp) && !canTap()) {
-      error.textContent = noTap();
-      error.hidden = false;
+      showNoTap(error);
       return;
     }
     error.hidden = true;

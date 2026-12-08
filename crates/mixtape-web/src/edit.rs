@@ -474,6 +474,27 @@ pub struct ConfirmStart {
     action: String,
 }
 
+/// Whether `action` is a known sensitive owner action that can be confirmed with a fresh tap.
+pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bool {
+    action == CONFIRM_ENROL
+        || action == CONFIRM_CREATE_TOKEN
+        || (s.cookies.is_some()
+            && (action == crate::cookies::pages::CONFIRM_COOKIES_ON
+                || action == crate::cookies::pages::CONFIRM_COOKIES_BLOCKLIST
+                || action == crate::cookies::pages::CONFIRM_COOKIES_REVOKE_ALL))
+        || w.signer
+            .keys()
+            .iter()
+            .any(|k| action == confirm_remove_key(&k.id))
+        || crate::mcp_keys::known_action(s, action)
+        || s.gateway.as_ref().is_some_and(|gw| {
+            gw.tokens
+                .list()
+                .iter()
+                .any(|r| r.active() && action == crate::gateway::confirm_revoke(&r.client))
+        })
+}
+
 /// Starts a fresh passkey tap for one sensitive action, by the signed-in owner.
 pub(crate) async fn confirm_start(
     State(s): State<AppState>,
@@ -488,27 +509,15 @@ pub(crate) async fn confirm_start(
     else {
         return Ok(forbidden("Sign in again first.\n"));
     };
-    let known = req.action == CONFIRM_ENROL
-        || req.action == CONFIRM_CREATE_TOKEN
-        || (s.cookies.is_some()
-            && (req.action == crate::cookies::pages::CONFIRM_COOKIES_ON
-                || req.action == crate::cookies::pages::CONFIRM_COOKIES_BLOCKLIST
-                || req.action == crate::cookies::pages::CONFIRM_COOKIES_REVOKE_ALL))
-        || w.signer
-            .keys()
-            .iter()
-            .any(|k| req.action == confirm_remove_key(&k.id))
-        || crate::mcp_keys::known_action(&s, &req.action)
+    let known = known_confirm_action(&s, w, &req.action)
         || req
             .action
             .strip_prefix("app_signin:")
             .is_some_and(|id| w.auth.handoffs.waiting(id))
-        || s.gateway.as_ref().is_some_and(|gw| {
-            gw.tokens
-                .list()
-                .iter()
-                .any(|r| r.active() && req.action == crate::gateway::confirm_revoke(&r.client))
-        });
+        || req
+            .action
+            .strip_prefix("app_confirm:")
+            .is_some_and(|id| w.auth.confirm_handoffs.waiting(id));
     if !known {
         return Err(AppError::Bad("Nothing to confirm.".into()));
     }
@@ -2753,6 +2762,112 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A signed-in desktop app confirms a sensitive action through a dedicated browser
+    /// confirmation page: only the desktop session that started it gets the single-use grant.
+    #[tokio::test]
+    async fn the_desktop_app_confirms_sensitive_actions_through_an_approving_browser() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(44, Kind::Es256, ORIGIN);
+        let owner = first_passkey(&hub, &mut laptop).await;
+        let desktop = with_csrf(&hub, sign_in_with(&hub, &mut laptop).await.cookie).await;
+
+        // Signed-out callers or unknown actions are refused.
+        let (status, ..) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &Browser::default(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, ..) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "nope" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Start a hand-off for a valid action.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let (poll, code) = (v["poll"].as_str().unwrap(), v["code"].as_str().unwrap());
+        let approve = v["approve"].as_str().unwrap().strip_prefix(ORIGIN).unwrap();
+        let id = approve.rsplit('/').next().unwrap();
+        let poll_body = serde_json::json!({ "poll": poll });
+
+        // Waiting until approved; a different session can never claim it.
+        let (status, _, body) =
+            call_json(&hub, "/auth/app/confirm/poll", &poll_body, &desktop).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("waiting"));
+        let (status, ..) = call_json(&hub, "/auth/app/confirm/poll", &poll_body, &owner).await;
+        assert_eq!(status, StatusCode::GONE, "bound to desktop session");
+
+        // The browser approval page shows the human summary, matching code, and passkey form.
+        let (status, _, page) = page_as(&hub, approve, &owner).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains(code)
+                && page.contains("Create a new CLI token.")
+                && page.contains(&format!("data-confirm=\"app_confirm:{id}\"")),
+            "{page}"
+        );
+
+        // Approving requires a fresh passkey tap for app_confirm:{id}.
+        let (status, ..) = form_as(&hub, approve, &[("csrf", &owner.csrf)], &owner).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let tap_grant = confirm(&hub, &owner, &mut laptop, &format!("app_confirm:{id}"))
+            .await
+            .unwrap();
+        let (status, _, page) = form_as(
+            &hub,
+            approve,
+            &[("csrf", &owner.csrf), ("grant", &tap_grant)],
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Approved"), "{page}");
+
+        // Desktop poll receives a single-use grant valid for `create_token` in its own session.
+        let (status, _, body) =
+            call_json(&hub, "/auth/app/confirm/poll", &poll_body, &desktop).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let grant = serde_json::from_str::<serde_json::Value>(&body).unwrap()["grant"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(grant, "");
+        let (status, ..) = call_json(&hub, "/auth/app/confirm/poll", &poll_body, &desktop).await;
+        assert_eq!(status, StatusCode::GONE, "used up");
+
+        // Using that grant from the desktop session succeeds.
+        let (status, location, created) = form_as(
+            &hub,
+            "/settings/tokens",
+            &[
+                ("csrf", &desktop.csrf),
+                ("name", "via-handoff"),
+                ("grant", &grant),
+            ],
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{created}");
+        let (status, _, settings) = page_as(&hub, &location, &desktop).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(settings.contains("via-handoff"), "{settings}");
     }
 
     #[tokio::test]

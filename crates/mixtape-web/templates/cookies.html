@@ -9,7 +9,7 @@
     <ul class="rows">
       {% for m in v.machines %}
       <li id="signin-machine-{{ m.id }}">
-        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="signin-machine-{{ m.id }} signin-domains">
+        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="signin-machine-{{ m.id }} signin-tabs signin-domains">
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
         <input type="hidden" name="current" value="{{ m.role }}">{% else %}<div class="row static signin-machine">{% endif %}
         <span class="row-main"><span class="row-name plain">{{ m.name }}</span><span class="row-desc consent"><span class="consent-mark" title="{% if m.consent_source %}Agreed on this machine to be read{% else %}Hasn't agreed on this machine to be read{% endif %}">Source {% if m.consent_source %}✓{% else %}—{% endif %}</span> <span class="consent-mark" title="{% if m.consent_sink %}Agreed on this machine to receive cookies{% else %}Hasn't agreed on this machine to receive cookies{% endif %}">Sink {% if m.consent_sink %}✓{% else %}—{% endif %}</span>{% if !m.sink_line.is_empty() %} · <span data-sink-status>{{ m.sink_line }}</span>{% endif %}</span></span>
@@ -28,7 +28,7 @@
 
   <section class="section" id="policy" aria-labelledby="signin-policy">
     <div class="section-head"><h2 id="signin-policy">Policy</h2></div>
-    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/browser-signins/policy" data-optimistic data-refresh="policy signin-domains">
+    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/browser-signins/policy" data-optimistic data-refresh="policy signin-tabs signin-domains">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">{% else %}<form class="setting-row" method="post" action="/browser-signins/policy" data-confirm="cookies_blocklist">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="mode" value="blocklist">
@@ -57,7 +57,7 @@
   <form class="toolbar" method="get" action="/cookies" role="search" data-live="#signin-domains">
     <label class="sr" for="signin-search">Filter domains and cookie names</label>
     <input id="signin-search" class="search" type="search" name="q" value="{{ v.q }}" placeholder="Filter domains or cookie names…" autocomplete="off" spellcheck="false">
-    <fieldset class="tabs">
+    <fieldset class="tabs" id="signin-tabs">
       <legend class="sr">Show</legend>
       {% for c in v.shows %}<label class="tab"><input type="radio" name="show" value="{{ c.value }}"{% if c.checked %} checked{% endif %}><span>{{ c.label }}</span></label>{% endfor %}
     </fieldset>

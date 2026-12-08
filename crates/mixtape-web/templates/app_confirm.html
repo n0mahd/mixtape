@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="confirm">
+  {% if done %}
+  <p class="signin-lede">Approved. The Mixtape desktop app is completing your action; you can close this tab.</p>
+  {% else %}{% match pending %}{% when Some with (p) %}
+  <p class="signin-lede">The Mixtape desktop app asks to confirm this action:</p>
+  <p class="confirm-summary"><strong>{{ p.summary }}</strong></p>
+  <p>Approve only if the app on your computer shows this code and you just asked for this:</p>
+  <p class="app-code mono" aria-label="Code {{ p.code }}">{{ p.code }}</p>
+  <form class="confirm-actions" method="post" action="/auth/app/confirm/{{ id }}" data-confirm="app_confirm:{{ id }}">
+    <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value="">
+    <button class="button-ink" type="submit">Approve with a passkey</button>
+    <a class="link-cap" href="/">Cancel</a>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  {% when None %}
+  <p class="signin-lede">This confirmation request expired or was already used.</p>
+  <p>Click the action in the Mixtape desktop app again for a new one.</p>
+  {% endmatch %}{% endif %}
+</div>
+<script src="{{ crate::assets::url("passkey.js")|safe }}" defer></script>
+{% endblock %}

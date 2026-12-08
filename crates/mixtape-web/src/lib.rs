@@ -803,6 +803,12 @@ pub fn router(state: AppState, access: Access) -> Router {
             "/auth/app/approve/{id}",
             get(app_signin::approve_page).post(app_signin::approve),
         )
+        .route("/auth/app/confirm/start", post(app_signin::confirm_start))
+        .route("/auth/app/confirm/poll", post(app_signin::confirm_poll))
+        .route(
+            "/auth/app/confirm/{id}",
+            get(app_signin::confirm_page).post(app_signin::confirm_approve),
+        )
         .route(
             "/settings/signout-everywhere",
             post(edit::signout_everywhere),

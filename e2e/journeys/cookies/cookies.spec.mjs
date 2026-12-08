@@ -406,7 +406,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         const row = domainRow(owner, d);
         await expect(row.locator(".chip.status")).toHaveText("Not synced");
         await expect(row.locator(".badge")).toHaveText("New");
-        await expect(row.locator(".row-desc")).toContainText("from cookie-source");
+        await expect(row.locator(".row-desc")).toContainText("seen on cookie-source · stays on device");
       }
       await expect(domainRow(owner, HUB_HOST), "the hub's own host is never even listed as seen").toHaveCount(0);
       // The hub's host is shown locked in Policy.
@@ -440,11 +440,13 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
     });
 
     await test.step("Keep the site; the source sends it, the sink injects it into real Chromium", async () => {
-      await owner.goto("/cookies");
+      await owner.goto("/cookies?show=all");
       const row = await openDomain(owner, SITE);
       await row.getByRole("button", { name: `Keep ${SITE}` }).click();
       await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Kept");
       await expect(domainRow(owner, UNKEPT).locator(".chip.status")).toHaveText("Not synced");
+      await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Kept (1)" })).toBeVisible();
+      await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Not synced (1)" })).toBeVisible();
 
       const sent = await run(source, ["cookies", "sync"]);
       expect(sent).toMatch(/Cookies: sent 1 for 1 site \(the hub kept 1, dropped 0\)\./);
@@ -493,9 +495,12 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await shot(owner, "drawer: metadata only");
     });
 
-    await test.step("the live filter: q and show", async () => {
+    await test.step("the live filter: defaults to Kept when kept sites exist, and q/show work", async () => {
       await owner.goto("/cookies");
       const rows = owner.locator("#signin-domains li[data-row]");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first().locator(".row-name")).toHaveText(SITE);
+      await owner.locator("fieldset.tabs label.tab", { hasText: "All" }).click();
       await expect(rows).toHaveCount(2);
       await owner.locator("#signin-search").fill("example-canary");
       await expect(rows).toHaveCount(1);
@@ -518,6 +523,67 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await owner.goto("/cookies?q=session_canary&show=all");
       await expect(rows).toHaveCount(1);
       await expect(rows.first().locator(".row-name")).toHaveText(SITE);
+    });
+
+    await test.step("desktop app Blocklist confirmation hands off cleanly with context instead of hijacking", async () => {
+      const desktopCtx = await browser.newContext({
+        baseURL: world.url,
+        viewport: { width: 1366, height: 900 },
+        userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
+      });
+      try {
+        await desktopCtx.addCookies(await owner.context().cookies());
+        const dpage = await desktopCtx.newPage();
+        let unexpectedPopup = false;
+        dpage.on("popup", () => { unexpectedPopup = true; });
+        await dpage.goto("/cookies");
+        await dpage.locator("#policy").getByRole("button", { name: "Blocklist", exact: true }).click();
+        const handoff = dpage.locator("#policy [data-handoff]");
+        await expect(handoff).toBeVisible();
+        await expect(handoff).toContainText("Needs a passkey tap in your browser");
+        expect(unexpectedPopup, "clicking Blocklist does not steal focus to the browser unannounced").toBe(false);
+        const code = (await handoff.locator("code").textContent()).trim();
+        expect(code).toMatch(/^\d{3} \d{3}$/);
+        const approveHref = await handoff.getByRole("link", { name: "Confirm in browser" }).getAttribute("href");
+        expect(approveHref).toMatch(/\/auth\/app\/confirm\//);
+
+        // Capture desktop inline handoff screenshot (light and dark).
+        const desktopShotLight = path.join(SHOTS, "cookies-desktop-confirm-handoff-light.png");
+        await dpage.screenshot({ path: desktopShotLight, fullPage: true });
+        await info.attach("cookies desktop confirm handoff light", { path: desktopShotLight, contentType: "image/png" });
+        await dpage.emulateMedia({ colorScheme: "dark" });
+        await dpage.waitForTimeout(150);
+        const desktopShotDark = path.join(SHOTS, "cookies-desktop-confirm-handoff-dark.png");
+        await dpage.screenshot({ path: desktopShotDark, fullPage: true });
+        await info.attach("cookies desktop confirm handoff dark", { path: desktopShotDark, contentType: "image/png" });
+        await dpage.emulateMedia({ colorScheme: null });
+
+        // Open the dedicated confirmation page in the owner's passkey-capable browser.
+        await owner.goto(approveHref);
+        await expect(owner.locator(".confirm-summary")).toContainText("Blocklist mode");
+        await expect(owner.locator(".app-code")).toHaveText(code);
+        const browserShotLight = path.join(SHOTS, "cookies-browser-confirm-action-light.png");
+        await owner.screenshot({ path: browserShotLight, fullPage: true });
+        await info.attach("cookies browser confirm action light", { path: browserShotLight, contentType: "image/png" });
+        await owner.emulateMedia({ colorScheme: "dark" });
+        await owner.waitForTimeout(150);
+        const browserShotDark = path.join(SHOTS, "cookies-browser-confirm-action-dark.png");
+        await owner.screenshot({ path: browserShotDark, fullPage: true });
+        await info.attach("cookies browser confirm action dark", { path: browserShotDark, contentType: "image/png" });
+        await owner.emulateMedia({ colorScheme: null });
+
+        await owner.getByRole("button", { name: "Approve with a passkey" }).click();
+        await expect(owner.locator(".signin-lede")).toContainText("Approved");
+
+        // The desktop app receives the grant and finishes switching to Blocklist automatically.
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Blocklist", { timeout: 10_000 });
+
+        // Switch back to Allowlist directly inside the desktop app (no passkey needed).
+        await dpage.locator("#policy").getByRole("button", { name: "Allowlist", exact: true }).click();
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Allowlist");
+      } finally {
+        await desktopCtx.close();
+      }
     });
 
     await test.step("screenshots: desktop and phone, light and dark", async () => {

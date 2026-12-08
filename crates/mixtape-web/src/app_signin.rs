@@ -333,6 +333,314 @@ pub(crate) async fn approve(
     render(&s, &headers, id, None, done).await
 }
 
+/// The confirmation action for approving a desktop action hand-off `id`.
+pub(crate) fn confirm_handoff_action(id: &str) -> String {
+    format!("app_confirm:{id}")
+}
+
+struct ConfirmHandoff {
+    id: String,
+    code: String,
+    action: String,
+    summary: String,
+    /// Session key of the signed-in desktop app that started this hand-off.
+    session: String,
+    expires: Instant,
+    approved: bool,
+}
+
+/// Desktop app sensitive-action confirmations waiting for a browser passkey tap,
+/// keyed by the SHA-256 of their poll secret.
+#[derive(Default)]
+pub struct ConfirmHandoffs(Mutex<HashMap<String, ConfirmHandoff>>);
+
+impl std::fmt::Debug for ConfirmHandoffs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConfirmHandoffs")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConfirmPolled {
+    Waiting,
+    Approved { action: String },
+    Gone,
+}
+
+pub(crate) struct PendingConfirm {
+    pub(crate) code: String,
+    pub(crate) summary: String,
+}
+
+impl ConfirmHandoffs {
+    fn start(&self, action: String, summary: String, session: String) -> (String, String, String) {
+        let (poll, id, code) = (auth::token(), auth::token(), new_code());
+        if let Ok(mut map) = self.0.lock() {
+            let now = Instant::now();
+            map.retain(|_, h| h.expires > now);
+            while map.len() >= MAX_WAITING {
+                let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, h)| h.expires)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
+            map.insert(
+                hashed(&poll),
+                ConfirmHandoff {
+                    id: id.clone(),
+                    code: code.clone(),
+                    action,
+                    summary,
+                    session,
+                    expires: now + HANDOFF_TTL,
+                    approved: false,
+                },
+            );
+        }
+        (poll, id, code)
+    }
+
+    fn pending(&self, id: &str) -> Option<PendingConfirm> {
+        let map = self.0.lock().ok()?;
+        let now = Instant::now();
+        map.values()
+            .find(|h| h.id == id && h.expires > now && !h.approved)
+            .map(|h| PendingConfirm {
+                code: h.code.clone(),
+                summary: h.summary.clone(),
+            })
+    }
+
+    /// Whether confirmation hand-off `id` is live and waiting, for `/auth/confirm/start`.
+    pub(crate) fn waiting(&self, id: &str) -> bool {
+        self.pending(id).is_some()
+    }
+
+    /// Approves live confirmation hand-off `id`; returns its action if approved.
+    fn approve(&self, id: &str) -> Option<String> {
+        let mut map = self.0.lock().ok()?;
+        let now = Instant::now();
+        map.values_mut()
+            .find(|h| h.id == id && h.expires > now && !h.approved)
+            .map(|h| {
+                h.approved = true;
+                h.action.clone()
+            })
+    }
+
+    fn poll(&self, secret: &str, session: &str) -> ConfirmPolled {
+        let Ok(mut map) = self.0.lock() else {
+            return ConfirmPolled::Gone;
+        };
+        let key = hashed(secret);
+        match map.get(&key) {
+            Some(h) if h.expires <= Instant::now() => {
+                map.remove(&key);
+                ConfirmPolled::Gone
+            }
+            Some(h) if h.session != session => ConfirmPolled::Gone,
+            Some(h) if !h.approved => ConfirmPolled::Waiting,
+            Some(_) => match map.remove(&key) {
+                Some(ConfirmHandoff { action, .. }) => ConfirmPolled::Approved { action },
+                None => ConfirmPolled::Gone,
+            },
+            None => ConfirmPolled::Gone,
+        }
+    }
+}
+
+/// Human-readable description shown on the browser confirmation page for `action`.
+fn describe_action(w: &crate::edit::Writer, action: &str) -> String {
+    match action {
+        crate::cookies::pages::CONFIRM_COOKIES_BLOCKLIST => {
+            "Switch browser sign-ins to Blocklist mode (every site syncs except those you revoke)."
+                .to_owned()
+        }
+        crate::cookies::pages::CONFIRM_COOKIES_REVOKE_ALL => {
+            "Revoke all synced browser cookies and empty the hub vault.".to_owned()
+        }
+        crate::cookies::pages::CONFIRM_COOKIES_ON => "Turn on browser sign-in sync.".to_owned(),
+        "create_token" => "Create a new CLI token.".to_owned(),
+        "enrol" => "Add a new passkey to this hub.".to_owned(),
+        "set_key" => "Save an MCP secret key in the hub keystore.".to_owned(),
+        "bring_in_key" => "Bring an MCP secret key into the hub keystore.".to_owned(),
+        _ => {
+            if let Some(name) = action.strip_prefix("drop_key:") {
+                format!("Remove MCP key \"{name}\" from the hub keystore.")
+            } else if let Some(id) = action.strip_prefix("remove_key:") {
+                let label = w
+                    .signer
+                    .keys()
+                    .into_iter()
+                    .find(|k| k.id == id)
+                    .map(|k| k.name)
+                    .filter(|n| !n.is_empty());
+                match label {
+                    Some(name) => format!("Remove passkey \"{name}\" from this hub."),
+                    None => "Remove a passkey from this hub.".to_owned(),
+                }
+            } else if action.starts_with("revoke_gateway:") {
+                "Revoke a machine's MCP gateway token.".to_owned()
+            } else {
+                "Confirm this sensitive action in Mixtape.".to_owned()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ConfirmStartBody {
+    action: String,
+}
+
+#[derive(Serialize)]
+struct ConfirmStarted {
+    poll: String,
+    approve: String,
+    code: String,
+    summary: String,
+}
+
+/// `POST /auth/app/confirm/start`: starts a browser passkey confirmation for a desktop action.
+pub(crate) async fn confirm_start(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ConfirmStartBody>,
+) -> Result<Response, AppError> {
+    let w = crate::edit::writer(&s)?;
+    let Some(session) = w
+        .authorised(&headers, crate::edit::csrf_header(&headers))
+        .then(|| w.auth.session_key(&headers))
+        .flatten()
+    else {
+        return Ok(refused(StatusCode::FORBIDDEN, "Sign in again first."));
+    };
+    if !crate::edit::known_confirm_action(&s, w, &body.action) {
+        return Ok(refused(StatusCode::BAD_REQUEST, "Nothing to confirm."));
+    }
+    if !w.signer.has_keys() {
+        return Ok(refused(StatusCode::FORBIDDEN, "No passkey yet."));
+    }
+    let summary = describe_action(w, &body.action);
+    let (poll, id, code) = w
+        .auth
+        .confirm_handoffs
+        .start(body.action, summary.clone(), session);
+    Ok(Json(ConfirmStarted {
+        poll,
+        approve: format!("{}/auth/app/confirm/{id}", w.origin()),
+        code,
+        summary,
+    })
+    .into_response())
+}
+
+/// `POST /auth/app/confirm/poll`: `{waiting}` until approved, then `{grant}` bound to this session.
+pub(crate) async fn confirm_poll(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PollBody>,
+) -> Result<Response, AppError> {
+    let w = crate::edit::writer(&s)?;
+    let Some(session) = w
+        .authorised(&headers, crate::edit::csrf_header(&headers))
+        .then(|| w.auth.session_key(&headers))
+        .flatten()
+    else {
+        return Ok(refused(StatusCode::FORBIDDEN, "Sign in again first."));
+    };
+    match w.auth.confirm_handoffs.poll(&body.poll, &session) {
+        ConfirmPolled::Waiting => Ok(Json(serde_json::json!({ "waiting": true })).into_response()),
+        ConfirmPolled::Gone => Ok(refused(
+            StatusCode::GONE,
+            "That confirmation expired. Try again.",
+        )),
+        ConfirmPolled::Approved { action } => {
+            let grant = w.auth.grant(&session, &action);
+            Ok(Json(serde_json::json!({ "grant": grant })).into_response())
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "app_confirm.html")]
+struct ConfirmApprovePage {
+    page: Page,
+    id: String,
+    pending: Option<PendingConfirm>,
+    done: bool,
+}
+
+async fn render_confirm(
+    s: &AppState,
+    headers: &HeaderMap,
+    id: String,
+    pending: Option<PendingConfirm>,
+    done: bool,
+) -> Result<Response, AppError> {
+    let frame = s.frame().await?;
+    let page = s.page_frame(headers, "/settings", "Confirm action", &frame);
+    Ok(Html(
+        ConfirmApprovePage {
+            page,
+            id,
+            pending,
+            done,
+        }
+        .render()?,
+    )
+    .into_response())
+}
+
+/// `GET /auth/app/confirm/{id}`: the confirmation page, in the owner's browser.
+pub(crate) async fn confirm_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let w = crate::edit::writer(&s)?;
+    if w.auth.session(&headers).is_none() {
+        return Ok(
+            Redirect::to(&auth::signin_href(&format!("/auth/app/confirm/{id}"))).into_response(),
+        );
+    }
+    let pending = w.auth.confirm_handoffs.pending(&id);
+    render_confirm(&s, &headers, id, pending, false).await
+}
+
+/// `POST /auth/app/confirm/{id}`: approves the desktop action with the fresh tap's grant.
+pub(crate) async fn confirm_approve(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<ApproveForm>>,
+) -> Result<Response, AppError> {
+    let Some(session) = w.auth.session_key(&headers) else {
+        return Ok(
+            Redirect::to(&auth::signin_href(&format!("/auth/app/confirm/{id}"))).into_response(),
+        );
+    };
+    if !w
+        .auth
+        .use_grant(&f.grant, &session, &confirm_handoff_action(&id))
+    {
+        return Err(AppError::Bad(
+            "That needs a fresh passkey tap. Try again.".into(),
+        ));
+    }
+    let approved = w.auth.confirm_handoffs.approve(&id);
+    if let Some(action) = &approved {
+        tracing::warn!(action = %action, "desktop app action confirmed");
+    }
+    render_confirm(&s, &headers, id, None, approved.is_some()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +668,42 @@ mod tests {
             }
         );
         assert_eq!(h.poll(&poll), Polled::Gone, "used up");
+    }
+
+    #[test]
+    fn a_confirm_handoff_binds_session_and_consumes_once() {
+        let h = ConfirmHandoffs::default();
+        let (poll, id, code) = h.start(
+            "cookies_blocklist".into(),
+            "Switch to Blocklist".into(),
+            "sess-desktop".into(),
+        );
+        assert_eq!(code.len(), 7, "six digits, spaced: {code}");
+        assert!(h.waiting(&id));
+        assert_eq!(h.poll(&poll, "sess-desktop"), ConfirmPolled::Waiting);
+        assert_eq!(
+            h.poll(&poll, "sess-other"),
+            ConfirmPolled::Gone,
+            "different session cannot claim the grant"
+        );
+        assert_eq!(
+            h.approve(&id).as_deref(),
+            Some("cookies_blocklist"),
+            "approved once"
+        );
+        assert!(h.approve(&id).is_none(), "cannot approve twice");
+        assert!(!h.waiting(&id));
+        assert_eq!(
+            h.poll(&poll, "sess-desktop"),
+            ConfirmPolled::Approved {
+                action: "cookies_blocklist".into()
+            }
+        );
+        assert_eq!(
+            h.poll(&poll, "sess-desktop"),
+            ConfirmPolled::Gone,
+            "used up"
+        );
     }
 
     #[test]
