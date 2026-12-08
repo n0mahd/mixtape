@@ -58,6 +58,19 @@ fn hash(token: &str) -> String {
         })
 }
 
+/// Constant-time comparison of two equal-length secret/hash strings (no short-circuit).
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Holds a code file for one load-check-store: a mutex for this process's threads and an
 /// exclusive file lock for other processes (the hub and `mixtape-hub` commands share the
 /// state folder). Dropped, both are released.
@@ -135,10 +148,13 @@ pub fn is_valid(state_dir: &Path, token: &str) -> bool {
     plausible(token) && {
         let h = hash(token);
         let now = crate::now();
-        load(state_dir, file)
-            .links
-            .iter()
-            .any(|l| l.hash == h && l.expires > now)
+        let mut live = false;
+        for l in &load(state_dir, file).links {
+            if ct_eq(&l.hash, &h) && l.expires > now {
+                live = true;
+            }
+        }
+        live
     }
 }
 
@@ -156,8 +172,15 @@ pub fn redeem(state_dir: &Path, token: &str) -> Result<bool, SignerError> {
     let now = crate::now();
     let mut links = load(state_dir, file);
     let before = links.links.len();
-    let live = links.links.iter().any(|l| l.hash == h && l.expires > now);
-    links.links.retain(|l| l.hash != h && l.expires > now);
+    let mut live = false;
+    for l in &links.links {
+        if ct_eq(&l.hash, &h) && l.expires > now {
+            live = true;
+        }
+    }
+    links
+        .links
+        .retain(|l| !ct_eq(&l.hash, &h) && l.expires > now);
     if links.links.len() != before {
         store(state_dir, file, &links)?;
     }
@@ -242,12 +265,18 @@ pub fn redeem_pairing(state_dir: &Path, code: &str) -> Result<Pairing, SignerErr
     links.failures.retain(|t| t + 60 > now);
     links.links.retain(|l| l.expires > now);
     let h = normalise(code).map(|c| hash(&c));
-    let live = h
-        .as_ref()
-        .is_some_and(|h| links.links.iter().any(|l| &l.hash == h));
+    let live = h.as_ref().is_some_and(|h| {
+        let mut matched = false;
+        for l in &links.links {
+            matched |= ct_eq(&l.hash, h);
+        }
+        matched
+    });
     let limited = links.failures.len() >= PAIRING_FAILURES_PER_MINUTE;
     let outcome = if live && !limited {
-        links.links.retain(|l| Some(&l.hash) != h.as_ref());
+        links
+            .links
+            .retain(|l| !h.as_ref().is_some_and(|h| ct_eq(&l.hash, h)));
         Pairing::Paired
     } else {
         if !live {
@@ -351,5 +380,21 @@ mod tests {
         assert!(!redeem(tmp.path(), &token).unwrap());
         assert!(!is_valid(tmp.path(), "../../etc/passwd"));
         assert!(!is_valid(tmp.path(), &"a".repeat(64)));
+    }
+
+    #[test]
+    fn constant_time_eq_checks_all_bytes_and_rejects_mismatches() {
+        let a = hash("token-a");
+        let b = hash("token-b");
+        assert!(ct_eq(&a, &a));
+        assert!(!ct_eq(&a, &b));
+        assert!(!ct_eq(&a, &a[..63]));
+        // Single-character flip at start and end.
+        let mut flipped_end = a.clone().into_bytes();
+        flipped_end[63] = if flipped_end[63] == b'0' { b'1' } else { b'0' };
+        assert!(!ct_eq(&a, &String::from_utf8(flipped_end).unwrap()));
+        let mut flipped_start = a.clone().into_bytes();
+        flipped_start[0] = if flipped_start[0] == b'0' { b'1' } else { b'0' };
+        assert!(!ct_eq(&a, &String::from_utf8(flipped_start).unwrap()));
     }
 }

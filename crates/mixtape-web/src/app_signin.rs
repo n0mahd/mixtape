@@ -192,6 +192,18 @@ pub(crate) async fn start(
     Json(body): Json<StartBody>,
 ) -> Result<Response, AppError> {
     let w = crate::edit::writer(&s)?;
+    if !w
+        .auth
+        .limits
+        .allow("app_start", auth::LIMIT_APP_START, auth::RATE_WINDOW)
+    {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            Json(serde_json::json!({ "error": "Too many requests. Wait a minute and try again." })),
+        )
+            .into_response());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(refused(StatusCode::FORBIDDEN, "Wrong origin."));
     }
@@ -222,6 +234,18 @@ pub(crate) async fn poll(
     Json(body): Json<PollBody>,
 ) -> Result<Response, AppError> {
     let w = crate::edit::writer(&s)?;
+    if !w
+        .auth
+        .limits
+        .allow("app_poll", auth::LIMIT_APP_POLL, auth::RATE_WINDOW)
+    {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            Json(serde_json::json!({ "error": "Too many requests. Wait a minute and try again." })),
+        )
+            .into_response());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(refused(StatusCode::FORBIDDEN, "Wrong origin."));
     }

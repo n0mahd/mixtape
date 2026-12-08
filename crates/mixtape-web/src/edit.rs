@@ -288,6 +288,15 @@ pub(crate) fn forbidden(msg: &'static str) -> Response {
     (StatusCode::FORBIDDEN, msg).into_response()
 }
 
+pub(crate) fn too_many_requests() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "60")],
+        "Too many requests. Wait a minute and try again.\n",
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------- sign-in pages
 
 #[derive(Template)]
@@ -399,6 +408,13 @@ pub(crate) async fn setup_link(
     Path(token): Path<String>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if !w
+        .auth
+        .limits
+        .allow("setup_link", auth::LIMIT_SETUP_LINK, auth::RATE_WINDOW)
+    {
+        return Ok(too_many_requests());
+    }
     if !mixtape_signer::setup::is_valid(&w.state_dir, &token) {
         return Ok((
             StatusCode::NOT_FOUND,
@@ -441,6 +457,14 @@ pub(crate) async fn enrol_start(
     Json(req): Json<EnrolStart>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if w.auth.session(&headers).is_none()
+        && !w
+            .auth
+            .limits
+            .allow("enrol_start", auth::LIMIT_ENROL_START, auth::RATE_WINDOW)
+    {
+        return Ok(too_many_requests());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
@@ -669,6 +693,14 @@ pub(crate) async fn enrol_finish(
     Json(req): Json<EnrolFinish>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if w.auth.session(&headers).is_none()
+        && !w
+            .auth
+            .limits
+            .allow("enrol_finish", auth::LIMIT_ENROL_FINISH, auth::RATE_WINDOW)
+    {
+        return Ok(too_many_requests());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
@@ -732,6 +764,13 @@ pub(crate) async fn signin_start(
     Json(q): Json<NextQuery>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if !w
+        .auth
+        .limits
+        .allow("signin_start", auth::LIMIT_SIGNIN_START, auth::RATE_WINDOW)
+    {
+        return Ok(too_many_requests());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }
@@ -743,7 +782,7 @@ pub(crate) async fn signin_start(
         let bind = auth::token();
         let (pending, digest, _) = w
             .delegation
-            .start_ceremony(w.origin(), bind.clone(), crate::clients::now(), None)
+            .start_signin_ceremony(w.origin(), bind.clone(), crate::clients::now(), None)
             .map_err(AppError::Bad)?;
         let options = serde_json::json!({
             "publicKey": {
@@ -787,6 +826,13 @@ pub(crate) async fn signin_finish(
     Json(req): Json<SignInFinish>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
+    if !w.auth.limits.allow(
+        "signin_finish",
+        auth::LIMIT_SIGNIN_FINISH,
+        auth::RATE_WINDOW,
+    ) {
+        return Ok(too_many_requests());
+    }
     if !auth::same_origin(&headers, &w.origin) {
         return Ok(forbidden("Wrong origin.\n"));
     }

@@ -605,3 +605,240 @@ fn writer_open_accepts_https_and_localhost_and_rejects_plain_http_or_ip() {
         );
     }
 }
+
+fn publish_private_artifact(
+    store: &mixtape_fs::artifacts::FsArtifactStore,
+    slug: &str,
+    html: &str,
+) {
+    use mixtape_core::artifacts::port::ArtifactStore as _;
+    use mixtape_core::artifacts::wire::{PublishFinish, PublishStart, WireFile};
+    use mixtape_core::artifacts::{Publisher, Target};
+    use sha2::{Digest as _, Sha256};
+
+    let sha =
+        Sha256::digest(html.as_bytes())
+            .iter()
+            .fold(String::with_capacity(64), |mut out, b| {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{b:02x}");
+                out
+            });
+    let started = store
+        .start(
+            &Publisher::Owner,
+            PublishStart {
+                slug: slug.into(),
+                title: Some(slug.into()),
+                description: None,
+                files: vec![WireFile {
+                    path: "index.html".into(),
+                    sha256: mixtape_core::artifacts::BlobId::parse(&sha).unwrap(),
+                    size: html.len() as u64,
+                }],
+                config: None,
+                message: None,
+                target: Target::Live,
+            },
+        )
+        .unwrap();
+    for blob in &started.missing {
+        let mut cursor = std::io::Cursor::new(html.as_bytes());
+        store
+            .put_blob(&Publisher::Owner, Some(blob), 1 << 20, &mut cursor)
+            .unwrap();
+    }
+    store
+        .finish(
+            &Publisher::Owner,
+            PublishFinish {
+                draft: started.draft,
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unauthenticated_artifact_preview_fails_closed_without_valid_hmac_grant() {
+    use mixtape_fs::artifacts::FsArtifactStore;
+
+    const ARTIFACT_CANARY: &str = "SECRET-PRIVATE-ARTIFACT-CANARY-778899";
+
+    let knowledge = repo(&[("mixtape/artifacts.toml", "enabled = true\n")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let sources = Sources {
+        home: state_dir.path().to_path_buf(),
+        knowledge: knowledge.path().to_path_buf(),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(ORIGIN, state_dir.path(), Duration::ZERO).unwrap();
+    let grant_key = [42u8; 32];
+    let store = std::sync::Arc::new(
+        FsArtifactStore::open(&state_dir.path().join("artifacts"), 10 << 20, grant_key).unwrap(),
+    );
+    publish_private_artifact(
+        &store,
+        "secret-report",
+        &format!("<!doctype html><h1>{ARTIFACT_CANARY}</h1>"),
+    );
+
+    let state = AppState::new(sources, "secret-hub", Vec::new(), Some(writer))
+        .with_artifacts(store, crate::ArtifactConfig::default());
+    let app = router(state, Access::passkey_only());
+
+    // 1. `/a/~bogus/<slug>/...` WITHOUT fetch-metadata headers MUST fail closed (403)
+    //    and never leak the private artifact.
+    for path in [
+        "/a/~bogus/secret-report/",
+        "/a/~bogus/secret-report/index.html",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "hub.example.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(ARTIFACT_CANARY));
+    }
+
+    // 2. `/a/~bogus/<slug>/index.html` WITH `Sec-Fetch-Site: none; Sec-Fetch-Dest: document`
+    //    MUST fail closed (403) and NEVER mint a grant redirect.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/a/~bogus/secret-report/index.html")
+                .header(header::HOST, "hub.example.test")
+                .header("sec-fetch-site", "none")
+                .header("sec-fetch-dest", "document")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.headers().get(header::LOCATION).is_none());
+
+    // 3. `/a/<slug>/` without `~` redirects to `/signin` when unauthenticated.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/a/secret-report/")
+                .header(header::HOST, "hub.example.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+
+    // 4. A genuinely signed HMAC preview grant serves sandbox subresources cleanly (200).
+    let grant = crate::artifacts::share::make_preview_grant(
+        &grant_key,
+        "secret-report",
+        crate::artifacts::now(),
+    );
+    let res = app
+        .oneshot(
+            Request::get(format!("/a/~{grant}/secret-report/"))
+                .header(header::HOST, "hub.example.test")
+                .header(header::ORIGIN, "null")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains(ARTIFACT_CANARY));
+}
+
+#[tokio::test]
+async fn unauthenticated_auth_and_setup_endpoints_enforce_rate_limits() {
+    let hub = PasskeyHub::new(Duration::ZERO);
+
+    // Exhaust GET /setup/{token} bucket.
+    for _ in 0..crate::auth::LIMIT_SETUP_LINK {
+        let (status, _, _) = hub
+            .send(
+                Request::get("/setup/not-a-valid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, headers, _) = hub
+        .send(
+            Request::get("/setup/not-a-valid-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("60")
+    );
+
+    // Exhaust POST /auth/signin/start bucket.
+    for _ in 0..crate::auth::LIMIT_SIGNIN_START {
+        let (status, _, _) = hub
+            .send(
+                Request::post("/auth/signin/start")
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"next":"/"}"#))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, _) = hub
+        .send(
+            Request::post("/auth/signin/start")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"next":"/"}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Exhaust unauthenticated POST /auth/enrol/start bucket.
+    for _ in 0..crate::auth::LIMIT_ENROL_START {
+        let (status, _, _) = hub
+            .send(
+                Request::post("/auth/enrol/start")
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"x","token":"","grant":""}"#))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, _) = hub
+        .send(
+            Request::post("/auth/enrol/start")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"x","token":"","grant":""}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}

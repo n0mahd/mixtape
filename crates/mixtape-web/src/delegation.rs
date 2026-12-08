@@ -159,7 +159,11 @@ pub struct DelegationStore {
     active: Mutex<Option<ActiveDelegation>>,
     /// The revocation epoch and the pause, as `<state>/delegation-revoked.json` holds them.
     revoked: Mutex<StoredRevocation>,
+    /// Authenticated owner delegation ceremonies (`/delegation/start`).
     pending: Mutex<HashMap<String, PendingDelegation>>,
+    /// Unauthenticated sign-in delegation ceremonies (`/auth/signin/start`), isolated from
+    /// `pending` so sign-in floods can never evict an active owner ceremony.
+    signin_pending: Mutex<HashMap<String, PendingDelegation>>,
 }
 
 impl fmt::Debug for DelegationStore {
@@ -198,6 +202,7 @@ impl DelegationStore {
             active: Mutex::new(loaded),
             revoked: Mutex::new(revoked),
             pending: Mutex::new(HashMap::new()),
+            signin_pending: Mutex::new(HashMap::new()),
         }
     }
 
@@ -326,6 +331,33 @@ impl DelegationStore {
         now: u64,
         ttl_secs: Option<u64>,
     ) -> Result<(String, [u8; 32], Option<u64>), String> {
+        self.start_ceremony_in(&self.pending, hub_origin, session, now, ttl_secs)
+    }
+
+    /// Like [`start_ceremony`](Self::start_ceremony), but stores the pending ceremony in
+    /// the separate unauthenticated sign-in pool so sign-in bursts cannot evict an active
+    /// authenticated owner ceremony.
+    ///
+    /// # Errors
+    /// As [`start_ceremony`](Self::start_ceremony).
+    pub fn start_signin_ceremony(
+        &self,
+        hub_origin: &str,
+        session: String,
+        now: u64,
+        ttl_secs: Option<u64>,
+    ) -> Result<(String, [u8; 32], Option<u64>), String> {
+        self.start_ceremony_in(&self.signin_pending, hub_origin, session, now, ttl_secs)
+    }
+
+    fn start_ceremony_in(
+        &self,
+        pool: &Mutex<HashMap<String, PendingDelegation>>,
+        hub_origin: &str,
+        session: String,
+        now: u64,
+        ttl_secs: Option<u64>,
+    ) -> Result<(String, [u8; 32], Option<u64>), String> {
         let issued_at = now.max(self.revoked_before().unwrap_or(0));
         let expires_at =
             ttl_secs.map(|ttl| issued_at.saturating_add(ttl.clamp(1, MAX_DELEGATION_TTL)));
@@ -345,7 +377,7 @@ impl DelegationStore {
         let digest = mixtape_verify::delegation_challenge(&delegation_bytes);
 
         let id = auth::token();
-        if let Ok(mut map) = self.pending.lock() {
+        if let Ok(mut map) = pool.lock() {
             let instant_now = Instant::now();
             map.retain(|_, p| p.expires > instant_now);
             let mine: Vec<(String, Instant)> = map
@@ -385,8 +417,17 @@ impl DelegationStore {
     }
 
     fn take_ceremony(&self, id: &str, session: &str) -> Option<PendingDelegation> {
-        let mut map = self.pending.lock().ok()?;
-        let pending = map.remove(id)?;
+        let pending = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(id))
+            .or_else(|| {
+                self.signin_pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(id))
+            })?;
         pending.usable_by(session).then_some(pending)
     }
 
@@ -2156,5 +2197,25 @@ mod tests {
         let saved = serde_json::to_string(&old).unwrap();
         assert!(!saved.contains("send_on_save"), "{saved}");
         assert!(!saved.contains("delegation_ttl"), "{saved}");
+    }
+
+    /// Flooding unauthenticated sign-in delegation ceremonies can never evict an active
+    /// authenticated owner ceremony.
+    #[test]
+    fn signin_ceremony_flood_cannot_evict_owner_delegation_ceremony() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DelegationStore::open(tmp.path());
+        let (owner_id, _, _) = store
+            .start_ceremony(ORIGIN, "owner-session".into(), 1_700_000_000, None)
+            .unwrap();
+        for i in 0..(MAX_PENDING_CEREMONIES * 2) {
+            store
+                .start_signin_ceremony(ORIGIN, format!("anon-{i}"), 1_700_000_000, None)
+                .unwrap();
+        }
+        assert!(
+            store.take_ceremony(&owner_id, "owner-session").is_some(),
+            "unauthenticated signin_ceremony flood must not evict an owner ceremony"
+        );
     }
 }
