@@ -42,6 +42,7 @@ html { -webkit-text-size-adjust: 100%; }
 body { position: relative; margin: 0; background: var(--ground); color: var(--ink); font-family: var(--ui); font-size: 16px; line-height: 1.5; overflow-x: clip; }
 a { color: inherit; }
 button { font: inherit; }
+[hidden] { display: none !important; }
 :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; border-radius: 4px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .keep { white-space: nowrap; }
@@ -60,16 +61,16 @@ button { font: inherit; }
 
 /* brand bar */
 .top { position: relative; z-index: 3; background: var(--tape); border-bottom: 1px solid var(--hair); }
-.bar { display: flex; align-items: center; gap: 28px; height: 56px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; color: var(--cream); }
-.brand svg { width: 30px; height: 30px; }
-.brand span { font-family: var(--display); font-size: 20px; letter-spacing: .5px; text-shadow: 0 0 10px rgba(255, 236, 200, .35); }
-.nav { display: flex; gap: 24px; margin-left: auto; }
-.nav a { font-size: 14px; color: var(--soft); text-decoration: none; }
+.bar { display: flex; align-items: center; gap: 24px; height: 56px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; color: var(--cream); flex: none; }
+.brand svg { width: 30px; height: 30px; flex: none; }
+.brand span { font-family: var(--display); font-size: 20px; letter-spacing: .5px; line-height: 1; text-shadow: 0 0 10px rgba(255, 236, 200, .35); }
+.nav { display: flex; align-items: center; gap: 24px; margin-left: auto; }
+.nav a { display: inline-flex; align-items: center; min-height: 36px; font-size: 14px; font-weight: 500; color: var(--soft); text-decoration: none; white-space: nowrap; }
 .nav a:hover { color: var(--cream); }
-.pill { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border: 1px solid var(--hair-strong); border-radius: 6px; font-size: 14px; font-weight: 600; color: var(--cream); text-decoration: none; }
+.pill { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border: 1px solid var(--hair-strong); border-radius: 6px; font-size: 14px; font-weight: 600; color: var(--cream); text-decoration: none; white-space: nowrap; flex: none; }
 .pill:hover { border-color: var(--cream); }
-.pill svg { width: 16px; height: 16px; }
+.pill svg { width: 16px; height: 16px; flex: none; }
 
 /* buttons */
 .btn { display: inline-flex; align-items: center; gap: 10px; min-height: 46px; padding: 0 20px; border-radius: 6px; font-weight: 600; font-size: 16px; text-decoration: none; cursor: pointer; }
@@ -276,8 +277,9 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
 .core-stage { margin: 0; min-height: 1.5em; font: 12px var(--mono); color: var(--muted); white-space: nowrap; }
 .core-stage b { font-weight: 600; color: var(--cream); }
 .foot-r { justify-self: end; text-align: right; }
-.foot-links { margin: 0; font-size: 14.5px; color: var(--muted); }
-.foot-links a { color: var(--soft); text-underline-offset: 3px; }
+.foot-links { margin: 0; font-size: 14.5px; line-height: 1.75; color: var(--muted); }
+.foot-links a { color: var(--soft); text-underline-offset: 3px; white-space: nowrap; }
+.foot-links a:hover { color: var(--cream); }
 .hub-more { margin: 14px 0 0; max-width: 34em; font-size: 15px; line-height: 1.55; color: var(--muted); text-wrap: pretty; }
 .hub-more a { color: var(--soft); text-underline-offset: 3px; }
 
@@ -333,8 +335,14 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
 @media (max-width: 560px) {
   :root { --gl: 16px; --gr: 30px; }
   body { font-size: 15.5px; }
-  .nav { display: none; }
-  .pill { margin-left: auto; }
+  .top .bar { padding: 0 16px; gap: 10px; height: 54px; }
+  .top .brand { gap: 7px; }
+  .top .brand svg { width: 24px; height: 24px; }
+  .top .brand span { font-size: 16px; letter-spacing: .3px; }
+  .nav { gap: 12px; }
+  .nav a { font-size: 13.5px; padding: 0 2px; }
+  .pill { height: 32px; padding: 0 9px; gap: 6px; font-size: 13px; }
+  .pill svg { width: 14px; height: 14px; }
   .hero-grid { padding-top: 34px; padding-bottom: 24px; }
   .tagline { font-size: 11px; letter-spacing: .2em; }
   h1 { font-size: 35px; margin-top: 12px; }
@@ -342,13 +350,13 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
   .actions { flex-direction: column; margin-top: 20px; }
   .btn { justify-content: center; }
   .trust { display: grid; grid-template-columns: repeat(2, max-content); margin-top: 18px; font-size: 12px; }
-  .deck { grid-template-columns: 136px minmax(0, 1fr); }
-  .cass { width: 136px; margin-top: 44px; }
-  .lanes { padding-left: 38px; }
-  .lane { height: 38px; padding: 8px 0 12px; gap: 6px; }
-  .lane b { font-size: 13px; }
+  .deck { grid-template-columns: 118px minmax(0, 1fr); }
+  .cass { width: 118px; margin-top: 44px; }
+  .lanes { padding-left: 26px; }
+  .lane { height: 38px; padding: 8px 0 12px; gap: 5px; }
+  .lane b { font-size: 12.5px; }
   .lane i { display: none; }
-  .lane code { font-size: 11px; }
+  .lane code { font-size: 10.5px; }
   .dock { display: block; }
   .dock-label { margin-bottom: 10px; }
   .dock-list { gap: 9px 14px; }
@@ -357,31 +365,31 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
   .lede { font-size: 16px; }
   .hub-grid { padding-top: 88px; }
   .hub { padding: 13px 11px 11px; }
-  .hcap { gap: 7px; height: 33px; padding: 0 5px; grid-template-columns: 12px minmax(0, 1fr) auto; }
-  .hcap .nm { font-size: 12.5px; }
-  .hcap code { margin-left: 6px; font-size: 10px; }
+  .hcap { gap: 7px; height: auto; min-height: 40px; padding: 6px 5px; grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .hcap .nm { display: flex; flex-direction: column; gap: 1px; white-space: normal; overflow: visible; text-overflow: clip; font-size: 13px; line-height: 1.2; }
+  .hcap code { margin-left: 0; font-size: 10.5px; line-height: 1.25; }
   .hcap .tg { padding: 1px 6px; font-size: 10px; }
   .hub-leg { font-size: 10.5px; }
-  .machines { gap: 8px; margin-top: 118px; }
-  .machine { padding: 10px 9px 9px; }
-  .m-head { gap: 6px; }
-  .m-head b { font-size: 13px; }
+  .machines { gap: 7px; margin-top: 118px; }
+  .machine { padding: 10px 7px 9px; }
+  .m-head { gap: 5px; }
+  .m-head b { font-size: 12.5px; }
   .m-head svg { display: none; }
-  .m-ag { gap: 6px; margin-top: 8px; }
-  .m-ag .lg { width: 14px; height: 14px; }
-  .m-more { height: 17px; padding: 0 4px; font-size: 10.5px; }
+  .m-ag { gap: 4px; margin-top: 8px; }
+  .m-ag .lg { width: 13px; height: 13px; }
+  .m-more { height: 16px; padding: 0 4px; font-size: 10px; }
   .mw { display: none; }
-  .m-st { font-size: 10.5px; margin-top: 7px; }
+  .m-st { font-size: 10px; margin-top: 7px; }
   .m-c { display: block; overflow: hidden; text-overflow: ellipsis; }
   .m-c::before { width: 6px; margin-right: 4px; }
   .drift-grid, .hubx { padding-top: 88px; }
   .matrix-card { --pad: 12px; padding: var(--pad) 10px 12px; }
-  .ledger col.cap-col { width: 32%; }
-  .rowh { display: grid; grid-template-columns: 12px minmax(0, 1fr); column-gap: 6px; }
-  .rowh i { grid-row: 1 / 3; width: 12px; }
-  .rowh b { font-size: 12.5px; line-height: 1.2; }
-  .rowh code { font-size: 10px; line-height: 1.2; }
-  .t { height: 32px; padding: 0 1px; font-size: 10.5px; letter-spacing: -.02em; }
+  .ledger col.cap-col { width: 34%; }
+  .rowh { display: grid; grid-template-columns: 10px minmax(0, 1fr); column-gap: 5px; }
+  .rowh i { grid-row: 1 / 3; width: 10px; }
+  .rowh b { font-size: 12px; line-height: 1.2; }
+  .rowh code { font-size: 9.5px; line-height: 1.2; }
+  .t { height: 32px; padding: 0 1px; font-size: 10px; letter-spacing: -.025em; }
   .cap { font-size: 14px; min-height: 2.9em; }
   .cols { margin-top: 34px; }
   .ch { grid-template-columns: 52px minmax(0, 1fr); padding: 21px 8px 23px 0; }
@@ -392,6 +400,15 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
   .core-reel { width: 170px; height: 170px; }
   .foot-grid { padding-bottom: 92px; }
   .t-act { display: none; }
+}
+@media (max-width: 400px) {
+  .top .bar { gap: 8px; }
+  .top .brand { gap: 6px; }
+  .top .brand svg { width: 22px; height: 22px; }
+  .top .brand span { font-size: 15px; }
+  .nav { gap: 10px; }
+  .nav a { font-size: 13px; }
+  .pill { padding: 0 8px; gap: 5px; font-size: 12.5px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .t, .ch-fr, .ch-led, .ch-n, .ch-ic, .tap line, .tap circle, .machine, .hcap, .hcap i, .hcap .tg, .pk, .sync-btn svg, .steps .no, .steps code { transition: none; }
@@ -436,8 +453,8 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
 
 <header class="top">
   <div class="wrap bar">
-    <a class="brand" href="#top" aria-label="Mixtape home"><svg aria-hidden="true"><use href="#mark"/></svg><span>MIXTAPE</span></a>
-    <nav class="nav" aria-label="Page"><a href="#how">How it works</a><a href="#drift">Drift</a><a href="#the-hub">The Hub</a><a href="/download/">Download</a><a href="https://docs.mixtapeai.dev/">Docs</a></nav>
+    <a class="brand" href="/" aria-label="Mixtape home"><svg aria-hidden="true"><use href="#mark"/></svg><span>MIXTAPE</span></a>
+    <nav class="nav" aria-label="Site"><a href="/download/">Download</a><a href="https://docs.mixtapeai.dev/">Docs</a></nav>
     <a class="pill" href="https://github.com/n0mahd/mixtape"><svg aria-hidden="true"><use href="#gh"/></svg>GitHub</a>
   </div>
 </header>
@@ -663,13 +680,13 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
           <circle cy="-23" r="8.5" fill="#0A0A0C"/><circle cx="19.9" cy="11.5" r="8.5" fill="#0A0A0C"/><circle cx="-19.9" cy="11.5" r="8.5" fill="#0A0A0C"/>
           <path d="M0-40v6M34.6-20l-5.2 3M34.6 20l-5.2-3M0 40v-6M-34.6 20l5.2-3M-34.6-20l5.2 3" stroke="#0A0A0C" stroke-width="2.4" stroke-linecap="round"/>
         </g>
-        <rect x="-42" y="-9.5" width="84" height="19" rx="4" fill="#0A0A0C" stroke="#45424C"/>
-        <text y="3.2" text-anchor="middle" fill="#FFF4DC" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="9.5">mixtape-hub</text>
+        <rect x="-38" y="-9.5" width="76" height="19" rx="4" fill="#0A0A0C" stroke="#45424C"/>
+        <text y="3.2" text-anchor="middle" fill="#FFF4DC" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="9.5">mxtp hub</text>
       </svg>
       <figcaption class="core-stage" id="core-stage"><b>commit</b> · git tree pinned</figcaption>
     </figure>
     <div class="foot-r">
-      <p class="foot-links">Open source under the MIT licence · <a href="/download/">Download</a> · <a href="https://docs.mixtapeai.dev/">Docs</a> · <a href="https://github.com/n0mahd/mixtape">Source on GitHub</a></p>
+      <p class="foot-links">Open source under the MIT licence · <a href="/">Home</a> · <a href="/download/">Download</a> · <a href="https://docs.mixtapeai.dev/">Docs</a> · <a href="https://github.com/n0mahd/mixtape">GitHub</a></p>
     </div>
   </div>
 </footer>
