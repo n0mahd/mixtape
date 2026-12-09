@@ -322,6 +322,12 @@ impl T3Config {
         };
         let parsed: ClientT3 =
             toml::from_str(&text).map_err(|e| format!("{} isn't valid: {e}", path.display()))?;
+        if parsed.t3.overlay_port == 0 {
+            return Err(format!(
+                "{} isn't valid: [t3].overlay_port must be between 1 and 65535",
+                path.display()
+            ));
+        }
         Ok(parsed.t3)
     }
 }
@@ -681,5 +687,9 @@ mod tests {
         let cfg = Config::load(&path).unwrap();
         cfg.save(&path).unwrap();
         assert_eq!(T3Config::load(&path).unwrap(), t3);
+
+        // overlay_port = 0 is rejected.
+        std::fs::write(&path, "[t3]\noverlay = true\noverlay_port = 0\n").unwrap();
+        assert!(T3Config::load(&path).is_err());
     }
 }

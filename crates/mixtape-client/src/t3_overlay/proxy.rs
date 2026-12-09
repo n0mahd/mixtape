@@ -1,13 +1,13 @@
 //! Signed reverse proxy implementing T3 Code's `View → Use Custom Frontend…` URL protocol.
 //!
 //! - `GET /@t3code/desktop-frontend`: ML-DSA-44 signed handshake + 15-second SSE heartbeat.
-//! - `GET /__mixtape__/overlay.js`: ML-DSA-44 signed Shadow-DOM overlay bundle carrying the
-//!   per-process ephemeral API bearer token in memory only.
-//! - `GET /*`: proxies stock T3 UI assets from `server-runtime.json`'s `origin`, injects
-//!   `<script type="module" src="/__mixtape__/overlay.js"></script>` once right before
-//!   `</body>` on `index.html`, and signs every response with ML-DSA-44.
-//! - Rejects non-GET requests and T3 backend-proxied prefixes (`/api`, `/oauth`,
-//!   `/.well-known`, `/ws`, `/mcp`) cleanly.
+//! - `GET /__mixtape__/overlay.js`: Host + T3-challenge/`Sec-Fetch-Site: same-origin` gated
+//!   Shadow-DOM overlay bundle carrying the per-process ephemeral API bearer token in memory
+//!   only, with `Cross-Origin-Resource-Policy: same-origin` and `nosniff`.
+//! - `GET /*`: proxies stock T3 UI assets from `server-runtime.json`'s `origin` with strict
+//!   path normalization checks, streaming 64 MiB cap, fail-closed `Content-Encoding` check,
+//!   SPA HTML injection of `<script type="module" src="/__mixtape__/overlay.js"></script>`
+//!   before `</body>`, and ML-DSA-44 response signing.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use axum::response::{IntoResponse, Response};
 use tokio::sync::mpsc;
 
 use super::OverlayState;
+use super::api::host_allowed;
 use super::crypto;
 
 /// Request/response header carrying the per-request challenge (request) and instance UUID (response).
@@ -45,15 +46,104 @@ const OVERLAY_JS_TEMPLATE: &str = include_str!("../../assets/t3-overlay/overlay.
 /// Prefixes T3 Desktop routes directly to its backend (`DEV_PROXIED_PATH_PREFIXES` in `devProxy.ts`).
 const DEV_PROXIED_PATH_PREFIXES: &[&str] = &["/api", "/oauth", "/.well-known", "/ws", "/mcp"];
 
-/// Returns true if `pathname` is one of T3's backend-proxied prefixes.
+/// Returns true if `pathname` matches one of T3's backend-proxied prefixes (case-insensitive).
 #[must_use]
 pub fn is_dev_proxied_path(pathname: &str) -> bool {
+    let lower = pathname.to_ascii_lowercase();
     DEV_PROXIED_PATH_PREFIXES.iter().any(|prefix| {
-        pathname == *prefix
-            || pathname
+        lower == *prefix
+            || lower
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
+}
+
+/// Validates a raw request path before proxying upstream, blocking traversal, dot-segments,
+/// backslashes, leading `//`, encoded separators, and T3 backend-proxied prefixes even under
+/// percent-encoding or WHATWG URL normalization.
+///
+/// # Errors
+/// Returns `400 Bad Request` for malformed/traversal paths and `404 Not Found` for
+/// backend-proxied or internal paths.
+pub fn validate_proxy_path(raw_path: &str) -> Result<(), StatusCode> {
+    if !raw_path.starts_with('/')
+        || raw_path.starts_with("//")
+        || raw_path.contains('\\')
+        || raw_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if raw_path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let decoded = percent_decode_path(raw_path).ok_or(StatusCode::BAD_REQUEST)?;
+    if decoded.starts_with("//")
+        || decoded.contains('\\')
+        || decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || decoded.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    // Also verify the exact path WHATWG `url::Url` (used by `reqwest`) produces.
+    let parsed = reqwest::Url::parse(&format!("http://127.0.0.1{raw_path}"))
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let normalized = parsed.path();
+    let normalized_decoded = percent_decode_path(normalized).ok_or(StatusCode::BAD_REQUEST)?;
+
+    for candidate in [
+        raw_path,
+        decoded.as_str(),
+        normalized,
+        normalized_decoded.as_str(),
+    ] {
+        let lower = candidate.to_ascii_lowercase();
+        if is_dev_proxied_path(&lower)
+            || lower == DESKTOP_FRONTEND_WATCH_PATH
+            || lower == "/__mixtape__"
+            || lower.starts_with("/__mixtape__/")
+        {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
+    Ok(())
+}
+
+/// Decodes `%XX` escapes in a URL path. Rejects malformed escapes and percent-encoded path
+/// separators (`%2f` / `%5c`) or NUL bytes (`%00`).
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            let b = (hi << 4) | lo;
+            if matches!(b, 0x00 | b'/' | b'\\') {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Extracts and validates the 32-hex T3 Desktop challenge header, if present.
@@ -62,11 +152,33 @@ fn extract_challenge(headers: &HeaderMap) -> Option<String> {
     crypto::valid_challenge(val).then(|| val.to_owned())
 }
 
+fn is_same_origin_fetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"))
+}
+
+fn apply_security_headers(headers: &mut HeaderMap) {
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+}
+
 /// Handles `GET /@t3code/desktop-frontend`: signed handshake + 15-second SSE keepalive stream.
 pub(crate) async fn handle_watch(
     State(state): State<Arc<OverlayState>>,
     headers: HeaderMap,
 ) -> Response {
+    if !host_allowed(&headers, state.port()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(challenge) = extract_challenge(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -102,6 +214,7 @@ pub(crate) async fn handle_watch(
 
     let mut res = Body::new(HeartbeatBody { rx }).into_response();
     let h = res.headers_mut();
+    apply_security_headers(h);
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
@@ -125,14 +238,26 @@ pub(crate) async fn handle_watch(
 
 /// Handles `GET /__mixtape__/overlay.js`: serves the Shadow-DOM overlay JS with the ephemeral
 /// per-process API bearer token and exact loopback API base injected in memory only.
+///
+/// Requires loopback `Host` AND either T3 Desktop's 32-hex `x-t3code-desktop-frontend`
+/// challenge header or `Sec-Fetch-Site: same-origin` (stopping cross-origin `<script>`
+/// inclusion from stealing the ephemeral API token).
 pub(crate) async fn handle_overlay_js(
     State(state): State<Arc<OverlayState>>,
     req: Request,
 ) -> Response {
+    if !host_allowed(req.headers(), state.port()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if *req.method() != Method::GET {
         return method_rejected(req.headers());
     }
     let challenge = extract_challenge(req.headers());
+    if challenge.is_none() && !is_same_origin_fetch(req.headers()) {
+        let mut res = (StatusCode::FORBIDDEN, "Forbidden.\n").into_response();
+        apply_security_headers(res.headers_mut());
+        return res;
+    }
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -155,12 +280,15 @@ pub(crate) async fn handle_overlay_js(
 
 /// Fallback reverse proxy for stock T3 Code UI assets (`GET /*`).
 pub(crate) async fn handle_proxy(State(state): State<Arc<OverlayState>>, req: Request) -> Response {
+    if !host_allowed(req.headers(), state.port()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if *req.method() != Method::GET {
         return method_rejected(req.headers());
     }
     let path = req.uri().path().to_owned();
-    if is_dev_proxied_path(&path) || path == DESKTOP_FRONTEND_WATCH_PATH {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Err(status) = validate_proxy_path(&path) {
+        return status.into_response();
     }
     let path_and_query = req
         .uri()
@@ -190,21 +318,11 @@ pub(crate) async fn handle_proxy(State(state): State<Arc<OverlayState>>, req: Re
     };
 
     let (status, content_type, mut body) = upstream;
-    if body.len() > DESKTOP_FRONTEND_MAX_BYTES {
-        return signed_response(
-            &state,
-            challenge.as_deref(),
-            &path_and_query,
-            StatusCode::BAD_GATEWAY,
-            "text/plain; charset=utf-8",
-            b"Upstream response exceeded 64 MiB limit.\n".to_vec(),
-        );
-    }
-
+    // Inject into any 200 text/html SPA document carrying `</body>` (including deep routes).
     if status == StatusCode::OK
         && is_html(&content_type)
-        && (path == "/" || path == "/index.html")
         && let Ok(html) = std::str::from_utf8(&body)
+        && html.to_ascii_lowercase().contains("</body>")
     {
         body = inject_overlay_script(html).into_bytes();
     }
@@ -220,7 +338,6 @@ pub(crate) async fn handle_proxy(State(state): State<Arc<OverlayState>>, req: Re
 }
 
 fn method_rejected(headers: &HeaderMap) -> Response {
-    // T3's devProxy plugin returns 404 when a T3 challenge header is present; plain callers get 405.
     if headers.contains_key(DESKTOP_FRONTEND_HEADER) {
         StatusCode::NOT_FOUND.into_response()
     } else {
@@ -233,20 +350,50 @@ fn method_rejected(headers: &HeaderMap) -> Response {
     }
 }
 
+enum FetchError {
+    Connect(String),
+    Rejected(String),
+}
+
+impl FetchError {
+    fn message(self) -> String {
+        match self {
+            Self::Connect(m) | Self::Rejected(m) => m,
+        }
+    }
+}
+
 async fn fetch_upstream(
     state: &OverlayState,
     path_and_query: &str,
     accept: &str,
 ) -> Result<(StatusCode, String, Vec<u8>), String> {
     let origin = state.upstream.get()?;
-    match fetch_once(&state.http, &origin, path_and_query, accept).await {
+    match fetch_once(
+        &state.http,
+        &origin,
+        path_and_query,
+        accept,
+        state.max_bytes,
+    )
+    .await
+    {
         Ok(res) => Ok(res),
-        Err(first_err) => {
+        Err(FetchError::Rejected(msg)) => Err(msg),
+        Err(FetchError::Connect(first_err)) => {
             // T3 Code may have restarted on a new port; re-read server-runtime.json once.
             if let Ok(fresh_origin) = state.upstream.reload()
                 && fresh_origin != origin
             {
-                return fetch_once(&state.http, &fresh_origin, path_and_query, accept).await;
+                return fetch_once(
+                    &state.http,
+                    &fresh_origin,
+                    path_and_query,
+                    accept,
+                    state.max_bytes,
+                )
+                .await
+                .map_err(FetchError::message);
             }
             Err(first_err)
         }
@@ -258,16 +405,44 @@ async fn fetch_once(
     origin: &str,
     path_and_query: &str,
     accept: &str,
-) -> Result<(StatusCode, String, Vec<u8>), String> {
+    max_bytes: usize,
+) -> Result<(StatusCode, String, Vec<u8>), FetchError> {
     let target = format!("{origin}{path_and_query}");
-    let resp = http
+    let mut resp = http
         .get(&target)
         .timeout(Duration::from_secs(20))
         .header(header::ACCEPT, accept)
         .header(header::ACCEPT_ENCODING, "identity")
         .send()
         .await
-        .map_err(|e| format!("Couldn't reach stock T3 Code UI: {}", e.without_url()))?;
+        .map_err(|e| {
+            FetchError::Connect(format!(
+                "Couldn't reach stock T3 Code UI: {}",
+                e.without_url()
+            ))
+        })?;
+
+    // Fail closed if upstream ignored `Accept-Encoding: identity` so we never sign and serve
+    // raw compressed bytes without `Content-Encoding`.
+    for enc in resp.headers().get_all(header::CONTENT_ENCODING) {
+        let Ok(val) = enc.to_str() else {
+            return Err(FetchError::Rejected(
+                "Upstream returned unreadable Content-Encoding.".to_owned(),
+            ));
+        };
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+            return Err(FetchError::Rejected(format!(
+                "Upstream returned unsupported Content-Encoding {trimmed:?}."
+            )));
+        }
+    }
+
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(FetchError::Rejected(
+            "Upstream response exceeded size limit.".to_owned(),
+        ));
+    }
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp
@@ -276,13 +451,23 @@ async fn fetch_once(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let bytes = resp.bytes().await.map_err(|e| {
-        format!(
+
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        FetchError::Rejected(format!(
             "Couldn't read stock T3 Code UI response: {}",
             e.without_url()
-        )
-    })?;
-    Ok((status, content_type, bytes.to_vec()))
+        ))
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(FetchError::Rejected(
+                "Upstream response exceeded size limit.".to_owned(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((status, content_type, body))
 }
 
 fn is_html(content_type: &str) -> bool {
@@ -328,7 +513,7 @@ fn signed_response(
     });
     let mut res = (status, body).into_response();
     let h = res.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_security_headers(h);
     if !content_type.is_empty()
         && let Ok(ct) = HeaderValue::from_str(content_type)
     {
@@ -374,30 +559,53 @@ mod tests {
         assert!(injected.contains(
             "<div id=\"root\"></div><script type=\"module\" src=\"/__mixtape__/overlay.js\"></script>\n</body>"
         ));
-        // Idempotent: never injects twice.
         assert_eq!(inject_overlay_script(&injected), injected);
     }
 
     #[test]
-    fn recognizes_dev_proxied_prefixes_exactly() {
+    fn recognizes_dev_proxied_prefixes_and_blocks_normalization_bypasses() {
         for p in [
             "/api",
             "/api/v1",
+            "/API/v1",
             "/oauth/cb",
             "/.well-known/openid",
             "/ws",
             "/mcp/test",
+            "/%61pi/threads",
+            "/%77s",
+            "/@t3code/desktop-frontend",
+            "/__mixtape__/api/status",
         ] {
-            assert!(is_dev_proxied_path(p), "{p}");
+            assert_eq!(
+                validate_proxy_path(p),
+                Err(StatusCode::NOT_FOUND),
+                "expected 404 for {p}"
+            );
         }
         for p in [
+            "/x/../api/threads",
+            "//api/threads",
+            "/./api/threads",
+            "/%2e%2e/api/threads",
+            "/foo%2fbar",
+            "/foo\\bar",
+            "/%zz",
+        ] {
+            assert_eq!(
+                validate_proxy_path(p),
+                Err(StatusCode::BAD_REQUEST),
+                "expected 400 for {p}"
+            );
+        }
+        for ok in [
             "/",
             "/index.html",
+            "/threads/abc-123",
             "/assets/app.js",
             "/apiv2",
-            "/__mixtape__/overlay.js",
         ] {
-            assert!(!is_dev_proxied_path(p), "{p}");
+            assert_eq!(validate_proxy_path(ok), Ok(()), "expected Ok for {ok}");
         }
     }
 }

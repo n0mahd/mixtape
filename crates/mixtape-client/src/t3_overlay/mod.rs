@@ -40,6 +40,8 @@ pub struct OverlayState {
     port: AtomicU16,
     /// Heartbeat cadence for `/@t3code/desktop-frontend` (15s in production; shorter in tests).
     pub heartbeat: Duration,
+    /// Maximum upstream response bytes buffered before aborting with `502` (64 MiB default).
+    pub max_bytes: usize,
     /// Optional test override `(hub_origin, gateway_token)` bypassing disk lookup.
     pub gateway_override: Option<(String, Zeroizing<String>)>,
     /// True while a local sync pass triggered from the drawer is running.
@@ -84,6 +86,7 @@ impl OverlayState {
             http,
             port: AtomicU16::new(port),
             heartbeat: proxy::DESKTOP_FRONTEND_HEARTBEAT,
+            max_bytes: proxy::DESKTOP_FRONTEND_MAX_BYTES,
             gateway_override: None,
             syncing: AtomicBool::new(false),
             disable_local_sync: false,

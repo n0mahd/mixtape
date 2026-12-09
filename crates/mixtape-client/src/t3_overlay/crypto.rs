@@ -16,8 +16,7 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ml_dsa::{
-    EncodedVerifyingKey, ExpandedSigningKey, Keypair as _, MlDsa44, Seed, Signature, SigningKey,
-    VerifyingKey,
+    EncodedVerifyingKey, Keypair as _, MlDsa44, Seed, Signature, SigningKey, VerifyingKey,
 };
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
@@ -47,8 +46,8 @@ pub const SPKI_DER_LEN: usize = ML_DSA_44_SPKI_PREFIX.len() + VERIFYING_KEY_LEN;
 ///
 /// Deliberately redacts all secret key material and the API token in [`fmt::Debug`].
 pub struct OverlayIdentity {
-    /// Heap-allocated expanded signing key (zeroized on drop via `ml-dsa`'s `zeroize` feature).
-    signing: Box<ExpandedSigningKey<MlDsa44>>,
+    /// FIPS 204 ML-DSA-44 signing key (expanded key is heap-boxed and zeroized on drop).
+    signing: SigningKey<MlDsa44>,
     /// Base64url-encoded (no padding) DER SPKI of the ML-DSA-44 public key.
     public_key_b64url: String,
     /// Human-readable fingerprint shown by T3 Desktop during **Trust and Use**.
@@ -88,13 +87,11 @@ impl OverlayIdentity {
     /// If OS randomness is unavailable for the ephemeral API token.
     pub fn from_seed(seed_bytes: &Zeroizing<[u8; SEED_LEN]>) -> Result<Self, String> {
         let seed = Zeroizing::new(Seed::from(**seed_bytes));
-        let vk_raw = SigningKey::<MlDsa44>::from_seed(&seed)
-            .verifying_key()
-            .encode();
+        let signing = SigningKey::<MlDsa44>::from_seed(&seed);
+        let vk_raw = signing.verifying_key().encode();
         let spki = encode_spki_der(vk_raw.as_slice());
         let public_key_b64url = URL_SAFE_NO_PAD.encode(&spki);
         let fingerprint = compute_fingerprint(&public_key_b64url);
-        let signing = Box::new(ExpandedSigningKey::<MlDsa44>::from_seed(&seed));
         let instance = uuid::Uuid::new_v4().to_string();
         let api_token = fresh_api_token()?;
         Ok(Self {
@@ -173,6 +170,7 @@ impl OverlayIdentity {
         // Pure ML-DSA-44 with empty context (matches NodeCrypto.sign(null, payload, key)).
         let sig = self
             .signing
+            .expanded_key()
             .sign_deterministic(payload, b"")
             .map_err(|e| format!("ML-DSA-44 signing failed: {e}"))?;
         Ok(URL_SAFE_NO_PAD.encode(sig.encode().as_slice()))
@@ -180,11 +178,40 @@ impl OverlayIdentity {
 }
 
 /// Loads the persistent 32-byte ML-DSA-44 seed from `path` or generates and stores one
-/// atomically with mode `0600` in a `0700` parent directory.
+/// atomically with mode `0600` in a `0700` parent directory. Refuses symlinks and
+/// non-regular files, and enforces mode `0600` on existing seed files.
 fn load_or_create_seed(path: &Path) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let bytes = Zeroizing::new(bytes);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{} is a symlink; refusing to load overlay signing key",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "{} is not a regular file; refusing to load overlay signing key",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                        .map_err(|e| {
+                            format!(
+                                "couldn't tighten permissions on {} to 0600: {e}",
+                                path.display()
+                            )
+                        })?;
+                }
+            }
+            let bytes = Zeroizing::new(
+                std::fs::read(path)
+                    .map_err(|e| format!("couldn't read {}: {e}", path.display()))?,
+            );
             if bytes.len() != SEED_LEN {
                 return Err(format!(
                     "{} has {} bytes, expected {SEED_LEN}-byte ML-DSA-44 seed",
@@ -203,7 +230,7 @@ fn load_or_create_seed(path: &Path) -> Result<Zeroizing<[u8; SEED_LEN]>, String>
                 .map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
             Ok(arr)
         }
-        Err(e) => Err(format!("couldn't read {}: {e}", path.display())),
+        Err(e) => Err(format!("couldn't inspect {}: {e}", path.display())),
     }
 }
 
@@ -433,5 +460,31 @@ mod tests {
         assert!(dbg.contains("<redacted>"), "{dbg}");
         assert!(id.verify_api_token(id.api_token()));
         assert!(!id.verify_api_token("wrong"));
+    }
+
+    #[test]
+    fn signing_key_stays_heap_boxed_and_symlink_seed_is_refused() {
+        assert!(
+            std::mem::size_of::<SigningKey<MlDsa44>>() < 1024,
+            "SigningKey<MlDsa44> grew on stack: {} bytes",
+            std::mem::size_of::<SigningKey<MlDsa44>>()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real-seed.bin");
+        std::fs::write(&target, [0x11u8; SEED_LEN]).unwrap();
+        let link = tmp.path().join("t3-overlay-key.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = OverlayIdentity::load_or_create(&link).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+
+        // Existing overly permissive regular file is tightened back to 0600 on load.
+        let loose = tmp.path().join("loose-seed.bin");
+        std::fs::write(&loose, [0x22u8; SEED_LEN]).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = OverlayIdentity::load_or_create(&loose).unwrap();
+        let mode = std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

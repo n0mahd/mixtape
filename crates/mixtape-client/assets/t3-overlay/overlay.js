@@ -127,11 +127,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       box-sizing: border-box;
     }
 
-    /* Floating Tactile Studio Pill */
+    /* Floating Tactile Studio Pill (bottom-left default avoids T3's bottom-right send button & top-right window controls) */
     .mx-pill {
       pointer-events: auto;
       position: fixed;
-      right: 16px;
+      left: 16px;
       bottom: 14px;
       display: inline-flex;
       align-items: center;
@@ -983,6 +983,16 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     return data;
   }
 
+  function safeHttpUrl(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    try {
+      const u = new URL(raw);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+    } catch {
+      return "";
+    }
+  }
+
   function encodePath(str) {
     return String(str)
       .split("/")
@@ -1041,6 +1051,21 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.bindGlobalEvents();
       this.refreshStatus();
       this.pollTimer = window.setInterval(() => this.refreshStatus(), 30000);
+    }
+
+    clampPillPos() {
+      const rect = this.pill.getBoundingClientRect();
+      const width = rect.width || 130;
+      const height = rect.height || 32;
+      const curLeft = parseInt(this.pill.style.left, 10);
+      const curBottom = parseInt(this.pill.style.bottom, 10);
+      if (Number.isNaN(curLeft) && Number.isNaN(curBottom)) return;
+      const maxLeft = Math.max(8, window.innerWidth - width - 8);
+      const maxBottom = Math.max(8, window.innerHeight - height - 8);
+      const left = Math.min(maxLeft, Math.max(8, Number.isNaN(curLeft) ? 16 : curLeft));
+      const bottom = Math.min(maxBottom, Math.max(8, Number.isNaN(curBottom) ? 14 : curBottom));
+      this.pill.style.left = `${Math.round(left)}px`;
+      this.pill.style.bottom = `${Math.round(bottom)}px`;
     }
 
     attachHost() {
@@ -1203,8 +1228,25 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       let moved = false;
       let startX = 0;
       let startY = 0;
-      let origRight = 16;
+      let origLeft = 16;
       let origBottom = 14;
+
+      const cancelDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        try {
+          this.pill.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      };
+
+      this.pill.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          this.setOpen(!this.state.open);
+        }
+      });
 
       this.pill.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
@@ -1213,7 +1255,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         startX = e.clientX;
         startY = e.clientY;
         const rect = this.pill.getBoundingClientRect();
-        origRight = Math.max(8, window.innerWidth - rect.right);
+        origLeft = Math.max(8, rect.left);
         origBottom = Math.max(8, window.innerHeight - rect.bottom);
         this.pill.setPointerCapture(e.pointerId);
       });
@@ -1225,28 +1267,25 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (!moved && Math.hypot(dx, dy) < 5) return;
         moved = true;
         const rect = this.pill.getBoundingClientRect();
-        const maxRight = Math.max(8, window.innerWidth - rect.width - 8);
+        const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
         const maxBottom = Math.max(8, window.innerHeight - rect.height - 8);
-        const right = Math.min(maxRight, Math.max(8, origRight - dx));
+        const left = Math.min(maxLeft, Math.max(8, origLeft + dx));
         const bottom = Math.min(maxBottom, Math.max(8, origBottom - dy));
-        this.pill.style.right = `${Math.round(right)}px`;
+        this.pill.style.left = `${Math.round(left)}px`;
         this.pill.style.bottom = `${Math.round(bottom)}px`;
       });
 
+      this.pill.addEventListener("pointercancel", cancelDrag);
+
       this.pill.addEventListener("pointerup", (e) => {
         if (!dragging) return;
-        dragging = false;
-        try {
-          this.pill.releasePointerCapture(e.pointerId);
-        } catch {
-          // ignore
-        }
+        cancelDrag(e);
         if (moved) {
           try {
             localStorage.setItem(
               POS_KEY,
               JSON.stringify({
-                right: parseInt(this.pill.style.right, 10) || 16,
+                left: parseInt(this.pill.style.left, 10) || 16,
                 bottom: parseInt(this.pill.style.bottom, 10) || 14,
               }),
             );
@@ -1264,10 +1303,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         const raw = localStorage.getItem(POS_KEY);
         if (!raw) return;
         const parsed = JSON.parse(raw);
-        if (typeof parsed.right === "number" && typeof parsed.bottom === "number") {
-          const right = Math.min(Math.max(8, parsed.right), Math.max(8, window.innerWidth - 140));
+        if (typeof parsed.left === "number" && typeof parsed.bottom === "number") {
+          const left = Math.min(Math.max(8, parsed.left), Math.max(8, window.innerWidth - 140));
           const bottom = Math.min(Math.max(8, parsed.bottom), Math.max(8, window.innerHeight - 44));
-          this.pill.style.right = `${right}px`;
+          this.pill.style.left = `${left}px`;
           this.pill.style.bottom = `${bottom}px`;
         }
       } catch {
@@ -1276,7 +1315,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     bindGlobalEvents() {
-      window.addEventListener("keydown", (e) => {
+      this._onKeydown = (e) => {
         if (e.key === "Escape" && this.state.open) {
           e.preventDefault();
           this.setOpen(false);
@@ -1294,34 +1333,58 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             this.saveActiveItem();
           }
         }
-      });
+      };
+      window.addEventListener("keydown", this._onKeydown);
 
-      const syncTheme = () => {
+      this._onResize = () => this.clampPillPos();
+      window.addEventListener("resize", this._onResize);
+
+      this._syncTheme = () => {
         this.root.setAttribute("data-theme", detectTheme());
       };
-      if (window.matchMedia) {
-        window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncTheme);
+      this._mql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+      if (this._mql) {
+        this._mql.addEventListener("change", this._syncTheme);
       }
-      const themeObserver = new MutationObserver(syncTheme);
-      themeObserver.observe(document.documentElement, {
+      this._themeObserver = new MutationObserver(this._syncTheme);
+      this._themeObserver.observe(document.documentElement, {
         attributes: true,
         attributeFilter: ["class", "data-theme", "style"],
       });
 
       // Keep host mounted if T3's React ever re-renders document.body.
-      let reattachTimer = null;
-      const bodyObserver = new MutationObserver(() => {
-        if (reattachTimer) return;
-        reattachTimer = window.setTimeout(() => {
-          reattachTimer = null;
+      this._reattachTimer = null;
+      this._bodyObserver = new MutationObserver(() => {
+        if (this._reattachTimer) return;
+        this._reattachTimer = window.setTimeout(() => {
+          this._reattachTimer = null;
           if (document.body && !document.body.contains(this.host)) {
             document.body.appendChild(this.host);
           }
         }, 120);
       });
       if (document.body) {
-        bodyObserver.observe(document.body, { childList: true });
+        this._bodyObserver.observe(document.body, { childList: true });
       }
+
+      this._onPageHide = () => this.destroy();
+      window.addEventListener("pagehide", this._onPageHide, { once: true });
+    }
+
+    destroy() {
+      if (this.pollTimer) {
+        window.clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      }
+      if (this._reattachTimer) {
+        window.clearTimeout(this._reattachTimer);
+        this._reattachTimer = null;
+      }
+      if (this._onKeydown) window.removeEventListener("keydown", this._onKeydown);
+      if (this._onResize) window.removeEventListener("resize", this._onResize);
+      if (this._mql && this._syncTheme) this._mql.removeEventListener("change", this._syncTheme);
+      if (this._themeObserver) this._themeObserver.disconnect();
+      if (this._bodyObserver) this._bodyObserver.disconnect();
     }
 
     setBanner(kind, text) {
@@ -1372,10 +1435,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.drawerStatusText.textContent =
         st.release && stateKey === "synced" ? `${label} · #${st.release}` : label;
 
-      if (st.hub_url) {
-        this.hubLink.href = st.hub_url;
+      const safeHub = safeHttpUrl(st.hub_url);
+      if (safeHub) {
+        this.hubLink.href = safeHub;
         this.hubLink.classList.remove("mx-hidden");
       } else {
+        this.hubLink.removeAttribute("href");
         this.hubLink.classList.add("mx-hidden");
       }
       this.syncBtn.disabled = this.state.syncing;
@@ -1644,7 +1709,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     renderHooksList() {
       const data = this.state.items.hooks;
       const list = (data && data.hooks) || [];
-      const hubUrl = (data && data.hub_url) || (this.state.status.hub_url ? `${this.state.status.hub_url}/hooks` : "");
+      const hubUrl = safeHttpUrl(
+        (data && data.hub_url) || (this.state.status.hub_url ? `${this.state.status.hub_url}/hooks` : ""),
+      );
       this.body.appendChild(
         el(
           "div",
@@ -1699,7 +1766,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     renderMcpList() {
       const data = this.state.items.mcp;
-      const hubUrl = (data && data.hub_url) || (this.state.status.hub_url ? `${this.state.status.hub_url}/mcp` : "");
+      const hubUrl = safeHttpUrl(
+        (data && data.hub_url) || (this.state.status.hub_url ? `${this.state.status.hub_url}/mcp` : ""),
+      );
       this.body.appendChild(
         el(
           "div",
@@ -1759,8 +1828,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       );
     }
 
-    async openSkill(scope, name) {
-      this.setBanner(null, null);
+    async openSkill(scope, name, preserveBanner = false) {
+      if (!preserveBanner) this.setBanner(null, null);
       this.state.loading = true;
       this.renderBody();
       try {
@@ -1815,8 +1884,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
     }
 
-    async openMemory(name) {
-      this.setBanner(null, null);
+    async openMemory(name, preserveBanner = false) {
+      if (!preserveBanner) this.setBanner(null, null);
       this.state.loading = true;
       this.renderBody();
       try {
@@ -1856,7 +1925,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           badge: data.scope || scope,
           hookToml: data.hook_toml || "",
           runSh: data.run_sh || "",
-          hubUrl: data.hub_url || hubUrl,
+          hubUrl: safeHttpUrl(data.hub_url || hubUrl),
           readonly: true,
         };
       } catch (err) {
@@ -2156,7 +2225,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             });
             this.state.items.skills = null;
             this.setBanner("ok", "Saved · Syncing to machines.");
-            await this.openSkill(v.scope || "private", slug);
+            await this.openSkill(v.scope || "private", slug, true);
           } else {
             await api(`/memory/${encodePath(slug)}`, {
               method: "PUT",
@@ -2164,7 +2233,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             });
             this.state.items.memory = null;
             this.setBanner("ok", "Saved · Syncing to machines.");
-            await this.openMemory(slug);
+            await this.openMemory(slug, true);
           }
           this.refreshStatus();
         } catch (err) {

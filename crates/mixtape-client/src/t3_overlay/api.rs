@@ -108,11 +108,40 @@ async fn api_gate(State(state): State<Arc<OverlayState>>, req: Request, next: Ne
     res
 }
 
-fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
+pub(crate) fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+fn validate_segment(val: &str, label: &str) -> Result<(), String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\'])
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!("Invalid {label}."));
+    }
+    Ok(())
+}
+
+fn validate_rel_path(val: &str, label: &str) -> Result<String, String> {
+    let cleaned = val.trim().trim_start_matches('/');
+    if cleaned.is_empty()
+        || cleaned.len() > 512
+        || cleaned.contains('\\')
+        || cleaned.chars().any(char::is_control)
+        || cleaned
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("Invalid {label}."));
+    }
+    Ok(cleaned.to_owned())
 }
 
 fn allowed_origin(headers: &HeaderMap, port: u16) -> Option<String> {
@@ -160,19 +189,14 @@ fn resolve_gateway(state: &OverlayState) -> Result<(String, Zeroizing<String>), 
     }
     let config = Config::load(&state.paths.config)?;
     let token_path = state.paths.home.join(gateway::DIR).join("token");
-    let token = std::fs::read_to_string(&token_path)
-        .map_err(|_| {
-            "No gateway token on this machine yet. Run `mxtp run` after pairing.".to_owned()
-        })?
-        .trim()
-        .to_owned();
+    let raw = Zeroizing::new(std::fs::read_to_string(&token_path).map_err(|_| {
+        "No gateway token on this machine yet. Run `mxtp run` after pairing.".to_owned()
+    })?);
+    let token = Zeroizing::new(raw.trim().to_owned());
     if token.is_empty() {
         return Err("Gateway token file is empty. Run `mxtp run`.".to_owned());
     }
-    Ok((
-        config.hub.trim_end_matches('/').to_owned(),
-        Zeroizing::new(token),
-    ))
+    Ok((config.hub.trim_end_matches('/').to_owned(), token))
 }
 
 fn resolve_hub_origin(state: &OverlayState) -> Option<String> {
@@ -219,11 +243,12 @@ async fn call_mcp_tool(
         }
     });
 
+    let auth_header = Zeroizing::new(format!("Bearer {}", token.as_str()));
     let resp = state
         .http
         .post(&url)
         .timeout(timeout)
-        .header("Authorization", format!("Bearer {}", token.as_str()))
+        .header("Authorization", auth_header.as_str())
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .json(&body)
@@ -425,9 +450,17 @@ async fn read_skill(
     Path((scope, name)): Path<(String, String)>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
+    if let Err(msg) =
+        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
     let mut args = json!({ "scope": scope, "name": name });
     if let Some(file) = q.file.filter(|f| !f.trim().is_empty()) {
-        args["file"] = Value::String(file);
+        match validate_rel_path(&file, "file path") {
+            Ok(clean) => args["file"] = Value::String(clean),
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+        }
     }
     match call_mcp_tool(&state, "read_skill", args, Duration::from_secs(20)).await {
         Ok(v) => Json(v).into_response(),
@@ -447,6 +480,11 @@ async fn upsert_skill(
     Path((scope, name)): Path<(String, String)>,
     Json(body): Json<UpsertSkillBody>,
 ) -> Response {
+    if let Err(msg) =
+        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
     let mut args = json!({
         "scope": scope,
         "name": name,
@@ -465,6 +503,11 @@ async fn delete_skill(
     State(state): State<Arc<OverlayState>>,
     Path((scope, name)): Path<(String, String)>,
 ) -> Response {
+    if let Err(msg) =
+        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
     let args = json!({ "scope": scope, "name": name });
     match call_mcp_tool(&state, "delete_skill", args, Duration::from_secs(20)).await {
         Ok(v) => Json(v).into_response(),
@@ -507,7 +550,10 @@ async fn list_memory(
 }
 
 async fn read_memory(State(state): State<Arc<OverlayState>>, Path(name): Path<String>) -> Response {
-    let name = name.trim_start_matches('/').to_owned();
+    let name = match validate_rel_path(&name, "memory note name") {
+        Ok(clean) => clean,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     let args = json!({ "name": name });
     match call_mcp_tool(&state, "read_memory", args, Duration::from_secs(20)).await {
         Ok(v) => Json(v).into_response(),
@@ -525,7 +571,10 @@ async fn upsert_memory(
     Path(name): Path<String>,
     Json(body): Json<ContentBody>,
 ) -> Response {
-    let name = name.trim_start_matches('/').to_owned();
+    let name = match validate_rel_path(&name, "memory note name") {
+        Ok(clean) => clean,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     let args = json!({ "name": name, "content": body.content });
     match call_mcp_tool(&state, "upsert_memory", args, Duration::from_secs(20)).await {
         Ok(v) => Json(v).into_response(),
@@ -551,6 +600,11 @@ async fn read_instruction(
     State(state): State<Arc<OverlayState>>,
     Path((scope, file)): Path<(String, String)>,
 ) -> Response {
+    if let Err(msg) =
+        validate_segment(&scope, "scope").and_then(|()| validate_segment(&file, "instruction file"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
     let args = json!({ "scope": scope, "file": file });
     match call_mcp_tool(&state, "read_instruction", args, Duration::from_secs(20)).await {
         Ok(v) => Json(v).into_response(),
@@ -563,6 +617,11 @@ async fn upsert_instruction(
     Path((scope, file)): Path<(String, String)>,
     Json(body): Json<ContentBody>,
 ) -> Response {
+    if let Err(msg) =
+        validate_segment(&scope, "scope").and_then(|()| validate_segment(&file, "instruction file"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
     let args = json!({ "scope": scope, "file": file, "content": body.content });
     match call_mcp_tool(&state, "upsert_instruction", args, Duration::from_secs(20)).await {
         Ok(v) => Json(v).into_response(),
@@ -595,6 +654,11 @@ async fn read_hook(
     State(state): State<Arc<OverlayState>>,
     Path((scope, name)): Path<(String, String)>,
 ) -> Response {
+    if let Err(msg) =
+        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "hook name"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
     let args = json!({ "scope": scope, "name": name });
     match call_mcp_tool(&state, "read_hook", args, Duration::from_secs(20)).await {
         Ok(mut v) => {

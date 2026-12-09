@@ -782,3 +782,329 @@ fn canonical_fingerprint_matches_t3_code_format() {
     assert!(fp.chars().all(|c| c.is_ascii_hexdigit() || c == ' '));
     assert_eq!(fp.split(' ').count(), 6);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn rev30_security_hardening_overlay_js_paths_streaming_encoding_spa_and_api_params() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let upstream_router = Router::new()
+        .route(
+            "/threads/123",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<!doctype html><html><body><div id=\"spa\">Thread 123</div></body></html>",
+                )
+            }),
+        )
+        .route(
+            "/fragment",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<div>partial fragment</div>",
+                )
+            }),
+        )
+        .route(
+            "/gzipped",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/plain"),
+                        (header::CONTENT_ENCODING, "gzip"),
+                    ],
+                    b"\x1f\x8b\x08\x00fake-gzip".to_vec(),
+                )
+            }),
+        )
+        .route(
+            "/too-big-cl",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                    vec![b'A'; 4096],
+                )
+            }),
+        )
+        .route(
+            "/too-big-stream",
+            get(|| async {
+                struct ChanBody {
+                    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+                }
+                impl http_body::Body for ChanBody {
+                    type Data = axum::body::Bytes;
+                    type Error = std::io::Error;
+                    fn poll_frame(
+                        mut self: std::pin::Pin<&mut Self>,
+                        cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+                    {
+                        self.rx
+                            .poll_recv(cx)
+                            .map(|opt| opt.map(|res| res.map(http_body::Frame::data)))
+                    }
+                }
+                // Chunked response without Content-Length exceeding 2048 bytes.
+                let (tx, rx) =
+                    tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    for _ in 0..8 {
+                        if tx
+                            .send(Ok(axum::body::Bytes::from(vec![b'B'; 512])))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                (
+                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                    axum::body::Body::new(ChanBody { rx }),
+                )
+            }),
+        )
+        .fallback(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "SHOULD_NOT_BE_REACHED")
+            }
+        });
+    let (upstream_port, _up_handle) = spawn_router(upstream_router).await;
+
+    let gw_log = Arc::new(MockGatewayCalls::default());
+    let gw_router = Router::new()
+        .route("/gateway/mixtape", post(mock_gateway_handler))
+        .with_state(Arc::clone(&gw_log));
+    let (gw_port, _gw_handle) = spawn_router(gw_router).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let overlay_port = listener.local_addr().unwrap().port();
+    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+    let token = identity.api_token().to_owned();
+
+    let mut state = OverlayState::with_parts(
+        paths,
+        identity,
+        UpstreamOrigin::fixed(&format!("http://127.0.0.1:{upstream_port}"), overlay_port),
+        overlay_port,
+    )
+    .unwrap();
+    state.max_bytes = 2048;
+    state.gateway_override = Some((
+        format!("http://127.0.0.1:{gw_port}"),
+        Zeroizing::new("atg_test_gateway_token".to_owned()),
+    ));
+    state.disable_local_sync = true;
+    let state = Arc::new(state);
+    let overlay_router = app(Arc::clone(&state));
+    let _overlay_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, overlay_router).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. overlay.js rejects bad Host and cross-origin/missing-header requests without leaking token.
+    let bad_host_js = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
+        ))
+        .header(header::HOST, "evil.example:47391")
+        .header(DESKTOP_FRONTEND_HEADER, "0123456789abcdef0123456789abcdef")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host_js.status(), StatusCode::FORBIDDEN);
+    assert!(!bad_host_js.text().await.unwrap().contains(&token));
+
+    let cross_site_js = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
+        ))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site_js.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        cross_site_js
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        cross_site_js
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    assert!(!cross_site_js.text().await.unwrap().contains(&token));
+
+    let bare_js = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare_js.status(), StatusCode::FORBIDDEN);
+    assert!(!bare_js.text().await.unwrap().contains(&token));
+
+    // Same-origin fetch succeeds with CORP + nosniff.
+    let same_origin_js = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
+        ))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_origin_js.status(), StatusCode::OK);
+    assert_eq!(
+        same_origin_js
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        same_origin_js
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    assert!(same_origin_js.text().await.unwrap().contains(&token));
+
+    // Bad Host is also rejected on / and /@t3code/desktop-frontend.
+    let bad_host_root = client
+        .get(format!("http://127.0.0.1:{overlay_port}/threads/123"))
+        .header(header::HOST, "evil.example:47391")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host_root.status(), StatusCode::FORBIDDEN);
+
+    let bad_host_watch = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{DESKTOP_FRONTEND_WATCH_PATH}"
+        ))
+        .header(header::HOST, "evil.example:47391")
+        .header(DESKTOP_FRONTEND_HEADER, "0123456789abcdef0123456789abcdef")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host_watch.status(), StatusCode::FORBIDDEN);
+
+    // 2. Path-normalization bypass attempts (sent raw over TCP so reqwest doesn't pre-normalize).
+    for raw_target in [
+        "/x/../api/threads",
+        "//api/threads",
+        "/%61pi/threads",
+        "/%2e%2e/api/threads",
+        "/foo\\bar",
+    ] {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", overlay_port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET {raw_target} HTTP/1.1\r\nHost: 127.0.0.1:{overlay_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let status_line = String::from_utf8_lossy(&resp)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        assert!(
+            status_line.contains(" 400 ") || status_line.contains(" 404 "),
+            "expected 400/404 for {raw_target}, got {status_line}"
+        );
+    }
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "bypass paths must never reach upstream"
+    );
+
+    // 3. Oversized responses (Content-Length and chunked stream) fail closed with 502.
+    for path in ["/too-big-cl", "/too-big-stream"] {
+        let r = client
+            .get(format!("http://127.0.0.1:{overlay_port}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{path}");
+    }
+
+    // 4. Non-identity Content-Encoding from upstream fails closed with 502.
+    let gz = client
+        .get(format!("http://127.0.0.1:{overlay_port}/gzipped"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz.status(), StatusCode::BAD_GATEWAY);
+
+    // 5. Deep SPA HTML route receives injected overlay script; fragment without </body> is untouched.
+    let spa = client
+        .get(format!("http://127.0.0.1:{overlay_port}/threads/123"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+    let spa_html = spa.text().await.unwrap();
+    assert!(spa_html.contains("Thread 123"));
+    assert!(spa_html.contains(OVERLAY_SCRIPT_PATH));
+
+    let frag = client
+        .get(format!("http://127.0.0.1:{overlay_port}/fragment"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frag.status(), StatusCode::OK);
+    assert!(!frag.text().await.unwrap().contains(OVERLAY_SCRIPT_PATH));
+
+    // 6. Local API path-parameter validation rejects traversal/control/backslash with 400 before gateway.
+    for bad_api in [
+        "/__mixtape__/api/skills/private/deploy?file=../secret",
+        "/__mixtape__/api/skills/private/bad%5Cname",
+        "/__mixtape__/api/memory/notes%2F..%2Fsecret",
+        "/__mixtape__/api/instructions/global/AGENTS%5Cmd",
+    ] {
+        let r = client
+            .get(format!("http://127.0.0.1:{overlay_port}{bad_api}"))
+            .header(header::ORIGIN, "t3code://app")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad_api}");
+    }
+    assert!(
+        gw_log.calls.lock().unwrap().is_empty(),
+        "invalid API params must be rejected locally before hitting gateway"
+    );
+}
