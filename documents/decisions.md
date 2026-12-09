@@ -4146,3 +4146,48 @@ machine fault at all: a global skill whose only project has its own skill of tha
   passes, full owner override for custom `dream` skills, and auditable run history on the
   hub.
 
+
+## 00XX · 2026-12-09 · Native in-app passkeys in Mixtape Desktop
+
+- **Context.** Mixtape Desktop renders the hub inside a system webview (`WebKitGTK` on Linux,
+  `WKWebView` on macOS, `WebView2` on Windows), which previously forced every sign-in,
+  sensitive-action confirmation, and update signature out to the system browser because
+  `WebKitGTK` lacks WebAuthn and embedded webviews cannot share browser passkey extensions.
+  With Mixtape Desktop now exposing a top-frame, exact-origin-guarded native WebAuthn bridge
+  (`window.__MIXTAPE_NATIVE_PASSKEY__` plus patched `navigator.credentials.create`/`.get` and
+  `window.PublicKeyCredential`) over scoped Tauri v2 IPC — backed by macOS Secure Enclave
+  Touch ID, zero-root Argon2id + AES-256-GCM unlock PIN on Linux/Windows, or an optional
+  Linux Polkit `pam_fprintd` helper — the hub's `passkey.js` needs to allow native taps
+  in-app while preserving seamless fallback to browser/1Password passkeys whenever no local
+  Desktop passkey is enrolled yet.
+- **Decision.**
+  - **Capability-gated in-app WebAuthn (`crates/mixtape-web/static/passkey.js`).** Gate
+    `canTap()` on `!!window.PublicKeyCredential && (!inApp || hasNativePasskey())`, where
+    `hasNativePasskey()` checks `window.__MIXTAPE_NATIVE_PASSKEY__.available`. Older Mixtape
+    Desktop builds without the bridge keep the exact browser hand-off behavior unchanged, and
+    no CSP changes are required because Desktop uses scoped Tauri IPC rather than loopback
+    HTTP.
+  - **Seamless fallback only on `err.mixtapeNoLocalPasskey === true`.** When native
+    `navigator.credentials.get` rejects immediately without prompting because no local
+    Desktop passkey matches (`err.mixtapeNoLocalPasskey === true`), sign-in (`signIn`) and
+    sensitive-action confirmations (`form[data-confirm]` and `enrol`'s `data-confirm` gate)
+    fall back transparently to the existing browser hand-off (`handOff` / `confirmHandOff`),
+    letting an existing owner authorize enrolling Mixtape Desktop on first try. Direct
+    signing flows (`send` and background-sync `unlockSync`) surface a clear inline message
+    linking to **Add this app as a passkey** (`#passkeys` / `/settings#passkeys`) or
+    **open in your browser**. Genuine user cancellations (`NotAllowedError` / `AbortError`
+    without `mixtapeNoLocalPasskey`) never trigger browser fallback and always show the
+    standard cancelled message.
+  - **Calm Settings → Passkeys enrolment prompt (Desktop-only).** Inside Mixtape Desktop
+    with native passkeys, `passkey.js` asynchronously queries
+    `window.__MIXTAPE_NATIVE_PASSKEY__.status()` on `#passkeys` and renders either a quiet
+    inline row offering **Add this app as a passkey** (prefilling `Mixtape Desktop` and
+    starting enrolment) or a quiet readiness line naming the active backend (`Touch ID`,
+    `Touch ID via Polkit`, or `encrypted unlock PIN`). Regular browser visitors see zero
+    added DOM or visual clutter.
+- **Consequences.** Mixtape Desktop owners can sign in, confirm sensitive actions, resume
+  background sync, and sign updates natively inside the app without losing compatibility
+  with browser passkey managers (such as 1Password) or older Desktop builds, and without
+  weakening the hub's CSP or passkey security boundaries.
+
+

@@ -2214,7 +2214,7 @@ In both modes, every browser write requires an authenticated passkey session (24
 
 - **Unified across passkey taps, browser, and Mixtape Desktop:** Any real passkey tap — signing in, confirming a sensitive action, sending a signed update, or enabling/resuming background sync — refreshes the owner's verification window across all active browser and Mixtape Desktop sessions. When the window is active, Mixtape Desktop completes sensitive actions directly without an extra browser hand-off.
 - **Easy to tighten, guarded to loosen:** Shortening the window clamps any active unlocked period immediately, and clicking **Lock now** clears the verification window across all sessions at once (no passkey tap required). Lengthening the window requires passkey confirmation. Removing a passkey or clicking **Sign out everywhere** also clears the verification window immediately.
-- **Hard boundaries stay per-tap:** Signing a brand-new Mixtape Desktop session into the hub still requires a fresh browser passkey tap (with a 6-digit confirmation code), and updates that change trusted passkeys or signed `mxtp` builds always require a direct hardware passkey signature.
+- **Hard boundaries stay per-tap:** Signing a brand-new Mixtape Desktop session into the hub still requires a fresh passkey tap — either with a passkey saved in Mixtape Desktop or via the browser confirmation code — and updates that change trusted passkeys or signed `mxtp` builds always require a direct passkey signature.
 
 ## Passkeys, background sync, and verified updates
 
@@ -2227,6 +2227,17 @@ Every update (`Manifest`) is a numbered JSON snapshot pinning each store reposit
 
 > [!WARNING]
 > **Understand the background sync trade-off:** While background sync is enabled, any commit to your knowledge repo — including one written by an agent through `/gateway/mixtape` or via a CLI token — reaches your paired machines automatically (including hooks and MCP servers, and hub-run MCP servers start immediately). If you want to review every change manually before it leaves the hub, keep background sync **Paused** and use **Settings → Updates → Send update** with your passkey.
+
+## Native in-app passkeys in Mixtape Desktop
+
+Mixtape Desktop supports native WebAuthn passkeys directly inside the app window so you can sign in, confirm sensitive actions, resume background sync, and sign updates without switching to your system browser:
+
+- **Scoped, origin-locked bridge:** Passkey calls stay inside Mixtape Desktop over a scoped Tauri IPC channel (never a local HTTP port) restricted to the hub window's top frame on your exact paired hub origin.
+- **Platform key custody:**
+  - **macOS (Secure Enclave + Touch ID):** Private keys live inside Apple's Secure Enclave and require Touch ID or device authentication for every signature.
+  - **Linux and Windows default (encrypted unlock PIN):** Works with zero root privileges or system packages; private keys are encrypted at rest with Argon2id + AES-256-GCM and unlocked with your local PIN when signing.
+  - **Optional Linux Touch ID (Polkit + `pam_fprintd` helper):** Where configured, a root-isolated Polkit helper holds the key custody and verifies your fingerprint via `pam_fprintd` before signing.
+- **Automatic fallback to your browser or password manager:** Until you enroll Mixtape Desktop under **Settings → Passkeys**, sign-in and sensitive-action confirmations fall back automatically to your system browser (for example, 1Password or a hardware security key) with no dead ends, and **Send update** offers links to add Mixtape Desktop as a passkey or finish in your browser. Real user cancellations always stop cleanly rather than redirecting unexpectedly.
 
 ## What the passkey does and does not protect against
 
