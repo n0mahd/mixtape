@@ -394,9 +394,6 @@ fi
 
 {macos}units="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user"
 mkdir -p "$units"
-# Clean up legacy mixtaped systemd units so upgrading machines never run duplicate timers or daemons.
-systemctl --user disable --now mixtaped.timer mixtaped.service mixtaped-wake.service mixtaped-daemon.service >/dev/null 2>&1 || true
-rm -f "$units/mixtaped.service" "$units/mixtaped.timer" "$units/mixtaped-wake.service" "$units/mixtaped-daemon.service"
 cat > "$units/mxtp.service" <<'UNIT'
 {SERVICE}UNIT
 # Folders outside the home that mxtp writes to (project_roots in client.toml) stay
@@ -409,6 +406,11 @@ cat > "$units/mxtp-wake.service" <<'UNIT'
 {WAKE_SERVICE}UNIT
 systemctl --user daemon-reload
 if [ "$start" = no ]; then
+  if [ -e "$units/mixtaped.service" ] || [ -e "$units/mixtaped.timer" ] || [ -e "$units/mixtaped-wake.service" ] || [ -e "$units/mixtaped-daemon.service" ]; then
+    systemctl --user disable --now mixtaped.timer mixtaped.service mixtaped-wake.service mixtaped-daemon.service >/dev/null 2>&1 || true
+    rm -f "$units/mixtaped.service" "$units/mixtaped.timer" "$units/mixtaped-wake.service" "$units/mixtaped-daemon.service"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
   finished=yes
   echo "Nothing was changed. mxtp is paired but doesn't run on its own yet. When you're ready:"
   echo "  ~/.local/bin/mxtp run --summary && systemctl --user enable --now mxtp.timer mxtp-wake.service"
@@ -419,6 +421,13 @@ systemctl --user enable --now mxtp.timer
 # above keeps this machine up to date without it.
 if ! systemctl --user enable --now mxtp-wake.service >/dev/null 2>&1; then
   echo "Couldn't start mxtp-wake.service, which applies updates the moment you send them; mxtp still checks every minute." >&2
+fi
+# Clean up legacy mixtaped systemd units only after mxtp.timer is enabled so a failed
+# daemon-reload or enable above can still roll back cleanly to mixtaped.timer.
+if [ -e "$units/mixtaped.service" ] || [ -e "$units/mixtaped.timer" ] || [ -e "$units/mixtaped-wake.service" ] || [ -e "$units/mixtaped-daemon.service" ]; then
+  systemctl --user disable --now mixtaped.timer mixtaped.service mixtaped-wake.service mixtaped-daemon.service >/dev/null 2>&1 || true
+  rm -f "$units/mixtaped.service" "$units/mixtaped.timer" "$units/mixtaped-wake.service" "$units/mixtaped-daemon.service"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
 # Lingering keeps this account's timer running while nobody is logged in. Turning it on
 # can fail quietly (a server without polkit), so ask afterwards; no answer is no news.
@@ -450,12 +459,6 @@ fn macos_agents() -> String {
   # A launchd agent for this login runs mxtp every minute (mxtp.timer on Linux).
   agents="$HOME/Library/LaunchAgents"
   mkdir -p "$HOME/Library/Logs"
-  # Clean up legacy dev.mixtapeai.* agents and plists so upgrading Macs never run duplicates.
-  for lbl in dev.mixtapeai.mixtaped dev.mixtapeai.mixtaped-wake dev.mixtapeai.mixtaped-daemon; do
-    launchctl bootout "gui/$uid/$lbl" 2>/dev/null || launchctl bootout "user/$uid/$lbl" 2>/dev/null || true
-  done
-  rm -f "$agents/mixtaped.plist" "$agents/mixtaped-wake.plist" "$agents/mixtaped-daemon.plist" \
-    "$HOME/.local/share/mixtape/mixtaped.plist" "$HOME/.local/share/mixtape/mixtaped-wake.plist"
   if [ "$start" = no ]; then
     # Not in LaunchAgents, where launchd would load it at the next login.
     plist="$HOME/.local/share/mixtape/mxtp.plist"
@@ -472,7 +475,9 @@ fn macos_agents() -> String {
 {WAKE_PLIST}PLIST
   if [ "$start" = no ]; then
     # An earlier install's agents would start at the next login, with this pairing.
-    rm -f "$agents/mxtp.plist" "$agents/mxtp-wake.plist"
+    rm -f "$agents/mxtp.plist" "$agents/mxtp-wake.plist" \
+      "$agents/mixtaped.plist" "$agents/mixtaped-wake.plist" "$agents/mixtaped-daemon.plist" \
+      "$HOME/.local/share/mixtape/mixtaped.plist" "$HOME/.local/share/mixtape/mixtaped-wake.plist"
     finished=yes
     echo "Nothing was changed. mxtp is paired but doesn't run on its own yet. When you're ready:"
     echo "  ~/.local/bin/mxtp run --summary && mkdir -p ~/Library/LaunchAgents && mv ~/.local/share/mixtape/mxtp.plist ~/.local/share/mixtape/mxtp-wake.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$uid ~/Library/LaunchAgents/mxtp.plist && launchctl bootstrap gui/$uid ~/Library/LaunchAgents/mxtp-wake.plist"
@@ -482,6 +487,13 @@ fn macos_agents() -> String {
   # gui/ is the logged-in desktop session; over SSH with nobody logged in, only user/ exists.
   launchctl bootstrap "gui/$uid" "$agents/mxtp.plist" 2>/dev/null ||
     launchctl bootstrap "user/$uid" "$agents/mxtp.plist"
+  # Clean up legacy dev.mixtapeai.* agents and plists only after mxtp.plist is bootstrapped
+  # so a failed bootstrap above can still roll back cleanly to mixtaped.plist.
+  for lbl in dev.mixtapeai.mixtaped dev.mixtapeai.mixtaped-wake dev.mixtapeai.mixtaped-daemon; do
+    launchctl bootout "gui/$uid/$lbl" 2>/dev/null || launchctl bootout "user/$uid/$lbl" 2>/dev/null || true
+  done
+  rm -f "$agents/mixtaped.plist" "$agents/mixtaped-wake.plist" "$agents/mixtaped-daemon.plist" \
+    "$HOME/.local/share/mixtape/mixtaped.plist" "$HOME/.local/share/mixtape/mixtaped-wake.plist"
   # Best effort: without it, the every-minute agent above still keeps this machine current.
   launchctl bootout "gui/$uid/dev.mxtp.mxtp-wake" 2>/dev/null || launchctl bootout "user/$uid/dev.mxtp.mxtp-wake" 2>/dev/null || true
   if ! launchctl bootstrap "gui/$uid" "$agents/mxtp-wake.plist" 2>/dev/null && ! launchctl bootstrap "user/$uid" "$agents/mxtp-wake.plist" 2>/dev/null; then
@@ -689,7 +701,7 @@ mod tests {
         );
         let no = at(
             &text,
-            "if [ \"$start\" = no ]; then\n  finished=yes\n  echo \"Nothing was changed.",
+            "  finished=yes\n  echo \"Nothing was changed. mxtp is paired but doesn't run on its own yet. When you're ready:\"\n  echo \"  ~/.local/bin/mxtp run --summary && systemctl",
         );
         assert!(run < no && no < timer, "{text}");
     }
@@ -1033,7 +1045,7 @@ mod tests {
     }
 
     /// Upgrading a Linux machine with legacy `mixtaped.*` systemd user units disables and
-    /// removes all legacy unit files before installing and enabling `mxtp.*`.
+    /// removes all legacy unit files only after installing and enabling `mxtp.*`.
     #[test]
     fn linux_upgrade_disables_and_removes_legacy_mixtaped_units() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1187,6 +1199,164 @@ mod tests {
             "{calls}"
         );
         assert!(calls.contains("mxtp-wake.plist"), "{calls}");
+    }
+
+    /// If `systemctl --user enable --now mxtp.timer` fails while migrating from legacy
+    /// `mixtaped.*` units, the legacy unit files remain intact on disk and `stopped_part_way`
+    /// re-enables `mixtaped.timer` and `mixtaped-wake.service`.
+    #[test]
+    fn linux_failed_mxtp_enable_keeps_legacy_units_and_rolls_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let text = script();
+        let stop_start = at(&text, "# Paired:");
+        let stop_end =
+            at(&text, "trap 'exit 130' INT TERM HUP\n") + "trap 'exit 130' INT TERM HUP\n".len();
+        let linux_start = at(&text, "units=\"${XDG_CONFIG_HOME");
+        let linux_end = at(&text, "# Lingering keeps");
+        let snippet = format!(
+            "os=linux\nuid=1000\ntmp=\"$HOME/fake.tmp\"\nstart=yes\n{}\n{}",
+            &text[stop_start..stop_end],
+            &text[linux_start..linux_end]
+        );
+        let home = tempfile::tempdir().unwrap();
+        let units = home.path().join(".config/systemd/user");
+        std::fs::create_dir_all(&units).unwrap();
+        for legacy in [
+            "mixtaped.service",
+            "mixtaped.timer",
+            "mixtaped-wake.service",
+            "mixtaped-daemon.service",
+        ] {
+            std::fs::write(units.join(legacy), "[Unit]\n").unwrap();
+        }
+        std::fs::create_dir_all(home.path().join(".local/bin")).unwrap();
+        let m = home.path().join(".local/bin/mxtp");
+        std::fs::write(&m, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&m, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = home.path().join("systemctl.log");
+        let rm_real = ["/usr/bin/rm", "/bin/rm"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap();
+        let systemctl = format!(
+            "echo \"$*\" >> '{}'\ncase \"$*\" in\n  *\"is-enabled --quiet mxtp.timer\"*) exit 1;;\n  *\"enable --now mxtp.timer\"*) exit 1;;\nesac\nexit 0",
+            log.display()
+        );
+        let bin = fake_path(&[
+            ("rm", &format!("exec {rm_real} \"$@\"")),
+            ("systemctl", &systemctl),
+        ]);
+        let (code, out) = run_snippet(&snippet, bin.path(), home.path());
+        assert_ne!(code, 0, "failed enable must fail the script: {out}");
+        for legacy in [
+            "mixtaped.service",
+            "mixtaped.timer",
+            "mixtaped-wake.service",
+            "mixtaped-daemon.service",
+        ] {
+            assert!(
+                units.join(legacy).exists(),
+                "legacy {legacy} must remain intact on disk for rollback"
+            );
+        }
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.ends_with(
+                "--user enable --now mixtaped.timer\n--user enable --now mixtaped-wake.service\n"
+            ),
+            "{calls}"
+        );
+        assert!(
+            out.contains("the earlier mxtp runs on its own again"),
+            "{out}"
+        );
+    }
+
+    /// If `launchctl bootstrap ... mxtp.plist` fails while migrating from legacy
+    /// `dev.mixtapeai.mixtaped*` plists, the legacy plists remain intact on disk and
+    /// `stopped_part_way` bootstraps `mixtaped.plist` and `mixtaped-wake.plist` back.
+    #[test]
+    fn macos_failed_mxtp_bootstrap_keeps_legacy_plists_and_rolls_back() {
+        let text = script();
+        let stop_start = at(&text, "# Paired:");
+        let stop_end =
+            at(&text, "trap 'exit 130' INT TERM HUP\n") + "trap 'exit 130' INT TERM HUP\n".len();
+        let mac_start = at(&text, "if [ \"$os\" = macos ]; then\n  # A launchd agent");
+        let mac_end = at(&text, "units=\"${XDG_CONFIG_HOME");
+        let snippet = format!(
+            "os=macos\nuid=501\ntmp=\"$HOME/fake.tmp\"\nstart=yes\n{}\n{}",
+            &text[stop_start..stop_end],
+            &text[mac_start..mac_end]
+        );
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("Library/LaunchAgents");
+        let share = home.path().join(".local/share/mixtape");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::create_dir_all(&share).unwrap();
+        for legacy in [
+            "mixtaped.plist",
+            "mixtaped-wake.plist",
+            "mixtaped-daemon.plist",
+        ] {
+            std::fs::write(agents.join(legacy), "<plist/>").unwrap();
+        }
+        for legacy in ["mixtaped.plist", "mixtaped-wake.plist"] {
+            std::fs::write(share.join(legacy), "<plist/>").unwrap();
+        }
+        let log = home.path().join("launchctl.log");
+        let rm_real = ["/usr/bin/rm", "/bin/rm"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap();
+        let sed_real = ["/usr/bin/sed", "/bin/sed"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap();
+        let dirname_real = ["/usr/bin/dirname", "/bin/dirname"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap();
+        let launchctl = format!(
+            "echo \"$*\" >> '{}'\ncase \"$*\" in\n  *\"print \"*\"/dev.mxtp.mxtp\") exit 1;;\n  *\"bootstrap \"*\"/mxtp.plist\") exit 1;;\nesac\nexit 0",
+            log.display()
+        );
+        let bin = fake_path(&[
+            ("rm", &format!("exec {rm_real} \"$@\"")),
+            ("sed", &format!("exec {sed_real} \"$@\"")),
+            ("dirname", &format!("exec {dirname_real} \"$@\"")),
+            ("launchctl", &launchctl),
+        ]);
+        let (code, out) = run_snippet(&snippet, bin.path(), home.path());
+        assert_ne!(code, 0, "failed bootstrap must fail the script: {out}");
+        for legacy in [
+            "mixtaped.plist",
+            "mixtaped-wake.plist",
+            "mixtaped-daemon.plist",
+        ] {
+            assert!(
+                agents.join(legacy).exists(),
+                "legacy {legacy} must remain intact on disk for rollback"
+            );
+        }
+        for legacy in ["mixtaped.plist", "mixtaped-wake.plist"] {
+            assert!(
+                share.join(legacy).exists(),
+                "legacy staged {legacy} must remain intact on disk on failure"
+            );
+        }
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.ends_with(&format!(
+                "bootstrap gui/501 {}\nbootstrap gui/501 {}\n",
+                agents.join("mixtaped.plist").display(),
+                agents.join("mixtaped-wake.plist").display(),
+            )),
+            "{calls}"
+        );
+        assert!(
+            out.contains("the earlier mxtp runs on its own again"),
+            "{out}"
+        );
     }
 
     /// `mxtp wake` is written with the timer and started after it, on both systems;
