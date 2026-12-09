@@ -4,26 +4,32 @@
 //!
 //! Security invariants:
 //! - Never executes arbitrary shell strings or invokes `/bin/sh -c`: every [`DreamAgent`]
-//!   maps directly to a hardcoded executable name and fixed argument vector.
+//!   maps directly to a hardcoded executable name and fixed argument vector with option
+//!   termination before the prompt.
 //! - Never reads transcript contents during session counting: pure `symlink_metadata` mtime
-//!   checks with bounded recursion depth (`<= 5`), bounded visited entries (`<= 10_000`),
-//!   and symlink refusal.
-//! - Enforces a non-overlapping exclusive lock (`dream.lock`, mode `0600`, symlink-refused)
-//!   and a 60-minute failure backoff (`dream-last-attempt`, mode `0600`, atomic).
-//! - Bounds captured stdout/stderr (`<= 64 KiB` per stream), strips control characters,
-//!   masks secret-shaped values with `mixtape_core::catalog::secret::mask_secrets`, and
-//!   truncates summaries to `<= 4000` bytes on a UTF-8 char boundary before posting to
-//!   `<hub>/api/dream/report`.
+//!   checks with bounded recursion depth (`<= 5`), bounded per-root visited entries
+//!   (`<= 2_500`, `<= 10_000` across all 4 roots), and symlink refusal.
+//! - Prevents recursive dreaming via `MIXTAPE_DREAM_ACTIVE=1` set in the spawned agent's
+//!   environment and checked before spawning or running scheduled passes.
+//! - Enforces a non-overlapping exclusive lock (`dream.lock`, mode `0600`, symlink-refused,
+//!   explicitly unlocked on drop), a 60-minute failure backoff (`dream-last-attempt`,
+//!   mode `0600`, atomic), and a 15-minute idle-check throttle (`dream-last-check`).
+//! - Bounds captured stdout/stderr (rolling tail `<= 64 KiB` per stream) with bounded
+//!   reader drain on all exit paths, strips ANSI/control sequences, redacts multi-line
+//!   PEM/OpenSSH/PGP private key blocks and secret-shaped tokens via
+//!   [`mixtape_core::dream::sanitize_summary`], and truncates summaries to `<= 4000` bytes
+//!   on a UTF-8 char boundary before posting to `<hub>/api/dream/report`.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use mixtape_core::catalog::secret::{HIDDEN, mask_secrets, secret_line};
 use mixtape_core::dream::{
     DreamAgent, DreamCadence, DreamConfig, DreamMode, DreamRunReport, DreamStatus,
 };
@@ -31,11 +37,14 @@ use mixtape_core::dream::{
 use crate::config::{Config, Paths};
 use crate::{builtin_dream, fsx, http, release};
 
+/// Environment variable set in spawned dreaming agents to prevent recursive re-entry.
+pub const DREAM_ACTIVE_ENV: &str = "MIXTAPE_DREAM_ACTIVE";
+
 /// Maximum directory recursion depth when scanning session folders.
 pub const MAX_SCAN_DEPTH: usize = 5;
 
-/// Maximum directory entries visited across all harness roots in one session count.
-pub const MAX_SCAN_ENTRIES: usize = 10_000;
+/// Maximum directory entries visited per harness root in one session count (4 roots = 10,000 max).
+pub const MAX_SCAN_ENTRIES_PER_ROOT: usize = 2_500;
 
 /// Default hard timeout for a headless dreaming pass (15 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(15);
@@ -43,17 +52,26 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(15);
 /// Cooldown after a failed or incomplete scheduled dream attempt (60 minutes).
 pub const FAILURE_BACKOFF_SECS: u64 = 60 * 60;
 
-/// Maximum bytes captured from each of stdout and stderr (`64 KiB`).
+/// Minimum interval between detached `mxtp dream maybe` spawns on idle sync passes (15 minutes).
+pub const CHECK_THROTTLE_SECS: u64 = 15 * 60;
+
+/// Maximum rolling tail bytes captured from each of stdout and stderr (`64 KiB`).
 pub const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Maximum UTF-8 byte length sent in [`DreamRunReport::summary`].
 pub const MAX_CLIENT_SUMMARY_BYTES: usize = 4000;
 
-/// Maximum future clock skew (seconds) treated as active backoff.
-const MAX_BACKOFF_FUTURE_SKEW_SECS: u64 = 300;
+/// Maximum future clock skew (seconds) treated as active backoff or throttle.
+const MAX_FUTURE_SKEW_SECS: u64 = 300;
 
 /// Polling interval while waiting for the agent child process with a hard timeout.
 const WAIT_POLL: Duration = Duration::from_millis(50);
+
+/// Maximum grace period spent waiting for stdout/stderr reader threads to reach EOF after exit.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+/// Shorter reader grace after SIGKILL on timeout.
+const TIMEOUT_READER_GRACE: Duration = Duration::from_millis(150);
 
 const DREAM_USAGE: &str = "\
 usage:
@@ -66,6 +84,9 @@ usage:
 /// Counts distinct recent agent session transcript files under `home` whose `mtime > since_unix`,
 /// without reading any file contents and without following symlinks.
 ///
+/// Each harness root gets its own [`MAX_SCAN_ENTRIES_PER_ROOT`] visit budget so a large
+/// history in one harness cannot starve the others.
+///
 /// Scanned locations (missing directories contribute `0`):
 /// - Claude Code: `~/.claude/projects/*/*.jsonl`
 /// - Codex: `~/.codex/sessions/**/*.jsonl`
@@ -73,33 +94,39 @@ usage:
 /// - Antigravity / T3: `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl`
 #[must_use]
 pub fn count_recent_sessions(home: &Path, since_unix: u64) -> u32 {
-    let mut visited = 0usize;
     let mut count = 0u32;
 
+    let mut claude_visited = 0usize;
     count_claude(
         &home.join(".claude/projects"),
         since_unix,
-        &mut visited,
+        &mut claude_visited,
         &mut count,
     );
+
+    let mut codex_visited = 0usize;
     count_recursive_jsonl(
         &home.join(".codex/sessions"),
         since_unix,
         0,
-        &mut visited,
+        &mut codex_visited,
         &mut count,
     );
+
+    let mut pi_visited = 0usize;
     count_recursive_jsonl(
         &home.join(".pi/agent/sessions"),
         since_unix,
         0,
-        &mut visited,
+        &mut pi_visited,
         &mut count,
     );
+
+    let mut t3_visited = 0usize;
     count_antigravity_t3(
         &home.join(".t3/userdata/providers/antigravity"),
         since_unix,
-        &mut visited,
+        &mut t3_visited,
         &mut count,
     );
 
@@ -129,14 +156,14 @@ fn is_jsonl_name(path: &Path) -> bool {
 
 /// Scans `~/.claude/projects/*/*.jsonl`.
 fn count_claude(root: &Path, since_unix: u64, visited: &mut usize, count: &mut u32) {
-    if *visited >= MAX_SCAN_ENTRIES || !is_real_dir(root) {
+    if *visited >= MAX_SCAN_ENTRIES_PER_ROOT || !is_real_dir(root) {
         return;
     }
     let Ok(projects) = fs::read_dir(root) else {
         return;
     };
     for proj_entry in projects.flatten() {
-        if *visited >= MAX_SCAN_ENTRIES {
+        if *visited >= MAX_SCAN_ENTRIES_PER_ROOT {
             return;
         }
         *visited += 1;
@@ -148,7 +175,7 @@ fn count_claude(root: &Path, since_unix: u64, visited: &mut usize, count: &mut u
             continue;
         };
         for file_entry in files.flatten() {
-            if *visited >= MAX_SCAN_ENTRIES {
+            if *visited >= MAX_SCAN_ENTRIES_PER_ROOT {
                 return;
             }
             *visited += 1;
@@ -168,14 +195,14 @@ fn count_recursive_jsonl(
     visited: &mut usize,
     count: &mut u32,
 ) {
-    if depth > MAX_SCAN_DEPTH || *visited >= MAX_SCAN_ENTRIES || !is_real_dir(dir) {
+    if depth > MAX_SCAN_DEPTH || *visited >= MAX_SCAN_ENTRIES_PER_ROOT || !is_real_dir(dir) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if *visited >= MAX_SCAN_ENTRIES {
+        if *visited >= MAX_SCAN_ENTRIES_PER_ROOT {
             return;
         }
         *visited += 1;
@@ -205,14 +232,14 @@ fn count_recursive_jsonl(
 
 /// Scans `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl`.
 fn count_antigravity_t3(root: &Path, since_unix: u64, visited: &mut usize, count: &mut u32) {
-    if *visited >= MAX_SCAN_ENTRIES || !is_real_dir(root) {
+    if *visited >= MAX_SCAN_ENTRIES_PER_ROOT || !is_real_dir(root) {
         return;
     }
     let Ok(providers) = fs::read_dir(root) else {
         return;
     };
     for provider in providers.flatten() {
-        if *visited >= MAX_SCAN_ENTRIES {
+        if *visited >= MAX_SCAN_ENTRIES_PER_ROOT {
             return;
         }
         *visited += 1;
@@ -232,7 +259,7 @@ fn count_antigravity_t3(root: &Path, since_unix: u64, visited: &mut usize, count
             continue;
         };
         for conv in convs.flatten() {
-            if *visited >= MAX_SCAN_ENTRIES {
+            if *visited >= MAX_SCAN_ENTRIES_PER_ROOT {
                 return;
             }
             *visited += 1;
@@ -277,39 +304,50 @@ pub const fn executable_name(agent: DreamAgent) -> &'static str {
     }
 }
 
-/// Maps `agent` to its hardcoded executable name and fixed argument vector.
+/// Maps `agent` to its hardcoded executable name and fixed argument vector, terminating
+/// options (`--` or `--prompt=...`) so prompts can never be parsed as flags.
 /// Never invokes a shell.
 #[must_use]
 pub fn build_command(agent: DreamAgent, prompt: &str) -> AgentCommand {
     match agent {
         DreamAgent::ClaudeCode => AgentCommand {
             program: "claude",
-            args: vec!["-p".to_owned(), prompt.to_owned()],
+            args: vec!["-p".to_owned(), "--".to_owned(), prompt.to_owned()],
         },
         DreamAgent::Codex => AgentCommand {
             program: "codex",
-            args: vec!["exec".to_owned(), prompt.to_owned()],
+            args: vec![
+                "exec".to_owned(),
+                "--skip-git-repo-check".to_owned(),
+                "--color".to_owned(),
+                "never".to_owned(),
+                "--".to_owned(),
+                prompt.to_owned(),
+            ],
         },
         DreamAgent::OpenCode => AgentCommand {
             program: "opencode",
-            args: vec!["run".to_owned(), prompt.to_owned()],
+            args: vec!["run".to_owned(), "--".to_owned(), prompt.to_owned()],
         },
         DreamAgent::Gemini => AgentCommand {
             program: "gemini",
-            args: vec!["-p".to_owned(), prompt.to_owned()],
+            args: vec![format!("--prompt={prompt}")],
         },
         DreamAgent::Pi => AgentCommand {
             program: "pi",
-            args: vec!["-p".to_owned(), prompt.to_owned()],
+            args: vec!["-p".to_owned(), "--".to_owned(), prompt.to_owned()],
         },
     }
 }
 
-/// Finds an executable named `bin` on `path_var`.
+/// Finds an executable named `bin` on `path_var`, skipping empty `PATH` segments.
 #[must_use]
 pub fn find_in_path_env(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
     for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join(bin);
         if let Ok(meta) = fs::metadata(&candidate)
             && meta.is_file()
@@ -351,17 +389,28 @@ pub fn build_prompt(mode: DreamMode, sessions_scanned: u32) -> String {
     )
 }
 
-// ---------------------------------------------------------------- locking & backoff
+// ---------------------------------------------------------------- locking, backoff & throttle
+
+/// RAII guard for `dream.lock`. Explicitly unlocks the `flock` on drop before closing the fd
+/// so a concurrent `fork()` in another thread cannot keep the lock held past drop.
+#[derive(Debug)]
+pub struct DreamLock(File);
+
+impl Drop for DreamLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// Acquires an exclusive non-blocking lock on `lock_path` (mode `0600`, symlink-refused).
 ///
-/// Returns `Ok(Some(file))` when acquired, `Ok(None)` when another dream pass already holds
+/// Returns `Ok(Some(lock))` when acquired, `Ok(None)` when another dream pass already holds
 /// the lock, or `Err` if the path is unsafe (e.g. a symlink) or cannot be opened/locked.
 ///
 /// # Errors
 /// The parent directory cannot be secured, `lock_path` is a symlink or non-regular file,
 /// or locking fails with an unexpected I/O error.
-pub fn acquire_lock(lock_path: &Path) -> Result<Option<File>, String> {
+pub fn acquire_lock(lock_path: &Path) -> Result<Option<DreamLock>, String> {
     let parent = lock_path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", lock_path.display()))?;
@@ -404,7 +453,7 @@ pub fn acquire_lock(lock_path: &Path) -> Result<Option<File>, String> {
         .map_err(|e| format!("couldn't set permissions on {}: {e}", lock_path.display()))?;
 
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(DreamLock(file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(e)) => {
             Err(format!("couldn't lock {}: {e}", lock_path.display()))
@@ -425,16 +474,23 @@ pub fn is_locked(lock_path: &Path) -> bool {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
         return false;
     };
-    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
+    }
 }
 
-/// Reads the last scheduled attempt Unix timestamp from `path`, if present and valid.
+/// Reads a Unix timestamp from `path`, if present and valid.
 #[must_use]
 pub fn read_last_attempt(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
 }
 
-/// Atomically records the last scheduled attempt timestamp (mode `0600`).
+/// Atomically records a Unix timestamp at `path` (mode `0600`).
 ///
 /// # Errors
 /// The state file cannot be written atomically.
@@ -443,23 +499,33 @@ pub fn record_attempt(path: &Path, now: u64) -> Result<(), String> {
         .map_err(|e| format!("couldn't write {}: {e}", path.display()))
 }
 
-/// Removes `path` if present (called after a scheduled pass succeeds and posts its report).
+/// Removes `path` if present (called after a pass succeeds and posts its report).
 pub fn clear_attempt(path: &Path) {
     if fs::symlink_metadata(path).is_ok() {
         let _ = fs::remove_file(path);
     }
 }
 
-/// Whether `now` is within the 60-minute failure backoff window of `dream-last-attempt`.
-#[must_use]
-pub fn in_backoff(path: &Path, now: u64) -> bool {
+fn within_window(path: &Path, now: u64, window_secs: u64) -> bool {
     let Some(last) = read_last_attempt(path) else {
         return false;
     };
-    if last > now.saturating_add(MAX_BACKOFF_FUTURE_SKEW_SECS) {
+    if last > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
         return false;
     }
-    now.saturating_sub(last) < FAILURE_BACKOFF_SECS
+    now.saturating_sub(last) < window_secs
+}
+
+/// Whether `now` is within the 60-minute failure backoff window of `dream-last-attempt`.
+#[must_use]
+pub fn in_backoff(path: &Path, now: u64) -> bool {
+    within_window(path, now, FAILURE_BACKOFF_SECS)
+}
+
+/// Whether `now` is within the 15-minute idle check throttle of `dream-last-check`.
+#[must_use]
+pub fn in_check_throttle(path: &Path, now: u64) -> bool {
+    within_window(path, now, CHECK_THROTTLE_SECS)
 }
 
 // ---------------------------------------------------------------- bounded execution & summary
@@ -473,19 +539,32 @@ pub struct ExecResult {
     pub summary: String,
 }
 
-fn read_bounded_into(mut reader: impl io::Read, limit: usize, out: &std::sync::Mutex<Vec<u8>>) {
+/// Reads a stream into a rolling tail buffer capped at `limit` bytes so verbose agents'
+/// final summaries at the end are preserved rather than truncated away.
+fn read_rolling_tail(mut reader: impl io::Read, limit: usize, out: &Mutex<VecDeque<u8>>) {
     let mut chunk = [0u8; 4096];
-    let mut kept = 0usize;
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if kept < limit {
-                    let take = n.min(limit - kept);
-                    if let Ok(mut guard) = out.lock() {
-                        guard.extend_from_slice(&chunk[..take]);
+                if limit == 0 {
+                    continue;
+                }
+                let slice = if n >= limit {
+                    &chunk[n - limit..]
+                } else {
+                    &chunk[..n]
+                };
+                if let Ok(mut guard) = out.lock() {
+                    let overflow = guard
+                        .len()
+                        .saturating_add(slice.len())
+                        .saturating_sub(limit);
+                    if overflow > 0 {
+                        let drop_n = overflow.min(guard.len());
+                        guard.drain(..drop_n);
                     }
-                    kept += take;
+                    guard.extend(slice.iter().copied());
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -494,58 +573,38 @@ fn read_bounded_into(mut reader: impl io::Read, limit: usize, out: &std::sync::M
     }
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-/// Strips control characters, masks secret-shaped tokens via
-/// [`mixtape_core::catalog::secret::mask_secrets`] (redacting any residual secret-flagged
-/// line), and truncates to `<= 4000` bytes on a UTF-8 char boundary.
+/// Strips ANSI/control sequences, redacts multi-line PEM/OpenSSH/PGP private key blocks and
+/// secret-shaped tokens, and truncates to `<= 4000` bytes on a UTF-8 char boundary.
 #[must_use]
 pub fn sanitize_summary(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.lines() {
-        let clean: String = line
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\t')
-            .collect();
-        let masked = mask_secrets(&clean);
-        let residual = masked.replace(HIDDEN, "");
-        if secret_line(&residual).is_some() {
-            lines.push("[redacted secret]".to_owned());
-        } else {
-            lines.push(masked);
-        }
-    }
-    let joined = lines.join("\n");
-    truncate_utf8(joined.trim(), MAX_CLIENT_SUMMARY_BYTES).to_owned()
+    mixtape_core::dream::sanitize_summary(raw, MAX_CLIENT_SUMMARY_BYTES)
 }
 
 fn spawn_bounded_reader<R: io::Read + Send + 'static>(
     pipe: Option<R>,
-) -> (
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    std::thread::JoinHandle<()>,
-) {
-    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let out = std::sync::Arc::clone(&buf);
-    let handle = std::thread::spawn(move || {
+) -> (Arc<Mutex<VecDeque<u8>>>, mpsc::Receiver<()>) {
+    let buf = Arc::new(Mutex::new(VecDeque::new()));
+    let out = Arc::clone(&buf);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
         if let Some(r) = pipe {
-            read_bounded_into(r, MAX_CAPTURE_BYTES, &out);
+            read_rolling_tail(r, MAX_CAPTURE_BYTES, &out);
         }
+        let _ = tx.send(());
     });
-    (buf, handle)
+    (buf, rx)
 }
 
-/// Executes the allowlisted `agent` CLI directly (never via a shell) with a hard timeout
-/// and bounded stdout/stderr capture (`<= 64 KiB` each).
+fn drain_bytes(buf: &Mutex<VecDeque<u8>>) -> Vec<u8> {
+    let guard = buf
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.iter().copied().collect()
+}
+
+/// Executes the allowlisted `agent` CLI directly (never via a shell) with a hard timeout,
+/// recursion guard (`MIXTAPE_DREAM_ACTIVE=1`), rolling-tail stdout/stderr capture
+/// (`<= 64 KiB` each), and bounded reader completion wait on all exit paths.
 ///
 /// # Errors
 /// Returns an error if the executable cannot be spawned.
@@ -574,6 +633,7 @@ pub fn execute_agent(
 
     let mut child = cmd
         .args(&spec.args)
+        .env(DREAM_ACTIVE_ENV, "1")
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -587,8 +647,8 @@ pub fn execute_agent(
             )
         })?;
 
-    let (stdout_buf, out_thread) = spawn_bounded_reader(child.stdout.take());
-    let (stderr_buf, err_thread) = spawn_bounded_reader(child.stderr.take());
+    let (stdout_buf, out_done) = spawn_bounded_reader(child.stdout.take());
+    let (stderr_buf, err_done) = spawn_bounded_reader(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -613,21 +673,22 @@ pub fn execute_agent(
         }
     };
 
-    if timed_out {
-        // Give pipes a brief moment to flush after SIGKILL without hanging if a grandchild kept fds open.
-        std::thread::sleep(Duration::from_millis(25));
+    // Wait for both reader threads with a bounded grace deadline on ALL exit paths so a
+    // detached grandchild keeping stdout/stderr open can never deadlock `dream.lock`.
+    let grace_deadline = if timed_out {
+        Instant::now() + TIMEOUT_READER_GRACE
     } else {
-        let _ = out_thread.join();
-        let _ = err_thread.join();
+        (Instant::now() + READER_GRACE).min(deadline)
+    };
+    for rx in [&out_done, &err_done] {
+        let rem = grace_deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            let _ = rx.recv_timeout(rem);
+        }
     }
-    let stdout_bytes = stdout_buf
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let stderr_bytes = stderr_buf
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+
+    let stdout_bytes = drain_bytes(&stdout_buf);
+    let stderr_bytes = drain_bytes(&stderr_buf);
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
 
@@ -944,6 +1005,9 @@ pub fn run_pass_with(
             false
         }
     };
+    if report.ok && report_posted {
+        clear_attempt(&paths.dream_last_attempt);
+    }
     Ok(RunOutcome {
         report,
         report_posted,
@@ -1033,6 +1097,7 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
 /// Outcome of `mxtp dream maybe` for tests and diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaybeOutcome {
+    SkippedRecursive,
     SkippedUnpaired,
     SkippedDisabled,
     SkippedManual,
@@ -1047,7 +1112,7 @@ pub enum MaybeOutcome {
 }
 
 /// Evaluates whether a scheduled background dream pass is due on this machine, and runs
-/// it if and only if all policy, machine, agent, lock, and backoff guards pass.
+/// it if and only if all recursion, policy, machine, agent, lock, and backoff guards pass.
 ///
 /// # Errors
 /// Returns an error only if the local lock path is unsafe or an I/O failure prevents
@@ -1058,6 +1123,9 @@ pub fn maybe_with(
     path_override: Option<&OsStr>,
     now_fn: impl Fn() -> u64,
 ) -> Result<MaybeOutcome, String> {
+    if std::env::var_os(DREAM_ACTIVE_ENV).is_some() {
+        return Ok(MaybeOutcome::SkippedRecursive);
+    }
     let Ok(config) = Config::load(&paths.config) else {
         return Ok(MaybeOutcome::SkippedUnpaired);
     };
@@ -1162,33 +1230,91 @@ fn cli_maybe(paths: &Paths) -> Result<ExitCode, String> {
 
 // ---------------------------------------------------------------- background scheduler hook
 
-/// Spawns `mxtp dream maybe` detached after a successful real sync pass when the signed
-/// `mixtape/dream.toml` enables automatic dreaming on this machine, the configured agent is
-/// installed, and neither backoff nor `dream.lock` is currently active.
+/// Builds the detached command for spawning `mxtp dream maybe`.
 ///
-/// Never blocks, never writes any file when idle/skipped, and never fails a sync pass.
-pub fn spawn_maybe_if_due(paths: &Paths, config: &Config) {
+/// Under a Linux `systemd` service (`INVOCATION_ID` set) when `systemd-run` is available,
+/// wraps the invocation in `systemd-run --user --scope --quiet -- <exe> dream maybe` so
+/// the dream pass runs in an independent transient scope that survives `mixtaped.service`
+/// exiting. Otherwise invokes `<exe> dream maybe` directly.
+#[must_use]
+pub fn detached_maybe_command(
+    exe: &Path,
+    in_systemd: bool,
+    systemd_run: Option<&Path>,
+) -> (PathBuf, Vec<String>) {
+    if in_systemd && let Some(sr) = systemd_run {
+        return (
+            sr.to_path_buf(),
+            vec![
+                "--user".to_owned(),
+                "--scope".to_owned(),
+                "--quiet".to_owned(),
+                "--".to_owned(),
+                exe.to_string_lossy().into_owned(),
+                "dream".to_owned(),
+                "maybe".to_owned(),
+            ],
+        );
+    }
+    (
+        exe.to_path_buf(),
+        vec!["dream".to_owned(), "maybe".to_owned()],
+    )
+}
+
+/// Checks whether `spawn_maybe_if_due` should spawn a detached `mxtp dream maybe` at `now`,
+/// recording `dream-last-check` to throttle idle sync passes to at most once every 15 minutes.
+/// Writes nothing when Dreaming is off, manual, assigned elsewhere, or throttled.
+#[must_use]
+pub fn claim_spawn_slot(
+    paths: &Paths,
+    config: &Config,
+    now: u64,
+    path_override: Option<&OsStr>,
+) -> bool {
+    if std::env::var_os(DREAM_ACTIVE_ENV).is_some() {
+        return false;
+    }
     let Some(policy) = builtin_dream::config(Some(&signed_knowledge_dir(paths))) else {
-        return;
+        return false;
     };
     if !policy.enabled || policy.cadence == DreamCadence::Manual {
-        return;
+        return false;
     }
     if !policy
         .machine
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case(&config.machine))
     {
-        return;
+        return false;
     }
     let Some(agent) = policy.agent else {
-        return;
+        return false;
     };
-    if !agent_in_path(agent) {
-        return;
+    let search_path =
+        path_override.map_or_else(|| std::env::var_os("PATH"), |p| Some(p.to_os_string()));
+    if find_in_path_env(executable_name(agent), search_path.as_deref()).is_none() {
+        return false;
     }
+    if in_backoff(&paths.dream_last_attempt, now)
+        || in_check_throttle(&paths.dream_last_check, now)
+        || is_locked(&paths.dream_lock)
+    {
+        return false;
+    }
+    let _ = record_attempt(&paths.dream_last_check, now);
+    true
+}
+
+/// Spawns `mxtp dream maybe` detached after a successful real sync pass when the signed
+/// `mixtape/dream.toml` enables automatic dreaming on this machine, the configured agent is
+/// installed, and recursion, throttle, backoff, and `dream.lock` guards all allow it.
+///
+/// Never blocks, never writes any file when Dreaming is off or throttled, and never fails
+/// a sync pass.
+pub fn spawn_maybe_if_due(paths: &Paths, config: &Config) {
     let now = release::now_secs();
-    if in_backoff(&paths.dream_last_attempt, now) || is_locked(&paths.dream_lock) {
+    if !claim_spawn_slot(paths, config, now, None) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -1199,13 +1325,35 @@ pub fn spawn_maybe_if_due(paths: &Paths, config: &Config) {
         |s| PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(s)),
     );
 
-    if let Ok(mut child) = Command::new(exe)
-        .args(["dream", "maybe"])
+    let in_systemd = cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some();
+    let systemd_run = if in_systemd {
+        find_in_path_env("systemd-run", std::env::var_os("PATH").as_deref())
+    } else {
+        None
+    };
+
+    let (program, args) = detached_maybe_command(&exe, in_systemd, systemd_run.as_deref());
+    let spawned = Command::new(&program)
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    {
+        .or_else(|_| {
+            // Fall back to direct spawn if `systemd-run` failed to spawn.
+            if program == exe {
+                Err(io::Error::other("direct spawn already failed"))
+            } else {
+                Command::new(&exe)
+                    .args(["dream", "maybe"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            }
+        });
+
+    if let Ok(mut child) = spawned {
         // Reap in a tiny background thread so long-lived `mxtp daemon` never accumulates zombies,
         // while one-shot `mxtp run` returns immediately without waiting.
         let _ = std::thread::spawn(move || {
@@ -1219,22 +1367,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_command_maps_all_five_agents_without_shell() {
-        let prompt = "consolidate memory; $(rm -rf /)";
-        let expected: [(DreamAgent, &str, &str); 5] = [
-            (DreamAgent::ClaudeCode, "claude", "-p"),
-            (DreamAgent::Codex, "codex", "exec"),
-            (DreamAgent::OpenCode, "opencode", "run"),
-            (DreamAgent::Gemini, "gemini", "-p"),
-            (DreamAgent::Pi, "pi", "-p"),
-        ];
-        for (agent, bin, flag) in expected {
-            let cmd = build_command(agent, prompt);
-            assert_eq!(cmd.program, bin);
-            assert_eq!(cmd.args, vec![flag.to_owned(), prompt.to_owned()]);
-            assert_ne!(cmd.program, "sh");
-            assert_ne!(cmd.program, "/bin/sh");
-        }
+    fn build_command_maps_all_five_agents_with_option_termination_and_no_shell() {
+        let prompt = "-p --dangerous; $(rm -rf /)";
+        assert_eq!(
+            build_command(DreamAgent::ClaudeCode, prompt),
+            AgentCommand {
+                program: "claude",
+                args: vec!["-p".into(), "--".into(), prompt.into()],
+            }
+        );
+        assert_eq!(
+            build_command(DreamAgent::Codex, prompt),
+            AgentCommand {
+                program: "codex",
+                args: vec![
+                    "exec".into(),
+                    "--skip-git-repo-check".into(),
+                    "--color".into(),
+                    "never".into(),
+                    "--".into(),
+                    prompt.into(),
+                ],
+            }
+        );
+        assert_eq!(
+            build_command(DreamAgent::OpenCode, prompt),
+            AgentCommand {
+                program: "opencode",
+                args: vec!["run".into(), "--".into(), prompt.into()],
+            }
+        );
+        assert_eq!(
+            build_command(DreamAgent::Pi, prompt),
+            AgentCommand {
+                program: "pi",
+                args: vec!["-p".into(), "--".into(), prompt.into()],
+            }
+        );
+        assert_eq!(
+            build_command(DreamAgent::Gemini, prompt),
+            AgentCommand {
+                program: "gemini",
+                args: vec![format!("--prompt={prompt}")],
+            }
+        );
+    }
+
+    #[test]
+    fn detached_maybe_uses_systemd_run_scope_under_systemd_and_falls_back_otherwise() {
+        let exe = Path::new("/home/u/.local/bin/mxtp");
+        let sr = Path::new("/usr/bin/systemd-run");
+        let (prog, args) = detached_maybe_command(exe, true, Some(sr));
+        assert_eq!(prog, sr);
+        assert_eq!(
+            args,
+            [
+                "--user",
+                "--scope",
+                "--quiet",
+                "--",
+                "/home/u/.local/bin/mxtp",
+                "dream",
+                "maybe",
+            ]
+        );
+
+        let (prog2, args2) = detached_maybe_command(exe, true, None);
+        assert_eq!(prog2, exe);
+        assert_eq!(args2, ["dream", "maybe"]);
+
+        let (prog3, args3) = detached_maybe_command(exe, false, Some(sr));
+        assert_eq!(prog3, exe);
+        assert_eq!(args3, ["dream", "maybe"]);
+    }
+
+    #[test]
+    fn find_in_path_env_skips_empty_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("mytool");
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Empty PATH segment must not match anything in cwd or fail.
+        assert_eq!(find_in_path_env("mytool", Some(OsStr::new("::"))), None);
+        let path = format!("::{}::", tmp.path().display());
+        assert_eq!(
+            find_in_path_env("mytool", Some(OsStr::new(&path))),
+            Some(bin)
+        );
     }
 
     #[test]
@@ -1263,13 +1483,20 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_summary_masks_secrets_strips_controls_and_truncates_utf8() {
-        let raw = "Summary ok\x07\nAPI_KEY=supersecretvalue123456\nClean tail";
+    fn sanitize_summary_masks_secrets_pem_ansi_and_truncates_utf8() {
+        let raw = "\x1b[31mSummary ok\x1b[0m\x07\n\
+            API_KEY=supersecretvalue123456\n\
+            -----BEGIN RSA PRIVATE KEY-----\n\
+            MIIEowIBAAKCAQEA/abc+def==\n\
+            -----END RSA PRIVATE KEY-----\n\
+            Clean tail";
         let out = sanitize_summary(raw);
         assert!(out.contains("Summary ok"), "{out}");
         assert!(out.contains("Clean tail"), "{out}");
         assert!(!out.contains('\x07'));
+        assert!(!out.contains("[31m"), "{out}");
         assert!(!out.contains("supersecretvalue123456"), "{out}");
+        assert!(!out.contains("MIIEowIBAAKCAQEA"), "{out}");
 
         let long = "é".repeat(3000);
         let truncated = sanitize_summary(&long);
@@ -1278,7 +1505,19 @@ mod tests {
     }
 
     #[test]
-    fn lock_rejects_symlinks_and_overlapping_holders() {
+    fn rolling_tail_keeps_last_64kib_of_verbose_output() {
+        let mut big = "A".repeat(MAX_CAPTURE_BYTES + 8192);
+        big.push_str("FINAL_DREAM_SUMMARY_TAIL");
+        let buf = Mutex::new(VecDeque::new());
+        read_rolling_tail(big.as_bytes(), MAX_CAPTURE_BYTES, &buf);
+        let kept: Vec<u8> = buf.lock().unwrap().iter().copied().collect();
+        assert_eq!(kept.len(), MAX_CAPTURE_BYTES);
+        let text = String::from_utf8(kept).unwrap();
+        assert!(text.ends_with("FINAL_DREAM_SUMMARY_TAIL"), "tail dropped");
+    }
+
+    #[test]
+    fn lock_unlocks_on_drop_and_rejects_symlinks_and_overlapping_holders() {
         let tmp = tempfile::tempdir().unwrap();
         let lock_path = tmp.path().join("state/dream.lock");
 
@@ -1308,23 +1547,30 @@ mod tests {
     }
 
     #[test]
-    fn backoff_window_enforces_60_minutes_and_clears_on_success() {
+    fn backoff_and_check_throttle_enforce_windows() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("state/dream-last-attempt");
+        let attempt = tmp.path().join("state/dream-last-attempt");
+        let check = tmp.path().join("state/dream-last-check");
         let t0 = 1_700_000_000u64;
 
-        assert!(!in_backoff(&path, t0));
-        record_attempt(&path, t0).unwrap();
+        assert!(!in_backoff(&attempt, t0));
+        record_attempt(&attempt, t0).unwrap();
         assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&attempt).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(in_backoff(&path, t0));
-        assert!(in_backoff(&path, t0 + FAILURE_BACKOFF_SECS - 1));
-        assert!(!in_backoff(&path, t0 + FAILURE_BACKOFF_SECS));
+        assert!(in_backoff(&attempt, t0));
+        assert!(in_backoff(&attempt, t0 + FAILURE_BACKOFF_SECS - 1));
+        assert!(!in_backoff(&attempt, t0 + FAILURE_BACKOFF_SECS));
 
-        clear_attempt(&path);
-        assert!(!in_backoff(&path, t0 + 10));
+        clear_attempt(&attempt);
+        assert!(!in_backoff(&attempt, t0 + 10));
+
+        assert!(!in_check_throttle(&check, t0));
+        record_attempt(&check, t0).unwrap();
+        assert!(in_check_throttle(&check, t0 + 60));
+        assert!(in_check_throttle(&check, t0 + CHECK_THROTTLE_SECS - 1));
+        assert!(!in_check_throttle(&check, t0 + CHECK_THROTTLE_SECS));
     }
 
     #[test]
@@ -1332,31 +1578,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
 
-        // Claude Code: ~/.claude/projects/*/*.jsonl
         let claude_proj = home.join(".claude/projects/repo-a");
         fs::create_dir_all(&claude_proj).unwrap();
         fs::write(claude_proj.join("s1.jsonl"), "{}\n").unwrap();
         fs::write(claude_proj.join("ignore.txt"), "x").unwrap();
 
-        // Codex: ~/.codex/sessions/**/*.jsonl
         let codex_dir = home.join(".codex/sessions/2026/12/08");
         fs::create_dir_all(&codex_dir).unwrap();
         fs::write(codex_dir.join("rollout.jsonl"), "{}\n").unwrap();
 
-        // Pi: ~/.pi/agent/sessions/**/*.jsonl
         let pi_dir = home.join(".pi/agent/sessions/proj");
         fs::create_dir_all(&pi_dir).unwrap();
         fs::write(pi_dir.join("chat.jsonl"), "{}\n").unwrap();
 
-        // Antigravity / T3: ~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl
         let t3_logs = home.join(
             ".t3/userdata/providers/antigravity/acct1/antigravity-acp/brain/conv1/.system_generated/logs",
         );
         fs::create_dir_all(&t3_logs).unwrap();
         fs::write(t3_logs.join("transcript.jsonl"), "{}\n").unwrap();
-        fs::write(t3_logs.join("other.jsonl"), "{}\n").unwrap(); // not transcript.jsonl
+        fs::write(t3_logs.join("other.jsonl"), "{}\n").unwrap();
 
-        // Symlinked file & symlinked dir must be ignored.
         let outside = home.join("outside.jsonl");
         fs::write(&outside, "{}\n").unwrap();
         std::os::unix::fs::symlink(&outside, claude_proj.join("linked.jsonl")).unwrap();
@@ -1365,14 +1606,12 @@ mod tests {
         fs::write(outside_dir.join("s2.jsonl"), "{}\n").unwrap();
         std::os::unix::fs::symlink(&outside_dir, home.join(".codex/sessions/linked-dir")).unwrap();
 
-        // Too-deep Codex directory (depth > MAX_SCAN_DEPTH) must be skipped.
         let deep = home.join(".codex/sessions/a/b/c/d/e/f");
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("too-deep.jsonl"), "{}\n").unwrap();
 
         assert_eq!(count_recent_sessions(home, 0), 4);
 
-        // With `since_unix` in the far future, none are newer.
         let future = release::now_secs() + 3600;
         assert_eq!(count_recent_sessions(home, future), 0);
     }

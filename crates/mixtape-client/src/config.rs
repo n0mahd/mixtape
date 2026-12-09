@@ -78,6 +78,9 @@ pub struct Paths {
     /// `~/.local/state/mixtape-client/dream-last-attempt`: Unix timestamp of the last
     /// scheduled dreaming attempt, enforcing failure backoff ([`crate::dream`]).
     pub dream_last_attempt: PathBuf,
+    /// `~/.local/state/mixtape-client/dream-last-check`: Unix timestamp of the last
+    /// background due-check spawn, throttling idle sync passes ([`crate::dream`]).
+    pub dream_last_check: PathBuf,
 }
 
 impl Paths {
@@ -102,6 +105,7 @@ impl Paths {
             t3_overlay_key: home.join(".local/state/mixtape-client/t3-overlay-key.bin"),
             dream_lock: home.join(".local/state/mixtape-client/dream.lock"),
             dream_last_attempt: home.join(".local/state/mixtape-client/dream-last-attempt"),
+            dream_last_check: home.join(".local/state/mixtape-client/dream-last-check"),
         }
     }
 }
