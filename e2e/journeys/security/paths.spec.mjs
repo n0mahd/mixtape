@@ -2,6 +2,7 @@
 // leak hidden or outside files, and a hook whose `run` climbs out of its folder is flagged
 // on the hub and never installed on a machine.
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
@@ -131,6 +132,27 @@ test("a hook whose run climbs out of its folder is flagged", async ({ owner }) =
 test("a machine never installs the escaping hook or the linked-out skills", async ({ owner, world }) => {
   await sendNow(owner);
   const m = await pairedMachine(world, "laptop", await pairCodeFromUi(owner));
+  // First: defence in depth at git checkout — both the hub tree pack and the git-remote
+  // fallback refuse any tree carrying a symlink that escapes the repo (`skills/outside`,
+  // `skills/outfile/SKILL.md`), installing nothing at all.
+  const refused = await mixtaped(m, "run");
+  test.info().attach("mixtaped run (unsafe tree)", { body: refused.out, contentType: "text/plain" });
+  expect(refused.out).toMatch(/unsafe tree: symlink .* escapes the tree/i);
+  expect(m.exists(".claude/settings.json")).toBe(false);
+  expect(m.link(".claude/skills/outside")).toBeNull();
+  expect(m.link(".claude/skills/outfile")).toBeNull();
+  expect(m.link(".claude/skills/dotenv")).toBeNull();
+
+  // Second: once the escaping symlinks are removed so the tree passes git validation,
+  // mixtaped still skips the escaping hook (`run = "../../secret"`) and the hidden-file
+  // symlink skill (`skills/dotenv/SKILL.md -> ../../.env`) while installing clean skills.
+  fs.rmSync(path.join(world.knowledge, "skills/outside"), { force: true });
+  fs.rmSync(path.join(world.knowledge, "skills/outfile"), { recursive: true, force: true });
+  const env = { ...process.env, HOME: world.home, GIT_CONFIG_GLOBAL: path.join(world.home, ".gitconfig") };
+  for (const args of [["add", "-A"], ["commit", "-qm", "Remove escaping symlinks"], ["push", "-q"]])
+    execFileSync("git", args, { cwd: world.knowledge, env, stdio: "pipe" });
+  await sendNow(owner);
+
   const r = await mixtaped(m, "run");
   test.info().attach("mixtaped run", { body: r.out, contentType: "text/plain" });
   test.info().annotations.push({ type: "mixtaped", description: r.out.split("\n").filter((l) => /escape|outside|dotenv|problem/.test(l)).join(" | ") });
@@ -159,11 +181,10 @@ test("a machine doesn't install a skill whose SKILL.md links to a hidden file", 
   expect(reads).not.toContain(SENTINEL.repoEnv);
 });
 
-test("a machine skips a SKILL.md linked out of the repo and names both skips", async () => {
+test("a machine skips a SKILL.md linked to a hidden file and names the skip", async () => {
   const m = machineLaptop;
   expect(m.link(".claude/skills/outfile")).toBeNull();
   const status = await mixtaped(m, "status");
   test.info().attach("mixtaped status", { body: status.out, contentType: "text/plain" });
-  for (const name of ["dotenv", "outfile"])
-    expect(status.out).toMatch(new RegExp(`skill ${name} skipped: SKILL\\.md \\(external symlink\\)`));
+  expect(status.out).toMatch(/skill dotenv skipped: SKILL\.md \(external symlink\)/);
 });

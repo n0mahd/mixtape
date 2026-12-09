@@ -168,12 +168,13 @@ test("laptop: pair, dry run, run, status: every harness gets its files and the o
   expect(status.out).toContain("Nothing to change.");
   test.info().attach("mixtaped output", { body: [paired.out, dry.out, run.out, plan.out, status.out].join("\n---\n") });
 
-  // The Machines page shows what laptop reported.
+  // The Machines page shows what laptop reported (own-folder skill conflicts belong on
+  // Home/Skills, not as red machine faults on Machines; decision 0089).
   await owner.goto("/machines");
   const ledger = owner.locator("section.ledger", { has: owner.getByRole("heading", { name: "laptop", exact: true }) });
   await expect(ledger.locator(".ledger-sum")).toHaveText("1 paired");
   await expect(ledger.locator(".client-row")).toContainText(`Update ${n}, up to date · seen just now`);
-  await expect(ledger.locator(".client-row")).toContainText("your own folder or file");
+  await expect(ledger.locator(".client-row .fault, .client-row .problem-line")).toHaveCount(0);
   const claude = ledger.locator("details.row", { hasText: "Claude" });
   await expect(claude).toContainText("3 skills from Mixtape");
   await expect(claude).toContainText("Global AGENTS.md imported");

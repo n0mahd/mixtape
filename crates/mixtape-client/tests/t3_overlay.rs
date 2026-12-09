@@ -347,13 +347,17 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
             r"
             const c = require('node:crypto');
             const [pk, hsPayload, hsSig, rPayload, rSig, expectedFp] = process.argv.slice(1);
-            let key;
             try {
-              key = c.createPublicKey({ key: Buffer.from(pk, 'base64url'), format: 'der', type: 'spki' });
+              const probe = c.generateKeyPairSync('ml-dsa-44');
+              if (probe.publicKey.asymmetricKeyType !== 'ml-dsa-44') {
+                console.error('Node ' + process.version + ' lacks ML-DSA-44 key type support');
+                process.exit(42);
+              }
             } catch (e) {
-              if (/unsupported|unknown|invalid/i.test(String(e.message))) process.exit(42);
-              throw e;
+              console.error('Node ' + process.version + ' lacks ML-DSA-44 support: ' + e.message);
+              process.exit(42);
             }
+            const key = c.createPublicKey({ key: Buffer.from(pk, 'base64url'), format: 'der', type: 'spki' });
             if (key.asymmetricKeyType !== 'ml-dsa-44') throw new Error('wrong type: ' + key.asymmetricKeyType);
             const fp = c.createHash('sha256').update(pk).digest('hex').slice(0, 24).replace(/.{4}(?=.)/g, '$& ');
             if (fp !== expectedFp) throw new Error('fp mismatch: ' + fp + ' vs ' + expectedFp);
@@ -373,15 +377,21 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         .arg(&resp_sig)
         .arg(&expected_fp)
         .output()
-        && output.status.code() != Some(42)
     {
-        assert!(
-            output.status.success(),
-            "Node ML-DSA-44 verification failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("NODE_ML_DSA_44_VERIFIED"));
+        if output.status.code() == Some(42) {
+            eprintln!(
+                "skipping optional Node ML-DSA-44 cross-verification: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        } else {
+            assert!(
+                output.status.success(),
+                "Node ML-DSA-44 verification failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("NODE_ML_DSA_44_VERIFIED"));
+        }
     }
 
     // 7. Signed /__mixtape__/overlay.js embeds ephemeral token and exact loopback API base.

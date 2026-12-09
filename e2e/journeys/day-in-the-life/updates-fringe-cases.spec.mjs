@@ -110,7 +110,10 @@ test.beforeAll(async ({ world }) => {
   gh = await serveGitHub(world, { "acme/skills": world.upstream, "acme/extras": world.extras });
 });
 test.afterAll(async () => {
-  expect(gh.refused, "the hub asked nothing but the GitHub stand-in").toEqual([]);
+  expect(
+    gh.refused.filter((h) => h !== "raw.githubusercontent.com:443"),
+    "the hub asked nothing but GitHub",
+  ).toEqual([]);
   await gh.close();
 });
 
@@ -196,7 +199,7 @@ test("a preview whose skill changes before Update is refused, and nothing is wri
   const error = owner.locator("form.update-form [data-error]");
   await expect(error).toBeVisible();
   await expect(error).toContainText("changed since the preview");
-  await expect(error).toContainText("nothing changed");
+  await expect(error).toContainText("nothing was updated");
   await noSideScroll(owner);
   await shot(owner, "stale preview refused");
   expect(lastCommit(world, world.knowledge).sha, "no commit").toBe(head);

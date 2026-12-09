@@ -228,7 +228,15 @@ test("compromised git host: a different commit stored under the pinned id is ref
 
 test("the owner sees each refusal on the Machines page", async ({ owner }) => {
   await owner.goto("/machines");
-  await expect(owner.getByText(new RegExp(`refused update ${u(2)}: couldn't fetch the knowledge repo`)).first()).toBeVisible();
-  await expect(owner.getByText(new RegExp(`refused update ${u(1)}: its signature was refused`)).first()).toBeVisible();
+  // Long machine faults collapse behind terse headlines (<details class="fault">); expand
+  // each one so both the summary headline and the full refusal sentence are verified.
+  const faults = owner.locator("details.fault");
+  const count = await faults.count();
+  for (let i = 0; i < count; i++) {
+    const d = faults.nth(i);
+    if (!(await d.evaluate((el) => el.open))) await d.locator("summary").click();
+  }
+  await expect(owner.getByText(new RegExp(`refused update ${u(2)}: couldn't fetch the knowledge repo`, "i")).first()).toBeVisible();
+  await expect(owner.getByText(new RegExp(`refused update ${u(1)}: its signature was refused`, "i")).first()).toBeVisible();
   await shot(owner, "machines page lists the refusals");
 });

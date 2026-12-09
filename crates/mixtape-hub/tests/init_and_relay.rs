@@ -219,6 +219,14 @@ async fn relay_end_to_end_proxies_passkey_hub_api_sse_and_blocks_hijack() {
     let knowledge_init = knowledge.clone();
     tokio::task::spawn_blocking(move || {
         Repo::init_starter(&knowledge_init).unwrap();
+        for (k, v) in [("user.name", "n0mahd"), ("user.email", "test@example.com")] {
+            let status = std::process::Command::new("git")
+                .args(["config", k, v])
+                .current_dir(&knowledge_init)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git config {k} failed");
+        }
         // Add a canary skill so we can verify both fail-closed concealment and authenticated reads.
         let skill_dir = knowledge_init.join("skills/relay-canary");
         std::fs::create_dir_all(&skill_dir).unwrap();
