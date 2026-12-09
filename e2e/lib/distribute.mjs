@@ -3,10 +3,12 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { expect } from "@playwright/test";
-import { BIN, git, sandboxEnv } from "./world.mjs";
+import { BIN, git, publishDebugBuild, publishRealBuild, sandboxEnv } from "./world.mjs";
+import { manualReview } from "./owner.mjs";
+
+export { publishRealBuild };
 
 /** The folder whose presence makes mixtaped treat a harness as set up (Layout::marker). */
 export const MARKERS = {
@@ -111,7 +113,7 @@ export async function sendNow(owner) {
         state = await syncState(owner);
         return state;
       },
-      { timeout: 30000, intervals: [250, 500, 1000] },
+      { timeout: 30000, intervals: [100, 200, 400] },
     )
     .not.toBe("busy");
   if (state !== "send") return;
@@ -155,23 +157,68 @@ export const NOTHING_NEW = "Your machines already have everything.";
 
 // ---------------------------------------------------------------- the machine's side
 
-/** Puts the debug mixtaped where the hub hands builds out, as the owner would after a build. */
-export function publishBuild(world) {
-  const arch = { x64: "x86_64", arm64: "aarch64" }[os.arch()] ?? os.arch();
-  const dist = path.join(world.state, "dist");
-  fs.mkdirSync(dist, { recursive: true });
-  const file = path.join(dist, `mxtp-linux-${arch}`);
-  fs.copyFileSync(path.join(BIN, "mixtaped"), file);
-  return { arch, file };
+/** Creates a named CLI token in Settings → CLI tokens and returns `{ command, token }`. */
+export async function createCliToken(owner, name) {
+  await owner.goto("/settings#cli-tokens");
+  const form = owner.locator("form[action='/settings/tokens']");
+  await form.getByLabel("Name the CLI token").fill(name);
+  await form.getByRole("button", { name: "Create token" }).click();
+  await expect(owner.locator("#cli-tokens pre[data-token]")).toBeVisible();
+  const command = (await owner.locator("#cli-tokens pre.ink-block").first().textContent()).trim();
+  const token = (await owner.locator("#cli-tokens pre[data-token]").textContent()).trim();
+  return { command, token };
+}
+
+/** `mixtape-hub keystore set <name>`, the key typed on standard input. */
+export function storeKey(world, name, key) {
+  return run(path.join(BIN, "mixtape-hub"), ["keystore", "set", name], {
+    env: sandboxEnv(world.home, { ...world.env, MIXTAPE_HUB_CONFIG: world.config }),
+    input: `${key}\n`,
+  });
+}
+
+/** Confirms "Check before sending" and waits for the post-send redirect. */
+export async function confirmReview(owner) {
+  await owner.locator("section[data-pending] [data-action='send']").click();
+  await owner.waitForURL((u) => u.searchParams.has("flash") || u.searchParams.has("sent"));
+  manualReview(owner, false);
 }
 
 /**
- * Writes an executable without this process ever holding it open for writing, so a fork
- * elsewhere can't inherit the handle and make exec fail with ETXTBSY (see commit 9ff1304).
+ * Clicks Send update in Settings. With `look`, stops on "Check before sending" (asserting it
+ * opened) so the caller can inspect it and call `confirmReview(owner)`. Otherwise confirms
+ * any review page automatically.
+ */
+export async function sendWithReview(owner, { look = false } = {}) {
+  manualReview(owner);
+  try {
+    await owner.goto("/settings");
+    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
+    await owner.waitForURL((u) => u.pathname.startsWith("/send/review/") || u.searchParams.has("flash"));
+    const onReview = new URL(owner.url()).pathname.startsWith("/send/review/");
+    if (look) {
+      expect(onReview, "the update is shown on Check before sending first").toBe(true);
+      return;
+    }
+    if (onReview) await confirmReview(owner);
+    else manualReview(owner, false);
+  } catch (e) {
+    manualReview(owner, false);
+    throw e;
+  }
+}
+
+/** Puts the fast debug mixtaped wrapper where the hub hands builds out. */
+export const publishBuild = publishDebugBuild;
+
+/**
+ * Writes an executable atomically without this process ever holding it open for writing,
+ * avoiding ETXTBSY and never clobbering a hard-linked file in place.
  */
 export function writeExecutable(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  execFileSync("sh", ["-c", 'cat > "$1" && chmod 755 "$1"', "sh", file], { input: text });
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  execFileSync("sh", ["-c", 'cat > "$1" && chmod 755 "$1" && mv -f "$1" "$2"', "sh", tmp, file], { input: text });
 }
 
 /**

@@ -9,6 +9,7 @@ import path from "node:path";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import { mixtaped, pair } from "../../lib/harnesses.mjs";
+import { multiViewShots } from "../../lib/screens.mjs";
 
 /** Made up, shaped like a GitHub token; not a real credential. */
 const FAKE = "ghp_000000000000000000000000000000000000";
@@ -19,24 +20,7 @@ const VIEWS = [
   [390, "dark"],
   [320, "light"],
 ];
-
-/** One screenshot per width and scheme, then back to the project's own size and light. */
-async function shots(page, label) {
-  const before = page.viewportSize();
-  for (const [width, scheme] of VIEWS) {
-    await page.setViewportSize({ width, height: 900 });
-    await page.emulateMedia({ colorScheme: scheme });
-    // No hover, and colour transitions done, so a shot shows the scheme as it rests.
-    await page.mouse.move(0, 0);
-    await page.waitForTimeout(300);
-    await page.evaluate(() => document.fonts.ready);
-    const scroll = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    expect(scroll, `${label} at ${width}px scrolls sideways`).toBeLessThanOrEqual(0);
-    await shot(page, `${label} ${width} ${scheme}`);
-  }
-  await page.emulateMedia({ colorScheme: "light" });
-  await page.setViewportSize(before);
-}
+const shots = (page, label) => multiViewShots(page, label, VIEWS);
 
 test.describe.configure({ mode: "serial" });
 test.use({ colorScheme: "light" });

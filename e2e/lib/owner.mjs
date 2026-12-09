@@ -148,7 +148,7 @@ export const test = base.extend({
       const context = await browser.newContext({
         ...workerInfo.project.use,
         baseURL: world.url,
-        recordVideo: { dir: `${world.root}/video` },
+        ...(process.env.MIXTAPE_VERIFY_VIDEO === "1" ? { recordVideo: { dir: `${world.root}/video` } } : {}),
       });
       const page = await context.newPage();
       autoReview(page);

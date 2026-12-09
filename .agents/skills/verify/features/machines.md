@@ -91,31 +91,23 @@ Front page → V Machines. CLI tokens: Settings (top right) → III CLI tokens.
   `mixtaped machines add you@machine`, no form) · Removing a machine asks first, then forgets it · Unpair a client: its
   token stops working (after its confirmation) · T3 Code and Herdr host agents but aren't
   listed as agents · Removing a paired machine also unpairs its clients
-- `e2e/journeys/distribute/install.spec.mjs`: before a build is published, /install says so ·
-  the script carries the hub's address and the build's checksum · running the script
-  installs, pairs and sets up the timer on a fresh machine
-- `e2e/journeys/security/install.spec.mjs`: a hub with a build for another architecture only
-  says so ("This hub has no mixtaped build for linux on <arch>."), installs nothing and leaves
-  the code unspent · a tampered `mixtaped-linux-<arch>` download (swapped at the proxy) is
-  refused: non-zero exit, no `~/.local/bin/mixtaped`, no client.toml, no units, no
-  systemctl/loginctl calls, the binary never runs, and the same code then pairs with the
-  genuine build
-- `e2e/journeys/distribute/ssh.spec.mjs`: The Machines page offers SSH commands and the hub
-  runs none (the old `/machines/pair/ssh` route answers 404, `mixtape-hub add-machine` points to `mixtaped
-  machines add`, nothing reaches ssh) · mixtaped machines add installs and pairs over the
-  workstation's own ssh (`sh -c` on the far side, never `curl | sh`; the code it used can't
-  pair another login) · mixtaped machines add says why an install failed and never calls it
-  installed (bad address never reaches ssh, unreachable host, a failed download, an install
-  that exits cleanly without pairing)
-- `e2e/journeys/distribute/same-name.spec.mjs`: two machines pairing as `ubuntu`/`verify`
-  both stay paired (the second as `ubuntu-2`) and both report; pairing one again replaces
-  only its own entry and keeps its applied update
+- `e2e/journeys/distribute/install.spec.mjs`: with no build, /install, Add a machine and
+  pair-code all refuse · with only another architecture's build, refuses without installing or
+  spending the code · a tampered `mxtp-linux-<arch>` download is refused by SHA-256 without
+  running or spending the code · the script carries the hub's address and build checksum ·
+  running the script installs, pairs, runs the first pass, and sets up systemd timer and wake
+- `e2e/journeys/distribute/cli.spec.mjs`: a CLI token from Settings drives mixtaped machines
+  and pair-code and revoking locks it out · The Machines page offers SSH commands and the hub
+  runs none (the old `/machines/pair/ssh` route answers 404, `mixtape-hub add-machine` points
+  to `mxtp machines add`, nothing reaches ssh) · `mxtp machines add` installs and pairs over
+  the workstation's own ssh (`sh -c` on the far side, never `curl | sh`; spent code can't
+  reuse; failure modes for bad address, unreachable host, failed download, empty script) · the
+  admin API refuses calls without a CLI token
 - `e2e/journeys/distribute/catch-up.spec.mjs`: a machine paired while background sync signs
   the newest update is handed the owner-signed one first and one `mixtaped run` applies it
-  and the delegated one on top, with no tap; pairing it again keeps what it applied
-- `e2e/journeys/distribute/cli.spec.mjs`: a CLI token from Settings drives mixtaped machines
-  and pair-code · mixtaped machines add installs over the workstation's own ssh · the admin
-  API refuses calls without a CLI token
+  and the delegated one on top, with no tap; pairing it again keeps what it applied · two
+  machines pairing as `ubuntu`/`verify` both stay paired (the second as `ubuntu-2`) and both
+  report; pairing one again replaces only its own entry and keeps its applied update
 - Status and drift: `mixtaped.spec.mjs` (laptop one update behind, then up to date).
 - `e2e/journeys/day-in-the-life/multi-machine-day.spec.mjs`: two machines' agents and
   "Update N, up to date"; laptop "Update 1, 4 behind" while off; "Kept 1 local edit" (its

@@ -3,20 +3,24 @@
 // by mixtaped, and project checkouts on a machine getting their project skills linked.
 // Here the owner edits the plain file (a supported way to change Mixtape) and commits it,
 // so the journey is about what mixtaped does with it; the hub's switches and Use in… that
-// write the same file are driven in catalog/switches.spec.mjs.
+// write the same file are driven in catalog/library.spec.mjs.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
-import { mixtaped, commitFiles, copy, installHarnesses, pairMachine, put, sendNow } from "../../lib/distribute.mjs";
+import { mixtaped, commitFiles, copy, harnessFiles, installHarnesses, pairMachine, put, remoteHead, sendNow } from "../../lib/distribute.mjs";
 import { agentsOnHub, flip } from "../../lib/library.mjs";
 
 test.use({
   // Switches show on a skill's page only for agents set up on the hub's own machine.
-  worldOptions: { tag: "placements", seedWith: (world) => agentsOnHub(world, ".claude", ".codex", ".pi/agent") },
+  worldOptions: {
+    tag: "placements",
+    seedWith: (world) => agentsOnHub(world, ".claude", ".codex", ".pi/agent", ".cursor", ".gemini/tmp", ".copilot", ".kiro"),
+  },
 });
+test.describe.configure({ mode: "serial" });
 
 // The folders each agent reads skills from in the home folder (mixtape_harness::layouts).
 const READS = {
@@ -60,6 +64,7 @@ test("switches in placements.toml reach each agent's own setting; the owner's en
   const head = commitFiles(world, world.knowledge, {
     "mixtape/placements.toml": '[global.pdf-tools]\noff = ["open-code"]\n\n[global.deploy]\noff = ["claude-code", "pi"]\n',
   }, "Switch pdf-tools off for OpenCode and deploy off for Claude Code and Pi");
+  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15000 }).toBe(head);
   await sendNow(owner);
   await pairMachine(owner, world, m);
   const run = await mixtaped(m, ["run"]);
@@ -128,7 +133,8 @@ test("a checkout of shop gets its project skill linked, kept out of git", async 
   const checkout = path.join(m.home, "Projects/shop");
   execFileSync("git", ["clone", "-q", path.join(world.remotes, "shop.git"), checkout], { env: sandboxEnv(m.home) });
 
-  commitFiles(world, world.knowledge, { "mixtape/placements.toml": '[global.review]\nonly-projects = ["shop"]\n' }, "review only in shop");
+  const head = commitFiles(world, world.knowledge, { "mixtape/placements.toml": '[global.review]\nonly-projects = ["shop"]\n' }, "review only in shop");
+  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15000 }).toBe(head);
   await sendNow(owner);
   await pairMachine(owner, world, m);
   const run = await mixtaped(m, ["run"]);
@@ -146,4 +152,155 @@ test("a checkout of shop gets its project skill linked, kept out of git", async 
   expect(m.exists(".claude/skills/review")).toBe(false);
   expect(m.exists(".agents/skills/review")).toBe(false);
   expect(fs.existsSync(path.join(checkout, ".claude/skills/review/SKILL.md"))).toBe(true);
+});
+
+const geminiBefore = `{
+  // Set up by hand. Gemini keeps these comments when it saves.
+  "general": {
+    "vimMode": true
+  },
+  "skills": {
+    "disabled": [
+      "my-off-skill", // keep
+      "stale-skill"
+    ]
+  },
+  "mixtape:skills": ["stale-skill"],
+  "hooks": {
+    "disabled": ["catch-all-debug"],
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "name": "my-check",
+            "type": "command",
+            "command": "$HOME/bin/my-check.sh", // mine
+            "timeout": 5000
+          }
+        ]
+      }
+    ]
+  }
+}
+`;
+
+const copilotBefore = `{
+  // Copilot CLI accepts comments and trailing commas here.
+  "banner": "never",
+  "disabledSkills": [
+    "Deploy", // switched off by hand in mixed case
+    "stale-skill",
+  ],
+  "mixtape:disabledSkills": ["stale-skill"],
+}
+`;
+
+const copilotMineHook = JSON.stringify(
+  { version: 1, hooks: { sessionStart: [{ type: "command", bash: "echo copilot-mine" }] } },
+  null,
+  2,
+) + "\n";
+
+test("Cursor, Gemini CLI, Copilot CLI and Kiro get their files, keep hand edits and show their marks", async ({ owner, world }, testInfo) => {
+  const m = machine(world, "workstation");
+  installHarnesses(m, ["claude", "codex", "cursor", "gemini", "copilot", "kiro"]);
+  put(m, ".gemini/settings.json", geminiBefore);
+  put(m, ".copilot/settings.json", copilotBefore);
+  put(m, ".copilot/hooks/mine.json", copilotMineHook);
+
+  const head = commitFiles(
+    world,
+    world.knowledge,
+    { "mixtape/placements.toml": '[global.pdf-tools]\noff = ["gemini", "copilot"]\n' },
+    "Switch pdf-tools off for Gemini CLI and Copilot CLI",
+  );
+  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15000 }).toBe(head);
+  await sendNow(owner);
+  await pairMachine(owner, world, m);
+
+  const run = await mixtaped(m, ["run"]);
+  expect(run.code, run.out).toBe(0);
+  expect(run.out).toContain("is applied.");
+
+  for (const s of ["deploy", "pdf-tools", "review"]) {
+    const from = s === "review" ? copy(m, `public-skills/${s}`) : copy(m, `knowledge/skills/${s}`);
+    expect(m.link(`.kiro/skills/${s}`)).toBe(from);
+  }
+  expect(m.exists(".codex/skills/pdf-tools")).toBe(true);
+  expect(m.exists(".agents/skills/pdf-tools")).toBe(false);
+  for (const dir of [".cursor/skills", ".gemini/skills", ".copilot/skills"]) {
+    expect(m.exists(dir), `${dir} gets no duplicate links`).toBe(false);
+  }
+
+  const agentsMd = copy(m, "knowledge/AGENTS.md");
+  expect(m.link(".gemini/GEMINI.md")).toBe(agentsMd);
+  expect(m.link(".copilot/copilot-instructions.md")).toBe(agentsMd);
+  expect(m.link(".kiro/steering/AGENTS.md")).toBe(agentsMd);
+
+  const geminiAfter = m.read(".gemini/settings.json");
+  expect(geminiAfter).toContain("// Set up by hand. Gemini keeps these comments when it saves.");
+  expect(geminiAfter).toContain('"my-off-skill" // keep');
+  expect(geminiAfter).not.toContain("stale-skill");
+  expect(geminiAfter).not.toContain("mixtape:skills");
+  expect(geminiAfter).toContain('"command": "$HOME/bin/my-check.sh", // mine');
+  expect(geminiAfter).toContain('"disabled": ["catch-all-debug"]');
+  expect(geminiAfter).toContain('"matcher": "run_shell_command"');
+  expect(geminiAfter).toContain('"timeout": 10000');
+  expect(geminiAfter).toContain("# mixtape:no-rm");
+  expect(geminiAfter).not.toMatch(/,\s*[}\]]/);
+
+  const copilotAfter = m.read(".copilot/settings.json");
+  expect(copilotAfter).toContain("// Copilot CLI accepts comments and trailing commas here.");
+  expect(copilotAfter).toContain('"Deploy", // switched off by hand in mixed case');
+  expect(copilotAfter).not.toContain("stale-skill");
+  expect(copilotAfter).not.toContain("mixtape:disabledSkills");
+
+  expect(m.read(".copilot/hooks/mine.json")).toBe(copilotMineHook);
+  const copilotHooks = JSON.parse(m.read(".copilot/hooks/mixtape.json"));
+  expect(copilotHooks.version).toBe(1);
+  expect(copilotHooks.hooks.PreToolUse[0].matcher).toBe("Bash");
+  expect(copilotHooks.hooks.PreToolUse[0].command).toContain("# mixtape:no-rm");
+  expect(copilotHooks.hooks.PreToolUse[0].timeoutSec).toBe(10);
+  expect(m.exists(".cursor/hooks.json")).toBe(false);
+  expect(m.exists(".kiro/hooks")).toBe(false);
+
+  const snapshot = harnessFiles(m);
+  const again = await mixtaped(m, ["run"]);
+  expect(again.code, again.out).toBe(0);
+  expect(harnessFiles(m), "second run is idempotent").toEqual(snapshot);
+
+  await owner.goto("/machines");
+  const ledger = owner.locator("section.ledger", {
+    has: owner.getByRole("heading", { name: "workstation", exact: true }),
+  });
+  await expect(ledger.locator("details.row", { hasText: "Cursor" })).toContainText("No global file");
+  await expect(ledger.locator("details.row", { hasText: "Cursor" }).locator(".warn")).toHaveCount(0);
+  await expect(ledger.locator("details.row", { hasText: "Gemini" })).toContainText("Global AGENTS.md linked");
+  await expect(ledger.locator("details.row", { hasText: "Gemini" })).toContainText("1 hook");
+  await expect(ledger.locator("details.row", { hasText: "Copilot" })).toContainText("Global AGENTS.md linked");
+  await expect(ledger.locator("details.row", { hasText: "Copilot" })).toContainText("1 hook");
+  await expect(ledger.locator("details.row", { hasText: "Kiro" })).toContainText("Global AGENTS.md linked");
+  const html = await ledger.innerHTML();
+  const sprite = html.match(/href="(\/static\/[0-9a-f]{8}\/icons\.svg)#/);
+  expect(sprite, "marks come from the sprite").toBeTruthy();
+  const drawings = await (await owner.request.get(sprite[1])).text();
+  for (const [id, pathStart] of [["cursor", "M11.503.131"], ["gemini", "M11.04 19.32"], ["copilot", "M23.922 16.997"], ["kiro", "M4.594 6.677"]]) {
+    expect(html).toContain(`icons.svg#agent-${id}"`);
+    expect(drawings).toContain(pathStart);
+  }
+  await shot(owner, "machines with new agents");
+
+  if (testInfo.project.name === "desktop") {
+    await owner.setViewportSize({ width: 1280, height: 900 });
+    await owner.screenshot({ path: testInfo.outputPath("machines-1280.png"), fullPage: true });
+    await owner.setViewportSize({ width: 390, height: 844 });
+    await owner.screenshot({ path: testInfo.outputPath("machines-390.png"), fullPage: true });
+    await owner.setViewportSize({ width: 1366, height: 900 });
+  }
+
+  await owner.goto("/instructions/global/AGENTS.md");
+  await expect(owner.locator("#main")).toContainText("has no global instructions file (uses editor settings)");
+  await expect(owner.locator("#main")).not.toContainText("no  yet");
+  await shot(owner, "global instructions with new agents");
 });

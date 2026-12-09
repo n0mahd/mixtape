@@ -69,12 +69,10 @@ with a different copy of pdf-tools; Pi with lint-notes; `~/.agents` with scratch
   sending
 - a hook already brought into Mixtape isn't offered again
 - Tidy up plans each change, compares copies, and runs as one commit per repo
-
-`e2e/journeys/catalog/tidy.spec.mjs` (shop holds copies of Global's pdf-tools, identical,
-and deploy, different, and of the public review):
-- each copy offers Keep in shop, Keep in Global and Keep both, Keep both chosen
-- Keep in shop deletes Global's copy and keeps the project's
-- Keep in Global deletes the project's copy and keeps Global's
+- Tidy up three-way choice (copies of Global's pdf-tools, deploy, and public review in shop):
+  each copy offers Keep in shop, Keep in Global and Keep both (Keep both chosen);
+  Keep in shop deletes Global's copy and keeps the project's;
+  Keep in Global deletes the project's copy and keeps Global's
 
 mixtaped's side (adoption, memory links, the replaced copies) is in `mixtaped.md`.
 

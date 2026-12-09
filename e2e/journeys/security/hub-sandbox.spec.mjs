@@ -7,12 +7,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
 
-import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
-import { BIN, REPO, machine, sandboxEnv } from "../../lib/world.mjs";
-import { mixtaped, commitFiles, hubCommand } from "../../lib/distribute.mjs";
-import { pairCodeFrom } from "../../lib/screens.mjs";
+import { test, expect } from "../../lib/owner.mjs";
+import { REPO, machine } from "../../lib/world.mjs";
+import { mixtaped, commitFiles, confirmReview, hubCommand, sendWithReview, storeKey } from "../../lib/distribute.mjs";
+import { multiViewShots, pairCodeFrom } from "../../lib/screens.mjs";
 
 /** Made up: something of the hub's own environment that must never reach a server. */
 const HUB_ONLY = "atg_" + "7".repeat(64);
@@ -52,45 +51,6 @@ const SECRETS = [
 ];
 const STATE = "home/.local/state/mixtape-hub";
 const HUB_REACH = "Runs on the hub. Can use the network, read what Mixtape shows, and reach other services on this machine.";
-const VIEWS = [
-  [1280, "light"],
-  [1280, "dark"],
-  [390, "light"],
-  [390, "dark"],
-];
-
-/** One screenshot per width and scheme, then back to the project's own size and light. */
-async function shots(page, label) {
-  const before = page.viewportSize();
-  for (const [width, scheme] of VIEWS) {
-    await page.setViewportSize({ width, height: 900 });
-    await page.emulateMedia({ colorScheme: scheme });
-    await page.mouse.move(0, 0);
-    await page.waitForTimeout(300);
-    await page.evaluate(() => document.fonts.ready);
-    const scroll = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    expect(scroll, `${label} at ${width}px scrolls sideways`).toBeLessThanOrEqual(0);
-    await shot(page, `${label} ${width} ${scheme}`);
-  }
-  await page.emulateMedia({ colorScheme: "light" });
-  await page.setViewportSize(before);
-}
-
-/** `mixtape-hub keystore set <name>`, the key typed on standard input. */
-function storeKey(world, name, key) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(path.join(BIN, "mixtape-hub"), ["keystore", "set", name], {
-      env: sandboxEnv(world.home, { ...world.env, MIXTAPE_HUB_CONFIG: world.config }),
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let out = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (out += d));
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code, out }));
-    child.stdin.end(`${key}\n`);
-  });
-}
 
 const entry = (world) =>
   `version = 1\n[servers.probe]\nkind = "hub"\ndescription = "Tries to read the hub's files"\ncommand = "node"\n` +
@@ -117,18 +77,13 @@ test("setup: a hub server with a key, sent in a signed update; the check page sa
   expect(set.code, set.out).toBe(0);
   commitFiles(world, world.knowledge, { "mcp.toml": entry(world) }, "A hub server that reaches for the hub's files");
 
-  manualReview(owner);
-  await owner.goto("/settings");
-  await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
-  await owner.waitForURL(/\/send\/review\//);
+  await sendWithReview(owner, { look: true });
   const row = owner.locator('[data-mcp="probe"]');
   await expect(row.locator(".row-flag")).toHaveText(HUB_REACH);
   await expect(row.locator(".row-flag-icon")).toHaveAttribute("title", HUB_REACH);
   await expect(row).not.toContainText("access to the hub's files");
-  await shots(owner, "check before sending hub server");
-  await owner.locator("section[data-pending] [data-action='send']").click();
-  await owner.waitForURL((u) => u.searchParams.has("flash") || u.searchParams.has("sent"));
-  manualReview(owner, false);
+  await multiViewShots(owner, "check before sending hub server");
+  await confirmReview(owner);
 
   const code = await hubCommand(world, "pair-code");
   expect(code.code, code.out).toBe(0);
@@ -173,5 +128,5 @@ test("the MCP page shows the hub server running, with no warning", async ({ owne
   await expect(row.locator(".row-flag-icon")).toHaveCount(0);
   await expect(row.locator(".kind")).toHaveAttribute("title", HUB_REACH);
   await row.locator('[data-key="probe"] > summary').click();
-  await shots(owner, "mcp hub server walled off");
+  await multiViewShots(owner, "mcp hub server walled off");
 });

@@ -87,8 +87,8 @@ Preconditions:
 - the settings switches save and change what Save does
 - a CLI token is shown once, works, and stops working when revoked
 
-`e2e/journeys/access/closed.spec.mjs`: a closed first run points to mixtape-hub setup, and
-its link works. `e2e/journeys/access/readonly.spec.mjs`: a read-only hub shows everything
+`e2e/journeys/security/enrolment.spec.mjs`: a closed first run points to `mxtp hub setup`,
+and its link works. `e2e/journeys/access/readonly.spec.mjs`: a read-only hub shows everything
 and offers no way to change it.
 
 ## Evidence

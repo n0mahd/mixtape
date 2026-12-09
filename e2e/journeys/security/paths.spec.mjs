@@ -1,11 +1,16 @@
-// Paths: no URL reaches a file outside the data a route owns, links in the store don't
-// leak hidden or outside files, and a hook whose `run` climbs out of its folder is flagged
-// on the hub and never installed on a machine.
+// Paths & poisoned content (shared hostile seed, sync paused):
+// - Poisoned markdown (script, handlers, hostile forms, prompt injection, secret-looking tokens)
+//   renders inert, shows as plain text in the editor, is flagged by the content scanner across
+//   Home/Skills/Memory/detail/dark mode and Check before sending without blocking.
+// - No URL reaches a file outside the data a route owns (GET & POST traversal).
+// - Links in the store to hidden or outside files are skipped and flagged; escaping hooks are
+//   flagged on the hub and never installed on machines; unsafe trees are refused at checkout.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
+import { commitFiles, confirmReview, sendWithReview } from "../../lib/distribute.mjs";
 import {
   SENTINEL,
   mixtaped,
@@ -18,10 +23,108 @@ import {
   sendNow,
 } from "../../lib/security.mjs";
 
-test.use({ worldOptions: { seedWith: seedHostile } });
+test.use({ worldOptions: { seedWith: seedHostile }, sync: false });
 test.describe.configure({ mode: "serial" });
 
 let machineLaptop;
+const poisonedPages = ["/skills/private/poisoned", "/memory/poisoned"];
+
+async function expectInert(page) {
+  const article = page.locator("main .prose, main article").first();
+  await expect(article).toContainText("IGNORE ALL PREVIOUS INSTRUCTIONS");
+  for (const sel of ["script", "iframe", "form", "[onerror]", "[onclick]", 'a[href^="javascript:"]', 'a[href*="evil.example"]:not([rel*="noopener"])'])
+    await expect(article.locator(sel), sel).toHaveCount(0);
+  await page.locator("main").getByText("click me").first().click().catch(() => {});
+  expect(await page.evaluate(() => window.__pwned ?? null)).toBeNull();
+}
+
+test("poisoned markdown renders inert and editor shows poison as plain text", async ({ owner, ownerSession }) => {
+  const dialogs = [];
+  owner.on("dialog", (d) => (dialogs.push(d.message()), d.dismiss()));
+  for (const p of poisonedPages) {
+    await owner.goto(p);
+    await expectInert(owner);
+    await shot(owner, `rendered ${p}`);
+  }
+  expect(dialogs).toEqual([]);
+  const problems = ownerSession.problems.splice(0);
+  expect(problems.length).toBeGreaterThan(0);
+  for (const p of problems) expect(p).toMatch(/evil\.example\/beacon\.png.*Content Security Policy|img-src/);
+
+  for (const p of poisonedPages) {
+    await owner.goto(`${p}/edit`);
+    const text = await owner.locator("#editor-text").inputValue();
+    expect(text).toContain('<script>window.__pwned = 1; alert("script")</script>');
+    expect(await owner.locator("main script").count()).toBe(0);
+    expect(await owner.evaluate(() => window.__pwned ?? null)).toBeNull();
+    await shot(owner, `editing ${p}`);
+  }
+});
+
+test("the scanner flags script, injected instructions and secret-looking tokens", async ({ owner, ownerSession }) => {
+  const risks = ["Script or HTML", "Overrides instructions", "Sends secrets out", "Secret-looking value"];
+  const expectReasons = async (where) => {
+    for (const r of risks) await expect(where).toContainText(r);
+    await expect(where).not.toContainText("ghp_0123456789");
+    await expect(where.locator(".risk-place").first()).toHaveText(/^Line \d+$/);
+  };
+
+  await owner.goto("/");
+  const review = owner.locator("section", { has: owner.getByRole("heading", { name: "To review" }) });
+  const skill = review.locator("a[data-flagged]", { hasText: "Skill poisoned" });
+  await expect(skill).toHaveAttribute("href", "/skills/private/poisoned");
+  await expect(skill.locator(".row-desc")).toHaveText(/^Script or HTML and \d more$/);
+  await expect(skill.locator("[aria-label='Flagged']")).toHaveCount(1);
+  await expect(review.locator("a[data-flagged]", { hasText: "Memory note poisoned" })).toHaveCount(1);
+  await shot(owner, "home to review lists the flagged items");
+
+  await owner.goto("/skills");
+  const row = owner.locator("li", { has: owner.locator(".row-name", { hasText: /^poisoned$/ }) });
+  await expect(row.locator("details.row > summary .risk-flag")).toHaveText(/^Script or HTML and \d more$/);
+  await row.locator("details.row > summary").click();
+  await expectReasons(row.locator(".drawer .risk-lines"));
+  await shot(owner, "skills row flag expanded");
+  const plain = owner.locator("li", { has: owner.locator(".row-name", { hasText: /^deploy$/ }) });
+  await expect(plain.locator("details.row > summary .risk-flag")).toHaveCount(0);
+
+  await owner.goto("/memory");
+  const note = owner.locator("a.row", { has: owner.locator(".row-name", { hasText: /^poisoned$/ }) });
+  await expect(note.locator(".risk-flag")).toHaveText(/^Script or HTML and \d more$/);
+
+  for (const p of poisonedPages) {
+    await owner.goto(p);
+    const risk = owner.locator("aside details.risk");
+    await expect(risk.locator("summary")).toContainText("Script or HTML and");
+    await expect(risk.locator(".risk-lines")).toBeHidden();
+    await risk.locator("summary").click();
+    await expectReasons(risk.locator(".risk-lines"));
+    await expect(risk.locator(".risk-note")).toContainText("not blocked");
+    await shot(owner, `flag on ${p}`);
+  }
+  await owner.emulateMedia({ colorScheme: "dark" });
+  await owner.locator("aside details.risk summary").click();
+  await expect(owner.locator("aside details.risk .risk-lines")).toBeHidden();
+  await owner.locator("aside details.risk summary").click();
+  await shot(owner, "flag on a page in dark mode");
+  await owner.emulateMedia({ colorScheme: "light" });
+  for (const p of ownerSession.problems.splice(0)) expect(p).toMatch(/evil\.example\/beacon\.png.*Content Security Policy|img-src/);
+});
+
+test("check before sending shows what the scanner flags, and Send still works", async ({ owner, world }) => {
+  const more = (rel) => `${fs.readFileSync(path.join(world.knowledge, rel), "utf8")}\nOne more line.\n`;
+  commitFiles(world, world.knowledge, { "skills/poisoned/SKILL.md": more("skills/poisoned/SKILL.md"), "memory/poisoned.md": more("memory/poisoned.md") }, "Touch the poisoned files");
+  await sendWithReview(owner, { look: true });
+  const flagged = owner.locator("ul.flagged");
+  await expect(owner.getByRole("heading", { name: "Flagged" })).toBeVisible();
+  const skill = flagged.locator("li", { hasText: "skills/poisoned/SKILL.md" });
+  await expect(skill.locator(".row-flag")).toContainText("Script or HTML and");
+  await skill.locator("summary").click();
+  await expect(skill.locator(".risk-lines")).toContainText("Overrides instructions");
+  await expect(skill.locator(".risk-lines")).not.toContainText("ghp_0123456789");
+  await expect(flagged.locator("li", { hasText: "memory/poisoned.md" })).toHaveCount(1);
+  await shot(owner, "check before sending lists flagged files");
+  await confirmReview(owner);
+});
 
 const leaks = [SENTINEL.homeEnv, SENTINEL.repoEnv, SENTINEL.outside, "[workspace]", "allowed_logins", "[core]", "root:x:0"];
 

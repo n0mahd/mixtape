@@ -30,7 +30,7 @@ export function buildBinaries() {
   });
 }
 
-function freePort() {
+export function freePort() {
   return new Promise((resolve, reject) => {
     const s = net.createServer();
     s.listen(0, "127.0.0.1", () => {
@@ -46,7 +46,7 @@ async function waitFor(check, what, ms = 15000) {
   for (;;) {
     if (await check()) return;
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 15));
   }
 }
 
@@ -106,12 +106,12 @@ export async function createWorld(name, opts = {}) {
     overrides: new Map(),
     login: opts.login === undefined ? OWNER : opts.login,
   };
-  seed(world);
+  seed(world, RUN_DIR);
   if (opts.seedWith) opts.seedWith(world);
   // Decision 0041: no pairing codes without a build to hand out, so a world has one, as an
   // owner who followed the hub guide would. `noBuild` starts without.
   if (!opts.noBuild) publishDebugBuild(world);
-  world.env = typeof opts.env === "function" ? opts.env(world) : (opts.env ?? {});
+  world.env = typeof opts.env === "function" ? await opts.env(world) : (opts.env ?? {});
 
   // Unix socket paths are limited to 108 bytes, so the socket lives in a short folder.
   const runtime = fs.mkdtempSync(path.join(process.env.XDG_RUNTIME_DIR ?? "/tmp", "av-"));
@@ -145,14 +145,35 @@ export async function createWorld(name, opts = {}) {
   return world;
 }
 
-/** Puts the debug mixtaped where the hub hands builds out (`<state>/dist/`). */
+/**
+ * Puts a tiny executable wrapper that execs the debug mixtaped where the hub hands builds
+ * out (`<state>/dist/`). Avoids copying and SHA-256 hashing a 200+ MiB debug binary on
+ * every world start and Send; install journeys call `publishRealBuild` to test the full binary.
+ */
 export function publishDebugBuild(world) {
   const arch = { x64: "x86_64", arm64: "aarch64" }[process.arch] ?? process.arch;
   const dist = path.join(world.state, "dist");
   // The hub keeps its state closed to others (0700); create it that way before it does.
   fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
   const file = path.join(dist, `mxtp-linux-${arch}`);
-  fs.copyFileSync(path.join(BIN, "mixtaped"), file);
+  fs.rmSync(file, { force: true });
+  fs.writeFileSync(file, `#!/bin/sh\nexec "${path.join(BIN, "mixtaped")}" "$@"\n`, { mode: 0o755 });
+  return { arch, file };
+}
+
+/** Hard-links (or copies) the real debug mixtaped binary into `<state>/dist/`. */
+export function publishRealBuild(world) {
+  const arch = { x64: "x86_64", arm64: "aarch64" }[process.arch] ?? process.arch;
+  const dist = path.join(world.state, "dist");
+  fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
+  const file = path.join(dist, `mxtp-linux-${arch}`);
+  const src = path.join(BIN, "mixtaped");
+  fs.rmSync(file, { force: true });
+  try {
+    fs.linkSync(src, file);
+  } catch {
+    fs.copyFileSync(src, file);
+  }
   return { arch, file };
 }
 

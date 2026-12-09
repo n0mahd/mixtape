@@ -15,10 +15,13 @@ import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import { atHead, lastCommit } from "../../lib/catalog.mjs";
 import {
+  addProject,
   agentsOnHub,
   commitSeed,
   commitsSince,
   filesOf,
+  flash,
+  flip,
   placements,
   press,
   remoteHead,
@@ -34,7 +37,8 @@ test.use({
   worldOptions: {
     tag: "library",
     seedWith: (world) => {
-      agentsOnHub(world, ".claude", ".codex");
+      agentsOnHub(world, ".claude", ".codex", ".pi/agent");
+      addProject(world, "notes", { "AGENTS.md": "# Notes\n" });
       for (const n of BULK) write(path.join(world.knowledge, `skills/${n}/SKILL.md`), skillMd(n, `The ${n} skill`));
       write(path.join(world.knowledge, `${KIT}/SKILL.md`), skillMd("files-kit", "Keeps helper files", "Use the helper script."));
       write(path.join(world.knowledge, `${KIT}/scripts/run.sh`), "#!/bin/sh\necho kit\n", 0o755);
@@ -339,6 +343,124 @@ test("Duplicate skill copies its folder in one commit and Copy raw markdown is p
   expect(commit.subject).toBe("Duplicate skill deploy as deploy-clone in Mixtape");
   expect(fs.readFileSync(path.join(world.knowledge, "skills/deploy-clone/SKILL.md"), "utf8")).toContain("name: deploy-clone");
   expect(fs.existsSync(path.join(world.knowledge, "skills/deploy-clone/scripts/run.sh"))).toBe(true);
+});
+
+const sw = (page, agent, skill) => page.getByRole("switch", { name: `${agent} uses ${skill}` });
+const allAgents = (page, skill) => page.locator(".aside").getByRole("switch", { name: `Every agent uses ${skill}` });
+
+test("per-agent, every-agent, list-row and drawer switches toggle optimistically in one commit each", async ({ owner, world }) => {
+  // 1. Per-agent switch on skill detail page.
+  await owner.goto("/skills/private/pdf-tools");
+  for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "pdf-tools")).toHaveAttribute("aria-checked", "true");
+  await expect(allAgents(owner, "pdf-tools")).toHaveAttribute("aria-checked", "true");
+  await shot(owner, "every agent has pdf-tools");
+
+  await flip(owner, sw(owner, "Codex", "pdf-tools"));
+  await expect(sw(owner, "Codex", "pdf-tools")).toHaveAttribute("aria-checked", "false");
+  await expect(sw(owner, "Claude", "pdf-tools")).toHaveAttribute("aria-checked", "true");
+  await shot(owner, "Codex switched off");
+  let commit = lastCommit(world, world.knowledge);
+  expect(commit.subject).toBe("Turn pdf-tools off for Codex in Mixtape");
+  expect(commit.files).toEqual(["mixtape/placements.toml"]);
+  expect(tomlTable(placements(world), "global.pdf-tools")).toMatch(/^off = \["codex"\]$/m);
+  expect(remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
+
+  await flip(owner, sw(owner, "Codex", "pdf-tools"));
+  await expect(sw(owner, "Codex", "pdf-tools")).toHaveAttribute("aria-checked", "true");
+  expect(lastCommit(world, world.knowledge).subject).toBe("Turn pdf-tools on for Codex in Mixtape");
+  expect(tomlTable(placements(world), "global.pdf-tools"), "no exception left").toBe("");
+
+  // 2. Every-agent switch on skill detail page.
+  await owner.goto("/skills/private/deploy");
+  await flip(owner, allAgents(owner, "deploy"));
+  for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "deploy")).toHaveAttribute("aria-checked", "false");
+  await shot(owner, "deploy off for every agent");
+  commit = lastCommit(world, world.knowledge);
+  expect(commit.subject).toBe("Turn deploy off for every agent in Mixtape");
+  for (const id of ["claude-code", "codex", "pi"]) expect(tomlTable(placements(world), "global.deploy")).toContain(`"${id}"`);
+
+  await flip(owner, allAgents(owner, "deploy"));
+  await expect(allAgents(owner, "deploy")).toHaveAttribute("aria-checked", "true");
+  expect(lastCommit(world, world.knowledge).subject).toBe("Turn deploy on for every agent in Mixtape");
+  expect(tomlTable(placements(world), "global.deploy")).toBe("");
+
+  // 3. List row switch toggles in place without a confirm page.
+  await owner.goto("/skills");
+  const rowSwitch = (skill) => owner.locator("#results li", { has: owner.locator(".row-name", { hasText: new RegExp(`^${skill}$`) }) }).getByRole("switch", { name: `Every agent uses ${skill}` });
+  await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "true");
+  const before = lastCommit(world, world.knowledge).sha;
+  await flip(owner, rowSwitch("pdf-tools"));
+  expect(new URL(owner.url()).pathname).toBe("/skills");
+  await expect(owner.getByRole("button", { name: "Turn off" })).toHaveCount(0);
+  await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "false");
+  await expect(rowSwitch("deploy")).toHaveAttribute("aria-checked", "true");
+  await shot(owner, "pdf-tools off on the list");
+  commit = lastCommit(world, world.knowledge);
+  expect(commit.sha).not.toBe(before);
+  expect(commit.subject).toBe("Turn pdf-tools off for every agent in Mixtape");
+  for (const id of ["claude-code", "codex", "pi"]) expect(tomlTable(placements(world), "global.pdf-tools")).toContain(`"${id}"`);
+  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+
+  await flip(owner, rowSwitch("pdf-tools"));
+  await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "true");
+  expect(tomlTable(placements(world), "global.pdf-tools")).toBe("");
+
+  // 4. Per-agent switch inside a Skills row drawer keeps the row open.
+  const row = owner.locator("#results details.row", { has: owner.locator(".row-name", { hasText: /^deploy$/ }) });
+  await row.locator(":scope > summary").click();
+  await flip(owner, sw(owner, "Codex", "deploy"));
+  expect(new URL(owner.url()).pathname).toBe("/skills");
+  await expect(owner.locator("#results details.row[open]", { has: owner.locator(".row-name", { hasText: /^deploy$/ }) })).toHaveCount(1);
+  await expect(sw(owner, "Codex", "deploy")).toHaveAttribute("aria-checked", "false");
+  await expect(sw(owner, "Claude", "deploy")).toHaveAttribute("aria-checked", "true");
+  await shot(owner, "deploy off for Codex on the list");
+  expect(lastCommit(world, world.knowledge).subject).toBe("Turn deploy off for Codex in Mixtape");
+  expect(tomlTable(placements(world), "global.deploy")).toMatch(/^off = \["codex"\]$/m);
+
+  await flip(owner, sw(owner, "Codex", "deploy"));
+  await expect(sw(owner, "Codex", "deploy")).toHaveAttribute("aria-checked", "true");
+  expect(tomlTable(placements(world), "global.deploy")).toBe("");
+});
+
+test("Use in… scopes to chosen projects, returns globally, or moves folder into one project", async ({ owner, world }) => {
+  await owner.goto("/skills/private/deploy");
+  await owner.getByText("Use in…").click();
+  const form = owner.locator("form.use-form");
+  await form.getByLabel("Only these projects").check();
+  await form.getByRole("checkbox", { name: "notes" }).check();
+  await shot(owner, "use in: only notes");
+  await flip(owner, form.getByRole("button", { name: "Apply" }));
+  expect(new URL(owner.url()).pathname, "no page load").toBe("/skills/private/deploy");
+  await shot(owner, "deploy only in notes");
+  let commit = lastCommit(world, world.knowledge);
+  expect(commit.subject).toBe("Use deploy only in notes in Mixtape");
+  expect(commit.files).toEqual(["mixtape/placements.toml"]);
+  expect(tomlTable(placements(world), "global.deploy")).toMatch(/^only-projects = \["notes"\]$/m);
+
+  await owner.getByText("Use in…").click();
+  await expect(form.getByLabel("Only these projects")).toBeChecked();
+  await form.getByLabel("Globally").check();
+  await flip(owner, form.getByRole("button", { name: "Apply" }));
+  expect(lastCommit(world, world.knowledge).subject).toBe("Use deploy globally in Mixtape");
+  expect(tomlTable(placements(world), "global.deploy")).toBe("");
+
+  const kBefore = lastCommit(world, world.knowledge).sha;
+  const shopBefore = lastCommit(world, shop(world)).sha;
+  await owner.goto("/skills/private/pdf-tools");
+  await owner.getByText("Use in…").click();
+  await form.getByLabel("One project only").check();
+  await form.getByLabel("Which project").selectOption("shop");
+  await press(owner, form.getByRole("button", { name: "Apply" }), /\/skills\/shop\/pdf-tools\?.*used=project/);
+  await expect(flash(owner)).toContainText("Moved into the project");
+  await expect(owner.locator("dl.facts")).toContainText("The shop repo");
+  await shot(owner, "pdf-tools moved into shop");
+
+  expect(lastCommit(world, world.knowledge).sha).not.toBe(kBefore);
+  expect(lastCommit(world, shop(world)).sha).not.toBe(shopBefore);
+  expect(filesOf(world, shop(world))).toEqual([".agents/skills/pdf-tools/SKILL.md"]);
+  expect(filesOf(world, world.knowledge)).toContain("skills/pdf-tools/SKILL.md");
+  expect(fs.existsSync(path.join(world.knowledge, "skills/pdf-tools"))).toBe(false);
+  expect(fs.readFileSync(path.join(shop(world), ".agents/skills/pdf-tools/SKILL.md"), "utf8")).toContain("name: pdf-tools");
 });
 
 /** A GET through the identity proxy with the path exactly as written, with the owner's cookies. */

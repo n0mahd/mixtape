@@ -3,45 +3,21 @@
 // memory, an MCP key through stdin (never in output or git), settings and background sync, all
 // through `/api/admin/*`. A paired machine gets mixtaped's built-in `mixtape` skill.
 
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
-import { BIN, git, machine, sandboxEnv } from "../../lib/world.mjs";
-import { installHarnesses, mixtaped, pairMachine, sendNow } from "../../lib/distribute.mjs";
+import { git, machine } from "../../lib/world.mjs";
+import { createCliToken, installHarnesses, mixtaped, pairMachine, sendNow } from "../../lib/distribute.mjs";
 
 test.use({ worldOptions: { tag: "cli-parity" } });
 
-/** `mixtaped ...args` as machine `m` with `input` on stdin (no terminal). */
-function mixtapedIn(m, args, input) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(path.join(BIN, "mixtaped"), args, {
-      env: sandboxEnv(m.home),
-      stdio: ["pipe", "pipe", "pipe"],
-      detached: true,
-    });
-    let out = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (out += d));
-    const timer = setTimeout(() => child.kill("SIGKILL"), 90000);
-    child.on("error", reject);
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, out });
-    });
-    child.stdin.end(input);
-  });
-}
+const mixtapedIn = (m, args, input) => mixtaped(m, args, { input });
 
 const SECRET = "e2e-key-value-never-shown-5c1d";
 
 test("mixtaped drives the hub's pages from the terminal and machines get the mixtape skill", async ({ owner, world }) => {
   const ws = machine(world, "workstation");
-  await owner.goto("/settings#cli-tokens");
-  const form = owner.locator("form[action='/settings/tokens']");
-  await form.getByLabel("Name the CLI token").fill("workstation");
-  await form.getByRole("button", { name: "Create token" }).click();
-  const token = (await owner.locator("#cli-tokens pre[data-token]").textContent()).trim();
+  const { token } = await createCliToken(owner, "workstation");
 
   // login reads the token from stdin, so it never sits in the process list or history.
   const login = await mixtapedIn(ws, ["login", world.url], `${token}\n`);

@@ -86,14 +86,15 @@ Resume. While paused, or when background sync holds a change for a tap (the key 
 Not synced): Settings → Updates → Send update, or Home → To review → Send update.
 
 ## Journeys
-- `e2e/journeys/distribute/review.spec.mjs`: a hook can't be sent without its check page having been shown (no challenge from `/send/start` until the page was served); a hook pushed after the page was opened is not in what machines receive, and gets its own check next time.
-- Every other Send goes through the check page when it lists hooks or passkeys: the owner fixture screenshots it ("check before sending") and confirms (`autoReview` in `e2e/lib/owner.mjs`). Journeys about the page call `manualReview(page)`.
 `e2e/journeys/distribute/send.spec.mjs`:
+- Check before sending gates outside hooks (no challenge from `/send/start` until the page was served) and signs only what the page showed (late hooks wait for their own check)
 - Send (sync paused) pushes Knowledge and signs the next update
 - Send with nothing new asks for no tap and adds no update
 - Closing the passkey prompt sends nothing
 - Public skills reach machines only after the owner pushes them
 - the old Releases page leads to Settings → Updates
+
+Every other Send goes through the check page when it lists hooks or passkeys: the owner fixture screenshots it ("check before sending") and confirms (`autoReview` in `e2e/lib/owner.mjs`). Journeys about the page call `manualReview(page)`.
 
 Also used by every other distribute journey (`sendNow` in `e2e/lib/distribute.mjs`).
 

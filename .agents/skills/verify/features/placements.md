@@ -43,7 +43,7 @@ commits `mixtape/placements.toml` and, with "Send changes when I save" on, asks 
 that sends it.
 
 ## Journeys
-`e2e/journeys/catalog/switches.spec.mjs` (Claude Code, Codex and Pi set up on the hub; a
+`e2e/journeys/catalog/library.spec.mjs` (Claude Code, Codex and Pi set up on the hub; a
 second project, notes):
 - a per-agent switch turns a skill off and back on for that agent, one commit each
 - turning every agent off toggles directly without another page

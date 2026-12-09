@@ -10,11 +10,11 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 
-import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
-import { BIN, machine, sandboxEnv } from "../../lib/world.mjs";
-import { mixtaped, commitFiles, hubCommand } from "../../lib/distribute.mjs";
+import { test, expect, shot } from "../../lib/owner.mjs";
+import { machine, sandboxEnv } from "../../lib/world.mjs";
+import { mixtaped, commitFiles, hubCommand, sendWithReview, storeKey } from "../../lib/distribute.mjs";
 import { pairCodeFrom } from "../../lib/screens.mjs";
 
 test.use({ worldOptions: { label: "gateway-security" } });
@@ -49,22 +49,6 @@ function upstream() {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, seen, port: server.address().port })));
 }
 
-/** `mixtape-hub keystore set <name>`, the key typed on standard input. */
-function storeKey(world, name, key) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(path.join(BIN, "mixtape-hub"), ["keystore", "set", name], {
-      env: sandboxEnv(world.home, { ...world.env, MIXTAPE_HUB_CONFIG: world.config }),
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let out = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (out += d));
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code, out }));
-    child.stdin.end(`${key}\n`);
-  });
-}
-
 const rpc = (id, method, params) => JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
 
 /** Calls server `name` through the gateway with `token` (or no Authorization). */
@@ -97,21 +81,7 @@ function holding(dir, needle) {
 const history = (world) =>
   execFileSync("git", ["log", "--all", "-p"], { cwd: world.knowledge, env: sandboxEnv(world.home), encoding: "utf8", maxBuffer: 64 << 20 });
 
-/** Sends from Settings, confirming "Check before sending". */
-async function send(owner) {
-  manualReview(owner);
-  try {
-    await owner.goto("/settings");
-    await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
-    await owner.waitForURL((u) => u.pathname.startsWith("/send/review/") || u.searchParams.has("flash"));
-    if (new URL(owner.url()).pathname.startsWith("/send/review/")) {
-      await owner.locator("section[data-pending] [data-action='send']").click();
-      await owner.waitForURL((u) => u.searchParams.has("flash"));
-    }
-  } finally {
-    manualReview(owner, false);
-  }
-}
+const send = sendWithReview;
 
 /** Pairs machine `name` with a code from `mixtape-hub pair-code`; returns its tokens. */
 async function paired(world, name) {

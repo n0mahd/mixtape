@@ -46,10 +46,6 @@ Rail **Instructions** → a row → pencil → **Save**. **Showing** → project
 - saving a project's file commits it to the project's main
 - the file's page says how each agent reads the global file, and the list marks them
   (Claude Code linked to the store, Codex installed without it, then both linked)
-
-`e2e/journeys/catalog/instructions-manage.spec.mjs` (Claude Code and Codex on the hub,
-Codex with its own AGENTS.md; shop with CLAUDE.md beside AGENTS.md; notes with only
-CLAUDE.md):
 - Use Global instead adds an agent's own file to Global, once
 - a project's CLAUDE.md merges into its AGENTS.md
 - a project's only CLAUDE.md becomes its AGENTS.md
