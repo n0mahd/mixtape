@@ -2,7 +2,7 @@
 //! window to the tray. Every command that runs something runs off the main thread.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,9 +10,9 @@ use serde::Serialize;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::webview::WebviewBuilder;
+use tauri::webview::{Color, WebviewBuilder};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, Webview,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, Theme, Webview,
     WebviewUrl, Window, WindowBuilder, WindowEvent, Wry,
 };
 use zeroize::Zeroizing;
@@ -39,6 +39,200 @@ const DEFAULT_HEIGHT: f64 = 760.0;
 const MIN_WIDTH: f64 = 640.0;
 const MIN_HEIGHT: f64 = 520.0;
 
+/// Exact Tactile Studio canvas ground colors (`--ground` in `mixtape.css` & `desktop/ui/app.css`).
+pub const LIGHT_GROUND: Color = Color(0xF5, 0xF2, 0xEB, 255);
+pub const DARK_GROUND: Color = Color(0x0D, 0x0C, 0x10, 255);
+
+/// Hub's exact `.rail` geometry and responsive breakpoints from `crates/mixtape-web/static/mixtape.css`.
+pub const HUB_TRIM_HEIGHT: f64 = 3.0;
+pub const HUB_RAIL_WIDE_WIDTH: f64 = 204.0;
+pub const HUB_RAIL_MEDIUM_WIDTH: f64 = 184.0;
+pub const HUB_MEDIUM_MAX_WIDTH: f64 = 1000.0;
+pub const HUB_COMPACT_MAX_WIDTH: f64 = 720.0;
+/// Compact top bar (`<= 720px`): 3px top trim + 48px `.rail-inner` + 1px `border-bottom`.
+pub const HUB_COMPACT_BAR_HEIGHT: f64 = 52.0;
+
+/// Safety timeout before hiding `"main"` if a Hub navigation is slow to finish loading.
+const HIDE_MAIN_FALLBACK_DELAY: Duration = Duration::from_millis(350);
+
+/// Post-layout resync intervals on Linux/Wayland so docked `"main"` tracks GTK3's
+/// `WebviewContainer::size_allocate` after `GdkFrameClock` commits a resize or tile change.
+#[cfg(target_os = "linux")]
+const LINUX_POST_LAYOUT_DELAYS: [Duration; 2] =
+    [Duration::from_millis(40), Duration::from_millis(80)];
+
+/// Validated Hub appearance preference synced via `sync_hub_theme`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// Parses a strictly allowlisted theme mode (`"system"`, `"light"`, `"dark"`).
+    ///
+    /// # Errors
+    /// Rejects any value outside the three allowlisted strings.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "system" => Ok(Self::System),
+            "light" => Ok(Self::Light),
+            "dark" => Ok(Self::Dark),
+            _ => Err("Theme mode must be system, light, or dark.".to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+/// Resolves the Tactile Studio canvas background color for webviews and shell backing.
+#[must_use]
+pub const fn resolve_ground_color(mode: ThemeMode, system_theme: Option<Theme>) -> Color {
+    match mode {
+        ThemeMode::Light => LIGHT_GROUND,
+        ThemeMode::Dark => DARK_GROUND,
+        ThemeMode::System => match system_theme {
+            Some(Theme::Dark) => DARK_GROUND,
+            _ => LIGHT_GROUND,
+        },
+    }
+}
+
+/// Active layout bucket for `"main"`, synced to `body[data-dock-layout]` so `"main"`'s
+/// padding matches Hub's parent-window breakpoints regardless of its docked pane width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DockLayout {
+    #[default]
+    Full,
+    Wide,
+    Medium,
+    Compact,
+}
+
+/// Pure logical rectangle for child webview placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogicalRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl From<LogicalRect> for tauri::Rect {
+    fn from(r: LogicalRect) -> Self {
+        Self {
+            position: LogicalPosition::new(r.x, r.y).into(),
+            size: LogicalSize::new(r.width, r.height).into(),
+        }
+    }
+}
+
+/// Computed placement for `"main"` inside `"shell"`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MainPlacement {
+    pub docked: bool,
+    pub layout: DockLayout,
+    pub rect: LogicalRect,
+}
+
+/// Docked layout + synced theme snapshot sent to `"main"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ShellUiState {
+    pub docked: bool,
+    pub layout: DockLayout,
+    pub theme: ThemeMode,
+}
+
+/// Computes `"main"`'s exact logical bounds given the logical room size `(room_w, room_h)`
+/// of `"shell"` / GTK `WebviewContainer` and whether `"main"` is docked beside live `"hub"`.
+#[must_use]
+pub fn compute_main_placement(room_w: f64, room_h: f64, docked: bool) -> MainPlacement {
+    let w = if room_w.is_finite() {
+        room_w.max(1.0)
+    } else {
+        DEFAULT_WIDTH
+    };
+    let h = if room_h.is_finite() {
+        room_h.max(1.0)
+    } else {
+        DEFAULT_HEIGHT
+    };
+    if !docked {
+        return MainPlacement {
+            docked: false,
+            layout: DockLayout::Full,
+            rect: LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: w,
+                height: h,
+            },
+        };
+    }
+    if w > HUB_MEDIUM_MAX_WIDTH {
+        MainPlacement {
+            docked: true,
+            layout: DockLayout::Wide,
+            rect: LogicalRect {
+                x: HUB_RAIL_WIDE_WIDTH,
+                y: HUB_TRIM_HEIGHT,
+                width: (w - HUB_RAIL_WIDE_WIDTH).max(1.0),
+                height: (h - HUB_TRIM_HEIGHT).max(1.0),
+            },
+        }
+    } else if w > HUB_COMPACT_MAX_WIDTH {
+        MainPlacement {
+            docked: true,
+            layout: DockLayout::Medium,
+            rect: LogicalRect {
+                x: HUB_RAIL_MEDIUM_WIDTH,
+                y: HUB_TRIM_HEIGHT,
+                width: (w - HUB_RAIL_MEDIUM_WIDTH).max(1.0),
+                height: (h - HUB_TRIM_HEIGHT).max(1.0),
+            },
+        }
+    } else {
+        MainPlacement {
+            docked: true,
+            layout: DockLayout::Compact,
+            rect: LogicalRect {
+                x: 0.0,
+                y: HUB_COMPACT_BAR_HEIGHT,
+                width: w,
+                height: (h - HUB_COMPACT_BAR_HEIGHT).max(1.0),
+            },
+        }
+    }
+}
+
+/// Converts a child webview's `bounds()` rect into logical `(width, height)` using `scale_factor`.
+///
+/// Works identically whether the backend reports `Size::Logical` (GTK3, macOS) or
+/// `Size::Physical` (Windows, 2× `HiDPI`).
+#[must_use]
+pub fn room_logical_size_from_bounds(bounds: tauri::Rect, scale_factor: f64) -> Option<(f64, f64)> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return None;
+    }
+    let logical = bounds.size.to_logical::<f64>(scale_factor);
+    (logical.width.is_finite()
+        && logical.height.is_finite()
+        && logical.width > 1.0
+        && logical.height > 1.0)
+        .then_some((logical.width, logical.height))
+}
+
 /// How long each mxtp command may take.
 const PAIR_LIMIT: Duration = Duration::from_secs(60);
 const RUN_LIMIT: Duration = Duration::from_secs(300);
@@ -58,9 +252,91 @@ pub struct Shared {
     pending_pair: Mutex<Option<PairInput>>,
     /// Origin opened for local Hub passkey setup before this machine is paired.
     local_setup_origin: Mutex<Option<String>>,
+    /// Hub sidebar theme choice mirrored to `"main"` and webview backing colors.
+    hub_theme: Mutex<ThemeMode>,
+    /// Whether `"main"` is currently displayed to the user.
+    main_visible: AtomicBool,
+    /// Whether `"main"` is currently docked beside live `"hub"`.
+    main_docked: AtomicBool,
+    /// Last applied layout bucket for `"main"`.
+    main_layout: Mutex<DockLayout>,
+    /// Last applied logical rect for `"main"` (deduplicates post-layout resync passes).
+    main_rect: Mutex<Option<LogicalRect>>,
+    /// Monotonic generation counters guaranteeing `"main"` is stacked above `"hub"`.
+    hub_gen: AtomicU64,
+    main_gen: AtomicU64,
+    /// Zero-flash hide handshake when navigating from docked `"This machine"` back to a Hub tab.
+    pending_hide_main: AtomicBool,
+    hide_seq: AtomicU64,
+    /// Coalescing sequence counter for Linux/Wayland post-layout resize resyncs.
+    #[cfg(target_os = "linux")]
+    resize_seq: AtomicU64,
+    /// Last observed logical `WebviewContainer` room from `"hub"` on Linux/Wayland so undocking
+    /// after an external unpair keeps a 1:1 CSD ratio instead of falling back to `inner_size`.
+    #[cfg(target_os = "linux")]
+    last_hub_room: Mutex<Option<(f64, f64)>>,
 }
 
 impl Shared {
+    fn new(home: PathBuf, pending_pair: Option<PairInput>) -> Self {
+        Self {
+            files: Files::new(&home),
+            home,
+            syncing: AtomicBool::new(false),
+            passkeys: Mutex::new(None),
+            pending_pair: Mutex::new(pending_pair),
+            local_setup_origin: Mutex::new(None),
+            hub_theme: Mutex::new(ThemeMode::System),
+            main_visible: AtomicBool::new(false),
+            main_docked: AtomicBool::new(false),
+            main_layout: Mutex::new(DockLayout::Full),
+            main_rect: Mutex::new(None),
+            hub_gen: AtomicU64::new(0),
+            main_gen: AtomicU64::new(0),
+            pending_hide_main: AtomicBool::new(false),
+            hide_seq: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            resize_seq: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            last_hub_room: Mutex::new(None),
+        }
+    }
+
+    fn set_main_rect(&self, rect: Option<LogicalRect>) {
+        *self
+            .main_rect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rect;
+    }
+
+    fn replace_main_rect_if_changed(&self, rect: LogicalRect) -> bool {
+        let mut guard = self
+            .main_rect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == Some(rect) {
+            return false;
+        }
+        *guard = Some(rect);
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cache_hub_room(&self, room: (f64, f64)) {
+        *self
+            .last_hub_room
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(room);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cached_hub_room(&self) -> Option<(f64, f64)> {
+        *self
+            .last_hub_room
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn local_hub_url(&self) -> Option<String> {
         std::fs::read_to_string(self.home.join(".config/mixtape/hub.toml"))
             .ok()
@@ -79,6 +355,31 @@ impl Shared {
             .local_setup_origin
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = origin;
+    }
+
+    fn hub_theme(&self) -> ThemeMode {
+        *self
+            .hub_theme
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_hub_theme(&self, mode: ThemeMode) {
+        *self
+            .hub_theme
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    fn shell_ui_state(&self) -> ShellUiState {
+        ShellUiState {
+            docked: self.main_docked.load(Ordering::SeqCst),
+            layout: *self
+                .main_layout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            theme: self.hub_theme(),
+        }
     }
     fn passkey_store(&self) -> Result<Arc<PasskeyStore>, PasskeyError> {
         let mut slot = self
@@ -224,6 +525,30 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 async fn get_status(shared: State<'_, Handles>) -> Result<Status, String> {
     let s = Arc::clone(&shared);
     blocking(move || s.status()).await
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri hands State by value.
+fn get_shell_state(shared: State<'_, Handles>) -> ShellUiState {
+    shared.shell_ui_state()
+}
+
+/// Strictly-scoped theme-sync bridge called from `"hub"` when the user switches
+/// `[System | Light | Dark]` in the real Hub sidebar.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
+fn sync_hub_theme(
+    app: AppHandle,
+    webview: Webview,
+    shared: State<'_, Handles>,
+    mode: String,
+) -> Result<(), String> {
+    hub_window::verify_hub_ipc(&webview).map_err(|e| e.to_string())?;
+    let parsed = ThemeMode::parse(&mode)?;
+    shared.set_hub_theme(parsed);
+    apply_ground_colors(&app);
+    let _ = app.emit_to(MAIN_LABEL, "hub-theme", parsed.as_str());
+    Ok(())
 }
 
 #[tauri::command]
@@ -825,29 +1150,251 @@ pub(crate) fn shell_logical_size(shell: &Window) -> (f64, f64) {
         })
 }
 
+/// Resolves the current Tactile Studio canvas color for `"shell"`, `"hub"`, and `"main"`.
+pub(crate) fn current_ground_color(app: &AppHandle) -> Color {
+    let mode = app.state::<Handles>().hub_theme();
+    let system_theme = app.get_window(SHELL_LABEL).and_then(|w| w.theme().ok());
+    resolve_ground_color(mode, system_theme)
+}
+
+/// Updates backing colors on `"shell"`, `"hub"`, and `"main"` so `WebKitGTK` / `WKWebView`
+/// never flashes white during theme switches or resizes.
+pub(crate) fn apply_ground_colors(app: &AppHandle) {
+    let bg = current_ground_color(app);
+    if let Some(shell) = app.get_window(SHELL_LABEL) {
+        let _ = shell.set_background_color(Some(bg));
+    }
+    if let Some(hub_wv) = app.get_webview(hub_window::LABEL) {
+        let _ = hub_wv.set_background_color(Some(bg));
+    }
+    if let Some(main_wv) = app.get_webview(MAIN_LABEL) {
+        let _ = main_wv.set_background_color(Some(bg));
+    }
+}
+
+/// Records that a fresh `"hub"` child webview was just attached to `"shell"`, advancing
+/// its z-order generation so [`ensure_main_above_hub`] keeps `"main"` stacked above it.
+pub(crate) fn record_hub_created(app: &AppHandle) {
+    app.state::<Handles>()
+        .hub_gen
+        .fetch_add(1, Ordering::SeqCst);
+}
+
 /// Preferred logical size when attaching a sibling child webview (`"hub"`) inside `"shell"`.
 ///
-/// Prefers the existing `"main"` child's logical bounds when available so `"hub"` matches
+/// Prefers an existing full-room webview's logical bounds when available so `"hub"` matches
 /// GTK's `WebviewContainer` dimensions 1:1 even under Wayland CSD, falling back to
 /// [`shell_logical_size`].
 pub(crate) fn child_logical_size(app: &AppHandle, shell: &Window) -> (f64, f64) {
-    if let (Some(main_wv), Ok(sf)) = (app.get_webview(MAIN_LABEL), shell.scale_factor())
-        && sf > 0.0
-        && let Ok(bounds) = main_wv.bounds()
-    {
-        let logical = bounds.size.to_logical::<f64>(sf);
-        if logical.width > 0.0 && logical.height > 0.0 {
-            return (logical.width, logical.height);
+    if let Ok(sf) = shell.scale_factor() {
+        if let Some(hub_wv) = app.get_webview(hub_window::LABEL)
+            && let Ok(bounds) = hub_wv.bounds()
+            && let Some(room) = room_logical_size_from_bounds(bounds, sf)
+        {
+            #[cfg(target_os = "linux")]
+            app.state::<Handles>().cache_hub_room(room);
+            return room;
+        }
+        let shared = app.state::<Handles>();
+        if !shared.main_docked.load(Ordering::SeqCst)
+            && let Some(main_wv) = app.get_webview(MAIN_LABEL)
+            && let Ok(bounds) = main_wv.bounds()
+            && let Some(room) = room_logical_size_from_bounds(bounds, sf)
+        {
+            return room;
         }
     }
     shell_logical_size(shell)
 }
 
+/// Selects the authoritative logical room on Linux/Wayland without trusting a docked
+/// `"main"`'s narrower bounds when `"hub"` has been closed.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+fn select_linux_room(
+    hub_room: Option<(f64, f64)>,
+    main_room: Option<(f64, f64)>,
+    main_docked: bool,
+    cached_hub_room: Option<(f64, f64)>,
+    shell_room: (f64, f64),
+) -> (f64, f64) {
+    if let Some(room) = hub_room {
+        return room;
+    }
+    if !main_docked && let Some(room) = main_room {
+        return room;
+    }
+    cached_hub_room.unwrap_or(shell_room)
+}
+
+/// Logical room size for placing `"main"` inside `"shell"`.
+///
+/// On Linux/Wayland, prefers `"hub"`'s `bounds()` (which tracks GTK's CSD-adjusted
+/// `WebviewContainer` room 1:1), falling back to an undocked `"main"`'s bounds or the last
+/// cached `WebviewContainer` room so external unpairs never inflate `auto_resize` ratios
+/// above `1.0`. On macOS/Windows, uses `shell_logical_size` directly so resize events never
+/// lag behind a `bounds()` round-trip.
+fn room_logical_size_for_main(app: &AppHandle, shell: &Window) -> (f64, f64) {
+    #[cfg(target_os = "linux")]
+    {
+        let shared = app.state::<Handles>();
+        let sf = shell.scale_factor().ok();
+        let hub_room = sf.and_then(|sf| {
+            let hub_wv = app.get_webview(hub_window::LABEL)?;
+            let room = room_logical_size_from_bounds(hub_wv.bounds().ok()?, sf)?;
+            shared.cache_hub_room(room);
+            Some(room)
+        });
+        let main_docked = shared.main_docked.load(Ordering::SeqCst);
+        let main_room = if main_docked {
+            None
+        } else {
+            sf.and_then(|sf| {
+                let main_wv = app.get_webview(MAIN_LABEL)?;
+                room_logical_size_from_bounds(main_wv.bounds().ok()?, sf)
+            })
+        };
+        select_linux_room(
+            hub_room,
+            main_room,
+            main_docked,
+            shared.cached_hub_room(),
+            shell_logical_size(shell),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        shell_logical_size(shell)
+    }
+}
+
+/// Captures `"hub"`'s current logical `WebviewContainer` room before closing `"hub"` on Linux.
+#[cfg(target_os = "linux")]
+fn snapshot_hub_room(app: &AppHandle) {
+    if let (Some(shell), Some(hub_wv)) = (
+        app.get_window(SHELL_LABEL),
+        app.get_webview(hub_window::LABEL),
+    ) && let (Ok(sf), Ok(bounds)) = (shell.scale_factor(), hub_wv.bounds())
+        && let Some(room) = room_logical_size_from_bounds(bounds, sf)
+    {
+        app.state::<Handles>().cache_hub_room(room);
+    }
+}
+
+/// Schedules a coalesced post-layout resync on Linux/Wayland (`~40ms` and `~120ms` after
+/// `Resized` / `ScaleFactorChanged` / docking) so docked `"main"` always snaps to GTK3's
+/// final `WebviewContainer::size_allocate` bounds after `GdkFrameClock` commits.
+#[cfg(target_os = "linux")]
+fn schedule_linux_post_layout_resync(app: &AppHandle) {
+    let seq = app
+        .state::<Handles>()
+        .resize_seq
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    let app_now = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if app_now.state::<Handles>().resize_seq.load(Ordering::SeqCst) == seq
+            && let Some(s) = app_now.get_window(SHELL_LABEL)
+        {
+            sync_main_bounds_for_shell(&s);
+        }
+    });
+    let app_delayed = app.clone();
+    std::thread::spawn(move || {
+        for delay in LINUX_POST_LAYOUT_DELAYS {
+            std::thread::sleep(delay);
+            if app_delayed
+                .state::<Handles>()
+                .resize_seq
+                .load(Ordering::SeqCst)
+                != seq
+            {
+                return;
+            }
+            let app_tick = app_delayed.clone();
+            let _ = app_delayed.run_on_main_thread(move || {
+                if app_tick
+                    .state::<Handles>()
+                    .resize_seq
+                    .load(Ordering::SeqCst)
+                    == seq
+                    && let Some(s) = app_tick.get_window(SHELL_LABEL)
+                {
+                    sync_main_bounds_for_shell(&s);
+                }
+            });
+        }
+    });
+}
+
+fn emit_dock_state(app: &AppHandle) {
+    let state = app.state::<Handles>().shell_ui_state();
+    let _ = app.emit_to(MAIN_LABEL, "dock-state", state);
+}
+
+fn build_main_webview(
+    app: &AppHandle,
+    shell: &Window,
+    placement: MainPlacement,
+) -> tauri::Result<Webview> {
+    let bg = current_ground_color(app);
+    let mut builder =
+        WebviewBuilder::new(MAIN_LABEL, WebviewUrl::App("index.html".into())).background_color(bg);
+    if !placement.docked {
+        builder = builder.auto_resize();
+    }
+    let wv = shell.add_child(
+        builder,
+        LogicalPosition::new(placement.rect.x, placement.rect.y),
+        LogicalSize::new(placement.rect.width, placement.rect.height),
+    )?;
+    let shared = app.state::<Handles>();
+    let target_gen = shared.hub_gen.load(Ordering::SeqCst).saturating_add(1);
+    shared.main_gen.store(target_gen, Ordering::SeqCst);
+    shared.set_main_rect(Some(placement.rect));
+    Ok(wv)
+}
+
+/// Ensures `"main"` exists and is stacked strictly ABOVE `"hub"` in child z-order (both
+/// GTK3 `gtk::Fixed` and macOS `NSView` paint later children on top of earlier children).
+pub(crate) fn ensure_main_above_hub(app: &AppHandle, shell: &Window) -> Option<Webview> {
+    let shared = app.state::<Handles>();
+    let hub_gen = shared.hub_gen.load(Ordering::SeqCst);
+    if let Some(existing) = app.get_webview(MAIN_LABEL) {
+        if shared.main_gen.load(Ordering::SeqCst) > hub_gen {
+            return Some(existing);
+        }
+        // `"main"` was created before `"hub"` (for example during unpaired first-run).
+        // Recreate it once AFTER `"hub"` so `"main"` always renders on top when docked.
+        // Pending pair state lives in Rust `Shared`, not in JS.
+        let _ = existing.close();
+    }
+    let has_hub = app.get_webview(hub_window::LABEL).is_some();
+    let (room_w, room_h) = room_logical_size_for_main(app, shell);
+    let placement = compute_main_placement(room_w, room_h, has_hub);
+    shared.main_docked.store(placement.docked, Ordering::SeqCst);
+    *shared
+        .main_layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = placement.layout;
+    build_main_webview(app, shell, placement).ok()
+}
+
+/// Ensures `"main"` exists above `"hub"` and stays hidden while the user is viewing `"hub"`.
+pub(crate) fn ensure_main_above_hub_hidden(app: &AppHandle, shell: &Window) {
+    if let Some(main_wv) = ensure_main_above_hub(app, shell) {
+        let shared = app.state::<Handles>();
+        shared.main_visible.store(false, Ordering::SeqCst);
+        shared.pending_hide_main.store(false, Ordering::SeqCst);
+        let _ = main_wv.hide();
+    }
+}
+
 /// Syncs one child webview's logical bounds to `"shell"` on non-Linux platforms.
 ///
-/// On Linux/Wayland, GTK's `WebviewContainer` + `.auto_resize()` owns child bounds so
-/// calling `set_bounds(shell.inner_size())` must be avoided to preserve CSD ratios and
-/// avoid stale `scale_factor` clipping on hidden `HiDPI` webviews.
+/// On Linux/Wayland, GTK's `WebviewContainer` + `.auto_resize()` owns `"hub"`'s full-room
+/// bounds so calling `set_bounds(shell.inner_size())` on `"hub"` is skipped there.
 pub(crate) fn sync_webview_to_shell(shell: &Window, wv: &Webview) {
     #[cfg(not(target_os = "linux"))]
     if let Some(bounds) = shell_inner_bounds(shell) {
@@ -857,21 +1404,212 @@ pub(crate) fn sync_webview_to_shell(shell: &Window, wv: &Webview) {
     let _ = (shell, wv);
 }
 
-/// Keeps every child webview inside `"shell"` synced to its logical inner size on non-Linux.
-#[cfg(not(target_os = "linux"))]
-fn sync_child_bounds(window: &Window) {
-    let Some(bounds) = shell_inner_bounds(window) else {
+/// Re-computes and applies `"main"`'s docked (or undocked full-room) bounds inside `"shell"`.
+fn sync_main_bounds_for_shell(shell: &Window) {
+    let app = shell.app_handle();
+    let Some(main_wv) = app.get_webview(MAIN_LABEL) else {
         return;
     };
-    for webview in window.webviews() {
-        let _ = webview.set_bounds(bounds);
+    let shared = app.state::<Handles>();
+    let docked =
+        shared.main_docked.load(Ordering::SeqCst) && app.get_webview(hub_window::LABEL).is_some();
+
+    if !docked {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(bounds) = shell_inner_bounds(shell) {
+            let _ = main_wv.set_bounds(bounds);
+        }
+        return;
+    }
+
+    let (room_w, room_h) = room_logical_size_for_main(app, shell);
+    let placement = compute_main_placement(room_w, room_h, true);
+    if shared.replace_main_rect_if_changed(placement.rect) {
+        let _ = main_wv.set_bounds(placement.rect.into());
+    }
+
+    let prev_layout = {
+        let mut guard = shared
+            .main_layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, placement.layout)
+    };
+    if prev_layout != placement.layout {
+        emit_dock_state(app);
     }
 }
 
-/// Hides the local `"main"` child webview after `"hub"` has been revealed.
+/// Hides the local `"main"` child webview immediately and clears any pending hide timer.
 pub(crate) fn hide_main_webview(app: &AppHandle) {
+    let shared = app.state::<Handles>();
+    shared.main_visible.store(false, Ordering::SeqCst);
+    shared.pending_hide_main.store(false, Ordering::SeqCst);
+    shared.hide_seq.fetch_add(1, Ordering::SeqCst);
     if let Some(wv) = app.get_webview(MAIN_LABEL) {
         let _ = wv.hide();
+    }
+}
+
+/// Arms zero-flash hiding of `"main"` when `"hub"` begins navigating away from
+/// `/_desktop/this-machine` to any real Hub page.
+///
+/// `"main"` hides immediately in `on_page_load(PageLoadEvent::Finished)`, with a 350ms
+/// fallback timer so slow pages never feel unresponsive.
+pub(crate) fn schedule_hide_main_on_hub_load(app: &AppHandle) {
+    let shared = app.state::<Handles>();
+    if !shared.main_visible.load(Ordering::SeqCst) {
+        return;
+    }
+    let seq = shared
+        .hide_seq
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    shared.pending_hide_main.store(true, Ordering::SeqCst);
+    let app_fallback = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(HIDE_MAIN_FALLBACK_DELAY);
+        // Serialize the sequence check, state transition, and webview hide/focus strictly
+        // on the main thread so a rapid click back to `"This machine"` cannot race with it.
+        let app_main = app_fallback.clone();
+        let _ = app_fallback.run_on_main_thread(move || {
+            let shared = app_main.state::<Handles>();
+            if shared.hide_seq.load(Ordering::SeqCst) == seq
+                && shared.pending_hide_main.swap(false, Ordering::SeqCst)
+            {
+                shared.main_visible.store(false, Ordering::SeqCst);
+                if let Some(main_wv) = app_main.get_webview(MAIN_LABEL) {
+                    let _ = main_wv.hide();
+                }
+                if let Some(hub_wv) = app_main.get_webview(hub_window::LABEL) {
+                    let _ = hub_wv.set_focus();
+                }
+            }
+        });
+    });
+}
+
+/// Consumes an armed hide request when `"hub"` finishes loading a real Hub page.
+/// Returns `true` if `"main"` was just hidden and `"hub"` should take focus.
+pub(crate) fn finish_pending_hide_main(app: &AppHandle) -> bool {
+    let shared = app.state::<Handles>();
+    if shared.pending_hide_main.swap(false, Ordering::SeqCst) {
+        shared.hide_seq.fetch_add(1, Ordering::SeqCst);
+        shared.main_visible.store(false, Ordering::SeqCst);
+        if let Some(main_wv) = app.get_webview(MAIN_LABEL) {
+            let _ = main_wv.hide();
+        }
+        return true;
+    }
+    false
+}
+
+/// Docks and reveals `"main"` over the content pane of live `"hub"` (leaving `"hub"` visible
+/// so the single real Hub sidebar stays live, untouched, and flash-free).
+pub(crate) fn dock_main_over_hub(app: &AppHandle, focus_cookies: bool) {
+    let Some(shell) = present_shell(app) else {
+        return;
+    };
+    let shared = app.state::<Handles>();
+    shared.pending_hide_main.store(false, Ordering::SeqCst);
+    shared.hide_seq.fetch_add(1, Ordering::SeqCst);
+
+    if app.get_webview(hub_window::LABEL).is_none() {
+        show_main_undocked(app, &shell, focus_cookies);
+        return;
+    }
+
+    let Some(main_wv) = ensure_main_above_hub(app, &shell) else {
+        return;
+    };
+    let (room_w, room_h) = room_logical_size_for_main(app, &shell);
+    let placement = compute_main_placement(room_w, room_h, true);
+    shared.main_docked.store(true, Ordering::SeqCst);
+    shared.main_visible.store(true, Ordering::SeqCst);
+    *shared
+        .main_layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = placement.layout;
+
+    let _ = main_wv.set_auto_resize(false);
+    shared.set_main_rect(Some(placement.rect));
+    let _ = main_wv.set_bounds(placement.rect.into());
+    let _ = main_wv.set_background_color(Some(current_ground_color(app)));
+    emit_dock_state(app);
+    if focus_cookies {
+        let _ = app.emit_to(MAIN_LABEL, "focus-cookies", ());
+    } else {
+        let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
+    }
+    let _ = main_wv.show();
+    let _ = main_wv.set_focus();
+
+    #[cfg(target_os = "linux")]
+    schedule_linux_post_layout_resync(app);
+}
+
+/// Reveals `"main"` across the full window (unpaired onboarding or offline fallback when
+/// `"hub"` is not active).
+fn show_main_undocked(app: &AppHandle, shell: &Window, focus_cookies: bool) {
+    let shared = app.state::<Handles>();
+    shared.pending_hide_main.store(false, Ordering::SeqCst);
+    shared.hide_seq.fetch_add(1, Ordering::SeqCst);
+
+    // Resolve the full room BEFORE clearing `main_docked` so Linux falls through to
+    // `cached_hub_room()` rather than reading `"main"`'s narrower docked bounds.
+    let (room_w, room_h) = room_logical_size_for_main(app, shell);
+    let was_docked = shared.main_docked.swap(false, Ordering::SeqCst);
+    let placement = compute_main_placement(room_w, room_h, false);
+    shared.main_visible.store(true, Ordering::SeqCst);
+    *shared
+        .main_layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = DockLayout::Full;
+
+    // On Linux/Wayland, only enable `auto_resize` when the room came from a real
+    // `WebviewContainer` measurement (never raw CSD `shell.inner_size()`), avoiding ratios > 1.0.
+    #[cfg(target_os = "linux")]
+    let enable_auto_resize = !(was_docked && shared.cached_hub_room().is_none());
+    #[cfg(not(target_os = "linux"))]
+    let enable_auto_resize = {
+        let _ = was_docked;
+        true
+    };
+
+    let main_wv = if let Some(wv) = app.get_webview(MAIN_LABEL) {
+        shared.set_main_rect(Some(placement.rect));
+        let _ = wv.set_bounds(placement.rect.into());
+        let _ = wv.set_auto_resize(enable_auto_resize);
+        wv
+    } else if let Ok(wv) = build_main_webview(app, shell, placement) {
+        wv
+    } else {
+        return;
+    };
+
+    let _ = main_wv.set_background_color(Some(current_ground_color(app)));
+    emit_dock_state(app);
+    if focus_cookies {
+        let _ = app.emit_to(MAIN_LABEL, "focus-cookies", ());
+    } else {
+        let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
+    }
+    let _ = main_wv.show();
+    let _ = main_wv.set_focus();
+}
+
+/// Opens `"This machine"` — docked beside the live Hub sidebar when paired, or full-window
+/// when unpaired / when `"hub"` is unavailable.
+pub(crate) fn show_this_machine(app: &AppHandle, focus_cookies: bool) {
+    let snap = app.state::<Handles>().snapshot();
+    if let Some(url) = snap.hub_url()
+        && hub_window::ensure_on_this_machine(app, &url, snap.client_id()).is_ok()
+    {
+        dock_main_over_hub(app, focus_cookies);
+        return;
+    }
+    if let Some(shell) = present_shell(app) {
+        show_main_undocked(app, &shell, focus_cookies);
     }
 }
 
@@ -925,6 +1663,8 @@ fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
         local_hub.as_deref(),
         setup_origin.as_deref(),
     ) {
+        #[cfg(target_os = "linux")]
+        snapshot_hub_room(app);
         shared.set_local_setup_origin(None);
         hub_window::reset(app);
         if app
@@ -961,8 +1701,7 @@ fn show_mixtape(app: &AppHandle) {
 /// desktop app, falling back to `"This machine"` if this machine isn't paired yet.
 fn open_hub_path_or_default(app: &AppHandle, path: &str) {
     if path == hub_window::THIS_MACHINE_PATH {
-        show_window(app);
-        let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
+        show_this_machine(app, false);
         return;
     }
     if path == "/" {
@@ -981,20 +1720,10 @@ fn open_hub_path_or_default(app: &AppHandle, path: &str) {
     }
 }
 
-/// Reveals the local `"main"` (`"This machine"`) child webview inside the single OS window
-/// and hides the `"hub"` child webview with zero OS window flash.
+/// Reveals the local `"main"` (`"This machine"`) child webview inside the single OS window,
+/// docked over `"hub"` when paired or full-window when unpaired.
 pub(crate) fn show_window(app: &AppHandle) {
-    let Some(shell) = present_shell(app) else {
-        return;
-    };
-    if let Some(main_wv) = app.get_webview(MAIN_LABEL) {
-        sync_webview_to_shell(&shell, &main_wv);
-        let _ = main_wv.show();
-        if let Some(hub_wv) = app.get_webview(hub_window::LABEL) {
-            let _ = hub_wv.hide();
-        }
-        let _ = main_wv.set_focus();
-    }
+    show_this_machine(app, false);
 }
 
 fn refresh_tray(app: &AppHandle) {
@@ -1059,10 +1788,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_mixtape(app),
-            "machine" => {
-                show_window(app);
-                let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
-            }
+            "machine" => show_this_machine(app, false),
             "hub" => {
                 let url = app.state::<Handles>().snapshot().hub_url();
                 if let Some(url) = url {
@@ -1089,7 +1815,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Builds the single OS window (`"shell"`) and attaches the local `"main"` child webview.
+/// Builds the single OS window (`"shell"`). Child webviews (`"hub"` bottom, `"main"` top)
+/// are attached lazily in z-order so `"main"` always paints above `"hub"` when docked.
 fn build_shell_window(app: &tauri::App) -> tauri::Result<()> {
     let shell = WindowBuilder::new(app, SHELL_LABEL)
         .title("Mixtape")
@@ -1098,14 +1825,10 @@ fn build_shell_window(app: &tauri::App) -> tauri::Result<()> {
         .resizable(true)
         .center()
         .visible(false)
+        .background_color(LIGHT_GROUND)
         .build()?;
-
-    let main_wv = shell.add_child(
-        WebviewBuilder::new(MAIN_LABEL, WebviewUrl::App("index.html".into())).auto_resize(),
-        LogicalPosition::new(0.0, 0.0),
-        LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT),
-    )?;
-    let _ = main_wv.hide();
+    let bg = resolve_ground_color(ThemeMode::System, shell.theme().ok());
+    let _ = shell.set_background_color(Some(bg));
     Ok(())
 }
 
@@ -1155,14 +1878,19 @@ fn acquire_control_socket(
 
 fn handle_window_event(window: &Window, event: &WindowEvent) {
     match event {
-        // On non-Linux (macOS/Windows), keep both isolated child webviews synced in logical
-        // coordinates on resize and display scale changes. On Linux/Wayland, GTK's
-        // WebviewContainer + `.auto_resize()` owns child bounds so CSD ratios stay intact.
-        #[cfg(not(target_os = "linux"))]
         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
             if window.label() == SHELL_LABEL =>
         {
-            sync_child_bounds(window);
+            #[cfg(not(target_os = "linux"))]
+            if let Some(hub_wv) = window.app_handle().get_webview(hub_window::LABEL) {
+                sync_webview_to_shell(window, &hub_wv);
+            }
+            sync_main_bounds_for_shell(window);
+            #[cfg(target_os = "linux")]
+            schedule_linux_post_layout_resync(window.app_handle());
+        }
+        WindowEvent::ThemeChanged(_) if window.label() == SHELL_LABEL => {
+            apply_ground_colors(window.app_handle());
         }
         // Closing the unified window keeps Mixtape in the tray; Quit is in the tray's
         // menu. The transient local passkey PIN modal closes normally and fails closed.
@@ -1218,14 +1946,7 @@ pub fn run() {
         _ => None,
     };
 
-    let shared: Handles = Arc::new(Shared {
-        files: Files::new(&home),
-        home,
-        syncing: AtomicBool::new(false),
-        passkeys: Mutex::new(None),
-        pending_pair: Mutex::new(initial_pending_pair),
-        local_setup_origin: Mutex::new(None),
-    });
+    let shared: Handles = Arc::new(Shared::new(home, initial_pending_pair));
     let startup_cmd = requested_cmd;
 
     #[cfg(unix)]
@@ -1235,6 +1956,7 @@ pub fn run() {
         .manage(shared)
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_shell_state,
             take_pending_pair,
             parse_pair_input,
             pair_machine,
@@ -1253,6 +1975,7 @@ pub fn run() {
             passkey_create,
             passkey_get,
             install_linux_passkey_helper,
+            sync_hub_theme,
             passkey_prompt_info,
             passkey_prompt_submit,
             passkey_prompt_cancel,
@@ -1300,7 +2023,211 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::should_reset_hub;
+    use tauri::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Rect, Theme};
+
+    use super::{
+        DARK_GROUND, DockLayout, HUB_COMPACT_BAR_HEIGHT, HUB_RAIL_MEDIUM_WIDTH,
+        HUB_RAIL_WIDE_WIDTH, HUB_TRIM_HEIGHT, LIGHT_GROUND, LogicalRect, MainPlacement, ThemeMode,
+        compute_main_placement, resolve_ground_color, room_logical_size_from_bounds,
+        should_reset_hub,
+    };
+
+    #[test]
+    fn compute_main_placement_handles_wide_medium_compact_and_undocked() {
+        // Wide desktop (> 1000px): docks at x=204, y=3 (preserving Hub's single continuous 3px trim).
+        assert_eq!(
+            compute_main_placement(1100.0, 760.0, true),
+            MainPlacement {
+                docked: true,
+                layout: DockLayout::Wide,
+                rect: LogicalRect {
+                    x: HUB_RAIL_WIDE_WIDTH,
+                    y: HUB_TRIM_HEIGHT,
+                    width: 896.0,
+                    height: 757.0,
+                },
+            }
+        );
+        assert_eq!(
+            compute_main_placement(1001.0, 700.0, true).layout,
+            DockLayout::Wide
+        );
+
+        // Medium desktop (720px < w <= 1000px): Hub rail narrows to 184px.
+        assert_eq!(
+            compute_main_placement(1000.0, 700.0, true),
+            MainPlacement {
+                docked: true,
+                layout: DockLayout::Medium,
+                rect: LogicalRect {
+                    x: HUB_RAIL_MEDIUM_WIDTH,
+                    y: HUB_TRIM_HEIGHT,
+                    width: 816.0,
+                    height: 697.0,
+                },
+            }
+        );
+        assert_eq!(
+            compute_main_placement(721.0, 600.0, true).layout,
+            DockLayout::Medium
+        );
+
+        // Compact (<= 720px): Hub collapses to top horizontal bar (3px trim + 48px bar + 1px border = 52px).
+        assert_eq!(
+            compute_main_placement(720.0, 640.0, true),
+            MainPlacement {
+                docked: true,
+                layout: DockLayout::Compact,
+                rect: LogicalRect {
+                    x: 0.0,
+                    y: HUB_COMPACT_BAR_HEIGHT,
+                    width: 720.0,
+                    height: 588.0,
+                },
+            }
+        );
+        assert_eq!(
+            compute_main_placement(640.0, 520.0, true),
+            MainPlacement {
+                docked: true,
+                layout: DockLayout::Compact,
+                rect: LogicalRect {
+                    x: 0.0,
+                    y: HUB_COMPACT_BAR_HEIGHT,
+                    width: 640.0,
+                    height: 468.0,
+                },
+            }
+        );
+
+        // Undocked (unpaired or offline fallback): full window at (0, 0).
+        assert_eq!(
+            compute_main_placement(1100.0, 760.0, false),
+            MainPlacement {
+                docked: false,
+                layout: DockLayout::Full,
+                rect: LogicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1100.0,
+                    height: 760.0,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn room_logical_size_handles_logical_and_physical_2x_hidpi_bounds() {
+        // Logical bounds (GTK3 / macOS) stay exact logical pixels regardless of 2x HiDPI scale.
+        let logical_bounds = Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(1100.0, 760.0).into(),
+        };
+        assert_eq!(
+            room_logical_size_from_bounds(logical_bounds, 2.0),
+            Some((1100.0, 760.0))
+        );
+
+        // Physical bounds (Windows / HiDPI) divide cleanly by 2.0 scale factor.
+        let physical_2x = Rect {
+            position: PhysicalPosition::new(0, 0).into(),
+            size: PhysicalSize::new(2200, 1520).into(),
+        };
+        let (w, h) = room_logical_size_from_bounds(physical_2x, 2.0).unwrap();
+        assert!((w - 1100.0).abs() < f64::EPSILON);
+        assert!((h - 760.0).abs() < f64::EPSILON);
+        let placed = compute_main_placement(w, h, true);
+        assert_eq!(placed.layout, DockLayout::Wide);
+        assert_eq!(placed.rect.x, 204.0);
+        assert_eq!(placed.rect.width, 896.0);
+
+        // Unallocated 1x1 GTK placeholder or invalid scale factors are rejected.
+        let unallocated = Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(1.0, 1.0).into(),
+        };
+        assert_eq!(room_logical_size_from_bounds(unallocated, 1.0), None);
+        assert_eq!(room_logical_size_from_bounds(logical_bounds, 0.0), None);
+        assert_eq!(
+            room_logical_size_from_bounds(logical_bounds, f64::NAN),
+            None
+        );
+    }
+
+    #[test]
+    fn theme_mode_accepts_only_allowlisted_modes_and_resolves_ground_colors() {
+        assert_eq!(ThemeMode::parse("system"), Ok(ThemeMode::System));
+        assert_eq!(ThemeMode::parse("light"), Ok(ThemeMode::Light));
+        assert_eq!(ThemeMode::parse("dark"), Ok(ThemeMode::Dark));
+        for bad in ["", "auto", "Dark", "LIGHT", "system ", "<script>"] {
+            assert!(ThemeMode::parse(bad).is_err(), "accepted {bad:?}");
+        }
+
+        assert_eq!(
+            resolve_ground_color(ThemeMode::Light, Some(Theme::Dark)),
+            LIGHT_GROUND
+        );
+        assert_eq!(
+            resolve_ground_color(ThemeMode::Dark, Some(Theme::Light)),
+            DARK_GROUND
+        );
+        assert_eq!(
+            resolve_ground_color(ThemeMode::System, Some(Theme::Dark)),
+            DARK_GROUND
+        );
+        assert_eq!(
+            resolve_ground_color(ThemeMode::System, Some(Theme::Light)),
+            LIGHT_GROUND
+        );
+        assert_eq!(resolve_ground_color(ThemeMode::System, None), LIGHT_GROUND);
+    }
+
+    #[test]
+    fn main_rect_dedup_and_cached_hub_room_work_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = super::Shared::new(tmp.path().to_path_buf(), None);
+        let r1 = compute_main_placement(1100.0, 760.0, true).rect;
+        let r2 = compute_main_placement(900.0, 700.0, true).rect;
+
+        assert!(shared.replace_main_rect_if_changed(r1));
+        assert!(
+            !shared.replace_main_rect_if_changed(r1),
+            "identical rect must not trigger redundant set_bounds"
+        );
+        assert!(shared.replace_main_rect_if_changed(r2));
+        assert!(!shared.replace_main_rect_if_changed(r2));
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(shared.cached_hub_room(), None);
+            shared.cache_hub_room((1084.0, 712.0));
+            assert_eq!(shared.cached_hub_room(), Some((1084.0, 712.0)));
+        }
+
+        // When undocking after `"hub"` closed while `"main"` was docked, `select_linux_room`
+        // must ignore `"main"`'s narrower docked bounds and use `cached_hub_room`.
+        assert_eq!(
+            super::select_linux_room(
+                None,
+                Some((880.0, 709.0)),
+                true,
+                Some((1084.0, 712.0)),
+                (1100.0, 760.0),
+            ),
+            (1084.0, 712.0)
+        );
+        // When `"main"` is already undocked and `"hub"` is absent, prefer `"main"`'s full room.
+        assert_eq!(
+            super::select_linux_room(
+                None,
+                Some((1084.0, 712.0)),
+                false,
+                Some((900.0, 600.0)),
+                (1100.0, 760.0),
+            ),
+            (1084.0, 712.0)
+        );
+    }
 
     #[test]
     fn should_reset_hub_preserves_local_hub_setup_and_resets_stale_remote_hub() {

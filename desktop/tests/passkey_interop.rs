@@ -517,7 +517,8 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
             "allow-passkey-status",
             "allow-passkey-create",
             "allow-passkey-get",
-            "allow-install-linux-passkey-helper"
+            "allow-install-linux-passkey-helper",
+            "allow-sync-hub-theme"
         ])
     );
     let remote_urls = hub_cap["remote"]["urls"].as_array().unwrap();

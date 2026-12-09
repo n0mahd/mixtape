@@ -5,8 +5,8 @@
 //! - The `hub` child webview receives ONLY the scoped `hub-passkey` Tauri v2 capability
 //!   (`desktop/capabilities/hub-passkey.json`, targeted strictly via `"webviews": ["hub"]`
 //!   with NO `"windows"` entry: `passkey_status`, `passkey_create`, `passkey_get`,
-//!   `install_linux_passkey_helper` — zero `core:*`, shell, fs, opener, or dashboard
-//!   permissions).
+//!   `install_linux_passkey_helper`, `sync_hub_theme` — zero `core:*`, shell, fs, opener,
+//!   or dashboard permissions).
 //! - Every passkey IPC call fails closed in Rust unless `webview.label() == "hub"` AND
 //!   `webview.url()` matches the exact paired hub origin (`scheme + host + port`).
 //! - The webview stays on the paired hub's origin: any link elsewhere, or one opening a
@@ -17,8 +17,8 @@
 
 use std::sync::Mutex;
 
-use tauri::webview::{NewWindowResponse, WebviewBuilder};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
+use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
 
 use crate::browser;
 use crate::passkey::{BackendKind, PasskeyError, PasskeyStore};
@@ -42,6 +42,10 @@ const MAX_CLIENT_ID_LEN: usize = 32;
 /// Exact paired hub origin (`scheme://host[:port]`) currently bound to the `hub` window.
 /// Cleared on [`reset`].
 static ACTIVE_HUB_ORIGIN: Mutex<Option<String>> = Mutex::new(None);
+
+/// Most recent non-`this-machine` hub URL visited in `"hub"`, so clicking `"Done · Back to Hub"`
+/// or `"Open Mixtape"` returns cleanly to the page the owner came from instead of an empty canvas.
+static LAST_HUB_URL: Mutex<Option<Url>> = Mutex::new(None);
 
 /// Validates a non-secret paired `client_id` for inclusion in a User-Agent product token.
 #[must_use]
@@ -165,6 +169,21 @@ fn set_active_origin(origin: Option<String>) {
     drop(old);
 }
 
+fn set_last_hub_url(url: Option<Url>) {
+    let mut guard = LAST_HUB_URL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = url;
+}
+
+fn last_hub_url_for(origin: &str) -> Option<Url> {
+    LAST_HUB_URL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .filter(|u| on_hub(u, origin) && !is_this_machine(u, origin))
+}
+
 /// Opens `url` in the system browser when it may be opened from here.
 fn elsewhere(url: &Url) {
     if let Err(e) = browser::open(url.as_str()) {
@@ -175,19 +194,11 @@ fn elsewhere(url: &Url) {
     }
 }
 
-fn open_this_machine(app: &AppHandle, url: &Url) {
-    crate::app::show_window(app);
-    if url.fragment() == Some("browser-signins") {
-        let _ = app.emit_to(crate::app::MAIN_LABEL, "focus-cookies", ());
-    } else {
-        let _ = app.emit_to(crate::app::MAIN_LABEL, "show-dashboard", ());
-    }
-}
-
 /// Closes an existing `hub` child webview (for example after re-pairing or switching hubs)
 /// and clears the bound hub origin so the next [`show`] opens fresh inside `"shell"`.
 pub fn reset(app: &AppHandle) {
     set_active_origin(None);
+    set_last_hub_url(None);
     if let Some(wv) = app.get_webview(LABEL) {
         let _ = wv.close();
     }
@@ -199,7 +210,7 @@ pub fn reset(app: &AppHandle) {
 /// # Errors
 /// When the child webview can't be created or shown.
 pub fn show(app: &AppHandle, origin: &str, client_id: Option<&str>) -> tauri::Result<()> {
-    show_url(app, origin, client_id, None)
+    show_url(app, origin, client_id, None, false)
 }
 
 /// Navigates the `hub` child webview to a validated same-origin `path` (such as `/cookies`)
@@ -214,8 +225,146 @@ pub fn show_path(
     path: &str,
 ) -> Result<(), String> {
     let url = hub_path_url(origin, path)?;
-    show_url(app, origin, client_id, Some(url))
+    let keep_main = is_this_machine(&url, origin);
+    show_url(app, origin, client_id, Some(url), keep_main)
         .map_err(|e| format!("Couldn't open the hub view: {e}"))
+}
+
+/// Ensures `"hub"` is live and navigated to `/_desktop/this-machine` so its single real
+/// sidebar stays visible with `This machine` active behind the docked `"main"` webview.
+///
+/// # Errors
+/// When the hub webview cannot be created or navigated.
+pub fn ensure_on_this_machine(
+    app: &AppHandle,
+    origin: &str,
+    client_id: Option<&str>,
+) -> Result<(), String> {
+    let url = hub_path_url(origin, THIS_MACHINE_PATH)?;
+    show_url(app, origin, client_id, Some(url), true)
+        .map_err(|e| format!("Couldn't open the hub view: {e}"))
+}
+
+fn show_existing_hub(
+    app: &AppHandle,
+    shell: &tauri::Window,
+    wv: &Webview,
+    canonical_origin: &str,
+    parsed_origin: Url,
+    target: Option<Url>,
+    keep_main_visible: bool,
+) -> tauri::Result<()> {
+    crate::app::sync_webview_to_shell(shell, wv);
+    wv.show()?;
+    if keep_main_visible {
+        if let Some(url) = target
+            && !wv
+                .url()
+                .is_ok_and(|cur| is_this_machine(&cur, canonical_origin))
+        {
+            wv.navigate(url)?;
+        }
+        return Ok(());
+    }
+
+    let cur_url = wv.url().ok();
+    let dest = match target {
+        Some(url) => Some(url),
+        None if cur_url
+            .as_ref()
+            .is_some_and(|u| is_this_machine(u, canonical_origin)) =>
+        {
+            Some(last_hub_url_for(canonical_origin).unwrap_or(parsed_origin))
+        }
+        None => None,
+    };
+
+    if let Some(url) = dest {
+        if cur_url.as_ref() == Some(&url) {
+            crate::app::hide_main_webview(app);
+            return wv.set_focus();
+        }
+        crate::app::schedule_hide_main_on_hub_load(app);
+        return wv.navigate(url);
+    }
+
+    crate::app::hide_main_webview(app);
+    wv.set_focus()
+}
+
+fn build_hub_webview(
+    app: &AppHandle,
+    shell: &tauri::Window,
+    canonical_origin: &str,
+    rp_id: &str,
+    client_id: Option<&str>,
+    url: Url,
+) -> tauri::Result<Webview> {
+    let stay = canonical_origin.to_owned();
+    let stay_load = stay.clone();
+    let stay_new = stay.clone();
+    let app_nav = app.clone();
+    let app_load = app.clone();
+    let app_new = app.clone();
+    let ua = user_agent(client_id);
+
+    let (backend, credential_backend) = PasskeyStore::open_default()
+        .map_or((BackendKind::EncryptedVault, None), |s| {
+            (s.active_backend(), s.credential_backend_for(rp_id, &[]))
+        });
+    let init_script = build_passkey_init_script(canonical_origin, backend, credential_backend);
+    let (width, height) = crate::app::child_logical_size(app, shell);
+    let bg = crate::app::current_ground_color(app);
+
+    let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
+        .auto_resize()
+        .background_color(bg)
+        .user_agent(&ua)
+        .initialization_script(init_script)
+        .on_navigation(move |url| {
+            if is_this_machine(url, &stay) {
+                crate::app::dock_main_over_hub(&app_nav, url.fragment() == Some("browser-signins"));
+                // Allow `"hub"` to navigate to `/_desktop/this-machine` so its single real
+                // sidebar highlights `This machine` active and paints a clean empty canvas.
+                return true;
+            }
+            if on_hub(url, &stay) {
+                set_last_hub_url(Some(url.clone()));
+                crate::app::schedule_hide_main_on_hub_load(&app_nav);
+                return true;
+            }
+            if url.scheme() == "about" {
+                return true;
+            }
+            elsewhere(url);
+            false
+        })
+        .on_page_load(move |webview, payload| {
+            if payload.event() == PageLoadEvent::Finished
+                && on_hub(payload.url(), &stay_load)
+                && !is_this_machine(payload.url(), &stay_load)
+                && crate::app::finish_pending_hide_main(&app_load)
+            {
+                let _ = webview.set_focus();
+            }
+        })
+        .on_new_window(move |url, _| {
+            if is_this_machine(&url, &stay_new) {
+                crate::app::dock_main_over_hub(&app_new, url.fragment() == Some("browser-signins"));
+                if let Some(hub_wv) = app_new.get_webview(LABEL) {
+                    let _ = hub_wv.navigate(url);
+                }
+                return NewWindowResponse::Deny;
+            }
+            elsewhere(&url);
+            NewWindowResponse::Deny
+        });
+
+    shell.add_child(
+        builder,
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(width, height),
+    )
 }
 
 fn show_url(
@@ -223,6 +372,7 @@ fn show_url(
     origin: &str,
     client_id: Option<&str>,
     target: Option<Url>,
+    keep_main_visible: bool,
 ) -> tauri::Result<()> {
     let parsed_origin = Url::parse(origin).map_err(tauri::Error::InvalidUrl)?;
     let canonical_origin = parsed_origin.origin().ascii_serialization();
@@ -233,73 +383,42 @@ fn show_url(
 
     if let Some(wv) = app.get_webview(LABEL) {
         if active_origin().as_deref() == Some(canonical_origin.as_str()) {
-            if let Some(url) = target {
-                wv.navigate(url)?;
-            }
-            crate::app::sync_webview_to_shell(&shell, &wv);
-            wv.show()?;
-            crate::app::hide_main_webview(app);
-            return wv.set_focus();
+            return show_existing_hub(
+                app,
+                &shell,
+                &wv,
+                &canonical_origin,
+                parsed_origin,
+                target,
+                keep_main_visible,
+            );
         }
         // Origin changed externally (for example, re-pairing from CLI): reset so the
         // child webview and its init script bind cleanly to the new hub origin.
         reset(app);
     }
     let url = target.unwrap_or(parsed_origin);
-    let stay = canonical_origin.clone();
-    let stay_new = stay.clone();
-    let app_nav = app.clone();
-    let app_new = app.clone();
-    let ua = user_agent(client_id);
+    if !is_this_machine(&url, &canonical_origin) {
+        set_last_hub_url(Some(url.clone()));
+    }
 
-    let (backend, credential_backend) = PasskeyStore::open_default()
-        .map_or((BackendKind::EncryptedVault, None), |s| {
-            (s.active_backend(), s.credential_backend_for(&rp_id, &[]))
-        });
-    let init_script = build_passkey_init_script(&canonical_origin, backend, credential_backend);
-    let (width, height) = crate::app::child_logical_size(app, &shell);
-
-    set_active_origin(Some(canonical_origin));
-    let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
-        .auto_resize()
-        .user_agent(&ua)
-        .initialization_script(init_script)
-        .on_navigation(move |url| {
-            if is_this_machine(url, &stay) {
-                open_this_machine(&app_nav, url);
-                return false;
-            }
-            if on_hub(url, &stay) || url.scheme() == "about" {
-                return true;
-            }
-            elsewhere(url);
-            false
-        })
-        .on_new_window(move |url, _| {
-            if is_this_machine(&url, &stay_new) {
-                open_this_machine(&app_new, &url);
-                return NewWindowResponse::Deny;
-            }
-            elsewhere(&url);
-            NewWindowResponse::Deny
-        });
-
-    let built = shell.add_child(
-        builder,
-        LogicalPosition::new(0.0, 0.0),
-        LogicalSize::new(width, height),
-    );
-
-    let webview = match built {
+    set_active_origin(Some(canonical_origin.clone()));
+    let webview = match build_hub_webview(app, &shell, &canonical_origin, &rp_id, client_id, url) {
         Ok(w) => w,
         Err(e) => {
             set_active_origin(None);
             return Err(e);
         }
     };
+    crate::app::record_hub_created(app);
     let _ = webview.show();
-    crate::app::hide_main_webview(app);
-    webview.set_focus()
+    if keep_main_visible {
+        crate::app::ensure_main_above_hub(app, &shell);
+        Ok(())
+    } else {
+        crate::app::ensure_main_above_hub_hidden(app, &shell);
+        webview.set_focus()
+    }
 }
 
 const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
@@ -383,6 +502,40 @@ const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
       throw ipcError(err);
     });
   }
+
+  var lastSyncedTheme = null;
+  function syncDesktopTheme(mode) {
+    var clean = (mode === "light" || mode === "dark" || mode === "system") ? mode : "system";
+    if (clean === lastSyncedTheme) return;
+    lastSyncedTheme = clean;
+    try {
+      tauriInvoke("sync_hub_theme", { mode: clean }).catch(function () {});
+    } catch (_) {}
+  }
+  try {
+    ObjectDefineProperty(window, "__MIXTAPE_DESKTOP_THEME__", {
+      value: syncDesktopTheme,
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
+  } catch (_) {
+    window.__MIXTAPE_DESKTOP_THEME__ = syncDesktopTheme;
+  }
+  function readDomTheme() {
+    var attr = document.documentElement && document.documentElement.getAttribute("data-theme");
+    return (attr === "light" || attr === "dark") ? attr : "system";
+  }
+  document.addEventListener("DOMContentLoaded", function () {
+    syncDesktopTheme(readDomTheme());
+    if (typeof window.MutationObserver === "function" && document.documentElement) {
+      try {
+        new window.MutationObserver(function () {
+          syncDesktopTheme(readDomTheme());
+        }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+      } catch (_) {}
+    }
+  });
 
   function nativeStatus(allowIds) {
     var args = ArrayIsArray(allowIds) ? { allowIds: allowIds.map(toB64) } : {};
@@ -672,6 +825,8 @@ mod tests {
         assert!(script.contains("passkey_create"));
         assert!(script.contains("passkey_get"));
         assert!(script.contains("install_linux_passkey_helper"));
+        assert!(script.contains("sync_hub_theme"));
+        assert!(script.contains("__MIXTAPE_DESKTOP_THEME__"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));
         assert!(script.contains("isUserVerifyingPlatformAuthenticatorAvailable"));
         assert!(!script.contains("127.0.0.1"));

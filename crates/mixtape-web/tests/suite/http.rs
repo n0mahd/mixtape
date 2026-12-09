@@ -361,3 +361,70 @@ async fn machines_lists_cursor_gemini_copilot_and_kiro_with_their_marks() {
         "broken empty-path sentence for Cursor:\n{detail}"
     );
 }
+
+#[tokio::test]
+async fn desktop_this_machine_renders_active_rail_empty_canvas_for_desktop_v2_and_fallback_for_browsers()
+ {
+    let (_tmp, app) = app();
+    let get_with_ua = |ua: &str| {
+        let app = app.clone();
+        let ua = ua.to_owned();
+        async move {
+            let req = Request::get("/_desktop/this-machine")
+                .header("Tailscale-User-Login", OWNER)
+                .header("User-Agent", ua)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = to_bytes(res.into_body(), 4 << 20).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+
+    // Real MixtapeDesktop/2+: active "This machine" rail link, full sidebar intact, empty canvas.
+    let (status, body) = get_with_ua(
+        "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(
+            r#"<a class="foot-link desktop-only active" href="/_desktop/this-machine" title="This machine's local sync and browser sign-ins" aria-label="This machine" aria-current="page">"#
+        ),
+        "expected active This machine rail link:\n{body}"
+    );
+    assert!(
+        !body.contains(r#"href="/machines" title="Machines" aria-label="Machines" class="active""#),
+        "Machines must not be active on /_desktop/this-machine:\n{body}"
+    );
+    assert!(
+        !body.contains("this-machine-fallback"),
+        "fallback card must not flash behind docked desktop webview:\n{body}"
+    );
+    assert!(
+        !body.contains("<header class=\"masthead\">"),
+        "masthead must be omitted for docked desktop canvas:\n{body}"
+    );
+
+    // Regular browser and legacy MixtapeDesktop/1 keep the plain-English fallback instructions.
+    for ua in [
+        "Mozilla/5.0 Chrome/130.0",
+        "Mozilla/5.0 AppleWebKit/605.1.15 MixtapeDesktop/1",
+    ] {
+        let (status, body) = get_with_ua(ua).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("this-machine-fallback"),
+            "fallback card missing for {ua}:\n{body}"
+        );
+        assert!(
+            body.contains("Browser sign-in controls live in Mixtape Desktop"),
+            "plain-English fallback copy missing for {ua}:\n{body}"
+        );
+        assert!(
+            body.contains("mxtp cookies enable --source"),
+            "CLI disclosure missing for {ua}:\n{body}"
+        );
+    }
+}

@@ -39,7 +39,7 @@
         {% if let Some(sy) = page.sync %}
         <a class="live-pill" href="/settings#sync" data-sync="{{ sy.key() }}" aria-label="Sync: {{ sy.word() }}" title="{{ sy.title() }}"><span class="led {{ sy.led() }}" aria-hidden="true"></span><span class="label">{{ sy.word() }}</span></a>
         {% endif %}
-        <a class="foot-link desktop-only" href="/_desktop/this-machine" title="This machine's local sync and browser sign-ins" aria-label="This machine"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg><span class="label">This machine</span></a>
+        <a class="foot-link desktop-only{% if page.section == "/_desktop/this-machine" %} active{% endif %}" href="/_desktop/this-machine" title="This machine's local sync and browser sign-ins" aria-label="This machine"{% if page.section == "/_desktop/this-machine" %} aria-current="page"{% endif %}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg><span class="label">This machine</span></a>
         {% if page.can_sign_in %}
         {% if page.signed_in %}
         <a class="foot-link{% if page.section == "/settings" %} active{% endif %}" href="/settings" title="Settings and passkeys" aria-label="Settings"{% if page.section == "/settings" %} aria-current="page"{% endif %}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Settings</span></a>
@@ -59,6 +59,7 @@
   </nav>
   <main id="main"{% if !page.page_stripe().is_empty() %} data-stripe="{{ page.page_stripe() }}"{% endif %}>
     <div class="page-inner">
+    {% block masthead %}
     {% if page.section != "/" %}
     <header class="masthead">
       <div class="title-row">
@@ -88,6 +89,7 @@
       </div>
     </header>
     {% endif %}
+    {% endblock %}
     {% if !page.notice.is_empty() %}<p class="marginalia flash" role="status">{{ page.notice }}</p>{% endif %}
     {% if !page.flash.is_empty() %}<div class="marginalia flash" role="status"{% if page.signed_in && page.flash_action.is_some() %} data-passkey{% endif %}>{{ page.flash }}{% if page.signed_in %}{% if let Some(a) = page.flash_action %} <button class="button-plain" type="button" data-action="send">{{ a }}</button> <span class="warn-note" data-error hidden role="alert"></span>{% endif %}{% endif %}{% if let Some(o) = page.flash_more %}<details class="others"><summary>{{ o.line }}</summary><ul class="list-plain mono">{% for n in o.names %}<li>{{ n }}</li>{% endfor %}</ul></details>{% endif %}</div>{% endif %}
     {% block content %}{% endblock %}

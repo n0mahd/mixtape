@@ -7,6 +7,7 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-get-status",
+    "allow-get-shell-state",
     "allow-take-pending-pair",
     "allow-parse-pair-input",
     "allow-pair-machine",
