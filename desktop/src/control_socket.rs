@@ -25,6 +25,17 @@ use std::sync::Mutex;
 #[cfg(unix)]
 use std::time::Duration;
 
+use crate::pairing::{self, PairInput};
+
+/// Validated command accepted on startup argv or the single-instance Unix control socket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlCommand {
+    /// Reveal the app and open a validated relative Hub path (or `"/"`).
+    Open(String),
+    /// Reveal the onboarding pairing screen prefilled with a validated `mixtape://pair` link.
+    Pair(PairInput),
+}
+
 /// Maximum accepted wire command length in bytes (including trailing newline).
 pub const MAX_COMMAND_BYTES: usize = 512;
 
@@ -116,6 +127,64 @@ pub fn parse_command(raw: &str) -> Result<String, &'static str> {
     Ok(valid.to_owned())
 }
 
+/// Parses a single wire command received on the control socket: either `open [/<path>]`
+/// or `pair mixtape://pair?hub=...&code=...`.
+///
+/// # Errors
+/// Returns a static error reason if the command is malformed or unsafe.
+pub fn parse_control_command(raw: &str) -> Result<ControlCommand, &'static str> {
+    if raw.len() > MAX_COMMAND_BYTES {
+        return Err("command too long");
+    }
+    let line = raw
+        .strip_suffix('\n')
+        .map_or(raw, |s| s.strip_suffix('\r').unwrap_or(s));
+    if line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("command contains control characters");
+    }
+    if let Some(uri) = line.strip_prefix("pair ") {
+        let parsed = pairing::parse_pair_uri(uri).map_err(|_| "invalid pair URI")?;
+        return Ok(ControlCommand::Pair(parsed));
+    }
+    parse_command(raw).map(ControlCommand::Open)
+}
+
+/// Parses an optional `--open-path <path>`, `--open-path=<path>`, or positional
+/// `mixtape://pair?...` CLI argument.
+///
+/// # Errors
+/// Returns an error string when `--open-path` or a `mixtape://` URI is malformed.
+pub fn parse_startup_arg<S: AsRef<str>>(args: &[S]) -> Result<Option<ControlCommand>, String> {
+    if let Some(path) = parse_open_path_arg(args)? {
+        return Ok(Some(ControlCommand::Open(path)));
+    }
+    for arg in args.iter().skip(1).map(AsRef::as_ref) {
+        if arg.len() >= 10 && arg[..10].eq_ignore_ascii_case("mixtape://") {
+            return pairing::parse_pair_uri(arg).map(|p| Some(ControlCommand::Pair(p)));
+        }
+    }
+    Ok(None)
+}
+
+/// Encodes a [`ControlCommand`] as a wire line for the control socket.
+#[must_use]
+pub fn format_wire_command(cmd: &ControlCommand) -> Option<String> {
+    match cmd {
+        ControlCommand::Open(path) => {
+            let valid = validate_open_path(path).ok()?;
+            Some(format!("open {valid}\n"))
+        }
+        ControlCommand::Pair(input) => {
+            let mut url = tauri::Url::parse("mixtape://pair").ok()?;
+            url.query_pairs_mut()
+                .append_pair("hub", &input.hub)
+                .append_pair("code", &input.code);
+            let line = format!("pair {}\n", url.as_str());
+            (line.len() <= MAX_COMMAND_BYTES).then_some(line)
+        }
+    }
+}
+
 /// Parses an optional `--open-path <path>` or `--open-path=<path>` CLI flag.
 ///
 /// # Errors
@@ -202,7 +271,8 @@ mod unix_impl {
     use std::path::Path;
 
     use super::{
-        ControlSocketGuard, MAX_COMMAND_BYTES, SOCKET_IO_TIMEOUT, parse_command, validate_open_path,
+        ControlCommand, ControlSocketGuard, MAX_COMMAND_BYTES, SOCKET_IO_TIMEOUT,
+        format_wire_command, parse_control_command, validate_open_path,
     };
 
     /// Discovers our effective UID without `unsafe` FFI calls.
@@ -276,6 +346,29 @@ mod unix_impl {
         Ok((my_uid, ()))
     }
 
+    /// Attempts to notify an already-running instance on `socket_path` with a validated command.
+    ///
+    /// Returns `true` when an existing instance accepted the command and replied `ok\n`.
+    #[must_use]
+    pub fn try_activate_existing_command(socket_path: &Path, cmd: &ControlCommand) -> bool {
+        let Some(wire) = format_wire_command(cmd) else {
+            return false;
+        };
+        let Ok(mut stream) = UnixStream::connect(socket_path) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+        if stream.write_all(wire.as_bytes()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let mut resp = [0_u8; 32];
+        match stream.read(&mut resp) {
+            Ok(n) if n > 0 => resp[..n].starts_with(b"ok\n") || resp[..n] == *b"ok",
+            _ => false,
+        }
+    }
+
     /// Attempts to notify an already-running instance on `socket_path` to open `open_path`.
     ///
     /// Returns `true` when an existing instance accepted the command and replied `ok\n`.
@@ -284,20 +377,7 @@ mod unix_impl {
         let Ok(valid_path) = validate_open_path(open_path) else {
             return false;
         };
-        let Ok(mut stream) = UnixStream::connect(socket_path) else {
-            return false;
-        };
-        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-        let cmd = format!("open {valid_path}\n");
-        if stream.write_all(cmd.as_bytes()).is_err() || stream.flush().is_err() {
-            return false;
-        }
-        let mut resp = [0_u8; 32];
-        match stream.read(&mut resp) {
-            Ok(n) if n > 0 => resp[..n].starts_with(b"ok\n") || resp[..n] == *b"ok",
-            _ => false,
-        }
+        try_activate_existing_command(socket_path, &ControlCommand::Open(valid_path.to_owned()))
     }
 
     /// Binds a `0600` Unix control socket at `socket_path`, safely recovering a stale socket
@@ -367,10 +447,10 @@ mod unix_impl {
     }
 
     /// Handles a single accepted client connection: enforces the 2s timeout and 512-byte cap,
-    /// validates the command, invokes `on_open`, and replies `ok\n` or `err\n`.
-    pub fn handle_connection<F>(mut stream: UnixStream, on_open: &F)
+    /// validates the command, invokes `on_cmd`, and replies `ok\n` or `err\n`.
+    pub fn handle_connection_command<F>(mut stream: UnixStream, on_cmd: &F)
     where
-        F: Fn(String),
+        F: Fn(ControlCommand),
     {
         let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
@@ -404,8 +484,8 @@ mod unix_impl {
             let _ = stream.flush();
             return;
         };
-        if let Ok(path) = parse_command(text) {
-            on_open(path);
+        if let Ok(cmd) = parse_control_command(text) {
+            on_cmd(cmd);
             let _ = stream.write_all(b"ok\n");
             let _ = stream.flush();
         } else {
@@ -414,28 +494,61 @@ mod unix_impl {
         }
     }
 
-    /// Spawns a background listener thread that serves control commands until the process exits.
-    pub fn spawn_listener<F>(listener: UnixListener, on_open: F)
+    /// Handles a single accepted client connection for `open` commands.
+    pub fn handle_connection<F>(stream: UnixStream, on_open: &F)
     where
-        F: Fn(String) + Send + Sync + 'static,
+        F: Fn(String),
+    {
+        handle_connection_command(stream, &|cmd| {
+            if let ControlCommand::Open(path) = cmd {
+                on_open(path);
+            }
+        });
+    }
+
+    /// Spawns a background listener thread that serves validated control commands until exit.
+    pub fn spawn_command_listener<F>(listener: UnixListener, on_cmd: F)
+    where
+        F: Fn(ControlCommand) + Send + Sync + 'static,
     {
         std::thread::spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(stream) = incoming else {
                     continue;
                 };
-                handle_connection(stream, &on_open);
+                handle_connection_command(stream, &on_cmd);
+            }
+        });
+    }
+
+    /// Spawns a background listener thread that serves `open` commands until the process exits.
+    pub fn spawn_listener<F>(listener: UnixListener, on_open: F)
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        spawn_command_listener(listener, move |cmd| {
+            if let ControlCommand::Open(path) = cmd {
+                on_open(path);
             }
         });
     }
 }
 
 #[cfg(unix)]
-pub use unix_impl::{bind_listener, handle_connection, spawn_listener, try_activate_existing};
+pub use unix_impl::{
+    bind_listener, handle_connection, handle_connection_command, spawn_command_listener,
+    spawn_listener, try_activate_existing, try_activate_existing_command,
+};
 
 #[cfg(not(unix))]
 #[must_use]
 pub fn try_activate_existing(_socket_path: &Path, _open_path: &str) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+#[must_use]
+pub fn try_activate_existing_command(_socket_path: &Path, _cmd: &ControlCommand) -> bool {
     false
 }
 
@@ -640,5 +753,26 @@ mod tests {
         assert!(bind_listener(&link).is_err());
         assert!(std::fs::symlink_metadata(&link).is_ok());
         assert_eq!(std::fs::read_to_string(&regular).unwrap(), "keep-me");
+    }
+
+    #[test]
+    fn parses_mixtape_pair_deep_link_from_argv_and_control_socket() {
+        let uri = "mixtape://pair?hub=https%3A%2F%2Fhub.example.ts.net%3A7443&code=k7qf-9xmr2d";
+        let startup = parse_startup_arg(&["mixtape-desktop", uri]).unwrap();
+        assert_eq!(
+            startup,
+            Some(ControlCommand::Pair(PairInput {
+                hub: "https://hub.example.ts.net:7443".to_owned(),
+                code: "K7QF-9XMR2D".to_owned(),
+            }))
+        );
+        let wire = format_wire_command(startup.as_ref().unwrap()).unwrap();
+        assert!(wire.starts_with("pair mixtape://pair?"));
+        assert_eq!(parse_control_command(&wire), Ok(startup.unwrap()));
+
+        assert!(
+            parse_control_command("pair mixtape://pair?hub=http://evil.com&code=AB12CD\n").is_err()
+        );
+        assert!(parse_startup_arg(&["mixtape-desktop", "mixtape://evil?hub=x"]).is_err());
     }
 }

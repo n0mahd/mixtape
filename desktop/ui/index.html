@@ -130,55 +130,53 @@
         <div class="page-inner">
           <p class="notice problem" id="toast" role="alert" hidden></p>
 
-          <!-- First run: pair with a hub, or set one up here (clean, no hub rail yet). -->
+          <!-- First run: zero-terminal connect/pair or guided Linux Hub setup wizard. -->
           <section id="onboarding" hidden>
             <div class="intro">
-              <h1>Set up this machine</h1>
-              <p class="muted">Mixtape keeps your agents' skills, instructions, memory, hooks and MCP servers the same on every machine.</p>
+              <h1 class="display-title">Set up this machine</h1>
+              <p class="muted">Keep your agents' skills, instructions, memory, hooks, MCP servers and browser sign-ins in sync across every computer — without touching a terminal.</p>
               <button type="button" class="link small" id="to-dashboard" hidden>Back to this machine's dashboard</button>
             </div>
 
             <div class="choices" id="choices">
               <button type="button" class="choice" data-path="pair">
-                <span class="choice-title">Connect to my hub</span>
-                <span class="muted">Pair this machine with the hub you already run.</span>
+                <span class="choice-title">Connect to my Hub</span>
+                <span class="muted">Paste a pairing link or enter your Hub address and 6-character code. Desktop installs mxtp and sets up background sync automatically.</span>
               </button>
               <button type="button" class="choice" data-path="hub">
-                <span class="choice-title">Set up a new hub here</span>
-                <span class="muted">Make this Linux machine the hub for all the others.</span>
+                <span class="choice-title">Set up this computer as my Hub</span>
+                <span class="muted">Guided setup for Linux: pick how your devices connect, initialize your Hub, and create your first passkey right here.</span>
               </button>
             </div>
 
+            <!-- Flow A: Zero-terminal Connect & Pair -->
             <div class="sheet" id="path-pair" hidden>
               <div class="sheet-head">
                 <button type="button" class="back" data-back aria-label="Back">
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
                 </button>
-                <h2>Pair this machine</h2>
+                <h2>Connect to my Hub</h2>
+                <span class="pill" id="pair-mxtp-pill">Auto-install</span>
               </div>
               <div class="sheet-body">
-                <ol class="steps">
-                  <li>On your hub, open <b>Machines → Add a machine</b>.</li>
-                  <li>Copy the command it shows and paste it here.</li>
-                </ol>
+                <p class="muted small">On your Hub, open <b>Machines → Add a machine</b>, then paste the pairing link or enter your Hub URL and code below.</p>
 
                 <label class="field" for="pair-command">
-                  <span>Command from the hub</span>
-                  <textarea id="pair-command" rows="3" spellcheck="false" autocomplete="off" placeholder="curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D"></textarea>
+                  <span>Quick paste <em class="muted">mixtape://pair link or Hub command</em></span>
+                  <input id="pair-command" type="text" spellcheck="false" autocomplete="off" placeholder="mixtape://pair?hub=https://hub.example.ts.net:7443&code=K7QF-9XMR2D">
                 </label>
                 <p class="parse" id="pair-parse" aria-live="polite"></p>
 
-                <details class="manual" id="pair-manual">
-                  <summary>Type the address and code instead</summary>
+                <div class="field-grid">
                   <label class="field" for="pair-hub">
-                    <span>Hub address</span>
+                    <span>Hub URL</span>
                     <input id="pair-hub" type="url" spellcheck="false" autocomplete="off" placeholder="https://hub.example.ts.net:7443">
                   </label>
                   <label class="field" for="pair-code">
-                    <span>One-time code</span>
+                    <span>Pairing code</span>
                     <input id="pair-code" type="text" spellcheck="false" autocomplete="off" placeholder="K7QF-9XMR2D">
                   </label>
-                </details>
+                </div>
 
                 <label class="field" for="pair-machine">
                   <span>Machine name <em class="muted">optional</em></span>
@@ -186,56 +184,148 @@
                 </label>
 
                 <div class="notice" id="no-mxtp" hidden>
-                  <b>mxtp isn't installed here yet.</b>
-                  Run the hub's command in a terminal: it installs mxtp, pairs, and starts background sync in one go. This window picks it up when it's done.
-                  <button type="button" class="key small" id="copy-pair-command">Copy command</button>
+                  <b>Zero-terminal install ready</b>
+                  <span>mxtp isn't installed on this computer yet. Clicking <b>Connect &amp; Set Up</b> downloads the verified binary directly from your Hub, pairs this machine, and enables background sync.</span>
                 </div>
 
                 <div class="row-end">
-                  <button type="button" class="key primary" id="pair-go" disabled>Pair this machine</button>
+                  <button type="button" class="key primary" id="pair-go" disabled>
+                    <span class="spinner" aria-hidden="true"></span><span class="label-text">Connect &amp; Set Up</span>
+                  </button>
                 </div>
 
                 <ol class="progress" id="pair-progress" hidden>
-                  <li data-step="pair">Pairing with the hub</li>
-                  <li data-step="run">First sync</li>
+                  <li data-step="install">Install mxtp on this machine</li>
+                  <li data-step="pair">Pair with your Hub</li>
+                  <li data-step="run">Run first sync</li>
+                  <li data-step="background">Enable background sync</li>
                 </ol>
+
                 <details class="drawer" id="pair-output-wrap" hidden>
-                  <summary>Output</summary>
+                  <summary>Setup details</summary>
                   <pre id="pair-output"></pre>
+                </details>
+
+                <details class="drawer cli-disclosure" id="pair-terminal-wrap">
+                  <summary>Prefer the terminal?</summary>
+                  <div class="cli-body">
+                    <p class="muted small">Run this one-line command on this machine instead:</p>
+                    <div class="code-line">
+                      <code id="pair-cli-command">curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- &lt;CODE&gt;</code>
+                      <button type="button" class="key small" id="copy-pair-command">Copy</button>
+                    </div>
+                  </div>
                 </details>
               </div>
             </div>
 
+            <!-- Flow B: Guided Linux Hub Setup Wizard -->
             <div class="sheet" id="path-hub" hidden>
               <div class="sheet-head">
                 <button type="button" class="back" data-back aria-label="Back">
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
                 </button>
-                <h2>Set up a new hub</h2>
+                <h2>Set up this computer as my Hub</h2>
                 <button type="button" class="key small ghost" id="hub-recheck">Check again</button>
               </div>
               <div class="sheet-body">
                 <ul class="checks" id="hub-checks" aria-live="polite"></ul>
 
-                <div id="hub-install" hidden>
-                  <p class="label-head">Run this in a terminal on this machine</p>
-                  <div class="code-line">
-                    <code id="hub-install-command"></code>
-                    <button type="button" class="key small" id="copy-hub-command">Copy</button>
-                  </div>
-                  <p class="muted small">It downloads the hub and mxtp, checks them against the release's checksums, and starts the hub on your tailnet.</p>
-                </div>
+                <div id="hub-wizard" hidden>
+                  <div class="wizard-step">
+                    <p class="step-label">1. How should other devices reach your Hub?</p>
+                    <div class="mode-cards" id="hub-mode-cards" role="radiogroup" aria-label="Hub reachability mode">
+                      <button type="button" class="mode-card" role="radio" aria-checked="true" data-hub-mode="tailscale">
+                        <span class="mode-head">
+                          <span class="mode-title">Tailscale</span>
+                          <span class="pill pill-rec" id="hub-ts-badge" hidden>Recommended</span>
+                        </span>
+                        <span class="muted small" id="hub-ts-desc">Private HTTPS across your tailnet.</span>
+                      </button>
 
-                <div id="hub-firstrun" hidden>
-                  <p class="muted small">Your passkey is made in your browser. The link works once, for 15 minutes.</p>
+                      <button type="button" class="mode-card" role="radio" aria-checked="false" data-hub-mode="cloudflare">
+                        <span class="mode-head">
+                          <span class="mode-title">Cloudflare Tunnel</span>
+                        </span>
+                        <span class="muted small">Public HTTPS on your own domain without Tailscale.</span>
+                      </button>
+
+                      <button type="button" class="mode-card" role="radio" aria-checked="false" data-hub-mode="local">
+                        <span class="mode-head">
+                          <span class="mode-title">This computer only (local)</span>
+                        </span>
+                        <span class="muted small">Runs on http://localhost:7443 for local use on this computer.</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="wizard-fields" id="hub-tailscale-fields">
+                    <label class="field" for="hub-ts-url">
+                      <span>Tailscale Hub address</span>
+                      <input id="hub-ts-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://box.tailnet.ts.net:7443">
+                    </label>
+                  </div>
+
+                  <div class="wizard-fields" id="hub-cloudflare-fields" hidden>
+                    <label class="field" for="hub-cf-url">
+                      <span>Public HTTPS domain</span>
+                      <input id="hub-cf-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://hub.example.com">
+                    </label>
+                    <label class="field" for="hub-cf-token">
+                      <span>Cloudflare Tunnel token <em class="muted">optional · saved privately (0600)</em></span>
+                      <input id="hub-cf-token" type="password" spellcheck="false" autocomplete="off" placeholder="Paste your named tunnel token">
+                    </label>
+                  </div>
+
+                  <div class="notice" id="hub-download-note" hidden>
+                    <b>mxtp will be downloaded automatically</b>
+                    <span>Desktop downloads the verified Linux release binary from GitHub Releases, checks its SHA-256 checksum, initializes your Hub, and opens passkey setup right here.</span>
+                  </div>
+
+                  <div class="notice" id="hub-existing-note" hidden>
+                    <b>A Hub is already configured here</b>
+                    <span id="hub-existing-url"></span>
+                    <label class="check-inline" for="hub-force">
+                      <input id="hub-force" type="checkbox">
+                      <span>Replace existing hub.toml with the settings above</span>
+                    </label>
+                  </div>
+
                   <div class="row-end">
-                    <button type="button" class="key primary" id="hub-open-first-run">Create your passkey in the browser</button>
+                    <button type="button" class="key" id="hub-open-first-run" hidden>Open passkey setup</button>
+                    <button type="button" class="key primary" id="hub-wizard-go">
+                      <span class="spinner" aria-hidden="true"></span><span class="label-text">Set up &amp; Open Hub</span>
+                    </button>
                   </div>
+
+                  <ol class="progress" id="hub-progress" hidden>
+                    <li data-step="install">Download verified mxtp binary</li>
+                    <li data-step="init">Initialize Hub config &amp; Knowledge repo</li>
+                    <li data-step="start">Start Mixtape Hub service</li>
+                    <li data-step="open">Open Hub to register your passkey</li>
+                  </ol>
+
+                  <ul class="notes-list" id="hub-notes" hidden></ul>
+
+                  <details class="drawer" id="hub-output-wrap" hidden>
+                    <summary>Hub setup output</summary>
+                    <pre id="hub-output"></pre>
+                  </details>
+
+                  <details class="drawer cli-disclosure" id="hub-cli-wrap">
+                    <summary>CLI equivalent</summary>
+                    <div class="cli-body">
+                      <div class="code-line">
+                        <code id="hub-install-command"></code>
+                        <button type="button" class="key small" id="copy-hub-command">Copy</button>
+                      </div>
+                    </div>
+                  </details>
                 </div>
 
-                <p class="muted small">When your passkey is set up, pair this machine too so its agents get your setup.</p>
+                <p class="muted small">Once your Hub has a passkey, pair this machine too so your local agents receive updates.</p>
                 <div class="row-end">
-                  <button type="button" class="key" data-path="pair">Pair this machine</button>
+                  <button type="button" class="key" data-path="pair">Connect to my Hub</button>
                 </div>
               </div>
             </div>
@@ -276,6 +366,67 @@
               <ul class="sheet-body problems" id="problems"></ul>
             </div>
 
+            <!-- Prominent 1-Click Browser Sign-ins (Cookies) controls -->
+            <div class="sheet cookies-card" id="browser-signins-card">
+              <div class="sheet-head">
+                <h2 id="cookies-heading">Browser sign-ins</h2>
+                <span class="pill" id="cookies-pill">Off</span>
+              </div>
+              <div class="sheet-body">
+                <p class="muted small" id="cookies-intro">Share this browser's sign-ins with your Hub, or open a dedicated synced browser with your kept sites.</p>
+
+                <div class="signin-control" id="cookies-share-box">
+                  <div class="consent-text">
+                    <span class="consent-title">Share this browser's sign-ins</span>
+                    <span class="muted small">Lets Mixtape read your kept sites from this computer's browser and sync them encrypted to your Hub.</span>
+                  </div>
+                  <button type="button" class="toggle toggle-lg" id="cookie-source-toggle" role="switch" aria-checked="false" aria-label="Share this browser's sign-ins">
+                    <span class="switch-track" aria-hidden="true"></span>
+                    <span class="toggle-state" id="cookie-source-state">Off</span>
+                  </button>
+                </div>
+
+                <p class="notice" id="cookies-feedback" role="status" hidden></p>
+
+                <div class="signin-actions">
+                  <button type="button" class="key primary" id="cookies-launch" title="Open a dedicated Chromium browser with your synced sign-ins">
+                    <span class="spinner" aria-hidden="true"></span>
+                    <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                    <span class="label-text">Open synced browser</span>
+                  </button>
+                  <button type="button" class="key" id="cookies-sync">
+                    <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync sign-ins</span>
+                  </button>
+                  <button type="button" class="key" id="cookies-hub" title="Open Browser sign-ins in Hub">
+                    <span>Manage sites</span>
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+                  </button>
+                </div>
+
+                <details class="drawer" id="cookies-output-wrap" hidden>
+                  <summary id="cookies-output-summary">Details</summary>
+                  <pre id="cookies-output"></pre>
+                </details>
+
+                <details class="drawer cli-disclosure">
+                  <summary>CLI</summary>
+                  <div class="cli-body">
+                    <div class="code-line">
+                      <code>mxtp cookies enable --source &amp;&amp; mxtp cookies launch</code>
+                      <button type="button" class="key small" id="copy-cookies-cli">Copy</button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <div class="focus-footer" id="cookies-focus-footer" hidden>
+              <button type="button" class="key primary full-width" id="cookies-done">Done · Back to Hub</button>
+              <p class="foot">
+                <button type="button" class="link" id="show-all-details">Show all machine details</button>
+              </p>
+            </div>
+
             <div class="sheet" id="sync-card">
               <div class="sheet-head">
                 <h2>Sync</h2>
@@ -305,61 +456,6 @@
                   <pre id="cli-output"></pre>
                 </details>
               </div>
-            </div>
-
-            <div class="sheet" id="browser-signins-card">
-              <div class="sheet-head">
-                <h2 id="cookies-heading">Browser sign-ins</h2>
-                <span class="pill" id="cookies-pill">Off</span>
-              </div>
-              <div class="sheet-body">
-                <p class="muted small" id="cookies-intro">Control whether this computer can send or receive kept browser sign-ins. Sites and roles are managed in your Hub.</p>
-                <div class="consent-rows">
-                  <div class="consent-row">
-                    <div class="consent-text">
-                      <span class="consent-title">Send sign-ins from this computer <span class="role-tag">Source</span></span>
-                      <span class="muted small">Reads kept sites from this computer's browser.</span>
-                    </div>
-                    <button type="button" class="toggle" id="cookie-source-toggle" role="switch" aria-checked="false" aria-label="Send browser sign-ins from this computer (Source)">
-                      <span class="switch-track" aria-hidden="true"></span>
-                      <span class="toggle-state" id="cookie-source-state">Off</span>
-                    </button>
-                  </div>
-                  <div class="consent-row">
-                    <div class="consent-text">
-                      <span class="consent-title">Receive sign-ins on this computer <span class="role-tag">Sink</span></span>
-                      <span class="muted small" id="cookie-sink-desc">Injects kept sites into local Chromium (port 9223).</span>
-                    </div>
-                    <button type="button" class="toggle" id="cookie-sink-toggle" role="switch" aria-checked="false" aria-label="Receive browser sign-ins on this computer (Sink)">
-                      <span class="switch-track" aria-hidden="true"></span>
-                      <span class="toggle-state" id="cookie-sink-state">Off</span>
-                    </button>
-                  </div>
-                </div>
-                <div class="row-end">
-                  <button type="button" class="key small" id="cookies-launch" title="Open a dedicated Chromium browser for synced sign-ins" disabled>
-                    <span class="spinner" aria-hidden="true"></span><span class="label-text">Open browser</span>
-                  </button>
-                  <button type="button" class="key small" id="cookies-sync" disabled>
-                    <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync sign-ins</span>
-                  </button>
-                  <button type="button" class="key small" id="cookies-hub" title="Open Browser sign-ins in Hub">
-                    <span>Manage sites</span>
-                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-                  </button>
-                </div>
-                <details class="drawer" id="cookies-output-wrap" hidden>
-                  <summary id="cookies-output-summary">Browser sign-ins</summary>
-                  <pre id="cookies-output"></pre>
-                </details>
-              </div>
-            </div>
-
-            <div class="focus-footer" id="cookies-focus-footer" hidden>
-              <button type="button" class="key primary full-width" id="cookies-done">Done · Back to Hub</button>
-              <p class="foot">
-                <button type="button" class="link" id="show-all-details">Show all machine details</button>
-              </p>
             </div>
 
             <!-- Calm integrations slot: holds #t3-overlay-card once enabled. -->

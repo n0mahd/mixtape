@@ -97,17 +97,15 @@ Local Mixtape lets you:
 
 It shuts down automatically after an hour of inactivity. Pass `--print` to print its address instead of opening a browser.
 
-## Desktop tray app
+## Desktop app
 
-The optional Tauri v2 desktop app (`desktop/`) shows your hub in its main window once the machine is paired: the same pages as in a browser. Its tray icon shows this machine's state (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). **This machine** in the tray opens a small window for pairing, sync status and local **Browser sign-ins** (source consent and opening a synced browser). It runs the real `mxtp` binary for every action on this machine.
+The optional Tauri v2 desktop app (`desktop/`) runs your Hub and **This machine** side-by-side inside one window with a persistent navigation rail and tray icon (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). It drives the real `mxtp` binary for every action on this machine.
 
-Passkeys work in your system browser, not inside the app. To sign the app in:
+- **Zero-terminal onboarding**: paste a `mixtape://pair?...` link or enter your Hub URL and pairing code, then press **Connect & Set Up**. If `mxtp` is not installed yet, Desktop downloads the verified binary from your Hub (SHA-256 checked), pairs this machine, runs the first sync, and enables background sync automatically.
+- **Guided Linux Hub setup**: on an unpaired Linux computer, choose **Set up this computer as my Hub** to pick Tailscale, Cloudflare Tunnel, or local-only mode, download `mxtp` if needed, start the Hub service, and open passkey setup directly inside Desktop.
+- **1-click Browser sign-ins**: on **This machine**, flip **Share this browser's sign-ins** or click **Open synced browser** (and **Manage sites** to jump straight to `/cookies` in your Hub).
 
-1. Choose **Sign in through your browser** in the app. It shows a six-digit code and opens your browser.
-2. In the browser, sign in to the hub if asked. Check that the code matches the app.
-3. Choose **Approve with a passkey** and tap your passkey. The app signs in a few seconds later.
-
-Only approve a code your own app is showing. Any other step that needs a passkey tap (**Send update**, adding a passkey, resuming sync) opens that page in your browser. With background sync on, ordinary saves need no tap, so most work stays in the app. Links to other sites open in your browser.
+Mixtape Desktop supports native platform passkeys inside the app window (macOS Touch ID, Linux Fingerprint/Polkit helper, or encrypted vault PIN) and falls back to browser hand-off when you want to use another device's passkey. Links to other sites open in your system browser.
 
 ## Checking machine status
 

@@ -7,6 +7,7 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-get-status",
+    "allow-take-pending-pair",
     "allow-parse-pair-input",
     "allow-pair-machine",
     "allow-sync-now",
@@ -19,6 +20,7 @@
     "allow-set-t3-overlay",
     "allow-hub-setup-checks",
     "allow-open-hub-first-run",
+    "allow-setup-local-hub",
     "allow-install-linux-passkey-helper"
   ]
 }

@@ -1,10 +1,19 @@
-//! Setting up a new hub on this machine: what is in place (Tailscale, `mixtape-hub`, its
-//! config and service), the command that installs it, and the one-time link that creates
-//! the owner's first passkey. The link is opened in the system browser straight from here;
-//! the window never sees it (it works once, for anyone who has it).
+//! Setting up a new hub on this Linux machine: checking what is in place (Tailscale,
+//! `mxtp`, its config and service), running the guided zero-terminal Hub wizard
+//! (`mxtp hub init ...` -> systemd user service -> `mxtp hub setup`), and opening the
+//! one-time setup link directly inside Mixtape Desktop (the `"main"` webview never sees
+//! the one-time setup token).
 
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,14 +24,64 @@ use crate::services::ServiceState;
 /// The README's one-line installer; the hub's address goes after `--`.
 const GET_SH: &str = "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s --";
 
-/// The port the README suggests.
-const DEFAULT_PORT: u16 = 7443;
+/// The default hub port.
+pub const DEFAULT_PORT: u16 = 7443;
 
-/// What the "Set up a new hub" steps show.
+/// Reachability mode selected in the guided Linux Hub Setup Wizard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HubReachMode {
+    /// Reachable across your tailnet via `tailscale serve`.
+    Tailscale,
+    /// Public HTTPS via a named Cloudflare Tunnel (no Tailscale required).
+    Cloudflare,
+    /// Loopback only (`http://localhost:7443`) on this computer.
+    Local,
+}
+
+/// Request sent from the `"main"` webview to initialize and start a local Linux Hub.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HubInitRequest {
+    pub mode: HubReachMode,
+    /// Required for `Cloudflare`; optional override for `Tailscale`; ignored for `Local`.
+    #[serde(default)]
+    pub public_url: String,
+    /// Optional Cloudflare Tunnel token (written mode `0600` to `~/.config/mixtape/cloudflare-tunnel.token`,
+    /// never passed on the command line or echoed back).
+    #[serde(default)]
+    pub cloudflare_token: String,
+    /// Overwrite an existing `~/.config/mixtape/hub.toml` when requested.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result returned to the `"main"` webview after initializing and starting the Hub.
+/// Deliberately omits the one-time `/setup/<hex>` token; Rust opens that directly in `"hub"`.
+#[derive(Clone, Debug, Serialize)]
+pub struct HubInitResult {
+    pub ok: bool,
+    pub hub_url: Option<String>,
+    pub mxtp_installed_now: bool,
+    pub setup_opened: bool,
+    pub notes: Vec<String>,
+    pub output: String,
+}
+
+/// Internal plan for invoking `mxtp hub init` without any shell interpolation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubInitPlan {
+    pub mode: HubReachMode,
+    pub public_url: String,
+    pub args: Vec<String>,
+    pub tailscale_port: Option<u16>,
+    pub cloudflare_token_path: Option<PathBuf>,
+}
+
+/// What the "Set up a new hub" wizard shows.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HubSetup {
-    /// The hub runs on Linux with systemd only.
+    /// The hub runs on Linux only.
     pub os_supported: bool,
     pub tailscale_installed: bool,
     pub tailscale_running: bool,
@@ -31,6 +90,7 @@ pub struct HubSetup {
     /// `https://<tailscale name>:7443`, or the configured address.
     pub suggested_url: Option<String>,
     pub hub_installed: bool,
+    pub hub_configured: bool,
     /// `public_url` from `~/.config/mixtape/hub.toml`, when the hub is set up.
     pub hub_url: Option<String>,
     pub hub_service: ServiceState,
@@ -69,7 +129,8 @@ struct HubToml {
     public_url: Option<String>,
 }
 
-/// `public_url` from a hub.toml, when it is a plain origin.
+/// `public_url` from a `hub.toml`, when it is a valid origin (`https://...` or
+/// `http://localhost[:port]` / `http://127.0.0.1[:port]`).
 #[must_use]
 pub fn read_public_url(text: &str) -> Option<String> {
     toml::from_str::<HubToml>(text)
@@ -87,7 +148,9 @@ pub fn check(home: &Path) -> HubSetup {
         let out = process::run(t, &["status", "--json"], Duration::from_secs(5), &[]);
         read_tailscale(&out.text)
     });
-    let hub_url = std::fs::read_to_string(home.join(".config/mixtape/hub.toml"))
+    let hub_config = home.join(".config/mixtape/hub.toml");
+    let hub_configured = hub_config.exists();
+    let hub_url = fs::read_to_string(&hub_config)
         .ok()
         .and_then(|t| read_public_url(&t));
     let suggested_url = hub_url.clone().or_else(|| {
@@ -114,6 +177,7 @@ pub fn check(home: &Path) -> HubSetup {
         install_command: install_command(suggested_url.as_deref()),
         suggested_url,
         hub_installed: process::find_tool(home, "mxtp").is_some(),
+        hub_configured,
         hub_url,
         hub_service,
     }
@@ -128,7 +192,154 @@ pub fn install_command(url: Option<&str>) -> String {
     )
 }
 
-/// The one-time passkey link `mixtape-hub setup` prints, when it is on the hub's own
+/// Validates a wizard request and produces the exact `mxtp hub init` CLI arguments.
+///
+/// # Errors
+/// Returns a plain-English error if the mode's URL or tunnel settings are invalid.
+pub fn build_hub_init_plan(
+    home: &Path,
+    req: &HubInitRequest,
+    detected_tailscale_name: Option<&str>,
+) -> Result<HubInitPlan, String> {
+    let mut args = vec!["hub".to_owned(), "init".to_owned()];
+    let mut tailscale_port = None;
+    let mut cloudflare_token_path = None;
+
+    let public_url = match req.mode {
+        HubReachMode::Local => {
+            args.push("--local".to_owned());
+            format!("http://localhost:{DEFAULT_PORT}")
+        }
+        HubReachMode::Tailscale => {
+            let raw = req.public_url.trim();
+            let candidate = if raw.is_empty() {
+                let name = detected_tailscale_name.ok_or_else(|| {
+                    "Tailscale isn't connected on this machine yet. Connect Tailscale, or choose Cloudflare Tunnel or This computer only."
+                        .to_owned()
+                })?;
+                format!("https://{name}:{DEFAULT_PORT}")
+            } else {
+                raw.to_owned()
+            };
+            let origin = hub_origin(&candidate)?;
+            if !origin.starts_with("https://") {
+                return Err("Tailscale hub address must start with https://.".to_owned());
+            }
+            let port = tauri::Url::parse(&origin)
+                .ok()
+                .and_then(|u| u.port())
+                .unwrap_or(443);
+            tailscale_port = Some(port);
+            args.push("--public-url".to_owned());
+            args.push(origin.clone());
+            origin
+        }
+        HubReachMode::Cloudflare => {
+            let raw = req.public_url.trim();
+            if raw.is_empty() {
+                return Err(
+                    "Enter the HTTPS domain for your Cloudflare Tunnel (for example https://hub.example.com)."
+                        .to_owned(),
+                );
+            }
+            let origin = hub_origin(raw)?;
+            if !origin.starts_with("https://") {
+                return Err("Cloudflare Tunnel address must start with https://.".to_owned());
+            }
+            if origin.contains(".trycloudflare.com") {
+                return Err(
+                    "Quick trycloudflare.com URLs change on restart and break passkeys. Use a named Cloudflare Tunnel on your own domain."
+                        .to_owned(),
+                );
+            }
+            args.push("--public-url".to_owned());
+            args.push(origin.clone());
+            if !req.cloudflare_token.trim().is_empty() {
+                let tok = req.cloudflare_token.trim();
+                if tok.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    return Err(
+                        "Cloudflare Tunnel token must be a single line with no spaces.".to_owned(),
+                    );
+                }
+                let token_path = home.join(".config/mixtape/cloudflare-tunnel.token");
+                args.push("--tunnel-cloudflare-token-file".to_owned());
+                args.push(token_path.to_string_lossy().into_owned());
+                cloudflare_token_path = Some(token_path);
+            }
+            origin
+        }
+    };
+
+    if req.force {
+        args.push("--force".to_owned());
+    }
+
+    Ok(HubInitPlan {
+        mode: req.mode,
+        public_url,
+        args,
+        tailscale_port,
+        cloudflare_token_path,
+    })
+}
+
+/// Writes the Cloudflare Tunnel token atomically with `0600` permissions, refusing symlinks.
+///
+/// # Errors
+/// Returns an error if the config directory or token path is unsafe or cannot be written.
+pub fn write_private_token_file(path: &Path, token: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid token file path.".to_owned())?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(parent)
+        .map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return Err(format!(
+            "Refusing to overwrite symlink or directory {}.",
+            path.display()
+        ));
+    }
+    let mut rnd = [0_u8; 8];
+    let _ = getrandom::fill(&mut rnd);
+    let tmp = parent.join(format!(
+        ".cf-token.tmp-{}-{:016x}",
+        std::process::id(),
+        u64::from_ne_bytes(rnd)
+    ));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("Couldn't create token file: {e}"))?;
+    if let Err(e) = file
+        .write_all(token.trim().as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Couldn't write tunnel token: {e}"));
+    }
+    #[cfg(unix)]
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Couldn't save tunnel token: {e}"));
+    }
+    Ok(())
+}
+
+/// The one-time passkey link `mxtp hub setup` prints, when it is on the hub's own
 /// address: `<origin>/setup/<hex>`.
 #[must_use]
 pub fn setup_link(output: &str, origin: &str) -> Option<String> {
@@ -139,14 +350,24 @@ pub fn setup_link(output: &str, origin: &str) -> Option<String> {
     })
 }
 
-/// Runs `mixtape-hub setup` and returns the link to open, never its output.
+/// Splits a validated `<origin>/setup/<hex>` link into `(origin, "/setup/<hex>")`.
+#[must_use]
+pub fn split_setup_link(link: &str, origin: &str) -> Option<String> {
+    let prefix = format!("{origin}/setup/");
+    let token = link.strip_prefix(&prefix)?;
+    (!token.is_empty() && token.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| format!("/setup/{token}"))
+}
+
+/// Runs `mxtp hub setup` and returns `(origin, "/setup/<hex>")`, never leaking the token
+/// to the `"main"` webview.
 ///
 /// # Errors
 /// The hub isn't installed or configured, or printed no link for its own address.
-pub fn first_run_link(home: &Path) -> Result<String, String> {
+pub fn first_run_setup_path(home: &Path) -> Result<(String, String), String> {
     let mxtp = process::find_tool(home, "mxtp")
-        .ok_or("mxtp isn't installed yet. Run the install command first.")?;
-    let origin = std::fs::read_to_string(home.join(".config/mixtape/hub.toml"))
+        .ok_or("mxtp isn't installed yet. Use the Hub setup wizard to download it first.")?;
+    let origin = fs::read_to_string(home.join(".config/mixtape/hub.toml"))
         .ok()
         .and_then(|t| read_public_url(&t))
         .ok_or(
@@ -155,11 +376,93 @@ pub fn first_run_link(home: &Path) -> Result<String, String> {
     let out = process::run(&mxtp, &["hub", "setup"], Duration::from_secs(30), &[]);
     if !out.ok {
         return Err(
-            "mixtape-hub setup didn't make a link. Run it in a terminal to see why.".to_owned(),
+            "mxtp hub setup didn't make a link. Check that the hub is configured and try again."
+                .to_owned(),
         );
     }
-    setup_link(&out.text, &origin)
-        .ok_or_else(|| "mixtape-hub setup printed no link for the hub's address.".to_owned())
+    let link = setup_link(&out.text, &origin)
+        .ok_or_else(|| "mxtp hub setup printed no link for the hub's address.".to_owned())?;
+    let path = split_setup_link(&link, &origin)
+        .ok_or_else(|| "mxtp hub setup printed an unexpected setup link.".to_owned())?;
+    Ok((origin, path))
+}
+
+/// Runs `mxtp hub setup` and returns the full link to open, never its output.
+///
+/// # Errors
+/// The hub isn't installed or configured, or printed no link for its own address.
+pub fn first_run_link(home: &Path) -> Result<String, String> {
+    let (origin, path) = first_run_setup_path(home)?;
+    Ok(format!("{origin}{path}"))
+}
+
+/// Starts the hub in the background on Linux (preferring `mixtape-hub.service` via systemd,
+/// falling back to a detached reaped `mxtp hub` child when systemd user services aren't up),
+/// optionally configures `tailscale serve`, and waits briefly for `127.0.0.1:7443`.
+///
+/// # Errors
+/// Returns an error if neither systemd nor direct `mxtp hub` startup succeeded.
+#[cfg(target_os = "linux")]
+pub fn start_local_hub(
+    home: &Path,
+    mxtp: &Path,
+    plan: &HubInitPlan,
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    match crate::install::enable_linux_hub_service(home) {
+        Ok(msg) => notes.push(msg),
+        Err(service_err) => {
+            // Fallback for sessions without systemd user services (e.g. containers/minimal WMs):
+            // spawn `mxtp hub` detached and reap it on a background thread so no zombies linger.
+            let mut child = Command::new(mxtp)
+                .arg("hub")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| {
+                    format!("Couldn't start the hub ({service_err}; direct start failed: {e}).")
+                })?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            notes.push(format!(
+                "Started the hub directly for this session ({service_err})."
+            ));
+        }
+    }
+
+    // Wait up to 5 seconds for the local hub listener to accept TCP connections.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let bind_addr = format!("127.0.0.1:{DEFAULT_PORT}");
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(&bind_addr).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    if let Some(port) = plan.tailscale_port
+        && let Some(ts) = process::find_on_path("tailscale")
+    {
+        let https_arg = format!("--https={port}");
+        let upstream = format!("http://127.0.0.1:{DEFAULT_PORT}");
+        let out = process::run(
+            &ts,
+            &["serve", "--bg", &https_arg, &upstream],
+            Duration::from_secs(15),
+            &[],
+        );
+        if out.ok {
+            notes.push(format!("Published the hub on Tailscale HTTPS port {port}."));
+        } else {
+            notes.push(format!(
+                "Tailscale Serve needs operator permission. If the hub doesn't load over Tailscale yet, run: tailscale serve --bg --https={port} {upstream}"
+            ));
+        }
+    }
+
+    Ok(notes)
 }
 
 #[cfg(test)]
@@ -188,8 +491,97 @@ mod tests {
             ),
             Some("https://hub.example.ts.net:7443".to_owned())
         );
+        assert_eq!(
+            read_public_url("public_url = \"http://localhost:7443\"\n"),
+            Some("http://localhost:7443".to_owned())
+        );
         assert_eq!(read_public_url("knowledge = \"~/K\""), None);
         assert_eq!(read_public_url("public_url = \"http://x\""), None);
+    }
+
+    #[test]
+    fn builds_exact_hub_init_plans_for_all_three_modes() {
+        let home = Path::new("/home/alice");
+
+        let local = build_hub_init_plan(
+            home,
+            &HubInitRequest {
+                mode: HubReachMode::Local,
+                public_url: String::new(),
+                cloudflare_token: String::new(),
+                force: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(local.public_url, "http://localhost:7443");
+        assert_eq!(local.args, vec!["hub", "init", "--local"]);
+        assert_eq!(local.tailscale_port, None);
+
+        let ts = build_hub_init_plan(
+            home,
+            &HubInitRequest {
+                mode: HubReachMode::Tailscale,
+                public_url: String::new(),
+                cloudflare_token: String::new(),
+                force: true,
+            },
+            Some("box.tailnet.ts.net"),
+        )
+        .unwrap();
+        assert_eq!(ts.public_url, "https://box.tailnet.ts.net:7443");
+        assert_eq!(
+            ts.args,
+            vec![
+                "hub",
+                "init",
+                "--public-url",
+                "https://box.tailnet.ts.net:7443",
+                "--force"
+            ]
+        );
+        assert_eq!(ts.tailscale_port, Some(7443));
+
+        let cf = build_hub_init_plan(
+            home,
+            &HubInitRequest {
+                mode: HubReachMode::Cloudflare,
+                public_url: "https://hub.example.com/".to_owned(),
+                cloudflare_token: "cf-tok-123".to_owned(),
+                force: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(cf.public_url, "https://hub.example.com");
+        assert_eq!(
+            cf.args,
+            vec![
+                "hub",
+                "init",
+                "--public-url",
+                "https://hub.example.com",
+                "--tunnel-cloudflare-token-file",
+                "/home/alice/.config/mixtape/cloudflare-tunnel.token",
+            ]
+        );
+        // Secret token never appears in CLI arguments.
+        assert!(cf.args.iter().all(|a| !a.contains("cf-tok-123")));
+
+        // Ephemeral trycloudflare.com URLs are rejected.
+        assert!(
+            build_hub_init_plan(
+                home,
+                &HubInitRequest {
+                    mode: HubReachMode::Cloudflare,
+                    public_url: "https://random-words.trycloudflare.com".to_owned(),
+                    cloudflare_token: String::new(),
+                    force: false,
+                },
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -201,6 +593,10 @@ mod tests {
         assert_eq!(
             setup_link(&out, origin).as_deref(),
             Some("https://hub.example.ts.net:7443/setup/0a1b2c")
+        );
+        assert_eq!(
+            split_setup_link("https://hub.example.ts.net:7443/setup/0a1b2c", origin).as_deref(),
+            Some("/setup/0a1b2c")
         );
         assert_eq!(
             setup_link("https://evil.example/setup/0a1b2c", origin),

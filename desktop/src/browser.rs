@@ -25,7 +25,7 @@ pub fn checked(url: &str) -> Result<&str, String> {
     if host.is_empty() || authority.contains('@') || !port.bytes().all(|b| b.is_ascii_digit()) {
         return Err("That address has no valid host.".to_owned());
     }
-    if loopback && host != "127.0.0.1" {
+    if loopback && host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
         return Err(refused());
     }
     if url
