@@ -45,16 +45,22 @@ fn every_wordmark_is_mixtape() {
         }
     }
     // The site's brand sets its wordmark in the display font as `.brand span`.
-    let site = std::fs::read_to_string(Path::new(ROOT).join("site/public/index.html")).unwrap();
-    let spans: Vec<&str> = site
-        .match_indices("class=\"brand\"")
-        .map(|(at, _)| {
-            let a = &site[at..];
-            let s = a.find("<span>").unwrap() + "<span>".len();
-            &a[s..s + a[s..].find('<').unwrap()]
-        })
-        .collect();
-    assert_eq!(spans.len(), 2, "the header and footer brands");
-    assert!(spans.iter().all(|s| *s == "MIXTAPE"), "{spans:?}");
+    for rel in ["site/public/index.html", "site/public/download/index.html"] {
+        let site = std::fs::read_to_string(Path::new(ROOT).join(rel)).unwrap();
+        let spans: Vec<&str> = site
+            .match_indices("class=\"brand\"")
+            .map(|(at, _)| {
+                let a = &site[at..];
+                let s = a.find("<span>").unwrap() + "<span>".len();
+                &a[s..s + a[s..].find('<').unwrap()]
+            })
+            .collect();
+        assert!(
+            spans.len() >= 2,
+            "{rel}: expected at least header and footer brands, got {}",
+            spans.len()
+        );
+        assert!(spans.iter().all(|s| *s == "MIXTAPE"), "{rel}: {spans:?}");
+    }
     assert!(seen >= 3, "found the wordmarks ({seen})");
 }
