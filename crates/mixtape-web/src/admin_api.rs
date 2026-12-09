@@ -1184,6 +1184,7 @@ async fn sync_status(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response 
         "state": state.key(),
         "expires_at": status.expires_at,
         "never_expires": status.never_expires,
+        "post_quantum": status.post_quantum,
         "latest_update": w.releases.numbers().last().copied(),
         "waiting": waiting,
         "hub_url": w.origin(),

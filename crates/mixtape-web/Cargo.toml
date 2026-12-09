@@ -20,6 +20,7 @@ mixtape-signer = { path = "../mixtape-signer" }
 mixtape-tailscale = { path = "../mixtape-tailscale" }
 mixtape-verify = { path = "../mixtape-verify" }
 ed25519-dalek.workspace = true
+ml-dsa.workspace = true
 getrandom.workspace = true
 zeroize.workspace = true
 toml.workspace = true

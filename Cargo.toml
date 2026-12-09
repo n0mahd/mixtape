@@ -23,6 +23,7 @@ sha2 = "0.11"
 tempfile = "3"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 ed25519-dalek = "3"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
 zeroize = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync"] }
@@ -54,6 +55,14 @@ opt-level = 3
 [profile.dev.package.crypto-bigint]
 opt-level = 3
 [profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.keccak]
 opt-level = 3
 # Static files are Brotli-compressed at build time (build.rs) and decoded in tests.
 [profile.dev.package.brotli]
@@ -96,6 +105,14 @@ opt-level = 3
 [profile.release.package.ed25519-dalek]
 opt-level = 3
 [profile.release.package.curve25519-dalek]
+opt-level = 3
+[profile.release.package.ml-dsa]
+opt-level = 3
+[profile.release.package.module-lattice]
+opt-level = 3
+[profile.release.package.shake]
+opt-level = 3
+[profile.release.package.keccak]
 opt-level = 3
 [profile.release.package.flate2]
 opt-level = 3

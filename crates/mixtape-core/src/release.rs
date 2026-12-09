@@ -99,6 +99,25 @@ impl DelegationLifetime {
 /// assertion (`SHA-256(manifest_bytes)`).
 pub const DELEGATION_CHALLENGE_DOMAIN: &[u8] = b"mixtape-delegation-v1\0";
 
+/// FIPS 204 ML-DSA-87 domain-separation context (`<= 255` bytes) used when signing and
+/// verifying hybrid `Ed25519 + ML-DSA-87` release signatures.
+pub const ML_DSA_RELEASE_CONTEXT: &[u8] = b"mixtape-release-v1";
+
+/// Raw Ed25519 public key length in bytes.
+pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+/// Raw FIPS 204 ML-DSA-87 public key length in bytes.
+pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
+/// Raw hybrid `Ed25519 || ML-DSA-87` public key length in bytes (`32 + 2592 = 2624`).
+pub const HYBRID_ML_DSA_87_PUBLIC_KEY_LEN: usize =
+    ED25519_PUBLIC_KEY_LEN + ML_DSA_87_PUBLIC_KEY_LEN;
+
+/// Raw Ed25519 signature length in bytes.
+pub const ED25519_SIGNATURE_LEN: usize = 64;
+/// Raw FIPS 204 ML-DSA-87 signature length in bytes.
+pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
+/// Raw hybrid `Ed25519 || ML-DSA-87` signature length in bytes (`64 + 4627 = 4691`).
+pub const HYBRID_ML_DSA_87_SIGNATURE_LEN: usize = ED25519_SIGNATURE_LEN + ML_DSA_87_SIGNATURE_LEN;
+
 /// What a passkey delegation permits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -117,9 +136,10 @@ pub enum DelegationScope {
     Full,
 }
 
-/// An owner-authorised delegation granting an ephemeral hub Ed25519 key permission to sign
-/// routine updates until `expires_at` (or, when that is absent, until a newer owner-signed
-/// update revokes it). Serialised once; the owner's passkey signs
+/// An owner-authorised delegation granting an ephemeral hub key (hybrid
+/// `Ed25519 + ML-DSA-87`, or legacy classical Ed25519 when `delegate_alg` is absent)
+/// permission to sign updates until `expires_at` (or, when that is absent, until a newer
+/// owner-signed update revokes it). Serialised once; the owner's passkey signs
 /// `SHA-256(DELEGATION_CHALLENGE_DOMAIN || bytes)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,8 +147,16 @@ pub struct Delegation {
     pub format: u32,
     /// The hub's origin; the owner's passkey assertion is checked against it.
     pub hub: String,
-    /// Base64url (unpadded) 32-byte Ed25519 public key of the ephemeral delegate.
+    /// Base64url (unpadded) public key of the ephemeral delegate: 32-byte Ed25519 when
+    /// `delegate_alg` is `None`/`"eddsa"`, or 2624-byte `Ed25519 (32) || ML-DSA-87 (2592)`
+    /// when `delegate_alg` is `Some("ed25519+ml-dsa-87")`.
     pub delegate_public_key: String,
+    /// Algorithm of `delegate_public_key` ([`KeyAlg`]). Omitted when `None` so existing
+    /// classical Ed25519 delegations keep byte-for-byte identical JSON and default to
+    /// [`KeyAlg::EdDsa`]. Covered by the owner's passkey signature, so a compromised hub
+    /// cannot downgrade or swap a hybrid post-quantum delegation key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_alg: Option<String>,
     /// Seconds since the Unix epoch when the delegation was issued.
     pub issued_at: u64,
     /// Seconds since the Unix epoch when the delegation expires. `None` (left out of the
@@ -138,6 +166,20 @@ pub struct Delegation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     pub scope: DelegationScope,
+}
+
+impl Delegation {
+    /// The signature algorithm of [`Self::delegate_public_key`].
+    ///
+    /// Legacy delegations omit `delegate_alg` and default to [`KeyAlg::EdDsa`]. Returns
+    /// `None` if `delegate_alg` names an algorithm this build does not recognise.
+    #[must_use]
+    pub fn delegate_key_alg(&self) -> Option<KeyAlg> {
+        match self.delegate_alg.as_deref() {
+            None => Some(KeyAlg::EdDsa),
+            Some(alg) => KeyAlg::from_name(alg),
+        }
+    }
 }
 
 /// A serialised [`Delegation`] together with the owner passkey assertion over
@@ -151,12 +193,14 @@ pub struct SignedDelegation {
     pub signature: Signature,
 }
 
-/// A release signature produced by an ephemeral Ed25519 key backed by an owner-signed
-/// [`SignedDelegation`].
+/// A release signature produced by an ephemeral delegate key (hybrid `Ed25519 + ML-DSA-87`
+/// or legacy Ed25519) backed by an owner-signed [`SignedDelegation`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegatedSignature {
     pub delegation: SignedDelegation,
-    /// Base64url (unpadded) 64-byte Ed25519 signature over `SHA-256(manifest_bytes)`.
+    /// Base64url (unpadded) signature over `SHA-256(manifest_bytes)`: 64-byte Ed25519 for
+    /// legacy delegations, or 4691-byte `Ed25519 (64) || ML-DSA-87 (4627)` for hybrid
+    /// post-quantum delegations.
     pub signature: String,
 }
 
@@ -288,11 +332,13 @@ impl Source {
 pub struct OwnerKey {
     /// Credential id, base64url without padding.
     pub credential_id: String,
-    /// `es256` or `eddsa` ([`KeyAlg`]). Kept as text so a key of a kind this build
-    /// doesn't know is carried along and ignored rather than refusing the whole release.
+    /// `es256`, `eddsa`, or `ed25519+ml-dsa-87` ([`KeyAlg`]). Kept as text so a key of a
+    /// kind this build doesn't know is carried along and ignored rather than refusing the
+    /// whole release.
     pub alg: String,
     /// The raw public key, base64url without padding: P-256 uncompressed SEC1 (65 bytes)
-    /// for ES256, 32 bytes for Ed25519.
+    /// for ES256, 32 bytes for Ed25519, or 2624 bytes (`Ed25519 (32) || ML-DSA-87 (2592)`)
+    /// for hybrid `ed25519+ml-dsa-87`.
     pub public_key: String,
     /// The owner's name for it, such as "Laptop".
     pub name: String,
@@ -306,7 +352,7 @@ impl OwnerKey {
     }
 }
 
-/// The signature algorithms an owner key may use.
+/// The signature algorithms an owner or delegate key may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyAlg {
@@ -314,15 +360,21 @@ pub enum KeyAlg {
     Es256,
     /// Ed25519 (COSE -8).
     EdDsa,
+    /// Hybrid classical Ed25519 + post-quantum FIPS 204 ML-DSA-87 (CNSA 2.0 Level 5).
+    /// Public key: `32-byte Ed25519 || 2592-byte ML-DSA-87` (`2624` bytes).
+    /// Signature: `64-byte Ed25519 || 4627-byte ML-DSA-87` (`4691` bytes).
+    #[serde(rename = "ed25519+ml-dsa-87")]
+    Ed25519MlDsa87,
 }
 
 impl KeyAlg {
-    /// The name [`OwnerKey::alg`] holds.
+    /// The name [`OwnerKey::alg`] and [`Delegation::delegate_alg`] hold.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             KeyAlg::Es256 => "es256",
             KeyAlg::EdDsa => "eddsa",
+            KeyAlg::Ed25519MlDsa87 => "ed25519+ml-dsa-87",
         }
     }
 
@@ -331,6 +383,7 @@ impl KeyAlg {
         match name {
             "es256" => Some(KeyAlg::Es256),
             "eddsa" => Some(KeyAlg::EdDsa),
+            "ed25519+ml-dsa-87" => Some(KeyAlg::Ed25519MlDsa87),
             _ => None,
         }
     }
@@ -835,12 +888,16 @@ mod tests {
             format: FORMAT,
             hub: "https://hub.example".into(),
             delegate_public_key: "pk".into(),
+            delegate_alg: None,
             issued_at: 1000,
             expires_at: Some(1000 + MAX_DELEGATION_TTL),
             scope: DelegationScope::RoutineOnly,
         };
         let del_json = serde_json::to_string(&delegation).unwrap();
-        // A bounded expiry keeps the plain-integer bytes older clients read.
+        // A bounded expiry keeps the plain-integer bytes older clients read, and `delegate_alg`
+        // is omitted when None for byte-for-byte backward compatibility.
+        assert!(!del_json.contains("delegate_alg"), "{del_json}");
+        assert_eq!(delegation.delegate_key_alg(), Some(KeyAlg::EdDsa));
         assert!(
             del_json.contains(&format!(r#""expires_at":{},"#, 1000 + MAX_DELEGATION_TTL)),
             "{del_json}"
@@ -997,5 +1054,56 @@ mod tests {
         assert_eq!(DelegationLifetime::default(), DelegationLifetime::Never);
         assert_eq!(DelegationLifetime::from_key("2y"), None);
         assert_eq!(DelegationLifetime::Never.ttl_secs(), None);
+    }
+
+    #[test]
+    fn hybrid_key_alg_and_delegation_alg_round_trip() {
+        assert_eq!(KeyAlg::Ed25519MlDsa87.name(), "ed25519+ml-dsa-87");
+        assert_eq!(
+            KeyAlg::from_name("ed25519+ml-dsa-87"),
+            Some(KeyAlg::Ed25519MlDsa87)
+        );
+        assert_eq!(
+            serde_json::to_string(&KeyAlg::Ed25519MlDsa87).unwrap(),
+            r#""ed25519+ml-dsa-87""#
+        );
+        assert_eq!(
+            serde_json::from_str::<KeyAlg>(r#""ed25519+ml-dsa-87""#).unwrap(),
+            KeyAlg::Ed25519MlDsa87
+        );
+        assert!(ML_DSA_RELEASE_CONTEXT.len() <= 255);
+        assert_eq!(HYBRID_ML_DSA_87_PUBLIC_KEY_LEN, 2624);
+        assert_eq!(HYBRID_ML_DSA_87_SIGNATURE_LEN, 4691);
+
+        let legacy_json = r#"{"format":1,"hub":"https://hub.example","delegate_public_key":"pk","issued_at":1000,"scope":"full"}"#;
+        let legacy: Delegation = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.delegate_alg, None);
+        assert_eq!(legacy.delegate_key_alg(), Some(KeyAlg::EdDsa));
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            legacy_json,
+            "legacy classical delegation must serialize byte-for-byte identically"
+        );
+
+        let hybrid = Delegation {
+            delegate_alg: Some(KeyAlg::Ed25519MlDsa87.name().to_owned()),
+            ..legacy.clone()
+        };
+        assert_eq!(hybrid.delegate_key_alg(), Some(KeyAlg::Ed25519MlDsa87));
+        let hybrid_json = serde_json::to_string(&hybrid).unwrap();
+        assert!(
+            hybrid_json.contains(r#""delegate_alg":"ed25519+ml-dsa-87""#),
+            "{hybrid_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Delegation>(&hybrid_json).unwrap(),
+            hybrid
+        );
+
+        let unknown = Delegation {
+            delegate_alg: Some("future-pq-alg".into()),
+            ..legacy
+        };
+        assert_eq!(unknown.delegate_key_alg(), None);
     }
 }

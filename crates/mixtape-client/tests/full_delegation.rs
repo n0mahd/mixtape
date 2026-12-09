@@ -41,6 +41,7 @@ fn sign_scoped(
         format: FORMAT,
         hub: HUB.to_owned(),
         delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
         issued_at,
         expires_at: None,
         scope,

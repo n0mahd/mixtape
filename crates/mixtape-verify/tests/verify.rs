@@ -462,6 +462,7 @@ fn cose_keys_round_trip() {
                 (-1, Value::Integer(6.into())),
                 (-2, Value::Bytes(raw.clone())),
             ]),
+            KeyAlg::Ed25519MlDsa87 => unreachable!("browser WebAuthn COSE keys are ES256 or EdDSA"),
         };
         let parsed = owner_key_from_cose(&key.credential_id, &cose, "").unwrap();
         assert_eq!(parsed, key);
@@ -801,6 +802,7 @@ fn valid_delegation_and_delegated_release_verify() {
         format: FORMAT,
         hub: ORIGIN.to_owned(),
         delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + MAX_DELEGATION_TTL),
         scope: DelegationScope::RoutineOnly,
@@ -843,6 +845,7 @@ fn delegation_rejects_expiry_ttl_skew_wrong_hub_and_forged_key() {
         format: FORMAT,
         hub: ORIGIN.to_owned(),
         delegate_public_key: pk.clone(),
+        delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
         scope: DelegationScope::RoutineOnly,
@@ -926,6 +929,7 @@ fn delegated_release_refuses_first_release_key_rotation_ambiguous_and_expired_cr
         format: FORMAT,
         hub: ORIGIN.to_owned(),
         delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
         scope: DelegationScope::RoutineOnly,
@@ -994,6 +998,7 @@ fn l7_domain_separation_rejects_bare_sha256_and_unknown_delegation_fields() {
         format: FORMAT,
         hub: ORIGIN.to_owned(),
         delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
         scope: DelegationScope::RoutineOnly,
@@ -1049,6 +1054,7 @@ fn m4_revocation_epoch_rejects_earlier_delegations() {
         format: FORMAT,
         hub: ORIGIN.to_owned(),
         delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
         scope: DelegationScope::RoutineOnly,
@@ -1075,6 +1081,7 @@ fn l1_already_applied_preserves_real_trust_level_and_m5_verify_stored_allows_exp
         format: FORMAT,
         hub: ORIGIN.to_owned(),
         delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
         scope: DelegationScope::RoutineOnly,
@@ -1127,6 +1134,7 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
             format: FORMAT,
             hub: ORIGIN.to_owned(),
             delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+            delegate_alg: None,
             issued_at: now,
             expires_at: lifetime.ttl_secs().map(|t| now + t),
             scope: DelegationScope::RoutineOnly,
@@ -1157,6 +1165,7 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
         format: FORMAT,
         hub: ORIGIN.to_owned(),
         delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 400 * 86_400),
         scope: DelegationScope::RoutineOnly,
@@ -1236,6 +1245,7 @@ fn a_full_delegation_signs_the_first_update_but_never_a_key_change() {
         format: FORMAT,
         hub: ORIGIN.to_owned(),
         delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
         issued_at: now,
         expires_at: None,
         scope: DelegationScope::Full,
@@ -1300,5 +1310,230 @@ fn a_full_delegation_signs_the_first_update_but_never_a_key_change() {
     assert_eq!(
         verify_release_at(&later, ORIGIN, &keys, Some(1), now + 20, Some(now + 1)).unwrap_err(),
         ReleaseRefused::Signature(VerifyError::DelegationRevoked)
+    );
+}
+
+fn hybrid_delegate_keys(
+    ed_seed: [u8; 32],
+    pq_seed: [u8; 32],
+) -> (ed25519_dalek::SigningKey, Vec<u8>) {
+    use ml_dsa::{Keypair as _, MlDsa87, Seed, SigningKey as MlDsaSigningKey};
+    let ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+    let pq = MlDsaSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
+    let mut raw = Vec::with_capacity(mixtape_core::release::HYBRID_ML_DSA_87_PUBLIC_KEY_LEN);
+    raw.extend_from_slice(ed.verifying_key().as_bytes());
+    raw.extend_from_slice(pq.verifying_key().encode().as_slice());
+    (ed, raw)
+}
+
+fn hybrid_sign_bytes(ed: &ed25519_dalek::SigningKey, pq_seed: [u8; 32], msg: &[u8]) -> Vec<u8> {
+    use ed25519_dalek::Signer as _;
+    use ml_dsa::{ExpandedSigningKey, MlDsa87, Seed};
+    let ed_sig = ed.sign(msg);
+    let pq_sk = ExpandedSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
+    let pq_sig = pq_sk
+        .sign_deterministic(msg, mixtape_core::release::ML_DSA_RELEASE_CONTEXT)
+        .unwrap();
+    let mut out = Vec::with_capacity(mixtape_core::release::HYBRID_ML_DSA_87_SIGNATURE_LEN);
+    out.extend_from_slice(&ed_sig.to_bytes());
+    out.extend_from_slice(pq_sig.encode().as_slice());
+    out
+}
+
+fn make_hybrid_delegated_release(
+    owner: &Owner,
+    ed: &ed25519_dalek::SigningKey,
+    pq_seed: [u8; 32],
+    del: &Delegation,
+    manifest_bytes: &[u8],
+    number: u64,
+) -> SignedRelease {
+    let digest: [u8; 32] = Sha256::digest(manifest_bytes).into();
+    let sig = hybrid_sign_bytes(ed, pq_seed, &digest);
+    SignedRelease::delegated(
+        number,
+        encode(manifest_bytes),
+        DelegatedSignature {
+            delegation: sign_delegation(owner, del),
+            signature: encode(&sig),
+        },
+    )
+}
+
+#[test]
+fn hybrid_ed25519_mldsa87_delegation_and_release_verify_and_fail_closed() {
+    let owner = Owner::es256(1);
+    let ed_seed = [51u8; 32];
+    let pq_seed = [52u8; 32];
+    let (ed, hybrid_pk) = hybrid_delegate_keys(ed_seed, pq_seed);
+    let now = 1_700_000_000;
+    let keys = [owner.key()];
+
+    let del = Delegation {
+        format: FORMAT,
+        hub: ORIGIN.to_owned(),
+        delegate_public_key: encode(&hybrid_pk),
+        delegate_alg: Some(KeyAlg::Ed25519MlDsa87.name().to_owned()),
+        issued_at: now,
+        expires_at: None,
+        scope: DelegationScope::Full,
+    };
+
+    // Valid hybrid delegation and release verify cleanly.
+    let signed_del = sign_delegation(&owner, &del);
+    let parsed = verify_delegation(&signed_del, ORIGIN, &keys, now + 10).unwrap();
+    assert_eq!(parsed, del);
+    assert_eq!(parsed.delegate_key_alg(), Some(KeyAlg::Ed25519MlDsa87));
+
+    let m1 = manifest_with_keys(1, now + 10, keys.to_vec());
+    let rel = make_hybrid_delegated_release(&owner, &ed, pq_seed, &del, &m1, 1);
+    let verified = verify_release_at(&rel, ORIGIN, &keys, None, now + 10, None).unwrap();
+    assert_eq!(verified.number(), 1);
+    assert_eq!(
+        verified.trust_level(),
+        TrustLevel::Delegated {
+            expires_at: None,
+            scope: DelegationScope::Full,
+        }
+    );
+    let stored = mixtape_verify::verify_stored_release(&rel, ORIGIN, &keys, None).unwrap();
+    assert_eq!(stored.number(), 1);
+
+    // Corrupting 1 bit of the Ed25519 half fails with BadSignature.
+    let mut bad_ed_rel = rel.clone();
+    let mut raw_sig = b64(&bad_ed_rel.delegated.as_ref().unwrap().signature);
+    raw_sig[17] ^= 0x04;
+    bad_ed_rel.delegated.as_mut().unwrap().signature = encode(&raw_sig);
+    assert_eq!(
+        verify_release_at(&bad_ed_rel, ORIGIN, &keys, None, now + 10, None).unwrap_err(),
+        ReleaseRefused::Signature(VerifyError::BadSignature)
+    );
+
+    // Corrupting 1 bit of the ML-DSA-87 half (challenge, response, or hint) fails with BadSignature.
+    for offset in [
+        mixtape_core::release::ED25519_SIGNATURE_LEN,
+        mixtape_core::release::ED25519_SIGNATURE_LEN + 500,
+        mixtape_core::release::HYBRID_ML_DSA_87_SIGNATURE_LEN - 1,
+    ] {
+        let mut bad_pq_rel = rel.clone();
+        let mut raw_sig = b64(&bad_pq_rel.delegated.as_ref().unwrap().signature);
+        raw_sig[offset] ^= 0x01;
+        bad_pq_rel.delegated.as_mut().unwrap().signature = encode(&raw_sig);
+        assert_eq!(
+            verify_release_at(&bad_pq_rel, ORIGIN, &keys, None, now + 10, None).unwrap_err(),
+            ReleaseRefused::Signature(VerifyError::BadSignature),
+            "bit flip at offset {offset} must fail with BadSignature"
+        );
+    }
+
+    // Wrong-length hybrid signature (e.g. truncated to classical 64-byte Ed25519 sig) fails.
+    let mut truncated_sig_rel = rel;
+    let raw_sig = b64(&truncated_sig_rel.delegated.as_ref().unwrap().signature);
+    truncated_sig_rel.delegated.as_mut().unwrap().signature = encode(&raw_sig[..64]);
+    assert_eq!(
+        verify_release_at(&truncated_sig_rel, ORIGIN, &keys, None, now + 10, None).unwrap_err(),
+        ReleaseRefused::Signature(VerifyError::Malformed("signature"))
+    );
+}
+
+#[test]
+fn hybrid_delegation_rejects_algorithm_downgrade_and_mismatch() {
+    let owner = Owner::es256(1);
+    let (ed, hybrid_pk) = hybrid_delegate_keys([53u8; 32], [54u8; 32]);
+    let now = 1_700_000_000;
+    let keys = [owner.key()];
+    let del = Delegation {
+        format: FORMAT,
+        hub: ORIGIN.to_owned(),
+        delegate_public_key: encode(&hybrid_pk),
+        delegate_alg: Some(KeyAlg::Ed25519MlDsa87.name().to_owned()),
+        issued_at: now,
+        expires_at: None,
+        scope: DelegationScope::Full,
+    };
+
+    // 1. delegate_alg: None (classical Ed25519) with 2624-byte hybrid key.
+    let downgrade_alg = Delegation {
+        delegate_alg: None,
+        ..del.clone()
+    };
+    assert_eq!(
+        verify_delegation(&sign_delegation(&owner, &downgrade_alg), ORIGIN, &keys, now)
+            .unwrap_err(),
+        VerifyError::Malformed("public key")
+    );
+
+    // 2. delegate_alg: Some("ed25519+ml-dsa-87") with 32-byte classical key.
+    let short_pk = Delegation {
+        delegate_public_key: encode(ed.verifying_key().as_bytes()),
+        ..del.clone()
+    };
+    assert_eq!(
+        verify_delegation(&sign_delegation(&owner, &short_pk), ORIGIN, &keys, now).unwrap_err(),
+        VerifyError::Malformed("public key")
+    );
+
+    // 3. delegate_alg: Some("es256") is refused as a delegate algorithm.
+    let es256_del = Delegation {
+        delegate_alg: Some(KeyAlg::Es256.name().to_owned()),
+        ..del.clone()
+    };
+    assert_eq!(
+        verify_delegation(&sign_delegation(&owner, &es256_del), ORIGIN, &keys, now).unwrap_err(),
+        VerifyError::DelegationInvalid("unsupported delegate algorithm")
+    );
+
+    // 4. Unknown delegate_alg is refused.
+    let unknown_alg_del = Delegation {
+        delegate_alg: Some("ml-dsa-44".to_owned()),
+        ..del.clone()
+    };
+    assert_eq!(
+        verify_delegation(
+            &sign_delegation(&owner, &unknown_alg_del),
+            ORIGIN,
+            &keys,
+            now
+        )
+        .unwrap_err(),
+        VerifyError::DelegationInvalid("unsupported delegate algorithm")
+    );
+}
+
+#[test]
+fn hybrid_owner_key_verifies_webauthn_assertion_shape() {
+    let ed_seed = [61u8; 32];
+    let pq_seed = [62u8; 32];
+    let (ed, hybrid_pk) = hybrid_delegate_keys(ed_seed, pq_seed);
+    let key = owner_key(b"pq-cred", KeyAlg::Ed25519MlDsa87, &hybrid_pk, "PQ Key").unwrap();
+    assert_eq!(key.alg, "ed25519+ml-dsa-87");
+    assert_eq!(key.key_alg(), Some(KeyAlg::Ed25519MlDsa87));
+
+    let auth_data = auth_data(RP, UP_UV);
+    let cd = client_data("webauthn.get", EXPECTED.challenge, ORIGIN, "");
+    let mut message = auth_data.clone();
+    message.extend_from_slice(&Sha256::digest(&cd));
+    let sig = hybrid_sign_bytes(&ed, pq_seed, &message);
+
+    let assertion = mixtape_core::release::Signature {
+        credential_id: key.credential_id.clone(),
+        authenticator_data: encode(&auth_data),
+        client_data_json: encode(cd.as_bytes()),
+        signature: encode(&sig),
+    };
+    assert_eq!(
+        verify(&assertion, std::slice::from_ref(&key), &EXPECTED),
+        Ok(())
+    );
+
+    let mut flipped = sig;
+    flipped[mixtape_core::release::ED25519_SIGNATURE_LEN + 10] ^= 0x01;
+    let bad = mixtape_core::release::Signature {
+        signature: encode(&flipped),
+        ..assertion
+    };
+    assert_eq!(
+        verify(&bad, &[key], &EXPECTED),
+        Err(VerifyError::BadSignature)
     );
 }
