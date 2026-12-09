@@ -788,6 +788,21 @@ impl PasskeyStore {
         }
 
         // Tier B: Zero-root Argon2id + AES-256-GCM PIN-encrypted vault.
+        // If we fell through from a biometric target_backend (Unavailable), re-check
+        // excludeCredentials for Tier B BEFORE prompting the user for a PIN.
+        if !excluded.is_empty() && target_backend != BackendKind::EncryptedVault {
+            let guard = self.lock();
+            if has_excluded_for_target(
+                &guard.credentials,
+                &rp_id,
+                &excluded,
+                BackendKind::EncryptedVault,
+            ) {
+                return Err(PasskeyError::InvalidState(
+                    "A desktop passkey for this hub is already enrolled.".to_owned(),
+                ));
+            }
+        }
         self.create_encrypted_vault(
             &canonical_origin,
             &rp_id,
@@ -1533,7 +1548,10 @@ fn evaluate_macos_touch_id(reason: &str) -> Result<(), OsCreateErr> {
     };
 
     let (tx, rx) = mpsc::channel();
-    if let Err(err) = Context::new(()).authenticate(text, &policy, move |res| {
+    // Bind `ctx` across the evaluation lifetime; `robius-authentication` also retains the
+    // underlying `LAContext` inside its ObjC reply block until the prompt finishes.
+    let ctx = Context::new(());
+    if let Err(err) = ctx.authenticate(text, &policy, move |res| {
         let _ = tx.send(res);
     }) {
         return match err {
@@ -1549,7 +1567,9 @@ fn evaluate_macos_touch_id(reason: &str) -> Result<(), OsCreateErr> {
         };
     }
 
-    match rx.recv_timeout(AUTH_TIMEOUT) {
+    let outcome = rx.recv_timeout(AUTH_TIMEOUT);
+    let _ = &ctx;
+    match outcome {
         Ok(Ok(())) => Ok(()),
         Ok(Err(AuthError::UserCanceled | AuthError::AppCanceled | AuthError::SystemCanceled)) => {
             Err(OsCreateErr::Fatal(PasskeyError::NotAllowed(

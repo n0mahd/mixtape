@@ -4,7 +4,8 @@
 //! Security boundary:
 //! - The `hub` window receives ONLY the scoped `hub-passkey` Tauri v2 capability
 //!   (`desktop/capabilities/hub-passkey.json`: `passkey_status`, `passkey_create`,
-//!   `passkey_get` — zero `core:*`, shell, fs, opener, or dashboard permissions).
+//!   `passkey_get`, `install_linux_passkey_helper` — zero `core:*`, shell, fs, opener, or
+//!   dashboard permissions).
 //! - Every passkey IPC call fails closed in Rust unless `webview.label() == "hub"` AND
 //!   `webview.url()` matches the exact paired hub origin (`scheme + host + port`).
 //! - The window stays on the paired hub's origin: any link elsewhere, or one opening a
