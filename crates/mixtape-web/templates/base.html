@@ -19,7 +19,7 @@
 <script src="{{ crate::assets::url("optimistic.js")|safe }}" defer></script>
 {% endif %}{% block scripts %}{% endblock %}
 </head>
-<body{% if page.signed_in %} data-ui-gen="{{ page.ui_gen }}"{% endif %}>
+<body{% if let Some(ui_gen) = page.ui_gen %} data-ui-gen="{{ ui_gen }}"{% endif %}>
 <a class="skip" href="#main">Skip to content</a>
 <div class="frame">
   <nav class="rail" aria-label="Mixtape sections">

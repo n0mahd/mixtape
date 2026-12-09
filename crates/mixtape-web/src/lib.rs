@@ -1071,7 +1071,14 @@ fn passkey_only_exempt(method: &axum::http::Method, path: &str) -> bool {
     false
 }
 
-async fn require_login(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+async fn require_login(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) -> Response {
+    // Strip any client-supplied internal marker before deciding whether this safe GET
+    // page may opt into live refresh (`edit::decorate`).
+    req.headers_mut().remove(ui_events::ALLOW_LIVE_REFRESH);
+    if *req.method() == axum::http::Method::GET && ui_events::allow_live_refresh(req.uri().path()) {
+        req.headers_mut()
+            .insert(ui_events::ALLOW_LIVE_REFRESH, HeaderValue::from_static("1"));
+    }
     match &gate.access {
         Access::Tailscale { .. } => match gate.access.allows_tailscale(&req) {
             Ok(true) => next.run(req).await,

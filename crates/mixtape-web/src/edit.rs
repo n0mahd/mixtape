@@ -283,7 +283,11 @@ pub(crate) fn decorate(page: &mut Page, state: &AppState, headers: &HeaderMap) {
         page.can_sign_in = true;
         if let Some(s) = w.auth.session(headers) {
             page.signed_in = true;
-            page.ui_gen = state.ui_events.current();
+            if headers.get(crate::ui_events::ALLOW_LIVE_REFRESH).is_some()
+                && headers.get(crate::fragments::INTERNAL).is_none()
+            {
+                page.ui_gen = Some(state.ui_events.current());
+            }
             // Masked afresh for this answer (`auth::mask_csrf`).
             page.csrf = auth::mask_csrf(&s.csrf);
             // The hub drawing a page for a save's fragments leaves the notice for the

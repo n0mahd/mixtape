@@ -242,6 +242,25 @@ impl CookieHub {
             + Send
             + 'static,
     {
+        self.run_with_notify(move |idx, cx| {
+            let (out, persist) = op(idx, cx)?;
+            Ok((out, persist, persist))
+        })
+        .await
+    }
+
+    /// Like [`Self::run`], separating `persist` (write `index.json`) from `notify` (bump
+    /// live UI streams only when visible cookie/domain/machine state actually changed).
+    pub(crate) async fn run_with_notify<T, F>(
+        self: &Arc<Self>,
+        op: F,
+    ) -> Result<T, store::StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Index, &store::Ctx<'_>) -> Result<(T, bool, bool), store::StoreError>
+            + Send
+            + 'static,
+    {
         let hub = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let mut guard = hub.inner.blocking_lock();
@@ -251,7 +270,7 @@ impl CookieHub {
                 hard: hub.hard_block_hosts(),
                 now: now(),
             };
-            let (out, persist) = op(&mut next, &cx)?;
+            let (out, persist, notify) = op(&mut next, &cx)?;
             if persist {
                 let bytes = serde_json::to_vec(&next)
                     .map_err(|_| store::StoreError::Failed("the cookie index couldn't be saved"))?;
@@ -261,7 +280,7 @@ impl CookieHub {
                 })?;
             }
             *guard = next;
-            if persist && let Some(ui) = &hub.ui_events {
+            if notify && let Some(ui) = &hub.ui_events {
                 ui.bump();
             }
             Ok(out)

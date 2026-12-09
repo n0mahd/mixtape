@@ -576,6 +576,7 @@
     document.querySelectorAll("[data-poll]").forEach(function (el) { poll(el, false); });
   }
   window.setInterval(pollAll, 10000);
+  document.addEventListener("mixtape:poll", pollAll);
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) return;
     pollAll();
@@ -887,10 +888,11 @@
 })();
 
 // Owner live refresh: zero-polling push via GET /ui/events (generation tick only).
-// Active only on signed-in hub pages (<body data-ui-gen="...">), open only while visible,
-// closed when hidden/pagehide, and reconnected lazily on visibilitychange/focus.
-// Never clobbers unsaved edits, focused inputs, open dialogs, passkey ceremonies, one-time
-// secrets/pairing codes, or same-page optimistic saves.
+// Active only on signed-in safe GET pages (<body data-ui-gen="...">), open only while
+// visible, closed when hidden/pagehide, and reconnected lazily on visibilitychange/focus.
+// On [data-poll] pages (e.g. /machines), triggers the existing in-place poller instead of
+// reloading. Never clobbers unsaved edits, focused inputs, open dialogs, passkey ceremonies,
+// one-time secrets/pairing codes, active navigations, or same-page optimistic saves.
 (function () {
   if (!window.EventSource) return;
 
@@ -900,12 +902,14 @@
     var currentGen = parseInt(body.getAttribute("data-ui-gen"), 10);
     if (!Number.isFinite(currentGen)) return;
 
-    // Never auto-reload editors, review/approval ceremonies, or POST-rendered pair pages.
+    // Defense-in-depth alongside server-side Page::ui_gen gating: never auto-reload
+    // editors, wizards, review/approval ceremonies, or POST-rendered pair pages.
     var path = window.location.pathname || "/";
     if (
       /\/(edit|new|add|confirm|tidy|compare|compare-copies|update)(\/|$)/.test(path) ||
-      /^\/(send\/(review|check)|mcp\/(approve|connect)|machines\/pair|auth|setup|signin)(\/|$)/.test(path) ||
-      /\/(rename|delete)\//.test(path)
+      /^\/(skills\/add-github|skills\/updates\/all|mcp\/bring-in\/key|send\/(review|check)|mcp\/(approve|connect)|machines\/pair|auth|setup|signin)(\/|$)/.test(path) ||
+      /\/(rename|delete)\//.test(path) ||
+      /^\/instructions\/[^/]+\/[^/]+\//.test(path)
     ) {
       return;
     }
@@ -918,19 +922,31 @@
     var retryTimer = 0;
     var connectTimer = 0;
     var retries = 0;
+    var needsAuthProbe = false;
     var authFailed = false;
     var reloading = false;
+    var navigating = false;
     var optimisticUntil = 0;
+    var interactionUntil = 0;
     var loadedAt = Date.now();
     var hasInitialFlash = !!document.querySelector(".flash");
-    var wasHidden = false;
+    var wasHiddenOrBlurred = false;
 
     function markOptimistic() {
       optimisticUntil = Date.now() + 4000;
     }
 
+    function cancelReload() {
+      if (reloadTimer) {
+        window.clearTimeout(reloadTimer);
+        reloadTimer = 0;
+      }
+    }
+
     function isEditable(el) {
-      if (!el || !el.matches) return false;
+      if (!el) return false;
+      if (el.isContentEditable) return true;
+      if (!el.matches) return false;
       if (el.matches('textarea, select, [contenteditable="true"]')) return true;
       if (el.matches("input")) {
         var t = (el.type || "text").toLowerCase();
@@ -944,11 +960,12 @@
     }
 
     function isBlocked() {
-      if (dirty) return true;
+      if (dirty || navigating) return true;
+      if (Date.now() < interactionUntil) return true;
       if (isFocusedEditable()) return true;
       if (document.documentElement.hasAttribute("data-saving")) return true;
       if (document.querySelector("dialog[open]")) return true;
-      if (document.querySelector('[data-confirm-handoff]:not([hidden]), [data-handoff], [data-sending], [data-delegation-unlock]:disabled')) return true;
+      if (document.querySelector("[data-handoff], [data-sending], [data-delegation-unlock]:disabled")) return true;
       if (document.querySelector('form[aria-busy="true"], form[data-busy] button[type="submit"]:disabled')) return true;
       if (document.querySelector("details.confirm-remove[open]")) return true;
       // Never lose a shown-once CLI token, share link, or pairing command/QR.
@@ -957,7 +974,7 @@
     }
 
     function doReload() {
-      if (reloading || document.hidden || isBlocked()) {
+      if (reloading || navigating || document.hidden || isBlocked()) {
         pendingRefresh = true;
         return;
       }
@@ -972,7 +989,7 @@
           cache: "no-store",
           redirect: "manual"
         }).then(function (res) {
-          if (res.ok && !document.hidden && !isBlocked()) {
+          if (res.ok && !navigating && !document.hidden && !isBlocked()) {
             closeStream();
             window.location.reload();
           } else {
@@ -993,30 +1010,48 @@
     }
 
     function scheduleRefresh() {
-      if (reloading || document.hidden) return;
+      if (reloading || navigating || document.hidden) return;
       if (isBlocked()) {
         pendingRefresh = true;
         return;
       }
-      if (reloadTimer) window.clearTimeout(reloadTimer);
+      cancelReload();
       reloadTimer = window.setTimeout(function () {
         reloadTimer = 0;
-        if (!pendingRefresh) return;
+        if (!pendingRefresh || navigating) return;
         doReload();
       }, 250);
     }
 
-    function onState(gen, fromReconnect) {
+    function onState(gen, fromResume) {
       if (typeof gen !== "number" || !Number.isFinite(gen)) return;
       if (gen === currentGen) return;
-      // Ignore bumps caused by this same page's optimistic save (and its background sync
-      // landing moments later) or a fresh post-redirect flash page settling its async push.
-      if (!fromReconnect) {
+      // Hub restarted and reset its monotonic counter: adopt the new baseline without reloading.
+      if (gen < currentGen) {
+        currentGen = gen;
+        pendingRefresh = false;
+        cancelReload();
+        return;
+      }
+      // Pages with [data-poll] (such as /machines) refresh in place without a full reload.
+      if (document.querySelector("[data-poll]")) {
+        currentGen = gen;
+        pendingRefresh = false;
+        cancelReload();
+        if (!document.hidden && !navigating) {
+          document.dispatchEvent(new CustomEvent("mixtape:poll"));
+        }
+        return;
+      }
+      // Ignore live ticks from this page's own optimistic save, post-sign-in / initial load
+      // settle window (~1.5s), or a fresh post-redirect flash page settling its async push.
+      if (!fromResume) {
         if (document.documentElement.hasAttribute("data-saving") || Date.now() < optimisticUntil) {
           currentGen = gen;
           return;
         }
-        if (hasInitialFlash && Date.now() - loadedAt < 2500) {
+        var age = Date.now() - loadedAt;
+        if (age < 1500 || (hasInitialFlash && age < 2500)) {
           currentGen = gen;
           return;
         }
@@ -1042,42 +1077,50 @@
     }
 
     function scheduleReconnect() {
-      if (authFailed || document.hidden || es || retryTimer) return;
+      if (authFailed || navigating || document.hidden || es || retryTimer) return;
       var delay = Math.min(30000, 2000 * Math.pow(2, Math.min(retries, 4)));
       retries += 1;
       retryTimer = window.setTimeout(function () {
         retryTimer = 0;
-        connect(false);
+        if (authFailed || navigating || document.hidden || es) return;
+        if (needsAuthProbe && window.fetch) {
+          fetch("/ui/events", {
+            method: "HEAD",
+            credentials: "same-origin",
+            cache: "no-store",
+            redirect: "manual"
+          }).then(function (res) {
+            if (res.status === 401 || res.status === 403 || res.type === "opaqueredirect") {
+              authFailed = true;
+              return;
+            }
+            if (res.ok) {
+              needsAuthProbe = false;
+              connect(false);
+            } else {
+              scheduleReconnect();
+            }
+          }, function () {
+            scheduleReconnect();
+          });
+        } else {
+          connect(false);
+        }
       }, delay);
     }
 
     function handleError(stream) {
       if (es !== stream) return;
-      var closed = stream.readyState === 2;
+      if (stream.readyState === 2) needsAuthProbe = true;
       closeStream();
-      if (document.hidden || authFailed) return;
-      if (closed && window.fetch) {
-        fetch("/ui/events", {
-          method: "HEAD",
-          credentials: "same-origin",
-          cache: "no-store",
-          redirect: "manual"
-        }).then(function (res) {
-          if (res.status === 401 || res.status === 403 || res.type === "opaqueredirect") {
-            authFailed = true;
-            return;
-          }
-          scheduleReconnect();
-        }, function () {
-          scheduleReconnect();
-        });
-      } else {
-        scheduleReconnect();
-      }
+      if (document.hidden || authFailed || navigating) return;
+      // Wait through exponential backoff before probing/reconnecting so a brief hub restart
+      // never spams immediate HEAD requests or 502 console errors.
+      scheduleReconnect();
     }
 
-    function connect(fromReconnect) {
-      if (authFailed || document.hidden || es) return;
+    function connect(fromResume) {
+      if (authFailed || navigating || document.hidden || es) return;
       if (connectTimer) {
         window.clearTimeout(connectTimer);
         connectTimer = 0;
@@ -1096,16 +1139,18 @@
       var first = true;
       stream.addEventListener("state", function (event) {
         retries = 0;
+        needsAuthProbe = false;
         var data;
         try { data = JSON.parse(event.data); } catch (e) { return; }
-        var reconnect = first && fromReconnect;
+        var resumed = first && fromResume;
         first = false;
-        if (data && typeof data.gen === "number") onState(data.gen, reconnect);
+        if (data && typeof data.gen === "number") onState(data.gen, resumed);
       });
       stream.onerror = function () { handleError(stream); };
     }
 
-    // Track unsaved edits without marking optimistic switches or autosubmit pickers dirty.
+    // Track unsaved edits without marking optimistic switches, live filters, or autosubmit
+    // pickers dirty.
     function onUserEdit(event) {
       var el = event.target;
       if (!isEditable(el)) return;
@@ -1113,22 +1158,40 @@
         markOptimistic();
         return;
       }
+      if (el.closest && el.closest("form[data-live]")) return;
       if (el.matches && el.matches("select[data-autosubmit]")) return;
       dirty = true;
-      if (reloadTimer) {
-        window.clearTimeout(reloadTimer);
-        reloadTimer = 0;
-      }
+      cancelReload();
     }
     document.addEventListener("input", onUserEdit, true);
     document.addEventListener("change", onUserEdit, true);
 
-    // Track optimistic saves (both form submits and <html data-saving>) so this page never
-    // reloads from its own background saves or their follow-up background sync releases.
+    // Cancel any scheduled reload immediately when the user clicks a link/button or submits.
+    function onInteract(event) {
+      var target = event.target;
+      if (!target || !target.closest) return;
+      if (target.closest('a[href], button, [role="button"], input[type="submit"]')) {
+        cancelReload();
+        interactionUntil = Date.now() + 800;
+      }
+    }
+    document.addEventListener("pointerdown", onInteract, true);
+    document.addEventListener("click", onInteract, true);
+
+    // Track optimistic saves (both form submits and <html data-saving>) and cancel reloads
+    // on plain form submissions that navigate away.
     document.addEventListener("submit", function (event) {
       var form = event.target;
+      cancelReload();
       if (form && form.matches && form.matches("form[data-optimistic]")) markOptimistic();
     }, true);
+    document.addEventListener("submit", function (event) {
+      if (!event.defaultPrevented) {
+        navigating = true;
+        cancelReload();
+        closeStream();
+      }
+    });
     if (window.MutationObserver) {
       new MutationObserver(function () {
         markOptimistic();
@@ -1137,60 +1200,67 @@
 
     // If a refresh waited only because focus was in an unmodified control, run once focus leaves.
     document.addEventListener("focusout", function () {
-      if (!pendingRefresh || dirty) return;
+      if (!pendingRefresh || dirty || navigating) return;
       window.setTimeout(function () {
         if (pendingRefresh && !isBlocked()) scheduleRefresh();
       }, 0);
     });
 
+    window.addEventListener("blur", function () {
+      wasHiddenOrBlurred = true;
+    });
+
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {
-        wasHidden = true;
+        wasHiddenOrBlurred = true;
         closeStream();
-        if (reloadTimer) {
-          window.clearTimeout(reloadTimer);
-          reloadTimer = 0;
-        }
+        cancelReload();
         return;
       }
-      var returning = wasHidden;
-      wasHidden = false;
+      var fromResume = wasHiddenOrBlurred;
+      wasHiddenOrBlurred = false;
       retries = 0;
-      connect(returning);
+      connect(fromResume);
       if (pendingRefresh && !isBlocked()) scheduleRefresh();
     });
 
     window.addEventListener("focus", function () {
-      if (document.hidden || authFailed) return;
-      if (!es) {
+      if (document.hidden || authFailed || navigating) return;
+      var fromResume = wasHiddenOrBlurred;
+      wasHiddenOrBlurred = false;
+      if (!es && fromResume) {
         retries = 0;
         connect(true);
       }
       if (pendingRefresh && !isBlocked()) scheduleRefresh();
     });
 
-    // Close on pagehide so the page stays eligible for bfcache, and reconnect on pageshow.
+    // Close on beforeunload/pagehide so active navigations never race and bfcache stays valid.
+    window.addEventListener("beforeunload", function () {
+      navigating = true;
+      cancelReload();
+      closeStream();
+    });
     window.addEventListener("pagehide", function () {
       closeStream();
-      if (reloadTimer) {
-        window.clearTimeout(reloadTimer);
-        reloadTimer = 0;
-      }
+      cancelReload();
     });
     window.addEventListener("pageshow", function (event) {
+      navigating = false;
       if (event.persisted && !document.hidden) {
         retries = 0;
         connect(true);
       }
     });
 
-    // Defer initial SSE connection briefly so rapid link-hopping doesn't churn streams;
-    // visibilitychange and focus reconnects still connect immediately.
+    // Defer initial SSE connection briefly (1s) so rapid navigations and immediate
+    // post-load restarts don't churn streams; visibilitychange and focus resume still
+    // connect immediately.
     if (document.visibilityState === "visible") {
       connectTimer = window.setTimeout(function () {
         connectTimer = 0;
         connect(false);
-      }, 200);
+      }, 1000);
     }
   }
 

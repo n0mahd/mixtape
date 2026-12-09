@@ -32,6 +32,61 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::{AppError, AppState};
 
+/// Internal request header set by `require_login` only on safe `GET` HTML pages (stripped
+/// from untrusted requests first), so `edit::decorate` never emits `data-ui-gen` on
+/// `POST`-rendered HTML responses or interactive wizard/review/editor pages.
+pub(crate) const ALLOW_LIVE_REFRESH: &str = "x-mixtape-live-refresh";
+
+/// Whether a `GET` page at `path` may opt into push-driven live refresh (`data-ui-gen`).
+/// Excludes editors, confirmation/review/approval ceremonies, interactive wizards, and
+/// auth pages.
+#[must_use]
+pub(crate) fn allow_live_refresh(path: &str) -> bool {
+    if matches!(
+        path,
+        "/skills/add-github"
+            | "/skills/updates/all"
+            | "/skills/tidy"
+            | "/skills/confirm"
+            | "/memory/confirm"
+            | "/mcp/bring-in/key"
+            | "/send/check"
+            | "/signin"
+    ) {
+        return false;
+    }
+    if path.starts_with("/skills/add-github/")
+        || path.starts_with("/send/review/")
+        || path.starts_with("/mcp/approve/")
+        || path.starts_with("/mcp/connect/")
+        || path.starts_with("/auth/")
+        || path.starts_with("/setup/")
+    {
+        return false;
+    }
+    // `/instructions/{scope}/{file}/{action}` is a confirmation page (4+ slashes).
+    if path.starts_with("/instructions/") && path.matches('/').count() >= 4 {
+        return false;
+    }
+    for seg in path.split('/') {
+        if matches!(
+            seg,
+            "edit"
+                | "new"
+                | "add"
+                | "rename"
+                | "delete"
+                | "confirm"
+                | "compare"
+                | "compare-copies"
+                | "update"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// How often an idle UI stream carries a comment line.
 pub const KEEPALIVE: Duration = Duration::from_secs(30);
 /// Maximum concurrent owner UI event streams held open by the hub.
@@ -181,8 +236,12 @@ pub(crate) async fn ui_events(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         return Ok(res);
     };
-    // Subscribe BEFORE reading the current generation so a bump in between is never missed.
+    // Subscribe BEFORE reading the current generation so a bump in between is never missed,
+    // and re-check `stopping` after subscribing so a concurrent `stop()` never strands a stream.
     let rx_events = s.ui_events.subscribe();
+    if s.ui_events.inner.stopping.load(Ordering::SeqCst) {
+        return Ok((StatusCode::SERVICE_UNAVAILABLE, "The hub is stopping.\n").into_response());
+    }
     let initial = s.ui_events.current();
     let (tx, rx) = mpsc::channel(4);
     let session_guard = if s.passkey_only {
@@ -781,5 +840,67 @@ mod tests {
             .unwrap();
         let html = String::from_utf8(html.to_vec()).unwrap();
         assert!(!html.contains("data-ui-gen"), "{html}");
+
+        // Interactive wizard/review GET pages and spoofed internal headers never get data-ui-gen.
+        for path in [
+            "/skills/add-github",
+            "/skills/updates/all",
+            "/skills/tidy",
+            "/mcp/new",
+        ] {
+            let res = hub
+                .app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("tailscale-user-login", "owner@github")
+                        .header(header::COOKIE, &cookie)
+                        .header(ALLOW_LIVE_REFRESH, "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let html = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let html = String::from_utf8(html.to_vec()).unwrap();
+            assert!(!html.contains("data-ui-gen"), "{path}: {html}");
+        }
+
+        // POST-rendered HTML responses never carry data-ui-gen even if the client tries to spoof the header.
+        let csrf = hub
+            .state
+            .writer
+            .as_ref()
+            .unwrap()
+            .auth
+            .session(&{
+                let mut h = HeaderMap::new();
+                h.insert(header::COOKIE, cookie.parse().unwrap());
+                h
+            })
+            .unwrap()
+            .csrf;
+        let post_res = hub
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/machines/pair")
+                    .header("tailscale-user-login", "owner@github")
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::COOKIE, &cookie)
+                    .header(ALLOW_LIVE_REFRESH, "1")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let post_html = axum::body::to_bytes(post_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let post_html = String::from_utf8(post_html.to_vec()).unwrap();
+        assert!(!post_html.contains("data-ui-gen"), "{post_html}");
     }
 }
