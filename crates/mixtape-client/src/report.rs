@@ -269,3 +269,87 @@ pub fn outside_with(
     warm.keep_outside(&seen);
     out
 }
+
+/// Whether the Mixtape T3 Code overlay is enabled on this machine, checked cheaply with
+/// read-only file lookups (no subprocesses, no sockets, zero side effects): `[t3] overlay`
+/// in `client.toml`, a Mixtape loopback `customFrontend` in `~/.t3/userdata/desktop-settings.json`,
+/// or the installed overlay user service file.
+#[must_use]
+pub fn t3_overlay_enabled(home: &Path, t3: &crate::config::T3Config) -> bool {
+    if t3.overlay {
+        return true;
+    }
+    let expected_url = format!("http://127.0.0.1:{}", t3.overlay_port);
+    let desktop_configured = small_file(&home.join(".t3/userdata/desktop-settings.json"))
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v.get("customFrontend")?
+                .get("server")?
+                .as_str()
+                .map(|s| s.trim_end_matches('/') == expected_url)
+        })
+        .unwrap_or(false);
+    if desktop_configured {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    let unit = home.join("Library/LaunchAgents/dev.mxtp.t3-overlay.plist");
+    #[cfg(not(target_os = "macos"))]
+    let unit = home.join(".config/systemd/user/mxtp-t3-overlay.service");
+    fs::symlink_metadata(&unit).is_ok_and(|m| m.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::T3Config;
+
+    #[test]
+    fn t3_overlay_enabled_checks_config_desktop_settings_and_service_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let off = T3Config::default();
+        assert!(!t3_overlay_enabled(home, &off));
+
+        // 1. Enabled in client.toml ([t3] overlay = true).
+        let on = T3Config {
+            overlay: true,
+            ..T3Config::default()
+        };
+        assert!(t3_overlay_enabled(home, &on));
+
+        // 2. Configured in ~/.t3/userdata/desktop-settings.json pointing at Mixtape's port.
+        let userdata = home.join(".t3/userdata");
+        fs::create_dir_all(&userdata).unwrap();
+        let settings = userdata.join("desktop-settings.json");
+        fs::write(
+            &settings,
+            r#"{"customFrontend":{"server":"https://other.example"}}"#,
+        )
+        .unwrap();
+        assert!(
+            !t3_overlay_enabled(home, &off),
+            "unrelated customFrontend does not count as Mixtape overlay"
+        );
+        fs::write(
+            &settings,
+            format!(
+                r#"{{"customFrontend":{{"server":"http://127.0.0.1:{}/"}}}}"#,
+                off.overlay_port
+            ),
+        )
+        .unwrap();
+        assert!(t3_overlay_enabled(home, &off));
+        fs::remove_file(&settings).unwrap();
+        assert!(!t3_overlay_enabled(home, &off));
+
+        // 3. Installed user service file.
+        #[cfg(target_os = "macos")]
+        let unit = home.join("Library/LaunchAgents/dev.mxtp.t3-overlay.plist");
+        #[cfg(not(target_os = "macos"))]
+        let unit = home.join(".config/systemd/user/mxtp-t3-overlay.service");
+        fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        fs::write(&unit, "[Unit]\n").unwrap();
+        assert!(t3_overlay_enabled(home, &off));
+    }
+}

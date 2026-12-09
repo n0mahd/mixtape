@@ -129,7 +129,8 @@ pub fn probe_host(name: &DomainName) -> String {
 pub async fn check(resolver: Option<SocketAddr>, d: &Domain) -> DomainStatus {
     let Some(resolver) = resolver else {
         return DomainStatus::Failing(
-            "No DNS resolver is set (artifact_dns_resolver in hub.toml).".into(),
+            "No DNS resolver is configured on this hub. Ask the hub administrator to configure one."
+                .into(),
         );
     };
     let want = challenge_value(&d.challenge);
@@ -208,7 +209,7 @@ pub fn snippets(name: &DomainName, bind: &str) -> Vec<Snippet> {
     );
     let port = upstream.rsplit(':').next().unwrap_or("8787");
     let funnel = format!(
-        "# Funnel serves this machine's own *.ts.net name, not {host}.\n# Use it as the share host (artifact_public_url):\ntailscale funnel --bg {port}\n"
+        "# Funnel serves this machine's own *.ts.net name, not {host}.\n# Use it as the share-link address in Settings → Artifacts:\ntailscale funnel --bg {port}\n"
     );
     vec![
         Snippet {

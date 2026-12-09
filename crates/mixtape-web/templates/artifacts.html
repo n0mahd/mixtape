@@ -7,16 +7,33 @@
   {% if page.signed_in %}
   <section class="section" id="publish">
     <div class="section-head"><h2>Publish</h2><span class="count">{{ usage }} of {{ quota }}</span></div>
-    <div class="art-drop" data-art-drop tabindex="0" role="button" aria-describedby="art-drop-help">
+    <div class="art-drop" data-art-drop tabindex="0" role="region" aria-label="Drop files to upload, or press Enter or Space to choose files" aria-describedby="art-drop-help">
       <p class="art-drop-title">Drop a folder, an .html or .md file, or a .zip</p>
-      <p class="row-desc wrap" id="art-drop-help">Or <label class="link-cap art-pick">choose files<input type="file" data-art-files multiple hidden></label> · <label class="link-cap art-pick">choose a folder<input type="file" data-art-folder webkitdirectory hidden></label>. Each upload is a new private version; nothing is public until you say so.</p>
+      <p>
+        <button class="button-ink art-pick" type="button" data-art-pick="files">Upload HTML / files</button>
+        <button class="button-plain art-pick" type="button" data-art-pick="folder">Upload folder</button>
+        <input type="file" data-art-files aria-label="Upload HTML or files" multiple hidden>
+        <input type="file" data-art-folder aria-label="Upload folder" webkitdirectory hidden>
+      </p>
+      <p class="row-desc wrap" id="art-drop-help">Each upload is a new private version; nothing is public until you say so.</p>
     </div>
-    <form class="art-sheet" data-art-sheet hidden>
+    <form class="art-sheet" data-art-sheet data-art-default-target="live" hidden>
       <label class="field"><span class="row-name">Title</span><input class="search" name="title" maxlength="120" required autocomplete="off"></label>
       <label class="field"><span class="row-name">Name in addresses</span><input class="search mono" name="slug" maxlength="50" pattern="[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-      <label class="field"><span class="row-name">What changed</span><input class="search" name="message" maxlength="500" autocomplete="off"></label>
+      <label class="field"><span class="row-name">What changed (optional)</span><input class="search" name="message" maxlength="500" autocomplete="off" placeholder="Short note about this version"></label>
+      <div class="art-row">
+        <span class="row-main">
+          <span class="row-name" id="art-target-label">Publish as</span>
+          <span class="row-desc wrap">Live replaces what opens by default. Choose Preview to inspect a version first — Upload new version on a public or shared artifact's page defaults to Preview.</span>
+        </span>
+        <div class="segmented two" role="group" aria-labelledby="art-target-label" data-art-target>
+          <button type="button" data-art-target-opt="live" aria-pressed="true">Live</button>
+          <button type="button" data-art-target-opt="preview" aria-pressed="false">Preview</button>
+        </div>
+        <input type="hidden" name="target" value="live">
+      </div>
       <p class="row-desc" data-art-summary></p>
-      <div class="art-actions"><button class="button-plain" type="submit">Publish</button> <button class="button-plain" type="button" data-art-cancel>Cancel</button></div>
+      <div class="art-actions"><button class="button-ink" type="submit">Publish</button> <button class="button-plain" type="button" data-art-cancel>Cancel</button></div>
       <p class="marginalia" data-art-progress hidden role="status"></p>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>

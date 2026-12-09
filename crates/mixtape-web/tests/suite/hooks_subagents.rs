@@ -813,3 +813,48 @@ async fn subagent_changes_need_a_session_and_its_csrf_token() {
     }
     assert_eq!(commits(&hub.knowledge), 1);
 }
+
+#[tokio::test]
+async fn plain_english_copy_on_hooks_and_subagents_hides_jargon() {
+    let hub = hub(&[], &[("planner.md", PLANNER)]);
+    let hooks_page = get(&hub, "/hooks").await;
+    assert!(
+        hooks_page.contains("Add a hook using the button above"),
+        "{hooks_page}"
+    );
+    assert!(
+        hooks_page.contains("Advanced: file format (hook.toml)"),
+        "{hooks_page}"
+    );
+
+    let (status, _, _) = post(&hub, "/settings/subagents", &[("mode", "on")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let subagents_page = get(&hub, "/subagents").await;
+    assert!(
+        subagents_page.contains("Mixtape keeps it synced across your machines"),
+        "{subagents_page}"
+    );
+    assert!(
+        !subagents_page.contains("mxtp then links"),
+        "{subagents_page}"
+    );
+
+    // Preview on /hooks/new uses plain "Hook configuration" label.
+    let (status, _, preview) = post(
+        &hub,
+        "/hooks/new",
+        &[
+            ("name", "guard"),
+            ("description", "Check bash"),
+            ("event", "pre-tool-use"),
+            ("matcher", "Bash"),
+            ("mode", "all"),
+            ("run", "run.sh"),
+            ("script", "#!/bin/sh\nexit 0\n"),
+            ("intent", "preview"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert!(preview.contains("Hook configuration"), "{preview}");
+}

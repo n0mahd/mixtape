@@ -25,19 +25,21 @@
     </div>
     <div class="section-body">
     {% if v.mixtape.is_empty() %}
-    <details class="row help">
-      <summary><span class="row-main"><span class="row-name">No hooks in Mixtape yet</span><span class="row-desc">How to add one</span></span><span class="chev" aria-hidden="true"></span></summary>
-      <div class="drawer">
-        {% if page.signed_in %}<p class="drawer-note">Use <a href="/hooks/new">New hook</a>, import one from Outside Mixtape below, or add a folder by hand:</p>{% endif %}
-        <pre class="ink-block">hooks/no-worktrees/hook.toml
+    <div class="empty-stack">
+      <p class="empty">No hooks in Mixtape yet.{% if page.signed_in %} Add a hook using the button above, or import one from Outside Mixtape below.{% endif %}</p>
+      <details class="row help">
+        <summary><span class="row-main"><span class="row-name">Advanced: file format (hook.toml)</span><span class="row-desc">Add a hook folder directly in your repository</span></span><span class="chev" aria-hidden="true"></span></summary>
+        <div class="drawer">
+          <pre class="ink-block">hooks/no-worktrees/hook.toml
 description = "Keep git worktrees out of project folders"
 event = "pre-tool-use"   # session-start, user-prompt, pre-tool-use, post-tool-use, stop
 matcher = "Bash"
 run = "check.py"          # a file in this folder
 timeout = 10
 harnesses = ["claude-code"]</pre>
-      </div>
-    </details>
+        </div>
+      </details>
+    </div>
     {% else %}
     <ul class="rows" data-filterable>
       {% for h in v.mixtape %}
@@ -76,7 +78,7 @@ harnesses = ["claude-code"]</pre>
                 <summary class="button-plain button-small warn-btn">Delete hook</summary>
                 <form method="post" action="/hooks/{{ h.scope_key }}/{{ h.name }}/delete" class="confirm-box" data-send-on-save>
                   <input type="hidden" name="csrf" value="{{ page.csrf }}">
-                  <span class="confirm-text">Delete <strong>{{ h.name }}</strong>? Git keeps the history, and mxtp removes it from your machines.</span>
+                  <span class="confirm-text">Delete <strong>{{ h.name }}</strong>? Git keeps the history, and Mixtape removes it from your machines.</span>
                   <button class="button-ink button-small danger" type="submit">Delete</button>
                   <p class="marginalia warn-note" data-error hidden role="alert"></p>
                 </form>

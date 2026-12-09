@@ -340,6 +340,13 @@ where
         .collect())
 }
 
+/// Helper for `serde(skip_serializing_if)` on optional boolean flags so older report
+/// formats stay unchanged when false.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// What a client tells the hub after each run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
@@ -392,6 +399,10 @@ pub struct Report {
     /// The run of failed contacts that ended with this report, if one did: sent once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_contact_error: Option<ContactError>,
+    /// Whether this machine has the Mixtape T3 Code overlay enabled. Absent or `false`
+    /// from older clients.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub t3_overlay_enabled: bool,
 }
 
 impl Report {
@@ -515,6 +526,7 @@ mod tests {
                 at: 7,
                 kind: NetErrorKind::Dns,
             }),
+            t3_overlay_enabled: true,
             ..Report::default()
         };
         let json = serde_json::to_value(&report).unwrap();
@@ -524,6 +536,7 @@ mod tests {
         );
         assert_eq!(json["problem_items"][2]["kind"], "write-failed");
         assert_eq!(json["last_contact_error"]["kind"], "dns");
+        assert_eq!(json["t3_overlay_enabled"], true);
         assert_eq!(serde_json::from_value::<Report>(json).unwrap(), report);
     }
 
@@ -533,6 +546,7 @@ mod tests {
         let report: Report = serde_json::from_str(old).unwrap();
         assert!(report.typed_problems().is_none());
         assert_eq!(report.protocol_version, None);
+        assert!(!report.t3_overlay_enabled);
         let again = serde_json::to_value(&report).unwrap();
         for absent in [
             "problem_items",
@@ -540,6 +554,7 @@ mod tests {
             "client_version",
             "last_hub_ok_at",
             "last_contact_error",
+            "t3_overlay_enabled",
         ] {
             assert!(again.get(absent).is_none(), "{absent} is left out");
         }

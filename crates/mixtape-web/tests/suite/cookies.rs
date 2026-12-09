@@ -1147,39 +1147,60 @@ async fn enable_on_this_machine_is_gated_to_matching_desktop_source_only() {
         send(&hub, req)
     };
 
-    // Regular browser: no "Enable on this machine", remote wording names laptop, sink says launch.
+    // Regular browser: no desktop quick-action buttons; plain-English Mixtape Desktop guidance
+    // with CLI commands tucked inside collapsible disclosures.
     let (status, _, body) = get_with_ua("Mozilla/5.0 Chrome/130.0").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains("Enable on this machine"), "{body}");
-    assert!(body.contains("Open Mixtape on laptop or run"), "{body}");
+    assert!(!body.contains("Share sign-ins from this machine"), "{body}");
+    assert!(!body.contains("Open synced browser</a>"), "{body}");
+    assert!(
+        body.contains("Open Mixtape Desktop on laptop → This machine → Share this browser"),
+        "{body}"
+    );
+    assert!(body.contains("mxtp cookies enable --source"), "{body}");
     assert!(body.contains("mxtp cookies launch"), "{body}");
+    assert!(
+        body.contains("<details class=\"cli-disclosure\">"),
+        "{body}"
+    );
     assert!(
         !body.contains("Sink ✓") && !body.contains("Sink —"),
         "{body}"
     );
     assert!(body.contains("Receiving sign-ins"), "{body}");
 
-    // Matching desktop UA for laptop (Source needing consent): renders "Enable on this machine" once,
-    // inside laptop's row only.
+    // Matching desktop UA for laptop (Source needing consent): renders "Share sign-ins from this machine"
+    // once (on laptop's row only), and no desktop button on remote sink row.
     let laptop_ua = format!(
         "Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/{}",
         hub.laptop.0
     );
     let (status, _, body) = get_with_ua(&laptop_ua).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.matches("Enable on this machine").count(), 1, "{body}");
+    assert_eq!(
+        body.matches("Share sign-ins from this machine").count(),
+        1,
+        "{body}"
+    );
+    assert!(!body.contains("Open synced browser</a>"), "{body}");
 
-    // Desktop UA for agent (Sink): neither laptop (remote) nor agent (sink, no local consent) gets it.
+    // Matching desktop UA for agent (Sink): renders "Open synced browser" button once on agent's row,
+    // and never renders "Share sign-ins from this machine" on remote laptop.
     let agent_ua = format!("Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/{}", hub.agent.0);
     let (status, _, body) = get_with_ua(&agent_ua).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains("Enable on this machine"), "{body}");
-    assert!(body.contains("Open Mixtape on laptop or run"), "{body}");
+    assert!(!body.contains("Share sign-ins from this machine"), "{body}");
+    assert_eq!(body.matches("Open synced browser</a>").count(), 1, "{body}");
+    assert!(
+        body.contains("Open Mixtape Desktop on laptop → This machine → Share this browser"),
+        "{body}"
+    );
 
-    // Desktop UA without MixtapeClient/<id>: never shows "Enable on this machine".
+    // Desktop UA without MixtapeClient/<id>: never shows local desktop action buttons.
     let (status, _, body) = get_with_ua("Mozilla/5.0 MixtapeDesktop/2").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains("Enable on this machine"), "{body}");
+    assert!(!body.contains("Share sign-ins from this machine"), "{body}");
+    assert!(!body.contains("Open synced browser</a>"), "{body}");
 }
 
 #[tokio::test]

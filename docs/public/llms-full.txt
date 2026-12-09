@@ -452,19 +452,28 @@ Every machine and user account whose agents Mixtape should manage runs `mxtp` �
 - **`git`** installed. Machines fetch pinned file trees directly from the hub, so they do not need git credentials for your knowledge repo unless you share memory via git directly.
 - **Matching build on the hub:** `<state_dir>/dist/mxtp-<os>-<cpu>` present on the hub (done automatically by `deploy/get.sh`).
 
-## Three ways to pair a machine
+## Ways to pair a machine
 
-### 1. Directly on the machine (hub UI)
+### 1. Mixtape Desktop or iPhone (recommended)
 
-Sign in to the hub, open **Machines**, press **Add a machine**, and run the command it prints on the target machine:
+Sign in to the hub, open **Machines**, and press **Add a machine**:
+
+1. **Mac or Linux desktop:** install **Mixtape Desktop** from [mxtp.dev/download](https://mxtp.dev/download/), then paste the **Hub address** and **Pairing code** shown on the page (or click **Open in Mixtape Desktop** to launch the `mixtape://pair?...` deep link directly).
+2. **iPhone or iPad:** scan the **Pair an iPhone** QR code shown alongside the desktop steps with your iPhone's Camera or the Mixtape iOS app.
+
+Codes work once and expire after 15 minutes (letter case and dashes do not matter).
+
+### 2. Terminal or headless server
+
+Open **Terminal or headless server** inside the **Add a machine** card and run the command on the target machine:
 
 ```sh
 curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 ```
 
-Codes work once and expire after 15 minutes (letter case and dashes do not matter).
+### 3. Over SSH from another computer
 
-### 2. Over SSH from another computer
+Open **Other ways** beneath the **Add a machine** card to copy the SSH command:
 
 ```sh
 ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D'
@@ -472,7 +481,7 @@ ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7
 
 Keep the single quotes so the pipeline executes on the remote machine.
 
-### 3. One-command remote install with `mxtp machines add`
+### 4. One-command remote install with `mxtp machines add`
 
 On a workstation where you have saved a CLI token (`mxtp login <hub-url>`), run:
 
@@ -1146,11 +1155,15 @@ Cookie values never go in git, a signed update, a hub page, the CLI's output or 
 
 1. On the hub, open **Settings → Cookies** and turn it on. This needs a fresh passkey tap.
 2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Shares sign-ins**, **Receives sign-ins** or **Both**. For a sharing machine, pick which browser to read.
-3. On each **sharing** machine, give that machine's own local consent (below).
+3. On each **sharing** machine, approve sharing in **Mixtape Desktop → This machine → Share this browser's sign-ins** (or via the terminal command below).
 
-Reading a sharing browser needs **both keys**: the role you gave it on the hub, and its own local consent in `client.toml`. Receiving sign-ins is controlled directly from the hub — once a machine's role is **Receives sign-ins** or **Both**, open a synced Chromium browser there with `mxtp cookies launch` (no local `--sink` consent step is required). The **Machines** list on `/cookies` shows local sharing consent, receiving status, and an inline next-step hint whenever a machine still needs sharing consent, keyring access, or an open synced Chromium browser.
+Reading a sharing browser needs **both keys**: the role you gave it on the hub, and its own local consent in `client.toml`. Receiving sign-ins is controlled directly from the hub — once a machine's role is **Receives sign-ins** or **Both**, open a synced browser from **Mixtape Desktop → This machine → Open synced browser** (or `mxtp cookies launch` in a terminal; no local `--sink` consent step is required). When viewing `/cookies` inside Mixtape Desktop, the matching machine's row offers a direct **Share sign-ins from this machine** or **Open synced browser** button, with a collapsed **CLI** fallback alongside it.
 
 ### On a source machine
+
+In **Mixtape Desktop**, click **Share sign-ins from this machine** on `/cookies` (or open **This machine** from the tray/menu bar and turn on **Share this browser's sign-ins**).
+
+From a terminal on a headless machine:
 
 ```sh
 mxtp cookies enable --source
@@ -1165,7 +1178,7 @@ mxtp cookies enable --source --browser chrome:Default
 
 ### On a sink machine
 
-Once the machine's role on the hub is **Receives sign-ins** or **Both**, open a dedicated Chromium browser with its local DevTools port on:
+Once the machine's role on the hub is **Receives sign-ins** or **Both**, click **Open synced browser** in **Mixtape Desktop** (from `/cookies` or **This machine**), or start a dedicated Chromium browser with its local DevTools port on from a terminal:
 
 ```sh
 mxtp cookies launch                         # opens Chrome/Chromium/Brave/Edge on port 9223 with its own profile
@@ -1338,7 +1351,7 @@ The **Artifacts** page (`/artifacts`) then lists your artifacts. Turning it off 
 
 There are three ways to publish. Each one makes a new version.
 
-- **In the browser.** On the Artifacts page, drop a folder, an `.html` or `.md` file, or a `.zip`, or choose files or a folder. Give it a title, a name for its address (the slug) and a note on what changed.
+- **In the browser.** On the Artifacts page, click **Upload HTML / files** or **Upload folder** (or drop a folder, an `.html` or `.md` file, or a `.zip`). Give it a title, a name for its address (the slug), an optional note on what changed, and choose **Live** or **Preview**. To publish an update to an existing artifact, open its page and click **Upload new version**.
 - **From a terminal.**
 
   ```sh
@@ -1361,7 +1374,7 @@ Limits: 25 MiB per file, 100 MiB and 5,000 files per version, 8 MiB per publish 
 Versions are numbered `v1`, `v2` and so on. One version can be **live** (what the artifact's links show) and one can be **preview** (waiting for you).
 
 - **Promote** makes a version live. **Roll back** makes an older version live again. Both are instant: nothing is rebuilt.
-- `--preview` on publish (or `target: "preview"` over MCP) publishes without changing what is live.
+- Choose **Preview** in the browser upload sheet, pass `--preview` on publish, or send `target: "preview"` over MCP to publish without changing what is live. On an artifact's page, **Upload new version** defaults to **Preview** when the artifact is public or has active share links.
 - On an artifact's page you can open any version, view it at phone, tablet or desktop width, and see its files.
 
 ```sh
@@ -1417,7 +1430,7 @@ You can turn it on live in the web UI — no hub restart needed:
 - Open **Settings → Artifacts** (or **Artifacts → Domains**), keep the default `127.0.0.1:8787` (or pick another loopback port `1024` or higher), optionally enter a **Share-link address** such as `https://share.example.org` (custom domains work even without one), and click **Turn on public listener**.
 - UI changes take effect immediately and are saved in `<state_dir>/artifacts/public.json` (`0600`) so they survive hub restarts. From the web UI, the listener only accepts loopback addresses (`127.0.0.1` or `[::1]`) on unprivileged ports (`>= 1024`) and requires an interactive owner passkey session (never callable by agents or CLI tokens).
 
-Or set it in `~/.config/mixtape/hub.toml` and restart the hub (values set in `hub.toml` take precedence and appear as config-file-managed in the UI):
+Or set it in `~/.config/mixtape/hub.toml` and restart the hub (values set in `hub.toml` take precedence and appear as managed by server config in the UI):
 
 ```toml
 artifact_bind = "127.0.0.1:8787"                    # where the public listener listens

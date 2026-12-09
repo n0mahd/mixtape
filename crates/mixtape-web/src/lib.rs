@@ -1419,7 +1419,12 @@ struct MachinesPage {
     page: Page,
     machines: Vec<views::Machine>,
     pair_command: Option<String>,
+    pair_code: Option<String>,
+    pair_hub_url: Option<String>,
+    pair_deep_link: Option<String>,
     pair_qr_svg: Option<String>,
+    /// Gentle one-time tip when any paired machine detects T3 Code without the overlay enabled.
+    t3_tip: Option<views::T3OverlayTip>,
     /// The machine whose inline forget confirmation is open (empty when none).
     confirm_forget: String,
     /// The hub has mxtp builds to hand out; without them there is no install command.
@@ -1440,6 +1445,9 @@ struct MachinesList {
 #[derive(Default)]
 pub(crate) struct MachinesView {
     pub pair_command: Option<String>,
+    pub pair_code: Option<String>,
+    pub pair_hub_url: Option<String>,
+    pub pair_deep_link: Option<String>,
     pub pair_qr_svg: Option<String>,
     pub confirm_forget: Option<String>,
     /// A line for the top of the page, such as "Gateway token revoked."
@@ -1949,7 +1957,7 @@ async fn machines_list(
     State(s): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let (page, machines) = machines_data(&s, &headers).await?;
+    let (page, machines, _) = machines_data(&s, &headers).await?;
     Ok(Html(
         MachinesList {
             page,
@@ -1966,13 +1974,14 @@ async fn machines_list(
 async fn machines_data(
     s: &AppState,
     headers: &HeaderMap,
-) -> Result<(Page, Vec<views::Machine>), AppError> {
+) -> Result<(Page, Vec<views::Machine>, Option<views::T3OverlayTip>), AppError> {
     let (frame, facts) = tokio::try_join!(s.frame(), s.machine_facts())?;
     let mut page = s.page_frame(headers, "/machines", "Machines", &frame);
     let (clients, latest) = s.writer.as_ref().map_or_else(
         || (Vec::new(), None),
         |w| (w.clients.list(), w.releases.numbers().last().copied()),
     );
+    let t3_tip = views::t3_overlay_tip(&clients);
     let others = s.known_machines();
     let unsigned_builds = distribute::builds_waiting(s).await.is_some();
     let mut machines = views::machines(
@@ -1995,7 +2004,7 @@ async fn machines_data(
         n => format!("{n} machines"),
     };
     page.totals = format!("{count} · {reporting} reporting");
-    Ok((page, machines))
+    Ok((page, machines, t3_tip))
 }
 
 #[derive(Template)]
@@ -2021,7 +2030,7 @@ pub(crate) async fn machines_page(
     headers: &HeaderMap,
     view: MachinesView,
 ) -> Result<Response, AppError> {
-    let (mut page, machines) = machines_data(s, headers).await?;
+    let (mut page, machines, t3_tip) = machines_data(s, headers).await?;
     view.flash.clone_into(&mut page.flash);
     let confirm_forget = view.confirm_forget.unwrap_or_default();
     Ok(Html(
@@ -2029,7 +2038,11 @@ pub(crate) async fn machines_page(
             page,
             machines,
             pair_command: view.pair_command,
+            pair_code: view.pair_code,
+            pair_hub_url: view.pair_hub_url,
+            pair_deep_link: view.pair_deep_link,
             pair_qr_svg: view.pair_qr_svg,
+            t3_tip,
             confirm_forget,
             builds: has_builds(s),
         }

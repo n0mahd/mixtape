@@ -12,21 +12,20 @@
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="next" value="{{ listener_next }}">
       <input type="hidden" name="action" value="enable">
-      <p class="row-desc wrap">Custom domains and share links are served by a separate local listener on loopback (127.0.0.1) behind your reverse proxy or tunnel — it never serves the hub or cookies.</p>
+      <p class="row-desc wrap">Custom domains and share links are served by a separate local listener (127.0.0.1) behind your reverse proxy or tunnel — it never serves your hub pages or login cookies.</p>
       <div class="art-row">
         <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{ bind_input }}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         {% if public_url_from_file %}
-        <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc mono">{{ share_url }} · Set in hub.toml</span></span>
+        <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc"><span class="mono">{{ share_url }}</span> · Managed by server config</span></span>
         {% else %}
         <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{ share_url }}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         {% endif %}
       </div>
       <div class="art-actions"><button class="button-ink" type="submit">Enable public listener</button></div>
-      <p class="row-desc wrap">You can also configure <code class="mono">artifact_bind</code> in <code class="mono">hub.toml</code> or manage domains with <code class="mono">mxtp artifacts domains</code>.</p>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
     {% else %}
-    <p class="row-desc wrap art-pad">Sign in to turn on the public listener, or set <code class="mono">artifact_bind</code> in <code class="mono">hub.toml</code>.</p>
+    <p class="row-desc wrap art-pad"><a href="/signin?next=/artifacts/domains">Sign in</a> to turn on the public listener.</p>
     {% endif %}
   </section>
   {% else %}
@@ -40,7 +39,7 @@
         <label class="field"><span class="row-name">Serves</span><select class="select" name="target">{% for t in targets %}<option value="{{ t.value }}"{% if t.value == selected_target %} selected{% endif %}>{{ t.label }}</option>{% endfor %}</select></label>
       </div>
       <p class="row-desc wrap">A wildcard (*.base) serves every public artifact at its own name, such as notes.sites.example.org.</p>
-      <div class="art-actions"><button class="button-plain" type="submit">Add</button></div>
+      <div class="art-actions"><button class="button-ink" type="submit">Add</button></div>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
     {% else %}<p class="row-desc art-pad">Sign in to add a domain.</p>{% endif %}
@@ -88,19 +87,19 @@
     <details class="art-steps">
       <summary>Public listener settings · <span class="mono">{{ bind }}</span>{% if !share_url.is_empty() %} · <span class="mono">{{ share_url }}</span>{% endif %}</summary>
       {% if bind_from_file && public_url_from_file %}
-      <p class="row-desc wrap">Listener (<span class="mono">{{ bind }}</span>) and share-link address (<span class="mono">{{ share_url }}</span>) are set in <code class="mono">hub.toml</code>.</p>
+      <p class="row-desc wrap">Listener (<span class="mono">{{ bind }}</span>) and share-link address (<span class="mono">{{ share_url }}</span>) are managed by server config.</p>
       {% else if page.signed_in %}
       <form method="post" action="/settings/artifacts/public" class="art-sheet art-sheet-flush" data-art-ajax>
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
         <input type="hidden" name="next" value="{{ listener_next }}">
         <div class="art-row">
           {% if bind_from_file %}
-          <span class="field"><span class="row-name">Listener address</span><span class="row-desc mono">{{ bind }} · Set in hub.toml</span></span>
+          <span class="field"><span class="row-name">Listener address</span><span class="row-desc"><span class="mono">{{ bind }}</span> · Managed by server config</span></span>
           {% else %}
           <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{ bind_input }}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
           {% endif %}
           {% if public_url_from_file %}
-          <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc mono">{{ share_url }} · Set in hub.toml</span></span>
+          <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc"><span class="mono">{{ share_url }}</span> · Managed by server config</span></span>
           {% else %}
           <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{ share_url }}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
           {% endif %}
@@ -119,5 +118,19 @@
     </details>
   </section>
   {% endif %}
+  <details class="row other-ways">
+    <summary>
+      <span class="row-main"><span class="row-name">Advanced / CLI</span><span class="row-desc">Configure via server config or manage domains from a terminal.</span></span>
+      <span class="chev" aria-hidden="true"></span>
+    </summary>
+    <div class="drawer">
+      <p class="drawer-desc">You can pin the public listener and share-link address in <code class="mono">hub.toml</code> (<code class="mono">artifact_bind</code> and <code class="mono">artifact_public_url</code>) so they are managed by server config.</p>
+      <p class="drawer-desc">Manage custom domains from a terminal:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp artifacts domains</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp artifacts domains">Copy</button>
+      </div>
+    </div>
+  </details>
 </div>
 {% endblock %}

@@ -6,6 +6,7 @@
 {% if !description.is_empty() %}<p class="row-desc">{{ description }}</p>{% endif %}
 <div class="art-bar">
   <span class="row-flag">{{ vis }}</span>
+  {% if page.signed_in %}<button class="button-ink button-sm" type="button" data-art-upload-toggle aria-expanded="false" aria-controls="art-upload-panel">Upload new version</button>{% endif %}
   <a class="button-plain button-sm" href="{{ open_href }}" target="_blank" rel="noopener noreferrer">Open</a>
   <button class="button-plain button-sm" type="button" data-copy-href="{{ open_href }}" hidden>Copy link</button>
   <a class="button-plain button-sm" href="{{ export_href }}" download>Export .zip</a>
@@ -13,6 +14,41 @@
 </div>
 <nav class="art-tabs" aria-label="Artifact">{% for t in tabs %}<a href="{{ t.href }}"{% if t.active %} class="active" aria-current="page"{% endif %}>{{ t.label }}</a>{% endfor %}</nav>
 <div class="sections">
+{% if page.signed_in %}
+  <section class="section" id="art-upload-panel" data-art-upload-panel hidden>
+    <div class="section-head"><h2>Upload new version</h2><span class="count mono">{{ slug }}</span><button class="button-plain button-sm art-head-link" type="button" data-art-upload-close>Close</button></div>
+    <div class="art-drop" data-art-drop tabindex="0" role="region" aria-label="Upload a new version for {{ title }}. Press Enter or Space to choose files." aria-describedby="art-drop-help">
+      <p class="art-drop-title">Drop updated HTML, files, a folder, or a .zip</p>
+      <p>
+        <button class="button-ink art-pick" type="button" data-art-pick="files">Upload HTML / files</button>
+        <button class="button-plain art-pick" type="button" data-art-pick="folder">Upload folder</button>
+        <input type="file" data-art-files aria-label="Upload HTML or files" multiple hidden>
+        <input type="file" data-art-folder aria-label="Upload folder" webkitdirectory hidden>
+      </p>
+      <p class="row-desc wrap" id="art-drop-help">{% if seen_by_others %}Public and shared artifacts default to Preview so you can review changes before promoting them.{% else %}Publishes a new version to <span class="mono">{{ slug }}</span> while keeping every older version.{% endif %}</p>
+    </div>
+    <form class="art-sheet" data-art-sheet data-art-bound-slug="{{ slug }}" data-art-bound-title="{{ title }}" data-art-default-target="{% if seen_by_others %}preview{% else %}live{% endif %}" hidden>
+      <input type="hidden" name="slug" value="{{ slug }}">
+      <input type="hidden" name="title" value="{{ title }}">
+      <label class="field"><span class="row-name">What changed (optional)</span><input class="search" name="message" maxlength="500" autocomplete="off" placeholder="Short note about this update"></label>
+      <div class="art-row">
+        <span class="row-main">
+          <span class="row-name" id="art-target-label">Publish as</span>
+          <span class="row-desc wrap">{% if seen_by_others %}Public and shared artifacts default to Preview so visitors keep seeing the current live version until you promote this one.{% else %}Live replaces what opens by default. Preview lets you inspect the new version before promoting it.{% endif %}</span>
+        </span>
+        <div class="segmented two" role="group" aria-labelledby="art-target-label" data-art-target>
+          <button type="button" data-art-target-opt="live" aria-pressed="{% if !seen_by_others %}true{% else %}false{% endif %}">Live</button>
+          <button type="button" data-art-target-opt="preview" aria-pressed="{% if seen_by_others %}true{% else %}false{% endif %}">Preview</button>
+        </div>
+        <input type="hidden" name="target" value="{% if seen_by_others %}preview{% else %}live{% endif %}">
+      </div>
+      <p class="row-desc" data-art-summary></p>
+      <div class="art-actions"><button class="button-ink" type="submit">Publish new version</button> <button class="button-plain" type="button" data-art-cancel>Cancel</button></div>
+      <p class="marginalia" data-art-progress hidden role="status"></p>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
+{% endif %}
 {% if tab == "preview" %}
   <section class="section" id="preview">
     <div class="art-frame-tools">
@@ -89,7 +125,7 @@
     {% if page.signed_in %}
     <form method="post" action="/artifacts/{{ slug }}/visibility" class="setting-row">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <span class="row-main"><span class="row-name">Visibility<span class="info-wrap"><button type="button" class="info-btn" aria-label="About visibility" aria-expanded="false" aria-controls="info-vis">i</button><span class="info-pop" role="tooltip" id="info-vis">{% if listener %}Private: only you, here in the hub. Public: anyone, at the domains attached below. Share links work either way.{% else %}Public artifacts and share links need the public listener. Turn it on in Settings → Artifacts or Custom domains (or set artifact_bind in hub.toml).{% endif %}</span></span></span></span>
+      <span class="row-main"><span class="row-name">Visibility<span class="info-wrap"><button type="button" class="info-btn" aria-label="About visibility" aria-expanded="false" aria-controls="info-vis">i</button><span class="info-pop" role="tooltip" id="info-vis">{% if listener %}Private: only you, here in the hub. Public: anyone, at the domains attached below. Share links work either way.{% else %}Public artifacts and share links need the public listener. Turn it on in Settings → Artifacts or on the Custom domains page.{% endif %}</span></span></span></span>
       <div class="segmented" role="group" aria-label="Visibility">
         <button type="submit" name="visibility" value="private" aria-pressed="{{ !public }}">Private</button>
         <button type="submit" name="visibility" value="public" aria-pressed="{{ public }}"{% if !listener %} disabled{% endif %}>Public</button>
@@ -139,7 +175,7 @@
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
     {% else %}
-    <p class="row-desc wrap art-pad">Share links need the public listener and a share-link address. <a class="link-cap" href="/settings#artifacts">Configure in Settings →</a> <span class="info-wrap"><button type="button" class="info-btn" aria-label="About share links" aria-expanded="false" aria-controls="info-share">i</button><span class="info-pop" role="tooltip" id="info-share">Turn on the public listener and set a share-link address in Settings → Artifacts (or set artifact_bind and artifact_public_url in hub.toml), then point a reverse proxy or tunnel at it.</span></span></p>
+    <p class="row-desc wrap art-pad">Share links need the public listener and a share-link address. <a class="link-cap" href="/settings#artifacts">Configure in Settings →</a> <span class="info-wrap"><button type="button" class="info-btn" aria-label="About share links" aria-expanded="false" aria-controls="info-share">i</button><span class="info-pop" role="tooltip" id="info-share">Turn on the public listener and set a share-link address in Settings → Artifacts, then point a reverse proxy or tunnel at it.</span></span></p>
     {% endif %}
     {% endif %}
   </section>
