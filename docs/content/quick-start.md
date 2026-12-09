@@ -58,17 +58,17 @@ curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 
 3. Run it as your regular user account (never root) on the target machine.
 
-The installer downloads the matching `mixtaped` binary from your hub, verifies its SHA-256 digest, pairs the machine, prints a dry-run plan of what it will link, runs the first pass, and starts both the background timer and `mixtaped wake` for instant updates.
+The installer downloads the matching `mxtp` binary from your hub, verifies its SHA-256 digest, pairs the machine, prints a dry-run plan of what it will link, runs the first pass, and starts both the background timer and `mxtp wake` for instant updates.
 
 ## 4. Test an edit
 
 1. In the hub, open **Skills** (or **Instructions**) and edit an item, then press **Save**.
 2. Background sync commits the change and publishes a new update.
-3. On your paired machine, `mixtaped wake` receives the update number within a second or two and applies it (falling back to the one-minute timer if needed).
+3. On your paired machine, `mxtp wake` receives the update number within a second or two and applies it (falling back to the one-minute timer if needed).
 4. Verify locally with:
 
 ```sh
-mixtaped status
+mxtp status
 ```
 
 ## Optional: add a git remote backup

@@ -4,7 +4,7 @@
 
 [graph]
 all-features = true
-# The hub and mixtaped run on Linux and macOS only (deploy/install.sh, decision 0033).
+# The hub and mxtp run on Linux and macOS only (deploy/install.sh, decision 0033).
 targets = [
   "x86_64-unknown-linux-gnu",
   "x86_64-unknown-linux-musl",

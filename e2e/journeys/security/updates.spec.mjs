@@ -1,7 +1,7 @@
-// Updates: mixtaped applies only what the owner's passkey signed. The owner sends through
+// Updates: mxtp applies only what the owner's passkey signed. The owner sends through
 // the UI. A compromised hub is played at the public interface: it answers a machine's
 // GET /api/release with whatever it likes (interceptRelease). A compromised git host
-// rewrites the bare remote. mixtaped must exit non-zero, say why, and write nothing.
+// rewrites the bare remote. mxtp must exit non-zero, say why, and write nothing.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -10,7 +10,7 @@ import zlib from "node:zlib";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import {
-  mixtaped,
+  mxtp,
   decodeRelease,
   forgeSignature,
   gitInternals,
@@ -42,23 +42,23 @@ const mixtapeOwn = (rel) =>
   rel === ".local/share/mixtape/sources/.lock" ||
   rel === ".local/state/mixtape-client/problems-said.json";
 
-/** Runs mixtaped while the hub serves `forge(real)`; checks it refused and wrote nothing. */
+/** Runs mxtp while the hub serves `forge(real)`; checks it refused and wrote nothing. */
 async function expectRefused(world, m, forge, reason) {
   const before = tree(m.home, mixtapeOwn);
   const restore = forge ? interceptRelease(world, forge) : () => {};
   let r;
   try {
-    r = await mixtaped(m, "run");
+    r = await mxtp(m, "run");
   } finally {
     restore();
   }
   expect(r.code, r.out).not.toBe(0);
   expect(r.out).toMatch(reason);
-  expect(tree(m.home, mixtapeOwn), "mixtaped wrote nothing").toEqual(before);
+  expect(tree(m.home, mixtapeOwn), "mxtp wrote nothing").toEqual(before);
   return r.out;
 }
 
-/** The harness files a run wrote: everything but mixtaped's own config, state and copies. */
+/** The harness files a run wrote: everything but mxtp's own config, state and copies. */
 const harnessFiles = (m) =>
   Object.keys(tree(m.home, (rel) => /^\.(config\/mixtape|local\/state\/mixtape-client|local\/share\/mixtape)(\/|$)/.test(rel) || rel === ".gitconfig"));
 
@@ -80,7 +80,7 @@ test("the owner sends an update and a paired machine applies it", async ({ owner
   await shot(owner, "pairing command shown once");
   sent[1] = await servedRelease(world, good);
   expect(sent[1].number).toBe(u(1));
-  const r = await mixtaped(good, "run");
+  const r = await mxtp(good, "run");
   expect(r.code, r.out).toBe(0);
   expect(r.out).toContain(`Update ${u(1)} is applied.`);
   expect(harnessFiles(good).length, "a real run writes harness files").toBeGreaterThan(0);
@@ -119,7 +119,7 @@ test("compromised hub: an update signed by a key the machine never enrolled is r
   const ownerKey = crypto.createPrivateKey({ key: Buffer.from(cred.privateKey, "base64"), format: "der", type: "pkcs8" });
   const control = await pairedMachine(world, "control", await pairCodeFromUi(owner));
   const restore = interceptRelease(world, () => forged(world, next, ownerKey, ownerId));
-  const r = await mixtaped(control, "run").finally(restore);
+  const r = await mxtp(control, "run").finally(restore);
   expect(r.code, r.out).toBe(0);
   expect(r.out).toContain(`Update ${u(2)} is applied.`);
 });
@@ -138,7 +138,7 @@ test("the owner sends the next update from an edit; the machine applies it", asy
   await shot(owner, "saved, then sent with Send update");
   sent[2] = await servedRelease(world, good);
   expect(sent[2].number).toBe(u(2));
-  const r = await mixtaped(good, "run");
+  const r = await mxtp(good, "run");
   expect(r.code, r.out).toBe(0);
   expect(r.out).toContain(`Update ${u(2)} is applied.`);
   expect(git(world, world.knowledge, "log", "-1", "--format=%s")).not.toBe("Seed");
@@ -147,7 +147,7 @@ test("the owner sends the next update from an edit; the machine applies it", asy
 test("compromised hub: replaying an older update after a newer one is refused", async ({ world }) => {
   await expectRefused(world, good, () => sent[1], new RegExp(`refused update ${u(1)}: it is older than update ${u(2)}, which is already applied \\(no rollbacks\\)`));
   await expectRefused(world, good, () => ({ ...sent[1], number: u(3) }), new RegExp(`refused update ${u(3)}: it is labelled ${u(3)} but its manifest says ${u(1)}`));
-  const status = await mixtaped(good, "status");
+  const status = await mxtp(good, "status");
   expect(status.out).toContain(`Last applied update: ${u(2)}`);
 });
 
@@ -170,16 +170,16 @@ test("compromised git host: a force-pushed main changes nothing a machine gets",
   const copy = (m) => path.join(m.home, ".local/share/mixtape/sources/knowledge");
   // The hub serves the pinned tree itself, so the remote isn't even asked.
   const m = await pairedMachine(world, "from-hub", await pairCodeFromUi(owner));
-  let r = await mixtaped(m, "run");
+  let r = await mxtp(m, "run");
   expect(r.code, r.out).toBe(0);
   expect(m.read(".local/share/mixtape/sources/knowledge/AGENTS.md")).not.toContain("EVIL");
   expect(git(world, copy(m), "rev-parse", "HEAD^{tree}")).toBe(pinned.tree);
-  // With the hub's tree endpoint down, mixtaped falls back to the remote and still uses
+  // With the hub's tree endpoint down, mxtp falls back to the remote and still uses
   // the pinned commit there, not main.
   const mirror = await pairedMachine(world, "mirror", await pairCodeFromUi(owner));
   const up = hubTreesDown(world);
   try {
-    r = await mixtaped(mirror, "run");
+    r = await mxtp(mirror, "run");
   } finally {
     up();
   }
@@ -221,8 +221,8 @@ test("compromised git host: a different commit stored under the pinned id is ref
   } finally {
     up();
   }
-  // git's own object check fails before mixtaped compares trees; either way it's refused.
-  test.info().annotations.push({ type: "mixtaped said", description: out.split("\n").find((l) => l.includes("refused update")) });
+  // git's own object check fails before mxtp compares trees; either way it's refused.
+  test.info().annotations.push({ type: "mxtp said", description: out.split("\n").find((l) => l.includes("refused update")) });
   expect(harnessFiles(fresh)).toEqual([]);
 });
 

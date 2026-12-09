@@ -43,7 +43,7 @@ fn rev(repo: &Path, what: &str) -> String {
 
 /// Makes `state` (a hub's state folder, before its `Writer` opens) hold update 1, pinning
 /// Knowledge's current commit, and a client on `machine` that reports applying it: what
-/// the hub sees once mixtaped on its own machine has applied everything.
+/// the hub sees once mxtp on its own machine has applied everything.
 pub fn applied_update(state: &Path, knowledge: &Path, origin: &str, machine: &str) {
     let manifest = serde_json::json!({
         "format": 1,

@@ -159,7 +159,7 @@ tools = ["search"]</pre>
                 <summary class="button-plain button-small warn-btn">Remove</summary>
                 <form method="post" action="/mcp/{{ r.name }}/remove" class="confirm-box" data-send-on-save>
                   <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="base" value="{{ v.base }}">
-                  <span class="confirm-text">Remove <strong>{{ r.name }}</strong> from mcp.toml? Git keeps the history, and mixtaped removes it from your machines.</span>
+                  <span class="confirm-text">Remove <strong>{{ r.name }}</strong> from mcp.toml? Git keeps the history, and mxtp removes it from your machines.</span>
                   <button class="button-ink button-small danger" type="submit">Remove</button>
                   <p class="marginalia warn-note" data-error hidden role="alert"></p>
                 </form>

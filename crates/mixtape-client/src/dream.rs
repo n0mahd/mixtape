@@ -1232,7 +1232,7 @@ fn cli_maybe(paths: &Paths) -> Result<ExitCode, String> {
 
 /// Builds the `systemd-run` argument list for launching `mxtp dream maybe` as an
 /// independent transient user service unit (`--no-block --collect --quiet`) outside
-/// `mixtaped.service`'s cgroup and `ProtectSystem=strict` mount namespace.
+/// `mxtp.service`'s cgroup and `ProtectSystem=strict` mount namespace.
 #[must_use]
 pub fn systemd_run_maybe_args(exe: &Path, path_env: Option<&str>) -> Vec<String> {
     let mut args = vec![

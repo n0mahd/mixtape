@@ -1,6 +1,6 @@
 // The seed store every world starts from: enough of each kind of item that every screen
 // has something real to show. Each repo is pushed to a local bare remote, so Send can push
-// and mixtaped can fetch exactly as with GitHub.
+// and mxtp can fetch exactly as with GitHub.
 //
 // Built once per run into `<RUN_DIR>/_seed` (globalSetup) and copied into each world, so
 // creating a world doesn't fork 18 git processes every time.

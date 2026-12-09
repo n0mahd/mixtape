@@ -2,7 +2,7 @@
 //! `127.0.0.1:<port>`.
 //!
 //! Chrome/Chromium 136+ ignores `--remote-debugging-port` on the default profile folder,
-//! so `mixtaped cookies launch` starts an installed Chromium browser with its own
+//! so `mxtp cookies launch` starts an installed Chromium browser with its own
 //! `0700` `--user-data-dir` under Mixtape's state folder and `--remote-debugging-address=127.0.0.1`.
 
 use std::path::{Path, PathBuf};

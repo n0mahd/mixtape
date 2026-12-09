@@ -1,6 +1,6 @@
-# Harnesses see what mixtaped wrote
+# Harnesses see what mxtp wrote
 
-The outcome check behind distribution: after a real Send and a real `mixtaped run`, each
+The outcome check behind distribution: after a real Send and a real `mxtp run`, each
 installed harness binary is asked, offline, what it actually loaded from the machine's
 HOME: skills (and whether each is switched off), instruction files, hooks and subagents.
 Not "the links look right" but "Claude Code lists the skill".
@@ -20,7 +20,7 @@ This feature has no hub routes of its own; it drives Send and the client API.
 ## Sub-features
 
 - Global skills from Knowledge and public skills (deploy, pdf-tools, review) are listed by
-  every harness mixtaped treats as present.
+  every harness mxtp treats as present.
 - The global `AGENTS.md` is loaded, where the harness can say which instruction files it
   read.
 - The `no-rm` hook (pre-tool-use, Bash) is seen where Mixtape writes hooks and the harness can
@@ -28,14 +28,14 @@ This feature has no hub routes of its own; it drives Send and the client API.
 - The `reviewer` subagent is listed by Claude Code, and by Grok Build, which reads
   `~/.claude/agents`.
 - A skill switched off for some agents in `mixtape/placements.toml` is gone (or reported off)
-  for those agents only, after the next Send and `mixtaped run`.
+  for those agents only, after the next Send and `mxtp run`.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
   in every harness run inside it.
 
 ## How to get to it (owner's view)
 
-Front page → **To Review** → **Send** (passkey tap). On the machine: `mixtaped pair <hub>
-<code> --machine laptop`, then `mixtaped run`. Machines shows the laptop "Update 1, up to
+Front page → **To Review** → **Send** (passkey tap). On the machine: `mxtp pair <hub>
+<code> --machine laptop`, then `mxtp run`. Machines shows the laptop "Update 1, up to
 date" with a row per harness. Per-agent switches have no control in the hub yet
 (`skills_place::set_agents` refuses), so the owner edits `mixtape/placements.toml` in
 Knowledge, commits, and the front page offers Send again.
@@ -52,12 +52,12 @@ viewport; phone skips with that reason). Probes are in `e2e/lib/harnesses.mjs`
 - Claude Code runs the no-rm hook cleanly (`test.fail`: bug, below)
 - a skill switched off for some agents is gone for them only (`test.fail`: bug, below)
 - a project checkout's own skill shows inside it (`test.fail`: bug, below)
-- every harness mixtaped knows is probed (keeps the probes in step with `mixtape-harness` layouts)
+- every harness mxtp knows is probed (keeps the probes in step with `mixtape-harness` layouts)
 
 `e2e/journeys/harnesses/skill-plugin.spec.mjs`: a server written as
-`${HOME}/Knowledge/bin/server.js` is skipped by mixtaped, and Claude Code (offline, throwaway
+`${HOME}/Knowledge/bin/server.js` is skipped by mxtp, and Claude Code (offline, throwaway
 HOME) lists only Mixtape's other server, with nothing run from Knowledge. Also there: a skill carrying its own servers is shown
-before sending and not installed (the check page says why, mixtaped skips it, and Claude Code's
+before sending and not installed (the check page says why, mxtp skips it, and Claude Code's
 `/context` on the machine lists no server or plugin from it).
 
 ## Per harness
@@ -86,20 +86,20 @@ fresh git folder outside the repo and the real HOME.
 - Screenshots: front page before Send, after Send, Machines with the laptop up to date, the
   placements change waiting, and sent.
 - Per probe a text attachment `<harness> · <step>.txt`: the parsed summary and what the
-  harness itself printed. Each `mixtaped run` output is attached too.
-- Side effects: `mixtaped run` says `Release 1 is applied` / `Release 2 is applied`; Knowledge
+  harness itself printed. Each `mxtp run` output is attached too.
+- Side effects: `mxtp run` says `Release 1 is applied` / `Release 2 is applied`; Knowledge
   isn't ahead of its remote after Send.
 
 ## Bugs found (kept as `test.fail` with a `bug` annotation)
 
-- mixtaped ignores `mixtape/placements.toml`: nothing in `crates/mixtape-client` reads it or writes
+- mxtp ignores `mixtape/placements.toml`: nothing in `crates/mixtape-client` reads it or writes
   a switch, so `pdf-tools` switched off for claude-code, codex and pi is still listed and on
   in all three (decision 0027, `documents/skills.md`).
-- Projects never reach machines: `release::build` leaves projects out of updates and mixtaped
+- Projects never reach machines: `release::build` leaves projects out of updates and mxtp
   looks for no checkouts, so Claude Code (which reads only `.claude/skills` in a repo) doesn't
   list shop's `stock`. Codex, OpenCode, Pi, Amp, Muse, Grok Build and Antigravity read
   `.agents/skills` themselves and do.
-- A hook script without the execute bit is installed silently: mixtaped checks only that the
+- A hook script without the execute bit is installed silently: mxtp checks only that the
   script exists and writes its bare path as the command, so Claude Code's run fails with
   "Permission denied" (exit 126). The seed's `check.sh` is committed 100644.
 
@@ -107,7 +107,7 @@ fresh git folder outside the repo and the real HOME.
 
 - Instruction files: OpenCode, Amp, Antigravity and Gemini CLI have no offline way to say
   which they loaded. Codex shows the text, not the path.
-- Cursor and Kiro can't be asked offline at all, so what mixtaped writes for them is checked
+- Cursor and Kiro can't be asked offline at all, so what mxtp writes for them is checked
   only by `crates/mixtape-client/tests/run.rs` and the facts in `HARNESSES.md`.
 - Gemini CLI's and Copilot CLI's hooks show only in a signed-in session, so the hooks Mixtape
   writes there are checked against the formats, not seen by the agents. Gemini CLI and
@@ -130,8 +130,8 @@ fresh git folder outside the repo and the real HOME.
 
 ## Gotchas
 
-- `machine().mixtaped` is synchronous and blocks the in-process proxy, so `mixtaped pair` fails
-  with "error sending request"; use `mixtaped(m, …)` from `e2e/lib/harnesses.mjs`.
+- `machine().mxtp` is synchronous and blocks the in-process proxy, so `mxtp pair` fails
+  with "error sending request"; use `mxtp(m, …)` from `e2e/lib/harnesses.mjs`.
 - mise shims re-download under a sandbox HOME; binaries are resolved with the real HOME
   first. OpenCode and Amp are node scripts, so `node` is linked too.
 - Worlds live under the real HOME, and harnesses walk up from the cwd: Amp picked up the real

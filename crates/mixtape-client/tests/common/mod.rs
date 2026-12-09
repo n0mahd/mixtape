@@ -89,7 +89,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// Makes `dir` a git checkout at a commit holding everything in it, as every copy mixtaped
+/// Makes `dir` a git checkout at a commit holding everything in it, as every copy mxtp
 /// keeps is: files that run are held to the committed bytes.
 pub fn check_in(dir: &Path) {
     git(dir, &["init", "--quiet"]);
@@ -280,7 +280,7 @@ impl World {
         }
     }
 
-    /// Runs a pass and keeps the resulting state, as `mixtaped run` does.
+    /// Runs a pass and keeps the resulting state, as `mxtp run` does.
     pub fn run(&mut self, release: &SignedRelease, dry_run: bool) -> Pass {
         let pass = pass::run(
             &self.paths,

@@ -2205,7 +2205,9 @@ name = "mixtape-cli"
 version = "0.1.0"
 dependencies = [
  "mixtape-client",
+ "mixtape-core",
  "mixtape-hub",
+ "serde_json",
  "tempfile",
 ]
 

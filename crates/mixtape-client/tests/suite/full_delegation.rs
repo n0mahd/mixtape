@@ -1,9 +1,9 @@
-//! Seamless background sync (decision 0108): what `mixtaped` takes, and refuses, under a
+//! Seamless background sync (decision 0108): what `mxtp` takes, and refuses, under a
 //! full-scope delegation the owner's passkey signed once.
 //!
 //! A full delegation carries a newly paired machine's first update and every content and
 //! config change (hooks, MCP servers, scripts, links, projects, sources) with no further
-//! tap. It never carries a change to the trusted owner passkeys or to the mixtaped builds,
+//! tap. It never carries a change to the trusted owner passkeys or to the mxtp builds,
 //! and Pause sync's revocation epoch ends it. Routine-only delegations keep their strict
 //! scope (`tests/delegation.rs`).
 
@@ -203,7 +203,7 @@ fn hooks_mcp_servers_scripts_links_projects_and_sources_sync_under_a_full_delega
 }
 
 #[test]
-fn a_full_delegation_never_changes_the_passkeys_or_the_mixtaped_builds() {
+fn a_full_delegation_never_changes_the_passkeys_or_the_mxtp_builds() {
     let owner = Key::new(1, "laptop");
     let phone = Key::new(2, "phone");
     let delegate = SigningKey::from_bytes(&[5; 32]);

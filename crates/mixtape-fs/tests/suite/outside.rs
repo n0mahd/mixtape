@@ -323,7 +323,7 @@ fn commands_and_subagents_outside_mixtape_are_found_once_in_their_own_format() {
         &h.join(".codex/agents/tester.toml"),
         "name = \"tester\"\ndescription = \"Tests\"\ndeveloper_instructions = \"Test it.\"\n",
     );
-    // Mixtape's own links: to the store and to mixtaped's rendered copies.
+    // Mixtape's own links: to the store and to mxtp's rendered copies.
     write(
         &k.join("agents/mixtape-one.md"),
         "---\ndescription: A\n---\nA.\n",

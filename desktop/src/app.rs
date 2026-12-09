@@ -25,11 +25,11 @@ use crate::status::{self, Files, Snapshot, Status};
 use crate::{agents, services};
 use crate::{browser, hub_window};
 
-/// How long each mixtaped command may take.
+/// How long each mxtp command may take.
 const PAIR_LIMIT: Duration = Duration::from_secs(60);
 const RUN_LIMIT: Duration = Duration::from_secs(300);
 const STATUS_LIMIT: Duration = Duration::from_secs(120);
-/// How often the tray rereads mixtaped's files (a few small reads, no processes).
+/// How often the tray rereads mxtp's files (a few small reads, no processes).
 const TRAY_POLL: Duration = Duration::from_secs(15);
 /// The event the window listens for to fetch the status again.
 const STATUS_CHANGED: &str = "status-changed";
@@ -60,14 +60,14 @@ impl Shared {
         Snapshot::read(&self.files)
     }
 
-    fn mixtaped(&self) -> Option<PathBuf> {
+    fn mxtp(&self) -> Option<PathBuf> {
         process::find_tool(&self.home, "mxtp")
     }
 
     fn status(&self) -> Status {
         let snap = self.snapshot();
-        let mixtaped = self.mixtaped();
-        let version = mixtaped.as_ref().and_then(|m| {
+        let mxtp = self.mxtp();
+        let version = mxtp.as_ref().and_then(|m| {
             let out = process::run(m, &["--version"], Duration::from_secs(5), &[]);
             out.ok.then(|| out.text.trim().to_owned())
         });
@@ -75,16 +75,16 @@ impl Shared {
             self.syncing.load(Ordering::SeqCst),
             agents::detect(&self.home),
             version,
-            mixtaped.is_some(),
+            mxtp.is_some(),
             services::check(&self.home),
         )
     }
 
-    /// Runs mixtaped with the token blanked out of what it prints.
-    fn run_mixtaped(&self, args: &[&str], limit: Duration) -> RunOutput {
-        let Some(bin) = self.mixtaped() else {
+    /// Runs mxtp with the token blanked out of what it prints.
+    fn run_mxtp(&self, args: &[&str], limit: Duration) -> RunOutput {
+        let Some(bin) = self.mxtp() else {
             return RunOutput::failed(
-                "mixtaped isn't installed for this login. Run the hub's install command in a terminal first.",
+                "mxtp isn't installed for this login. Run the hub's install command in a terminal first.",
             );
         };
         let snap = self.snapshot();
@@ -156,10 +156,10 @@ async fn pair_machine(
         if let Some(m) = &machine {
             args.extend(["--machine", m.as_str()]);
         }
-        let pair = s.run_mixtaped(&args, PAIR_LIMIT);
+        let pair = s.run_mxtp(&args, PAIR_LIMIT);
         let first_run = pair
             .ok
-            .then(|| s.run_mixtaped(&["run", "--summary"], RUN_LIMIT));
+            .then(|| s.run_mxtp(&["run", "--summary"], RUN_LIMIT));
         s.syncing.store(false, Ordering::SeqCst);
         PairResult { pair, first_run }
     })
@@ -185,7 +185,7 @@ fn run_sync(app: &AppHandle) -> RunOutput {
         return RunOutput::failed("A sync is already running.");
     }
     changed(app);
-    let out = shared.run_mixtaped(&["run", "--summary"], RUN_LIMIT);
+    let out = shared.run_mxtp(&["run", "--summary"], RUN_LIMIT);
     shared.syncing.store(false, Ordering::SeqCst);
     changed(app);
     let _ = app.emit("sync-finished", &out);
@@ -195,7 +195,7 @@ fn run_sync(app: &AppHandle) -> RunOutput {
 #[tauri::command]
 async fn cli_status(shared: State<'_, Handles>) -> Result<RunOutput, String> {
     let s = Arc::clone(&shared);
-    blocking(move || s.run_mixtaped(&["status"], STATUS_LIMIT)).await
+    blocking(move || s.run_mxtp(&["status"], STATUS_LIMIT)).await
 }
 
 /// Shows the hub in its own window of this app and hides "This machine" so returning
@@ -231,7 +231,9 @@ fn open_hub_path(app: AppHandle, shared: State<'_, Handles>, path: String) -> Re
 fn friendly_cookie_output(out: RunOutput) -> RunOutput {
     if !out.ok
         && (out.text.contains("cli.toml")
+            || out.text.contains("unknown: mxtp cookies")
             || out.text.contains("unknown: mixtaped cookies")
+            || out.text.contains("isn't an mxtp command")
             || out.text.contains("isn't a mixtaped command"))
     {
         return RunOutput::failed(
@@ -255,10 +257,9 @@ async fn set_cookie_consent(
     };
     let verb = if enabled { "enable" } else { "disable" };
     let s = Arc::clone(&shared);
-    let out = blocking(move || {
-        friendly_cookie_output(s.run_mixtaped(&["cookies", verb, flag], PAIR_LIMIT))
-    })
-    .await?;
+    let out =
+        blocking(move || friendly_cookie_output(s.run_mxtp(&["cookies", verb, flag], PAIR_LIMIT)))
+            .await?;
     changed(&app);
     Ok(out)
 }
@@ -266,9 +267,8 @@ async fn set_cookie_consent(
 #[tauri::command]
 async fn sync_cookies_now(app: AppHandle, shared: State<'_, Handles>) -> Result<RunOutput, String> {
     let s = Arc::clone(&shared);
-    let out =
-        blocking(move || friendly_cookie_output(s.run_mixtaped(&["cookies", "sync"], RUN_LIMIT)))
-            .await?;
+    let out = blocking(move || friendly_cookie_output(s.run_mxtp(&["cookies", "sync"], RUN_LIMIT)))
+        .await?;
     changed(&app);
     Ok(out)
 }
@@ -279,10 +279,9 @@ async fn launch_cookie_browser(
     shared: State<'_, Handles>,
 ) -> Result<RunOutput, String> {
     let s = Arc::clone(&shared);
-    let out = blocking(move || {
-        friendly_cookie_output(s.run_mixtaped(&["cookies", "launch"], PAIR_LIMIT))
-    })
-    .await?;
+    let out =
+        blocking(move || friendly_cookie_output(s.run_mxtp(&["cookies", "launch"], PAIR_LIMIT)))
+            .await?;
     changed(&app);
     Ok(out)
 }

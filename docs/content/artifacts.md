@@ -17,7 +17,7 @@ It is optional and **off by default**.
 Open **Settings → Artifacts** on the hub and turn it on, or run:
 
 ```sh
-mixtaped settings artifacts on
+mxtp settings artifacts on
 ```
 
 The **Artifacts** page (`/artifacts`) then lists your artifacts. Turning it off hides every artifact page and stops serving them; nothing is deleted.
@@ -30,9 +30,9 @@ There are three ways to publish. Each one makes a new version.
 - **From a terminal.**
 
   ```sh
-  mixtaped artifacts publish ./report --slug q3-report --title "Q3 report" --message "First draft"
-  mixtaped artifacts publish chart.html --slug sales-chart
-  mixtaped artifacts publish site.zip --slug docs-preview --preview
+  mxtp artifacts publish ./report --slug q3-report --title "Q3 report" --message "First draft"
+  mxtp artifacts publish chart.html --slug sales-chart
+  mxtp artifacts publish site.zip --slug docs-preview --preview
   ```
 
   Only changed files are uploaded. The command prints the hub links.
@@ -53,10 +53,10 @@ Versions are numbered `v1`, `v2` and so on. One version can be **live** (what th
 - On an artifact's page you can open any version, view it at phone, tablet or desktop width, and see its files.
 
 ```sh
-mixtaped artifacts versions q3-report
-mixtaped artifacts promote q3-report 3
-mixtaped artifacts rollback q3-report          # the version just before the live one
-mixtaped artifacts rollback q3-report 2
+mxtp artifacts versions q3-report
+mxtp artifacts promote q3-report 3
+mxtp artifacts rollback q3-report          # the version just before the live one
+mxtp artifacts rollback q3-report 2
 ```
 
 ## Comments
@@ -65,8 +65,8 @@ On an artifact's page, add a comment to a version, optionally on one file. Agent
 
 ## Export, delete and restore
 
-- **Export .zip** on an artifact's page, or `mixtaped artifacts export <slug> [--version N] [--out file.zip]`, downloads one version.
-- `mixtaped artifacts pull <slug> [--version N] [--out folder]` writes one version's files into a folder, each checked against its hash.
+- **Export .zip** on an artifact's page, or `mxtp artifacts export <slug> [--version N] [--out file.zip]`, downloads one version.
+- `mxtp artifacts pull <slug> [--version N] [--out folder]` writes one version's files into a folder, each checked against its hash.
 - **Delete** moves an artifact to **Recently deleted** at the bottom of the Artifacts page. It is kept for 30 days, then removed for good. **Restore** brings it back. While it is there, nobody can publish a new artifact with the same slug.
 
 ## How previews are kept safe
@@ -86,10 +86,10 @@ Every artifact is **Private** at first: only you, in the hub.
 - **Share links** work for private and public artifacts. Each link is shown **once** (the hub keeps only a fingerprint of it), can expire (a day, a week, 30 days or never), can show the live version or stay pinned to one version, and can have a password. Revoke a link at any time.
 
 ```sh
-mixtaped artifacts visibility q3-report public
-mixtaped artifacts share q3-report --label "for Sam" --expires 7d --password
-mixtaped artifacts shares q3-report
-mixtaped artifacts unshare q3-report <share-id>
+mxtp artifacts visibility q3-report public
+mxtp artifacts share q3-report --label "for Sam" --expires 7d --password
+mxtp artifacts shares q3-report
+mxtp artifacts unshare q3-report <share-id>
 ```
 
 `--password` reads the password from a hidden prompt or standard input, never from an argument. A wrong password is limited to five tries per link every 15 minutes.
@@ -133,11 +133,11 @@ For each domain the page walks you through:
 From a terminal:
 
 ```sh
-mixtaped artifacts domains
-mixtaped artifacts domains add report.example.org --target q3-report
-mixtaped artifacts domains check report.example.org
-mixtaped artifacts domains attach report.example.org --target sales-chart
-mixtaped artifacts domains remove report.example.org
+mxtp artifacts domains
+mxtp artifacts domains add report.example.org --target q3-report
+mxtp artifacts domains check report.example.org
+mxtp artifacts domains attach report.example.org --target sales-chart
+mxtp artifacts domains remove report.example.org
 ```
 
 The hub's own address and the share address can't be added as custom domains.
@@ -187,7 +187,7 @@ While Artifacts is on, every paired machine also gets:
 
 Agents have fewer powers than you:
 
-- On a paired machine, `mixtaped artifacts …` acts as the machine (an agent). Add `--as-owner` in an interactive terminal to use your CLI token instead.
+- On a paired machine, `mxtp artifacts …` acts as the machine (an agent). Add `--as-owner` in an interactive terminal to use your CLI token instead.
 - An agent may publish, promote a private artifact nobody else can see, and read and answer comments.
 - An agent's publish to a public artifact, or to one with a live share link, always lands in **preview** for you to promote.
 - An agent can't change who sees an artifact, create share links, manage domains, delete or restore, or turn Artifacts on or off.

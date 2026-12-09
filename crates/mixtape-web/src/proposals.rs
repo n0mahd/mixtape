@@ -1,5 +1,5 @@
 //! Proposals from paired machines (decision "Hub proposals storage and cross-machine memory return"):
-//! what a machine asks the owner to bring into Mixtape. mixtaped sends Claude Code's notes
+//! what a machine asks the owner to bring into Mixtape. mxtp sends Claude Code's notes
 //! Mixtape lacks (`mixtape-client::memory_return`), and Local Mixtape sends skills,
 //! subagents and hooks found there (`mixtape-client::bring`).
 //!

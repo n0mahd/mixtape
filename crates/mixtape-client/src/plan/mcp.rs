@@ -38,11 +38,11 @@ fn read_config(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     }
 }
 
-/// mixtaped's record of the Codex servers it wrote, under the home: Codex drops Mixtape's
+/// mxtp's record of the Codex servers it wrote, under the home: Codex drops Mixtape's
 /// comment marks when it rewrites its config, so the record says which tables are Mixtape's.
 pub const CODEX_RECORD: &str = ".local/state/mixtape-client/codex-mcp.json";
 
-/// mixtaped's record of the T3 Code servers it wrote, under the home: T3 Code validates and
+/// mxtp's record of the T3 Code servers it wrote, under the home: T3 Code validates and
 /// rewrites `~/.t3/userdata/settings.json` with its own schema, so Mixtape adds no foreign
 /// keys there and tracks ownership via fingerprints here.
 pub const T3_RECORD: &str = ".local/state/mixtape-client/t3-mcp.json";
@@ -322,7 +322,7 @@ fn harness_step(
     (step, pending)
 }
 
-/// After the steps ran: servers set up by hand, and mixtaped's record of Codex's.
+/// After the steps ran: servers set up by hand, and mxtp's record of Codex's.
 pub(super) fn finish(plan: &mut Plan, home: &Path, pending: Vec<Pending>) {
     for p in pending {
         let found = p.found.borrow();
@@ -679,7 +679,7 @@ mod unified_tests {
         assert!(pi_bytes.contains("/gateway/all"), "{pi_bytes}");
         assert!(!pi_bytes.contains("/gateway/email"), "{pi_bytes}");
 
-        // Codex gets stdio mixtaped mcp-proxy mixtape + mixtaped mcp-proxy all.
+        // Codex gets stdio mxtp mcp-proxy mixtape + mxtp mcp-proxy all.
         let codex_bytes = render_text(&steps, &home.join(".codex/config.toml"));
         assert!(
             codex_bytes.contains("[mcp_servers.mixtape]"),
@@ -694,7 +694,7 @@ mod unified_tests {
             "{codex_bytes}"
         );
 
-        // Antigravity gets stdio mixtaped mcp-proxy mixtape + mixtaped mcp-proxy all.
+        // Antigravity gets stdio mxtp mcp-proxy mixtape + mxtp mcp-proxy all.
         let ag_bytes = render_text(&steps, &home.join(".gemini/config/mcp_config.json"));
         assert!(ag_bytes.contains("\"mixtape-gateway\""), "{ag_bytes}");
         assert!(ag_bytes.contains("\"mcp-proxy\""), "{ag_bytes}");

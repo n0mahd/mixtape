@@ -12,12 +12,12 @@ import { BIN, REPO, machine, rawRequest, sandboxEnv, stopHub } from "./world.mjs
 import { pairCode, sendNow as syncOrSend } from "./distribute.mjs";
 
 /**
- * Runs mixtaped for machine `m` without blocking the event loop. `m.mixtaped()` is
- * synchronous, which deadlocks against the in-process proxy whenever mixtaped talks to the hub.
+ * Runs mxtp for machine `m` without blocking the event loop. `m.mxtp()` is
+ * synchronous, which deadlocks against the in-process proxy whenever mxtp talks to the hub.
  */
-export function mixtaped(m, ...args) {
+export function mxtp(m, ...args) {
   return new Promise((resolve) => {
-    execFile(path.join(BIN, "mixtaped"), args, { env: sandboxEnv(m.home), encoding: "utf8", timeout: 60000 }, (err, stdout, stderr) =>
+    execFile(path.join(BIN, "mxtp"), args, { env: sandboxEnv(m.home), encoding: "utf8", timeout: 60000 }, (err, stdout, stderr) =>
       resolve({ code: err ? (err.code ?? 1) : 0, out: `${stdout ?? ""}${stderr ?? ""}` }),
     );
   });
@@ -83,7 +83,7 @@ export async function pairCodeFromUi(page) {
 export async function pairedMachine(world, name, code) {
   const m = machine(world, name);
   fs.mkdirSync(path.join(m.home, ".claude"), { recursive: true });
-  const r = await mixtaped(m, "pair", world.url, code, "--machine", name);
+  const r = await mxtp(m, "pair", world.url, code, "--machine", name);
   expect(r.code, r.out).toBe(0);
   return m;
 }
@@ -111,7 +111,7 @@ export function tree(dir, skip = () => false) {
   return out;
 }
 
-/** Ignores the git internals of mixtaped's source copies (fetching is not applying). */
+/** Ignores the git internals of mxtp's source copies (fetching is not applying). */
 export const gitInternals = (rel) => /^\.local\/share\/mixtape\/sources\/[^/]+\/\.git(\/|$)/.test(rel);
 
 // ---------------------------------------------------------------- releases
@@ -154,7 +154,7 @@ export function interceptRelease(world, forge) {
   const honest = server.listeners("request").slice();
   server.removeAllListeners("request");
   server.on("request", (req, res) => {
-    // mixtaped says what it last applied (`?applied=`); the hub's own answer depends on it.
+    // mxtp says what it last applied (`?applied=`); the hub's own answer depends on it.
     if (req.method !== "GET" || req.url.split("?")[0] !== "/api/release") {
       for (const l of honest) l.call(server, req, res);
       return;
@@ -176,7 +176,7 @@ export function interceptRelease(world, forge) {
 
 /**
  * Makes the hub's tree endpoint (`/api/source/...`) answer 503 until the returned
- * function is called, so mixtaped falls back to the update's git remote.
+ * function is called, so mxtp falls back to the update's git remote.
  */
 export function hubTreesDown(world) {
   const server = world.servers[0];
@@ -199,7 +199,7 @@ export async function servedRelease(world, m) {
   let seen = null;
   const restore = interceptRelease(world, (real) => (seen = real));
   try {
-    await mixtaped(m, "run", "--dry-run");
+    await mxtp(m, "run", "--dry-run");
   } finally {
     restore();
   }

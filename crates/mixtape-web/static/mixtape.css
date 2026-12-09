@@ -680,7 +680,7 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 .ledger-note { margin: 0; padding: 8px 14px; font-size: 12.5px; color: var(--muted); border-top: 1px solid var(--hair); }
 .client-row { border-bottom: 1px solid var(--hair); background: var(--accent-soft); align-items: flex-start; flex-wrap: wrap; }
 .client-row:has(.row-desc.warn, .fault) { background: var(--problem-soft); }
-/* A machine's fault: a few words in red that open to the sentence mixtaped wrote. */
+/* A machine's fault: a few words in red that open to the sentence mxtp wrote. */
 .client-row .fault { margin: 4px 0 0; }
 .fault > summary { list-style: none; cursor: pointer; width: fit-content; }
 .fault > summary::-webkit-details-marker { display: none; }

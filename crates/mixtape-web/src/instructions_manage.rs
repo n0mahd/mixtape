@@ -12,7 +12,7 @@
 //! came from, and only when the target doesn't already hold every line of it.
 //!
 //! The hub sees only its own machine's home files. "Use Global instead" adds the text to
-//! Global; mixtaped then replaces the agent's file on each machine only where every line of
+//! Global; mxtp then replaces the agent's file on each machine only where every line of
 //! it is in Global (`mixtape_harness::instructions::contained`).
 //!
 //! Facts about this machine ([`read_facts`]) cover the agents' home files and one
@@ -53,9 +53,9 @@ pub const MAX_BYTES: u64 = 1024 * 1024;
 /// Project files Mixtape can create, move or merge. Every one is a name agents read.
 pub const PROJECT_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"];
 
-/// mixtaped's own copy of the knowledge repo on a machine (`mixtape-client` `Paths`). On the
+/// mxtp's own copy of the knowledge repo on a machine (`mixtape-client` `Paths`). On the
 /// hub's machine a link or import pointing there reads Global too.
-const MIXTAPED_GLOBAL: &str = ".local/share/mixtape/sources/knowledge/AGENTS.md";
+const MXTP_GLOBAL: &str = ".local/share/mixtape/sources/knowledge/AGENTS.md";
 
 // ---------------------------------------------------------------- facts on this machine
 
@@ -68,7 +68,7 @@ pub struct ClaudeSetting {
 }
 
 impl ClaudeSetting {
-    /// What Claude does here once mixtaped has applied the owner's choice.
+    /// What Claude does here once mxtp has applied the owner's choice.
     #[must_use]
     pub fn effective(&self) -> ClaudeAgentsMd {
         self.placed
@@ -135,7 +135,7 @@ fn read_text(path: &Path) -> Result<Option<String>, String> {
 fn globals(sources: &Sources) -> Vec<PathBuf> {
     [
         sources.knowledge.join("AGENTS.md"),
-        sources.home.join(MIXTAPED_GLOBAL),
+        sources.home.join(MXTP_GLOBAL),
     ]
     .iter()
     .filter_map(|p| fs::canonicalize(p).ok())
@@ -147,7 +147,7 @@ fn is_global(path: &Path, globals: &[PathBuf]) -> bool {
 }
 
 /// `text` without its lines importing Global by any path [`globals`] knows (the knowledge
-/// repo's `AGENTS.md`, mixtaped's copy, a link to either): moved into Global, such a line
+/// repo's `AGENTS.md`, mxtp's copy, a link to either): moved into Global, such a line
 /// would make Global import itself.
 fn without_global_imports(text: &str, dir: &Path, home: &Path, globals: &[PathBuf]) -> String {
     let kept: Vec<&str> = text
@@ -664,7 +664,7 @@ fn plan_use_global(
             lines: vec![
                 first,
                 format!(
-                    "Then on each machine mixtaped replaces {} with Global's {joins}, but only where every line of that machine's file is in Global. Any other file stays and is reported.",
+                    "Then on each machine mxtp replaces {} with Global's {joins}, but only where every line of that machine's file is in Global. Any other file stays and is reported.",
                     agent.shown
                 ),
             ],
@@ -1234,7 +1234,7 @@ pub fn home_words(access: &Access, agent: &AgentHome) -> String {
         Access::None(_) if agent.shown.is_empty() => {
             "has no global instructions file (uses editor settings)".to_owned()
         }
-        Access::None(_) => format!("no {} yet; mixtaped links it", agent.shown),
+        Access::None(_) => format!("no {} yet; mxtp links it", agent.shown),
     }
 }
 

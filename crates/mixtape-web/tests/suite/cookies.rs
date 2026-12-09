@@ -690,7 +690,7 @@ async fn oversized_and_malformed_pushes_are_refused_without_echo() {
     );
 }
 
-/// A real mixtaped cookie tick against this hub served over TCP: a source machine reads a
+/// A real mxtp cookie tick against this hub served over TCP: a source machine reads a
 /// Firefox store (made with the `sqlite3` CLI), filters it with the hub's policy before
 /// anything leaves it and pushes; a sink machine pulls and injects into a stand-in browser
 /// over CDP, keeps only keys on disk, and takes a cookie back out once it is revoked.
@@ -1041,7 +1041,7 @@ mod client_end_to_end {
         assert_eq!(after["injected"], json!([]));
 
         // No value ever reached a file on either machine or the hub in the clear.
-        // (The laptop's own browser store holds them, as it did before; mixtaped's files
+        // (The laptop's own browser store holds them, as it did before; mxtp's files
         // there are client.toml and nothing else.)
         for dir in [
             &hub.state,

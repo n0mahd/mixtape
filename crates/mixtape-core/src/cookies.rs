@@ -37,7 +37,7 @@ pub enum BrowserFamily {
     Safari,
 }
 
-/// A browser mixtaped or the Safari extension can read cookies from or inject them into.
+/// A browser mxtp or the Safari extension can read cookies from or inject them into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Browser {
@@ -368,7 +368,7 @@ pub struct SourceStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SinkStatus {
     pub browser: Browser,
-    /// The browser was running (and reachable) when mixtaped last tried.
+    /// The browser was running (and reachable) when mxtp last tried.
     #[serde(default)]
     pub open: bool,
     /// Unix seconds of the last injection.
@@ -389,7 +389,7 @@ pub struct PolicyAnswer {
     pub enabled: bool,
     pub role: Role,
     /// The browser the owner picked for this machine to read as a source; None lets
-    /// mixtaped pick the one it finds.
+    /// mxtp pick the one it finds.
     #[serde(default)]
     pub browser: Option<Browser>,
     pub policy: Policy,

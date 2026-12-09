@@ -50,7 +50,7 @@ Open the hub.
 ## Journeys
 `e2e/journeys/distribute/first-run.spec.mjs`:
 - Get started leads a new hub through its steps and is gone once it is set up (no
-  passkey → Create passkey → Send → pair a machine with mixtaped → Home has no checklist)
+  passkey → Create passkey → Send → pair a machine with mxtp → Home has no checklist)
 
 `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs`: laptop's Claude Code notes
 not in Mixtape yet come back as proposals and show in To review ("2 notes from laptop wait

@@ -1330,7 +1330,7 @@ struct Upstream<'a> {
 }
 
 /// `mcp.toml`'s hub and remote servers, for tests and callers that hold the file's text
-/// (the same parser mixtaped and the hub's catalog use).
+/// (the same parser mxtp and the hub's catalog use).
 #[must_use]
 pub fn parse(text: &str) -> (Vec<Server>, Vec<String>) {
     match mixtape_fs::mcp::parse_mcp(text) {

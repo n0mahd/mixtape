@@ -32,8 +32,8 @@ instruction file or memory page asks for one passkey tap. That tap:
    remote is your backup),
 3. builds an update and signs it with your passkey.
 
-You'll see "Saved". Each machine's mixtaped hears of it within a second or two and applies
-it (`mixtaped wake`); if that listener isn't running or can't reach the hub, mixtaped still
+You'll see "Saved". Each machine's mxtp hears of it within a second or two and applies
+it (`mxtp wake`); if that listener isn't running or can't reach the hub, mxtp still
 checks every minute.
 
 If you close the passkey prompt, the edit is still saved. The page says "Saved. Not on
@@ -86,9 +86,9 @@ same way.
 |---|---|---|
 | Global skills, instructions | Your knowledge repo | The next update (Save sends) |
 | Public skills | Your public skills repo | The next update; when that repo has a remote, after you push it yourself |
-| Memory | Your knowledge repo | Through git; mixtaped doesn't install memory pages |
-| Subagents (`agents/<name>.md`) | Your knowledge repo | The next update; mixtaped links them for Claude Code only, for now |
-| MCP servers (`mcp.toml`) | Your knowledge repo | The next update; mixtaped writes them into each harness's MCP config |
+| Memory | Your knowledge repo | Through git; mxtp doesn't install memory pages |
+| Subagents (`agents/<name>.md`) | Your knowledge repo | The next update; mxtp links them for Claude Code only, for now |
+| MCP servers (`mcp.toml`) | Your knowledge repo | The next update; mxtp writes them into each harness's MCP config |
 | Project skills, instructions | That project's repo, on `main` | Through the project repo itself |
 
 Mixtape never pushes the public skills repo. Check it for private details, then push it by
@@ -122,7 +122,7 @@ machine: it lives in the hub's keystore, set under **MCP → Secrets** (the fiel
 and saving asks for a passkey tap; the key is never shown again). A server that needs one
 is a `hub` server (a command the hub runs, with the key in its environment) or a `remote`
 one (an address the hub forwards to, adding the key). Agents reach both through the hub's
-gateway with their machine's own gateway token, which mixtaped keeps in a private file and
+gateway with their machine's own gateway token, which mxtp keeps in a private file and
 points Claude Code, OpenCode and Pi at; Codex and Antigravity can't read a token from a
 file, so they don't get these servers. A value that looks like a key anywhere else is
 refused: "This looks like a key or token, so it can't go in mcp.toml. Set it as a key on the
@@ -183,7 +183,7 @@ env = { GITHUB_TOKEN = "{secret:github}" }   # the whole value names the key
 - In other agents a server you set up by hand under the same name is left as it is and
   reported; remove it there if you want Mixtape's.
 - The first time Mixtape changes an agent's own MCP config file it keeps a copy of it as it
-  was, with the other copies mixtaped keeps (`~/.local/state/mixtape-client/replaced/`).
+  was, with the other copies mxtp keeps (`~/.local/state/mixtape-client/replaced/`).
 
 ## "N changes aren't on your machines yet"
 

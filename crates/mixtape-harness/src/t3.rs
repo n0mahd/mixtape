@@ -1,7 +1,7 @@
 //! Pure schema validation and home paths for T3 Code's user-configurable theme and
 //! keybindings files (`~/.t3/userdata/themes/*.json` and `~/.t3/userdata/keybindings.json`).
 //!
-//! Zero I/O: mixtaped reads the files from the pinned knowledge copy and validates them
+//! Zero I/O: mxtp reads the files from the pinned knowledge copy and validates them
 //! through these functions before linking them into `~/.t3/userdata/`.
 
 use serde_json::Value;

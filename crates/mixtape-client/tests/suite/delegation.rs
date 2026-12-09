@@ -1,6 +1,6 @@
 //! End-to-end client-side cryptographic scope enforcement tests for timed delegation.
 //!
-//! Proves that `mixtaped` independently verifies every delegated update against the
+//! Proves that `mxtp` independently verifies every delegated update against the
 //! previously applied tree (`refs/mixtape/applied^{tree}`) and refuses EVERY non-routine
 //! change without modifying any harness, local copy, or client state — while seamlessly
 //! applying strictly routine updates.
@@ -400,10 +400,10 @@ fn key_rotation_is_refused_under_delegation() {
 }
 
 /// Swapping the client binary runs new code on every machine, so a delegated update may
-/// never add, change or drop a mixtaped build; one that carries the owner-signed builds
+/// never add, change or drop an mxtp build; one that carries the owner-signed builds
 /// forward unchanged applies.
 #[test]
-fn a_change_to_mixtaped_builds_is_refused_under_delegation() {
+fn a_change_to_mxtp_builds_is_refused_under_delegation() {
     use mixtape_core::release::ClientBuild;
     let build = |c: char| ClientBuild {
         sha256: c.to_string().repeat(64),

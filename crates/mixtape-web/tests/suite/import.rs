@@ -285,7 +285,7 @@ async fn a_skill_is_copied_and_committed_without_the_links_inside() {
         .mode();
     assert!(mode & 0o111 != 0, "execute bit kept");
     assert_eq!(git(k, &["status", "--porcelain"]), "");
-    // The original stays until mixtaped replaces it; the page now calls it Mixtape's.
+    // The original stays until mxtp replaces it; the page now calls it Mixtape's.
     assert!(hub.home.join(".claude/skills/own/SKILL.md").exists());
     let page = get(&hub, &location).await;
     assert!(page.contains("wasn't copied"), "{page}");

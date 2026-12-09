@@ -1,6 +1,6 @@
 [package]
 name = "mixtape-desktop"
-description = "Mixtape for the desktop: a tray icon and a small window that pair this machine and show how it syncs, by driving the real mixtaped."
+description = "Mixtape for the desktop: a tray icon and a small window that pair this machine and show how it syncs, by driving the real mxtp."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
@@ -8,7 +8,7 @@ default-run = "mixtape-desktop"
 publish = false
 license = "MIT"
 
-# Its own workspace, so the headless one at the repo root (hub, mixtaped, musl builds,
+# Its own workspace, so the headless one at the repo root (hub, mxtp, musl builds,
 # cargo-deny) never pulls in GTK, WebKitGTK or AppIndicator.
 [workspace]
 
@@ -28,7 +28,7 @@ path = "src/bin/mixtape_passkey_helper.rs"
 tauri-build = { version = "2.6", features = [] }
 
 [dependencies]
-# Mixtape's own types, so the desktop never keeps a second copy of what mixtaped writes or
+# Mixtape's own types, so the desktop never keeps a second copy of what mxtp writes or
 # which agents exist. Both are pure (no I/O).
 mixtape-core = { path = "../crates/mixtape-core" }
 mixtape-harness = { path = "../crates/mixtape-harness" }

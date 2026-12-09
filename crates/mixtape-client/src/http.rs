@@ -10,19 +10,19 @@ use mixtape_core::release::SignedRelease;
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, ClientBuilder, Response};
 
-/// Every request names this build (`User-Agent: mixtaped/<version>`) and the protocol it
-/// speaks, so the hub knows which machines need a newer mixtaped.
+/// Every request names this build (`User-Agent: mxtp/<version>`) and the protocol it
+/// speaks, so the hub knows which machines need a newer mxtp.
 fn builder() -> ClientBuilder {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(PROTOCOL_HEADER, PROTOCOL_VERSION.into());
     Client::builder()
-        .user_agent(concat!("mixtaped/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("mxtp/", env!("CARGO_PKG_VERSION")))
         .default_headers(headers)
 }
 
 /// The one client this process asks the hub's JSON API through (`/api/release`,
 /// `/api/report`, `/api/proposals` and the rest), so a pass, and every tick of
-/// `mixtaped daemon`, reuses its connections instead of opening and securing a new one
+/// `mxtp daemon`, reuses its connections instead of opening and securing a new one
 /// per request. Tree packs and builds keep their own clients: those never follow a
 /// redirect and have longer timeouts.
 fn client() -> Result<Client, String> {
@@ -407,7 +407,7 @@ fn read_limited(r: impl std::io::Read, limit: u64) -> Result<Vec<u8>, String> {
 }
 
 /// One request to the hub's Artifacts API with raw bytes either way (a blob, a zip), for
-/// `mixtaped artifacts`. Never follows a redirect; reads at most `limit` bytes of the
+/// `mxtp artifacts`. Never follows a redirect; reads at most `limit` bytes of the
 /// answer. The token is never part of an error.
 ///
 /// # Errors
@@ -443,7 +443,7 @@ pub fn bytes_call(
     read_limited(resp, limit)
 }
 
-/// Downloads the hub's mixtaped build for `target` (`/install/mixtaped-<target>`) into
+/// Downloads the hub's mxtp build for `target` (`/install/mxtp-<target>`) into
 /// `out`, stopping past `limit` bytes. Never follows a redirect. The caller checks the bytes
 /// against the digest the owner signed before using them.
 ///
@@ -457,7 +457,7 @@ pub fn client_build(
 ) -> Result<(), String> {
     use std::io::Read as _;
     if !mixtape_core::release::CLIENT_TARGETS.contains(&target) {
-        return Err(format!("no mixtaped build is made for {target}"));
+        return Err(format!("no mxtp build is made for {target}"));
     }
     let client = builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -472,7 +472,7 @@ pub fn client_build(
     if resp.status() != StatusCode::OK {
         return Err(refused(resp));
     }
-    let too_large = || format!("the hub's mixtaped build is larger than {limit} bytes");
+    let too_large = || format!("the hub's mxtp build is larger than {limit} bytes");
     if resp.content_length().is_some_and(|n| n > limit) {
         return Err(too_large());
     }
@@ -674,7 +674,7 @@ pub fn admin_call(
             .map_or_else(|| text.trim().to_owned(), str::to_owned);
         return Err(match status {
             StatusCode::UNAUTHORIZED => format!(
-                "the hub refused the token ({said}). For the CLI token, create one in Settings → CLI tokens and run `mixtaped login <hub-url>`; for this machine's, pair it again"
+                "the hub refused the token ({said}). For the CLI token, create one in Settings → CLI tokens and run `mxtp login <hub-url>`; for this machine's, pair it again"
             ),
             _ if said.is_empty() => format!("the hub answered {status}"),
             _ => said,

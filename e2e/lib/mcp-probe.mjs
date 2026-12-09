@@ -1,4 +1,4 @@
-// Real-agent checks of the MCP formats mixtaped writes (decision 0055), offline.
+// Real-agent checks of the MCP formats mxtp writes (decision 0055), offline.
 // Run: `node e2e/lib/mcp-probe.mjs`. Prints one JSON result per check and exits non-zero
 // when one fails.
 //
@@ -12,7 +12,7 @@
 //    "1.0.0", and names its tool mcp__plugin_mixtape-mcp_<server>__<tool>.
 // 2. Codex lists Mixtape's [mcp_servers.*] tables, and what its own rewrite (`codex mcp add`)
 //    does to them. On 0.172.0 it drops the `# mixtape:<name>` header comments (and any key it
-//    doesn't know) but keeps command, args and env exactly, so mixtaped's record
+//    doesn't know) but keeps command, args and env exactly, so mxtp's record
 //    (`~/.local/state/mixtape-client/codex-mcp.json`) still recognises them: the check passes
 //    when the content survives, and reports whether the comments did.
 // 3. Pi and Antigravity list Mixtape's server with the extra "mixtape:mcpServers" key in the

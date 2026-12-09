@@ -4,14 +4,14 @@
 
 Source: https://docs.mxtp.dev/add-a-machine/
 
-Every machine and user account whose agents Mixtape should manage runs `mixtaped` — including the hub's own machine if you use agents there. `mixtaped` always runs as your normal user account, never as root.
+Every machine and user account whose agents Mixtape should manage runs `mxtp` — including the hub's own machine if you use agents there. `mxtp` always runs as your normal user account, never as root.
 
 ## Prerequisites
 
 - **OS & CPU:** Linux (`x86_64` or `aarch64`) with systemd user services, or macOS (Apple silicon or Intel).
 - **Tailscale:** on your tailnet and signed in as a login in the hub's `allowed_logins` (tagged Tailscale devices have no user login and receive `403`).
 - **`git`** installed. Machines fetch pinned file trees directly from the hub, so they do not need git credentials for your knowledge repo unless you share memory via git directly.
-- **Matching build on the hub:** `<state_dir>/dist/mixtaped-<os>-<cpu>` present on the hub (done automatically by `deploy/get.sh`).
+- **Matching build on the hub:** `<state_dir>/dist/mxtp-<os>-<cpu>` present on the hub (done automatically by `deploy/get.sh`).
 
 ## Three ways to pair a machine
 
@@ -33,12 +33,12 @@ ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7
 
 Keep the single quotes so the pipeline executes on the remote machine.
 
-### 3. One-command remote install with `mixtaped machines add`
+### 3. One-command remote install with `mxtp machines add`
 
-On a workstation where you have saved a CLI token (`mixtaped login <hub-url>`), run:
+On a workstation where you have saved a CLI token (`mxtp login <hub-url>`), run:
 
 ```sh
-mixtaped machines add you@laptop
+mxtp machines add you@laptop
 ```
 
 This requests a fresh pairing code from the hub, installs and pairs over your workstation's own `ssh` keys (the hub itself holds no SSH access), and confirms the machine appears on the hub.
@@ -46,22 +46,22 @@ This requests a fresh pairing code from the hub, installs and pairs over your wo
 ## What the installer does
 
 1. Detects OS/CPU and checks that systemd user services (Linux) or `launchd` (macOS) are available.
-2. Downloads `mixtaped` from your hub, verifies its SHA-256 checksum, and installs it to `~/.local/bin/mixtaped`.
+2. Downloads `mxtp` from your hub, verifies its SHA-256 checksum, and installs it to `~/.local/bin/mxtp`.
 3. Pairs the login with the one-time code, receiving a per-machine token and the hub's trusted passkey public keys.
-4. Prints a dry-run plan (`mixtaped run --dry-run`) and asks once before applying when run interactively.
-5. Runs the first pass (`mixtaped run --summary`) and prints what was linked for each detected agent.
-6. Enables the minute fallback timer (`mixtaped.timer` on Linux, `~/Library/LaunchAgents/mixtaped.plist` on macOS) and `mixtaped wake` (`mixtaped-wake.service` / `mixtaped-wake.plist`) for instant updates over server-sent events.
+4. Prints a dry-run plan (`mxtp run --dry-run`) and asks once before applying when run interactively.
+5. Runs the first pass (`mxtp run --summary`) and prints what was linked for each detected agent.
+6. Enables the minute fallback timer (`mxtp.timer` on Linux, `~/Library/LaunchAgents/mxtp.plist` on macOS) and `mxtp wake` (`mxtp-wake.service` / `mxtp-wake.plist`) for instant updates over server-sent events.
 
 ## Background services: timer, wake, and daemon
 
 | Mode | Services | Behaviour |
 |---|---|---|
-| **Default (timer + wake)** | `mixtaped.timer` + `mixtaped-wake.service` (or launchd plists on macOS) | `mixtaped wake` listens on `GET /api/events` and triggers a pass immediately on a new update; the 1-minute timer acts as a fallback. |
-| **Warm daemon (opt-in)** | `deploy/mixtaped-daemon.service` (Linux) or `deploy/mixtaped-daemon.plist` (macOS) | Runs `mixtaped daemon` as one long-lived process, keeping checked-copy stamps in memory so idle passes stay cheap. `mixtaped wake` pokes its `0600` local socket directly. |
+| **Default (timer + wake)** | `mxtp.timer` + `mxtp-wake.service` (or launchd plists on macOS) | `mxtp wake` listens on `GET /api/events` and triggers a pass immediately on a new update; the 1-minute timer acts as a fallback. |
+| **Warm daemon (opt-in)** | `deploy/mxtp-daemon.service` (Linux) or `deploy/mxtp-daemon.plist` (macOS) | Runs `mxtp daemon` as one long-lived process, keeping checked-copy stamps in memory so idle passes stay cheap. `mxtp wake` pokes its `0600` local socket directly. |
 
 ## Client configuration (`client.toml`)
 
-`mixtaped` stores pairing and local paths in `~/.config/mixtape/client.toml`:
+`mxtp` stores pairing and local paths in `~/.config/mixtape/client.toml`:
 
 ```toml
 hub = "https://hub.example.ts.net:7443"
@@ -74,18 +74,18 @@ project_roots = ["~/Projects"]            # folders whose direct children are pr
 ```
 
 > [!NOTE]
-> On Linux, `mixtaped.service` runs with `ProtectSystem=strict` so only `$HOME` is writable. If you add a `project_roots` or `memory_store` folder outside `$HOME`, run `mixtaped sandbox-paths` to see the required `ReadWritePaths=` lines or re-run the installer.
+> On Linux, `mxtp.service` runs with `ProtectSystem=strict` so only `$HOME` is writable. If you add a `project_roots` or `memory_store` folder outside `$HOME`, run `mxtp sandbox-paths` to see the required `ReadWritePaths=` lines or re-run the installer.
 
 ### Machine-only overrides (`overrides.toml`)
 
-To turn a specific skill or hook off on one machine without changing other machines, use **Local Mixtape** (`mixtaped ui`) or edit `~/.config/mixtape/overrides.toml`. Overrides can only turn items off on that machine, never introduce unsigned content, and are reported to the hub's Machines page.
+To turn a specific skill or hook off on one machine without changing other machines, use **Local Mixtape** (`mxtp ui`) or edit `~/.config/mixtape/overrides.toml`. Overrides can only turn items off on that machine, never introduce unsigned content, and are reported to the hub's Machines page.
 
-## Local Mixtape (`mixtaped ui`)
+## Local Mixtape (`mxtp ui`)
 
 Every paired machine includes a local web interface served on `127.0.0.1` behind a per-start random secret path:
 
 ```sh
-mixtaped ui
+mxtp ui
 ```
 
 Local Mixtape lets you:
@@ -112,11 +112,11 @@ Only approve a code your own app is showing. Any other step that needs a passkey
 ## Checking machine status
 
 ```sh
-mixtaped status
-mixtaped run --dry-run
+mxtp status
+mxtp run --dry-run
 ```
 
-On macOS, if `~/.local/bin` is not in your `PATH`, invoke `~/.local/bin/mixtaped`.
+On macOS, if `~/.local/bin` is not in your `PATH`, invoke `~/.local/bin/mxtp`.
 
 ## Removing a machine
 
@@ -124,10 +124,10 @@ On macOS, if `~/.local/bin` is not in your `PATH`, invoke `~/.local/bin/mixtaped
 2. On Linux:
 
 ```sh
-systemctl --user disable --now mixtaped.timer mixtaped-wake.service
-rm -f ~/.config/systemd/user/mixtaped.{service,timer} \
-      ~/.config/systemd/user/mixtaped-wake.service \
-      ~/.local/bin/mixtaped \
+systemctl --user disable --now mxtp.timer mxtp-wake.service
+rm -f ~/.config/systemd/user/mxtp.{service,timer} \
+      ~/.config/systemd/user/mxtp-wake.service \
+      ~/.local/bin/mxtp \
       ~/.config/mixtape/client.toml \
       ~/.config/mixtape/cli.toml
 rm -rf ~/.local/state/mixtape-client
@@ -136,11 +136,11 @@ rm -rf ~/.local/state/mixtape-client
 On macOS, unload the launchd agents first:
 
 ```sh
-launchctl bootout "gui/$(id -u)/dev.mixtapeai.mixtaped"
-launchctl bootout "gui/$(id -u)/dev.mixtapeai.mixtaped-wake"
-rm -f ~/Library/LaunchAgents/mixtaped.plist \
-      ~/Library/LaunchAgents/mixtaped-wake.plist \
-      ~/.local/bin/mixtaped \
+launchctl bootout "gui/$(id -u)/dev.mxtp.mxtp"
+launchctl bootout "gui/$(id -u)/dev.mxtp.mxtp-wake"
+rm -f ~/Library/LaunchAgents/mxtp.plist \
+      ~/Library/LaunchAgents/mxtp-wake.plist \
+      ~/.local/bin/mxtp \
       ~/.config/mixtape/client.toml \
       ~/.config/mixtape/cli.toml
 rm -rf ~/.local/state/mixtape-client

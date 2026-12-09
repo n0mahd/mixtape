@@ -18,7 +18,7 @@ check.sh
 exit 0
 Edit hook
 Delete hook
-Delete no-rm? Git keeps the history, and mixtaped removes it from your machines.
+Delete no-rm? Git keeps the history, and mxtp removes it from your machines.
 Delete
 IIOutside Mixtape0
 No agent on this machine has hooks of its own.

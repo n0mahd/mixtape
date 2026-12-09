@@ -9,11 +9,11 @@ hub, signed updates and many machines.
 
 Every skill has exactly one real folder: `<knowledge>/skills/<name>` (private),
 `<public-skills>/<name>` (public) or `<repo>/.agents/skills/<name>` (a project's). Agents
-reach it through links that mixtaped makes in the folders each agent reads, on every machine.
+reach it through links that mxtp makes in the folders each agent reads, on every machine.
 Which agents get it, and whether a global skill is used everywhere or only in some
 projects, is recorded in `<knowledge>/mixtape/placements.toml`, which lists only exceptions. The
 hub writes that file and commits it; Send carries it to the machines in a signed update;
-mixtaped applies it. Nothing is ever replaced that Mixtape didn't make, except an exact copy of
+mxtp applies it. Nothing is ever replaced that Mixtape didn't make, except an exact copy of
 something Mixtape now holds (see "Bringing things in").
 
 ## Where each skill goes (`mixtape/placements.toml`)
@@ -43,7 +43,7 @@ or `change::edit_placements` (the file alone, one commit).
 
 - **Globally** (default): links in the home folders, so every project sees it too.
 - **This project only**: the skill's folder moves to the project's `.agents/skills`.
-- **Only these projects**: one global copy, `only-projects = [...]`; mixtaped links it into
+- **Only these projects**: one global copy, `only-projects = [...]`; mxtp links it into
   each listed project's checkout on each machine instead of the home folders.
 
 ### Per-agent switches
@@ -52,7 +52,7 @@ or `change::edit_placements` (the file alone, one commit).
 agents left seeing a skill they shouldn't (`stuck_on`), then fewest switched off by their
 own setting, then fewest wanted agents seeing it twice, then fewest links. When the simple
 choice (each wanted agent's first folder that no unwanted agent reads) is already best, it
-is kept, so with nothing off the links are exactly what mixtaped made before.
+is kept, so with nothing off the links are exactly what mxtp made before.
 
 A global skill limited to some projects is solved as linked into each project, not the
 home folders, so the page's reasons match where the links really go. A switch toggles in
@@ -77,7 +77,7 @@ Kept once in Knowledge, in Claude Code's format: `commands/<name>.md` and
 `agents/<name>.md`. Each agent that has them gets them in its own format
 (`mixtape_harness::commands`; facts in `HARNESSES.md`): Claude Code, Grok Build and Pi
 (commands) read the store file through a link; OpenCode's commands and subagents and
-Codex's subagents (`.codex/agents/<name>.toml`) are rendered into mixtaped's own read-only
+Codex's subagents (`.codex/agents/<name>.toml`) are rendered into mxtp's own read-only
 folder (`~/.local/share/mixtape/sources/rendered/`) and linked. Something that wouldn't carry
 over exactly (a subagent's `tools`, a command's `context: fork`) isn't written for that
 agent, and the pass says why. Placements are `[command.<name>]` and `[agent.<name>]` with
@@ -93,7 +93,7 @@ cross-agent subagents".
 
 An update names each registered project and its git remote (`Manifest::projects`, not
 pinned: project content is the project's, decision 0003; credentials are taken out of the
-URL). mixtaped looks at the direct children of `project_roots` in `client.toml` (default
+URL). mxtp looks at the direct children of `project_roots` in `client.toml` (default
 `["~/Projects"]`, at most 500 entries, links not followed) and reads each one's
 `.git/config` directly: a checkout whose `origin` is the project's remote, written in any
 form (`git@host:o/r.git`, `ssh://`, `https://`, trailing `.git` or `/`), is that project.
@@ -122,14 +122,14 @@ For each checkout, Claude Code's `~/.claude/projects/<repo>/memory` becomes a li
 `<knowledge>/memory/projects/<project>/`: created when missing (if that folder exists),
 kept or repointed when it is a link into a folder Mixtape manages, and a real folder becomes
 the link only when every file in it is a note (`*.md`, no subfolders or links) already
-there byte for byte, checked again just before the swap. Otherwise mixtaped reports "N notes
+there byte for byte, checked again just before the swap. Otherwise mxtp reports "N notes
 in <path> aren't in Mixtape yet" and leaves it.
 
 `<knowledge>` here is **the owner's own checkout** of the knowledge repo, never Mixtape's
 local copy: that copy's files are read-only and it is reset to the signed commit whenever
 it drifts (`checkout --force` and `git clean`, after anything changed in it is kept under
-`replaced/`), so notes written there would never reach git. mixtaped uses `memory_store` from
-`client.toml` (`mixtaped pair --memory-store ~/Knowledge`), else the first `adopt` folder
+`replaced/`), so notes written there would never reach git. mxtp uses `memory_store` from
+`client.toml` (`mxtp pair --memory-store ~/Knowledge`), else the first `adopt` folder
 inside a checkout, and only when that checkout's `origin` is the knowledge repo's remote; a
 `memory_store` inside Mixtape's copies is refused. With none, nothing is linked
 and the pass says why. The trade-off: new notes reach git through the owner's own sync
@@ -158,13 +158,13 @@ rule: after an import the original is gone and agents read Mixtape's copy.
   built with `Keep::key`, never an absolute home path). Each action re-scans and acts only on
   an item it finds again, through one `mixtape-web::change` (session, CSRF, git lock, clean
   paths, one commit per repo). Code: `mixtape-web/src/import.rs` and `tidy.rs`.
-- On every machine, mixtaped replaces a real folder or file at a managed name with Mixtape's
+- On every machine, mxtp replaces a real folder or file at a managed name with Mixtape's
   link **only if it is an exact copy** of what Mixtape now holds (`library::Tree::exact_digest`
   for folders, which excludes any folder holding a link, a `.git` or a special file).
-  Anything that differs stays and is reported, so nothing is lost. Whatever mixtaped
+  Anything that differs stays and is reported, so nothing is lost. Whatever mxtp
   replaces without the new content holding it byte for byte is first copied to
   `~/.local/state/mixtape-client/replaced/<UTC date>/`, named in the pass's report, and
-  restored by copying it back (decision "mixtaped keeps a copy of what it replaces").
+  restored by copying it back (decision "mxtp keeps a copy of what it replaces").
 
 ### Skills
 
@@ -173,7 +173,7 @@ rule: after an import the original is gone and agents read Mixtape's copy.
 | A real folder | Its own folder in `~/.claude/skills` | Yes |
 | A link to a folder in the home, outside Mixtape | Linked from `~/...` | Yes: the resolved folder is copied |
 | A link into `/usr`, `/opt`, `/nix`, `/snap`, flatpak, a tool's own dot-folder (`~/.cua-driver`, `~/.local/share/<tool>`, `~/.cache`, `~/.t3`, `~/.config/<not an agent>`) or a package store (`node_modules`) | Installed by `<tool>` | Never |
-| A link whose target is gone | Broken link | No; mixtaped offers removal |
+| A link whose target is gone | Broken link | No; mxtp offers removal |
 | A link into Mixtape's store | (not outside) | — |
 | Codex's `~/.codex/skills/.system/<name>`; each Claude Code plugin's `<installPath>/skills/<name>` from `~/.claude/plugins/installed_plugins.json` (user and managed installs, and project installs of registered projects), named `<plugin>:<name>` | **Agent & tool skills**, folded | Never |
 
@@ -183,8 +183,8 @@ and Herdr's folders count as tools'. Built-in paths follow T3 Code's `ProvidedSk
 
 A skill goes to Global (private) by default, or to the `.agents/skills` of the registered
 project it was found in. A copy never follows links inside the folder; the row says what it
-leaves out, and since mixtaped won't replace such an original, the owner deletes it by hand.
-If Mixtape has a skill of that name: an exact copy means nothing to copy (mixtaped adopts it
+leaves out, and since mxtp won't replace such an original, the owner deletes it by hand.
+If Mixtape has a skill of that name: an exact copy means nothing to copy (mxtp adopts it
 with the next update); otherwise **Compare** shows both, and the owner keeps Mixtape's
 (nothing changes) or takes this machine's (Mixtape's folder is replaced, one commit).
 
@@ -194,7 +194,7 @@ The Instructions page shows, for each file, which agents read it directly,
 through a link, through Claude's `@` import or through Claude's AGENTS.md option, and
 why the others don't (`mixtape_harness::readers`, sourced in `HARNESSES.md`; computed for
 the hub's own machine). An agent's own home file offers **Use Global instead**: its text
-is appended to Global and committed; mixtaped then swaps the file for the link (Claude's
+is appended to Global and committed; mxtp then swaps the file for the link (Claude's
 `CLAUDE.md` for just the import) on each machine only where every non-blank line of it
 is in Global (`instructions::contained`, re-checked when applied), keeping a copy of the
 file first (above). In `CLAUDE.md` only the import of the store's `AGENTS.md` (or an
@@ -207,13 +207,13 @@ and `<!-- mixtape: from <where> -->`, and nothing is added that the target alrea
 A new `CLAUDE.local.md` goes in Mixtape's block of `.git/info/exclude`, so it is never
 committed (and git can't undo it; the confirmation says so). Claude's choice lives in
 `mixtape/placements.toml` as `[instructions] claude-reads-agents-md = "when-no-claude-md" |
-"alongside" | "never"`; without it mixtaped leaves Claude's setting alone.
+"alongside" | "never"`; without it mxtp leaves Claude's setting alone.
 
 ### Memory
 
 Claude Code's `~/.claude/projects/<repo>/memory/*.md` for each registered project are
 copied **byte for byte** (`MEMORY.md` included) to `<knowledge>/memory/projects/<project>/`,
-because mixtaped links the per-repo folder to that store folder only when every note there
+because mxtp links the per-repo folder to that store folder only when every note there
 is in the store unchanged; then new notes go straight to git (decision 0008). The host and
 project are therefore not written into the notes: the project is the folder name, and
 `memory/projects/<project>/index.md` (a map, which the catalog skips) records which machine
@@ -237,12 +237,12 @@ keys, or uses a file beside it (decision "A hook brought into Mixtape carries it
 the command names anything that can't be carried (a missing file, a folder, a link, a path
 outside the home, other local paths, or a line Mixtape can't read for sure), the hook gets
 `machines = ["<hub>"]` (the paired machine named like the hub; Mixtape refuses when none
-is) and runs on the hub's machine only; the row says so before it comes in. mixtaped leaves out a hook limited to other machines, and skips one whose wrapped script
+is) and runs on the hub's machine only; the row says so before it comes in. mxtp leaves out a hook limited to other machines, and skips one whose wrapped script
 isn't on the machine ("hook <name> skipped here: …"). Hooks brought in before this get
 **Import** (or **This machine only**) on Home's To Review
 (`mixtape-web::hook_repair`). The
 page shows the command with secrets masked first, and refuses a command that looks like it
-holds a secret (it would go in git). Where mixtaped writes the hook (Claude Code, Codex), the
+holds a secret (it would go in git). Where mxtp writes the hook (Claude Code, Codex), the
 format drops a hand-made handler with exactly that command, event, matcher and timeout
 (`mixtape_harness::hooks`, `ManagedHook::replaces`), so it doesn't run twice. Not offered:
 Mixtape's own `# mixtape:` entries, tools' entries (Herdr's `herdr-agent-*` scripts, scripts in a
@@ -255,7 +255,7 @@ one would still run; it doesn't write Muse's yet).
 Claude Code's own `~/.claude/agents/*.md` files (regular files only; links there are
 Mixtape's or left alone) are compared with `<knowledge>/agents/`
 (`mixtape_fs::subagents::outside`) on the Subagents page (`/subagents`): new ones come
-in byte for byte, an identical one needs nothing (mixtaped swaps it for Mixtape's link with
+in byte for byte, an identical one needs nothing (mxtp swaps it for Mixtape's link with
 the next update), a different one is compared first and the owner keeps Mixtape's or takes
 this machine's, and Leave it outside records `subagent:~/.claude/agents/<file>` in
 `[keep]`. A file is offered only when its frontmatter would pass the hub's check (name
@@ -386,7 +386,7 @@ everything is checked against its git SHA and shown escaped.
 
 ## What is not here yet
 
-- Bringing in items found only on other machines: mixtaped reports them (`Report::outside`:
+- Bringing in items found only on other machines: mxtp reports them (`Report::outside`:
   name, path, own folder / link / broken, link target and exact digest, up to 300 per
   pass); the content has to reach the hub through Local Mixtape or a reviewed upload (debt).
 - MCP tools for agents to manage skills: writes need the owner's passkey, so agent-driven

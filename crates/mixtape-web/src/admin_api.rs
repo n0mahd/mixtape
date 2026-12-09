@@ -1,5 +1,5 @@
 //! The owner's CLI API (`/api/admin/*` beyond machines): everything the hub's pages do,
-//! for `mixtaped` and scripts, as JSON.
+//! for `mxtp` and scripts, as JSON.
 //!
 //! Every route checks the owner's CLI token first (`Authorization: Bearer`, compared by
 //! SHA-256 hash in constant time in [`crate::tokens::CliTokens`]): no token, or a revoked
@@ -14,7 +14,7 @@
 //!   sends it as a delegated update, exactly like a save in the pages (decision 0108). It
 //!   can pause background sync.
 //! - It can never sign with a passkey, resume background sync, enrol or remove a passkey,
-//!   or get a new passkey list or a new mixtaped build to machines: those need the owner's
+//!   or get a new passkey list or a new mxtp build to machines: those need the owner's
 //!   tap on the hub, and a change waiting for one is answered with `needs_passkey: true`
 //!   and the hub's address.
 //! - It can set or remove an MCP key in the keystore (write-only): a key's value is never
@@ -179,7 +179,7 @@ fn read_answer(out: ToolOutcome) -> Response {
     }
 }
 
-/// What a CLI write did, for `mixtaped` to print and scripts to read.
+/// What a CLI write did, for `mxtp` to print and scripts to read.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Saved {
     /// A commit was made.

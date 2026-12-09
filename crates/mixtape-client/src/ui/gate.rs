@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 
 use super::{Clock, token};
 
-/// What `/alive` answers, so a second `mixtaped ui` knows the address is still Local Mixtape.
+/// What `/alive` answers, so a second `mxtp ui` knows the address is still Local Mixtape.
 pub(crate) const ALIVE: &str = "local-mixtape";
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \

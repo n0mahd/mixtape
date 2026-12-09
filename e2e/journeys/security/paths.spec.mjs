@@ -13,7 +13,7 @@ import { test, expect, shot } from "../../lib/owner.mjs";
 import { commitFiles, confirmReview, sendWithReview } from "../../lib/distribute.mjs";
 import {
   SENTINEL,
-  mixtaped,
+  mxtp,
   form,
   ownerSecrets,
   pairCodeFromUi,
@@ -238,8 +238,8 @@ test("a machine never installs the escaping hook or the linked-out skills", asyn
   // First: defence in depth at git checkout — both the hub tree pack and the git-remote
   // fallback refuse any tree carrying a symlink that escapes the repo (`skills/outside`,
   // `skills/outfile/SKILL.md`), installing nothing at all.
-  const refused = await mixtaped(m, "run");
-  test.info().attach("mixtaped run (unsafe tree)", { body: refused.out, contentType: "text/plain" });
+  const refused = await mxtp(m, "run");
+  test.info().attach("mxtp run (unsafe tree)", { body: refused.out, contentType: "text/plain" });
   expect(refused.out).toMatch(/unsafe tree: symlink .* escapes the tree/i);
   expect(m.exists(".claude/settings.json")).toBe(false);
   expect(m.link(".claude/skills/outside")).toBeNull();
@@ -247,7 +247,7 @@ test("a machine never installs the escaping hook or the linked-out skills", asyn
   expect(m.link(".claude/skills/dotenv")).toBeNull();
 
   // Second: once the escaping symlinks are removed so the tree passes git validation,
-  // mixtaped still skips the escaping hook (`run = "../../secret"`) and the hidden-file
+  // mxtp still skips the escaping hook (`run = "../../secret"`) and the hidden-file
   // symlink skill (`skills/dotenv/SKILL.md -> ../../.env`) while installing clean skills.
   fs.rmSync(path.join(world.knowledge, "skills/outside"), { force: true });
   fs.rmSync(path.join(world.knowledge, "skills/outfile"), { recursive: true, force: true });
@@ -256,9 +256,9 @@ test("a machine never installs the escaping hook or the linked-out skills", asyn
     execFileSync("git", args, { cwd: world.knowledge, env, stdio: "pipe" });
   await sendNow(owner);
 
-  const r = await mixtaped(m, "run");
-  test.info().attach("mixtaped run", { body: r.out, contentType: "text/plain" });
-  test.info().annotations.push({ type: "mixtaped", description: r.out.split("\n").filter((l) => /escape|outside|dotenv|problem/.test(l)).join(" | ") });
+  const r = await mxtp(m, "run");
+  test.info().attach("mxtp run", { body: r.out, contentType: "text/plain" });
+  test.info().annotations.push({ type: "mxtp", description: r.out.split("\n").filter((l) => /escape|outside|dotenv|problem/.test(l)).join(" | ") });
   expect(r.out).toMatch(/escape/);
   expect(r.out).toMatch(/must name a file in the hook's folder/);
   const settings = m.exists(".claude/settings.json") ? m.read(".claude/settings.json") : "";
@@ -275,7 +275,7 @@ test("a machine doesn't install a skill whose SKILL.md links to a hidden file", 
   test.info().annotations.push({
     type: "bug",
     description:
-      "mixtaped links ~/.claude/skills/dotenv although its SKILL.md is a link to the repo's .env; the hub skips and flags the same link. The agent then reads .env as a skill.",
+      "mxtp links ~/.claude/skills/dotenv although its SKILL.md is a link to the repo's .env; the hub skips and flags the same link. The agent then reads .env as a skill.",
   });
   const m = machineLaptop;
   const reads = m.exists(".claude/skills/dotenv/SKILL.md") ? m.read(".claude/skills/dotenv/SKILL.md") : "";
@@ -287,7 +287,7 @@ test("a machine doesn't install a skill whose SKILL.md links to a hidden file", 
 test("a machine skips a SKILL.md linked to a hidden file and names the skip", async () => {
   const m = machineLaptop;
   expect(m.link(".claude/skills/outfile")).toBeNull();
-  const status = await mixtaped(m, "status");
-  test.info().attach("mixtaped status", { body: status.out, contentType: "text/plain" });
+  const status = await mxtp(m, "status");
+  test.info().attach("mxtp status", { body: status.out, contentType: "text/plain" });
   expect(status.out).toMatch(/skill dotenv skipped: SKILL\.md \(external symlink\)/);
 });

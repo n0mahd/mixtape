@@ -1,7 +1,7 @@
 # Placements (where skills go, per-agent switches, project checkouts)
 
 `<knowledge>/mixtape/placements.toml` lists exceptions: agents a skill is off for and
-`only-projects`; Send carries it and mixtaped applies it, also in each project checkout
+`only-projects`; Send carries it and mxtp applies it, also in each project checkout
 (documents/skills.md, decision 0027).
 
 ## Routes
@@ -20,7 +20,7 @@
   commit (sent by background sync with no tap), back on the same list or page with the
   row left open; there is no "Turn X off?" page any more. An agent that reads the same folder as another and has no setting of its own shows a
   locked switch with the reason behind an ⓘ.
-- mixtaped: an agent a skill is off for gets no link, or, when it reads a folder that must
+- mxtp: an agent a skill is off for gets no link, or, when it reads a folder that must
   hold the skill for others, its own setting: Claude Code `skillOverrides`, Codex
   `[[skills.config]] enabled = false` (home and project skills, keyed by path), OpenCode
   `permission.skill.<name> = "deny"` (comments kept), Pi `-skills/<name>/SKILL.md`. The
@@ -59,7 +59,7 @@ second project, notes):
 `e2e/journeys/distribute/placements.spec.mjs` and `e2e/journeys/harnesses/harnesses.spec.mjs`:
 - switches in placements.toml reach each agent's own setting; the owner's entries stay
 - a switch flipped on the skill page reaches the machine's agent settings, and back (the
-  whole path in the UI: switch off → sent → `mixtaped run` → that agent no longer loads it;
+  whole path in the UI: switch off → sent → `mxtp run` → that agent no longer loads it;
   switch on → it loads it again, its other switch stays)
 - a checkout of shop gets its project skill linked, kept out of git
 - the real harnesses: a skill switched off for Claude Code, Codex and Pi isn't loaded by
@@ -85,13 +85,13 @@ second project, notes):
 - The solver usually needs no switch in the home folders (an off agent just gets no link);
   only OpenCode, which reads Claude's and Codex's folders, needs its `permission.skill`.
   The journey checks the outcome per agent (`sees`: a readable link and no switch) rather
-  than which mechanism mixtaped picked.
+  than which mechanism mxtp picked.
 - Switch names are short: "Claude uses pdf-tools", not "Claude Code". A switch on the
   list comes back to `/skills?scope=global&open=private%2Fdeploy&turned=…`: match `open=`
   URL-encoded. A row's drawer also holds Use in…'s `<summary>`, so open the row with
   `:scope > summary`. Switches show only for agents whose
   home folder exists on the hub's machine (`agentsOnHub` in `e2e/lib/library.mjs`).
 - Adding OpenCode's `permission.skill` after the owner's last key puts a comma before
-  their comment; the mixtaped journey allows exactly that change to their lines.
+  their comment; the mxtp journey allows exactly that change to their lines.
 - The all-agents switch on a list row sits outside the row's `<details>` (`form.row-switch`),
   so it works with the row closed.

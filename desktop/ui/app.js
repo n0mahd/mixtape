@@ -1,5 +1,5 @@
 // Mixtape desktop window. Every fact comes from the Rust side's commands; every string
-// from mixtaped or this machine is set with textContent, never parsed as HTML.
+// from mxtp or this machine is set with textContent, never parsed as HTML.
 "use strict";
 
 (function () {
@@ -105,7 +105,7 @@
     show($("top-nav"), !onboarding && !!s.hub_url);
     show($("onboarding"), onboarding);
     show($("dashboard"), !onboarding);
-    show($("no-mixtaped"), !s.mixtaped_found);
+    show($("no-mxtp"), !s.mxtp_found);
     show($("to-dashboard"), s.paired && onboardingForced);
     updatePairButton();
     if (!onboarding) renderDashboard(s);
@@ -147,25 +147,25 @@
     text($("dash-last-change"), ago(s.last_change_at));
     serviceLine($("dash-timer"), s.services.timer, "Every minute");
     serviceLine($("dash-wake"), s.services.wake, "On");
-    text($("dash-version"), s.mixtaped_version ? s.mixtaped_version.replace(/^mixtaped\s+/, "") : (s.mixtaped_found ? "—" : "Not installed"));
+    text($("dash-version"), s.mxtp_version ? s.mxtp_version.replace(/^mxtp\s+/, "") : (s.mxtp_found ? "—" : "Not installed"));
 
     var syncing = s.led === "syncing";
-    busy($("sync-go"), syncing || !s.mixtaped_found, syncing ? "Syncing…" : "Sync now");
+    busy($("sync-go"), syncing || !s.mxtp_found, syncing ? "Syncing…" : "Sync now");
     $("act-hub").disabled = !s.hub_url;
-    $("act-cli").disabled = !s.mixtaped_found;
+    $("act-cli").disabled = !s.mxtp_found;
 
     var c = s.cookies || { source: false, sink: false, cdp_port: 9223 };
     var pill = c.source && c.sink ? "Source + Sink" : (c.source ? "Source" : (c.sink ? "Sink" : "Off"));
     text($("cookies-pill"), pill);
     $("cookie-source-toggle").setAttribute("aria-checked", c.source ? "true" : "false");
     text($("cookie-source-state"), c.source ? "On" : "Off");
-    $("cookie-source-toggle").disabled = !s.mixtaped_found || cookieBusy;
+    $("cookie-source-toggle").disabled = !s.mxtp_found || cookieBusy;
     $("cookie-sink-toggle").setAttribute("aria-checked", c.sink ? "true" : "false");
     text($("cookie-sink-state"), c.sink ? "On" : "Off");
-    $("cookie-sink-toggle").disabled = !s.mixtaped_found || cookieBusy;
+    $("cookie-sink-toggle").disabled = !s.mxtp_found || cookieBusy;
     text($("cookie-sink-desc"), "Injects kept sites into local Chromium (port " + (c.cdp_port || 9223) + ").");
-    $("cookies-launch").disabled = !s.mixtaped_found || cookieBusy || !c.sink;
-    $("cookies-sync").disabled = !s.mixtaped_found || cookieBusy || (!c.source && !c.sink);
+    $("cookies-launch").disabled = !s.mxtp_found || cookieBusy || !c.sink;
+    $("cookies-sync").disabled = !s.mxtp_found || cookieBusy || (!c.source && !c.sink);
     $("cookies-hub").disabled = !s.hub_url;
     $("cookies-done").disabled = !s.hub_url;
     applyCookiesFocus(s);
@@ -268,7 +268,7 @@
   }
 
   function updatePairButton() {
-    var ready = !!pairFields() && !pairBusy && !!(status && status.mixtaped_found);
+    var ready = !!pairFields() && !pairBusy && !!(status && status.mxtp_found);
     $("pair-go").disabled = !ready;
   }
 
@@ -435,7 +435,7 @@
     show($("cli-output-wrap"), true);
     $("cli-output-wrap").open = true;
     invoke("cli_status").then(function (r) {
-      output($("cli-output-wrap"), $("cli-output"), "mixtaped status", r);
+      output($("cli-output-wrap"), $("cli-output"), "mxtp status", r);
     }, function (e) { toast(errorText(e)); }).then(function () { b.disabled = false; });
   }
 

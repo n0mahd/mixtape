@@ -87,7 +87,7 @@ impl StatKey {
 
     /// Whether this stat, read at `seen_ns` ([`ReadCache::now`] taken before reading),
     /// can stand for the bytes then read: it had last changed at least [`RACY_WINDOW`]
-    /// before. The one settle rule for the hub's page cache and mixtaped's memory.
+    /// before. The one settle rule for the hub's page cache and mxtp's memory.
     #[must_use]
     pub fn settled_at(&self, seen_ns: i128) -> bool {
         settled(self.changed_ns(), seen_ns)

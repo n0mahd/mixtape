@@ -1,4 +1,4 @@
-//! Fingerprints of real folders, to tell an exact copy of what Mixtape holds (which mixtaped
+//! Fingerprints of real folders, to tell an exact copy of what Mixtape holds (which mxtp
 //! may replace with its link) from anything else (which it never touches). Bounded, and
 //! never follows a link.
 

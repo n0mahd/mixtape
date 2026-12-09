@@ -51,10 +51,10 @@ OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook en
 - **From the CLI:**
 
 ```sh
-mixtaped hooks list --json
-mixtaped hooks show block-force-push
-mixtaped hooks import --all
-mixtaped hooks remove block-force-push
+mxtp hooks list --json
+mxtp hooks show block-force-push
+mxtp hooks import --all
+mxtp hooks remove block-force-push
 ```
 
 - **Project hooks:** edit `.agents/hooks/<name>/` directly inside the project repository and commit to `main`.
@@ -63,8 +63,8 @@ mixtaped hooks remove block-force-push
 
 Mixtape carries a hook's script inside `hooks/<name>/` rather than referencing loose paths on a single machine:
 
-- **Executable bit required:** if a hook script committed by hand is not marked executable (`chmod +x`), `mixtaped` skips it and flags it until fixed.
+- **Executable bit required:** if a hook script committed by hand is not marked executable (`chmod +x`), `mxtp` skips it and flags it until fixed.
 - **No escaping symlinks:** a hook folder or script that is a symlink (or contains one) is skipped.
 - **Secret detection:** importing or saving a hook runs Mixtape's secret detector and refuses scripts containing credential shapes.
 - **Machine-only skips:** if a hook references a script that only exists on another machine, or is limited via `machines = [...]`, skipping it on other machines is normal and never shown as a red fault on the Machines page.
-- **Non-destructive config writes:** `mixtaped` marks every hook entry it writes (trailing `# mixtape:<name>` in shell commands, or top-level key `mixtape:<name>` in Antigravity) so your hand-edited hooks in the same config file are always preserved.
+- **Non-destructive config writes:** `mxtp` marks every hook entry it writes (trailing `# mixtape:<name>` in shell commands, or top-level key `mixtape:<name>` in Antigravity) so your hand-edited hooks in the same config file are always preserved.

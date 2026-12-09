@@ -1,4 +1,4 @@
-//! What mixtaped and the hub say on `POST /api/cookies/sync` (protocol
+//! What mxtp and the hub say on `POST /api/cookies/sync` (protocol
 //! [`mixtape_core::cookies::PROTOCOL`]). The client (`mixtape-client/src/cookies/wire.rs`)
 //! speaks the same JSON.
 //!

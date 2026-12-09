@@ -163,7 +163,7 @@ impl World {
         }
     }
 
-    /// Runs a pass and keeps the resulting state, as `mixtaped run` does.
+    /// Runs a pass and keeps the resulting state, as `mxtp run` does.
     fn run(&mut self, release: &SignedRelease, dry_run: bool) -> Pass {
         let pass = pass::run(
             &self.paths,
@@ -347,7 +347,7 @@ fn own_folders_and_foreign_links_stay_and_adopted_links_move() {
                 "Replaced by links to Mixtape's copies: ~/.agents/skills/alpha (was a link to {}). Nothing else of yours was deleted; ~/.claude/CLAUDE.md gained one import line.",
                 w.adopt.join("alpha").display()
             ),
-            "Left 2 things alone because Mixtape doesn't manage them; `mixtaped status` lists them."
+            "Left 2 things alone because Mixtape doesn't manage them; `mxtp status` lists them."
                 .to_owned(),
         ]
     );
@@ -406,7 +406,7 @@ fn the_summary_says_when_no_agent_is_set_up() {
     assert_eq!(
         pass.summary,
         vec![
-            "Update 1 has nothing to link here: no agents are set up for this login yet. mixtaped links them on its next run after you install one."
+            "Update 1 has nothing to link here: no agents are set up for this login yet. mxtp links them on its next run after you install one."
         ]
     );
 }
@@ -1062,7 +1062,7 @@ fn an_unpaired_login_is_told_how_to_pair() {
             e.contains(file),
             "error should name the missing file {file}: {e}"
         );
-        assert!(e.contains("mixtaped pair <hub-url> <code>"), "{e}");
+        assert!(e.contains("mxtp pair <hub-url> <code>"), "{e}");
     }
 }
 
@@ -1706,7 +1706,7 @@ fn the_first_edit_of_an_agents_file_keeps_a_copy_once() {
     write(&h.join(".pi/agent/mcp.json"), "{\"settings\": {}}\n");
     let pass = w.run(&signed(&w.manifest(1, &[&key]), &key), false);
     assert!(!pass.failed, "{:?}", pass.problems);
-    // mixtaped keeps its copies with the others it keeps (crate::keep), and reports them.
+    // mxtp keeps its copies with the others it keeps (crate::keep), and reports them.
     let copy_of = |pass: &Pass, original: &str| {
         pass.report
             .kept
@@ -1758,7 +1758,7 @@ fn a_dry_run_names_every_destructive_step() {
     let next = signed(&w.manifest(2, &[&key]), &key);
     let copies = w.paths.sources.join("knowledge");
     git(&copies, &["fetch", "-q", "origin"]);
-    // Copies are read-only; this stands in for mixtaped's own checkout.
+    // Copies are read-only; this stands in for mxtp's own checkout.
     let ok = Command::new("chmod")
         .args(["-R", "u+w"])
         .arg(&copies)
@@ -1770,7 +1770,7 @@ fn a_dry_run_names_every_destructive_step() {
         &copies,
         &["checkout", "-q", "--detach", w.sources[0].commit.as_str()],
     );
-    // As mixtaped's own checkout would record it, so the copy holds no edits of its own.
+    // As mxtp's own checkout would record it, so the copy holds no edits of its own.
     git(
         &copies,
         &[
@@ -1893,14 +1893,14 @@ fn a_skill_holding_files_an_agent_starts_by_itself_is_not_installed() {
     }
 }
 
-/// Makes `dir` a git checkout at a commit holding everything in it, as mixtaped's copies are.
+/// Makes `dir` a git checkout at a commit holding everything in it, as mxtp's copies are.
 fn check_in(dir: &Path) {
     git(dir, &["init", "--quiet"]);
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "--quiet", "--allow-empty", "-m", "copy"]);
 }
 
-/// A knowledge copy as mixtaped keeps it: a git checkout of `files`.
+/// A knowledge copy as mxtp keeps it: a git checkout of `files`.
 fn committed_copy(dir: &Path, files: &[(&str, &str)]) {
     fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "--quiet"]);
@@ -2120,7 +2120,7 @@ machines = ["desk"]
     for text in [&codex, &antigravity] {
         assert!(!text.contains("gateway"), "{text}");
     }
-    // The token is only in mixtaped's own files.
+    // The token is only in mxtp's own files.
     for file in [
         ".claude/skills/mixtape-mcp/.mcp.json",
         ".pi/agent/mcp.json",

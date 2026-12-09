@@ -71,7 +71,7 @@ A note's page → **Delete note** → **Delete**. Memory → **Select** → tick
 
 ## Journeys
 `e2e/journeys/day-in-the-life/memory-return.spec.mjs`:
-- laptop's mixtaped sends its notes once; a note with a key stays there
+- laptop's mxtp sends its notes once; a note with a key stays there
 - the hub refuses a note holding a key, even sent by hand
 - Home's To review leads to Memory, where each note shows with a preview
 - Import commits the note and sends it with a tap; Decline drops the other
@@ -112,9 +112,9 @@ Visual baselines for Memory with Select on and the confirm page.
   `import.md`; bringing one in while sync is Live sends it with no tap in
   `day-in-the-life/multi-machine-day.spec.mjs`.
 
-- Notes from another machine whose mixtaped predates the way back still show only as
+- Notes from another machine whose mxtp predates the way back still show only as
   Home's "2 notes on laptop aren't in Mixtape yet" (to `/memory#outside`, which lists only
-  the hub's own notes); updating mixtaped there turns them into proposals.
+  the hub's own notes); updating mxtp there turns them into proposals.
 - Non-note proposals (skills, subagents, hooks from Local Mixtape) are covered by unit
   tests only; no journey drives `/proposals` with them yet.
 

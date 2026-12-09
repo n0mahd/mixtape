@@ -1,8 +1,8 @@
-//! What `mixtaped daemon` remembers between its passes, in memory only.
+//! What `mxtp daemon` remembers between its passes, in memory only.
 //!
 //! Nothing here is ever written to disk: a remembered fingerprint in a file could be
 //! forged by anything that can write the home, and a pass with nothing to do writes nothing
-//! (decision 0042). A one-shot `mixtaped run` starts [`Warm::cold`], which remembers
+//! (decision 0042). A one-shot `mxtp run` starts [`Warm::cold`], which remembers
 //! nothing and changes nothing about how a pass works.
 //!
 //! Two things are remembered:
@@ -40,7 +40,7 @@ pub const FULL_EVERY: Duration = Duration::from_mins(10);
 /// At most this many entries are stamped in one copy or folder; past it nothing is kept.
 const MAX_STAMPED: usize = 50_000;
 
-/// What `mixtaped daemon` keeps between passes. [`Warm::cold`] (the default) keeps nothing.
+/// What `mxtp daemon` keeps between passes. [`Warm::cold`] (the default) keeps nothing.
 #[derive(Debug, Default)]
 pub struct Warm {
     enabled: bool,
@@ -91,7 +91,7 @@ impl Warm {
     }
 
     /// Keeps stamps however new their entries are. Only for tests, which can't wait two
-    /// seconds after every change; `mixtaped daemon` never does this.
+    /// seconds after every change; `mxtp daemon` never does this.
     #[must_use]
     pub fn trusting_fresh_stamps(mut self) -> Self {
         self.trust_fresh = true;
@@ -409,7 +409,7 @@ fn object_id(text: &str) -> Option<String> {
         .then(|| t.to_owned())
 }
 
-/// The commit a copy's `HEAD` names when it is detached (every copy mixtaped checks out
+/// The commit a copy's `HEAD` names when it is detached (every copy mxtp checks out
 /// is), read straight from `.git/HEAD`.
 #[must_use]
 pub(crate) fn head_commit(dir: &Path) -> Option<String> {

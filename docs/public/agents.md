@@ -20,7 +20,7 @@ When you need up-to-date Mixtape documentation, fetch plain Markdown instead of 
 
 When a user asks you to add, edit, toggle, or remove a skill, global instruction, memory note, hook, or MCP server, **make the change on the hub**, never in local agent folders.
 
-These paths are managed copies or symlinks maintained by `mixtaped`:
+These paths are managed copies or symlinks maintained by `mxtp`:
 
 - `~/.local/share/mixtape/` (read-only synced copies and built-in skills)
 - `~/.claude/skills/`, `~/.agents/skills/`, `~/.codex/`, `~/.config/opencode/`, `~/.pi/`, `~/.gemini/config/`, `~/.gemini/skills/`, `~/.copilot/`, `~/.grok/`, `~/.cursor/skills/`, `~/.kiro/`
@@ -38,24 +38,24 @@ Every paired machine has access to the `mixtape` MCP server (via `<hub>/gateway/
 
 See the complete schema for every tool in [Built-in MCP Server Reference](/mcp-tools/).
 
-## Rule 3: Use `mixtaped` CLI when MCP is unavailable or scripting
+## Rule 3: Use `mxtp` CLI when MCP is unavailable or scripting
 
-If the current harness does not connect to the `mixtape` MCP server (for example Codex or Antigravity, or inside a shell script), use the `mixtaped` CLI. It requires a CLI token saved once via `mixtaped login <hub-url>`.
+If the current harness does not connect to the `mixtape` MCP server (for example Codex or Antigravity, or inside a shell script), use the `mxtp` CLI. It requires a CLI token saved once via `mxtp login <hub-url>`.
 
 Pass `--json` to any read command for structured machine output:
 
 ```sh
-mixtaped skills list --json
-mixtaped skills show my-skill --json
-mixtaped skills add ./my-skill
-mixtaped skills add owner/repo --name pdf
-mixtaped skills edit my-skill --file ./SKILL.md
-mixtaped skills toggle my-skill --agent codex --off
-mixtaped instructions set global --file ./AGENTS.md
-mixtaped memory set deploy-notes --file ./deploy-notes.md
-mixtaped proposals list --json
-mixtaped sync status --json
-mixtaped status
+mxtp skills list --json
+mxtp skills show my-skill --json
+mxtp skills add ./my-skill
+mxtp skills add owner/repo --name pdf
+mxtp skills edit my-skill --file ./SKILL.md
+mxtp skills toggle my-skill --agent codex --off
+mxtp instructions set global --file ./AGENTS.md
+mxtp memory set deploy-notes --file ./deploy-notes.md
+mxtp proposals list --json
+mxtp sync status --json
+mxtp status
 ```
 
 See the full command list in [CLI Reference](/cli/).
@@ -64,15 +64,15 @@ See the full command list in [CLI Reference](/cli/).
 
 - **Background sync:** When the user's hub has background sync enabled, MCP and CLI writes sync to all paired machines automatically (the write response includes `"syncing": true`). Report plainly: *"Saved to your Mixtape hub; it syncs to your machines on its own."* Changes only wait for the owner when background sync is paused (`"syncing": false`), in which case relay the answer's `next_step`.
 - **Paused sync:** If the hub responds that sync is paused, tell the user to resume background sync in **Settings → Background sync** on the hub (a CLI token or MCP call cannot resume sync).
-- **Owner-only boundaries:** Adding or removing passkeys, resuming background sync, and publishing new `mixtaped` binary digests always require the owner's passkey in the hub UI.
-- **Never handle raw secrets:** Never write API keys or tokens into `mcp.toml`, skills, memory notes, hooks, or chat. Instruct the user to store secrets in **MCP → Secrets** on the hub or run `mixtaped mcp secrets set <name>` themselves (it reads from stdin or a hidden prompt), then reference `{secret:<name>}` (for `hub` servers) or `key = "<name>"` (for `remote` servers).
+- **Owner-only boundaries:** Adding or removing passkeys, resuming background sync, and publishing new `mxtp` binary digests always require the owner's passkey in the hub UI.
+- **Never handle raw secrets:** Never write API keys or tokens into `mcp.toml`, skills, memory notes, hooks, or chat. Instruct the user to store secrets in **MCP → Secrets** on the hub or run `mxtp mcp secrets set <name>` themselves (it reads from stdin or a hidden prompt), then reference `{secret:<name>}` (for `hub` servers) or `key = "<name>"` (for `remote` servers).
 - **Respect hub refusals:** If the hub refuses a write (secret detected, invalid hook manifest, flagged GitHub skill, dirty project file, or branch other than `main`), report the exact reason to the user rather than working around it locally.
 
 ## Artifacts
 
 When the owner has turned on [Artifacts](/artifacts/), publish pages you make for the user to the hub instead of handing them a file path:
 
-- Publish with `publish_artifact`, or from a shell with `mixtaped artifacts publish <folder|file> --slug <name>`, and give the user the hub link from the answer.
+- Publish with `publish_artifact`, or from a shell with `mxtp artifacts publish <folder|file> --slug <name>`, and give the user the hub link from the answer.
 - Use relative links between files. Text that looks like a key, token or password refuses the publish.
 - To address the owner's review notes, read them with `list_artifact_comments`, publish a new version, then answer with `reply_artifact_comment`.
 - A publish to a public or shared artifact lands in **preview**; tell the user it is waiting for them to promote it. You can't change visibility, share links, domains, or delete artifacts.

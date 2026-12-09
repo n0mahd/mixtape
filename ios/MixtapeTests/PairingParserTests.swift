@@ -2,7 +2,15 @@ import XCTest
 @testable import Mixtape
 
 final class PairingParserTests: XCTestCase {
-    func testParsesFullMixtapedPairCommand() {
+    func testParsesFullMxtpPairCommand() {
+        let result = PairingParser.parseCommand("  mxtp pair https://hub.example.ts.net:7443/ ab12cd \n")
+        XCTAssertEqual(
+            result,
+            .success(PairingInput(hubURL: "https://hub.example.ts.net:7443", code: "AB12CD"))
+        )
+    }
+
+    func testParsesLegacyMixtapedPairCommand() {
         let result = PairingParser.parseCommand("  mixtaped pair https://hub.example.ts.net:7443/ ab12cd \n")
         XCTAssertEqual(
             result,
@@ -11,7 +19,7 @@ final class PairingParserTests: XCTestCase {
     }
 
     func testParsesQuotedCommandAndStripsPath() {
-        let result = PairingParser.parseCommand("mixtaped pair 'https://HUB.Example.ts.net:7443/machines' \"xy-99-za\"")
+        let result = PairingParser.parseCommand("mxtp pair 'https://HUB.Example.ts.net:7443/machines' \"xy-99-za\"")
         XCTAssertEqual(
             result,
             .success(PairingInput(hubURL: "https://hub.example.ts.net:7443", code: "XY99ZA"))
@@ -32,7 +40,7 @@ final class PairingParserTests: XCTestCase {
     }
 
     func testRejectsMissingCode() {
-        let result = PairingParser.parseCommand("mixtaped pair https://hub.example.ts.net:7443")
+        let result = PairingParser.parseCommand("mxtp pair https://hub.example.ts.net:7443")
         XCTAssertEqual(result, .failure(.missingCode))
     }
 

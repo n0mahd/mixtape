@@ -130,7 +130,7 @@ pub enum DelegationScope {
     /// Seamless background sync (decision 0108): every content and config change (skills,
     /// instructions, memory, hooks, MCP servers, scripts, projects, sources), including
     /// the first update a newly paired machine takes. Never a change to the trusted owner
-    /// passkeys or to the mixtaped builds machines run: those always need the owner's own
+    /// passkeys or to the mxtp builds machines run: those always need the owner's own
     /// passkey signature over the update.
     #[serde(rename = "full")]
     Full,
@@ -327,7 +327,7 @@ impl Source {
 /// An owner passkey's public key, so clients can check later releases. A release can add
 /// or drop keys; the client only trusts a new set once a release signed by a key it
 /// already trusts carries it. The one owner-key type: the hub's signer makes these,
-/// manifests and mixtaped's state carry them, and `mixtape-verify` checks signatures with them.
+/// manifests and mxtp's state carry them, and `mixtape-verify` checks signatures with them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerKey {
     /// Credential id, base64url without padding.
@@ -421,7 +421,7 @@ pub struct Manifest {
     /// Omitted when `None` for full backward compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegations_not_before: Option<u64>,
-    /// The mixtaped builds machines should run, by target ([`CLIENT_TARGETS`]). Only the
+    /// The mxtp builds machines should run, by target ([`CLIENT_TARGETS`]). Only the
     /// owner's passkey changes them: a delegated update carries the previous ones forward
     /// unchanged, and machines refuse one that doesn't. Left out when empty, so updates
     /// without builds keep their bytes; older clients ignore the field.
@@ -429,7 +429,7 @@ pub struct Manifest {
     pub client_builds: BTreeMap<String, ClientBuild>,
 }
 
-/// The machines mixtaped is built for, as they name a build (`mixtaped-<target>` in the
+/// The machines mxtp is built for, as they name a build (`mxtp-<target>` in the
 /// hub's `dist/` folder) and as keys of [`Manifest::client_builds`].
 pub const CLIENT_TARGETS: [&str; 4] = [
     "linux-x86_64",
@@ -438,8 +438,8 @@ pub const CLIENT_TARGETS: [&str; 4] = [
     "macos-x86_64",
 ];
 
-/// One mixtaped build an update names, by the SHA-256 of its exact bytes. Only an update the
-/// owner's passkey signed may change these (decision "Signed self-updating mixtaped"): a
+/// One mxtp build an update names, by the SHA-256 of its exact bytes. Only an update the
+/// owner's passkey signed may change these (decision "Signed self-updating mxtp"): a
 /// machine swaps its own client only for a build whose digest the owner signed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientBuild {
@@ -552,9 +552,9 @@ pub enum ReleaseRejected {
     DuplicateSource,
     #[error("release was signed for hub {got}, not {expected}")]
     WrongHub { expected: String, got: String },
-    #[error("release names a mixtaped build for an unknown target {0:?}")]
+    #[error("release names an mxtp build for an unknown target {0:?}")]
     UnknownClientTarget(String),
-    #[error("release names a mixtaped build for {0} whose SHA-256 isn't 64 lowercase hex digits")]
+    #[error("release names an mxtp build for {0} whose SHA-256 isn't 64 lowercase hex digits")]
     BadClientDigest(String),
 }
 

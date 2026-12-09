@@ -56,7 +56,7 @@
   for skills installed with `npx skills`; a **Conflict** mark for same-named skills with
   different text; **Needs attention** with a reason per skill; a skill no machine will
   install (a link out of its own folder) is flagged "Machines skip it" (a project's skill
-  "Not linked for every agent") with mixtaped's reason.
+  "Not linked for every agent") with mxtp's reason.
 - File viewer: the skill page lists its files; a text file opens read only (bounded,
   escaped); only files the catalog listed open, so `..`, links and made-up paths are 404.
 - Skill files (signed in): **Edit** any other text file (the pencil beside its

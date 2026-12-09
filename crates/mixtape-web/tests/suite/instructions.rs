@@ -265,7 +265,7 @@ async fn use_global_instead_adds_the_agents_text_to_global() {
         format!("{GLOBAL}\n<!-- mixtape: from ~/.codex/AGENTS.md -->\n\nUse rg.\n")
     );
     assert_eq!(commits(&h.knowledge), before + 1);
-    // The hub leaves the machine's file to mixtaped.
+    // The hub leaves the machine's file to mxtp.
     assert_eq!(read(&h.home.join(".codex/AGENTS.md")), "Use rg.\n");
     // Again: Global holds it all now, so nothing more is added.
     let again = confirm(&h, "/instructions/global/codex/use-global", &[]).await;
@@ -479,18 +479,18 @@ async fn refusals_change_nothing() {
     assert_eq!(commits(&h.knowledge), 1);
 }
 
-/// mixtaped's copy of Global on a hub machine that also runs mixtaped.
-const MIXTAPED_GLOBAL: &str = ".local/share/mixtape/sources/knowledge/AGENTS.md";
+/// mxtp's copy of Global on a hub machine that also runs mxtp.
+const MXTP_GLOBAL: &str = ".local/share/mixtape/sources/knowledge/AGENTS.md";
 
 #[tokio::test]
-async fn use_global_instead_drops_mixtapeds_import_too() {
+async fn use_global_instead_drops_mxtps_import_too() {
     let h = hub(&[("AGENTS.md", "# Shop\n")]);
-    let copy = h.home.join(MIXTAPED_GLOBAL);
+    let copy = h.home.join(MXTP_GLOBAL);
     fs::create_dir_all(copy.parent().unwrap()).unwrap();
     fs::write(&copy, GLOBAL).unwrap();
     fs::write(
         h.home.join(".claude/CLAUDE.md"),
-        format!("@~/{MIXTAPED_GLOBAL}\nPrefer rg.\n"),
+        format!("@~/{MXTP_GLOBAL}\nPrefer rg.\n"),
     )
     .unwrap();
     let res = confirm(&h, "/instructions/global/claude-code/use-global", &[]).await;
@@ -504,15 +504,15 @@ async fn use_global_instead_drops_mixtapeds_import_too() {
 
 #[tokio::test]
 async fn move_to_global_drops_every_import_of_global() {
-    // Imports of Global by mixtaped's copy and through a link to the knowledge repo.
+    // Imports of Global by mxtp's copy and through a link to the knowledge repo.
     let h = hub(&[("README.md", "Shop.\n")]);
-    let copy = h.home.join(MIXTAPED_GLOBAL);
+    let copy = h.home.join(MXTP_GLOBAL);
     fs::create_dir_all(copy.parent().unwrap()).unwrap();
     fs::write(&copy, GLOBAL).unwrap();
     std::os::unix::fs::symlink(&h.knowledge, h.home.join("K")).unwrap();
     fs::write(
         h.project.join("AGENTS.md"),
-        format!("@~/{MIXTAPED_GLOBAL}\n@~/K/AGENTS.md\nUse pnpm.\n"),
+        format!("@~/{MXTP_GLOBAL}\n@~/K/AGENTS.md\nUse pnpm.\n"),
     )
     .unwrap();
     git(&h.project, &["add", "-A"]);

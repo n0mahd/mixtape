@@ -1,5 +1,5 @@
 //! Reads `mcp.toml` (the shapes and rules are `mixtape_core::catalog::mcp`'s). Shared by the
-//! hub's catalog and mixtaped, so both judge a server the same way.
+//! hub's catalog and mxtp, so both judge a server the same way.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -83,7 +83,7 @@ fn shown_name(name: &str) -> String {
 /// What `mcp.toml` gave.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct McpList {
-    /// How `mixtaped` exposes gateway servers to harnesses (`per-server` or `unified`).
+    /// How `mxtp` exposes gateway servers to harnesses (`per-server` or `unified`).
     pub gateway_mode: GatewayMode,
     /// Local servers: each machine starts them itself.
     pub servers: Vec<LocalServer>,
@@ -228,7 +228,7 @@ impl Unpinned {
     }
 
     /// As the hub knows it: its own checkouts (and their remotes), the knowledge folder by
-    /// its usual name, and where mixtaped keeps its copies on a machine.
+    /// its usual name, and where mxtp keeps its copies on a machine.
     #[must_use]
     pub fn for_hub(sources: &crate::Sources) -> Self {
         let mut roots = vec![
@@ -759,7 +759,7 @@ fn server_table(input: &ServerInput) -> toml_edit::Table {
     t
 }
 
-/// Checks one server as mixtaped will, before anything is written.
+/// Checks one server as mxtp will, before anything is written.
 ///
 /// # Errors
 /// The name isn't a slug, a value looks like a key, or the server is otherwise invalid.
@@ -840,7 +840,7 @@ pub fn set_server(
     }
     servers.insert(name, toml_edit::Item::Table(table));
     let out = doc.to_string();
-    // The whole file must still read as mixtaped reads it, with this server valid.
+    // The whole file must still read as mxtp reads it, with this server valid.
     let list =
         parse_mcp(&out).map_err(|e| EditRefused(format!("mcp.toml wouldn't be valid: {e}")))?;
     if !list.servers.iter().any(|s| s.name.as_str() == name) {
@@ -852,7 +852,7 @@ pub fn set_server(
 }
 
 /// `text` with a new hub or remote server `name` added at the end as `table`, as Bring in
-/// makes it. The whole file must still read as mixtaped and the hub read it, with this server
+/// makes it. The whole file must still read as mxtp and the hub read it, with this server
 /// valid and no value that looks like a key.
 ///
 /// # Errors

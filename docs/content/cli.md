@@ -25,7 +25,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp t3-overlay [--port 47391]` | Start the loopback zero-fork Mixtape overlay proxy for T3 Code (`View → Use Custom Frontend…`), printing its URL and ML-DSA-44 fingerprint. Can also auto-start with `mxtp daemon` via `[t3] overlay = true` in `client.toml`. |
 | `mxtp dream status` | Show Memory Dreaming policy, assigned machine and agent, local sessions since the last dream, due state, and latest run summary. |
 | `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one Memory Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub. |
-| `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mixtaped.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
+| `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mxtp.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
 | `mxtp --version` | Print the installed `mxtp` version. |
 
 ## `mxtp` — authenticating to the hub CLI API

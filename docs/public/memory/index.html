@@ -100,26 +100,26 @@
         <p>Memory holds durable context your agents should remember across sessions and machines: personal preferences, project architecture notes, operational procedures, and feedback from past corrections.</p>
 <h2 id="store-memory-in-your-knowledge-repo">Store memory in your knowledge repo<a class="heading-anchor" href="#store-memory-in-your-knowledge-repo" aria-label="Link to Store memory in your knowledge repo">#</a></h2>
 <p>Shared memory notes live as plain markdown files under <code>&lt;knowledge&gt;/memory/</code> (for example <code>memory/deploy-notes.md</code> or nested paths like <code>memory/hosts/laptop/disk.md</code>). Notes can include optional YAML frontmatter (<code>type</code>: <code>user</code>, <code>feedback</code>, <code>project</code>, or <code>reference</code>, and <code>host</code>: <code>all</code> or a machine name) so the hub and agents can filter them cleanly.</p>
-<p>Every edit made through the hub UI, CLI (<code>mixtaped memory set</code>), or the built-in <code>mixtape</code> MCP server (<code>upsert_memory</code>) is committed directly to git.</p>
+<p>Every edit made through the hub UI, CLI (<code>mxtp memory set</code>), or the built-in <code>mixtape</code> MCP server (<code>upsert_memory</code>) is committed directly to git.</p>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh"># List memory notes
-mixtaped memory list --json
+mxtp memory list --json
 
 # Read a note
-mixtaped memory show deploy-notes
+mxtp memory show deploy-notes
 
 # Write or update a note from a file or stdin
-mixtaped memory set deploy-notes --file ./deploy-notes.md
+mxtp memory set deploy-notes --file ./deploy-notes.md
 
 # Delete a note (refuses git-ignored files so nothing is lost)
-mixtaped memory remove deploy-notes</code></pre></div>
+mxtp memory remove deploy-notes</code></pre></div>
 <h2 id="cross-machine-memory-return-proposals">Cross-machine memory return (Proposals)<a class="heading-anchor" href="#cross-machine-memory-return-proposals" aria-label="Link to Cross-machine memory return (Proposals)">#</a></h2>
-<p>Agents like Claude Code write per-project memory notes locally on whichever machine you happen to be using. Because paired machines never push directly to your hub's git repository without review, <code>mixtaped</code> sends notes that Mixtape does not yet have back to the hub as <strong>Proposals</strong>:</p>
-<ol><li>On a paired machine, <code>mixtaped</code> scans local Claude Code memory notes (and any items you submit through Local Mixtape's <code>mixtaped ui</code>).</li><li>Proposals are sent to the hub (<code>POST /api/proposals</code>) — or queued in <code>~/.local/state/mixtape-client/outbox/</code> (mode <code>0600</code>) when offline and flushed on the next run.</li><li>On the hub, pending proposals are held outside git in <code>&lt;state_dir&gt;/proposals.json</code> and appear on <strong>Home → To review</strong> and under <strong>Memory → From your machines</strong> (never as red machine faults on the Machines page).</li><li>Each proposal shows which machine and login sent it, rendered safely as escaped text with scanner flags highlighted and hub-computed diffs.</li><li><strong>Import</strong> (or <code>mixtaped proposals approve &lt;id&gt;</code>) commits the note to your knowledge repo; <strong>Decline</strong> (<code>mixtaped proposals decline &lt;id&gt;</code>) deletes the staged proposal.</li></ol>
-<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>If a machine has its own local checkout of your knowledge repo, you can set <code>memory_store = &quot;~/Knowledge&quot;</code> in <code>~/.config/mixtape/client.toml</code> (or pass <code>--memory-store ~/Knowledge</code> to <code>mixtaped pair</code>) so Claude Code's per-repo memory folders link directly into that checkout.</p></aside>
+<p>Agents like Claude Code write per-project memory notes locally on whichever machine you happen to be using. Because paired machines never push directly to your hub's git repository without review, <code>mxtp</code> sends notes that Mixtape does not yet have back to the hub as <strong>Proposals</strong>:</p>
+<ol><li>On a paired machine, <code>mxtp</code> scans local Claude Code memory notes (and any items you submit through Local Mixtape's <code>mxtp ui</code>).</li><li>Proposals are sent to the hub (<code>POST /api/proposals</code>) — or queued in <code>~/.local/state/mixtape-client/outbox/</code> (mode <code>0600</code>) when offline and flushed on the next run.</li><li>On the hub, pending proposals are held outside git in <code>&lt;state_dir&gt;/proposals.json</code> and appear on <strong>Home → To review</strong> and under <strong>Memory → From your machines</strong> (never as red machine faults on the Machines page).</li><li>Each proposal shows which machine and login sent it, rendered safely as escaped text with scanner flags highlighted and hub-computed diffs.</li><li><strong>Import</strong> (or <code>mxtp proposals approve &lt;id&gt;</code>) commits the note to your knowledge repo; <strong>Decline</strong> (<code>mxtp proposals decline &lt;id&gt;</code>) deletes the staged proposal.</li></ol>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>If a machine has its own local checkout of your knowledge repo, you can set <code>memory_store = &quot;~/Knowledge&quot;</code> in <code>~/.config/mixtape/client.toml</code> (or pass <code>--memory-store ~/Knowledge</code> to <code>mxtp pair</code>) so Claude Code's per-repo memory folders link directly into that checkout.</p></aside>
 <h2 id="managing-proposals-from-the-cli">Managing proposals from the CLI<a class="heading-anchor" href="#managing-proposals-from-the-cli" aria-label="Link to Managing proposals from the CLI">#</a></h2>
-<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped proposals list --json
-mixtaped proposals approve &lt;id&gt;
-mixtaped proposals decline &lt;id&gt;</code></pre></div>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp proposals list --json
+mxtp proposals approve &lt;id&gt;
+mxtp proposals decline &lt;id&gt;</code></pre></div>
 <h2 id="memory-dreaming">Memory Dreaming<a class="heading-anchor" href="#memory-dreaming" aria-label="Link to Memory Dreaming">#</a></h2>
 <p>Memory Dreaming keeps your shared memory store compact, accurate, and contradiction-free by periodically consolidating recent agent sessions, pending proposals, and outside notes.</p>
 <h3 id="enabling-and-scheduling-on-the-hub">Enabling and scheduling on the hub<a class="heading-anchor" href="#enabling-and-scheduling-on-the-hub" aria-label="Link to Enabling and scheduling on the hub">#</a></h3>

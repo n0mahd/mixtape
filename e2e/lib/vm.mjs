@@ -34,8 +34,8 @@ export const GUEST_HOME = `/home/${USER}`;
 export const DISTROS = ["ubuntu", "debian", "arch"];
 export const golden = (distro) => path.join(CACHE, `${distro}.golden.qcow2`);
 
-/** The static mixtaped the guests run: any glibc, or none, can start it. */
-export const MUSL_MIXTAPED = path.join(REPO, "target/x86_64-unknown-linux-musl/release/mixtaped");
+/** The static mxtp the guests run: any glibc, or none, can start it. */
+export const MUSL_MIXTAPED = path.join(REPO, "target/x86_64-unknown-linux-musl/release/mxtp");
 
 const onPath = (cmd, dirs = process.env.PATH.split(":")) =>
   dirs
@@ -82,8 +82,8 @@ export function checkVmEnv(distros = DISTROS) {
 }
 
 /**
- * Global setup for the VM config: the hub and debug mixtaped as usual, then a static musl
- * mixtaped for the guests (cargo zigbuild when installed, else cargo with musl-tools).
+ * Global setup for the VM config: the hub and debug mxtp as usual, then a static musl
+ * mxtp for the guests (cargo zigbuild when installed, else cargo with musl-tools).
  * `MIXTAPE_VM_MIXTAPED` names a prebuilt one instead.
  */
 export function buildForVms() {
@@ -97,17 +97,17 @@ export function buildForVms() {
     execFileSync("cargo", zig ? ["zigbuild", ...args] : ["build", ...args], { cwd: REPO, stdio: "inherit" });
   } catch {
     throw new Error(
-      "Couldn't build the static mixtaped the VMs run. Install the target (rustup target add x86_64-unknown-linux-musl) " +
+      "Couldn't build the static mxtp the VMs run. Install the target (rustup target add x86_64-unknown-linux-musl) " +
         "and either musl-tools (Debian/Ubuntu) or cargo-zigbuild with zig, or set MIXTAPE_VM_MIXTAPED to a static build.",
     );
   }
 }
 
-/** The mixtaped build the guests get. */
+/** The mxtp build the guests get. */
 export const guestMixtaped = () => process.env.MIXTAPE_VM_MIXTAPED ?? MUSL_MIXTAPED;
 
 /**
- * Puts the guests' mixtaped where the hub hands builds out (in place of the debug build
+ * Puts the guests' mxtp where the hub hands builds out (in place of the debug build
  * the world starts with), as the owner would after the musl build in the hub guide.
  * Returns its path and SHA-256.
  */
@@ -341,15 +341,15 @@ grep -q ' ${this.hostname}$' /etc/hosts || echo '127.0.1.1 ${this.hostname}' >> 
     return (await this.exec(`test -e ${file.replace(/^~/, GUEST_HOME)}`, { as })).code === 0;
   }
 
-  /** The update mixtaped last applied here (its state file), or null before any. */
+  /** The update mxtp last applied here (its state file), or null before any. */
   async lastApplied({ as = USER } = {}) {
     const text = await this.read(`${GUEST_HOME}/.local/state/mixtape-client/state.json`, { as });
     return text ? (JSON.parse(text).last_applied ?? null) : null;
   }
 
-  /** Lines mixtaped.service logged on this VM since boot (the system journal, read as root). */
-  async mixtapedLog() {
-    const r = await this.exec(`journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=mixtaped.service _UID=$(id -u ${USER})`, { as: "root" });
+  /** Lines mxtp.service logged on this VM since boot (the system journal, read as root). */
+  async mxtpLog() {
+    const r = await this.exec(`journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=mxtp.service _UID=$(id -u ${USER})`, { as: "root" });
     return r.stdout;
   }
 
@@ -420,7 +420,7 @@ grep -q ' ${this.hostname}$' /etc/hosts || echo '127.0.1.1 ${this.hostname}' >> 
 
   /**
    * The folder holding an `ssh` that reaches this VM by its hostname (`ssh mix@vm-debian`),
-   * through the world's ssh_config; put it first on PATH for `mixtaped machines add`.
+   * through the world's ssh_config; put it first on PATH for `mxtp machines add`.
    */
   sshWrapperDir() {
     return writeSshWrapper(this.world);

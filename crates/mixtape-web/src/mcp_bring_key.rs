@@ -98,7 +98,7 @@ fn copy_path(s: &AppState, rel: &str) -> Option<PathBuf> {
 fn after_words(kind: HarnessKind, name: &str) -> String {
     if GATEWAY_AGENTS.contains(&kind) {
         format!(
-            "{} on this machine then reaches {name} through the hub's gateway, once mixtaped runs.",
+            "{} on this machine then reaches {name} through the hub's gateway, once mxtp runs.",
             kind.display_name()
         )
     } else {

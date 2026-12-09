@@ -205,7 +205,7 @@ fn skill_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
                     "skill-outside",
                     title,
                     BRING_IN,
-                    "bring_in copies it into Global; mixtaped links it into every agent on every machine.".to_owned(),
+                    "bring_in copies it into Global; mxtp links it into every agent on every machine.".to_owned(),
                 )
             } else {
                 let why = i.blocked().unwrap_or_else(|| {
@@ -347,7 +347,7 @@ fn subagent_items(s: &AppState, hub: &str) -> Vec<Value> {
                     ),
                 ),
                 DefState::Blocked(why) => item(None, "subagent-outside", title, OWNER, why.clone()),
-                // Left out above: mixtaped links Mixtape's copy in its place.
+                // Left out above: mxtp links Mixtape's copy in its place.
                 DefState::Same => item(None, "subagent-outside", title, OWNER, String::new()),
             }
         })
@@ -453,7 +453,7 @@ fn problem_items(s: &AppState, snap: &views::Snapshot) -> Vec<Value> {
                 line.text.to_owned(),
                 ON_MACHINE,
                 format!(
-                    "On {}: run `mixtaped status` and fix what it names; `mixtaped sync` tries again.",
+                    "On {}: run `mxtp status` and fix what it names; `mxtp sync` tries again.",
                     c.machine
                 ),
             );

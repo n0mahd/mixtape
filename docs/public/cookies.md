@@ -75,7 +75,7 @@ Sign in normally in real iOS Safari (with Face ID, passkeys, 1Password, or SMS c
 Each tap sends a partial single-site push (`partial: true`) so syncing one site from Safari never clears other sites you already pushed from your iPhone. Your hub token lives only in the shared iOS Keychain Access Group and is never exposed to web pages or extension JavaScript.
 
 > [!TIP]
-> **macOS Keychain.** Chromium browsers on macOS encrypt cookies with a key kept in the Keychain ("Chrome Safe Storage" and similar). When `mixtaped` starts and macOS asks to let it read that item, choose **Allow**, not **Always Allow**. **Always Allow** adds the `security` tool to the item's access list, so any program you run could then read that key without asking.
+> **macOS Keychain.** Chromium browsers on macOS encrypt cookies with a key kept in the Keychain ("Chrome Safe Storage" and similar). When `mxtp` starts and macOS asks to let it read that item, choose **Allow**, not **Always Allow**. **Always Allow** adds the `security` tool to the item's access list, so any program you run could then read that key without asking.
 
 ## Choose which sites sync
 
@@ -116,14 +116,14 @@ Whatever the policy says, the hub's own address and its sign-in cookie `__Host-m
 ## Check a machine
 
 ```sh
-mixtaped cookies status        # this machine's consent, its hub role, what was injected
-mixtaped cookies doctor        # browsers found, whether they decrypt, the DevTools port
-mixtaped cookies sync          # run one sync now
+mxtp cookies status        # this machine's consent, its hub role, what was injected
+mxtp cookies doctor        # browsers found, whether they decrypt, the DevTools port
+mxtp cookies sync          # run one sync now
 ```
 
-`mixtaped cookies doctor` prints counts only, never a cookie's name or value. It shows this machine's consent, the hub's role for it, each browser profile found and how many of its cookies decrypt, and whether a browser answers on the DevTools port. See [Troubleshooting](/troubleshooting/#cookie-sync) for what its lines mean.
+`mxtp cookies doctor` prints counts only, never a cookie's name or value. It shows this machine's consent, the hub's role for it, each browser profile found and how many of its cookies decrypt, and whether a browser answers on the DevTools port. See [Troubleshooting](/troubleshooting/#cookie-sync) for what its lines mean.
 
-From any machine with a CLI token, you can also manage the hub's side: see [`mixtaped cookies`](/cli/#cookie-sync-mxtp-cookies).
+From any machine with a CLI token, you can also manage the hub's side: see [`mxtp cookies`](/cli/#cookie-sync-mxtp-cookies).
 
 ## What it costs
 

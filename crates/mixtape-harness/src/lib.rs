@@ -1,5 +1,5 @@
 //! One entry per harness: the files it reads, in the login's home folder and inside a
-//! project repo, plus the pure formats mixtaped uses to write them (desired entries +
+//! project repo, plus the pure formats mxtp uses to write them (desired entries +
 //! current state → what the file should become). Nothing here does I/O.
 //!
 //! Where each fact comes from (checked on an installed harness, or only documented) is

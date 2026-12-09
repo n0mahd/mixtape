@@ -86,20 +86,20 @@ repo turns it on from Settings; off, every route here answers 404 and nothing is
   `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) →
   Check (TXT, then an HTTPS probe through the proxy) → Active; attach an exact domain to
   one artifact or every public one.
-- **API and CLI** (`/api/artifacts/*`, `mixtaped artifacts …`): the CLI token acts as the
+- **API and CLI** (`/api/artifacts/*`, `mxtp artifacts …`): the CLI token acts as the
   owner; a paired machine's client token acts as an agent (publish, promote a private
   artifact, read manifests, blobs and comments, reply). An agent's publish to a public or
   shared artifact lands in preview. `/api/admin/artifacts/*` refuses a machine token
   (403). The index answers `304` to a matching `If-None-Match`; a blob is served only when
-  a version of an artifact not deleted names it. `mixtaped artifacts publish <dir>` sends
-  only the blobs the hub lacks and prints the hub links; `mixtaped settings artifacts
+  a version of an artifact not deleted names it. `mxtp artifacts publish <dir>` sends
+  only the blobs the hub lacks and prints the hub links; `mxtp settings artifacts
   on|off` flips the switch.
 - **MCP tools** (`/gateway/mixtape`, while on): `list_artifacts`, `read_artifact`,
   `read_artifact_file`, `publish_artifact`, `promote_artifact`, `list_artifact_comments`,
   `reply_artifact_comment`. None changes visibility, share links, domains or deletes. Off,
   they're not listed and a call answers "artifacts off".
 - **Machines** (while on): the built-in `mixtape-artifacts` skill and its `PostToolUse`
-  hook (`mixtaped artifacts nudge`: a hint after writing an `.html`/`.htm`/`.svg` outside
+  hook (`mxtp artifacts nudge`: a hint after writing an `.html`/`.htm`/`.svg` outside
   a git work tree or in a temp folder; never blocks, always exits 0), and a read-only
   mirror of every artifact's live and preview version in
   `~/.local/share/mixtape/artifacts/<slug>/live` (and `preview`), synced after each pass

@@ -1,5 +1,5 @@
 //! Artifacts on the hub's disk ([`store::FsArtifactStore`]) and, with the `zip` feature
-//! (the hub only; mixtaped never builds it), reading and writing `.zip` uploads and
+//! (the hub only; mxtp never builds it), reading and writing `.zip` uploads and
 //! exports ([`zip`]).
 
 pub mod store;

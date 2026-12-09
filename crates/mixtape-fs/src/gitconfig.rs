@@ -1,5 +1,5 @@
 //! A git checkout's config, read straight from its `.git` folder (bounded, no git process,
-//! nothing run from the repo's config). Shared by mixtaped's project finder and the MCP
+//! nothing run from the repo's config). Shared by mxtp's project finder and the MCP
 //! check of which repo a path lives in.
 
 use std::collections::BTreeMap;

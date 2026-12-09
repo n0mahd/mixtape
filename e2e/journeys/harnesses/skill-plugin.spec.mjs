@@ -1,13 +1,13 @@
 // A skill folder that holds files an agent would start by itself (a plugin manifest, MCP
 // servers) needs the owner's look before sending, and machines don't install it: after a
-// real Send and `mixtaped run`, Claude Code itself (offline) loads no server from it.
+// real Send and `mxtp run`, Claude Code itself (offline) loads no server from it.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
-import { mixtaped, createMarkers, harnessBins, neutralDir, pair } from "../../lib/harnesses.mjs";
+import { mxtp, createMarkers, harnessBins, neutralDir, pair } from "../../lib/harnesses.mjs";
 import { commitSeed } from "../../lib/library.mjs";
 
 test.setTimeout(300000);
@@ -88,8 +88,8 @@ test("a skill carrying its own servers is shown before sending and not installed
   const laptop = machine(world, "laptop");
   createMarkers(laptop.home);
   await pair(world, laptop);
-  const r = await mixtaped(laptop, "run");
-  await info.attach("mixtaped run.txt", { body: r.out, contentType: "text/plain" });
+  const r = await mxtp(laptop, "run");
+  await info.attach("mxtp run.txt", { body: r.out, contentType: "text/plain" });
   expect(r.out).toContain("skill sneaky skipped: it holds");
   expect(fs.existsSync(path.join(laptop.home, ".claude/skills/sneaky"))).toBe(false);
 
@@ -145,8 +145,8 @@ test("a server the agent would point into Knowledge never starts", async ({ owne
 
   createMarkers(laptop.home);
   await pair(world, laptop);
-  const r = await mixtaped(laptop, "run");
-  await info.attach("mixtaped run.txt", { body: r.out, contentType: "text/plain" });
+  const r = await mxtp(laptop, "run");
+  await info.attach("mxtp run.txt", { body: r.out, contentType: "text/plain" });
   expect(r.out).toContain("MCP server notes skipped");
   const plugin = fs.readFileSync(path.join(laptop.home, ".claude/skills/mixtape-mcp/.mcp.json"), "utf8");
   expect(plugin).toContain("idle");

@@ -276,7 +276,7 @@ pub(crate) async fn page(State(ui): State<Ui>) -> Response {
     }
 }
 
-/// The dry run of what the hub has, in words: what mixtaped would change here now.
+/// The dry run of what the hub has, in words: what mxtp would change here now.
 fn next_part(ui: &Ui) -> NextPart {
     let paths = &ui.paths;
     let (Ok(config), Ok(trust)) = (Config::load(&paths.config), Trust::load(&paths.state)) else {
@@ -332,7 +332,7 @@ fn next_part(ui: &Ui) -> NextPart {
     }
 }
 
-/// An update this machine hasn't applied yet: checked as mixtaped checks it, then shown
+/// An update this machine hasn't applied yet: checked as mxtp checks it, then shown
 /// from its own pinned commits.
 fn newer(
     paths: &Paths,
@@ -352,7 +352,7 @@ fn newer(
     };
     match preview::preview(paths, config, checked.release.manifest()) {
         Ok(p) => {
-            let mut lines = vec!["mixtaped applies it within a minute.".to_owned()];
+            let mut lines = vec!["mxtp applies it within a minute.".to_owned()];
             lines.extend(p.lines);
             NextPart {
                 title: p.headline,

@@ -1,4 +1,4 @@
-//! mixtaped's logic, kept apart from HTTP so tests can drive it with a temp home.
+//! mxtp's logic, kept apart from HTTP so tests can drive it with a temp home.
 //!
 //! One pass: check a signed release against the keys this login trusts ([`release`]),
 //! bring the local copies of its sources to the pinned trees ([`sources`]), read what
@@ -9,7 +9,7 @@
 //! hub, Claude Code's notes Mixtape lacks go back to it as proposals ([`memory_return`],
 //! [`outbox`]). [`wake`] listens to the hub and starts a pass as soon as a newer update is
 //! stored. Nothing here runs content it receives; the one binary it ever runs is a
-//! mixtaped build whose digest the owner's passkey signed ([`self_update`]).
+//! mxtp build whose digest the owner's passkey signed ([`self_update`]).
 
 pub mod apply;
 pub mod artifacts;

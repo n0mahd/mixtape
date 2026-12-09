@@ -1,4 +1,4 @@
-//! A hook runs on a machine only where it can: mixtaped skips one whose wrapped script isn't
+//! A hook runs on a machine only where it can: mxtp skips one whose wrapped script isn't
 //! on the machine or can't run there (and says so), and one limited to other machines
 //! (silently) (decision "A hook brought into Mixtape carries its script").
 
@@ -306,7 +306,7 @@ fn an_empty_machines_list_is_refused_and_said() {
     assert!(!settings.contains("mixtape:wrapped"));
 }
 
-/// A dry run (as `mixtaped status`) shows every hook skipped here, said before or not.
+/// A dry run (as `mxtp status`) shows every hook skipped here, said before or not.
 #[test]
 fn a_dry_run_shows_every_skip() {
     let (mut w, key) = world("python3 ~/.claude/hooks/guard.py", None);

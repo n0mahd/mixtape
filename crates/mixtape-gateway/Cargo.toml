@@ -14,7 +14,7 @@ axum.workspace = true
 base64.workspace = true
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-# Never follows redirects (the key must not travel to another host); rustls as mixtaped uses.
+# Never follows redirects (the key must not travel to another host); rustls as mxtp uses.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
 serde.workspace = true
 serde_json.workspace = true

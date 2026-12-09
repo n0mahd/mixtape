@@ -143,7 +143,7 @@ pub fn load_catalog_with(sources: &Sources, cache: Option<&ReadCache>) -> Catalo
 }
 
 /// A global skill limited to projects that hold their own skill of its name: in each of
-/// them the project's copy wins and mixtaped doesn't link the global one, so the owner
+/// them the project's copy wins and mxtp doesn't link the global one, so the owner
 /// sees it here, on the skill (the Skills page's reasons, Home's To review), rather than
 /// as a machine's fault.
 fn shadowed(catalog: &mut Catalog) {
@@ -538,7 +538,7 @@ impl Reader<'_> {
                 })
                 .cloned()
                 .collect();
-            // The same rule mixtaped applies before installing, so the hub never shows as
+            // The same rule mxtp applies before installing, so the hub never shows as
             // fine a skill that no machine will get.
             // A project's own skill is read in place by agents that read `.agents/skills`;
             // only the links Mixtape makes for the others are skipped.
@@ -691,7 +691,7 @@ impl Reader<'_> {
             let in_repo = join(rel_dir(rel_base(&base, root)), &rel);
             // Store-backed project notes (`memory/projects/<project>/...`) belong to that
             // registered project's scope; if Claude Code's local folder holds the same file
-            // name (e.g. symlinked by mixtaped or freshly imported), skip the duplicate.
+            // name (e.g. symlinked by mxtp or freshly imported), skip the duplicate.
             let page_scope = if kept_by.is_none()
                 && *scope == Scope::Global
                 && let Some(rest) = in_repo.strip_prefix("memory/projects/")

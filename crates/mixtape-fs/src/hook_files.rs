@@ -2,9 +2,9 @@
 //! (decision 0011) and the script it runs. [`manifest_text`] turns the editor's fields into
 //! a manifest that reads back as `mixtape_core::catalog::HookManifest`; [`check_script`] and
 //! [`check_run`] are the script's rules; [`read`] loads a hook for editing and refuses one
-//! that holds a link, since mixtaped skips such a hook (decision 0040). Writes go through
+//! that holds a link, since mxtp skips such a hook (decision 0040). Writes go through
 //! `library` (`write_file` for the manifest, `write_file_mode` for the script, which leaves
-//! it executable, as mixtaped requires).
+//! it executable, as mxtp requires).
 
 use std::fmt::Write as _;
 use std::io::Read as _;
@@ -185,7 +185,7 @@ pub fn manifest_text(fields: &Fields) -> Result<String, String> {
     Ok(text)
 }
 
-/// The script's rules: text that starts with a `#!` line (mixtaped runs the file itself),
+/// The script's rules: text that starts with a `#!` line (mxtp runs the file itself),
 /// within [`MAX_BYTES`] and without NUL.
 ///
 /// # Errors

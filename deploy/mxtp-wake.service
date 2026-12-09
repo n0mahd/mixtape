@@ -1,13 +1,13 @@
-# mixtaped wake: starts mixtaped.service as soon as the hub stores a newer update, instead
-# of waiting for mixtaped.timer's next minute. The timer stays on as the fallback; when this
+# mxtp wake: starts mxtp.service as soon as the hub stores a newer update, instead
+# of waiting for mxtp.timer's next minute. The timer stays on as the fallback; when this
 # service is stopped or can't reach the hub, nothing else changes.
 # The hub's install script writes this file to ~/.config/systemd/user and enables it.
 #
 # It holds one connection to the hub open (GET /api/events, the machine's token) and hears
 # only the newest update's number; it reads client.toml and state.json and writes nothing,
 # so the whole home is read-only to it. It asks systemd over the user bus
-# ($XDG_RUNTIME_DIR/bus, an AF_UNIX socket) to start mixtaped.service, without waiting;
-# the pass runs in mixtaped.service's own sandbox.
+# ($XDG_RUNTIME_DIR/bus, an AF_UNIX socket) to start mxtp.service, without waiting;
+# the pass runs in mxtp.service's own sandbox.
 [Unit]
 Description=Mixtape client: apply a new update as soon as the hub has it
 

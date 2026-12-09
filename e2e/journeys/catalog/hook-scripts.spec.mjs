@@ -2,7 +2,7 @@
 // bringing in a hand-made hook copies the script it runs into the hook's folder, Check
 // before sending shows it, and a paired machine without the script runs the hook. A hook
 // brought in before (a run.sh that only calls a file in the hub's home) is flagged on Check
-// before sending, skipped by mixtaped on a machine without the file, and repaired from Home.
+// before sending, skipped by mxtp on a machine without the file, and repaired from Home.
 //
 // Seed, on the hub's own machine: Claude Code with a hand-made hook `bash
 // ~/.claude/hooks/guard.sh`, and the scripts guard.sh and legacy.sh in ~/.claude/hooks.
@@ -14,7 +14,7 @@ import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine, sandboxEnv } from "../../lib/world.mjs";
 import { SNAPSHOT_TTL_MS, atHead, lastCommit } from "../../lib/catalog.mjs";
 import { agentsOnHub, press, write } from "../../lib/library.mjs";
-import { mixtaped, commitFiles, installHarnesses, pairMachine, sendNow } from "../../lib/distribute.mjs";
+import { mxtp, commitFiles, installHarnesses, pairMachine, sendNow } from "../../lib/distribute.mjs";
 
 const GUARD = "bash ~/.claude/hooks/guard.sh";
 const LEGACY = "bash ~/.claude/hooks/legacy.sh";
@@ -37,7 +37,7 @@ test.use({
 });
 test.describe.configure({ mode: "serial" });
 
-/** The command mixtaped wrote for hook `name` in a machine's Claude Code settings. */
+/** The command mxtp wrote for hook `name` in a machine's Claude Code settings. */
 function installed(m, name) {
   const settings = JSON.parse(m.read(".claude/settings.json"));
   for (const group of settings.hooks?.PreToolUse ?? []) {
@@ -67,8 +67,8 @@ test("a hook brought in before is flagged, skipped where its script is missing, 
   // The commit made by hand syncs on its own (decision 0108).
   await sendNow(owner);
 
-  const run = await mixtaped(laptop, ["run"]);
-  test.info().attach("mixtaped run before the repair", { body: run.out, contentType: "text/plain" });
+  const run = await mxtp(laptop, ["run"]);
+  test.info().attach("mxtp run before the repair", { body: run.out, contentType: "text/plain" });
   expect(run.out).toContain("hook legacy skipped here: ~/.claude/hooks/legacy.sh is not on this machine");
   expect(installed(laptop, "legacy"), "not installed where its script is missing").toBeNull();
 
@@ -89,8 +89,8 @@ test("a hook brought in before is flagged, skipped where its script is missing, 
   expect(atHead(world, world.knowledge, "hooks/legacy/run.sh")).toBe(wrapper('bash "$(dirname "$0")/legacy.sh"').trimEnd());
   expect(git(world, world.knowledge, "ls-files", "-s", "hooks/legacy/legacy.sh")).toMatch(/^100755 /);
 
-  const again = await mixtaped(laptop, ["run"]);
-  test.info().attach("mixtaped run after the repair", { body: again.out, contentType: "text/plain" });
+  const again = await mxtp(laptop, ["run"]);
+  test.info().attach("mxtp run after the repair", { body: again.out, contentType: "text/plain" });
   expect(again.out).not.toContain("hook legacy skipped");
   const command = installed(laptop, "legacy");
   expect(command, again.out).not.toBeNull();
@@ -114,8 +114,8 @@ test("bringing in a hook that calls a script carries it, shows it before sending
   expect(atHead(world, world.knowledge, "hooks/guard/hook.toml")).not.toContain("machines");
   await sendNow(owner);
 
-  const run = await mixtaped(laptop, ["run"]);
-  test.info().attach("mixtaped run", { body: run.out, contentType: "text/plain" });
+  const run = await mxtp(laptop, ["run"]);
+  test.info().attach("mxtp run", { body: run.out, contentType: "text/plain" });
   const command = installed(laptop, "guard");
   expect(command, run.out).not.toBeNull();
   expect(laptop.exists(".claude/hooks/guard.sh")).toBe(false);

@@ -1,4 +1,4 @@
-//! Built-in T3 Code themes carried by mixtaped: `Mixtape Light` and `Mixtape Dark`,
+//! Built-in T3 Code themes carried by mxtp: `Mixtape Light` and `Mixtape Dark`,
 //! derived from Mixtape's Tactile Studio palette.
 //!
 //! Written read-only (`0444`) under `~/.local/share/mixtape/builtin-t3-themes/<slug>.json`

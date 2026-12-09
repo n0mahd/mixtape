@@ -1,6 +1,6 @@
 import Foundation
 
-/// Parsed hub origin and one-time pairing code from either a pasted `mixtaped pair ...`
+/// Parsed hub origin and one-time pairing code from either a pasted `mxtp pair ...`
 /// command or manual form inputs.
 public struct PairingInput: Equatable, Sendable {
     public let hubURL: String
@@ -54,7 +54,7 @@ public enum PairingParser {
         return parse(hubURL: hub, code: code)
     }
 
-    /// Parses a pasted `mixtaped pair <url> <code>` command, `<url> <code>`, or `mixtape://pair?...` URI.
+    /// Parses a pasted `mxtp pair <url> <code>` (or legacy `mixtaped pair`) command, `<url> <code>`, or `mixtape://pair?...` URI.
     public static func parseCommand(_ raw: String) -> Result<PairingInput, PairingParseError> {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
@@ -84,9 +84,9 @@ public enum PairingParser {
         }
 
         if urlIndex == nil {
-            // Accept `mixtaped pair hub.example.ts.net:7443 ABC123` without explicit scheme.
+            // Accept `mxtp pair hub.example.ts.net:7443 ABC123` (or legacy `mixtaped pair`) without explicit scheme.
             var start = 0
-            if tokens[start].lowercased() == "mixtaped" { start += 1 }
+            if tokens[start].lowercased() == "mxtp" || tokens[start].lowercased() == "mixtaped" { start += 1 }
             if start < tokens.count && tokens[start].lowercased() == "pair" { start += 1 }
             while start < tokens.count && tokens[start].hasPrefix("-") {
                 start += 1

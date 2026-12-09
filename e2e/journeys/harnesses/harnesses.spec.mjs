@@ -1,5 +1,5 @@
-// Real harnesses see what mixtaped wrote. The owner sends the seeded store from the front
-// page, a laptop pairs and runs mixtaped, and then each installed harness (Claude Code, Codex,
+// Real harnesses see what mxtp wrote. The owner sends the seeded store from the front
+// page, a laptop pairs and runs mxtp, and then each installed harness (Claude Code, Codex,
 // OpenCode, Pi, Amp, Muse, Grok Build, Antigravity, Gemini CLI, Copilot CLI; Cursor and Kiro
 // can't be asked offline) is asked offline what it loaded: skills,
 // instructions, hooks and subagents. Then a skill is switched off for some agents, and a
@@ -13,7 +13,7 @@ import { machine, git } from "../../lib/world.mjs";
 import { sendNow, updateCount } from "../../lib/distribute.mjs";
 import {
   HARNESSES,
-  mixtaped,
+  mxtp,
   createMarkers,
   neutralDir,
   pair,
@@ -52,8 +52,8 @@ async function evidence(results, label) {
 }
 
 async function run(m) {
-  const r = await mixtaped(m, "run");
-  await test.info().attach(`mixtaped run · ${new Date().toISOString()}.txt`, { body: r.out, contentType: "text/plain" });
+  const r = await mxtp(m, "run");
+  await test.info().attach(`mxtp run · ${new Date().toISOString()}.txt`, { body: r.out, contentType: "text/plain" });
   expect(r.code, r.out).toBe(0);
   return r.out;
 }
@@ -62,7 +62,7 @@ async function run(m) {
 test.use({ worldOptions: { tag: "harnesses" } });
 
 test("the owner sends and a laptop with every harness applies it", async ({ owner, world }) => {
-  // Background sync sent Update 1 at the first check; the new mixtaped build waits for
+  // Background sync sent Update 1 at the first check; the new mxtp build waits for
   // Send update in Settings.
   await owner.goto("/");
   await expect(owner.locator("section.get-started")).not.toContainText("Send");
@@ -136,7 +136,7 @@ test("a skill switched off for some agents is gone for them only", async ({ owne
   test.info().annotations.push({
     type: "bug",
     description:
-      "mixtaped (crates/mixtape-client) never reads mixtape/placements.toml or writes any per-agent switch: it links every " +
+      "mxtp (crates/mixtape-client) never reads mixtape/placements.toml or writes any per-agent switch: it links every " +
       "skill into the first folder of each present harness, so a skill switched off for claude-code, codex and pi is " +
       "still listed and enabled by all of them (documents/skills.md, decision 0027).",
   });
@@ -171,7 +171,7 @@ test("a project checkout's own skill shows inside it", async ({ world }) => {
   test.info().annotations.push({
     type: "bug",
     description:
-      "Updates name no projects (mixtape-web release::build leaves them out) and mixtaped never looks for checkouts, so " +
+      "Updates name no projects (mixtape-web release::build leaves them out) and mxtp never looks for checkouts, so " +
       "it doesn't link a project's .agents/skills into .claude/skills: Claude Code doesn't list shop's stock skill " +
       "(documents/skills.md 'Projects on each machine', decision 0027). Harnesses that read .agents/skills themselves see it.",
   });
@@ -188,14 +188,14 @@ test("a project checkout's own skill shows inside it", async ({ world }) => {
     for (const skill of GLOBAL_SKILLS.filter((s) => s !== "pdf-tools"))
       expect.soft(p.skills, `${name} still lists ${skill} there`).toContain(skill);
   }
-  // The links mixtaped makes in a checkout stay out of the project's git.
+  // The links mxtp makes in a checkout stay out of the project's git.
   const exclude = fs.readFileSync(path.join(shop, ".git/info/exclude"), "utf8");
-  // Each link mixtaped makes is excluded, between its own markers.
-  expect.soft(exclude, "mixtaped's .claude/skills links are git-excluded").toMatch(/# mixtape:begin\n(?:.*\n)*?\/\.claude\/skills\/stock\n(?:.*\n)*?# mixtape:end/);
+  // Each link mxtp makes is excluded, between its own markers.
+  expect.soft(exclude, "mxtp's .claude/skills links are git-excluded").toMatch(/# mixtape:begin\n(?:.*\n)*?\/\.claude\/skills\/stock\n(?:.*\n)*?# mixtape:end/);
   expect.soft(git(world, shop, "status", "--porcelain"), "the checkout stays clean").toBe("");
 });
 
-test("every harness mixtaped knows is probed", () => {
+test("every harness mxtp knows is probed", () => {
   // Keeps this journey in step with crates/mixtape-harness: a new layout needs a probe here.
   const src = fs.readFileSync(path.resolve(import.meta.dirname, "../../../crates/mixtape-harness/src/lib.rs"), "utf8");
   const markers = [...src.matchAll(/marker: "([^"]+)"/g)].map((m) => m[1]).filter((m) => m !== ".t3" && m !== ".config/herdr");

@@ -1,11 +1,11 @@
-# mixtaped: keeps this login's agents in step with the owner's signed updates.
+# mxtp: keeps this login's agents in step with the owner's signed updates.
 # One per OS account on each machine, as a user service; never as root.
 # The hub's install script (curl <hub>/install | sh -s -- <code>) writes this file and
-# mixtaped.timer to ~/.config/systemd/user and enables the timer.
+# mxtp.timer to ~/.config/systemd/user and enables the timer.
 #
-# Links an older setup made can be handed over to mixtaped by listing the folders they
-# point into under `adopt` in ~/.config/mixtape/client.toml (or `mixtaped pair --adopt DIR`);
-# mixtaped then repoints them into its own copies.
+# Links an older setup made can be handed over to mxtp by listing the folders they
+# point into under `adopt` in ~/.config/mixtape/client.toml (or `mxtp pair --adopt DIR`);
+# mxtp then repoints them into its own copies.
 [Unit]
 Description=Mixtape client: apply the latest signed update
 
@@ -17,8 +17,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 # Home stays writable: harness configs, links and local copies live there. Everything
 # else is read-only, so the install script adds a `ReadWritePaths=-<dir>` line below for
-# each folder outside the home that mixtaped writes to (project_roots and memory_store in
-# client.toml; `mixtaped sandbox-paths` prints them, `mixtaped status` names any missing).
+# each folder outside the home that mxtp writes to (project_roots and memory_store in
+# client.toml; `mxtp sandbox-paths` prints them, `mxtp status` names any missing).
 # Keep [Service] the last section: those lines are appended to the end of this file.
 ProtectSystem=strict
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

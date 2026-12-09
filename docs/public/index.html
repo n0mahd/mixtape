@@ -97,7 +97,7 @@
         <p class="page-lede">One self-hosted git hub for your AI agents' skills, instructions, memory, hooks, and MCP servers — written into each agent's own files on every machine.</p>
       </header>
       <div class="prose">
-        <p>Mixtape keeps your complete AI agent setup in one private, git-backed hub (<code>mixtape-hub</code>) and syncs it to every machine and user account you pair (<code>mixtaped</code>). Every save is a git commit, every update is signed by your passkey (or your hub's passkey-authorised background sync), and every agent keeps working offline from local copies when the hub is unreachable.</p>
+        <p>Mixtape keeps your complete AI agent setup in one private, git-backed hub (<code>mixtape-hub</code>) and syncs it to every machine and user account you pair (<code>mxtp</code>). Every save is a git commit, every update is signed by your passkey (or your hub's passkey-authorised background sync), and every agent keeps working offline from local copies when the hub is unreachable.</p>
 <div class="card-grid card-grid-2">
   <a class="card" href="/quick-start/">
     <span class="card-bar"></span>
@@ -112,7 +112,7 @@
   <a class="card" href="/cli/">
     <span class="card-bar stripe-hooks"></span>
     <strong>CLI reference</strong>
-    <span>Full reference for mixtaped and mixtape-hub terminal commands and JSON output.</span>
+    <span>Full reference for mxtp and mixtape-hub terminal commands and JSON output.</span>
   </a>
   <a class="card" href="/harnesses/">
     <span class="card-bar stripe-skills"></span>
@@ -163,7 +163,7 @@
   </a>
 </div>
 <h2 id="how-the-pieces-fit-together">How the pieces fit together<a class="heading-anchor" href="#how-the-pieces-fit-together" aria-label="Link to How the pieces fit together">#</a></h2>
-<div class="table-wrap"><table><thead><tr><th>Component</th><th>Where it runs</th><th>What it does</th></tr></thead><tbody><tr><td><strong>mixtape-hub</strong></td><td>One Linux machine with systemd</td><td>Serves the private web UI over Tailscale HTTPS, commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore.</td></tr><tr><td><strong>mixtaped</strong></td><td>Every Linux or macOS machine (one per login)</td><td>Pulls and verifies updates, checks out read-only local copies, writes only the entries Mixtape manages in each agent's own config files, and reports machine status.</td></tr><tr><td><strong>Local Mixtape</strong> (<code>mixtaped ui</code>)</td><td>On any paired machine (<code>127.0.0.1</code>)</td><td>Shows what Mixtape manages locally, previews pending updates, toggles machine-only overrides, and sends local items back to the hub as proposals.</td></tr><tr><td><strong>Mixtape desktop</strong></td><td>Optional tray app (<code>desktop/</code>)</td><td>Tray indicator, first-run pairing window, and local browser sign-in opt-in toggles built with Tauri v2 that delegate all work to <code>mixtaped</code> and open the hub in your system browser.</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Component</th><th>Where it runs</th><th>What it does</th></tr></thead><tbody><tr><td><strong>mixtape-hub</strong></td><td>One Linux machine with systemd</td><td>Serves the private web UI over Tailscale HTTPS, commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore.</td></tr><tr><td><strong>mxtp</strong></td><td>Every Linux or macOS machine (one per login)</td><td>Pulls and verifies updates, checks out read-only local copies, writes only the entries Mixtape manages in each agent's own config files, and reports machine status.</td></tr><tr><td><strong>Local Mixtape</strong> (<code>mxtp ui</code>)</td><td>On any paired machine (<code>127.0.0.1</code>)</td><td>Shows what Mixtape manages locally, previews pending updates, toggles machine-only overrides, and sends local items back to the hub as proposals.</td></tr><tr><td><strong>Mixtape desktop</strong></td><td>Optional tray app (<code>desktop/</code>)</td><td>Tray indicator, first-run pairing window, and local browser sign-in opt-in toggles built with Tauri v2 that delegate all work to <code>mxtp</code> and open the hub in your system browser.</td></tr></tbody></table></div>
 <h2 id="for-ai-agents-reading-these-docs">For AI agents reading these docs<a class="heading-anchor" href="#for-ai-agents-reading-these-docs" aria-label="Link to For AI agents reading these docs">#</a></h2>
 <p>Every page on <code>docs.mxtp.dev</code> is also served as clean Markdown:</p>
 <ul><li><strong>Index for agents:</strong> <a href="/llms.txt"><code>/llms.txt</code></a></li><li><strong>Complete docs in one file:</strong> <a href="/llms-full.txt"><code>/llms-full.txt</code></a></li><li><strong>Single page Markdown:</strong> append <code>.md</code> to any page slug (for example, <a href="/quick-start.md"><code>/quick-start.md</code></a>, <a href="/mcp-tools.md"><code>/mcp-tools.md</code></a>, or <a href="/cli.md"><code>/cli.md</code></a>).</li></ul>

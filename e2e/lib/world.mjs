@@ -18,13 +18,13 @@ export const OWNER = "owner@github";
 /** Builds the binaries once per run (globalSetup), unless CI already prebuilt them. */
 export function buildBinaries() {
   if (process.env.MIXTAPE_SKIP_BUILD === "1") {
-    for (const name of ["mixtape-hub", "mixtaped", "mxtp"]) {
+    for (const name of ["mixtape-hub", "mxtp"]) {
       const p = path.join(BIN, name);
       if (!fs.existsSync(p)) throw new Error(`MIXTAPE_SKIP_BUILD=1 but ${p} is missing`);
     }
     return;
   }
-  execFileSync("cargo", ["build", "-q", "-p", "mixtape-cli", "-p", "mixtape-hub", "-p", "mixtape-client"], {
+  execFileSync("cargo", ["build", "-q", "-p", "mixtape-cli", "-p", "mixtape-hub"], {
     cwd: REPO,
     stdio: "inherit",
   });
@@ -146,7 +146,7 @@ export async function createWorld(name, opts = {}) {
 }
 
 /**
- * Puts a tiny executable wrapper that execs the debug mixtaped where the hub hands builds
+ * Puts a tiny executable wrapper that execs the debug mxtp where the hub hands builds
  * out (`<state>/dist/`). Avoids copying and SHA-256 hashing a 200+ MiB debug binary on
  * every world start and Send; install journeys call `publishRealBuild` to test the full binary.
  */
@@ -157,17 +157,17 @@ export function publishDebugBuild(world) {
   fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
   const file = path.join(dist, `mxtp-linux-${arch}`);
   fs.rmSync(file, { force: true });
-  fs.writeFileSync(file, `#!/bin/sh\nexec "${path.join(BIN, "mixtaped")}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(file, `#!/bin/sh\nexec "${path.join(BIN, "mxtp")}" "$@"\n`, { mode: 0o755 });
   return { arch, file };
 }
 
-/** Hard-links (or copies) the real debug mixtaped binary into `<state>/dist/`. */
+/** Hard-links (or copies) the real debug mxtp binary into `<state>/dist/`. */
 export function publishRealBuild(world) {
   const arch = { x64: "x86_64", arm64: "aarch64" }[process.arch] ?? process.arch;
   const dist = path.join(world.state, "dist");
   fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
   const file = path.join(dist, `mxtp-linux-${arch}`);
-  const src = path.join(BIN, "mixtaped");
+  const src = path.join(BIN, "mxtp");
   fs.rmSync(file, { force: true });
   try {
     fs.linkSync(src, file);
@@ -287,7 +287,7 @@ export function hubCli(world, ...args) {
   });
 }
 
-/** A client machine: its own fake HOME, where mixtaped runs and harness folders live. */
+/** A client machine: its own fake HOME, where mxtp runs and harness folders live. */
 export function machine(world, name) {
   const home = path.join(world.root, "machines", name);
   fs.mkdirSync(home, { recursive: true });
@@ -298,11 +298,11 @@ export function machine(world, name) {
   const m = {
     name,
     home,
-    // Async on purpose: mixtaped talks to the hub through the proxy in this process, so a
+    // Async on purpose: mxtp talks to the hub through the proxy in this process, so a
     // synchronous child would deadlock it.
-    mixtaped(...args) {
+    mxtp(...args) {
       return new Promise((resolve, reject) => {
-        const child = spawn(path.join(BIN, "mixtaped"), args, {
+        const child = spawn(path.join(BIN, "mxtp"), args, {
           env: sandboxEnv(home),
           stdio: ["ignore", "pipe", "pipe"],
         });

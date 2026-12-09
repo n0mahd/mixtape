@@ -102,10 +102,8 @@ if [[ "$p" == mixtape-cli ]]; then
   printf "#!/usr/bin/env bash\n# mxtp %s\necho \"Open this link to add a passkey (works once, for 15 minutes):\"\necho\necho \"  https://hub.example.ts.net:7443/setup/0123abcd\"\n" "${t:-native}" >"$d/mxtp"
 elif [[ "$p" == mixtape-hub ]]; then
   printf "#!/usr/bin/env bash\necho \"Open this link to add a passkey (works once, for 15 minutes):\"\necho\necho \"  https://hub.example.ts.net:7443/setup/0123abcd\"\n" >"$d/mixtape-hub"
-else
-  echo "mixtaped ${t:-native}" >"$d/mixtaped"
 fi
-chmod +x "$d/mxtp" "$d/mixtape-hub" "$d/mixtaped" 2>/dev/null || true'
+chmod +x "$d/mxtp" "$d/mixtape-hub" 2>/dev/null || true'
   for t in "$@"; do rm -f "$bin/$t"; done
 }
 
@@ -179,7 +177,7 @@ check "config has no public_skills" bash -c "! grep -q public_skills '$home/.con
 check "config has no projects_dir" bash -c "! grep -q projects_dir '$home/.config/mixtape/hub.toml'"
 check "unit is a copy, not a link" test -f "$home/.config/systemd/user/mixtape-hub.service" -a ! -L "$home/.config/systemd/user/mixtape-hub.service"
 check "mxtp build is where the hub serves it" test -x "$w/state/mixtape-hub/dist/mxtp-linux-$(uname -m)"
-check "says a native mixtaped suits similar systems" says "similar or newer Linux"
+check "says a native mxtp suits similar systems" says "similar or newer Linux"
 check "shows tailscale serve's output" says "Available within your tailnet"
 check "prints the setup link" says "/setup/0123abcd"
 check "no Skills or Projects folders made" test ! -e "$home/Skills" -a ! -e "$home/Projects"
@@ -398,7 +396,7 @@ check "knowledge repo not created" test ! -e "$home/Knowledge"
 check "dist not populated" test ! -e "$w/state/mixtape-hub/dist"
 check "tailscale serve not called" bash -c "! grep -q '^tailscale serve' '$log'"
 
-case_name=download-bad-mixtaped-checksum
+case_name=download-bad-client-checksum
 world "$case_name" cargo
 rel="$w/release"
 make_release "$rel"
@@ -406,9 +404,20 @@ printf 'tampered\n' >>"$rel/mxtp-macos-aarch64"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "reports checksum mismatch" says "Checksum mismatch"
-check "hub not installed when mixtaped fails" test ! -e "$home/.local/bin/mxtp"
+check "hub not installed when client build fails" test ! -e "$home/.local/bin/mxtp"
 check "dist not populated" test ! -e "$w/state/mixtape-hub/dist"
 check "service not written" test ! -e "$home/.config/systemd/user/mixtape-hub.service"
+
+case_name=removes-legacy-mixtaped-dist-builds
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+mkdir -p "$w/state/mixtape-hub/dist"
+touch "$w/state/mixtape-hub/dist/mixtaped-linux-x86_64" "$w/state/mixtape-hub/dist/mixtaped-macos-aarch64"
+run_install STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0 -- --download
+check "succeeds" test "$status" -eq 0
+check "removes legacy mixtaped dist builds" test ! -e "$w/state/mixtape-hub/dist/mixtaped-linux-x86_64" -a ! -e "$w/state/mixtape-hub/dist/mixtaped-macos-aarch64"
+check "installs mxtp builds" test -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" -a -x "$w/state/mixtape-hub/dist/mxtp-macos-aarch64"
 
 case_name=empty-sha256sums-install
 world "$case_name" cargo

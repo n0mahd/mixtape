@@ -21,7 +21,7 @@ fn expand(w: &World, shown: &str) -> PathBuf {
 }
 
 /// Gives the file (through a link too) its owner's write bit, as a copy made by an older
-/// mixtaped had.
+/// mxtp had.
 fn make_writable(path: &Path) {
     let mode = fs::metadata(path).unwrap().permissions().mode();
     fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
@@ -47,7 +47,7 @@ fn edits_made_through_mixtape_links_are_kept_before_the_copy_is_updated() {
         "nor does a new file"
     );
 
-    // Made writable by hand (or left so by an older mixtaped), edits and a new file get in.
+    // Made writable by hand (or left so by an older mxtp), edits and a new file get in.
     make_writable(&link);
     make_writable(&skill);
     fs::write(&skill, "---\nname: gamma\n---\nMy improvement.\n").unwrap();

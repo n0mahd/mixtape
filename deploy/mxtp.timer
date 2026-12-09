@@ -1,7 +1,7 @@
-# Runs mixtaped.service every minute, to apply the latest update. See mixtaped.service.
+# Runs mxtp.service every minute, to apply the latest update. See mxtp.service.
 # A run with nothing new is one GET and one POST to the hub and writes nothing here.
 [Unit]
-Description=Run mixtaped every minute
+Description=Run mxtp every minute
 
 [Timer]
 OnBootSec=2min

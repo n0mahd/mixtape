@@ -1,7 +1,7 @@
-//! mixtaped: keeps one login's harnesses in step with the owner's signed releases.
+//! mxtp: keeps one login's harnesses in step with the owner's signed releases.
 //!
 //! Runs as the login (a systemd user timer, or a launchd agent on macOS; or, opted into,
-//! one long-lived `mixtaped daemon` service), never as root,
+//! one long-lived `mxtp daemon` service), never as root,
 //! and never runs anything it receives. What it prints calls releases "updates" and
 //! harnesses "agents", as the hub's pages do.
 
@@ -34,7 +34,7 @@ usage:
   mxtp daemon                                     run passes from one long-lived process: at
                                                   once, every minute, and when `mxtp wake`
                                                   pokes it; remembers in memory what makes an
-                                                  idle pass cheap (deploy/mixtaped-daemon.service)
+                                                  idle pass cheap (deploy/mxtp-daemon.service)
   mxtp wake [--trigger=systemd|launchd|exec]      listen to the hub and start a pass as soon
                                                   as it has a newer update (the timer stays
                                                   the fallback); --trigger says how a pass is
@@ -166,13 +166,13 @@ pub fn run_cli(args: &[String]) -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("mixtaped: {e}");
+            eprintln!("mxtp: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
-/// `mixtaped artifacts …` (but `nudge`, the built-in hook, which `main` runs first), with
+/// `mxtp artifacts …` (but `nudge`, the built-in hook, which `main` runs first), with
 /// the token [`artifacts_token`] picks.
 fn artifacts(paths: &Paths, rest: &[&str]) -> Result<ExitCode, String> {
     use std::io::IsTerminal as _;
@@ -194,11 +194,11 @@ fn artifacts(paths: &Paths, rest: &[&str]) -> Result<ExitCode, String> {
     crate::cli::run(&mut io, "artifacts", &rest)
 }
 
-/// The hub and token `mixtaped artifacts` uses. On a paired machine, where agents run, it
+/// The hub and token `mxtp artifacts` uses. On a paired machine, where agents run, it
 /// is the machine's own token, which the hub treats as an agent's, unless the owner asks
 /// for theirs with `--as-owner` from a terminal: an agent in a shell with no terminal can't
 /// take the owner's powers by adding a flag. A login that isn't a paired machine (a
-/// workstation that ran `mixtaped login`) uses its CLI token.
+/// workstation that ran `mxtp login`) uses its CLI token.
 fn artifacts_token(
     machine: Option<(String, String)>,
     cli: impl FnOnce() -> Result<(String, String), String>,
@@ -207,7 +207,7 @@ fn artifacts_token(
 ) -> Result<(String, String), String> {
     match machine {
         Some(_) if as_owner && !terminal => Err(
-            "--as-owner needs a terminal: on a paired machine, `mixtaped artifacts` acts as this machine (an agent) unless the owner runs it by hand"
+            "--as-owner needs a terminal: on a paired machine, `mxtp artifacts` acts as this machine (an agent) unless the owner runs it by hand"
                 .to_owned(),
         ),
         Some(_) if as_owner => cli(),
@@ -389,8 +389,8 @@ fn fetch(config: &Config, state: &State) -> (Fetched, http::Answer) {
     fetched
 }
 
-/// What a run keeps from one pass to the next: nothing for a one-shot `mixtaped run`;
-/// for `mixtaped daemon`, what makes its idle passes cheap, in memory only.
+/// What a run keeps from one pass to the next: nothing for a one-shot `mxtp run`;
+/// for `mxtp daemon`, what makes its idle passes cheap, in memory only.
 struct Session {
     warm: Warm,
     /// Proposals the hub couldn't take, waiting their turn.
@@ -414,7 +414,7 @@ impl Session {
 enum Ran {
     /// A pass ran here, with this code.
     Pass(ExitCode),
-    /// The signed mixtaped build was swapped in and ran the pass itself.
+    /// The signed mxtp build was swapped in and ran the pass itself.
     SelfUpdated,
 }
 
@@ -423,7 +423,7 @@ enum Mode {
     Full,
     DryRun,
     /// Applies like `Full` but prints the pass's two or three summary lines, and leaves
-    /// out the things it left alone (`mixtaped status` lists them).
+    /// out the things it left alone (`mxtp status` lists them).
     Summary,
 }
 
@@ -446,14 +446,14 @@ fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, S
     })
 }
 
-/// `mixtaped daemon` (`mixtape_client::daemon`): a pass at once, every minute and when
-/// poked, each one the same as `mixtaped run`'s. Stops (for the service manager to start
-/// it again) once a new mixtaped build is in place, whoever swapped it in.
+/// `mxtp daemon` (`mixtape_client::daemon`): a pass at once, every minute and when
+/// poked, each one the same as `mxtp run`'s. Stops (for the service manager to start
+/// it again) once a new mxtp build is in place, whoever swapped it in.
 fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
     let socket = daemon::socket_path(paths, daemon::runtime_dir().as_deref());
     let listener = match daemon::listen(&socket) {
         Ok(l) => Some(l),
-        Err(e) if e.contains("another mixtaped daemon") => return Err(e),
+        Err(e) if e.contains("another mxtp daemon") => return Err(e),
         Err(e) => {
             eprintln!("problem: {e}; passes still run every minute");
             None
@@ -466,7 +466,7 @@ fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
     let build = || std::fs::canonicalize(&layout.bin_link).ok();
     let started_as = build();
     println!(
-        "mixtaped {} runs passes every minute{}.",
+        "mxtp {} runs passes every minute{}.",
         env!("CARGO_PKG_VERSION"),
         if listener.is_some() {
             format!(" and when poked at {}", socket.display())
@@ -509,7 +509,7 @@ fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
             }
             Err(e) => {
                 if said.as_deref() != Some(e.as_str()) {
-                    eprintln!("mixtaped: {e}");
+                    eprintln!("mxtp: {e}");
                     said = Some(e);
                 }
                 daemon::After::Continue
@@ -520,7 +520,7 @@ fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
     Ok(code)
 }
 
-/// Brings this machine's mixtaped to the build the owner signed for it, before the pass
+/// Brings this machine's mxtp to the build the owner signed for it, before the pass
 /// (`mixtape_client::self_update`). Writes nothing and asks the hub for nothing more when
 /// the running build already is that one.
 fn self_update(
@@ -806,14 +806,14 @@ fn installed_unit(paths: &Paths, name: &str) -> PathBuf {
         .join(name)
 }
 
-/// What `mixtaped status` says about folders outside the home that the installed service
+/// What `mxtp status` says about folders outside the home that the installed service
 /// can't write to (its sandbox keeps them read-only unless the unit names them).
 fn sandbox_notes(paths: &Paths, config: &Config) -> Vec<String> {
     if !cfg!(target_os = "linux") {
         return Vec::new();
     }
     let mut notes = Vec::new();
-    for name in ["mixtaped.service", "mixtaped-daemon.service"] {
+    for name in ["mxtp.service", "mxtp-daemon.service"] {
         let Ok(unit) = std::fs::read_to_string(installed_unit(paths, name)) else {
             continue;
         };
@@ -822,7 +822,7 @@ fn sandbox_notes(paths: &Paths, config: &Config) -> Vec<String> {
             let note = match folder {
                 Ok(dir) if named.contains(&client_config::unit_line(&dir).as_str()) => continue,
                 Ok(dir) => format!(
-                    "{dir} is outside your home, and the mixtaped service can't write there (ProtectSystem=strict). Run the hub's install command again, or add `{}` under [Service] in ~/.config/systemd/user/{name} and run `systemctl --user daemon-reload`.",
+                    "{dir} is outside your home, and the mxtp service can't write there (ProtectSystem=strict). Run the hub's install command again, or add `{}` under [Service] in ~/.config/systemd/user/{name} and run `systemctl --user daemon-reload`.",
                     client_config::unit_line(&dir)
                 ),
                 Err(why) => format!(
@@ -903,7 +903,7 @@ fn pair_code(paths: &Paths) -> Result<ExitCode, String> {
     let cli = CliConfig::load(&paths.cli)?;
     let resp = http::admin_pair_code(&cli.hub, &cli.token)?;
     println!(
-        "On the machine, as the account Mixtape should manage (works once, for {} minutes):\n\n  {}\n\nOr from here over SSH:\n\n  ssh you@machine '{}'\n\n(`mixtaped machines add you@machine` does that for you with a fresh code.)",
+        "On the machine, as the account Mixtape should manage (works once, for {} minutes):\n\n  {}\n\nOr from here over SSH:\n\n  ssh you@machine '{}'\n\n(`mxtp machines add you@machine` does that for you with a fresh code.)",
         resp.ttl_seconds / 60,
         resp.command,
         resp.command
@@ -955,7 +955,7 @@ fn machines_add(paths: &Paths, target: &str) -> Result<ExitCode, String> {
         .into_iter()
         .flat_map(|m| m.clients.into_iter().map(|c| c.id))
         .collect();
-    eprintln!("Installing mixtaped on {target} over SSH…");
+    eprintln!("Installing mxtp on {target} over SSH…");
     ssh::install_over_ssh(&cli.hub, &resp.code, &target)?;
     // ssh exiting 0 isn't an install: the hub must have a client it didn't have before.
     let paired = http::admin_machines(&cli.hub, &cli.token)?
@@ -969,7 +969,7 @@ fn machines_add(paths: &Paths, target: &str) -> Result<ExitCode, String> {
         ));
     }
     println!(
-        "\nInstalled and paired on {target}. Run `mixtaped machines` to check its status once it reports."
+        "\nInstalled and paired on {target}. Run `mxtp machines` to check its status once it reports."
     );
     Ok(ExitCode::SUCCESS)
 }

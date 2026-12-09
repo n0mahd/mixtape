@@ -74,9 +74,9 @@ Secrets live encrypted on the hub (`~/.local/state/mixtape-hub/keystore/`, one `
 - **From a workstation with a CLI token:**
 
 ```sh
-mixtaped mcp secrets list
-mixtaped mcp secrets set search        # reads value from stdin or a hidden prompt
-mixtaped mcp secrets remove search
+mxtp mcp secrets list
+mxtp mcp secrets set search        # reads value from stdin or a hidden prompt
+mxtp mcp secrets remove search
 ```
 
 - **Directly on the hub machine:**
@@ -108,11 +108,11 @@ Every `kind = "hub"` server runs inside a `bubblewrap` (`bwrap`) sandbox:
 | **Claude Code** | Yes (managed plugin `~/.claude/skills/mixtape-mcp`) | Yes (`headersHelper` reading private `headers.json`) |
 | **OpenCode** | Yes (`~/.config/opencode/opencode.jsonc`) | Yes (`{file:...}` token reference) |
 | **Pi** | Yes (`~/.pi/agent/mcp.json`) | Yes (`!cat` token file reference) |
-| **Codex** | Yes (`~/.codex/config.toml`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
-| **Antigravity** | Yes (`~/.gemini/config/mcp_config.json`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
+| **Codex** | Yes (`~/.codex/config.toml`) | Via `mxtp mcp-proxy <server\|all>` stdio bridge |
+| **Antigravity** | Yes (`~/.gemini/config/mcp_config.json`) | Via `mxtp mcp-proxy <server\|all>` stdio bridge |
 | **T3 Code** | Yes (`~/.t3/userdata/settings.json`) | Via `mxtp mcp-proxy <mixtape\|all>` stdio bridge |
 
-## Shared hub endpoint (`/gateway/all`) and `mixtaped mcp-proxy`
+## Shared hub endpoint (`/gateway/all`) and `mxtp mcp-proxy`
 
 Instead of loading dozens of MCP servers and hundreds of tool schemas into every agent session upfront, set **`gateway_mode = "unified"`** at the top of `mcp.toml` (default is `"per-server"`):
 
@@ -121,7 +121,7 @@ version = 1
 gateway_mode = "unified"
 ```
 
-When enabled, `mixtaped` replaces per-server gateway entries with a single **`mixtape-gateway`** entry pointing at **`<hub>/gateway/all`** (alongside the built-in `mixtape` server):
+When enabled, `mxtp` replaces per-server gateway entries with a single **`mixtape-gateway`** entry pointing at **`<hub>/gateway/all`** (alongside the built-in `mixtape` server):
 
 - **Claude Code, OpenCode, Pi:** native HTTP endpoint with private token-file auth.
 - **Codex, Antigravity, T3 Code:** automatic stdio bridge via `~/.local/bin/mxtp mcp-proxy all` (and `mxtp mcp-proxy mixtape`) reading the 0600 gateway token directly from disk, so zero secrets ever touch agent configs.
@@ -161,7 +161,7 @@ Set `approve_tools = ["..."]` or `approve_destructive = true` on any gateway ser
 Each paired machine gets its own gateway token stored in `~/.local/state/mixtape-client/gateway/` (mode `0600`).
 
 - **Response secret-masking:** Whenever the gateway injects a keystore secret or OAuth token, it scrubs exact, base64, and URL-encoded occurrences (`[REDACTED]`) from upstream response headers, JSON-RPC errors, and response bodies up to 1 MiB before returning them to the agent.
-- **Activity log & `call_...` references:** Open **MCP → Activity log** (`/mcp/activity`) or run `mixtaped mcp activity` to search by `call_...` reference, server, machine, or verdict (`allowed`, `denied`, `approval_pending`, `approved`, `declined`, `error`) with round-trip latency. Never stores tool arguments, outputs, or secrets.
+- **Activity log & `call_...` references:** Open **MCP → Activity log** (`/mcp/activity`) or run `mxtp mcp activity` to search by `call_...` reference, server, machine, or verdict (`allowed`, `denied`, `approval_pending`, `approved`, `declined`, `error`) with round-trip latency. Never stores tool arguments, outputs, or secrets.
 - **Revoke a machine:** press **Revoke gateway** on the **Machines** page (requires a passkey tap) to cut off a machine's gateway access immediately until it is paired again.
 
 ## Importing existing MCP servers

@@ -1,5 +1,5 @@
-//! Skills mixtaped carries itself: the `mixtape` skill, which tells any agent to change the
-//! owner's setup on the hub (MCP server or `mixtaped` CLI) rather than in local copies.
+//! Skills mxtp carries itself: the `mixtape` skill, which tells any agent to change the
+//! owner's setup on the hub (MCP server or `mxtp` CLI) rather than in local copies.
 //!
 //! It lives read-only (0444) in `~/.local/share/mixtape/builtin-skills/mixtape/SKILL.md`,
 //! written only when it is missing or this build carries different bytes (an idle pass

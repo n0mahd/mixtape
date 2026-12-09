@@ -10,7 +10,7 @@
 //! pushed by Mixtape (the owner pushes after a privacy check); the confirmation says so.
 //!
 //! Private and public skills share one placements namespace (`[global.<name>]`), because
-//! mixtaped links skills by name. Deleting or moving one global skill drops its placement
+//! mxtp links skills by name. Deleting or moving one global skill drops its placement
 //! entry only when no other global home still has a skill of that name. The placements
 //! file is read and written only inside the change's apply step.
 //!
@@ -178,7 +178,7 @@ pub(crate) async fn duplicate_skill(
 
 /// Deletes skills' folders and their placement entries, as one change (one commit per
 /// repo it touches), for the owner's page, the owner's CLI or an agent (`actor`).
-/// mixtaped removes the links on each machine with the next update.
+/// mxtp removes the links on each machine with the next update.
 pub(crate) async fn delete_skills(
     s: &AppState,
     actor: Actor<'_>,

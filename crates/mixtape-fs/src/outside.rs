@@ -205,7 +205,7 @@ pub enum Origin {
         tool: Option<String>,
         target: String,
     },
-    /// A link whose target is gone. mixtaped offers to remove it; the hub only reports it.
+    /// A link whose target is gone. mxtp offers to remove it; the hub only reports it.
     Broken { target: String },
 }
 
@@ -244,7 +244,7 @@ pub struct OutsideSkill {
     pub project: Option<Slug>,
     pub has_skill_md: bool,
     /// What a copy would leave out (links, a `.git`, special files), relative to the
-    /// folder. mixtaped never replaces such an original, so the owner removes it by hand.
+    /// folder. mxtp never replaces such an original, so the owner removes it by hand.
     pub left_out: Vec<String>,
     pub clash: Option<Clash>,
     /// The owner chose to leave it outside.
@@ -325,7 +325,7 @@ pub struct SwitchedOff {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefClash {
     /// What a bring-in would write is the store file byte for byte, or the file is what
-    /// Mixtape renders from the store for its agent: nothing to copy, and mixtaped makes it
+    /// Mixtape renders from the store for its agent: nothing to copy, and mxtp makes it
     /// the link with the next update.
     pub same: bool,
 }
@@ -871,7 +871,7 @@ const fn keep_kind(kind: DefKind) -> KeepKind {
     }
 }
 
-/// A command or subagent file's text, bounded like what mixtaped installs.
+/// A command or subagent file's text, bounded like what mxtp installs.
 fn read_def(path: &Path) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
@@ -885,7 +885,7 @@ fn read_def(path: &Path) -> Result<String, String> {
 }
 
 /// What one entry of an agent's command or subagent folder is, as [`classify_entry`] does
-/// for skills. None for Mixtape's own links (into the store or mixtaped's copies) and for
+/// for skills. None for Mixtape's own links (into the store or mxtp's copies) and for
 /// things that aren't files.
 fn classify_def(
     ctx: &Ctx,
@@ -1237,7 +1237,7 @@ fn fingerprint(parts: &[&str]) -> String {
 }
 
 /// Whether a hand-made hook in a harness's config has already been brought into Mixtape
-/// (a Mixtape hook's `replaces` matches it, waiting for mixtaped to swap the entry).
+/// (a Mixtape hook's `replaces` matches it, waiting for mxtp to swap the entry).
 fn already_in_mixtape(catalog: &Catalog, kind: HarnessKind, f: &FoundHook) -> bool {
     let event = mixtape_event(&f.event);
     let matcher = f.matcher.as_deref().filter(|m| !m.is_empty());
@@ -1348,7 +1348,7 @@ fn wrapped(ctx: &Ctx, catalog: &Catalog, out: &mut Outside) {
 
 /// Claude Code's own notes on each of `sources.projects`, in folders that are still real
 /// folders (not Mixtape's link), compared with `sources.knowledge`, as [`scan`] finds
-/// them; `keep` is `[keep]` from `mixtape/placements.toml`. mixtaped uses it to return a
+/// them; `keep` is `[keep]` from `mixtape/placements.toml`. mxtp uses it to return a
 /// machine's notes to the hub (`mixtape-client::memory_return`) without the rest of the scan.
 #[must_use]
 pub fn project_notes(sources: &Sources, keep: &Keep) -> Vec<ProjectNotes> {
@@ -1380,7 +1380,7 @@ fn memory(ctx: &Ctx, out: &mut Outside) {
         let Ok(meta) = fs::symlink_metadata(&folder) else {
             continue;
         };
-        // A link is mixtaped's work: the folder already is the store's.
+        // A link is mxtp's work: the folder already is the store's.
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
@@ -1545,7 +1545,7 @@ pub const HOOK_SCRIPT: &str = "run.sh";
 
 /// `hook.toml` for an imported hook (decision 0011): its event in Mixtape's words, matcher
 /// and timeout carried, limited to the agent it came from, `replaces` naming the
-/// hand-made entry so mixtaped's managed one takes its place, and limited to `machine` (the
+/// hand-made entry so mxtp's managed one takes its place, and limited to `machine` (the
 /// hub's) when its command names something that can't be carried.
 ///
 /// # Errors
@@ -1591,7 +1591,7 @@ pub fn machines_line(machine: &str) -> String {
 }
 
 /// The store's `memory/projects/<project>/index.md` after bringing in `files` from
-/// `host`: the notes are copied byte for byte (so mixtaped can link Claude Code's folder
+/// `host`: the notes are copied byte for byte (so mxtp can link Claude Code's folder
 /// to the store's), and this map records where each came from. Lines already there stay.
 #[must_use]
 pub fn notes_index(existing: Option<&str>, project: &str, host: &str, files: &[String]) -> String {

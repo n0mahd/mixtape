@@ -20,7 +20,7 @@ them the link.
 
 CLI (any shell on a paired machine):
 
-    mixtaped artifacts publish <dir-or-file> --slug <slug> [--title "..."] [--message "..."]
+    mxtp artifacts publish <dir-or-file> --slug <slug> [--title "..."] [--message "..."]
 
 - A folder becomes the site; `index.html` is its front page. A single `.html`, `.md` or
   `.zip` works too. `.git`, `.DS_Store` and `__MACOSX` are skipped.
@@ -41,9 +41,9 @@ MCP (the `mixtape` server): `publish_artifact` with `slug`, `files`
 ## The loop
 
 1. Publish, then give the user the link it printed.
-2. Read their feedback: `mixtaped artifacts comments <slug>` or `list_artifact_comments`.
+2. Read their feedback: `mxtp artifacts comments <slug>` or `list_artifact_comments`.
 3. Change the files and publish again to the same slug: a new version. Reply to the
-   comment you addressed (`mixtaped artifacts reply` or `reply_artifact_comment`).
+   comment you addressed (`mxtp artifacts reply` or `reply_artifact_comment`).
 4. `promote` a preview version to live when the user says it is ready.
 
 You can publish and promote **private** artifacts. Who can see an artifact, share links,

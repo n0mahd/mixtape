@@ -338,7 +338,7 @@ pub fn select(
             None => (spec.as_str(), None),
         };
         let browser = Browser::from_slug(&slug.to_ascii_lowercase())
-            .ok_or_else(|| format!("{slug:?} isn't a browser mixtaped knows"))?;
+            .ok_or_else(|| format!("{slug:?} isn't a browser mxtp knows"))?;
         let found = profiles_of(home, browser, os);
         let pick = match name {
             Some(n) => found

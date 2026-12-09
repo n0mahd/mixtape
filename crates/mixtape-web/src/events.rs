@@ -1,7 +1,7 @@
 //! `GET /api/events`: a paired machine's wake-up line (decision "Instant sync wake over
 //! server-sent events").
 //!
-//! A machine's `mixtaped wake` holds this stream open with its machine token. The hub sends
+//! A machine's `mxtp wake` holds this stream open with its machine token. The hub sends
 //! one thing on it: the newest update's number, as `event: release` with
 //! `data: {"latest":N}`, once on connect and again each time an update is stored (signed
 //! by the passkey or by background sync's delegation). Nothing else ever goes down it: no
@@ -339,7 +339,7 @@ mod tests {
         async fn open(&self, token: Option<&str>) -> Response {
             let mut req = Request::get("/api/events")
                 .header("tailscale-user-login", "owner@github")
-                .header(header::USER_AGENT, "mixtaped/9.9.9");
+                .header(header::USER_AGENT, "mxtp/9.9.9");
             if let Some(t) = token {
                 req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
             }

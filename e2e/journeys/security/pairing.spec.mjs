@@ -5,7 +5,7 @@
 import crypto from "node:crypto";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
-import { advanceClock, mixtaped, pairCodeFromUi, pairedMachine, request, restartHubWithClock } from "../../lib/security.mjs";
+import { advanceClock, mxtp, pairCodeFromUi, pairedMachine, request, restartHubWithClock } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "pairing" } });
 test.describe.configure({ mode: "serial" });
@@ -22,10 +22,10 @@ const pairApi = (world, code, hub = world.url) =>
 
 async function expectPairRefused(world, name, code) {
   const m = machine(world, name);
-  const r = await mixtaped(m, "pair", world.url, code, "--machine", name);
+  const r = await mxtp(m, "pair", world.url, code, "--machine", name);
   expect(r.code, r.out).not.toBe(0);
   expect(r.out).toContain(REFUSED);
-  expect((await mixtaped(m, "status")).code, "the machine isn't paired").not.toBe(0);
+  expect((await mxtp(m, "status")).code, "the machine isn't paired").not.toBe(0);
 }
 
 test("five wrong codes in a minute refuse even a valid code; twenty void every code", async ({ owner, world }) => {

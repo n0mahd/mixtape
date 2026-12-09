@@ -187,7 +187,7 @@ pub fn check_path(path: &str) -> Result<(), Refused> {
     Ok(())
 }
 
-/// A `.md` file, as mixtaped reads subagents, commands and notes (lowercase only).
+/// A `.md` file, as mxtp reads subagents, commands and notes (lowercase only).
 fn markdown(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(stem, ext)| !stem.is_empty() && ext == "md")

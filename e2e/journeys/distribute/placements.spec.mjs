@@ -1,8 +1,8 @@
 // Where skills go (documents/skills.md, decision 0027): per-agent switches and
 // "only these projects" in <knowledge>/mixtape/placements.toml, carried by Send and applied
-// by mixtaped, and project checkouts on a machine getting their project skills linked.
+// by mxtp, and project checkouts on a machine getting their project skills linked.
 // Here the owner edits the plain file (a supported way to change Mixtape) and commits it,
-// so the journey is about what mixtaped does with it; the hub's switches and Use in… that
+// so the journey is about what mxtp does with it; the hub's switches and Use in… that
 // write the same file are driven in catalog/library.spec.mjs.
 
 import { execFileSync } from "node:child_process";
@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
-import { mixtaped, commitFiles, copy, harnessFiles, installHarnesses, pairMachine, put, remoteHead, sendNow } from "../../lib/distribute.mjs";
+import { mxtp, commitFiles, copy, harnessFiles, installHarnesses, pairMachine, put, remoteHead, sendNow } from "../../lib/distribute.mjs";
 import { agentsOnHub, flip } from "../../lib/library.mjs";
 
 test.use({
@@ -67,8 +67,8 @@ test("switches in placements.toml reach each agent's own setting; the owner's en
   await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15000 }).toBe(head);
   await sendNow(owner);
   await pairMachine(owner, world, m);
-  const run = await mixtaped(m, ["run"]);
-  test.info().attach("mixtaped run", { body: run.out });
+  const run = await mxtp(m, ["run"]);
+  test.info().attach("mxtp run", { body: run.out });
   expect(run.code, run.out).toBe(0);
   expect(fs.readFileSync(copy(m, "knowledge/mixtape/placements.toml"), "utf8"), "the update carried the file").toContain("open-code");
   expect(head).toBeTruthy();
@@ -108,8 +108,8 @@ test("a switch flipped on the skill page reaches the machine's agent settings, a
   // The switches commit and send; Send now finds nothing left, or sends what is.
   await sendNow(owner);
 
-  let run = await mixtaped(m, ["run"]);
-  test.info().attach("mixtaped run after switching off", { body: run.out });
+  let run = await mxtp(m, ["run"]);
+  test.info().attach("mxtp run after switching off", { body: run.out });
   expect(run.code, run.out).toBe(0);
   expect(sees(m, "codex", "pdf-tools"), "Codex doesn't load pdf-tools").toBe(false);
   expect(sees(m, "codex", "deploy"), "Codex doesn't load deploy").toBe(false);
@@ -120,7 +120,7 @@ test("a switch flipped on the skill page reaches the machine's agent settings, a
   await owner.goto("/skills/private/pdf-tools");
   await flip(owner, sw("Codex", "pdf-tools"));
   await sendNow(owner);
-  run = await mixtaped(m, ["run"]);
+  run = await mxtp(m, ["run"]);
   expect(run.code, run.out).toBe(0);
   expect(sees(m, "codex", "pdf-tools"), "Codex loads pdf-tools again").toBe(true);
   expect(m.read(".codex/config.toml"), "pdf-tools's switch entry is gone").not.toMatch(/pdf-tools\/SKILL\.md/);
@@ -137,8 +137,8 @@ test("a checkout of shop gets its project skill linked, kept out of git", async 
   await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15000 }).toBe(head);
   await sendNow(owner);
   await pairMachine(owner, world, m);
-  const run = await mixtaped(m, ["run"]);
-  test.info().attach("mixtaped run", { body: run.out });
+  const run = await mxtp(m, ["run"]);
+  test.info().attach("mxtp run", { body: run.out });
   expect(run.code, run.out).toBe(0);
 
   // Claude Code doesn't read .agents/skills, so the project skill is linked for it.
@@ -219,7 +219,7 @@ test("Cursor, Gemini CLI, Copilot CLI and Kiro get their files, keep hand edits 
   await sendNow(owner);
   await pairMachine(owner, world, m);
 
-  const run = await mixtaped(m, ["run"]);
+  const run = await mxtp(m, ["run"]);
   expect(run.code, run.out).toBe(0);
   expect(run.out).toContain("is applied.");
 
@@ -266,7 +266,7 @@ test("Cursor, Gemini CLI, Copilot CLI and Kiro get their files, keep hand edits 
   expect(m.exists(".kiro/hooks")).toBe(false);
 
   const snapshot = harnessFiles(m);
-  const again = await mixtaped(m, ["run"]);
+  const again = await mxtp(m, ["run"]);
   expect(again.code, again.out).toBe(0);
   expect(harnessFiles(m), "second run is idempotent").toEqual(snapshot);
 

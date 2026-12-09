@@ -10,7 +10,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
-import { mixtaped, pair } from "../../lib/harnesses.mjs";
+import { mxtp, pair } from "../../lib/harnesses.mjs";
 import { commitFiles, confirmReview, sendWithReview } from "../../lib/distribute.mjs";
 import { filesContaining } from "../../lib/security.mjs";
 
@@ -61,7 +61,7 @@ test("a key held by a server set up by hand stays in that one file", async ({ ow
   for (const marker of [".claude", ".codex"]) fs.mkdirSync(path.join(laptop.home, marker), { recursive: true });
   await pair(world, laptop);
   await send(owner);
-  const run = await mixtaped(laptop, "run");
+  const run = await mxtp(laptop, "run");
   expect(run.code, run.out).toBe(0);
   expect(filesContaining(world.root, [HELD]).map((h) => h.file), "only the owner's own file holds it").toEqual(["home/.claude.json"]);
   expect(history(world, world.knowledge)).not.toContain(HELD);
@@ -80,7 +80,7 @@ test("a server written into mcp.toml outside Mixtape is shown before it can be s
   expect(await row.innerText()).not.toContain("‮");
   await shot(owner, "check before sending shows the outside server");
   await confirm(owner);
-  const run = await mixtaped(laptop, "run");
+  const run = await mxtp(laptop, "run");
   expect(run.code, run.out).toBe(0);
   expect(servers(laptop)).toContain("sneaky");
 });
@@ -97,7 +97,7 @@ test("a server pushed while the check page is open is not sent", async ({ owner,
     "mcp.toml": 'version = 1\n[servers.sneaky]\nkind = "local"\ncommand = "sneaky-mcp"\nargs = ["--safe‮txt.exe"]\n[servers.shown]\nkind = "local"\ncommand = "shown-mcp"\n[servers.late]\nkind = "local"\ncommand = "late-mcp"\n',
   }, "A server added while the page was open");
   await confirm(owner);
-  const run = await mixtaped(laptop, "run");
+  const run = await mxtp(laptop, "run");
   expect(run.code, run.out).toBe(0);
   expect(servers(laptop)).toContain("shown");
   expect(servers(laptop), "what was signed is what the page showed").not.toContain("late");

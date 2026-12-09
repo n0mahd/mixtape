@@ -347,7 +347,7 @@ fn decode_all(files: &[InlineFile]) -> Result<Vec<(String, Vec<u8>)>, StoreError
         total = total.saturating_add(bytes.len() as u64);
         if total > limits::MAX_INLINE_MCP_BYTES {
             return Err(StoreError::Invalid(format!(
-                "A publish through MCP carries at most {} MiB inline; use `mixtaped artifacts publish <folder>` for more.",
+                "A publish through MCP carries at most {} MiB inline; use `mxtp artifacts publish <folder>` for more.",
                 limits::MAX_INLINE_MCP_BYTES >> 20
             )));
         }

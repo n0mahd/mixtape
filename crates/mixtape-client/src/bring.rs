@@ -6,7 +6,7 @@
 //! hub's own rules (`mixtape_fs::outside`, `mixtape_fs::library::read_tree`: bounded, plain
 //! files only, links and `.git` left out) and checked with the proposal rules both ends
 //! share. Nothing on the machine moves: once the owner approves it and the update arrives,
-//! mixtaped swaps the original for Mixtape's link only where it is an exact copy.
+//! mxtp swaps the original for Mixtape's link only where it is an exact copy.
 
 use base64::Engine as _;
 use mixtape_core::catalog::DefKind;

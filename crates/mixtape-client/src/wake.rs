@@ -1,4 +1,4 @@
-//! `mixtaped wake`: starts a pass as soon as the hub stores a newer update, instead of
+//! `mxtp wake`: starts a pass as soon as the hub stores a newer update, instead of
 //! waiting for the next minute's timer (decision "Instant sync wake over server-sent
 //! events").
 //!
@@ -6,8 +6,8 @@
 //! thing: the newest update's number (`event: release`, `data: {"latest":N}`). When that is
 //! higher than the update this login last applied, it starts one ordinary pass through a
 //! fixed command that takes nothing from the network: `systemctl --user start --no-block
-//! mixtaped.service`, `launchctl kickstart` of mixtaped's launchd agent, or this program's
-//! own `run`. When `mixtaped daemon` runs for this login, it pokes the daemon's socket
+//! mxtp.service`, `launchctl kickstart` of mxtp's launchd agent, or this program's
+//! own `run`. When `mxtp daemon` runs for this login, it pokes the daemon's socket
 //! instead (a connection that carries nothing, [`crate::daemon::poke`]), and falls back to
 //! the command when nothing listens there. The pass fetches, verifies and applies as
 //! always. The listener reads `client.toml` and `state.json` and writes nothing: no harness
@@ -43,8 +43,10 @@ const CONNECT: Duration = Duration::from_secs(10);
 pub const UNPAIRED_WAIT: Duration = Duration::from_mins(1);
 /// The longest a line (or one event's data) may be; a longer one ends the connection.
 const MAX_LINE: usize = 4096;
-/// launchd's name for mixtaped's own agent (`deploy/mixtaped.plist`).
-const LAUNCHD_LABEL: &str = "dev.mixtapeai.mixtaped";
+/// launchd's name for mxtp's own agent (`deploy/mxtp.plist`).
+const LAUNCHD_LABEL: &str = "dev.mxtp.mxtp";
+/// Legacy launchd label on machines that self-updated `mxtp` before re-running `/install`.
+const LEGACY_LAUNCHD_LABEL: &str = "dev.mixtapeai.mixtaped";
 
 // ---------------------------------------------------------------- reading the stream
 
@@ -211,9 +213,9 @@ impl Backoff {
 /// How a pass is started: a fixed command, never anything the hub sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
-    /// `systemctl --user start --no-block mixtaped.service`
+    /// `systemctl --user start --no-block mxtp.service` (falling back to legacy `mixtaped.service`)
     Systemd,
-    /// `launchctl kickstart gui/<uid>/dev.mixtapeai.mixtaped` (or `user/<uid>`)
+    /// `launchctl kickstart gui/<uid>/dev.mxtp.mxtp` (or `user/<uid>`, falling back to legacy)
     Launchd,
     /// This program's own `run`, as a child.
     Exec,
@@ -260,7 +262,7 @@ pub trait Start {
     fn start(&mut self) -> Result<(), String>;
 }
 
-/// Starts passes with a [`Trigger`], or by poking `mixtaped daemon` when one listens.
+/// Starts passes with a [`Trigger`], or by poking `mxtp daemon` when one listens.
 #[derive(Debug)]
 pub struct Runner {
     trigger: Trigger,
@@ -289,7 +291,7 @@ impl Runner {
 /// How a pass was started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Started {
-    /// `mixtaped daemon` was poked; it runs the pass.
+    /// `mxtp daemon` was poked; it runs the pass.
     Poked,
     /// The fixed command ran.
     Command,
@@ -352,19 +354,34 @@ impl Runner {
                 "--user",
                 "start",
                 "--no-block",
-                "mixtaped.service",
-            ])),
+                "mxtp.service",
+            ]))
+            .or_else(|_| {
+                // Fallback for machines that self-updated mxtp before migrating units.
+                ran(Command::new("systemctl").args([
+                    "--user",
+                    "start",
+                    "--no-block",
+                    "mixtaped.service",
+                ]))
+            }),
             Trigger::Launchd => {
                 let uid = uid()?;
                 // gui/ is the logged-in desktop session; over SSH only user/ exists.
-                ran(Command::new("launchctl")
-                    .arg("kickstart")
-                    .arg(format!("gui/{uid}/{LAUNCHD_LABEL}")))
-                .or_else(|_| {
-                    ran(Command::new("launchctl")
-                        .arg("kickstart")
-                        .arg(format!("user/{uid}/{LAUNCHD_LABEL}")))
-                })
+                // Fall back to legacy dev.mixtapeai.mixtaped for self-updated Macs before re-install.
+                let mut last_err = None;
+                for label in [LAUNCHD_LABEL, LEGACY_LAUNCHD_LABEL] {
+                    for domain in ["gui", "user"] {
+                        match ran(Command::new("launchctl")
+                            .arg("kickstart")
+                            .arg(format!("{domain}/{uid}/{label}")))
+                        {
+                            Ok(()) => return Ok(()),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| "launchctl kickstart failed".to_owned()))
             }
             Trigger::Exec => {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -402,7 +419,7 @@ fn http_client() -> Result<reqwest::Client, String> {
     // No total timeout: the stream stays open. A connect timeout, and a read timeout the
     // hub's 25-second comments keep from firing while the connection lives.
     reqwest::Client::builder()
-        .user_agent(concat!("mixtaped/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("mxtp/", env!("CARGO_PKG_VERSION")))
         .default_headers(headers)
         .connect_timeout(CONNECT)
         .read_timeout(IDLE)
@@ -488,7 +505,7 @@ pub async fn listen(
     }
 }
 
-/// `mixtaped wake`: listens until stopped. Prints when it starts listening, when it loses
+/// `mxtp wake`: listens until stopped. Prints when it starts listening, when it loses
 /// the hub or finds this login unpaired (once each until that changes), and each pass it
 /// starts.
 ///
@@ -820,10 +837,7 @@ mod tests {
         assert!(request.starts_with("get /api/events "), "{request}");
         assert!(request.contains("authorization: bearer tok"), "{request}");
         assert!(
-            request.contains(&format!(
-                "user-agent: mixtaped/{}",
-                env!("CARGO_PKG_VERSION")
-            )),
+            request.contains(&format!("user-agent: mxtp/{}", env!("CARGO_PKG_VERSION"))),
             "{request}"
         );
     }

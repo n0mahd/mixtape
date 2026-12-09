@@ -334,7 +334,7 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
             write::into_tool(s, write::set_skill_placement(s, agent, args).await)
         }
         // No `upsert_hook`: a hook is a script every paired machine runs, so only the owner
-        // writes one (the hub's editor, or `mixtaped hooks` with a CLI token).
+        // writes one (the hub's editor, or `mxtp hooks` with a CLI token).
         "upsert_instruction" => {
             write::into_tool(s, write::upsert_instruction(s, agent, args).await)
         }

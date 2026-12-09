@@ -551,7 +551,7 @@ mod tests {
             let reads_any = !l.instruction_files.is_empty() || !l.project_instructions.is_empty();
             assert_eq!(r.is_some(), reads_any, "{}", l.kind);
             let Some(r) = r else { continue };
-            // mixtaped links or imports into exactly the file the table says; Cursor has no
+            // mxtp links or imports into exactly the file the table says; Cursor has no
             // home file at all.
             assert_eq!(
                 r.home.is_some(),

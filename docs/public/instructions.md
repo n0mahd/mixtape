@@ -8,7 +8,7 @@ Instruction files tell your agents how to behave globally (coding style, prefere
 
 ## Global instructions
 
-Your global instructions live at `<knowledge>/AGENTS.md`. On every paired machine, `mixtaped` connects each installed agent's home instruction path to that single file:
+Your global instructions live at `<knowledge>/AGENTS.md`. On every paired machine, `mxtp` connects each installed agent's home instruction path to that single file:
 
 | Agent | How Mixtape connects global `AGENTS.md` |
 |---|---|
@@ -26,7 +26,7 @@ Your global instructions live at `<knowledge>/AGENTS.md`. On every paired machin
 | **Cursor** | No home file (Cursor User Rules live inside its editor settings, not a markdown file). |
 
 > [!NOTE]
-> If an agent's home instruction file already exists as a regular file you wrote by hand, `mixtaped` leaves it untouched and reports it rather than overwriting your work. You can import its contents into Mixtape and then remove or move the local file aside.
+> If an agent's home instruction file already exists as a regular file you wrote by hand, `mxtp` leaves it untouched and reports it rather than overwriting your work. You can import its contents into Mixtape and then remove or move the local file aside.
 
 ## Project instructions
 
@@ -40,7 +40,7 @@ When `projects_dir` is set in `hub.toml`, Mixtape discovers repositories contain
 Claude Code supports reading `AGENTS.md` in project repositories via its built-in plugin setting (`instructionFiles` in `~/.claude/settings.json`). You can manage this setting across your machines from the hub's **Instructions** page or via the CLI:
 
 ```sh
-mixtaped instructions claude-mode claude-md-or-agents-md
+mxtp instructions claude-mode claude-md-or-agents-md
 ```
 
 Available modes:
@@ -54,17 +54,17 @@ Available modes:
 
 ```sh
 # List all global and project instruction files
-mixtaped instructions list
+mxtp instructions list
 
 # Read global AGENTS.md
-mixtaped instructions show global
+mxtp instructions show global
 
 # Replace global AGENTS.md from a file or stdin
-mixtaped instructions set global --file ./AGENTS.md
-cat AGENTS.md | mixtaped instructions set global --file -
+mxtp instructions set global --file ./AGENTS.md
+cat AGENTS.md | mxtp instructions set global --file -
 
 # Update a project's CLAUDE.md
-mixtaped instructions set my-project --file ./CLAUDE.md --claude
+mxtp instructions set my-project --file ./CLAUDE.md --claude
 ```
 
 Agents can also call `list_instructions`, `read_instruction`, and `upsert_instruction` on the built-in `mixtape` MCP server.

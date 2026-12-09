@@ -498,7 +498,7 @@ fn check(writer: &Writer, sources: &mixtape_fs::Sources, now: u64) -> Checked {
     .into_iter()
     .flatten()
     .max();
-    // A new mixtaped build runs new code on every machine: never background sync's to
+    // A new mxtp build runs new code on every machine: never background sync's to
     // send. It carries the builds the last update named forward (none for Update 1) and
     // never takes them from `dist`; machines refuse a delegated update that changes them
     // (`mixtape_client::scope`).

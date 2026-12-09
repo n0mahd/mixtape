@@ -1,4 +1,4 @@
-//! What mixtaped replaces or removes without the new content holding it byte for byte is
+//! What mxtp replaces or removes without the new content holding it byte for byte is
 //! copied first, to `~/.local/state/mixtape-client/replaced/<UTC date>/<path in the home>`,
 //! and the pass (its printed lines and the report sent to the hub) names each copy. When
 //! no copy can be made, the original stays and the pass says so.
@@ -498,7 +498,7 @@ fn what_a_stopped_run_left_is_reported_and_left_alone() {
     let pass = w.apply(1, &key);
     assert!(
         pass.problems.contains(
-            &"~/.claude/skills/.alpha.mixtape-99-0 was left by a mixtaped run that stopped \
+            &"~/.claude/skills/.alpha.mixtape-99-0 was left by an mxtp run that stopped \
               part-way; it may hold the original of ~/.claude/skills/alpha, so look inside \
               before deleting it"
                 .to_owned()

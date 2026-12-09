@@ -328,7 +328,7 @@ struct Issued {
     url: String,
 }
 
-/// `POST /api/gateway/token`: mixtaped, with its own client token, gets its machine's
+/// `POST /api/gateway/token`: mxtp, with its own client token, gets its machine's
 /// gateway token. Each call replaces the last; a revoked client gets none.
 pub(crate) async fn api_token(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let (Some(w), Some(gw)) = (&s.writer, &s.gateway) else {
@@ -692,7 +692,7 @@ mod tests {
         let paired = w.clients.pair("laptop", "me", None).unwrap();
         let (client, client_token) = (paired.id, paired.token);
 
-        // mixtaped asks with its own token; the gateway token is a different one.
+        // mxtp asks with its own token; the gateway token is a different one.
         let (status, body) = call(&hub.app, bearer("/api/gateway/token", &client_token, "")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let issued: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -762,11 +762,7 @@ mod tests {
         let (status, _) = call(&hub.app, bearer("/gateway/x", &token, list)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked at once");
         let (status, _) = call(&hub.app, bearer("/api/gateway/token", &client_token, "")).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "and mixtaped can't get another"
-        );
+        assert_eq!(status, StatusCode::FORBIDDEN, "and mxtp can't get another");
         let (_, page) = call(&hub.app, hub.get("/machines")).await;
         assert!(page.contains("token revoked"));
 

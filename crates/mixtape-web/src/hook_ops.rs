@@ -238,7 +238,7 @@ mod tests {
                 && message.contains("Mixtape-Change: hub"),
             "{message}"
         );
-        // The manifest is what mixtaped and the catalog read.
+        // The manifest is what mxtp and the catalog read.
         let back: mixtape_core::catalog::HookManifest =
             toml::from_str(&fs::read_to_string(k.join("hooks/guard/hook.toml")).unwrap()).unwrap();
         assert_eq!(back.matcher.as_deref(), Some("Bash"));

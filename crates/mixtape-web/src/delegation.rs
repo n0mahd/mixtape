@@ -4,8 +4,8 @@
 //! `Ed25519 + ML-DSA-87` keypair held by the hub with `DelegationScope::Full` and no
 //! expiry. Every saved change (skills, instructions, memory, hooks, MCP servers, scripts,
 //! projects, outside commits) then syncs in the background without another tap, while
-//! every machine (`mixtaped`) still refuses a delegated update that changes the trusted
-//! passkeys or the mixtaped builds (`mixtape_client::scope`). Delegations signed before
+//! every machine (`mxtp`) still refuses a delegated update that changes the trusted
+//! passkeys or the mxtp builds (`mixtape_client::scope`). Delegations signed before
 //! decision 0108 keep their routine-only scope and bounded lifetimes, and legacy classical
 //! Ed25519 delegations on disk continue loading and signing until replaced.
 //!
@@ -853,7 +853,7 @@ pub(crate) struct SyncView {
     /// What waits for the owner's own passkey: the trusted passkeys changed since the
     /// last update, or background sync held changes it may not sign on its own (an
     /// agent's commit under a routine-only delegation, a hook, an MCP server). Home and
-    /// Settings then offer Send. (New mixtaped builds are told apart, on Home's To review.)
+    /// Settings then offer Send. (New mxtp builds are told apart, on Home's To review.)
     pub needs_tap: Option<String>,
     /// Live delegation is the older routine-only kind (from before decision 0108):
     /// Settings offers a one-tap upgrade to full background sync without pausing first.
@@ -1968,10 +1968,10 @@ mod tests {
         );
     }
 
-    /// A new mixtaped build is never sent by background sync: the builds the last update
+    /// A new mxtp build is never sent by background sync: the builds the last update
     /// named are carried forward, and new ones from `dist` wait for a tap.
     #[tokio::test]
-    async fn background_sync_never_sends_a_new_mixtaped_build() {
+    async fn background_sync_never_sends_a_new_mxtp_build() {
         let hub = SendHub::new();
         seed_owner_v1(&hub).await;
         let signed = hub.latest_manifest().client_builds;

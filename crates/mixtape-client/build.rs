@@ -1,5 +1,5 @@
-//! Minifies the hub's stylesheet and script for Local Mixtape (`mixtaped ui`), with the
-//! hub's own minifier, so mixtaped carries the small forms and the readable files stay as
+//! Minifies the hub's stylesheet and script for Local Mixtape (`mxtp ui`), with the
+//! hub's own minifier, so mxtp carries the small forms and the readable files stay as
 //! they are in `crates/mixtape-web/static/`.
 
 use std::path::Path;

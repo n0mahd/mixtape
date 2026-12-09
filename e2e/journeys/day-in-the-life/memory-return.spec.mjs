@@ -1,5 +1,5 @@
 // Claude Code's notes written on laptop come back to the hub (decision "Hub proposals storage
-// and cross-machine memory return"). laptop's mixtaped sends each note Mixtape lacks as a
+// and cross-machine memory return"). laptop's mxtp sends each note Mixtape lacks as a
 // proposal, once; a note holding a key stays on laptop. The owner sees them on Home's To
 // review and on Memory's From your machines, with a preview, brings one in (it commits to
 // Knowledge and goes out with a passkey tap), declines another, and the next update
@@ -14,7 +14,7 @@ import { execFileSync } from "node:child_process";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
 import { lastCommit } from "../../lib/catalog.mjs";
-import { copy, installHarnesses, mixtaped, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { copy, installHarnesses, mxtp, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { flash, press, remoteHead } from "../../lib/library.mjs";
 import { noSideScroll, taps } from "../../lib/day.mjs";
 
@@ -34,13 +34,13 @@ let laptop;
 let mem;
 
 async function run(m) {
-  const r = await mixtaped(m, ["run"]);
-  test.info().attach(`mixtaped run on ${m.name}`, { body: r.out });
+  const r = await mxtp(m, ["run"]);
+  test.info().attach(`mxtp run on ${m.name}`, { body: r.out });
   expect(r.code, r.out).toBe(0);
   return r.out;
 }
 
-/** The token laptop's mixtaped holds, read the way it does (client.toml). */
+/** The token laptop's mxtp holds, read the way it does (client.toml). */
 const tokenOf = (m) => /^token\s*=\s*"([0-9a-f]+)"/m.exec(m.read(".config/mixtape/client.toml"))[1];
 
 const fromMachines = (owner) => owner.locator("section#from-machines");
@@ -55,7 +55,7 @@ async function expand(row) {
 let first = 1;
 const u = (k) => first + k - 1;
 
-test("laptop's mixtaped sends its notes once; a note with a key stays there", async ({ owner, world }) => {
+test("laptop's mxtp sends its notes once; a note with a key stays there", async ({ owner, world }) => {
   workstation = machine(world, "workstation");
   laptop = machine(world, "laptop");
   for (const m of [workstation, laptop]) installHarnesses(m, ["claude"]);

@@ -85,7 +85,7 @@ pub(crate) async fn sync(State(s): State<AppState>, headers: HeaderMap, body: By
     if req.protocol != mixtape_core::cookies::PROTOCOL {
         return refused(
             StatusCode::BAD_REQUEST,
-            "This hub speaks cookie protocol 1. Update mixtaped or the hub.\n",
+            "This hub speaks cookie protocol 1. Update mxtp or the hub.\n",
         );
     }
     let _ = w

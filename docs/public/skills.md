@@ -40,7 +40,7 @@ description: Structured code review checklist focusing on correctness, invariant
 2. Verify every behaviour change has a test.
 ```
 
-You can edit `SKILL.md` as well as any supporting UTF-8 text file (up to 256 KiB) directly inside the hub UI, via the CLI (`mixtaped skills edit`), or through the built-in `mixtape` MCP server (`upsert_skill`).
+You can edit `SKILL.md` as well as any supporting UTF-8 text file (up to 256 KiB) directly inside the hub UI, via the CLI (`mxtp skills edit`), or through the built-in `mixtape` MCP server (`upsert_skill`).
 
 ### Requiring local CLIs or paths (`requires`)
 
@@ -56,32 +56,32 @@ requires: [ardia]
 
 - Bare names (like `ardia`) are checked as executables on `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`.
 - Entries containing `/` (like `~/.local/bin/cua-driver`) are checked as paths (expanding leading `~/` or `$HOME/`).
-- On machines where a requirement is missing, `mixtaped` skips linking the skill cleanly and reports it as a non-fault note shown on the **Skills** page (never turning **Machines** red).
+- On machines where a requirement is missing, `mxtp` skips linking the skill cleanly and reports it as a non-fault note shown on the **Skills** page (never turning **Machines** red).
 
 > [!NOTE]
-> A skill folder that bundles its own plugin manifest, MCP config, or hooks file is flagged and skipped by `mixtaped` rather than installed blindly. Links inside a skill folder are followed only to plain files inside the same repository (never hidden paths like `.env` or `.git`).
+> A skill folder that bundles its own plugin manifest, MCP config, or hooks file is flagged and skipped by `mxtp` rather than installed blindly. Links inside a skill folder are followed only to plain files inside the same repository (never hidden paths like `.env` or `.git`).
 
 ## Per-agent switches and project limits
 
 By default, every Global skill is available to every installed agent. Exceptions live in `mixtape/placements.toml` inside your knowledge repo and can be toggled live from the hub's Skills page (changes apply immediately and save in the background) or from the CLI:
 
 - **Turn a skill off for specific agents:** Mixtape chooses the smallest set of skill folders that reaches only the wanted agents, and writes per-agent off switches (in Claude Code's `settings.json`, Codex's `config.toml`, OpenCode's `opencode.jsonc`, Pi's `settings.json`, Gemini CLI's `settings.json`, or Copilot CLI's `settings.json`) when a shared folder overlaps.
-- **Limit a Global skill to specific projects:** restrict a Global skill to named projects (`only_projects`); `mixtaped` links it into those checkouts under your `project_roots` and records the link in `.git/info/exclude` so `git status` stays clean.
+- **Limit a Global skill to specific projects:** restrict a Global skill to named projects (`only_projects`); `mxtp` links it into those checkouts under your `project_roots` and records the link in `.git/info/exclude` so `git status` stays clean.
 
 ```sh
 # Turn off a skill for one agent
-mixtaped skills toggle pdf --agent codex --off
+mxtp skills toggle pdf --agent codex --off
 
 # Restrict a global skill to two projects
-mixtaped skills scope deploy --projects web,api
+mxtp skills scope deploy --projects web,api
 
 # Restore to global everywhere
-mixtaped skills scope deploy --global
+mxtp skills scope deploy --global
 ```
 
 ## Importing skills and Tidy up
 
-- **Outside Mixtape:** the Skills page lists unmanaged skills found in your agents' home folders on the hub machine (and Local Mixtape lets you propose unmanaged skills from any other machine). Press **Import** (or `mixtaped skills import`) to copy them into Mixtape.
+- **Outside Mixtape:** the Skills page lists unmanaged skills found in your agents' home folders on the hub machine (and Local Mixtape lets you propose unmanaged skills from any other machine). Press **Import** (or `mxtp skills import`) to copy them into Mixtape.
 - **Tidy up:** detects duplicate skills that exist in both Global and a project repo and lets you choose which copy to keep.
 
 ## Adding skills from GitHub and auto-updates
@@ -89,16 +89,16 @@ mixtaped skills scope deploy --global
 You can import skills directly from public GitHub repositories, specific skill folders (`/tree/<ref>/<folder>`), or direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`) via **Skills → Add from GitHub**, `mxtp skills add owner/repo`, or the MCP tool `add_skill_from_github`:
 
 ```sh
-mixtaped skills add owner/repo --name pdf
+mxtp skills add owner/repo --name pdf
 ```
 
 - Every file is fetched and verified against its git blob SHA; nothing fetched is ever executed during import.
 - The content scanner checks every imported file for prompt-injection patterns, secrets, and runnable scripts.
-- **Auto-updates (opt-in):** enable in **Settings** (`mixtaped settings set --auto-update true`) to track upstream GitHub skills automatically. Clean updates commit and sync; edited, conflicted, scanner-flagged, or executable updates wait in **Home → To review** for your approval.
+- **Auto-updates (opt-in):** enable in **Settings** (`mxtp settings set --auto-update true`) to track upstream GitHub skills automatically. Clean updates commit and sync; edited, conflicted, scanner-flagged, or executable updates wait in **Home → To review** for your approval.
 
 ```sh
-mixtaped skills updates check
-mixtaped skills updates apply --all
+mxtp skills updates check
+mxtp skills updates apply --all
 ```
 
 ## Subagents and slash commands
@@ -108,7 +108,7 @@ Mixtape also stores cross-agent subagents and slash commands once in Claude Code
 - **Subagents:** `<knowledge>/agents/<name>.md` (YAML frontmatter requiring `name` matching the filename and a `description`, plus the system prompt body). Enable **Settings → Subagents** on the hub to show the **Subagents** section below **MCP** in the navigation rail and on Home; while off, visiting `/subagents` offers a one-click button to turn it on, and existing definitions stay untouched.
 - **Slash commands:** `<knowledge>/commands/<name>.md`.
 
-`mixtaped` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into `~/.local/share/mixtape/sources/rendered/` for others (such as Codex `.toml` subagents and OpenCode `.md` subagents). See [Supported Agents & File Paths](/harnesses/#slash-commands-and-subagents) for exact details.
+`mxtp` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into `~/.local/share/mixtape/sources/rendered/` for others (such as Codex `.toml` subagents and OpenCode `.md` subagents). See [Supported Agents & File Paths](/harnesses/#slash-commands-and-subagents) for exact details.
 
 ## The built-in `mixtape` skill
 

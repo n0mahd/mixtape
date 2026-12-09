@@ -1,12 +1,12 @@
-// mixtaped wake (decision "Instant sync wake over server-sent events"): a paired machine
+// mxtp wake (decision "Instant sync wake over server-sent events"): a paired machine
 // holds `GET /api/events` open and starts a pass the moment the hub stores a newer update,
 // so a Save reaches it in seconds instead of at the timer's next minute. Nobody runs
-// `mixtaped run` by hand here after the first update: the listener (`--trigger=exec`, which
-// starts `mixtaped run` as its own child) does. Unpairing the machine ends its stream at
+// `mxtp run` by hand here after the first update: the listener (`--trigger=exec`, which
+// starts `mxtp run` as its own child) does. Unpairing the machine ends its stream at
 // once, and the listener then hears 401 and waits to be paired again.
 //
-// Everything runs for real: the hub, mixtaped and its listener, the passkey ceremonies (a
-// virtual authenticator) and the files mixtaped writes in the machine's home.
+// Everything runs for real: the hub, mxtp and its listener, the passkey ceremonies (a
+// virtual authenticator) and the files mxtp writes in the machine's home.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -14,7 +14,7 @@ import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { BIN, machine, sandboxEnv } from "../../lib/world.mjs";
 import { openEditor, saveText } from "../../lib/catalog.mjs";
-import { copy, installHarnesses, mixtaped, pairMachine, pauseSync, resumeSync, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { copy, installHarnesses, mxtp, pairMachine, pauseSync, resumeSync, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { skillMd } from "../../lib/library.mjs";
 import { clientRow, ledgerOf, noSideScroll, served, taps } from "../../lib/day.mjs";
 
@@ -30,9 +30,9 @@ let wake;
 /** When the listener last started a pass (it starts at most one every 5 seconds). */
 let lastPass = 0;
 
-/** `mixtaped wake --trigger=exec` as machine `m`, in the background, with its output kept. */
+/** `mxtp wake --trigger=exec` as machine `m`, in the background, with its output kept. */
 function startWake(m) {
-  const child = spawn(path.join(BIN, "mixtaped"), ["wake", "--trigger=exec"], {
+  const child = spawn(path.join(BIN, "mxtp"), ["wake", "--trigger=exec"], {
     env: sandboxEnv(m.home),
     stdio: ["ignore", "pipe", "pipe"],
     // Its own process group, so stopping it stops the passes it started too.
@@ -121,7 +121,7 @@ test("a Save reaches a listening machine within five seconds, by background sync
   await pairMachine(owner, world, roamer);
   await sendNow(owner);
   const one = await updateCount(owner);
-  const first = await mixtaped(roamer, ["run"]);
+  const first = await mxtp(roamer, ["run"]);
   expect(first.code, first.out).toBe(0);
   expect(first.out).toContain(`Update ${one} is applied.`);
 
@@ -148,7 +148,7 @@ test("a Save reaches a listening machine within five seconds, by background sync
   expect((await served(world, roamer)).by).toBe("passkey");
   await resumeSync(owner);
 
-  test.info().attach("mixtaped wake output", { body: wake.out() });
+  test.info().attach("mxtp wake output", { body: wake.out() });
   expect(wake.out().match(/started a pass/g)).toHaveLength(2);
 
   // The pass the listener started reported to the hub as any run does.
@@ -193,6 +193,6 @@ test("unpairing the machine ends its wake stream, and the listener waits to be p
     .poll(() => wake.out(), { timeout: 10000 })
     .toContain(`${world.url} says this login isn't paired; waiting to be paired again`);
   expect((await events()).status, "a new stream is refused").toBe(401);
-  test.info().attach("mixtaped wake output", { body: wake.out() });
+  test.info().attach("mxtp wake output", { body: wake.out() });
   expect(wake.out().match(/isn't paired/g)).toHaveLength(1);
 });

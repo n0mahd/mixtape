@@ -2,12 +2,12 @@
 // a fresh passkey assertion over this update. Attackers: someone holding a stolen session
 // cookie and CSRF token but not the passkey; and the owner closing the passkey prompt.
 // Whether anything went out is checked the way machines see it (GET /api/release via
-// mixtaped) and in Settings → Updates.
+// mxtp) and in Settings → Updates.
 
 import crypto from "node:crypto";
 import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
 import {
-  mixtaped,
+  mxtp,
   ownerSecrets,
   pairCodeFromUi,
   pairedMachine,
@@ -158,6 +158,6 @@ test("the owner's passkey sends; its assertion can't be reused for another updat
   // The owner's own tap sends it.
   expect(await sendNow(owner)).toBe(one + 1);
   expect(await servedNumber(world)).toBe(one + 1);
-  const run = await mixtaped(laptop, "run");
+  const run = await mxtp(laptop, "run");
   expect(run.out).toContain(`Update ${one + 1} is applied.`);
 });

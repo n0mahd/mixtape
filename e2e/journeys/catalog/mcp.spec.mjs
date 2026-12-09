@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
-import { mixtaped, pair } from "../../lib/harnesses.mjs";
+import { mxtp, pair } from "../../lib/harnesses.mjs";
 import { multiViewShots } from "../../lib/screens.mjs";
 
 /** Made up, shaped like a GitHub token; not a real credential. */
@@ -107,7 +107,7 @@ test("servers outside Mixtape: one brought in, one with a key left on its machin
   const laptop = machine(world, "laptop");
   for (const marker of [".claude", ".codex"]) fs.mkdirSync(path.join(laptop.home, marker), { recursive: true });
   await pair(world, laptop);
-  const run = await mixtaped(laptop, "run");
+  const run = await mxtp(laptop, "run");
   expect(run.code, run.out).toBe(0);
   const plugin = JSON.parse(fs.readFileSync(path.join(laptop.home, ".claude/skills/mixtape-mcp/.mcp.json"), "utf8"));
   expect(Object.keys(plugin.mcpServers).sort()).toEqual(["browser", "docs", "mixtape"]);

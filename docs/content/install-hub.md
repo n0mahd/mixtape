@@ -20,7 +20,7 @@ The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-b
 
 ## The knowledge repo layout
 
-Your setup lives in one plain git repository (default `~/Knowledge`). You can edit files through the hub UI, the `mixtaped` CLI, the built-in MCP server, or directly in your editor:
+Your setup lives in one plain git repository (default `~/Knowledge`). You can edit files through the hub UI, the `mxtp` CLI, the built-in MCP server, or directly in your editor:
 
 | Path | Purpose |
 |---|---|
@@ -46,7 +46,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/m
 
 Before downloading anything, the script checks for `git`, a signed-in Tailscale daemon, and systemd user services, lists what it will create, and asks `Continue? [Y/n]` when attached to a terminal.
 
-Running the script again later is safe: it preserves `~/.config/mixtape/hub.toml` and `~/Knowledge`, updates `mixtape-hub` and all four `mixtaped` builds in `dist/`, and restarts the service.
+Running the script again later is safe: it preserves `~/.config/mixtape/hub.toml` and `~/Knowledge`, updates `mixtape-hub` and all four `mxtp` builds in `dist/`, and restarts the service.
 
 ## Installing from a git clone
 
@@ -301,4 +301,4 @@ rm -f ~/.config/systemd/user/mixtape-hub.service ~/.local/bin/mixtape-hub ~/.con
 rm -rf ~/.local/state/mixtape-hub
 ```
 
-Your knowledge repo (`~/Knowledge`) and its full git history remain untouched. Paired machines continue working offline from their last applied local copies until you remove `mixtaped` from them.
+Your knowledge repo (`~/Knowledge`) and its full git history remain untouched. Paired machines continue working offline from their last applied local copies until you remove `mxtp` from them.

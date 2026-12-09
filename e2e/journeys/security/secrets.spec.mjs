@@ -1,5 +1,5 @@
 // Secrets & client/CLI API tokens:
-// - After a full Send, pairing, mixtaped run and CLI use, no secret sits anywhere it shouldn't
+// - After a full Send, pairing, mxtp run and CLI use, no secret sits anywhere it shouldn't
 //   and state/config files stay mode 0600/0700.
 // - Missing, malformed, unknown, and cross-API bearer tokens are refused on every API route.
 // - Unpairing a machine or revoking a CLI token cuts off access at once while other machines stay paired.
@@ -10,7 +10,7 @@ import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import { createCliToken } from "../../lib/distribute.mjs";
-import { mixtaped, filesContaining, ownerSecrets, pairCodeFromUi, pairedMachine, request, sendNow, unmaskCsrf } from "../../lib/security.mjs";
+import { mxtp, filesContaining, ownerSecrets, pairCodeFromUi, pairedMachine, request, sendNow, unmaskCsrf } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "secrets" } });
 test.describe.configure({ mode: "serial" });
@@ -42,7 +42,7 @@ test("full path: send, pair, run, and a CLI token from Settings", async ({ owner
   await sendNow(owner);
   s.pairing = await pairCodeFromUi(owner);
   s.laptop = await pairedMachine(world, "laptop", s.pairing);
-  const run = await mixtaped(s.laptop, "run");
+  const run = await mxtp(s.laptop, "run");
   expect(run.code, run.out).toBe(0);
   s.client = /token = "([0-9a-f]{64})"/.exec(s.laptop.read(".config/mixtape/client.toml"))[1];
 
@@ -50,9 +50,9 @@ test("full path: send, pair, run, and a CLI token from Settings", async ({ owner
   s.cli = token;
   await shot(owner, "CLI token shown once");
   const ws = machine(world, "workstation");
-  const auth = await mixtaped(ws, "auth", world.url, s.cli);
+  const auth = await mxtp(ws, "auth", world.url, s.cli);
   expect(auth.code, auth.out).toBe(0);
-  const list = await mixtaped(ws, "machines");
+  const list = await mxtp(ws, "machines");
   expect(list.code, list.out).toBe(0);
   expect(list.out).toContain("laptop");
   // Shown on one page view only (decision 0038): the next view of Settings doesn't show it.
@@ -134,7 +134,7 @@ test("unpairing a machine and revoking a CLI token cut off access at once", asyn
   await expect(ledger.locator(".client-row")).toHaveCount(0);
   await shot(owner, "laptop unpaired");
   for (const route of routes.client) expect((await call(world, route, `Bearer ${s.client}`)).status, route[1]).toBe(401);
-  expect((await mixtaped(s.laptop, "run")).out).toMatch(/isn't paired with/);
+  expect((await mxtp(s.laptop, "run")).out).toMatch(/isn't paired with/);
   // The other paired machine still works.
   const deskToken = /token = "([0-9a-f]{64})"/.exec(desk.read(".config/mixtape/client.toml"))[1];
   expect((await call(world, routes.client[0], `Bearer ${deskToken}`)).status).toBe(200);
@@ -145,7 +145,7 @@ test("unpairing a machine and revoking a CLI token cut off access at once", asyn
   await expect(owner.getByText("CLI token revoked.")).toBeVisible();
   await shot(owner, "CLI token revoked");
   expect((await call(world, routes.admin[0], `Bearer ${s.cli}`)).status).toBe(401);
-  const list = await mixtaped(machine(world, "workstation"), "machines");
+  const list = await mxtp(machine(world, "workstation"), "machines");
   expect(list.code).not.toBe(0);
   expect(list.out).toMatch(/401/);
 });

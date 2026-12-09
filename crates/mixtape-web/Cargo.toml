@@ -10,7 +10,7 @@ publish.workspace = true
 ammonia.workspace = true
 askama.workspace = true
 mixtape-core = { path = "../mixtape-core" }
-# `zip`: Artifacts' .zip upload and export (mixtaped never builds it).
+# `zip`: Artifacts' .zip upload and export (mxtp never builds it).
 mixtape-fs = { path = "../mixtape-fs", features = ["zip"] }
 mixtape-gateway = { path = "../mixtape-gateway" }
 mixtape-keystore = { path = "../mixtape-keystore" }
@@ -34,7 +34,7 @@ form_urlencoded = "1"
 base64.workspace = true
 diffy = "0.5"
 pulldown-cmark.workspace = true
-# The same client and TLS (rustls, no OpenSSL) mixtaped uses to reach the hub.
+# The same client and TLS (rustls, no OpenSSL) mxtp uses to reach the hub.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde.workspace = true
 serde_json.workspace = true

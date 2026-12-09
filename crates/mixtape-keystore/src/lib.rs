@@ -16,7 +16,7 @@
 //! decision 0110) encrypted to the same identity, in their own folder, never in a backup.
 //!
 //! [`Secret`] needs none of that: it is always here, so a crate that only carries keys
-//! (`mixtape-fs`'s bring-in, and through it mixtaped) takes this crate with
+//! (`mixtape-fs`'s bring-in, and through it mxtp) takes this crate with
 //! `default-features = false` and builds no `age`, scrypt or ML-KEM. The keystore itself
 //! is the default `store` feature.
 

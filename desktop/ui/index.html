@@ -98,9 +98,9 @@
             <input id="pair-machine" type="text" spellcheck="false" autocomplete="off" placeholder="This computer's name">
           </label>
 
-          <div class="notice" id="no-mixtaped" hidden>
-            <b>mixtaped isn't installed here yet.</b>
-            Run the hub's command in a terminal: it installs mixtaped, pairs, and starts background sync in one go. This window picks it up when it's done.
+          <div class="notice" id="no-mxtp" hidden>
+            <b>mxtp isn't installed here yet.</b>
+            Run the hub's command in a terminal: it installs mxtp, pairs, and starts background sync in one go. This window picks it up when it's done.
             <button type="button" class="key small" id="copy-pair-command">Copy command</button>
           </div>
 
@@ -136,7 +136,7 @@
               <code id="hub-install-command"></code>
               <button type="button" class="key small" id="copy-hub-command">Copy</button>
             </div>
-            <p class="muted small">It downloads the hub and mixtaped, checks them against the release's checksums, and starts the hub on your tailnet.</p>
+            <p class="muted small">It downloads the hub and mxtp, checks them against the release's checksums, and starts the hub on your tailnet.</p>
           </div>
 
           <div id="hub-firstrun" hidden>
@@ -168,7 +168,7 @@
             <div><dt>Last change here</dt><dd id="dash-last-change">—</dd></div>
             <div><dt>Background sync</dt><dd id="dash-timer">—</dd></div>
             <div><dt>Instant updates</dt><dd id="dash-wake">—</dd></div>
-            <div><dt>mixtaped</dt><dd class="mono" id="dash-version">—</dd></div>
+            <div><dt>mxtp</dt><dd class="mono" id="dash-version">—</dd></div>
           </dl>
           <div class="row-end">
             <button type="button" class="key primary" id="sync-go">
@@ -197,7 +197,7 @@
         <button type="button" class="key" id="act-cli">CLI status</button>
       </div>
       <details class="drawer" id="cli-output-wrap" hidden>
-        <summary>mixtaped status</summary>
+        <summary>mxtp status</summary>
         <pre id="cli-output"></pre>
       </details>
 

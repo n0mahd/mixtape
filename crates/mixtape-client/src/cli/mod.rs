@@ -1,6 +1,6 @@
-//! The owner's terminal commands for the hub (`mixtaped skills …`, `memory`, `instructions`,
+//! The owner's terminal commands for the hub (`mxtp skills …`, `memory`, `instructions`,
 //! `hooks`, `mcp`, `proposals`, `settings`, `sync`, `artifacts`): everything the hub's pages do, through
-//! its CLI API (`/api/admin/*`) with the CLI token `mixtaped login` saved.
+//! its CLI API (`/api/admin/*`) with the CLI token `mxtp login` saved.
 //!
 //! Each command reads its arguments, makes one or two calls and prints a line or two;
 //! `--json` prints the hub's answer as it came, for scripts and agents. A change is
@@ -33,70 +33,70 @@ pub const NOUNS: &[&str] = &[
     "artifacts",
 ];
 
-/// The usage lines for these commands, joined to mixtaped's own.
+/// The usage lines for these commands, joined to mxtp's own.
 pub const USAGE: &str = "\
-  mixtaped login <hub-url> [token]                  save a CLI token (Settings → CLI tokens);
+  mxtp login <hub-url> [token]                  save a CLI token (Settings → CLI tokens);
                                                   without the token argument it is read from
                                                   stdin or a hidden prompt
-  mixtaped skills list [--json]                     skills on the hub
-  mixtaped skills show <name> [--project P | --public] [--file F] [--json]
-  mixtaped skills add <folder | github-url | owner/repo> [--name N] [--project P]
-  mixtaped skills edit <name> --file <path|-> [--project P]
-  mixtaped skills toggle <name> --agent <agent|all> --on|--off [--project P]
-  mixtaped skills scope <name> --global | --projects a,b
-  mixtaped skills import [name | --all]             bring skills found outside Mixtape in
-  mixtaped skills updates [check | apply <name|--all>] [--json]
-  mixtaped skills remove <name> [--project P]
-  mixtaped instructions list [--json]
-  mixtaped instructions show [global | <project>] [--claude] [--json]
-  mixtaped instructions set [global | <project>] --file <path|-> [--claude]
-  mixtaped instructions claude-mode <choice>
-  mixtaped memory list [--json] | show <name> [--json] | set <name> --file <path|->
-  mixtaped memory import [name | --all] | remove <name>
-  mixtaped hooks list [--json] | show <name> [--project P] [--json]
-  mixtaped hooks remove <name> [--project P] | import [name | --all]
-  mixtaped mcp list [--json] | remove <name>
-  mixtaped mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
+  mxtp skills list [--json]                     skills on the hub
+  mxtp skills show <name> [--project P | --public] [--file F] [--json]
+  mxtp skills add <folder | github-url | owner/repo> [--name N] [--project P]
+  mxtp skills edit <name> --file <path|-> [--project P]
+  mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
+  mxtp skills scope <name> --global | --projects a,b
+  mxtp skills import [name | --all]             bring skills found outside Mixtape in
+  mxtp skills updates [check | apply <name|--all>] [--json]
+  mxtp skills remove <name> [--project P]
+  mxtp instructions list [--json]
+  mxtp instructions show [global | <project>] [--claude] [--json]
+  mxtp instructions set [global | <project>] --file <path|-> [--claude]
+  mxtp instructions claude-mode <choice>
+  mxtp memory list [--json] | show <name> [--json] | set <name> --file <path|->
+  mxtp memory import [name | --all] | remove <name>
+  mxtp hooks list [--json] | show <name> [--project P] [--json]
+  mxtp hooks remove <name> [--project P] | import [name | --all]
+  mxtp mcp list [--json] | remove <name>
+  mxtp mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
                                                   recent gateway activity (paste call_... to look up)
-  mixtaped mcp secrets list [--json] | set <name> | remove <name>
+  mxtp mcp secrets list [--json] | set <name> | remove <name>
                                                   set reads the key from stdin or a hidden
                                                   prompt, never from an argument
-  mixtaped proposals list [--json] | approve <id> | decline <id>
-  mixtaped settings show [--json]
-  mixtaped settings set [--push-after-save true|false] [--auto-update true|false]
-  mixtaped sync status [--json] | pause            Background sync's state; pause it now
+  mxtp proposals list [--json] | approve <id> | decline <id>
+  mxtp settings show [--json]
+  mxtp settings set [--push-after-save true|false] [--auto-update true|false]
+  mxtp sync status [--json] | pause            Background sync's state; pause it now
                                                   (resuming needs your passkey on the hub)
-  mixtaped cookies enable --source [--browser firefox[:profile]]... | --sink [--cdp-port N]
+  mxtp cookies enable --source [--browser firefox[:profile]]... | --sink [--cdp-port N]
                                                   this machine's consent to cookie sync
                                                   (the owner's role on the hub is the other key)
-  mixtaped cookies disable [--source | --sink]     withdraw it; --sink first removes what was
+  mxtp cookies disable [--source | --sink]     withdraw it; --sink first removes what was
                                                   injected, when the browser is open
-  mixtaped cookies status [--json] | doctor | sync this machine's side; sync runs one now
-  mixtaped cookies launch [--browser B] [--port N] [--url U]
+  mxtp cookies status [--json] | doctor | sync this machine's side; sync runs one now
+  mxtp cookies launch [--browser B] [--port N] [--url U]
                                                   open a Chromium browser for sink injection
-  mixtaped cookies list [--domain D] [--json]      what the hub keeps (metadata only)
-  mixtaped cookies revoke <domain> [--name N --path P]
-  mixtaped cookies off                             turn cookie sync off and empty the vault
-  mixtaped cookies revoke-all                      needs your passkey: prints the hub's page
-  mixtaped artifacts publish <folder|file.html|file.md|file.zip> --slug S
+  mxtp cookies list [--domain D] [--json]      what the hub keeps (metadata only)
+  mxtp cookies revoke <domain> [--name N --path P]
+  mxtp cookies off                             turn cookie sync off and empty the vault
+  mxtp cookies revoke-all                      needs your passkey: prints the hub's page
+  mxtp artifacts publish <folder|file.html|file.md|file.zip> --slug S
                      [--title T] [--message M] [--preview]
                                                   only changed files go up; prints the links
-  mixtaped artifacts list [--json] | show <slug> [--json] | versions <slug> [--json]
-  mixtaped artifacts promote <slug> <version> | rollback <slug> [version]
-  mixtaped artifacts export <slug> [--version N] [--out file.zip]
-  mixtaped artifacts pull <slug> [--version N] [--out folder]
-  mixtaped artifacts comments <slug> [--version N] [--unresolved] [--json]
-  mixtaped artifacts reply <slug> <comment-id> <text> [--resolve]
-  mixtaped artifacts share <slug> [--label L] [--version N] [--expires 7d] [--password]
-  mixtaped artifacts shares <slug> [--json] | unshare <slug> <share-id>
-  mixtaped artifacts visibility <slug> private|public
-  mixtaped artifacts domains [list] | add <name> [--target T] | check <name>
+  mxtp artifacts list [--json] | show <slug> [--json] | versions <slug> [--json]
+  mxtp artifacts promote <slug> <version> | rollback <slug> [version]
+  mxtp artifacts export <slug> [--version N] [--out file.zip]
+  mxtp artifacts pull <slug> [--version N] [--out folder]
+  mxtp artifacts comments <slug> [--version N] [--unresolved] [--json]
+  mxtp artifacts reply <slug> <comment-id> <text> [--resolve]
+  mxtp artifacts share <slug> [--label L] [--version N] [--expires 7d] [--password]
+  mxtp artifacts shares <slug> [--json] | unshare <slug> <share-id>
+  mxtp artifacts visibility <slug> private|public
+  mxtp artifacts domains [list] | add <name> [--target T] | check <name>
                      | attach <name> --target T | remove <name>
-  mixtaped artifacts delete <slug> | restore <slug>
-  mixtaped artifacts … --as-owner                  on a paired machine, `artifacts` acts as the
+  mxtp artifacts delete <slug> | restore <slug>
+  mxtp artifacts … --as-owner                  on a paired machine, `artifacts` acts as the
                                                   machine (an agent); --as-owner uses your CLI
                                                   token instead, from a terminal only
-  mixtaped settings artifacts on|off               turn Artifacts on or off on the hub";
+  mxtp settings artifacts on|off               turn Artifacts on or off on the hub";
 
 /// Flags that take a value.
 const VALUE_FLAGS: &[&str] = &[
@@ -299,14 +299,14 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         }
         ("cookies", _) => cookies(io, &a, verb),
         _ => Err(format!(
-            "unknown command: mixtaped {noun} {verb}\nusage:\n{USAGE}"
+            "unknown command: mxtp {noun} {verb}\nusage:\n{USAGE}"
         )),
     }
 }
 
 // ---------------------------------------------------------------- cookies
 
-/// `mixtaped cookies list | revoke | off | revoke-all`: the hub's side of cookie sync.
+/// `mxtp cookies list | revoke | off | revoke-all`: the hub's side of cookie sync.
 fn cookies(io: &mut dyn Io, a: &Args, verb: &str) -> Result<ExitCode, String> {
     match verb {
         "list" | "" => cookies_list(io, a),
@@ -346,7 +346,7 @@ fn cookies(io: &mut dyn Io, a: &Args, verb: &str) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!(
-            "unknown command: mixtaped cookies {other}\nusage:\n{USAGE}"
+            "unknown command: mxtp cookies {other}\nusage:\n{USAGE}"
         )),
     }
 }
@@ -694,7 +694,7 @@ fn skills_updates(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             )?;
             return saved(io, a, &v);
         }
-        other => return Err(format!("unknown: mixtaped skills updates {other}")),
+        other => return Err(format!("unknown: mxtp skills updates {other}")),
     };
     if a.json() {
         return print_json(io, &v);
@@ -1065,7 +1065,7 @@ fn mcp_secrets(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             io.say(&format!("Removed the key {name} from the hub's keystore."));
             Ok(ExitCode::SUCCESS)
         }
-        other => Err(format!("unknown: mixtaped mcp secrets {other}")),
+        other => Err(format!("unknown: mxtp mcp secrets {other}")),
     }
 }
 
@@ -1393,7 +1393,7 @@ mod tests {
             assert_eq!(
                 (last.0.as_str(), last.1.as_str(), last.2.clone()),
                 (method, path, body),
-                "mixtaped {noun} {args:?}"
+                "mxtp {noun} {args:?}"
             );
         }
     }

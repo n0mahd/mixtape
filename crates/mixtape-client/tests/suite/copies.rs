@@ -7,7 +7,7 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use crate::common::{Key, World, signed};
 use mixtape_core::distribution::Report;
 
-/// Edits `rel` in the knowledge copy as an older mixtaped's writable copy allowed.
+/// Edits `rel` in the knowledge copy as an older mxtp's writable copy allowed.
 fn edit_copy(w: &World, rel: &str, text: &str) {
     let path = w.copy("knowledge").join(rel);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();

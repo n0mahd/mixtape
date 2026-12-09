@@ -1,4 +1,4 @@
-// Local Mixtape (`mixtaped ui`) on a fake machine: started as that machine's login, with
+// Local Mixtape (`mxtp ui`) on a fake machine: started as that machine's login, with
 // `--print` so the address (and its secret) comes back on stdout instead of a browser
 // being opened on the test runner's desktop.
 
@@ -11,12 +11,12 @@ import { BIN, sandboxEnv } from "./world.mjs";
 /** Starts Local Mixtape for machine `m`; resolves to `{ address, origin, port, stop }`. */
 export function startLocal(m) {
   return new Promise((resolve, reject) => {
-    const child = spawn(path.join(BIN, "mixtaped"), ["ui", "--print"], {
+    const child = spawn(path.join(BIN, "mxtp"), ["ui", "--print"], {
       env: sandboxEnv(m.home, { XDG_RUNTIME_DIR: path.join(m.home, ".run") }),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
-    const timer = setTimeout(() => reject(new Error(`mixtaped ui didn't start: ${out}`)), 15000);
+    const timer = setTimeout(() => reject(new Error(`mxtp ui didn't start: ${out}`)), 15000);
     child.stdout.on("data", (d) => {
       out += d;
       const found = out.match(/http:\/\/127\.0\.0\.1:(\d+)\/[0-9a-f]+\//);

@@ -1,14 +1,10 @@
 [package]
 name = "mixtape-client"
-description = "mixtaped: pulls signed releases from the hub, checks them, and writes each harness's links and config for one login."
+description = "mxtp client library: pulls signed releases from the hub, checks them, and writes each harness's links and config for one login."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-
-[[bin]]
-name = "mixtaped"
-path = "src/main.rs"
 
 [dependencies]
 mixtape-core = { path = "../mixtape-core" }

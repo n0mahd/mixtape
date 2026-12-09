@@ -1,31 +1,31 @@
-//! mixtaped replaces itself with a build the owner's passkey signed (decision "Signed
-//! self-updating mixtaped").
+//! mxtp replaces itself with a build the owner's passkey signed (decision "Signed
+//! self-updating mxtp").
 //!
-//! An update the owner signed may name a mixtaped build per target by its SHA-256
+//! An update the owner signed may name an mxtp build per target by its SHA-256
 //! ([`Manifest::client_builds`](mixtape_core::release::Manifest::client_builds)). A delegated
 //! update can never change them (`crate::scope`), so the builds a machine acts on are always
-//! ones the owner signed. When the installed mixtaped (what `~/.local/bin/mixtaped`, which
+//! ones the owner signed. When the installed mxtp (what `~/.local/bin/mxtp`, which
 //! the service runs, leads to) isn't the build named for this machine, [`update`] downloads
 //! it from the hub, checks its digest before anything can run it, and
 //! swaps it in, keeping the one it replaces:
 //!
 //! ```text
-//! ~/.local/lib/mixtape/versions/<sha256-16>/mixtaped     one folder per build, mode 0755
+//! ~/.local/lib/mixtape/versions/<sha256-16>/mxtp     one folder per build, mode 0755
 //! ~/.local/lib/mixtape/versions/<sha256-16>/.install-complete   written last
-//! ~/.local/lib/mixtape/current  -> versions/<new>/mixtaped
-//! ~/.local/lib/mixtape/previous -> versions/<old>/mixtaped
-//! ~/.local/bin/mixtaped         -> ~/.local/lib/mixtape/current
+//! ~/.local/lib/mixtape/current  -> versions/<new>/mxtp
+//! ~/.local/lib/mixtape/previous -> versions/<old>/mxtp
+//! ~/.local/bin/mxtp         -> ~/.local/lib/mixtape/current
 //! ~/.local/state/mixtape-client/update-state.json   (0600) how the last swap went
 //! ```
 //!
 //! The new build must answer `--version`, then runs this pass itself
-//! (`mixtaped run --after-self-update`). If it fails, `current` goes back to the previous
+//! (`mxtp run --after-self-update`). If it fails, `current` goes back to the previous
 //! build at once, the failure is recorded for that digest (so a broken build is tried once,
 //! not every minute) and reported as a fault on the hub's Machines page. A pass whose
 //! installed build already is the signed one, or whose update names none for this machine,
 //! writes nothing and asks the hub for nothing more (decision 0042). Only a binary this
-//! layout installed is ever replaced: the plain `~/.local/bin/mixtaped` the install script
-//! puts there, or a build under `versions/` it leads to. A `~/.local/bin/mixtaped` that
+//! layout installed is ever replaced: the plain `~/.local/bin/mxtp` the install script
+//! puts there, or a build under `versions/` it leads to. A `~/.local/bin/mxtp` that
 //! leads anywhere else (a package, a build folder), or none at all, is left to whoever put
 //! it there.
 
@@ -60,7 +60,7 @@ pub const RETRY_REFUSED_SECS: u64 = 3600;
 const COMPLETE: &str = ".install-complete";
 
 /// This machine's target as builds name it (`linux-x86_64`, `macos-aarch64`), or None
-/// where no mixtaped build is made.
+/// where no mxtp build is made.
 #[must_use]
 pub fn this_target() -> Option<&'static str> {
     let os = if cfg!(target_os = "linux") {
@@ -87,7 +87,7 @@ pub fn this_target() -> Option<&'static str> {
 pub struct Layout {
     /// `~/.local/lib/mixtape`
     pub lib: PathBuf,
-    /// `~/.local/bin/mixtaped`, which the service and the person run.
+    /// `~/.local/bin/mxtp`, which the service and the person run.
     pub bin_link: PathBuf,
     /// `~/.local/state/mixtape-client/update-state.json`
     pub state: PathBuf,
@@ -178,10 +178,10 @@ impl UpdateState {
         let detail = self.detail.as_deref().unwrap_or("it failed");
         match self.status {
             Status::RolledBack => Some(format!(
-                "the mixtaped build {to} your passkey signed didn't work here ({detail}), so this machine went back to build {from}; it won't try {to} again until an update signs a newer build"
+                "the mxtp build {to} your passkey signed didn't work here ({detail}), so this machine went back to build {from}; it won't try {to} again until an update signs a newer build"
             )),
             Status::Refused => Some(format!(
-                "the hub's mixtaped build isn't the one your passkey signed ({detail}), so this machine stays at build {from}; put the signed build back in the hub's dist folder, or send an update to sign the new one"
+                "the hub's mxtp build isn't the one your passkey signed ({detail}), so this machine stays at build {from}; put the signed build back in the hub's dist folder, or send an update to sign the new one"
             )),
             Status::Pending | Status::Ok => None,
         }
@@ -232,7 +232,7 @@ pub trait Source {
     fn download(&self, target: &str, out: &mut dyn Write, limit: u64) -> Result<(), String>;
 }
 
-/// The paired hub's `/install/mixtaped-<target>`.
+/// The paired hub's `/install/mxtp-<target>`.
 #[derive(Debug)]
 pub struct FromHub<'a> {
     pub hub: &'a str,
@@ -278,7 +278,7 @@ pub struct Request<'a> {
 }
 
 /// Checks `signed` against `state` as a pass would and, when it is the owner's (or carries
-/// the owner's builds forward), brings this machine's mixtaped to the build it names
+/// the owner's builds forward), brings this machine's mxtp to the build it names
 /// ([`update`]). A release that doesn't check out is left to the pass to refuse.
 #[must_use]
 pub fn consider(
@@ -310,7 +310,7 @@ pub fn consider(
     )
 }
 
-/// Brings the installed mixtaped to `req.expected`, as the module explains.
+/// Brings the installed mxtp to `req.expected`, as the module explains.
 #[must_use]
 pub fn update(req: &Request, source: &dyn Source) -> Outcome {
     let layout = req.layout;
@@ -344,7 +344,7 @@ pub fn update(req: &Request, source: &dyn Source) -> Outcome {
     }
     let _lock = match lock(layout) {
         Ok(Some(lock)) => lock,
-        // Another mixtaped is swapping builds right now.
+        // Another mxtp is swapping builds right now.
         Ok(None) => return Outcome::Idle,
         Err(e) => return Outcome::fault(e),
     };
@@ -365,7 +365,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
         Ok(bin) => bin,
         Err(Install::Failed(e)) => {
             return Outcome::fault(format!(
-                "couldn't get the mixtaped build {} your passkey signed: {e}; this machine stays at build {}",
+                "couldn't get the mxtp build {} your passkey signed: {e}; this machine stays at build {}",
                 short(expected),
                 short(running_sha)
             ));
@@ -398,7 +398,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
         Ok(bin) => bin,
         Err(e) => {
             return Outcome::fault(format!(
-                "couldn't keep the installed mixtaped build {} before replacing it: {e}; nothing was changed",
+                "couldn't keep the installed mxtp build {} before replacing it: {e}; nothing was changed",
                 short(running_sha)
             ));
         }
@@ -406,7 +406,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
     if let Err(e) = point(layout, prefix(running_sha), prefix(expected)) {
         let _ = point_current(layout, prefix(running_sha));
         return Outcome::fault(format!(
-            "couldn't swap in the mixtaped build {}: {e}; this machine stays at build {}",
+            "couldn't swap in the mxtp build {}: {e}; this machine stays at build {}",
             short(expected),
             short(running_sha)
         ));
@@ -431,7 +431,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
             };
             if let Err(e) = point_current(layout, prefix(running_sha)) {
                 return Outcome::fault(format!(
-                    "the mixtaped build {} failed its first run here ({detail}) and putting back build {} failed too ({e}); run {} by hand to fix it",
+                    "the mxtp build {} failed its first run here ({detail}) and putting back build {} failed too ({e}); run {} by hand to fix it",
                     short(expected),
                     short(running_sha),
                     old_bin.display()
@@ -478,7 +478,7 @@ fn installed(layout: &Layout) -> Option<PathBuf> {
 }
 
 /// The running build's SHA-256, remembered in memory for as long as its file keeps the
-/// same stat ([`StatKey`]): an idle pass of `mixtaped daemon` reads the build once, not every
+/// same stat ([`StatKey`]): an idle pass of `mxtp daemon` reads the build once, not every
 /// minute (on a Raspberry Pi that is most of an idle pass). A file changed in the last
 /// two seconds is read again every time. Nothing is written anywhere.
 ///
@@ -651,7 +651,7 @@ fn place(layout: &Layout, tmp: &Path, dir: &Path, sha: &str) -> io::Result<()> {
     )
 }
 
-/// The new build answers `mixtaped --version` within a few seconds.
+/// The new build answers `mxtp --version` within a few seconds.
 fn probe(bin: &Path) -> Result<(), String> {
     let mut child = Command::new(bin)
         .arg("--version")
@@ -668,7 +668,7 @@ fn probe(bin: &Path) -> Result<(), String> {
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("`mixtaped --version` didn't answer within 5 seconds".to_owned());
+                return Err("`mxtp --version` didn't answer within 5 seconds".to_owned());
             }
         }
     };
@@ -677,7 +677,7 @@ fn probe(bin: &Path) -> Result<(), String> {
         let _ = stdout.read_to_string(&mut out);
     }
     if !status.success() {
-        return Err(format!("`mixtaped --version` ended with {status}"));
+        return Err(format!("`mxtp --version` ended with {status}"));
     }
     if !out.starts_with("mxtp ") {
         return Err("`mxtp --version` didn't say it is mxtp".to_owned());
@@ -686,7 +686,7 @@ fn probe(bin: &Path) -> Result<(), String> {
 }
 
 /// The installed build in its own folder, so `previous` always leads to a binary that
-/// works: copied there (and checked) when it is the plain `~/.local/bin/mixtaped`.
+/// works: copied there (and checked) when it is the plain `~/.local/bin/mxtp`.
 fn keep_running(layout: &Layout, running: &Path, sha: &str) -> io::Result<PathBuf> {
     let bin = layout.binary(prefix(sha));
     if complete(layout, sha) {
@@ -814,7 +814,7 @@ mod tests {
     #[test]
     fn the_running_builds_digest_follows_its_bytes_whatever_was_remembered() {
         let tmp = tempfile::tempdir().unwrap();
-        let bin = tmp.path().join("mixtaped");
+        let bin = tmp.path().join("mxtp");
         fs::write(&bin, b"one").unwrap();
         let one = running_sha256(&bin).unwrap();
         assert_eq!(one, sha256_file(&bin).unwrap());

@@ -1,7 +1,7 @@
-//! `mixtaped artifacts …`: publish a folder, a page, a Markdown file or a `.zip` to the
+//! `mxtp artifacts …`: publish a folder, a page, a Markdown file or a `.zip` to the
 //! hub's Artifacts and manage them (decision 0111).
 //!
-//! With the CLI token (`mixtaped login`) every command is the owner's. Without one, a paired
+//! With the CLI token (`mxtp login`) every command is the owner's. Without one, a paired
 //! machine's own token is used and the hub treats the caller as an agent: it may publish,
 //! promote what only the owner sees, and read and answer comments; who sees an artifact,
 //! share links, domains and deleting stay the owner's.
@@ -24,7 +24,7 @@ const SKIPPED: &[&str] = &[".git", ".DS_Store", "__MACOSX"];
 /// The largest `.zip` or download the CLI handles.
 const MAX_DOWNLOAD: u64 = MAX_VERSION_BYTES + (8 << 20);
 
-/// Runs one `mixtaped artifacts` command.
+/// Runs one `mxtp artifacts` command.
 ///
 /// # Errors
 /// The arguments don't make a command, a file can't be read, or the hub refused.
@@ -82,19 +82,19 @@ pub(super) fn run(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             said(io, a, &v, &format!("{done} {slug}."))
         }
         other => Err(format!(
-            "unknown command: mixtaped artifacts {other}\nusage:\n{USAGE}"
+            "unknown command: mxtp artifacts {other}\nusage:\n{USAGE}"
         )),
     }
 }
 
-/// `mixtaped settings artifacts on|off`.
+/// `mxtp settings artifacts on|off`.
 ///
 /// # Errors
 /// Not `on` or `off`, or the hub refused.
 pub(super) fn switch(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     let on = match a
         .word(1)
-        .ok_or("say on or off: mixtaped settings artifacts on|off")?
+        .ok_or("say on or off: mxtp settings artifacts on|off")?
     {
         "on" => true,
         "off" => false,
@@ -414,7 +414,7 @@ fn list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     }
     let rows = v["artifacts"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
-        io.say("No artifacts yet. Publish one: mixtaped artifacts publish <folder> --slug <name>");
+        io.say("No artifacts yet. Publish one: mxtp artifacts publish <folder> --slug <name>");
     }
     for r in rows {
         let slot = |k: &str| {
@@ -646,9 +646,7 @@ fn reply(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     let id = seg(need(a, 2, "comment id")?, "comment")?;
     let body = a.words.get(3..).map_or_else(String::new, |w| w.join(" "));
     if body.trim().is_empty() && !a.flag("--resolve") {
-        return Err(
-            "say the reply: mixtaped artifacts reply <slug> <comment-id> <text>".to_owned(),
-        );
+        return Err("say the reply: mxtp artifacts reply <slug> <comment-id> <text>".to_owned());
     }
     let path = format!("/api/artifacts/{slug}/comments");
     let mut last = Value::Null;
@@ -746,7 +744,7 @@ fn domains(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     }
     let name = a
         .word(2)
-        .ok_or_else(|| format!("name the domain: mixtaped artifacts domains {verb} <name>"))?;
+        .ok_or_else(|| format!("name the domain: mxtp artifacts domains {verb} <name>"))?;
     let body = json!({ "name": name, "target": a.value("--target").unwrap_or("") });
     let path = match verb {
         "add" => "/api/admin/artifacts/domains",
@@ -754,9 +752,7 @@ fn domains(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         "attach" => "/api/admin/artifacts/domains/attach",
         "remove" => "/api/admin/artifacts/domains/remove",
         other => {
-            return Err(format!(
-                "unknown command: mixtaped artifacts domains {other}"
-            ));
+            return Err(format!("unknown command: mxtp artifacts domains {other}"));
         }
     };
     let v = io.call("POST", path, Some(&body))?;

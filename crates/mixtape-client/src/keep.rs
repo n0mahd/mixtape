@@ -1,4 +1,4 @@
-//! Copies of what mixtaped replaces or removes when what takes its place doesn't hold the
+//! Copies of what mxtp replaces or removes when what takes its place doesn't hold the
 //! same bytes, so nothing is lost (strategy, priority 1).
 //!
 //! A copy goes to `<replaced>/<UTC date>/<path inside the home>`, or `abs/<path>` for a
@@ -17,7 +17,7 @@ use mixtape_fs::library::{Tree, read_tree, write_file, write_tree};
 
 /// How many copies of one path one day can hold.
 const MAX_SUFFIX: u32 = 1000;
-/// Copies are kept for this many days on which mixtaped kept anything, counted back from the
+/// Copies are kept for this many days on which mxtp kept anything, counted back from the
 /// newest such day (not by the clock, so a clock that jumps removes nothing); older days
 /// are removed the next time a copy is kept.
 pub const RETENTION_DAYS: usize = 90;

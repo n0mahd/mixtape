@@ -1,16 +1,16 @@
 // The one-line install on real machines: stock Ubuntu 24.04, Debian 12 and Arch Linux
 // VMs under KVM (lib/vm.mjs), all paired with one throwaway hub. The owner works in
 // Chromium as in every journey; the VMs run the hub's real install script, the static
-// musl mixtaped it hands out, and their own systemd: real `systemctl --user`, a real
-// mixtaped.timer firing every minute, real lingering across a real reboot, a real
-// OpenSSH sshd for `mixtaped machines add` from the owner's workstation (the hub runs no
+// musl mxtp it hands out, and their own systemd: real `systemctl --user`, a real
+// mxtp.timer firing every minute, real lingering across a real reboot, a real
+// OpenSSH sshd for `mxtp machines add` from the owner's workstation (the hub runs no
 // SSH), and a real desktop-file-validate.
 // Nothing on any VM is shimmed except the Omarchy launcher and xdg-settings on Arch,
 // which a headless VM can't have.
 
 import fs from "node:fs";
 import { test, expect, shot, publishGuestBuild, waitUntil, GUEST_HOME } from "../../lib/vm.mjs";
-import { pairCode, hubCommand, mixtaped, updateCount } from "../../lib/distribute.mjs";
+import { pairCode, hubCommand, mxtp, updateCount } from "../../lib/distribute.mjs";
 import { machine } from "../../lib/world.mjs";
 import { openEditor, saveText } from "../../lib/catalog.mjs";
 import { skillMd } from "../../lib/library.mjs";
@@ -30,22 +30,22 @@ const both = (r) => `${r.stdout}${r.stderr}`;
 
 /** What a finished install left on `vm`: the checked binary, the timer, lingering. */
 async function expectInstalled(vm) {
-  const sum = await vm.exec("sha256sum ~/.local/bin/mixtaped && stat -c %a ~/.local/bin/mixtaped", { check: true });
+  const sum = await vm.exec("sha256sum ~/.local/bin/mxtp && stat -c %a ~/.local/bin/mxtp", { check: true });
   const [line, mode] = sum.stdout.trim().split("\n");
   expect(line.split(/\s+/)[0], "the binary the hub handed out, byte for byte").toBe(build.sha256);
   expect(mode).toBe("755");
   const config = await vm.read("~/.config/mixtape/client.toml");
   expect(config).toContain(`machine = "${vm.hostname}"`);
-  for (const unit of ["mixtaped.service", "mixtaped.timer", "mixtaped-wake.service"])
+  for (const unit of ["mxtp.service", "mxtp.timer", "mxtp-wake.service"])
     expect(await vm.read(`~/.config/systemd/user/${unit}`)).toBe(fs.readFileSync(new URL(`../../../deploy/${unit}`, import.meta.url), "utf8"));
-  const timer = await vm.exec("systemctl --user is-enabled mixtaped.timer; systemctl --user is-active mixtaped.timer");
+  const timer = await vm.exec("systemctl --user is-enabled mxtp.timer; systemctl --user is-active mxtp.timer");
   expect(timer.stdout.trim().split("\n"), both(timer)).toEqual(["enabled", "active"]);
   // The wake listener runs beside the timer, in its own sandbox, on the real systemd.
-  const wake = await vm.exec("systemctl --user is-enabled mixtaped-wake.service; systemctl --user is-active mixtaped-wake.service");
+  const wake = await vm.exec("systemctl --user is-enabled mxtp-wake.service; systemctl --user is-active mxtp-wake.service");
   expect(wake.stdout.trim().split("\n"), both(wake)).toEqual(["enabled", "active"]);
 }
 
-/** The owner's workstation on this host: a CLI token saved by `mixtaped login`, and the
+/** The owner's workstation on this host: a CLI token saved by `mxtp login`, and the
  * VMs' ssh wrapper first on its PATH, so `ssh mix@vm-debian` reaches the VM by name. */
 let ws;
 async function workstation(world, vm) {
@@ -53,23 +53,23 @@ async function workstation(world, vm) {
   const m = machine(world, "workstation");
   const made = await hubCommand(world, "token", "workstation");
   expect(made.code, made.out).toBe(0);
-  const login = made.out.match(/mixtaped login \S+/)[0].split(" ").slice(1);
-  const auth = await mixtaped(m, login, { input: made.out.match(/Token:\s+(\S+)/)[1] });
+  const login = made.out.match(/mxtp login \S+/)[0].split(" ").slice(1);
+  const auth = await mxtp(m, login, { input: made.out.match(/Token:\s+(\S+)/)[1] });
   expect(auth.code, auth.out).toBe(0);
-  ws = { add: (target) => mixtaped(m, ["machines", "add", target], { path: vm.sshWrapperDir() }) };
+  ws = { add: (target) => mxtp(m, ["machines", "add", target], { path: vm.sshWrapperDir() }) };
   return ws;
 }
 
-/** mixtaped.timer's last trigger as systemd reports it. */
+/** mxtp.timer's last trigger as systemd reports it. */
 const lastTrigger = async (vm) =>
-  (await vm.exec("systemctl --user show mixtaped.timer -p LastTriggerUSecMonotonic --value", { check: true })).stdout.trim();
+  (await vm.exec("systemctl --user show mxtp.timer -p LastTriggerUSecMonotonic --value", { check: true })).stdout.trim();
 
-/** Waits until mix's mixtaped.timer has fired again since `since` (a lastTrigger value). */
+/** Waits until mix's mxtp.timer has fired again since `since` (a lastTrigger value). */
 async function nextTrigger(vm, since) {
   return waitUntil(async () => {
     const now = await lastTrigger(vm);
     return now !== since && now !== "0" ? now : null;
-  }, `${vm.name}'s mixtaped.timer to fire`, { timeout: 150000 });
+  }, `${vm.name}'s mxtp.timer to fire`, { timeout: 150000 });
 }
 
 test("three stock distributions boot under KVM and reach the hub at its own address", async ({ owner, world, fleet, auth }) => {
@@ -112,10 +112,10 @@ test("Ubuntu 24.04 (headless): the one-liner from Machines installs, checks, pai
   const r = await ubuntu.exec(command);
   test.info().attach("install on Ubuntu", { body: both(r) });
   expect(r.code, both(r)).toBe(0);
-  expect(both(r)).toContain("Downloading mixtaped for linux on x86_64");
+  expect(both(r)).toContain("Downloading mxtp for linux on x86_64");
   expect(both(r)).toContain(`Paired ${ubuntu.hostname} (mix)`);
-  expect(both(r)).toContain("What mixtaped will change on this machine:");
-  expect(both(r)).toContain("Done. mixtaped checks for updates every minute (log: journalctl --user -u mixtaped).");
+  expect(both(r)).toContain("What mxtp will change on this machine:");
+  expect(both(r)).toContain("Done. mxtp checks for updates every minute (log: journalctl --user -u mxtp).");
   expect(both(r)).not.toContain("Couldn't turn on lingering");
   await expectInstalled(ubuntu);
   expect((await ubuntu.exec("loginctl show-user mix -p Linger --value")).stdout.trim()).toBe("yes");
@@ -128,15 +128,15 @@ test("Ubuntu 24.04 (headless): the one-liner from Machines installs, checks, pai
   await shot(owner, "machines: vm-ubuntu installed by the one-liner");
 });
 
-test("Ubuntu's mixtaped.timer fires on its own, twice, and each pass succeeds", async () => {
+test("Ubuntu's mxtp.timer fires on its own, twice, and each pass succeeds", async () => {
   const start = await lastTrigger(ubuntu);
   const first = await nextTrigger(ubuntu, start);
   await nextTrigger(ubuntu, first);
-  const service = await ubuntu.exec("systemctl --user show mixtaped.service -p Result -p ExecMainStatus", { check: true });
+  const service = await ubuntu.exec("systemctl --user show mxtp.service -p Result -p ExecMainStatus", { check: true });
   expect(service.stdout).toContain("Result=success");
   expect(service.stdout).toContain("ExecMainStatus=0");
-  const log = await ubuntu.mixtapedLog();
-  test.info().attach("mixtaped.service on Ubuntu (journal)", { body: log });
+  const log = await ubuntu.mxtpLog();
+  test.info().attach("mxtp.service on Ubuntu (journal)", { body: log });
   expect(await ubuntu.lastApplied()).toBe(1);
 });
 
@@ -162,7 +162,7 @@ chmod 755 ~/stubs/omarchy-launch-webapp`,
   // The stock Arch cloud image has no polkit, so logind refuses mix's own lingering, and
   // the script says what that means.
   expect((await arch.exec("loginctl show-user mix -p Linger --value")).stdout.trim()).toBe("no");
-  expect(both(r)).toContain("Couldn't turn on lingering (loginctl enable-linger), so mixtaped only runs while you're logged in.");
+  expect(both(r)).toContain("Couldn't turn on lingering (loginctl enable-linger), so mxtp only runs while you're logged in.");
 
   let desktop = await arch.read(DESKTOP);
   test.info().attach("Mixtape.desktop (chromium default)", { body: desktop ?? "(missing)" });
@@ -193,22 +193,22 @@ chmod 755 ~/stubs/omarchy-launch-webapp`,
   expect(await arch.lastApplied()).toBe(1);
 });
 
-test("Debian 12 (stock) has no git: mixtaped machines add refuses cleanly before installing or pairing", async ({ world }) => {
+test("Debian 12 (stock) has no git: mxtp machines add refuses cleanly before installing or pairing", async ({ world }) => {
   expect((await debian.exec("command -v git")).code, "stock Debian has no git").not.toBe(0);
   await debian.exec("mkdir -p ~/.claude", { check: true });
 
   const r = await (await workstation(world, debian)).add(`mix@${debian.hostname}`);
-  test.info().attach("mixtaped machines add mix@vm-debian (no git)", { body: r.out });
+  test.info().attach("mxtp machines add mix@vm-debian (no git)", { body: r.out });
   expect(r.code, r.out).not.toBe(0);
-  expect(r.out).toContain("git is required for mixtaped");
+  expect(r.out).toContain("git is required for mxtp");
   expect(r.out).toContain("Nothing was installed or paired");
-  expect((await debian.exec("test -e ~/.local/bin/mixtaped || test -e ~/.config/mixtape/client.toml")).code).not.toBe(0);
+  expect((await debian.exec("test -e ~/.local/bin/mxtp || test -e ~/.config/mixtape/client.toml")).code).not.toBe(0);
   expect(await debian.lastApplied(), "nothing applied without git").toBeNull();
   // The workstation checks with the hub, so a refused install is never called installed.
   expect(r.out).not.toContain("Installed and paired");
 });
 
-test("Debian 12 with git installed: mixtaped machines add installs over real SSH and applies the update", async ({ owner, world }) => {
+test("Debian 12 with git installed: mxtp machines add installs over real SSH and applies the update", async ({ owner, world }) => {
   const polkit = (await debian.exec("test -e /usr/share/polkit-1/actions || command -v pkcheck")).code === 0;
   const apt = await debian.exec(
     "sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 -qq install -y git >/dev/null",
@@ -217,9 +217,9 @@ test("Debian 12 with git installed: mixtaped machines add installs over real SSH
   expect(apt.code, both(apt)).toBe(0);
 
   const r = await (await workstation(world, debian)).add(`mix@${debian.hostname}`);
-  test.info().attach("mixtaped machines add mix@vm-debian (with git)", { body: r.out });
+  test.info().attach("mxtp machines add mix@vm-debian (with git)", { body: r.out });
   expect(r.code, r.out).toBe(0);
-  expect(r.out).toContain(`Installing mixtaped on mix@${debian.hostname} over SSH`);
+  expect(r.out).toContain(`Installing mxtp on mix@${debian.hostname} over SSH`);
   expect(r.out).toContain(`Paired ${debian.hostname} (mix)`);
   expect(r.out).toContain(`Installed and paired on mix@${debian.hostname}.`);
   await expectInstalled(debian);
@@ -265,13 +265,13 @@ test("after a real reboot, lingering keeps Ubuntu syncing with nobody logged in;
   await waitUntil(async () => (await ubuntu.lastApplied({ as: "root" })) === n, `ubuntu to apply update ${n} on its own`);
   expect(await ubuntu.read(skill, { as: "root" })).toContain("Rebooted machines get this too.");
   expect(await ubuntu.sessionsOf("mix"), "ubuntu: still nobody logged in").toEqual([]);
-  test.info().attach("mixtaped.service on ubuntu after reboot", { body: await ubuntu.mixtapedLog() });
+  test.info().attach("mxtp.service on ubuntu after reboot", { body: await ubuntu.mxtpLog() });
 
   // Arch gets a full timer minute more, and still applies nothing while nobody is logged in.
   await new Promise((r) => setTimeout(r, 70000));
   expect(await arch.lastApplied({ as: "root" }), "arch: nothing runs without a login").toBe(archBefore);
   // mix logs in (any command over ssh): the user manager starts and the timer catches up.
-  expect((await arch.exec("systemctl --user is-active mixtaped.timer")).stdout.trim()).toBe("active");
+  expect((await arch.exec("systemctl --user is-active mxtp.timer")).stdout.trim()).toBe("active");
   await waitUntil(async () => (await arch.lastApplied()) === n, `arch to apply update ${n} once mix is logged in`);
   expect(await arch.read(skill)).toContain("Rebooted machines get this too.");
 

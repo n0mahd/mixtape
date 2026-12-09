@@ -1,4 +1,4 @@
-//! Local Mixtape: `mixtaped ui` serves this login's page on `127.0.0.1` and opens it in the
+//! Local Mixtape: `mxtp ui` serves this login's page on `127.0.0.1` and opens it in the
 //! system browser (`documents/local-mixtape.md`).
 //!
 //! Who can reach it is decided in [`gate`]: a per-start secret is the first part of every
@@ -73,7 +73,7 @@ mod tests {
 /// How long Local Mixtape waits for a request before it stops.
 const IDLE: Duration = Duration::from_hours(1);
 
-/// What `mixtaped ui` should do once the page is served.
+/// What `mxtp ui` should do once the page is served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
     /// Open the system browser on it.
@@ -221,7 +221,7 @@ fn snap_of(desktop: &str) -> Option<String> {
     plain.then(|| snap.to_owned())
 }
 
-/// Runs `mixtaped ui`: opens a Local Mixtape that is already running, or serves a new one
+/// Runs `mxtp ui`: opens a Local Mixtape that is already running, or serves a new one
 /// until it has had no request for an hour (or is stopped). `runtime` is the login's
 /// runtime folder (`XDG_RUNTIME_DIR`), where the opening page goes on Linux.
 ///

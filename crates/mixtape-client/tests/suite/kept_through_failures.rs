@@ -1,6 +1,6 @@
 //! Nothing is lost when an update of one of Mixtape's copies meets the unusual: a save at
 //! any step of the checkout, entries git was told to hide, a failure part way, a crash
-//! followed by a pass that can't reach the hub, a copy an older mixtaped made, a copy partly
+//! followed by a pass that can't reach the hub, a copy an older mxtp made, a copy partly
 //! removed by hand, and a clock that jumps. Tests that need a save or a failure at one
 //! exact git step run again in a child process whose `git` is a wrapper doing it.
 
@@ -316,10 +316,10 @@ fn an_interrupted_update_is_put_back_while_the_hub_is_unreachable() {
     );
 }
 
-/// A copy an older mixtaped made records no commit; a commit made in it since its last
+/// A copy an older mxtp made records no commit; a commit made in it since its last
 /// update is still kept.
 #[test]
-fn a_commit_in_a_copy_an_older_mixtaped_made_is_kept() {
+fn a_commit_in_a_copy_an_older_mxtp_made_is_kept() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);

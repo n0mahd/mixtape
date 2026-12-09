@@ -69,7 +69,7 @@
     },
     "save": 175,
     "send": 311,
-    "mixtaped_run": 284
+    "mxtp_run": 284
   },
   "phone": {
     "store": {
@@ -141,6 +141,6 @@
     },
     "save": 267,
     "send": 202,
-    "mixtaped_run": 212
+    "mxtp_run": 212
   }
 }

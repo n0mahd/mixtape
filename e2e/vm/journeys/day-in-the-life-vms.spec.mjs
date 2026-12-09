@@ -1,10 +1,10 @@
 // A day with two real machines: stock Ubuntu 24.04 and Arch Linux VMs under KVM
-// (lib/vm.mjs), paired to one throwaway hub by the one-liner. Nobody runs mixtaped by
+// (lib/vm.mjs), paired to one throwaway hub by the one-liner. Nobody runs mxtp by
 // hand after the install: every update reaches the VMs through their own
-// mixtaped.timer, so this is the day as the owner's machines live it.
+// mxtp.timer, so this is the day as the owner's machines live it.
 //
 // Background sync is on from the first passkey check (decision 0108); the one tap is
-// Send update for the guests' mixtaped build. A skill and the global instructions then
+// Send update for the guests' mxtp build. A skill and the global instructions then
 // reach both VMs with no tap. Ubuntu goes offline (its hub link dropped), a routine save
 // and a hook change go out signed by the delegation, and Ubuntu's own clock moves a day
 // on. Back online, Ubuntu takes both on its own timer: the delegation never expires, it
@@ -110,8 +110,8 @@ test("offline a day on its own clock, Ubuntu takes the delegated updates when it
   expect(await ubuntu.clock()).toBeGreaterThan(Math.floor(Date.now() / 1000) + 24 * 3600);
   await ubuntu.reconnectHub();
   await appliedByTimer(ubuntu, newest);
-  const log = await ubuntu.mixtapedLog();
-  test.info().attach("mixtaped.service on Ubuntu (clock +25h)", { body: log });
+  const log = await ubuntu.mxtpLog();
+  test.info().attach("mxtp.service on Ubuntu (clock +25h)", { body: log });
   expect(log).not.toContain("refused");
   for (const vm of [ubuntu, arch]) expect(await vm.read(copyOf("hooks/no-rm/check.sh"))).toContain("Tightened today.");
   expect(await ubuntu.read("~/.claude/settings.json")).toContain("mixtape:no-rm");

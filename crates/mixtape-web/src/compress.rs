@@ -8,7 +8,7 @@
 //!    (`Sec-Fetch-Site: same-origin`, or `none` for an address typed or bookmarked) may get
 //!    a compressed answer. A request another site starts (`cross-site`, or `same-site`
 //!    from a sibling service on the same machine's other ports) never does. A request
-//!    without `Sec-Fetch-Site` may only when it carries no session cookie (mixtaped, the
+//!    without `Sec-Fetch-Site` may only when it carries no session cookie (mxtp, the
 //!    CLI, `curl`): an old browser sending a cookie gets plain answers.
 //! 3. What carries a one-time secret or must stream is never compressed: the MCP gateway,
 //!    the wake stream, tree packs (already compressed), the install script and builds,
@@ -252,7 +252,7 @@ mod tests {
             "/api/events",
             "/api/source/knowledge/abc",
             "/install",
-            "/install/mixtaped-x86_64",
+            "/install/mxtp-x86_64",
             "/api/pair",
             "/api/gateway/token",
             "/api/admin/pair-code",

@@ -5,7 +5,7 @@
 #      /bin/sh, which is bash 3.2.
 #   2. The crates a Mac runs, tested on APFS (case-insensitive by default, so links and
 #      name collisions behave as on the owner's Mac, not as on ext4).
-#   3. mixtaped built here and run against an empty home.
+#   3. mxtp built here and run against an empty home.
 #
 #   e2e/vm/macos-apfs.sh
 #
@@ -71,22 +71,22 @@ if [ "${MIXTAPE_SKIP_CRATE_TESTS:-0}" = "1" ]; then
   step "Crate tests on APFS (skipped: MIXTAPE_SKIP_CRATE_TESTS=1)"
 else
   step "Crate tests on APFS"
-  cargo test --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client
+  cargo test --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client -p mixtape-cli
 fi
 
-step "mixtaped against an empty home"
-cargo build --locked -q -p mixtape-client
-bin="$CARGO_TARGET_DIR/debug/mixtaped"
+step "mxtp against an empty home"
+cargo build --locked -q -p mixtape-cli
+bin="$CARGO_TARGET_DIR/debug/mxtp"
 for args in "status" "run --dry-run" "run"; do
   status=0
   # shellcheck disable=SC2086 # the arguments split on purpose
-  "$bin" $args >"$tmp/mixtaped.out" 2>&1 || status=$?
-  [ "$status" -eq 1 ] || fail "mixtaped $args exited $status: $(cat "$tmp/mixtaped.out")"
-  grep -q "isn't paired with a hub yet" "$tmp/mixtaped.out" || fail "mixtaped $args said: $(cat "$tmp/mixtaped.out")"
-  echo "mixtaped $args: not paired, as it should say"
+  "$bin" $args >"$tmp/mxtp.out" 2>&1 || status=$?
+  [ "$status" -eq 1 ] || fail "mxtp $args exited $status: $(cat "$tmp/mxtp.out")"
+  grep -q "isn't paired with a hub yet" "$tmp/mxtp.out" || fail "mxtp $args said: $(cat "$tmp/mxtp.out")"
+  echo "mxtp $args: not paired, as it should say"
 done
 written="$(find "$HOME" -type f ! -path "$GIT_CONFIG_GLOBAL")"
-[ -z "$written" ] || fail "mixtaped wrote files while unpaired: $written"
+[ -z "$written" ] || fail "mxtp wrote files while unpaired: $written"
 if [ -s "$tmp/launchctl.log" ]; then
   fail "something called launchctl: $(cat "$tmp/launchctl.log")"
 fi

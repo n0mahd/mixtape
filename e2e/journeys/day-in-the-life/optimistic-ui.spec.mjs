@@ -8,14 +8,14 @@
 // A change the hub refuses goes back and says why.
 //
 // Everything is real: the hub, the passkey ceremonies (a virtual authenticator whose
-// signature counter counts taps) and mixtaped writing each agent's own files.
+// signature counter counts taps) and mxtp writing each agent's own files.
 
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { git, machine } from "../../lib/world.mjs";
 import { lastCommit } from "../../lib/catalog.mjs";
-import { installHarnesses, mixtaped, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { installHarnesses, mxtp, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { agentsOnHub, placements, remoteHead, savedStatus, settled, tomlTable, write } from "../../lib/library.mjs";
 import { noSideScroll, served, taps } from "../../lib/day.mjs";
 
@@ -61,8 +61,8 @@ function switchedOff(m, agent, name) {
 const sees = (m, agent, name) => READS[agent].some((d) => m.exists(`${d}/${name}/SKILL.md`)) && !switchedOff(m, agent, name);
 
 async function runOn(m, n) {
-  const r = await mixtaped(m, ["run"]);
-  test.info().attach(`mixtaped run on ${m.name} (update ${n})`, { body: r.out });
+  const r = await mxtp(m, ["run"]);
+  test.info().attach(`mxtp run on ${m.name} (update ${n})`, { body: r.out });
   expect(r.code, r.out).toBe(0);
   expect(r.out).toContain(`Update ${n} is applied.`);
 }

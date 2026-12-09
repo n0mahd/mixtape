@@ -1,11 +1,11 @@
-// Local Mixtape, read-only: a paired laptop opens `mixtaped ui` and sees its agents, what
+// Local Mixtape, read-only: a paired laptop opens `mxtp ui` and sees its agents, what
 // is outside Mixtape here, the last update and what it changed, and the dry run of the
 // next. Then other programs and pages try to reach it without its secret.
 
 import fs from "node:fs";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
-import { mixtaped, commitFiles, installHarnesses, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { mxtp, commitFiles, installHarnesses, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { raw, reviewShot, startLocal } from "../../lib/local.mjs";
 
 test.use({ worldOptions: { tag: "local" } });
@@ -17,11 +17,11 @@ test("laptop: This machine shows the agents, what's outside Mixtape, the last up
   await sendNow(owner);
   const n = await updateCount(owner);
   await pairMachine(owner, world, m);
-  const first = await mixtaped(m, ["run"]);
+  const first = await mxtp(m, ["run"]);
   expect(first.code, first.out).toBe(0);
   expect(m.exists(".local/state/mixtape-client/last-update.json"), "a run that changed something is recorded").toBe(true);
   const recorded = fs.statSync(`${m.home}/.local/state/mixtape-client/last-update.json`).mtimeMs;
-  const idle = await mixtaped(m, ["run"]);
+  const idle = await mxtp(m, ["run"]);
   expect(idle.code, idle.out).toBe(0);
   expect(fs.statSync(`${m.home}/.local/state/mixtape-client/last-update.json`).mtimeMs, "an idle run writes nothing").toBe(recorded);
 
@@ -76,8 +76,8 @@ test("laptop: This machine shows the agents, what's outside Mixtape, the last up
     const blind = await raw(local.port, { method: "POST", path: secret, headers: { host } });
     expect(blind.status).toBe(403);
 
-    // A second `mixtaped ui` reuses the running one instead of starting another.
-    const again = await mixtaped(m, ["ui", "--print"]);
+    // A second `mxtp ui` reuses the running one instead of starting another.
+    const again = await mxtp(m, ["ui", "--print"]);
     expect(again.code, again.out).toBe(0);
     expect(again.out).toContain(local.address);
   } finally {
@@ -92,7 +92,7 @@ test("laptop: an update the hub has and the laptop hasn't applied is shown from 
   installHarnesses(m, ["claude"]);
   await sendNow(owner);
   await pairMachine(owner, world, m);
-  expect((await mixtaped(m, ["run"])).code).toBe(0);
+  expect((await mxtp(m, ["run"])).code).toBe(0);
   const applied = JSON.parse(m.read(".local/state/mixtape-client/state.json")).last_applied;
 
   commitFiles(world, world.knowledge, { "skills/release-notes/SKILL.md": "---\nname: release-notes\ndescription: Write release notes\n---\nNotes.\n" }, "Add release-notes by hand");
@@ -107,7 +107,7 @@ test("laptop: an update the hub has and the laptop hasn't applied is shown from 
     const next = page.locator("#next");
     await expect(next.locator(".row-name")).toHaveText(`Update ${applied + 1} would make 1 new link here; nothing of yours would be deleted.`);
     await next.locator("summary").click();
-    await expect(next.locator(".drawer li")).toContainText(["mixtaped applies it within a minute.", /Link ~\/\.claude\/skills\/release-notes → ~\/\.local\/share\/mixtape\/sources\/knowledge\/skills\/release-notes\./]);
+    await expect(next.locator(".drawer li")).toContainText(["mxtp applies it within a minute.", /Link ~\/\.claude\/skills\/release-notes → ~\/\.local\/share\/mixtape\/sources\/knowledge\/skills\/release-notes\./]);
     await shot(page, "local mixtape: the next update before it is applied");
     await reviewShot(page, shot, "local mixtape: the next update before it is applied");
     expect(links(), "the preview writes nothing the agents read").toBeNull();
@@ -116,6 +116,6 @@ test("laptop: an update the hub has and the laptop hasn't applied is shown from 
   } finally {
     await local.stop();
   }
-  expect((await mixtaped(m, ["run"])).code).toBe(0);
+  expect((await mxtp(m, ["run"])).code).toBe(0);
   expect(links()).toContain(".local/share/mixtape/sources/knowledge/skills/release-notes");
 });

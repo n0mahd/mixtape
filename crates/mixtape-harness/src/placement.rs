@@ -78,7 +78,7 @@ impl Solved {
 /// then fewest links. The simple pass (each wanted agent's first folder that no unwanted
 /// agent reads, else one whose unwanted readers can be switched off) is kept whenever it
 /// is already best on the first two, so with every present agent wanted and no `own`
-/// folders the links are exactly those mixtaped made before placements existed.
+/// folders the links are exactly those mxtp made before placements existed.
 #[must_use]
 pub fn solve(
     present: &[&Layout],
