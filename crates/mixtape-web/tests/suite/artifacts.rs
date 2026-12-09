@@ -2347,3 +2347,280 @@ async fn share_host_coexists_with_parent_wildcard_across_save_and_reload() {
     );
     let _ = &hub.tmp;
 }
+
+#[tokio::test]
+async fn human_upload_ui_on_artifacts_list_page() {
+    let hub = managed_hub(ArtifactConfig::default(), false, false);
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(&hub, "/settings/artifacts", &[("mode", "on")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+
+    let list_html = send(&hub.app, mget(&hub, "/artifacts")).await.text();
+    assert!(list_html.contains("data-art-drop"), "{list_html}");
+    assert!(list_html.contains("data-art-files"), "{list_html}");
+    assert!(list_html.contains("data-art-folder"), "{list_html}");
+    assert!(
+        list_html.contains(
+            r#"<button class="button-ink art-pick" type="button" data-art-pick="files">Upload HTML / files</button>"#
+        ),
+        "{list_html}"
+    );
+    assert!(
+        list_html.contains(
+            r#"<button class="button-plain art-pick" type="button" data-art-pick="folder">Upload folder</button>"#
+        ),
+        "{list_html}"
+    );
+    assert!(
+        list_html.contains(r#"<button class="button-ink" type="submit">Publish</button>"#),
+        "{list_html}"
+    );
+    assert!(list_html.contains("data-art-target"), "{list_html}");
+    assert!(
+        list_html.contains(r#"data-art-target-opt="live" aria-pressed="true""#),
+        "{list_html}"
+    );
+    assert!(
+        list_html.contains(r#"data-art-target-opt="preview" aria-pressed="false""#),
+        "{list_html}"
+    );
+    assert!(
+        list_html.contains(
+            "Upload new version on a public or shared artifact's page defaults to Preview."
+        ),
+        "{list_html}"
+    );
+    let _ = &hub.tmp;
+}
+
+#[tokio::test]
+async fn upload_new_version_panel_on_artifact_detail_page() {
+    let hub = hub();
+    assert_eq!(
+        send(
+            &hub.app,
+            form(&hub, "/settings/artifacts", &[("mode", "on")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    published(&hub, "demo", SITE).await;
+
+    let detail_html = send(&hub.app, get(&hub, "/artifacts/demo")).await.text();
+    assert!(
+        detail_html.contains("data-art-upload-toggle"),
+        "{detail_html}"
+    );
+    assert!(detail_html.contains("Upload new version"), "{detail_html}");
+    assert!(
+        detail_html.contains(r#"data-art-bound-slug="demo""#),
+        "{detail_html}"
+    );
+    assert!(
+        detail_html.contains(r#"data-art-default-target="live""#),
+        "private unshared artifact defaults to live: {detail_html}"
+    );
+
+    let signed_out = send(
+        &hub.app,
+        Request::get("/artifacts/demo")
+            .header("tailscale-user-login", LOGIN)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .text();
+    assert!(
+        !signed_out.contains("data-art-upload-toggle"),
+        "{signed_out}"
+    );
+    assert!(
+        !signed_out.contains("data-art-upload-panel"),
+        "{signed_out}"
+    );
+
+    // Public artifact defaults Upload new version to Preview.
+    assert_eq!(
+        send(
+            &hub.app,
+            form(
+                &hub,
+                "/artifacts/demo/visibility",
+                &[("visibility", "public")]
+            )
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    let public_detail = send(&hub.app, get(&hub, "/artifacts/demo")).await.text();
+    assert!(
+        public_detail.contains(r#"data-art-default-target="preview""#),
+        "public artifact defaults Upload new version to preview: {public_detail}"
+    );
+    assert!(
+        public_detail.contains(r#"data-art-target-opt="preview" aria-pressed="true""#),
+        "{public_detail}"
+    );
+
+    let preview_flash = send(
+        &hub.app,
+        get(
+            &hub,
+            "/artifacts/demo?tab=preview&v=1&flash=published_preview",
+        ),
+    )
+    .await
+    .text();
+    assert!(
+        preview_flash.contains("Published to Preview"),
+        "{preview_flash}"
+    );
+}
+
+#[tokio::test]
+async fn artifacts_pages_use_plain_english_copy_outside_advanced_cli() {
+    let hub = managed_hub(ArtifactConfig::default(), false, false);
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(&hub, "/settings/artifacts", &[("mode", "on")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    let hub_shim = Hub {
+        _tmp: tempfile::tempdir().unwrap(),
+        app: hub.app.clone(),
+        public: hub.public.clone(),
+        store: hub.store.clone(),
+        cookie: hub.cookie.clone(),
+        csrf: hub.csrf.clone(),
+    };
+    published(&hub_shim, "demo", SITE).await;
+
+    // Sharing tab tooltips have no raw hub.toml / artifact_bind / artifact_public_url jargon.
+    let sharing_html = send(&hub.app, mget(&hub, "/artifacts/demo?tab=sharing"))
+        .await
+        .text();
+    assert!(!sharing_html.contains("hub.toml"), "{sharing_html}");
+    assert!(!sharing_html.contains("artifact_bind"), "{sharing_html}");
+    assert!(
+        !sharing_html.contains("artifact_public_url"),
+        "{sharing_html}"
+    );
+    assert!(
+        sharing_html.contains("Configure in Settings →"),
+        "{sharing_html}"
+    );
+
+    // /artifacts/domains keeps primary copy free of hub.toml/CLI jargon and tucks it into Advanced / CLI.
+    let domains_html = send(&hub.app, mget(&hub, "/artifacts/domains"))
+        .await
+        .text();
+    let (primary, advanced) = domains_html
+        .split_once("Advanced / CLI")
+        .expect("collapsed Advanced / CLI disclosure present");
+    assert!(!primary.contains("hub.toml"), "{primary}");
+    assert!(!primary.contains("artifact_bind"), "{primary}");
+    assert!(!primary.contains("mxtp artifacts domains"), "{primary}");
+    assert!(advanced.contains("hub.toml"), "{advanced}");
+    assert!(advanced.contains("mxtp artifacts domains"), "{advanced}");
+
+    // File-locked listener on /artifacts/domains says "managed by server config".
+    let locked = managed_hub(
+        ArtifactConfig {
+            bind: Some("127.0.0.1:8787".into()),
+            public_url: Some("https://share.test".into()),
+            dns_resolver: None,
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        send(
+            &locked.app,
+            mform(&locked, "/settings/artifacts", &[("mode", "on")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    let locked_domains = send(&locked.app, mget(&locked, "/artifacts/domains"))
+        .await
+        .text();
+    let (locked_primary, _) = locked_domains
+        .split_once("Advanced / CLI")
+        .expect("collapsed Advanced / CLI disclosure present");
+    assert!(
+        locked_primary.contains("managed by server config"),
+        "{locked_primary}"
+    );
+    assert!(!locked_primary.contains("hub.toml"), "{locked_primary}");
+    let _ = (&hub.tmp, &locked.tmp);
+}
+
+#[tokio::test]
+async fn upload_zip_honors_custom_message_and_preview_flag() {
+    let hub = hub();
+    assert_eq!(
+        send(
+            &hub.app,
+            form(&hub, "/settings/artifacts", &[("mode", "on")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    published(&hub, "zip-demo", SITE).await;
+    let exported = send(&hub.app, get(&hub, "/artifacts/zip-demo/export.zip")).await;
+    assert_eq!(exported.status, StatusCode::OK);
+
+    // Upload as Preview with a custom "What changed" note.
+    let res = send(
+        &hub.app,
+        owner_call(
+            &hub,
+            "POST",
+            "/artifacts/upload/zip?slug=zip-demo&title=Zip+demo&message=Tweaked+heading&preview=1",
+            "application/zip",
+            exported.body.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    let body: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(body["version"], 2);
+    assert_eq!(body["target"], "preview");
+
+    let versions = send(&hub.app, get(&hub, "/artifacts/zip-demo?tab=versions"))
+        .await
+        .text();
+    assert!(versions.contains("Tweaked heading"), "{versions}");
+    assert!(versions.contains("Preview"), "{versions}");
+
+    // preview=0 publishes Live.
+    let live_res = send(
+        &hub.app,
+        owner_call(
+            &hub,
+            "POST",
+            "/artifacts/upload/zip?slug=zip-demo&title=Zip+demo&preview=0",
+            "application/zip",
+            exported.body,
+        ),
+    )
+    .await;
+    assert_eq!(live_res.status, StatusCode::OK, "{}", live_res.text());
+    let live_body: serde_json::Value = serde_json::from_slice(&live_res.body).unwrap();
+    assert_eq!(live_body["version"], 3);
+    assert_eq!(live_body["target"], "live");
+}
