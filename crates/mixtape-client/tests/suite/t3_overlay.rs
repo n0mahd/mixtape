@@ -2701,3 +2701,69 @@ async fn power_up_artifacts_subagents_and_mcp_secret_link() {
     assert_eq!(subs_off["enabled"], false);
     assert_eq!(subs_off["subagents"], json!([]));
 }
+
+#[test]
+fn overlay_js_never_wipes_tab_caches_and_guards_all_list_renderers_for_swr() {
+    let js = include_str!("../../assets/t3-overlay/overlay.js");
+
+    // 1. No mutation handler may wipe a cached tab list to null (root cause of "No skills yet.").
+    for tab in [
+        "skills",
+        "instructions",
+        "memory",
+        "hooks",
+        "mcp",
+        "subagents",
+        "artifacts",
+    ] {
+        let wipe = format!("this.state.items.{tab} = null");
+        assert!(
+            !js.contains(&wipe),
+            "overlay.js must not wipe cached tab list with `{wipe}`; patch in-place + silent SWR instead"
+        );
+    }
+
+    // 2. Every list renderer must guard against uninitialized null cache with ensureTabLoaded(tab).
+    for (renderer, tab) in [
+        ("renderSkillsList() {", "skills"),
+        ("renderInstructionsList() {", "instructions"),
+        ("renderMemoryList() {", "memory"),
+        ("renderHooksList() {", "hooks"),
+        ("renderMcpList() {", "mcp"),
+        ("renderSubagentsList() {", "subagents"),
+        ("renderArtifactsList() {", "artifacts"),
+    ] {
+        let start = js
+            .find(renderer)
+            .unwrap_or_else(|| panic!("missing {renderer} in overlay.js"));
+        let snippet = &js[start..(start + 160).min(js.len())];
+        let guard = format!(r#"if (!this.ensureTabLoaded("{tab}")) return;"#);
+        assert!(
+            snippet.contains(&guard),
+            "{renderer} must start with `{guard}` so null cache never renders an empty state"
+        );
+    }
+
+    // 3. Optimistic per-skill busy isolation, SWR freshness/deduplication, and hover/focus prefetch.
+    assert!(
+        js.contains("busySkills: new Set()"),
+        "overlay.js must track busy skills per-skill via a Set"
+    );
+    assert!(
+        !js.contains("skillBusyKey"),
+        "overlay.js must not lock all skills with a single global skillBusyKey"
+    );
+    assert!(
+        js.contains("this.inFlightTabs = new Map()"),
+        "overlay.js must deduplicate in-flight tab loads"
+    );
+    assert!(
+        js.contains("TAB_STALE_MS = 15_000"),
+        "overlay.js must use 15s SWR freshness window"
+    );
+    assert!(
+        js.contains("onMouseenter: () => this.prefetchTab(t.id)")
+            && js.contains("onFocus: () => this.prefetchTab(t.id)"),
+        "overlay.js must prefetch uncached tabs on hover and focus"
+    );
+}
