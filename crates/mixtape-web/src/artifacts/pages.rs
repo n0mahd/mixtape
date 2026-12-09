@@ -1417,7 +1417,7 @@ async fn domains_page(
                 },
                 wildcard: matches!(d.name, DomainName::Wildcard(_)),
                 records: domains::records(d),
-                snippets: domains::snippets(&d.name, &bind),
+                snippets: domains::snippets(&d.name, &bind_input),
                 points: if q.d == name {
                     points.clone()
                 } else {
@@ -1592,12 +1592,12 @@ pub(crate) struct SettingsView {
     pub percent: u64,
 }
 
-pub(crate) fn settings_view(s: &AppState) -> Option<SettingsView> {
-    let st = s.artifacts.as_ref()?;
+pub(crate) async fn settings_view(s: &AppState) -> Option<SettingsView> {
+    let st = s.artifacts.clone()?;
     let live = s.artifact_rt.live_config();
     let c = &live.config;
     let (used, quota) = (st.usage_bytes(), st.quota_bytes());
-    let domains = st.domains().unwrap_or_default();
+    let domains = blocking(move || st.domains()).await.unwrap_or_default();
     let domains_total = domains.len();
     let domains_active = domains
         .iter()
@@ -1657,7 +1657,7 @@ fn append_flash(base: &str, flash: &str) -> String {
         Some((p, f)) => (p, format!("#{f}")),
         None => (base, String::new()),
     };
-    if path.contains("flash=") {
+    if path.contains("?flash=") || path.contains("&flash=") {
         return format!("{path}{frag}");
     }
     let sep = if path.contains('?') { '&' } else { '?' };

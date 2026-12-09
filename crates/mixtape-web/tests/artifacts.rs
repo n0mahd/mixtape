@@ -1536,6 +1536,7 @@ async fn versions_promote_and_delete_restore() {
 struct StubListener {
     calls: std::sync::Mutex<Vec<Option<std::net::SocketAddr>>>,
     fail_next: std::sync::Mutex<Option<String>>,
+    fail_for: std::sync::Mutex<Option<(Option<std::net::SocketAddr>, String)>>,
 }
 
 impl StubListener {
@@ -1546,6 +1547,10 @@ impl StubListener {
     fn set_fail(&self, msg: Option<&str>) {
         *self.fail_next.lock().unwrap() = msg.map(str::to_owned);
     }
+
+    fn set_fail_for(&self, target: Option<std::net::SocketAddr>, msg: &str) {
+        *self.fail_for.lock().unwrap() = Some((target, msg.to_owned()));
+    }
 }
 
 impl mixtape_web::PublicListenerControl for StubListener {
@@ -1554,7 +1559,14 @@ impl mixtape_web::PublicListenerControl for StubListener {
         _state: AppState,
         bind: Option<std::net::SocketAddr>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
-        let fail = self.fail_next.lock().unwrap().take();
+        let fail = self.fail_next.lock().unwrap().take().or_else(|| {
+            let mut slot = self.fail_for.lock().unwrap();
+            if slot.as_ref().is_some_and(|(want, _)| *want == bind) {
+                slot.take().map(|(_, m)| m)
+            } else {
+                None
+            }
+        });
         Box::pin(async move {
             if let Some(msg) = fail {
                 return Err(msg);
@@ -2051,5 +2063,312 @@ async fn hub_toml_locked_public_settings_cannot_be_overwritten_from_ui() {
     .await;
     assert_eq!(off.status, StatusCode::BAD_REQUEST);
     assert_eq!(hub.state.artifact_bind().as_deref(), Some("127.0.0.1:8787"));
+    let _ = &hub.tmp;
+}
+
+#[tokio::test]
+async fn passkey_only_mode_rejects_unauthenticated_public_listener_post_with_401() {
+    let hub = managed_hub(ArtifactConfig::default(), false, false);
+    let passkey_app = mixtape_web::router(hub.state.clone(), mixtape_web::Access::passkey_only());
+
+    // Even with a Tailscale header, passkey-only mode fails closed with 401 before handler runs.
+    let req = Request::post("/settings/artifacts/public")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("action=enable&bind=127.0.0.1%3A8787"))
+        .unwrap();
+    let res = send(&passkey_app, req).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.text());
+    assert_eq!(hub.ctrl.calls(), Vec::new());
+    let _ = &hub.tmp;
+}
+
+#[tokio::test]
+async fn public_json_write_failure_rolls_back_listener_and_handles_double_failure() {
+    let hub = managed_hub(ArtifactConfig::default(), false, false);
+    let on = send(
+        &hub.app,
+        mform(&hub, "/settings/artifacts", &[("mode", "on")]),
+    )
+    .await;
+    assert_eq!(on.status, StatusCode::SEE_OTHER);
+
+    let enable = send(
+        &hub.app,
+        mform(
+            &hub,
+            "/settings/artifacts/public",
+            &[("action", "enable"), ("bind", "127.0.0.1:8787")],
+        ),
+    )
+    .await;
+    assert_eq!(enable.status, StatusCode::SEE_OTHER, "{}", enable.text());
+    let addr1: std::net::SocketAddr = "127.0.0.1:8787".parse().unwrap();
+    let addr2: std::net::SocketAddr = "127.0.0.1:8788".parse().unwrap();
+    let addr3: std::net::SocketAddr = "127.0.0.1:8789".parse().unwrap();
+
+    // Place a symlink at public.json so save_public_settings fails after listener rebinds.
+    let public_json = hub.home.join("state/artifacts/public.json");
+    let decoy = hub.home.join("decoy.json");
+    fs::write(&decoy, "{}").unwrap();
+    fs::remove_file(&public_json).unwrap();
+    std::os::unix::fs::symlink(&decoy, &public_json).unwrap();
+
+    // Part A: persist fails, rollback to 127.0.0.1:8787 succeeds -> live bind stays 127.0.0.1:8787.
+    let fail_save = send(
+        &hub.app,
+        mform(
+            &hub,
+            "/settings/artifacts/public",
+            &[("action", "save"), ("bind", "127.0.0.1:8788")],
+        ),
+    )
+    .await;
+    assert_eq!(fail_save.status, StatusCode::BAD_REQUEST);
+    assert!(fail_save.text().contains("symlink"), "{}", fail_save.text());
+    assert_eq!(
+        hub.ctrl.calls(),
+        vec![Some(addr1), Some(addr2), Some(addr1)]
+    );
+    assert_eq!(hub.state.artifact_bind().as_deref(), Some("127.0.0.1:8787"));
+
+    // Part B: persist fails AND rollback to 127.0.0.1:8787 fails -> stops newly bound listener
+    // (None) and clears in-memory bind so state stays truthful to the live socket.
+    hub.ctrl
+        .set_fail_for(Some(addr1), "old port taken while rolling back");
+    let double_fail = send(
+        &hub.app,
+        mform(
+            &hub,
+            "/settings/artifacts/public",
+            &[("action", "save"), ("bind", "127.0.0.1:8789")],
+        ),
+    )
+    .await;
+    assert_eq!(double_fail.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        hub.ctrl.calls(),
+        vec![Some(addr1), Some(addr2), Some(addr1), Some(addr3), None]
+    );
+    assert_eq!(hub.state.artifact_bind(), None);
+    let _ = &hub.tmp;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // full on -> off -> on lifecycle across custom domain, share link, and ask
+async fn public_router_returns_404_when_artifacts_off_even_while_listener_remains_bound() {
+    let hub = managed_hub(ArtifactConfig::default(), false, false);
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(&hub, "/settings/artifacts", &[("mode", "on")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(
+                &hub,
+                "/settings/artifacts/public",
+                &[
+                    ("action", "enable"),
+                    ("bind", "127.0.0.1:8787"),
+                    ("public_url", "https://share.test"),
+                ],
+            ),
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+
+    let hub_shim = Hub {
+        _tmp: tempfile::tempdir().unwrap(),
+        app: hub.app.clone(),
+        public: hub.public.clone(),
+        store: hub.store.clone(),
+        cookie: hub.cookie.clone(),
+        csrf: hub.csrf.clone(),
+    };
+    published(&hub_shim, "site", SITE).await;
+    hub.store
+        .set_visibility(
+            &Publisher::Owner,
+            &SiteSlug::new("site").unwrap(),
+            mixtape_core::artifacts::Visibility::Public,
+        )
+        .unwrap();
+    let d = Domain {
+        name: DomainName::parse("docs.test").unwrap(),
+        challenge: "c1".into(),
+        status: DomainStatus::Active,
+        target: DomainTarget::AllPublic,
+        checked_at: None,
+    };
+    hub.store.upsert_domain(&Publisher::Owner, d).unwrap();
+    let token = make_link(&hub_shim, "site", &[("label", "review")]).await;
+
+    assert_eq!(
+        send(&hub.public, public_get("docs.test", "/site/"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &hub.public,
+            public_get("share.test", &format!("/s/{token}/"))
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+
+    // Toggle Artifacts OFF while the public listener stays bound.
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(&hub, "/settings/artifacts", &[("mode", "off")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(hub.state.artifact_bind().as_deref(), Some("127.0.0.1:8787"));
+    for (host, path) in [
+        ("docs.test", "/site/"),
+        ("share.test", &format!("/s/{token}/")),
+        (
+            "127.0.0.1:8787",
+            "/.well-known/mixtape-artifacts/ask?domain=docs.test",
+        ),
+    ] {
+        assert_eq!(
+            send(&hub.public, public_get(host, path)).await.status,
+            StatusCode::NOT_FOUND,
+            "{host}{path} must answer 404 while Artifacts is off"
+        );
+    }
+
+    // Back ON: public serving resumes immediately.
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(&hub, "/settings/artifacts", &[("mode", "on")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        send(&hub.public, public_get("docs.test", "/site/"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let _ = &hub.tmp;
+}
+
+#[tokio::test]
+async fn share_host_coexists_with_parent_wildcard_across_save_and_reload() {
+    let hub = managed_hub(ArtifactConfig::default(), false, false);
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(&hub, "/settings/artifacts", &[("mode", "on")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(
+                &hub,
+                "/settings/artifacts/public",
+                &[
+                    ("action", "enable"),
+                    ("bind", "127.0.0.1:8787"),
+                    ("public_url", "https://share.example.org"),
+                ],
+            ),
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+
+    // Add parent wildcard `*.example.org` alongside `https://share.example.org`.
+    let add = send(
+        &hub.app,
+        mform(
+            &hub,
+            "/artifacts/domains",
+            &[("name", "*.example.org"), ("target", "all")],
+        ),
+    )
+    .await;
+    assert_eq!(add.status, StatusCode::SEE_OTHER, "{}", add.text());
+
+    // Subsequent UI edit keeping `https://share.example.org` succeeds.
+    let rebind = send(
+        &hub.app,
+        mform(
+            &hub,
+            "/settings/artifacts/public",
+            &[
+                ("action", "save"),
+                ("bind", "127.0.0.1:8788"),
+                ("public_url", "https://share.example.org"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(rebind.status, StatusCode::SEE_OTHER, "{}", rebind.text());
+
+    // Hub restart reload preserves BOTH `bind` and `public_url`.
+    let sources_reloaded = Sources {
+        home: hub.home.clone(),
+        knowledge: hub.home.join("Knowledge"),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer_reloaded =
+        Writer::open(ORIGIN, &hub.home.join("state"), Duration::from_mins(30)).unwrap();
+    let reloaded = AppState::new(
+        sources_reloaded,
+        "test-hub",
+        Vec::new(),
+        Some(writer_reloaded),
+    )
+    .with_artifacts(hub.store.clone(), ArtifactConfig::default());
+    assert_eq!(reloaded.artifact_bind().as_deref(), Some("127.0.0.1:8788"));
+    assert_eq!(
+        reloaded.artifact_config().public_url.as_deref(),
+        Some("https://share.example.org")
+    );
+
+    // Even when listener is turned off while a domain already exists, snippets keep a valid bind.
+    assert_eq!(
+        send(
+            &hub.app,
+            mform(&hub, "/settings/artifacts/public", &[("action", "disable")])
+        )
+        .await
+        .status,
+        StatusCode::SEE_OTHER
+    );
+    let domains_html = send(&hub.app, mget(&hub, "/artifacts/domains"))
+        .await
+        .text();
+    assert!(
+        domains_html.contains("reverse_proxy 127.0.0.1:8787"),
+        "{domains_html}"
+    );
     let _ = &hub.tmp;
 }

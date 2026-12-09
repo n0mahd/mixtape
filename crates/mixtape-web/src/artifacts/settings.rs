@@ -152,16 +152,13 @@ pub(crate) fn validate_ui_bind(raw: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-/// Whether `host` collides with an existing custom domain `domain`.
+/// Whether `host` collides with an existing custom domain `domain`, matching
+/// [`super::domains::reserved`]: rejects an exact match or a domain under `host`,
+/// while allowing a share host (e.g. `share.example.org`) to coexist with a parent
+/// wildcard (`*.example.org`, since the public listener checks the share host first).
 fn collides_with_domain(host: &str, domain: &DomainName) -> bool {
     let base = domain.base();
-    if base == host || base.ends_with(&format!(".{host}")) {
-        return true;
-    }
-    if matches!(domain, DomainName::Wildcard(_)) && host.ends_with(&format!(".{base}")) {
-        return true;
-    }
-    false
+    base == host || base.ends_with(&format!(".{host}"))
 }
 
 /// Validates a UI-supplied optional `public_url` (`https://<valid-host>[:port]`).
@@ -533,8 +530,22 @@ pub(crate) async fn apply_public_settings(
             });
 
     if let Err(err) = persist_res {
-        if listener_changed && let Some(ctrl) = control.as_ref() {
-            let _ = ctrl.apply(s.clone(), plan.prev_addr).await;
+        if listener_changed
+            && let Some(ctrl) = control.as_ref()
+            && let Err(rollback_err) = ctrl.apply(s.clone(), plan.prev_addr).await
+        {
+            tracing::error!(
+                "failed to roll back public artifact listener to {:?} after persist error ({err}): {rollback_err}",
+                plan.prev_addr
+            );
+            if let Err(stop_err) = ctrl.apply(s.clone(), None).await {
+                tracing::error!(
+                    "failed to stop newly bound public artifact listener during rollback: {stop_err}"
+                );
+            }
+            let mut cleared = live.config.clone();
+            cleared.bind = None;
+            s.artifact_rt.set_config(cleared);
         }
         return Err(err);
     }
@@ -620,6 +631,18 @@ mod tests {
             .unwrap(),
             Some("https://share.example.org:8443".to_owned())
         );
+        // A share host under a parent wildcard (`*.example.org`) is allowed, matching
+        // `domains::reserved` (the public listener checks the share host before custom domains).
+        let wildcard_parent = vec![domain("*.example.org")];
+        assert_eq!(
+            validate_ui_public_url(
+                "https://share.example.org",
+                Some("hub.example.org"),
+                &wildcard_parent
+            )
+            .unwrap(),
+            Some("https://share.example.org".to_owned())
+        );
         for bad in [
             "http://share.example.org",
             "https://share.example.org/path",
@@ -636,7 +659,7 @@ mod tests {
             "https://sub.hub.example.org",
             "https://docs.example.org",
             "https://sites.example.org",
-            "https://a.sites.example.org",
+            "https://example.org",
             "share.example.org",
         ] {
             assert!(

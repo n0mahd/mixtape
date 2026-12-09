@@ -71,7 +71,17 @@
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) throw new Error(j.error || ("Hub error " + r.status + "."));
-        location.href = j.next || location.href;
+        var next = j.next || location.href;
+        var dest = new URL(next, location.href);
+        if (dest.origin === location.origin
+          && dest.pathname === location.pathname
+          && dest.search === location.search
+          && dest.hash) {
+          if (dest.hash !== location.hash) location.hash = dest.hash;
+          location.reload();
+        } else {
+          location.href = dest.href;
+        }
       });
     }).catch(function (e) {
       buttons.forEach(function (b) { b.disabled = false; });
