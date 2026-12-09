@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mixtape_core::catalog::ClaudeAgentsMd;
 use mixtape_core::kernel::HarnessKind;
@@ -526,6 +526,21 @@ pub fn plan_machine(
     plan
 }
 
+/// Resolves `.` and `..` without touching the filesystem.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// T3 Code user themes (`~/.t3/userdata/themes/<slug>.json`) and optional keybindings
 /// (`~/.t3/userdata/keybindings.json`), planned only when `~/.t3` exists on this machine.
 fn plan_t3(
@@ -554,51 +569,62 @@ fn plan_t3(
     );
 
     let dest = home.join(mixtape_harness::t3::KEYBINDINGS_FILE);
+    let parent = dest.parent().unwrap_or(home);
     let shown = display(home, &dest);
+    let is_managed = |p: &Path| managed.iter().any(|r| p.starts_with(normalize(r)));
     match &desired.t3_keybindings {
         None => {
             if !desired.t3_keybindings_invalid
                 && let Ok(meta) = fs::symlink_metadata(&dest)
                 && meta.file_type().is_symlink()
                 && let Ok(target) = fs::read_link(&dest)
-                && managed.iter().any(|r| target.starts_with(r))
             {
-                plan.actions.push(Action::RemoveLink { path: dest, target });
+                let resolved = normalize(&parent.join(&target));
+                if is_managed(&resolved) {
+                    plan.actions.push(Action::RemoveLink {
+                        path: dest,
+                        target: resolved,
+                    });
+                }
             }
         }
         Some(source) => {
-            let parent = dest.parent().unwrap_or(home);
+            let source = normalize(source);
             plan.look_for_leftovers(parent);
             match fs::symlink_metadata(&dest) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     plan.ensure_dir(parent);
                     plan.actions.push(Action::CreateLink {
                         path: dest,
-                        target: source.clone(),
+                        target: source,
                     });
                 }
                 Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
                 Ok(m) if m.file_type().is_symlink() => match fs::read_link(&dest) {
-                    Ok(cur) if cur == *source => {}
-                    Ok(cur) if managed.iter().any(|r| cur.starts_with(r)) => {
-                        plan.actions.push(Action::ReplaceLink {
-                            path: dest,
-                            from: cur,
-                            to: source.clone(),
-                        });
+                    Ok(cur) => {
+                        let resolved = normalize(&parent.join(&cur));
+                        if resolved == source {
+                        } else if is_managed(&resolved) {
+                            plan.actions.push(Action::ReplaceLink {
+                                path: dest,
+                                from: resolved,
+                                to: source,
+                            });
+                        } else {
+                            plan.conflicts.push(format!(
+                                "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",
+                                display(home, &resolved)
+                            ));
+                        }
                     }
-                    Ok(cur) => plan.conflicts.push(format!(
-                        "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",
-                        display(home, &cur)
-                    )),
                     Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
                 },
                 Ok(m) if m.is_file() => {
-                    if let Some(was) = same_file(&dest, source) {
+                    if let Some(was) = same_file(&dest, &source) {
                         plan.actions.push(Action::FileToLink {
                             path: dest,
                             was,
-                            target: source.clone(),
+                            target: source,
                             keep: false,
                         });
                     } else {

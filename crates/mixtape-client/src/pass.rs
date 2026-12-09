@@ -1006,13 +1006,15 @@ pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// What an agent folder an action touched holds.
+/// What an agent or T3 Code folder an action touched holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Linked {
     Instruction,
     Skill,
     Command,
     Agent,
+    T3Theme,
+    T3Keybindings,
 }
 
 /// The present agents' home folders, to tell what an action's path is.
@@ -1024,6 +1026,9 @@ struct Folders<'a> {
 impl Folders<'_> {
     fn of(&self, path: &Path) -> Option<Linked> {
         let home = self.home;
+        if path == home.join(mixtape_harness::t3::KEYBINDINGS_FILE) {
+            return Some(Linked::T3Keybindings);
+        }
         if self
             .agents
             .iter()
@@ -1032,6 +1037,9 @@ impl Folders<'_> {
             return Some(Linked::Instruction);
         }
         let parent = path.parent()?;
+        if parent == home.join(mixtape_harness::t3::THEMES_DIR) {
+            return Some(Linked::T3Theme);
+        }
         let within = |dirs: &[&str]| dirs.iter().any(|d| parent == home.join(d));
         self.agents.iter().find_map(|l| {
             if within(l.agent_dirs) {
@@ -1047,21 +1055,23 @@ impl Folders<'_> {
     }
 }
 
-/// A link's name without `.md` or `.toml`, so a subagent linked for two agents counts once.
+/// A link's name without `.md`, `.toml` or `.json`, so a subagent linked for two agents counts
+/// once.
 fn stem(path: &Path) -> String {
     let name = path
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     name.strip_suffix(".md")
         .or_else(|| name.strip_suffix(".toml"))
+        .or_else(|| name.strip_suffix(".json"))
         .map_or_else(|| name.clone(), str::to_owned)
 }
 
 /// The summary's "what" clause: what was linked, and whether hooks or MCP servers were
 /// updated.
 fn what_was_done(
-    [skills, commands, subagents]: [usize; 3],
-    instructions: bool,
+    [skills, commands, subagents, t3_themes]: [usize; 4],
+    (instructions, t3_keybindings): (bool, bool),
     (hooks, mcp): (bool, bool),
 ) -> String {
     let mut linked = Vec::new();
@@ -1076,6 +1086,12 @@ fn what_was_done(
     }
     if instructions {
         linked.push("the global instructions".to_owned());
+    }
+    if t3_themes > 0 {
+        linked.push(plural(t3_themes, "T3 Code theme", "T3 Code themes"));
+    }
+    if t3_keybindings {
+        linked.push("T3 Code keybindings".to_owned());
     }
     let mut updated = Vec::new();
     if hooks {
@@ -1186,8 +1202,9 @@ fn summarise(
             count(Linked::Skill),
             count(Linked::Command),
             count(Linked::Agent),
+            count(Linked::T3Theme),
         ],
-        t.instructions,
+        (t.instructions, count(Linked::T3Keybindings) > 0),
         (t.hooks, t.mcp),
     );
     let applied = if partly { "Partly applied" } else { "Applied" };
@@ -1262,10 +1279,16 @@ impl Tally {
                 self.replaced
                     .push(format!("{} (a copy of Mixtape's)", display(home, path)));
             }
-            // A command or subagent file that was the same bytes as Mixtape's, or an agent's
-            // own instruction file, all of it in Global, now its link.
+            // A command, subagent, or T3 Code file that was the same bytes as Mixtape's, or
+            // an agent's own instruction file, all of it in Global, now its link.
             Action::FileToLink { path, .. } => {
-                if let Some(kind @ (Linked::Command | Linked::Agent)) = folders.of(path) {
+                if let Some(
+                    kind @ (Linked::Command
+                    | Linked::Agent
+                    | Linked::T3Theme
+                    | Linked::T3Keybindings),
+                ) = folders.of(path)
+                {
                     self.link(kind, path);
                     self.replaced
                         .push(format!("{} (a copy of Mixtape's)", display(home, path)));
