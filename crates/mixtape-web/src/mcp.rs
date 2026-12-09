@@ -1150,26 +1150,34 @@ fn parse_machines(form: &[(String, String)]) -> Result<Option<Vec<String>>, Stri
     if field(form, "machines_mode") != "only" {
         return Ok(None);
     }
-    let mut set = std::collections::BTreeSet::new();
+    let mut by_lower: BTreeMap<String, String> = BTreeMap::new();
+    let mut push_raw = |raw: &str| -> Result<(), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        // Check secrets BEFORE lowercasing so case-sensitive prefixes (e.g. AKIA...)
+        // and mixed-case tokens can never be obscured by normalization.
+        if mixtape_core::catalog::secret::looks_secret(trimmed) {
+            return Err(mixtape_core::catalog::secret::REFUSAL.to_owned());
+        }
+        by_lower
+            .entry(trimmed.to_ascii_lowercase())
+            .or_insert_with(|| trimmed.to_owned());
+        Ok(())
+    };
     for (k, v) in form {
         if k == "machine" {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                set.insert(trimmed.to_ascii_lowercase());
-            }
+            push_raw(v)?;
         }
     }
-    for part in field(form, "machines_extra")
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        set.insert(part.to_ascii_lowercase());
+    for part in field(form, "machines_extra").split(|c: char| c == ',' || c.is_whitespace()) {
+        push_raw(part)?;
     }
-    if set.is_empty() {
+    if by_lower.is_empty() {
         return Err("Pick at least one machine, or choose All machines.".to_owned());
     }
-    Ok(Some(set.into_iter().collect()))
+    Ok(Some(by_lower.into_values().collect()))
 }
 
 fn opt_lines(text: &str) -> Option<Vec<String>> {
@@ -2523,5 +2531,51 @@ mod tests {
             !edit_html.contains("value=\"linux-box\" checked"),
             "{edit_html}"
         );
+    }
+
+    #[tokio::test]
+    async fn case_sensitive_secrets_in_machines_are_refused_before_lowercasing() {
+        let hub = SendHub::new();
+        // Made up: AWS key prefix + mixed-case high-entropy token.
+        let aws_fake = "AKIAIOSFODNN7EXAMPLE";
+        let mixed_fake = "Zx8Qw3Lp0Rt7Yv2Nm5Kb9Hc4";
+        for (field_name, secret) in [
+            ("machines_extra", aws_fake),
+            ("machines_extra", mixed_fake),
+            ("machine", aws_fake),
+            ("machine", mixed_fake),
+        ] {
+            let (status, body) = call(
+                &hub.app,
+                post(
+                    &hub,
+                    "/mcp/save",
+                    &form(
+                        &hub,
+                        &[
+                            ("kind", "local"),
+                            ("name", "cua-driver"),
+                            ("command", "cua-driver"),
+                            ("mode", "all"),
+                            ("machines_mode", "only"),
+                            (field_name, secret),
+                        ],
+                    ),
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "{field_name}={secret}: {body}"
+            );
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["error"], mixtape_core::catalog::secret::REFUSAL);
+            assert!(
+                !body.contains(secret) && !body.contains(&secret.to_ascii_lowercase()),
+                "{body}"
+            );
+        }
+        assert_eq!(mcp_toml(&hub), "", "nothing written to mcp.toml");
     }
 }

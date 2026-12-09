@@ -49,7 +49,7 @@
         </span>
       </fieldset>
 
-      <div data-mcp-auth="key"{% if f.auth_mode != "key" %} hidden{% endif %}>
+      <div data-mcp-auth="key">
         <div class="mcp-form">
           {% if !f.secrets.is_empty() %}
           <label class="field" for="mcp-key-select">Secret
@@ -62,7 +62,7 @@
             </select>
           </label>
           {% endif %}
-          <div data-mcp-key-custom{% if !f.secrets.is_empty() && f.key_select != "__custom__" %} hidden{% endif %}>
+          <div data-mcp-key-custom>
             <label class="field" for="mcp-key-custom">Secret name
               <input id="mcp-key-custom" class="search mono" name="key_custom" value="{{ f.key_custom }}" maxlength="64" pattern="[a-z0-9][a-z0-9._\-]*" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="search">
             </label>
@@ -76,7 +76,7 @@
               <label class="tab"><input type="radio" name="header_mode" value="custom"{% if f.header_mode == "custom" %} checked{% endif %}><span>Custom header</span></label>
             </span>
           </fieldset>
-          <div data-mcp-header-custom{% if f.header_mode != "custom" %} hidden{% endif %}>
+          <div data-mcp-header-custom>
             <label class="field" for="mcp-header">Header name
               <input id="mcp-header" class="search mono" name="header_name" value="{{ f.header_name }}" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="X-Api-Key">
             </label>
@@ -84,7 +84,7 @@
         </div>
       </div>
 
-      <div data-mcp-auth="oauth2"{% if f.auth_mode != "oauth2" %} hidden{% endif %}>
+      <div data-mcp-auth="oauth2">
         <div class="mcp-form">
           <span class="field-hint">Mixtape discovers OAuth endpoints automatically and stores tokens encrypted on the hub. After saving, click <strong>Connect OAuth</strong> on the MCP page to sign in.</span>
           <details class="row other-ways"{% if f.has_oauth_overrides %} open{% endif %}>
@@ -194,7 +194,7 @@
       <label class="tab"><input type="radio" name="mode" value="only"{% if f.mode == "only" %} checked{% endif %}><span>Only</span></label>
       <label class="tab"><input type="radio" name="mode" value="except"{% if f.mode == "except" %} checked{% endif %}><span>All except</span></label>
     </span>
-    <div data-mcp-agent-picks{% if f.mode == "all" %} hidden{% endif %}>
+    <div data-mcp-agent-picks>
       <span class="agent-picks">
         {% for c in f.agents %}<label class="choice"><input type="checkbox" name="agent-{{ c.agent.id }}"{% if c.checked %} checked{% endif %}><span class="mark" aria-hidden="true">{{ c.agent.icon|safe }}</span>{{ c.agent.name }}</label>{% endfor %}
       </span>
@@ -207,7 +207,7 @@
       <label class="tab"><input type="radio" name="machines_mode" value="all"{% if f.machines_mode != "only" %} checked{% endif %}><span>All machines</span></label>
       <label class="tab"><input type="radio" name="machines_mode" value="only"{% if f.machines_mode == "only" %} checked{% endif %}><span>Only selected machines</span></label>
     </span>
-    <div data-mcp-machine-picks{% if f.machines_mode != "only" %} hidden{% endif %}>
+    <div data-mcp-machine-picks>
       <div class="mcp-form">
         {% if !f.machines.is_empty() %}
         <span class="agent-picks">

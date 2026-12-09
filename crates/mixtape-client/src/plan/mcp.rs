@@ -797,4 +797,87 @@ mod unified_tests {
             "{codex_bytes}"
         );
     }
+
+    #[test]
+    fn removing_a_machine_from_local_server_machines_removes_its_installed_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let refs: Vec<&Layout> = mixtape_harness::layouts()
+            .iter()
+            .filter(|l| matches!(l.kind, HarnessKind::Codex | HarnessKind::ClaudeCode))
+            .collect();
+        // Existing Codex config has Mixtape-managed `cua-driver` plus a hand-made `mine`.
+        let existing_codex = concat!(
+            "[mcp_servers.mine]\ncommand = \"my-tool\"\n\n",
+            "[mcp_servers.cua-driver] # mixtape:cua-driver\n",
+            "command = \"cua-driver\"\nargs = []\n",
+        );
+        // Existing Claude Code Mixtape plugin holds `cua-driver`, written by Mixtape itself.
+        let plugin_dir = home.join(CLAUDE_PLUGIN_DIR);
+        fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+        let initial_entry = McpEntry {
+            name: Slug::new("cua-driver").unwrap(),
+            command: "cua-driver".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            gateway: None,
+        };
+        let ClaudePlugin::Write {
+            manifest: Some(manifest),
+            servers: Some(servers),
+        } = claude_plugin(None, None, &[initial_entry]).unwrap()
+        else {
+            panic!("expected initial Claude Code plugin write");
+        };
+        fs::write(plugin_dir.join(PLUGIN_FILES[0]), manifest).unwrap();
+        fs::write(plugin_dir.join(PLUGIN_FILES[1]), servers).unwrap();
+
+        // Now `cua-driver` is scoped exclusively to `macbook`, removing `linux-box`.
+        let toml = concat!(
+            "version = 1\n",
+            "[servers.cua-driver]\n",
+            "kind = \"local\"\n",
+            "command = \"cua-driver\"\n",
+            "machines = [\"macbook\"]\n",
+        );
+        let parsed = mixtape_fs::mcp::parse_mcp(toml).unwrap();
+        let desired = McpDesired {
+            gateway_mode: GatewayMode::PerServer,
+            servers: parsed.servers,
+            gateway: Vec::new(),
+            skipped: BTreeSet::new(),
+            access: None,
+            machine: "linux-box".to_owned(),
+        };
+        let mut p = Plan::default();
+        let (steps, _) = super::plan(
+            &mut p,
+            home,
+            &refs,
+            &desired,
+            &mixtape_fs::mcp::Unpinned::default(),
+        );
+        assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+        assert!(p.mcp.skipped.is_empty(), "{:?}", p.mcp.skipped);
+
+        // Codex step removes Mixtape's `cua-driver` while preserving hand-made `mine`.
+        let codex_step = steps.get(&home.join(".codex/config.toml")).unwrap();
+        match (codex_step.render)(Some(existing_codex.as_bytes())).unwrap() {
+            Change::Write(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(!text.contains("cua-driver"), "{text}");
+                assert!(text.contains("[mcp_servers.mine]"), "{text}");
+            }
+            other => panic!("expected Change::Write removing cua-driver, got {other:?}"),
+        }
+
+        // Claude Code plugin is removed cleanly when no managed servers remain for this machine.
+        assert!(
+            p.actions.iter().any(
+                |a| matches!(a, Action::RemoveFile { path, .. } if path.ends_with(".mcp.json"))
+            ),
+            "expected Claude Code .mcp.json removal: {:?}",
+            p.actions
+        );
+    }
 }

@@ -554,14 +554,7 @@ pub fn holds_key(text: &str) -> bool {
                                 h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                                     && !looks_secret(h)
                             }),
-                            "oauth_token_url" => v.as_str().is_some_and(|u| {
-                                (u.starts_with("https://")
-                                    || u.starts_with("http://127.0.0.1")
-                                    || u.starts_with("http://[::1]"))
-                                    && !u.contains('@')
-                                    && !u.contains("{secret:")
-                                    && !looks_secret(u)
-                            }),
+                            "oauth_token_url" => v.as_str().is_some_and(safe_oauth_token_url),
                             _ => false,
                         };
                     let next = match (at, k.as_str()) {
@@ -597,6 +590,31 @@ pub fn holds_key(text: &str) -> bool {
         Ok(t) => walk(&toml::Value::Table(t), None, At::File),
         Err(_) => text.lines().any(looks_secret) || secret_in_args(&quoted_strings(text)),
     }
+}
+
+/// A non-secret `oauth_token_url` value on a `kind = "remote"` server: `https://…`, or
+/// loopback `http://127.0.0.1` / `http://[::1]` at a proper host boundary, with no
+/// credentials, `{secret:…}`, whitespace, control characters, or backslashes.
+fn safe_oauth_token_url(u: &str) -> bool {
+    if u.contains('@')
+        || u.contains("{secret:")
+        || u.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        || looks_secret(u)
+    {
+        return false;
+    }
+    if let Some(rest) = u.strip_prefix("https://") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = u.strip_prefix("http://") {
+        return rest
+            .strip_prefix("127.0.0.1")
+            .or_else(|| rest.strip_prefix("[::1]"))
+            .is_some_and(|after| {
+                after.is_empty() || after.starts_with('/') || after.starts_with(':')
+            });
+    }
+    false
 }
 
 /// The text after `#` on each line, outside quoted strings.
@@ -1071,7 +1089,10 @@ fn edit_table(edit: &McpEdit) -> toml_edit::Table {
         }
     }
     if let Some(machines) = &edit.machines {
-        let a: Array = machines.iter().map(String::as_str).collect();
+        let mut lower: Vec<String> = machines.iter().map(|m| m.to_ascii_lowercase()).collect();
+        lower.sort();
+        lower.dedup();
+        let a: Array = lower.iter().map(String::as_str).collect();
         t.insert("machines", value(a));
     }
     if let Some(f) = &edit.harnesses {
@@ -1379,6 +1400,52 @@ mod key_tests {
         assert!(holds_key(
             "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { API_KEY = \"hunter2hunter2\" }\n"
         ));
+
+        // Remote OAuth2 metadata names are safe only with valid non-secret values.
+        let oauth_ok = concat!(
+            "version = 1\n[servers.linear]\nkind = \"remote\"\n",
+            "url = \"https://mcp.linear.app/mcp\"\nauth = \"oauth2\"\n",
+            "oauth_client_secret = \"linear-client\"\n",
+            "oauth_token_url = \"https://api.linear.app/oauth/token\"\n",
+        );
+        assert!(!holds_key(oauth_ok));
+        assert!(!holds_key(&oauth_ok.replace(
+            "https://api.linear.app/oauth/token",
+            "http://127.0.0.1:9000/token",
+        )));
+        assert!(!holds_key(&oauth_ok.replace(
+            "https://api.linear.app/oauth/token",
+            "http://[::1]/token",
+        )));
+
+        // Negative cases: secrets in auth, oauth_client_secret, non-remote/nested contexts,
+        // and credential-bearing or malformed oauth_token_url are all caught.
+        let sk_fake = "sk-test0000000000000000";
+        assert!(holds_key(
+            &oauth_ok.replace("auth = \"oauth2\"", &format!("auth = \"{sk_fake}\""))
+        ));
+        assert!(holds_key(&oauth_ok.replace(
+            "oauth_client_secret = \"linear-client\"",
+            &format!("oauth_client_secret = \"{fake}\""),
+        )));
+        assert!(holds_key(
+            "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\noauth_client_secret = \"plainword\"\n"
+        ));
+        assert!(holds_key(
+            "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { kind = \"remote\", oauth_client_secret = \"plainword\" }\n"
+        ));
+        for bad_url in [
+            format!("https://api.linear.app/oauth/token?api_key={fake}"),
+            "https://user:pass@api.linear.app/oauth/token".to_owned(),
+            "http://127.0.0.1.evil.example/oauth/token".to_owned(),
+            "https://api.linear.app/oauth/token extra".to_owned(),
+            "https://api.linear.app/oauth/token\\n".to_owned(),
+        ] {
+            assert!(
+                holds_key(&oauth_ok.replace("https://api.linear.app/oauth/token", &bad_url)),
+                "expected holds_key for {bad_url}"
+            );
+        }
     }
 }
 
