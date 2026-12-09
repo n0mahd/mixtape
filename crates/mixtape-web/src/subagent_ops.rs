@@ -5,7 +5,7 @@
 //! runs under the git lock and checks again what it depends on, so a change made
 //! meanwhile refuses rather than being lost.
 //!
-//! Bringing one in copies it byte for byte. mixtaped then replaces the original with Mixtape's
+//! Bringing one in copies it byte for byte. mxtp then replaces the original with Mixtape's
 //! link on each machine only where the file holds exactly those bytes; anything else stays
 //! and is reported, so nothing is lost.
 
@@ -103,7 +103,7 @@ pub(crate) fn plan_save(
     ))
 }
 
-/// Deletes `agents/<name>.md`. mixtaped removes its link on each machine with the next
+/// Deletes `agents/<name>.md`. mxtp removes its link on each machine with the next
 /// update. A link at that name is refused (never followed).
 pub(crate) fn plan_delete(knowledge: &Path, name: &Slug) -> Result<Planned, String> {
     let rel = subagents::rel(name);

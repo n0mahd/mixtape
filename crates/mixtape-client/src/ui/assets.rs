@@ -1,4 +1,4 @@
-//! The hub's stylesheet, script, fonts and images, built into mixtaped from
+//! The hub's stylesheet, script, fonts and images, built into mxtp from
 //! `crates/mixtape-web/static/` so Local Mixtape looks exactly like the hub: one copy, two
 //! builds. The stylesheet and script are the minified forms `build.rs` makes; only the
 //! files Local Mixtape's pages load are built in.

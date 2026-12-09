@@ -4,7 +4,7 @@
 One place for your complete agent setup: skills, instruction files, memory, hooks and MCP
 servers, kept once in your own hub and carried to every machine, harness and login.
 Slash commands and subagent definitions are in scope for every agent that has them
-(decisions 0028 and "Slash commands and cross-agent subagents"); mixtaped places them, and
+(decisions 0028 and "Slash commands and cross-agent subagents"); mxtp places them, and
 the hub's pages for commands and cross-agent subagents follow.
 Permissions and harness defaults (allowed tools, model, sandbox) need their own decision
 first, because they are security-sensitive.
@@ -27,10 +27,10 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   can still edit them directly. Convention.
 - The client writes only entries it manages in a harness's config and leaves hand edits.
   Enforced by the golden tests in `crates/mixtape-harness/tests/`.
-- Nothing of the owner's is lost by a pass: whatever mixtaped replaces or removes without the
+- Nothing of the owner's is lost by a pass: whatever mxtp replaces or removes without the
   new content holding it byte for byte is kept first (`mixtape-client::keep`); a config file
   is written only if it still holds the bytes it was planned from; and what the plan shows
-  (`mixtaped run --dry-run`) names every line, hook or layout that goes. Enforced by
+  (`mxtp run --dry-run`) names every line, hook or layout that goes. Enforced by
   `crates/mixtape-client/tests/suite/keep.rs` and `nothing_lost.rs`.
 - Mixtape's local copies (files and folders) are read-only between checkouts, and a copy is
   updated only after everything in it that differs from the commit last checked out there
@@ -40,16 +40,16 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   Enforced by `crates/mixtape-client/tests/suite/copies.rs`, `kept_before_update.rs`,
   `nothing_lost.rs` and `crates/mixtape-git/tests/suite/git.rs`.
 - A pass with nothing to do writes nothing (decision 0042). What makes idle passes fast is
-  kept in memory only, never in a file (decision "Fast mixtaped idle passes and warm apply
+  kept in memory only, never in a file (decision "Fast mxtp idle passes and warm apply
   daemon"): a copy is taken as checked without git only when its whole stamp and its
   `HEAD` and applied ref are exactly as a full check left them, and any difference is the
   full check, keeping first. Enforced by `crates/mixtape-client/tests/suite/run.rs`,
   `nothing_lost.rs` and `warm.rs`.
 - An update is applied only if the owner's passkey signed it — or an active, unexpired
   (or never-expiring) and unrevoked owner-signed delegation signed it within its scope,
-  as mixtaped checks for itself (`crates/mixtape-client/src/scope.rs`). A full-scope
+  as mxtp checks for itself (`crates/mixtape-client/src/scope.rs`). A full-scope
   delegation (background sync, decision 0108) never changes the trusted owner passkeys or
-  the mixtaped builds; it may carry a machine's first update and every content and config
+  the mxtp builds; it may carry a machine's first update and every content and config
   change. A routine-only delegation (signed before 0108) also keeps every changed path
   within routine scope (for `placements.toml` that is switching a global skill on or off,
   or choosing its projects, only when the skill was in the last applied update and is
@@ -62,7 +62,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - Background sync signs only with the time taken after the git lock, pushes only the
   exact commit it checked and signed (never `HEAD`), and stores the update only after the
   push, under the lock again, with the delegation still active and no other update stored
-  since. It never signs a new passkey list or a new mixtaped build: those, and every
+  since. It never signs a new passkey list or a new mxtp build: those, and every
   change while sync is paused, wait for the owner's own tap. Pause sync ends the
   delegation at once, advances the revocation epoch the next update carries, and stays
   paused across sign-ins until the owner resumes it with a passkey tap. Enforced by the
@@ -71,7 +71,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - The hub's two hottest paths stay cheap in git processes: a toggle synced in the
   background at most 18, an owner-signed Send at most 20. Enforced by `crates/mixtape-web/src/fork_budget.rs`.
 - The wake stream (`GET /api/events`) carries only the newest update's number, and
-  `mixtaped wake` acts on it only by starting an ordinary pass, at most once every 5
+  `mxtp wake` acts on it only by starting an ordinary pass, at most once every 5
   seconds: a poke carrying nothing to the daemon's 0600 socket when one listens, else a
   fixed command; it writes nothing itself. Enforced by `events::tests` in
   `crates/mixtape-web/src/events.rs`, `wake::tests` in
@@ -110,7 +110,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `a_cli_token_syncs_saves_in_the_background_but_never_resumes_it`,
   `an_mcp_key_is_write_only` and `refused_without_a_live_token_and_on_a_read_only_hub` in
   `crates/mixtape-web/src/admin_api.rs`, and `e2e/journeys/distribute/cli-parity.spec.mjs`.
-- Everything the hub's pages change can be changed from the terminal (`mixtaped skills|
+- Everything the hub's pages change can be changed from the terminal (`mxtp skills|
   instructions|memory|hooks|mcp|proposals|settings|sync`), through the same operations.
   Convention, helped by `Actor`: an operation the pages and the CLI share takes one.
 - A hub-run MCP server runs only walled off, out of sight of the hub's keystore, state,
@@ -139,7 +139,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   nowhere on Machines (decision 0089), and skill, instruction, subagent, or hand-configured
   MCP conflicts (unmanaged links, own folders, `mcp_by_hand`) belong on Home or their own
   Skills / Instructions / Hooks / MCP tabs rather than Machines; routed by each problem's
-  kind when mixtaped sends kinds and by its words for older builds and untyped `other`
+  kind when mxtp sends kinds and by its words for older builds and untyped `other`
   lines; a machine merely quiet reads as asleep or offline, in muted
   text (decision "Client versions, typed problem reports, and honest machine contact
   state"). Enforced by
@@ -226,10 +226,10 @@ app, replacing `~/Knowledge/bin/sync` and `link-agents`, (4) MCP list, gateway a
 keystore. Each phase must work on its own. The hub is not tied to one machine.
 
 Roadmap after that, in order:
-- **Signed self-updating `mixtaped`: built** (decision "Signed self-updating mixtaped").
+- **Signed self-updating `mxtp`: built** (decision "Signed self-updating mxtp").
   An update the owner's passkey signs names each target's build by SHA-256
   (`Manifest::client_builds`, hashed from `<state>/dist/`); background sync carries them
-  forward and machines refuse a delegated update that changes them. mixtaped checks the
+  forward and machines refuse a delegated update that changes them. mxtp checks the
   digest before anything runs, swaps the build in under `~/.local/lib/mixtape/versions/`,
   keeps the previous one and rolls back on its own when the new one fails its first pass.
   Next: signing builds with a separate key, so the install script's first download needs
@@ -237,11 +237,11 @@ Roadmap after that, in order:
 
 - **Desktop app: first slice built** (decision "Tauri v2 desktop onboarding and tray
   app"). A tray icon and one window in `desktop/` pair a machine on first run and show how
-  it syncs, by running mixtaped. Its main window now shows the hub itself and signs in
+  it syncs, by running mxtp. Its main window now shows the hub itself and signs in
   through a browser hand-off (decision "The desktop app shows the hub itself and signs in
   through the browser"); passkey taps stay in the system browser.
-  Next: CI and release builds, a macOS bundle, start at login, and a `mixtaped status
-  --json` so the desktop stops reading mixtaped's files itself.
+  Next: CI and release builds, a macOS bundle, start at login, and a `mxtp status
+  --json` so the desktop stops reading mxtp's files itself.
 
 ## Debt register
 Structure first, ranked by what it costs the next change (measured 2026-11-27 on the
@@ -277,7 +277,7 @@ skills work about to land):
    systemd unit; configuration, the socket and first run have none, and the passkey
    ceremonies are tested only through the hub's pages.
 6. Planned protections the architecture page lists as not built: builds signed with a
-   separate key (machines already take a new mixtaped only by a passkey-signed digest). (Tailscale WhoIs is no longer planned: it can't tie a request to a
+   separate key (machines already take a new mxtp only by a passkey-signed digest). (Tailscale WhoIs is no longer planned: it can't tie a request to a
    peer over a Unix socket. The hub checks the socket peer's user id instead.)
 7. One rule, four copies: whole private files are written atomically by
    `mixtape_fs::atomic`, and again by small local copies in `mixtape-keystore` and
@@ -290,7 +290,7 @@ skills work about to land):
    `mixtape_fs::atomic` takes paths. A `Dir`-based form of `atomic` would fold it back.
 
 Then the standing items:
-- mixtaped runs every minute (decision 0042), and also at once when `mixtaped wake` hears
+- mxtp runs every minute (decision 0042), and also at once when `mxtp wake` hears
   of a newer update (decision "Instant sync wake over server-sent events"); the timer stays
   the fallback. Under systemd a start asked for while the timer's pass runs merges into it,
   so that update waits for a retry 20 seconds later (three at most) or the next minute.
@@ -298,10 +298,10 @@ Then the standing items:
   problem (an unreachable hub, a file left alone) is printed only when the set of problems
   changes (`pass::Said`, kept in `problems-said.json`); every report to the hub still
   carries them all. A problem whose wording changes each run (one naming a count) still
-  prints each time, and `~/Library/Logs/mixtaped.log` on a Mac is still never rotated.
-- `mixtaped daemon` (decision "Fast mixtaped idle passes and warm apply daemon") runs the
+  prints each time, and `~/Library/Logs/mxtp.log` on a Mac is still never rotated.
+- `mxtp daemon` (decision "Fast mxtp idle passes and warm apply daemon") runs the
   same passes from one long-lived process and remembers checked copies between them, but
-  only a login that installs `deploy/mixtaped-daemon.service` (or the plist) by hand gets
+  only a login that installs `deploy/mxtp-daemon.service` (or the plist) by hand gets
   it: the install script still sets up the minute timer, whose one-shot passes remember
   nothing. Its idle pass still runs three git commands (opening the knowledge copy and
   listing its tree for the hook check), and `?have=` costs a second fetch until
@@ -334,12 +334,12 @@ Then the standing items:
 - Saving runs `git` in project repos the owner also works in by hand; a save refuses when
   the file has other uncommitted changes, but can't stop the owner committing meanwhile.
 - Links inside a repo are followed unless they point at a hidden file (`.env`, `.git`).
-  For a skill mixtaped installs, a link out of its own folder is followed only to a plain
+  For a skill mxtp installs, a link out of its own folder is followed only to a plain
   file (not a folder) inside the same repo or checkout, with no hidden part in its path
   (`mixtape_fs::library::installable_folder`). Stricter would be "only files git tracks";
   revisit when edits commit through Mixtape.
-- Self-update (decision "Signed self-updating mixtaped") replaces only what
-  `~/.local/bin/mixtaped` leads to; a machine installed some other way (a package, a build
+- Self-update (decision "Signed self-updating mxtp") replaces only what
+  `~/.local/bin/mxtp` leads to; a machine installed some other way (a package, a build
   folder) is upgraded by hand. A machine upgraded by hand from a build without
   `last_client_builds` waits for one owner-signed update before it takes delegated ones.
   The hub can't show a build's version, only its digest. `update-state.json` remembers one
@@ -376,34 +376,34 @@ Then the standing items:
   the owner looking at it, hooks, scripts and MCP servers included, and an MCP server it
   carries runs on the hub's gateway at once. A prompt-injected agent with MCP write access
   can therefore get code run on the owner's machines. What still bounds it: the passkey
-  list and the mixtaped builds stay owner-signed, Pause sync ends it everywhere, every
+  list and the mxtp builds stay owner-signed, Pause sync ends it everywhere, every
   update is recorded in Settings → Updates, flagged GitHub updates still wait in To review,
   and hub-run servers stay walled off. Pairing doesn't record `last_client_builds`, so on
   a hub whose updates name builds a newly paired machine refuses background updates
   until the next owner-signed Send (Settings offers it while a build waits). A machine
-  on a mixtaped from before 0108 refuses a full-scope delegation (an unknown scope) and
+  on an mxtp from before 0108 refuses a full-scope delegation (an unknown scope) and
   waits for an owner-signed Send or an upgrade.
-- mixtaped's Linux service runs with `ProtectSystem=strict`: only the home stays writable.
+- mxtp's Linux service runs with `ProtectSystem=strict`: only the home stays writable.
   A `project_roots` or `memory_store` folder outside the home gets a `ReadWritePaths=` line
-  when the install script writes the unit (`mixtaped sandbox-paths`); one added to
-  `client.toml` later needs the script run again, which `mixtaped status` says.
+  when the install script writes the unit (`mxtp sandbox-paths`); one added to
+  `client.toml` later needs the script run again, which `mxtp status` says.
 - One hook script and matcher can't serve every harness: Antigravity names tools
   differently (`run_command`, not `Bash`) and sends different JSON. For now `harnesses` in
   `hook.toml` limits a hook; per-harness matchers would fix it properly.
 - Mixtape adds an `@` import to Claude's `CLAUDE.md` but has no way yet to remove it when a
   machine stops being managed.
-- Machines install mixtaped with `curl <hub>/install | sh -s -- <code>`; the hub serves
+- Machines install mxtp with `curl <hub>/install | sh -s -- <code>`; the hub serves
   builds it keeps in `<state>/dist/`, checked by SHA-256 in the script.
   `.github/workflows/release.yml` builds static Linux musl binaries (`mixtape-hub` and
-  `mixtaped`, x86_64 and aarch64) and macOS `mixtaped` binaries (x86_64 and aarch64, built on
+  `mxtp`, x86_64 and aarch64) and macOS `mxtp` binaries (x86_64 and aarch64, built on
   GitHub's macOS runners because the TLS stack links Apple's Security framework) with
   `SHA256SUMS` and, on `v*` tags, GitHub build-provenance attestations. `deploy/get.sh`
   and `deploy/install.sh --download` resolve the latest release tag once and check
   `SHA256SUMS` from that release (catching corrupted or mismatched files; the trust root
   is the repository's release and `deploy/get.sh` on `main`). Builds aren't signed with a
   separate owner signing key yet, and the installers don't check attestations
-  automatically. Once paired, a machine takes a newer mixtaped only from an update the
-  owner's passkey signed, by digest (decision "Signed self-updating mixtaped"). macOS
+  automatically. Once paired, a machine takes a newer mxtp only from an update the
+  owner's passkey signed, by digest (decision "Signed self-updating mxtp"). macOS
   clients run from a launchd agent instead of a systemd timer (decision 0033).
 - The hub's systemd unit has no file-system sandbox (no PrivateTmp or ProtectSystem): in a
   user service each such setting maps only the hub's user into a user namespace, so
@@ -434,7 +434,7 @@ Then the standing items:
   pattern working, not a false flag.
 - Slash commands and subagents (decision 0078): the hub has no Commands or Subagents pages yet,
   the check before sending doesn't list a command or subagent that can run something by itself
-  (`Definition::runs_by_itself` is ready for it), and mixtaped's report from other machines
+  (`Definition::runs_by_itself` is ready for it), and mxtp's report from other machines
   doesn't name the ones outside Mixtape there. Antigravity's, Muse's, Cursor's, Gemini CLI's,
   Copilot CLI's and Kiro's commands/subagents aren't written yet.
 - The check before sending (decision 0040) covers hooks, trusted passkeys and files the
@@ -501,11 +501,11 @@ Then the standing items:
   another way (a method path, a line break) would get past it.
 - Codex and Antigravity get no hub or remote servers: they take a bearer token only inline
   or from their environment, and Mixtape writes tokens only by file reference. A stdio bridge
-  in mixtaped (`mixtaped mcp-proxy <server>`, reading the token file itself) would reach them.
+  in mxtp (`mxtp mcp-proxy <server>`, reading the token file itself) would reach them.
 - Bring in with its key edits Pi's, Antigravity's and Codex's own files; `OpenCode`'s keep
   comments and Claude Code's `~/.claude.json` is never edited, so those move by hand.
-- mixtaped learns what the hub holds for its gateway token from each `/api/release`
-  answer (a hash, decision "mixtaped replaces a gateway token the hub no longer holds") and
+- mxtp learns what the hub holds for its gateway token from each `/api/release`
+  answer (a hash, decision "mxtp replaces a gateway token the hub no longer holds") and
   fetches a fresh one when the hub no longer holds its own; a revoked token is reported,
   never replaced, until the machine is paired again. The files stay when no gateway server
   is meant for the machine, and after a revocation, so agents get 401 rather than a
@@ -516,7 +516,7 @@ Then the standing items:
   speaks the `initialize` handshake to its child. Remote servers pass either version.
 - The hub's hook editor rewrites `hook.toml` from its fields, so comments in it are lost
   (as with `placements.toml`). The hub checks a subagent's frontmatter before saving it,
-  mixtaped doesn't (decision 0028): a definition made outside Mixtape with a bad header
+  mxtp doesn't (decision 0028): a definition made outside Mixtape with a bad header
   still links, and the hub lists it with the reason. The Subagents page and Home's
   Subagents tile read `<knowledge>/agents` on every request rather than the shared
   snapshot; cheap at today's sizes (500 files at most).
@@ -550,7 +550,7 @@ Then the standing items:
   characters but not every invisible one. Each is a small, separate fix.
 - "Outside Mixtape" on the MCP page reads only the hub's own machine; servers set up by hand
   on other machines show only as "also set up by hand" in the grid.
-- Codex drops Mixtape's `# mixtape:` marks when it rewrites `[mcp_servers]` itself, so mixtaped
+- Codex drops Mixtape's `# mixtape:` marks when it rewrites `[mcp_servers]` itself, so mxtp
   keeps its own record (`~/.local/state/mixtape-client/codex-mcp.json`). A lost record makes
   Mixtape's tables read as the owner's (reported, never overwritten) until removed by hand.
 - Per-agent skill switches rely on marks in each agent's file (`mixtape:` keys in Claude
@@ -558,12 +558,12 @@ Then the standing items:
   rewrites its file and drops the mark (Claude Code's `/skills` menu rewriting
   `settings.local.json`, OpenCode saving an `opencode.json`), Mixtape's "off" entries read as
   the owner's and stay off. Not yet checked against those rewrites; the fix would be
-  mixtaped remembering what it wrote.
-- Updating one of mixtaped's copies renames the old tree aside and checks out a fresh one in
+  mxtp remembering what it wrote.
+- Updating one of mxtp's copies renames the old tree aside and checks out a fresh one in
   its place, so for that moment (about 20 ms, seconds with thousands of files) links into it
   point at nothing. Checking out into a hidden staging folder and renaming it into place
   would remove that gap.
-- The rule for what may be installed from a repo is written twice over two inputs: mixtaped
+- The rule for what may be installed from a repo is written twice over two inputs: mxtp
   checks files on disk (`mixtape_fs::library::{installable_file, installable_folder,
   links_in}`), the check before sending checks git tree entries (`mixtape_fs::review`, used
   by the hub and Local Mixtape).
@@ -586,7 +586,7 @@ Then the standing items:
   switch changes both (Tidy up keeps a dropped twin's entry for the other).
 - Tidy up's Keep in <project> deletes Global's copy, which every agent and other projects
   use; the page doesn't say who else loses it. The owner's call.
-- If the machine stops while mixtaped writes an update that adds a symlink, recovery compares
+- If the machine stops while mxtp writes an update that adds a symlink, recovery compares
   the half-written tree with the old HEAD only and can take the new link for a save it
   can't keep, so the skill stays missing and updates are refused until the owner steps in.
   The fix: record the new commit in `mixtape-undo` and count a path as a save only if it
@@ -634,7 +634,7 @@ Then the standing items:
   minute, unlike "skipped here", which is said once.
 - A wrapper is recognised only with a plain `#!/bin/sh`, `#!/bin/bash` or `env sh|bash`
   shebang; one with options (`#!/bin/sh -e`) or more than one command line isn't read, so
-  mixtaped doesn't check what it runs.
+  mxtp doesn't check what it runs.
 - `mixtape-client` tests `run.rs` `a_dry_run_changes_nothing` and
   `a_dry_run_shows_subagent_links` are flaky under load: git refreshes the public-skills
   copy's index while the test compares it.
@@ -643,9 +643,9 @@ Then the standing items:
   (decision "Hub proposals storage and cross-machine memory return"); notes an agent
   writes straight into Knowledge's `memory/` on another machine still need its remote. Each tree the hub sends a copy is still a full
   pack: the hub sends only what's new for `?have=<tree>` and mixtape-git can unpack that
-  onto a copy (`import_verified_pack_onto`), but mixtaped doesn't ask yet. Nothing prunes
+  onto a copy (`import_verified_pack_onto`), but mxtp doesn't ask yet. Nothing prunes
   old packs: a copy grows by about one tree per update;
-  `git gc --prune` in a copy every so many updates would bound it. mixtaped builds from
+  `git gc --prune` in a copy every so many updates would bound it. mxtp builds from
   before decision 00XX can't read a manifest whose source has no remote, so update those
   machines before sending from a repo without one.
 - Proposals live in one JSON file, rewritten whole on each change; the caps (20 open per
@@ -662,8 +662,8 @@ Then the standing items:
   machine doesn't carry `.skill-lock.json` through git. Whether global lock records should
   also live inside `<knowledge>` (e.g. `mixtape/skill-sources.toml` or mirroring into
   Knowledge) is an open question.
-- A current mixtaped sends each problem's kind (`Report::problem_items`), and the hub
-  routes by it (`views::reported_lines`). Reports from mixtaped builds before protocol 2
+- A current mxtp sends each problem's kind (`Report::problem_items`), and the hub
+  routes by it (`views::reported_lines`). Reports from mxtp builds before protocol 2
   carry only English sentences, which the hub still reads by substring
   (`views::classify_client_message`, and `views::paired` for a refused delegated update);
   a test pins those wordings to `mixtape-client`'s source, and an unknown line counts as a
@@ -679,10 +679,10 @@ Then the standing items:
   text for DNS and TLS, which a library upgrade could reword; `http::tests` checks each
   kind against real sockets.
 
-- The desktop app (`desktop/`) reads three of mixtaped's files itself, mirroring the few
+- The desktop app (`desktop/`) reads three of mxtp's files itself, mirroring the few
   fields it shows (`desktop/src/status.rs`), and tells a fault from a note in
-  `last-update.json` by mixtaped's words, since that file keeps problems as plain text. A
-  `mixtaped status --json` carrying typed problems would make mixtaped the only reader.
+  `last-update.json` by mxtp's words, since that file keeps problems as plain text. A
+  `mxtp status --json` carrying typed problems would make mxtp the only reader.
   Its stylesheet repeats the hub's tokens from `crates/mixtape-web/static/mixtape.css`
   (one window doesn't need the hub's 80 KB), so a token change is made in both; its fonts
   and mark are the hub's own files. Opening the browser by hand (`desktop/src/browser.rs`)

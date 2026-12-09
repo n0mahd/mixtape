@@ -14,7 +14,7 @@ import { execFileSync } from "node:child_process";
 
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
-import { mixtaped, commitFiles, hubCommand, sendWithReview, storeKey } from "../../lib/distribute.mjs";
+import { mxtp, commitFiles, hubCommand, sendWithReview, storeKey } from "../../lib/distribute.mjs";
 import { pairCodeFrom } from "../../lib/screens.mjs";
 
 test.use({ worldOptions: { label: "gateway-security" } });
@@ -88,7 +88,7 @@ async function paired(world, name) {
   const code = await hubCommand(world, "pair-code");
   expect(code.code, code.out).toBe(0);
   const m = machine(world, name);
-  const r = await mixtaped(m, ["pair", world.url, pairCodeFrom(code.out), "--machine", name]);
+  const r = await mxtp(m, ["pair", world.url, pairCodeFrom(code.out), "--machine", name]);
   expect(r.code, r.out).toBe(0);
   const client = fs.readFileSync(path.join(m.home, ".config/mixtape/client.toml"), "utf8").match(/token = "([0-9a-f]{64})"/)[1];
   const issued = await fetch(`${world.url}/api/gateway/token`, { method: "POST", headers: { authorization: `Bearer ${client}` } });
@@ -189,7 +189,7 @@ test("the use log holds no arguments or results, and keys are in no file, histor
 test("tokens don't stand in for one another", async ({ world }) => {
   expect((await call(world, null, "alpha", rpc(9, "tools/list"))).status, "no token").toBe(401);
   expect((await call(world, "atg_" + "0".repeat(64), "alpha", rpc(10, "tools/list"))).status, "a made-up token").toBe(401);
-  expect((await call(world, laptop.client, "alpha", rpc(11, "tools/list"))).status, "a mixtaped token on the gateway").toBe(401);
+  expect((await call(world, laptop.client, "alpha", rpc(11, "tools/list"))).status, "an mxtp token on the gateway").toBe(401);
   const release = await fetch(`${world.url}/api/release`, { headers: { authorization: `Bearer ${laptop.token}` } });
   expect(release.status, "a gateway token can't fetch updates").toBe(401);
   for (const u of [alpha, beta, evil]) u.server.close();

@@ -14,8 +14,8 @@
 //!
 //! Asking costs a program start and, the first time, a D-Bus activation of
 //! `systemd-timedated` (tens of milliseconds). So the answer is kept in memory
-//! ([`cached`]): `mixtaped daemon` refreshes it in the background ([`keep_fresh`]), so a pass
-//! started for a new update finds it ready, and a one-shot `mixtaped run` starts asking as
+//! ([`cached`]): `mxtp daemon` refreshes it in the background ([`keep_fresh`]), so a pass
+//! started for a new update finds it ready, and a one-shot `mxtp run` starts asking as
 //! soon as it hears of a new delegated update ([`start_asking`]), while it checks the
 //! update and its build. Only a "yes" is ever taken from memory, and only for
 //! [`FRESH`]; anything else is asked again when it matters.
@@ -132,7 +132,7 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 }
 
 /// [`synchronized`], from memory when a "yes" was heard within [`FRESH`] (a pass's
-/// `Clock::synchronized` in `mixtaped run` and `mixtaped daemon`).
+/// `Clock::synchronized` in `mxtp run` and `mxtp daemon`).
 #[must_use]
 pub fn cached() -> Option<bool> {
     cache().answer(Instant::now(), synchronized)
@@ -145,7 +145,7 @@ pub fn start_asking() {
 }
 
 /// Asks [`synchronized`] now and then in the background, for as long as this process runs
-/// (`mixtaped daemon`), so a pass never waits for it.
+/// (`mxtp daemon`), so a pass never waits for it.
 pub fn keep_fresh(every: Duration) {
     std::thread::spawn(move || {
         loop {

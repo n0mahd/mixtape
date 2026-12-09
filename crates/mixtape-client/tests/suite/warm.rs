@@ -1,4 +1,4 @@
-//! `mixtaped daemon` remembers, in memory only, which of Mixtape's copies stood still since
+//! `mxtp daemon` remembers, in memory only, which of Mixtape's copies stood still since
 //! git last checked them in full; an idle pass of the update already applied then runs no
 //! git for those copies. Any change at all (an edit, a chmod, a new, removed or linked file,
 //! `HEAD`, the index, a newer update) is checked in full again, keeping first whatever
@@ -17,7 +17,7 @@ use mixtape_client::sources::NoHub;
 use mixtape_client::warm::Warm;
 use mixtape_core::release::SignedRelease;
 
-/// A pass as `mixtaped daemon` runs it, keeping the resulting state.
+/// A pass as `mxtp daemon` runs it, keeping the resulting state.
 fn warm_run(w: &mut World, release: &SignedRelease, warm: &mut Warm) -> Pass {
     let pass = pass::run_warm(
         &w.paths,
@@ -136,7 +136,7 @@ fn an_idle_pass_runs_no_git_for_its_copies() {
     let key = Key::new(1, "Laptop");
     let (mut w, release, mut warm) = settled(&key);
 
-    // An idle pass as a one-shot `mixtaped run` makes it, for comparison.
+    // An idle pass as a one-shot `mxtp run` makes it, for comparison.
     let before = runs().len();
     let p = w.run(&release, false);
     assert!(!p.failed, "{:?}", p.problems);

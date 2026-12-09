@@ -146,7 +146,7 @@ fn an_invalid_placements_file_is_a_problem_and_says_why() {
 }
 
 /// A global skill limited to a project that has its own skill of that name is linked
-/// nowhere: mixtaped keeps the project's copy. The store says so on the global skill,
+/// nowhere: mxtp keeps the project's copy. The store says so on the global skill,
 /// which is where the Skills page and Home's To review read it (never as a machine's
 /// fault).
 #[test]
@@ -362,7 +362,7 @@ fn accepts_what_harnesses_accept() {
         "---\nname: box-prefixed\ndescription: d\nmetadata:\n  type: project\n  host: box\n---\n",
     );
     // A project skill linking to a plain file elsewhere in the same repo is read, and
-    // mixtaped links it too: links inside a repo are followed.
+    // mxtp links it too: links inside a repo are followed.
     let repo = &sources.projects[0].root;
     write(
         &repo.join("docs/skill.md"),
@@ -429,7 +429,7 @@ fn a_skill_machines_would_skip_is_listed_with_their_reason() {
     let (_tmp, sources) = fixture();
     let k = &sources.knowledge;
     // A skill holding a link to a folder elsewhere in the repo: the hub can read the skill,
-    // but mixtaped follows links out of a skill's folder only to plain files.
+    // but mxtp follows links out of a skill's folder only to plain files.
     write(&k.join("docs/kept.md"), "Kept\n");
     write(
         &k.join("skills/kept/SKILL.md"),
@@ -950,7 +950,7 @@ fn a_link_to_a_plain_file_elsewhere_in_the_same_repo_is_followed() {
         skipped("dirlink").as_deref(),
         Some("Not linked: desktop (external symlink)")
     );
-    // Out of the repo: the hub can't even read it (cap-std), and mixtaped refuses it.
+    // Out of the repo: the hub can't even read it (cap-std), and mxtp refuses it.
     assert!(
         catalog.skills.iter().all(|s| s.name.as_str() != "escape") || skipped("escape").is_some()
     );
@@ -1055,13 +1055,13 @@ fn the_page_cache_reads_the_store_as_a_fresh_read_would() {
 }
 
 #[test]
-fn scan_harnesses_recognizes_mixtaped_source_copies_as_from_mixtape() {
+fn scan_harnesses_recognizes_mxtp_source_copies_as_from_mixtape() {
     let (_tmp, sources) = fixture();
     let home = &sources.home;
     let copy_skill = home.join(".local/share/mixtape/sources/knowledge/skills/synced-skill");
     write(
         &copy_skill.join("SKILL.md"),
-        "---\nname: synced-skill\ndescription: Synced by mixtaped\n---\n",
+        "---\nname: synced-skill\ndescription: Synced by mxtp\n---\n",
     );
     let copy_agents = home.join(".local/share/mixtape/sources/knowledge/AGENTS.md");
     write(&copy_agents, "# Global\n");
@@ -1087,7 +1087,7 @@ fn scan_harnesses_recognizes_mixtaped_source_copies_as_from_mixtape() {
             e,
             InstalledSkill::FromMixtape { name, .. } if name.as_str() == "synced-skill"
         )),
-        "mixtaped copy link must classify as FromMixtape, got {entries:?}"
+        "mxtp copy link must classify as FromMixtape, got {entries:?}"
     );
     let outside: Vec<&str> = entries
         .iter()

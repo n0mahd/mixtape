@@ -1,6 +1,6 @@
 // A day with two machines, as the owner lives it (decision 0108). `workstation` (Claude
 // Code, Codex, Pi, OpenCode) and `laptop` (Claude Code, Gemini CLI, Cursor) pair and take
-// the newest update; the only tap is the one Send update the new mixtaped build needs.
+// the newest update; the only tap is the one Send update the new mxtp build needs.
 // Background sync has been on since the first passkey's check, so the day's work (a
 // skill, the global instructions, a memory note brought in, a skill turned off for one
 // agent, a new hook) reaches workstation with no tap while laptop stays off. Pause holds a
@@ -9,16 +9,16 @@
 // up to the newest update in one run, keeps the edit in
 // ~/.local/state/mixtape-client/replaced, and Machines says so.
 //
-// Everything runs for real: the hub and mixtaped binaries, the passkey ceremonies (a
+// Everything runs for real: the hub and mxtp binaries, the passkey ceremonies (a
 // virtual authenticator, whose signature counter is the tap count), git pushes to the
-// world's bare remotes and the files mixtaped writes in each machine's home.
+// world's bare remotes and the files mxtp writes in each machine's home.
 
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine } from "../../lib/world.mjs";
 import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
-import { copy, installHarnesses, mixtaped, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { copy, installHarnesses, mxtp, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { agentsOnHub, flip, press, remoteHead, savedStatus, skillMd, write } from "../../lib/library.mjs";
 import { clientRow, filesUnder, ledgerOf, makeWritable, noSideScroll, served, taps } from "../../lib/day.mjs";
 
@@ -43,17 +43,17 @@ test.use({
   },
 });
 test.describe.configure({ mode: "serial" });
-// Each step drives several real mixtaped runs and passkey ceremonies.
+// Each step drives several real mxtp runs and passkey ceremonies.
 test.setTimeout(120000);
 
 let workstation;
 let laptop;
 const applied = {}; // the update each machine last applied, by machine name
 
-/** Runs mixtaped on `m` and checks it applied update `n`. */
+/** Runs mxtp on `m` and checks it applied update `n`. */
 async function runOn(m, n) {
-  const r = await mixtaped(m, ["run"]);
-  test.info().attach(`mixtaped run on ${m.name} (update ${n})`, { body: r.out });
+  const r = await mxtp(m, ["run"]);
+  test.info().attach(`mxtp run on ${m.name} (update ${n})`, { body: r.out });
   expect(r.code, r.out).toBe(0);
   expect(r.out).toContain(`Update ${n} is applied.`);
   applied[m.name] = n;
@@ -78,7 +78,7 @@ test("two machines pair, take the newest update, and both show up to date", asyn
   await pairMachine(owner, world, workstation);
   await pairMachine(owner, world, laptop);
 
-  // Background sync sent Update 1 at the first check; the world's new mixtaped build
+  // Background sync sent Update 1 at the first check; the world's new mxtp build
   // waits for the owner's Send update, the one tap of the day.
   const before = await taps(auth);
   await sendNow(owner);
@@ -277,7 +277,7 @@ test("laptop comes back, catches up in one run and keeps its own edit", async ({
 
   // A second run on either machine changes nothing.
   for (const m of [laptop, workstation]) {
-    const again = await mixtaped(m, ["run"]);
+    const again = await mxtp(m, ["run"]);
     expect(again.code, again.out).toBe(0);
     expect(again.out).not.toContain("is applied.");
   }

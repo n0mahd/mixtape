@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine } from "../../lib/world.mjs";
-import { commitFiles, confirmReview, installHarnesses, mixtaped, pairMachine, remoteHead, sendNow, sendWithReview, updateCount } from "../../lib/distribute.mjs";
+import { commitFiles, confirmReview, installHarnesses, mxtp, pairMachine, remoteHead, sendNow, sendWithReview, updateCount } from "../../lib/distribute.mjs";
 import { ownerSecrets, request } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { tag: "send" }, sync: false });
@@ -61,7 +61,7 @@ test("Check before sending gates outside hooks and signs only what the page show
   await expect(owner.locator("li", { hasText: "outside" })).toContainText("exit 0");
   await shot(owner, "check before sending lists the new hook");
   await confirmReview(owner);
-  let run = await mixtaped(laptop, ["run"]);
+  let run = await mxtp(laptop, ["run"]);
   expect(run.code, run.out).toBe(0);
   expect(laptop.read(".claude/settings.json")).toContain("# mixtape:outside");
 
@@ -74,7 +74,7 @@ test("Check before sending gates outside hooks and signs only what the page show
   commitHook(world, "late", "A hook written while the page was open");
   await confirmReview(owner);
 
-  run = await mixtaped(laptop, ["run"]);
+  run = await mxtp(laptop, ["run"]);
   expect(run.code, run.out).toBe(0);
   const settings = laptop.read(".claude/settings.json");
   expect(settings).toContain("# mixtape:shown");

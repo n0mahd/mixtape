@@ -245,7 +245,7 @@ pub(crate) enum Actor<'a> {
         headers: &'a HeaderMap,
         csrf: &'a str,
     },
-    /// The owner's CLI (`mixtaped`) with a CLI token `admin_api` checked. A [`CliAuth`]
+    /// The owner's CLI (`mxtp`) with a CLI token `admin_api` checked. A [`CliAuth`]
     /// comes only from `CliTokens::check`, so this can't be had without the token.
     /// Commits carry `Mixtape-Change: cli`.
     Cli(&'a CliAuth),

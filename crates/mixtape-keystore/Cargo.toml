@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 # The keystore's files and backups (src/store.rs). Without it the crate is only
-# `Secret<T>`, for crates that carry a key but never store one (mixtape-fs, mixtaped).
+# `Secret<T>`, for crates that carry a key but never store one (mixtape-fs, mxtp).
 default = ["store"]
 store = ["dep:age", "dep:mixtape-core", "dep:thiserror"]
 

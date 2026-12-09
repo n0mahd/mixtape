@@ -32,9 +32,9 @@ In both modes, every browser write requires an authenticated passkey session (24
 Every update (`Manifest`) is a numbered JSON snapshot pinning each store repository's exact commit and git tree hash, plus the trusted `owner_keys` and `client_builds` SHA-256 digests:
 
 - **One-tap background sync:** Signing in with your passkey (or clicking **Resume sync**) signs a full-scope delegation (`<state_dir>/delegation.json`, mode `0600`) backed by an ephemeral hybrid post-quantum `Ed25519 + ML-DSA-87` keypair (FIPS 204 Level 5; existing classical Ed25519 delegations remain supported until replaced, while direct passkey taps stay WebAuthn ES256/Ed25519). While background sync is on, the hub signs and publishes updates for page saves, CLI writes, built-in MCP writes, and outside commits without prompting on every save.
-- **Hard owner-only boundaries:** Even with background sync on, `mixtaped` cryptographically refuses any delegated update that changes `owner_keys` (trusted passkeys) or `client_builds` (signed `mixtaped` digests). Those always wait for a direct passkey tap.
-- **Instant revocation:** Clicking **Pause sync** (or running `mixtaped sync pause`) immediately destroys the delegation key, advances `delegations_not_before` (revocation epoch), and persists paused state across sign-ins.
-- **Strict verification on every machine:** Before touching any local copy or harness file, `mixtaped` verifies the cryptographic signature against trusted `owner_keys`, verifies the update number strictly increases (preventing replay), checks Linux clock synchronization (`timedatectl`) before trusting a delegated update, unpacks fetched tree packs with `git index-pack --strict` inside an isolated staging directory, verifies the exact signed tree hash, and enforces tree safety rules (file count, byte caps, regular/symlink modes only, no escaping symlinks).
+- **Hard owner-only boundaries:** Even with background sync on, `mxtp` cryptographically refuses any delegated update that changes `owner_keys` (trusted passkeys) or `client_builds` (signed `mxtp` digests). Those always wait for a direct passkey tap.
+- **Instant revocation:** Clicking **Pause sync** (or running `mxtp sync pause`) immediately destroys the delegation key, advances `delegations_not_before` (revocation epoch), and persists paused state across sign-ins.
+- **Strict verification on every machine:** Before touching any local copy or harness file, `mxtp` verifies the cryptographic signature against trusted `owner_keys`, verifies the update number strictly increases (preventing replay), checks Linux clock synchronization (`timedatectl`) before trusting a delegated update, unpacks fetched tree packs with `git index-pack --strict` inside an isolated staging directory, verifies the exact signed tree hash, and enforces tree safety rules (file count, byte caps, regular/symlink modes only, no escaping symlinks).
 
 > [!WARNING]
 > **Understand the background sync trade-off:** While background sync is enabled, any commit to your knowledge repo — including one written by an agent through `/gateway/mixtape` or via a CLI token — reaches your paired machines automatically (including hooks and MCP servers, and hub-run MCP servers start immediately). If you want to review every change manually before it leaves the hub, keep background sync **Paused** and use **Settings → Updates → Send update** with your passkey.
@@ -53,7 +53,7 @@ Mixtape Desktop supports native WebAuthn passkeys directly inside the app window
 ## What the passkey does and does not protect against
 
 - **Protects against:** stolen git remotes (GitHub is untrusted storage), another device on your tailnet, stolen browser sessions without a fresh tap for sensitive actions, and tampered downloads.
-- **Does not protect against a compromised hub host:** the hub serves the page that asks for your tap, holds the active delegation key while background sync is on, and hands out `mixtaped` and initial `owner_keys` during pairing. Treat the hub machine and its user account like a password manager host.
+- **Does not protect against a compromised hub host:** the hub serves the page that asks for your tap, holds the active delegation key while background sync is on, and hands out `mxtp` and initial `owner_keys` during pairing. Treat the hub machine and its user account like a password manager host.
 - **Hub machine's own Tailscale login:** because the installer adds the hub machine's login to `allowed_logins`, another local process on the hub machine connecting through `tailscale serve` carries that login and can read the hub (and enrol the first passkey during the first-run window). Run the hub on a machine only you use, or sign the hub machine into Tailscale with a tag or separate login not listed in `allowed_logins`.
 
 ## MCP gateway and hub-run sandbox
@@ -74,10 +74,10 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 - GitHub auto-updates and agent `add_skill_from_github` calls refuse or hold flagged skills and runnable scripts for owner review.
 - Secret detection is a best-effort guard for common credential formats; never rely on it alone to keep secrets out of git.
 
-## `mixtaped` safety invariants on client machines
+## `mxtp` safety invariants on client machines
 
 - Runs as your normal user account, never root (with `ProtectSystem=strict` on Linux systemd).
-- Never executes synced skills, instructions, or memory. The only binary it executes is a self-updated `mixtaped` whose SHA-256 digest was signed by your owner passkey.
+- Never executes synced skills, instructions, or memory. The only binary it executes is a self-updated `mxtp` whose SHA-256 digest was signed by your owner passkey.
 - Preserves any local file or edit it replaces under `~/.local/state/mixtape-client/replaced/` before writing.
 - Keeps local repo copies read-only between checkouts and re-checks target bytes immediately before atomic writes so hand edits made concurrently are never clobbered.
 
@@ -100,7 +100,7 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 - **No hub powers.** The hub's preview (`/a/…`) runs each page in a sandbox with an opaque origin, never the hub's own. Its scripts can't read the hub's cookies or storage or call the hub as you. Its files load only through a short-lived signed preview grant, other web sites can't load them, and hub pages can't run them.
 - **A separate public listener.** Public artifacts and share links are served by `artifact_bind`, which has none of the hub's routes and never reads or sets a cookie. Wildcard domains serve only public artifacts, and versioned addresses serve only versions that went live while public, never unpromoted previews.
 - **Share links** keep only a hash of their token. Passwords are stored as PBKDF2-HMAC-SHA256 with 600,000 rounds, with five tries per link every 15 minutes, and unlock a signed 12-hour path grant instead of a cookie.
-- **Agents publish to preview.** An agent's publish to a public or shared artifact never goes live on its own. On paired machines `mixtaped artifacts` acts as the machine unless you pass `--as-owner` in a terminal. Agents can't change who sees an artifact, share links, domains or the Artifacts switch, or delete anything.
+- **Agents publish to preview.** An agent's publish to a public or shared artifact never goes live on its own. On paired machines `mxtp artifacts` acts as the machine unless you pass `--as-owner` in a terminal. Agents can't change who sees an artifact, share links, domains or the Artifacts switch, or delete anything.
 - **No secrets.** Every uploaded file is scanned for text that looks like a key, token or password; a match refuses the whole publish.
 - **Never code.** Artifacts stay outside git and signed updates. The read-only copy on each machine is never executable.
 

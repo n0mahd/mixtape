@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- mixtaped daemon on macOS: one long-lived process for this login that runs a pass at
-     once, every minute, and when mixtaped-wake.plist's listener pokes it over
+<!-- mxtp daemon on macOS: one long-lived process for this login that runs a pass at
+     once, every minute, and when mxtp-wake.plist's listener pokes it over
      ~/.local/state/mixtape-client/run/apply.sock (0600; a poke carries nothing). It takes
-     the place of mixtaped.plist's every-minute run (the install script doesn't set it up):
-     fill in __HOME__, save it as ~/Library/LaunchAgents/mixtaped-daemon.plist, then
-       launchctl bootout gui/$(id -u)/dev.mixtapeai.mixtaped
-       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/mixtaped-daemon.plist
-     When a pass swaps in a new mixtaped build it stops, and KeepAlive starts the new one. -->
+     the place of mxtp.plist's every-minute run (the install script doesn't set it up):
+     fill in __HOME__, save it as ~/Library/LaunchAgents/mxtp-daemon.plist, then
+       launchctl bootout gui/$(id -u)/dev.mxtp.mxtp
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/mxtp-daemon.plist
+     When a pass swaps in a new mxtp build it stops, and KeepAlive starts the new one. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>dev.mixtapeai.mixtaped-daemon</string>
+  <string>dev.mxtp.mxtp-daemon</string>
   <key>ProgramArguments</key>
   <array>
     <string>__HOME__/.local/bin/mxtp</string>
@@ -35,8 +35,8 @@
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
-  <string>__HOME__/Library/Logs/mixtaped.log</string>
+  <string>__HOME__/Library/Logs/mxtp.log</string>
   <key>StandardErrorPath</key>
-  <string>__HOME__/Library/Logs/mixtaped.log</string>
+  <string>__HOME__/Library/Logs/mxtp.log</string>
 </dict>
 </plist>

@@ -59,14 +59,11 @@ impl SkillHomes {
         if let Some(public) = &sources.public_skills {
             add(public.clone(), SkillHome::Public);
         }
-        // On the hub machine itself, mixtaped links agent folders into its own checked-out
+        // On the hub machine itself, mxtp links agent folders into its own checked-out
         // copies under ~/.local/share/mixtape/sources/, not the hub's working repo.
-        let mixtaped_sources = sources.home.join(".local/share/mixtape/sources");
-        add(
-            mixtaped_sources.join("knowledge/skills"),
-            SkillHome::Private,
-        );
-        add(mixtaped_sources.join("public-skills"), SkillHome::Public);
+        let mxtp_sources = sources.home.join(".local/share/mixtape/sources");
+        add(mxtp_sources.join("knowledge/skills"), SkillHome::Private);
+        add(mxtp_sources.join("public-skills"), SkillHome::Public);
         for p in &sources.projects {
             add(
                 p.root.join(".agents/skills"),
@@ -87,7 +84,7 @@ impl SkillHomes {
     }
 }
 
-/// Where mixtaped keeps the skills it carries itself (`mixtape-client`'s `builtin`), as
+/// Where mxtp keeps the skills it carries itself (`mixtape-client`'s `builtin`), as
 /// links resolve to it.
 fn builtin_skills(home: &Path) -> std::path::PathBuf {
     let dir = home.join(".local/share/mixtape/builtin-skills");
@@ -115,7 +112,7 @@ fn scan_skill_dir(sources: &Sources, homes: &SkillHomes, dir: &Path) -> SkillDir
                 fs::read_link(&path).map_or_else(|_| "?".to_owned(), |t| sources.display(&t));
             match fs::canonicalize(&path) {
                 Err(_) => InstalledSkill::Broken { name, target },
-                // mixtaped's built-in `mixtape` skill isn't one of the owner's.
+                // mxtp's built-in `mixtape` skill isn't one of the owner's.
                 Ok(resolved) if resolved.starts_with(&builtin) => continue,
                 Ok(resolved) => match homes.classify(&resolved) {
                     Some((home, slug)) => InstalledSkill::FromMixtape { home, name: slug },

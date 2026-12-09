@@ -112,7 +112,7 @@ enum Mode {
     Home,
     /// A project's own skill: it sits in the repo's `.agents/skills`.
     ProjectOwn,
-    /// A global skill used only in some projects: mixtaped links it into each checkout.
+    /// A global skill used only in some projects: mxtp links it into each checkout.
     ProjectLinked,
 }
 

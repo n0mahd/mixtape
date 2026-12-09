@@ -1,4 +1,4 @@
-//! What mixtaped says to the hub on `POST /api/cookies/sync`, and what it answers: the
+//! What mxtp says to the hub on `POST /api/cookies/sync`, and what it answers: the
 //! same JSON as the hub's `mixtape-web/src/cookies/wire.rs` (its comment is the
 //! protocol's description). A request with values is written into memory that is zeroed
 //! when dropped; an answer's values are read straight into `Secret`s.

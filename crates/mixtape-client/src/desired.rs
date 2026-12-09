@@ -30,7 +30,7 @@ pub struct McpDesired {
     pub gateway: Vec<GatewayServer>,
     /// Servers whose definition is broken: what Mixtape wrote for them stays as it is.
     pub skipped: BTreeSet<String>,
-    /// This login's gateway token files and the gateway's address, when mixtaped has a
+    /// This login's gateway token files and the gateway's address, when mxtp has a
     /// token. Without one, the gateway entries Mixtape wrote before stay as they are.
     pub access: Option<crate::gateway::Access>,
     /// This machine's name, which a gateway server's `machines` list is matched against.
@@ -531,7 +531,7 @@ fn missing_here(home: &Path, h: &HookSpec) -> Option<String> {
     })
 }
 
-/// The commit a copy is checked out at, when it is a git checkout (every copy mixtaped
+/// The commit a copy is checked out at, when it is a git checkout (every copy mxtp
 /// makes is), so files that run can be held to the exact bytes the update pins.
 ///
 /// The commit's whole tree is listed once (one `git ls-tree`), and a file's bytes are held

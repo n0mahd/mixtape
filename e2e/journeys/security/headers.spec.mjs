@@ -25,7 +25,7 @@ const pages = [
   "/skills/private/deploy/edit", "/memory/user-tz/edit", "/instructions/global/AGENTS.md/edit",
 ];
 // Everything else a GET can reach, including redirects and errors.
-const others = ["/releases", "/install", "/install/mixtaped", "/setup/0000", "/no-such-page", "/static/mixtape.css", "/static/mixtape.js", "/static/fonts/inter.woff2", "/sw.js", "/static/manifest.webmanifest"];
+const others = ["/releases", "/install", "/install/mxtp", "/setup/0000", "/no-such-page", "/static/mixtape.css", "/static/mixtape.js", "/static/fonts/inter.woff2", "/sw.js", "/static/manifest.webmanifest"];
 
 function expectHeaders(res, p) {
   const h = res.headers;
@@ -180,7 +180,7 @@ test("pages are compressed only for the hub's own pages, never with a secret or 
   const old = await request(world, { path: "/skills", headers: enc });
   expect(old.headers["content-encoding"]).toBeUndefined();
   // Streams, packs, builds, pairing and setup are never compressed, whoever asks.
-  for (const p of ["/api/events", "/gateway/mixtape", "/api/source/knowledge/0000", "/install", "/install/mixtaped", "/setup/0000", "/api/gateway/token", "/api/admin/pair-code"]) {
+  for (const p of ["/api/events", "/gateway/mixtape", "/api/source/knowledge/0000", "/install", "/install/mxtp", "/setup/0000", "/api/gateway/token", "/api/admin/pair-code"]) {
     const method = p.startsWith("/api/gateway") || p.startsWith("/api/admin") ? "POST" : "GET";
     const res = await request(world, { method, path: p, headers: { ...enc, "sec-fetch-site": "same-origin" } });
     expect(res.headers["content-encoding"], p).toBeUndefined();

@@ -1,4 +1,4 @@
-//! Stdio-to-Streamable-HTTP bridge (`mixtaped mcp-proxy [server|all]`).
+//! Stdio-to-Streamable-HTTP bridge (`mxtp mcp-proxy [server|all]`).
 //!
 //! Lets stdio-only MCP clients (such as Codex and Antigravity) talk to any hub-hosted or
 //! remote server on `<hub>/gateway/<server>` — or to the unified lazy meta-endpoint
@@ -34,12 +34,12 @@ pub fn run(paths: &Paths, server: &str) -> Result<ExitCode, String> {
     let token_path = paths.home.join(gateway::DIR).join("token");
     let token = std::fs::read_to_string(&token_path)
         .map_err(|_| {
-            "no gateway token on this machine yet; run `mixtaped run` after pairing".to_owned()
+            "no gateway token on this machine yet; run `mxtp run` after pairing".to_owned()
         })?
         .trim()
         .to_owned();
     if token.is_empty() {
-        return Err("gateway token file is empty; run `mixtaped run`".to_owned());
+        return Err("gateway token file is empty; run `mxtp run`".to_owned());
     }
     let url = format!("{}{server}", gateway::base(&config.hub));
     let client = Client::builder()

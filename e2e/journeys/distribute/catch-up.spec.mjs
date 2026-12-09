@@ -1,14 +1,14 @@
 // A machine paired while background sync signs the newest update (decision "Bootstrap from
 // the newest owner-signed update"). A delegated update can't be a machine's first, so the
-// hub hands a new machine the newest update the owner's passkey signed, and mixtaped takes
-// the delegated one on top in the same run: one `mixtaped run`, no passkey tap, and the
+// hub hands a new machine the newest update the owner's passkey signed, and mxtp takes
+// the delegated one on top in the same run: one `mxtp run`, no passkey tap, and the
 // machine is on the newest. Pairing it again keeps what it applied.
 
 import fs from "node:fs";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import { openEditor, saveText } from "../../lib/catalog.mjs";
-import { copy, mixtaped, pairCode, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { copy, mxtp, pairCode, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { clientRow, noSideScroll, served, taps } from "../../lib/day.mjs";
 
 test.use({ worldOptions: { tag: "catch-up" } });
@@ -23,14 +23,14 @@ const appliedOn = (m) => JSON.parse(m.read(".local/state/mixtape-client/state.js
 test("a machine paired during background sync takes the owner's update, then the newest, in one run with no tap", async ({ owner, world, auth }) => {
   const first = machine(world, "first");
   await pairMachine(owner, world, first);
-  // The world's new mixtaped build waits for the owner: Send update is the one tap, and
+  // The world's new mxtp build waits for the owner: Send update is the one tap, and
   // that update is the newest the owner's passkey signed.
   let before = await taps(auth);
   await sendNow(owner);
   expect(await taps(auth), "the owner's update takes one tap").toBe(before + 1);
   const owned = await updateCount(owner);
   const next = owned + 1;
-  expect((await mixtaped(first, ["run"])).out).toContain(`Update ${owned} is applied.`);
+  expect((await mxtp(first, ["run"])).out).toContain(`Update ${owned} is applied.`);
 
   // Background sync is on: a routine save becomes the next update, which only the
   // delegation signs.
@@ -48,8 +48,8 @@ test("a machine paired during background sync takes the owner's update, then the
   await pairMachine(owner, world, fresh);
   const start = await served(world, fresh);
   expect([start.number, start.by], "a new machine starts from the owner's update").toEqual([owned, "passkey"]);
-  const r = await mixtaped(fresh, ["run"]);
-  test.info().attach("mixtaped run on fresh", { body: r.out });
+  const r = await mxtp(fresh, ["run"]);
+  test.info().attach("mxtp run on fresh", { body: r.out });
   expect(r.code, r.out).toBe(0);
   expect(r.out).toContain(`Update ${owned} is applied.`);
   expect(r.out).toContain(`Update ${next} is applied.`);
@@ -59,7 +59,7 @@ test("a machine paired during background sync takes the owner's update, then the
   expect(await taps(auth), "no passkey tap for any of it").toBe(before);
 
   // The machine already on the owner's update takes the newest straight away.
-  const r1 = await mixtaped(first, ["run"]);
+  const r1 = await mxtp(first, ["run"]);
   expect(r1.code, r1.out).toBe(0);
   expect(r1.out).toContain(`Update ${next} is applied.`);
   expect(r1.out).not.toContain(`Update ${owned} is applied.`);
@@ -73,7 +73,7 @@ test("a machine paired during background sync takes the owner's update, then the
   // Paired again with the same hub, it keeps what it applied and has nothing to do.
   await pairMachine(owner, world, fresh);
   expect(appliedOn(fresh)).toBe(next);
-  const again = await mixtaped(fresh, ["run"]);
+  const again = await mxtp(fresh, ["run"]);
   expect(again.code, again.out).toBe(0);
   expect(again.out).not.toContain("is applied.");
   await owner.goto("/machines");
@@ -86,7 +86,7 @@ test("two machines called ubuntu both stay paired; pairing one again replaces on
   const clientToken = (m) => m.read(".config/mixtape/client.toml").match(/token = "([0-9a-f]{64})"/)[1];
   const pairAsUbuntu = async (m) => {
     const { code } = await pairCode(owner);
-    const r = await mixtaped(m, ["pair", world.url, code, "--machine", "ubuntu"]);
+    const r = await mxtp(m, ["pair", world.url, code, "--machine", "ubuntu"]);
     expect(r.code, r.out).toBe(0);
     return r;
   };
@@ -99,7 +99,7 @@ test("two machines called ubuntu both stay paired; pairing one again replaces on
 
   const latest = await updateCount(owner);
   for (const m of [a, b]) {
-    const r = await mixtaped(m, ["run"]);
+    const r = await mxtp(m, ["run"]);
     expect(r.code, r.out).toBe(0);
     expect(r.out).toContain(`Update ${latest} is applied.`);
   }
@@ -115,7 +115,7 @@ test("two machines called ubuntu both stay paired; pairing one again replaces on
   expect(old.status, "its old token stops working").toBe(401);
   expect(appliedOn(a), "it keeps the update it had applied").toBe(latest);
   for (const m of [a, b]) {
-    const r = await mixtaped(m, ["run"]);
+    const r = await mxtp(m, ["run"]);
     expect(r.code, `${m.name} is still paired: ${r.out}`).toBe(0);
     expect(r.out).not.toContain("isn't paired");
     expect(r.out, "nothing to apply again").not.toContain("is applied.");

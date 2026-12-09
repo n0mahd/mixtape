@@ -176,7 +176,7 @@ fn keep_is_empty(k: &Keep) -> bool {
 }
 
 /// When Claude Code reads a project's `AGENTS.md`. Claude Code's own setting (its built-in
-/// AGENTS.md plugin's `instructionFiles` option); mixtaped writes it into
+/// AGENTS.md plugin's `instructionFiles` option); mxtp writes it into
 /// `~/.claude/settings.json` on every machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

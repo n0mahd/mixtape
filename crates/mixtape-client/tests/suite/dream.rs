@@ -7,17 +7,16 @@ use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::common::{Key, World, exists, link, snapshot};
 use mixtape_client::builtin_dream::{self, NAME};
 use mixtape_client::config::{ArtifactsConfig, Config, CookiesConfig, Paths};
 use mixtape_client::dream::{
-    self, CHECK_THROTTLE_SECS, DREAM_ACTIVE_ENV, FAILURE_BACKOFF_SECS, MAX_SCAN_ENTRIES_PER_ROOT,
-    MaybeOutcome, acquire_lock, build_command, claim_spawn_slot, count_recent_sessions,
-    execute_agent, in_backoff, maybe_with, record_attempt, run_pass_with,
+    self, CHECK_THROTTLE_SECS, FAILURE_BACKOFF_SECS, MAX_SCAN_ENTRIES_PER_ROOT, MaybeOutcome,
+    build_command, claim_spawn_slot, count_recent_sessions, execute_agent, in_backoff, maybe_with,
+    record_attempt, run_pass_with,
 };
 use mixtape_core::dream::{
     DREAM_FILE, DreamAgent, DreamCadence, DreamMode, DreamRunReport, DreamStatus,
@@ -28,7 +27,6 @@ use mixtape_core::dream::{
 struct MockHub {
     base_url: String,
     token: String,
-    status: Arc<Mutex<DreamStatus>>,
     reports: Arc<Mutex<Vec<DreamRunReport>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -69,15 +67,10 @@ impl MockHub {
         Self {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
             token: expected_token,
-            status: status_arc,
             reports: reports_arc,
             stop,
             handle: Some(handle),
         }
-    }
-
-    fn set_status(&self, status: DreamStatus) {
-        *self.status.lock().unwrap() = status;
     }
 
     fn reports(&self) -> Vec<DreamRunReport> {
@@ -428,166 +421,7 @@ fn allowlisted_agent_commands_have_exact_argv_and_no_shell() {
     assert_eq!(build_command(DreamAgent::Pi, p).args, ["-p", "--", p]);
 }
 
-// ---------------------------------------------------------------- 4. `mxtp dream run` end-to-end
-
-fn run_dream_cli(paths: &Paths, path_env: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_mixtaped"))
-        .args(args)
-        .env("HOME", &paths.home)
-        .env("PATH", path_env)
-        .output()
-        .unwrap()
-}
-
-#[test]
-fn dream_run_locks_masks_secrets_posts_report_and_respects_light_vs_deep() {
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    // Recent Deep run (5 days ago) => recommended_mode should be Light.
-    let hub = MockHub::start(
-        "tok-dream-1",
-        DreamStatus {
-            enabled: true,
-            cadence: DreamCadence::Both,
-            session_threshold: 15,
-            deep_interval_days: 30,
-            machine: Some("workstation".to_owned()),
-            agent: Some(DreamAgent::ClaudeCode),
-            last_run: None,
-            last_deep_at: Some(now - 5 * 86_400),
-        },
-    );
-    save_paired_config(&paths, &hub, "workstation");
-    write_signed_dream_toml(
-        &paths,
-        "enabled = true\ncadence = \"both\"\nsession_threshold = 15\ndeep_interval_days = 30\nmachine = \"workstation\"\nagent = \"claude-code\"\n",
-    );
-
-    write_file_with_mtime(
-        &paths.home.join(".claude/projects/p/a.jsonl"),
-        b"{}\n",
-        now - 10,
-    );
-    write_file_with_mtime(
-        &paths.home.join(".claude/projects/p/b.jsonl"),
-        b"{}\n",
-        now - 5,
-    );
-
-    let bin_dir = tmp.path().join("fake-bin");
-    write_fake_bin(
-        &bin_dir,
-        "claude",
-        "#!/bin/sh\necho \"Active=$MIXTAPE_DREAM_ACTIVE Args=$1 $2\"\necho \"Merged 2 notes. Saw API_KEY=supersecretvalue1234567890\"\n",
-    );
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-
-    assert_dry_run_ok(&paths, &path_env, "Light", 2);
-    assert!(hub.reports().is_empty(), "dry-run must not post report");
-
-    assert_locked_run_rejected(&paths, &path_env);
-    assert!(hub.reports().is_empty(), "blocked run must not post report");
-
-    // Pre-existing failure backoff is cleared on a successful manual `mxtp dream run`.
-    record_attempt(&paths.dream_last_attempt, now - 60).unwrap();
-
-    // Real Light run succeeds, sets MIXTAPE_DREAM_ACTIVE=1, masks secrets, clears backoff, and posts report.
-    let light_out = run_dream_cli(&paths, &path_env, &["dream", "run"]);
-    assert!(
-        light_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&light_out.stderr)
-    );
-    assert!(
-        !paths.dream_last_attempt.exists(),
-        "manual dream run success must clear backoff file"
-    );
-    let reports = hub.reports();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].mode, DreamMode::Light);
-    assert_eq!(reports[0].agent, DreamAgent::ClaudeCode);
-    assert_eq!(reports[0].machine, "workstation");
-    assert!(reports[0].ok);
-    assert_eq!(reports[0].sessions_scanned, 2);
-    assert!(
-        reports[0].summary.contains("Active=1 Args=-p --"),
-        "{}",
-        reports[0].summary
-    );
-    assert!(
-        reports[0].summary.contains("Merged 2 notes."),
-        "{}",
-        reports[0].summary
-    );
-    assert!(!reports[0].summary.contains("supersecretvalue1234567890"));
-
-    // 31 days since last Deep run => auto-selects Deep mode.
-    hub.set_status(DreamStatus {
-        enabled: true,
-        cadence: DreamCadence::Both,
-        session_threshold: 15,
-        deep_interval_days: 30,
-        machine: Some("workstation".to_owned()),
-        agent: Some(DreamAgent::ClaudeCode),
-        last_run: Some(reports[0].clone()),
-        last_deep_at: Some(now - 31 * 86_400),
-    });
-    let deep_out = run_dream_cli(&paths, &path_env, &["dream", "run"]);
-    assert!(
-        deep_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&deep_out.stderr)
-    );
-    assert_eq!(hub.reports().len(), 2);
-    assert_eq!(hub.reports()[1].mode, DreamMode::Deep);
-
-    assert_dream_status_ok(&paths, &path_env, "workstation", "Claude Code");
-}
-
-fn assert_locked_run_rejected(paths: &Paths, path_env: &str) {
-    let held_lock = acquire_lock(&paths.dream_lock).unwrap().unwrap();
-    let blocked = run_dream_cli(paths, path_env, &["dream", "run"]);
-    assert!(
-        !blocked.status.success(),
-        "overlapping run must be rejected"
-    );
-    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
-    assert!(blocked_err.contains("already running"), "{blocked_err}");
-    drop(held_lock);
-}
-
-fn assert_dry_run_ok(paths: &Paths, path_env: &str, expected_mode: &str, sessions: u32) {
-    let dry = run_dream_cli(paths, path_env, &["dream", "run", "--dry-run"]);
-    assert!(
-        dry.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&dry.stderr)
-    );
-    let out = String::from_utf8_lossy(&dry.stdout);
-    assert!(out.contains(&format!("Mode: {expected_mode}")), "{out}");
-    assert!(
-        out.contains(&format!("Sessions since last dream: {sessions}")),
-        "{out}"
-    );
-}
-
-fn assert_dream_status_ok(paths: &Paths, path_env: &str, machine: &str, agent: &str) {
-    let status_out = run_dream_cli(paths, path_env, &["dream", "status"]);
-    assert!(status_out.status.success());
-    let status_text = String::from_utf8_lossy(&status_out.stdout);
-    assert!(status_text.contains("Enabled: yes"), "{status_text}");
-    assert!(status_text.contains(machine), "{status_text}");
-    assert!(status_text.contains(agent), "{status_text}");
-}
+// ---------------------------------------------------------------- 4. `mxtp dream run` timeout
 
 #[test]
 fn dream_run_enforces_hard_timeout_and_posts_failed_report() {
@@ -763,50 +597,6 @@ fn dream_helpers_are_idle_safe_when_disabled() {
     assert!(!paths.dream_lock.exists());
     assert!(!paths.dream_last_attempt.exists());
     assert!(!paths.dream_last_check.exists());
-}
-
-#[test]
-fn dream_maybe_skips_recursively_when_dream_active_env_is_set() {
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let hub = MockHub::start(
-        "tok-rec",
-        DreamStatus {
-            enabled: true,
-            cadence: DreamCadence::Daily,
-            session_threshold: 1,
-            deep_interval_days: 30,
-            machine: Some("box".to_owned()),
-            agent: Some(DreamAgent::Pi),
-            last_run: None,
-            last_deep_at: None,
-        },
-    );
-    save_paired_config(&paths, &hub, "box");
-    write_signed_dream_toml(
-        &paths,
-        "enabled = true\ncadence = \"daily\"\nmachine = \"box\"\nagent = \"pi\"\n",
-    );
-    let bin_dir = tmp.path().join("fake-bin");
-    write_fake_bin(&bin_dir, "pi", "#!/bin/sh\necho \"should never run\"\n");
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-
-    let out = Command::new(env!("CARGO_BIN_EXE_mixtaped"))
-        .args(["dream", "maybe"])
-        .env("HOME", &paths.home)
-        .env("PATH", &path_env)
-        .env(DREAM_ACTIVE_ENV, "1")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert!(
-        hub.reports().is_empty(),
-        "MIXTAPE_DREAM_ACTIVE=1 must skip recursive dream runs"
-    );
 }
 
 #[test]

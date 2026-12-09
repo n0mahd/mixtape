@@ -1,7 +1,9 @@
-//! Whether mixtaped's background jobs are set up and running: the every-minute pass and
+//! Whether mxtp's background jobs are set up and running: the every-minute pass and
 //! the wake listener that starts one as soon as the hub has a newer update. systemd user
-//! units on Linux (`deploy/mixtaped.timer`, `deploy/mixtaped-wake.service`), launchd agents
-//! on a Mac (`deploy/mixtaped.plist`, `deploy/mixtaped-wake.plist`). Only asked, never changed.
+//! units on Linux (`deploy/mxtp.timer`, `deploy/mxtp-wake.service`), launchd agents
+//! on a Mac (`deploy/mxtp.plist`, `deploy/mxtp-wake.plist`), with read-only fallback to
+//! legacy `mixtaped.*` / `dev.mixtapeai.*` units before a machine re-runs `/install`. Only
+//! asked, never changed.
 
 use std::path::Path;
 
@@ -39,9 +41,9 @@ impl ServiceState {
 /// The two background jobs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Services {
-    /// The pass every minute (`mixtaped.timer` / `dev.mixtapeai.mixtaped`).
+    /// The pass every minute (`mxtp.timer` / `dev.mxtp.mxtp`).
     pub timer: ServiceState,
-    /// Instant updates (`mixtaped-wake.service` / `dev.mixtapeai.mixtaped-wake`).
+    /// Instant updates (`mxtp-wake.service` / `dev.mxtp.mxtp-wake`).
     pub wake: ServiceState,
     /// "systemd" or "launchd", for the window's words.
     pub manager: &'static str,
@@ -52,8 +54,20 @@ pub struct Services {
 pub fn check(home: &Path) -> Services {
     if cfg!(target_os = "macos") {
         Services {
-            timer: launchd(home, "mixtaped.plist", "dev.mixtapeai.mixtaped"),
-            wake: launchd(home, "mixtaped-wake.plist", "dev.mixtapeai.mixtaped-wake"),
+            timer: launchd_or_legacy(
+                home,
+                "mxtp.plist",
+                "dev.mxtp.mxtp",
+                "mixtaped.plist",
+                "dev.mixtapeai.mixtaped",
+            ),
+            wake: launchd_or_legacy(
+                home,
+                "mxtp-wake.plist",
+                "dev.mxtp.mxtp-wake",
+                "mixtaped-wake.plist",
+                "dev.mixtapeai.mixtaped-wake",
+            ),
             manager: "launchd",
         }
     } else {
@@ -63,10 +77,30 @@ pub fn check(home: &Path) -> Services {
             .unwrap_or_else(|| home.join(".config"))
             .join("systemd/user");
         Services {
-            timer: systemd(&units, "mixtaped.timer"),
-            wake: systemd(&units, "mixtaped-wake.service"),
+            timer: systemd_or_legacy(&units, "mxtp.timer", "mixtaped.timer"),
+            wake: systemd_or_legacy(&units, "mxtp-wake.service", "mixtaped-wake.service"),
             manager: "systemd",
         }
+    }
+}
+
+fn systemd_or_legacy(units: &Path, current: &str, legacy: &str) -> ServiceState {
+    match systemd(units, current) {
+        ServiceState::Missing => systemd(units, legacy),
+        state => state,
+    }
+}
+
+fn launchd_or_legacy(
+    home: &Path,
+    plist: &str,
+    label: &str,
+    legacy_plist: &str,
+    legacy_label: &str,
+) -> ServiceState {
+    match launchd(home, plist, label) {
+        ServiceState::Missing => launchd(home, legacy_plist, legacy_label),
+        state => state,
     }
 }
 
@@ -115,6 +149,10 @@ mod tests {
     #[test]
     fn a_unit_that_isnt_installed_is_missing() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(systemd(dir.path(), "mixtaped.timer"), ServiceState::Missing);
+        assert_eq!(systemd(dir.path(), "mxtp.timer"), ServiceState::Missing);
+        assert_eq!(
+            systemd_or_legacy(dir.path(), "mxtp.timer", "mixtaped.timer"),
+            ServiceState::Missing
+        );
     }
 }

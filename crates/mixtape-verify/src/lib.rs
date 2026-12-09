@@ -1,8 +1,8 @@
 //! Offline check that a release was approved by the owner's passkey.
 //!
 //! [`verify_release`] is the only way to get a [`VerifiedRelease`], and it always checks
-//! the signature; the hub's store takes only that type. mixtaped's apply path takes an
-//! [`ApplicableRelease`]: a `VerifiedRelease`, or the exact update mixtaped applied before
+//! the signature; the hub's store takes only that type. mxtp's apply path takes an
+//! [`ApplicableRelease`]: a `VerifiedRelease`, or the exact update mxtp applied before
 //! ([`already_applied`]). So an update whose signature was never checked reaches neither.
 //!
 //! The owner signs a release by doing an ordinary WebAuthn assertion
@@ -446,9 +446,9 @@ impl VerifiedRelease {
     }
 }
 
-/// An update mixtaped may apply: one whose signature was checked now ([`VerifiedRelease`],
-/// via `From`), or the very update mixtaped applied before ([`already_applied`]), whose
-/// signature was checked then. mixtaped's apply path takes this; the hub's store doesn't.
+/// An update mxtp may apply: one whose signature was checked now ([`VerifiedRelease`],
+/// via `From`), or the very update mxtp applied before ([`already_applied`]), whose
+/// signature was checked then. mxtp's apply path takes this; the hub's store doesn't.
 ///
 /// ```compile_fail
 /// # use mixtape_core::release::{Manifest, SignedRelease};
@@ -742,7 +742,7 @@ pub fn verify_release_at(
 /// `manifest.created <= delegation.expires_at` (when it has one), without rejecting solely because a
 /// previously-valid delegation's wall-clock `expires_at` has since passed.
 ///
-/// Never use this on `mixtaped` when adopting a new release — use [`verify_release_at`]
+/// Never use this on `mxtp` when adopting a new release — use [`verify_release_at`]
 /// so wall-clock expiry and revocation epochs are strictly enforced.
 ///
 /// # Errors
@@ -863,8 +863,8 @@ pub fn verify_release(
     })
 }
 
-/// The update mixtaped applied before, recognised by its number and the SHA-256 of its
-/// manifest bytes (lowercase hex) as mixtaped stored them after checking its signature.
+/// The update mxtp applied before, recognised by its number and the SHA-256 of its
+/// manifest bytes (lowercase hex) as mxtp stored them after checking its signature.
 /// Its signature isn't checked again, because the key that signed it may since have been
 /// rotated away. The result can be applied, but it isn't a [`VerifiedRelease`].
 ///

@@ -65,7 +65,7 @@ struct PairingView: View {
                                         .font(.caption.weight(.medium))
                                         .foregroundStyle(StudioColor.muted)
                                     TextField(
-                                        "mixtaped pair https://hub.tailnet.ts.net:7443 AB12CD",
+                                        "mxtp pair https://hub.tailnet.ts.net:7443 AB12CD",
                                         text: $commandText,
                                         axis: .vertical
                                     )

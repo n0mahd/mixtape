@@ -7,7 +7,7 @@
 //!
 //! Codex drops those comments when it rewrites `[mcp_servers]` itself (`codex mcp add`;
 //! checked on 0.172.0 with `e2e/lib/mcp-probe.mjs`), and drops any key it doesn't know, so
-//! the mark can't be the only record. mixtaped also keeps a [`Known`] list: a table without
+//! the mark can't be the only record. mxtp also keeps a [`Known`] list: a table without
 //! the mark still counts as Mixtape's when its name is listed and its command, arguments and
 //! env are exactly what Mixtape wrote ([`super::fingerprint`]); its mark is then put back.
 //! A table the owner changed reads as theirs.

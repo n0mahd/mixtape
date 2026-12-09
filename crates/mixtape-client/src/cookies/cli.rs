@@ -1,4 +1,4 @@
-//! `mixtaped cookies …` on this machine, with no CLI token: this machine's consent in
+//! `mxtp cookies …` on this machine, with no CLI token: this machine's consent in
 //! `client.toml` (`enable`, `disable`), what it holds (`status`, `doctor`), launching a
 //! dedicated Chromium browser for sink injection (`launch`), and one sync now (`sync`).
 //! The hub's own cookie commands (`list`, `revoke`, `off`, `revoke-all`) go through the
@@ -64,7 +64,7 @@ fn only(args: &[&str], allowed: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `mixtaped cookies <args>` for a local verb.
+/// Runs `mxtp cookies <args>` for a local verb.
 ///
 /// # Errors
 /// The arguments don't make a command, or `client.toml` can't be read or written.
@@ -103,7 +103,7 @@ pub fn run(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
             })
         }
         "launch" => launch(paths, rest),
-        other => Err(format!("unknown: mixtaped cookies {other}")),
+        other => Err(format!("unknown: mxtp cookies {other}")),
     }
 }
 
@@ -123,7 +123,7 @@ fn enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     for b in &browsers {
         let slug = b.split(':').next().unwrap_or_default().to_ascii_lowercase();
         if Browser::from_slug(&slug).is_none() {
-            return Err(format!("{b:?} isn't a browser mixtaped knows"));
+            return Err(format!("{b:?} isn't a browser mxtp knows"));
         }
     }
     let port = value(args, "--cdp-port")?
@@ -165,7 +165,7 @@ fn enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
         if let Some(st) = source_status {
             if st.no_browsers {
                 println!(
-                    "Note: no supported browser cookie store was found yet. Run `mixtaped cookies doctor` after signing into a browser."
+                    "Note: no supported browser cookie store was found yet. Run `mxtp cookies doctor` after signing into a browser."
                 );
             } else if st.undecryptable > 0 {
                 if let Some(issue) = st.keyring_issue {
@@ -176,7 +176,7 @@ fn enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
                     );
                 } else {
                     println!(
-                        "Note: {} cookies couldn't be decrypted yet. Run `mixtaped cookies doctor` for details.",
+                        "Note: {} cookies couldn't be decrypted yet. Run `mxtp cookies doctor` for details.",
                         st.undecryptable
                     );
                 }
@@ -203,11 +203,11 @@ fn disable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     if sink {
         match super::remove_injected(paths, before.cookies.cdp_port) {
             Ok(0) => {}
-            Ok(n) => println!("Removed the {n} cookies mixtaped injected into the browser."),
+            Ok(n) => println!("Removed the {n} cookies mxtp injected into the browser."),
             Err(e) => {
                 let n = SinkState::load(&sink_state::path(paths)).injected.len();
                 eprintln!(
-                    "problem: the {n} cookies mixtaped injected stay in the browser for now ({e}). Start it with --remote-debugging-port={} and run `mixtaped cookies disable --sink` again to remove them.",
+                    "problem: the {n} cookies mxtp injected stay in the browser for now ({e}). Start it with --remote-debugging-port={} and run `mxtp cookies disable --sink` again to remove them.",
                     before.cookies.cdp_port
                 );
                 code = ExitCode::FAILURE;
@@ -295,8 +295,7 @@ fn launch(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     let preferred = value(args, "--browser")?
         .map(|raw| {
             let slug = raw.to_ascii_lowercase();
-            Browser::from_slug(&slug)
-                .ok_or_else(|| format!("{raw:?} isn't a browser mixtaped knows"))
+            Browser::from_slug(&slug).ok_or_else(|| format!("{raw:?} isn't a browser mxtp knows"))
         })
         .transpose()?;
     let port = match value(args, "--port")? {

@@ -1,4 +1,4 @@
-// Helpers for the distribution journeys: Send, pairing, installing mixtaped and reading
+// Helpers for the distribution journeys: Send, pairing, installing mxtp and reading
 // what it wrote on a fake machine. Everything a machine runs gets that machine's HOME.
 
 import { execFileSync, spawn } from "node:child_process";
@@ -10,7 +10,7 @@ import { manualReview } from "./owner.mjs";
 
 export { publishRealBuild };
 
-/** The folder whose presence makes mixtaped treat a harness as set up (Layout::marker). */
+/** The folder whose presence makes mxtp treat a harness as set up (Layout::marker). */
 export const MARKERS = {
   claude: ".claude",
   codex: ".codex",
@@ -102,7 +102,7 @@ export async function updateCount(owner) {
 /**
  * Gets every saved change into an update and waits until it is stored. Background sync
  * (decision 0108) sends saves on its own, with no tap: this waits for it to settle. While
- * sync is paused, or a new passkey list or mixtaped build waits for the owner, Settings
+ * sync is paused, or a new passkey list or mxtp build waits for the owner, Settings
  * offers Send update instead, and this presses it (one passkey tap).
  */
 export async function sendNow(owner) {
@@ -208,7 +208,7 @@ export async function sendWithReview(owner, { look = false } = {}) {
   }
 }
 
-/** Puts the fast debug mixtaped wrapper where the hub hands builds out. */
+/** Puts the fast debug mxtp wrapper where the hub hands builds out. */
 export const publishBuild = publishDebugBuild;
 
 /**
@@ -267,7 +267,7 @@ exec setsid -w env -i PATH="${shims}:/usr/local/bin:/usr/bin:/bin" HOME="$home" 
 
 /**
  * Runs a program without blocking: the proxy in front of the hub lives in this process,
- * so a synchronous child that talks to the hub (as `machine().mixtaped` does) would wait
+ * so a synchronous child that talks to the hub (as `machine().mxtp` does) would wait
  * on a proxy that can't answer. Resolves to `{ code, out }` with stdout and stderr.
  */
 export function run(program, args, { env, timeout = 90000, input } = {}) {
@@ -295,10 +295,10 @@ export function run(program, args, { env, timeout = 90000, input } = {}) {
   });
 }
 
-/** `mixtaped ...args` as machine `m`; `path` puts extra folders first on its PATH. */
-export function mixtaped(m, args, { path: extra, input } = {}) {
+/** `mxtp ...args` as machine `m`; `path` puts extra folders first on its PATH. */
+export function mxtp(m, args, { path: extra, input } = {}) {
   const env = sandboxEnv(m.home, extra ? { PATH: `${extra}:${process.env.PATH}` } : {});
-  return run(path.join(BIN, "mixtaped"), args, { env, input });
+  return run(path.join(BIN, "mxtp"), args, { env, input });
 }
 
 /** Runs a shell command as machine `m` (its HOME, its hostname, systemctl shimmed). */
@@ -314,12 +314,12 @@ export const hubCommand = (world, ...args) =>
 /** Pairs machine `m` with a fresh code from the Machines page. */
 export async function pairMachine(owner, world, m) {
   const { code } = await pairCode(owner);
-  const r = await mixtaped(m, ["pair", world.url, code, "--machine", m.name]);
+  const r = await mxtp(m, ["pair", world.url, code, "--machine", m.name]);
   expect(r.code, r.out).toBe(0);
   return r;
 }
 
-/** A machine's harness files: everything but mixtaped's own copies and state. */
+/** A machine's harness files: everything but mxtp's own copies and state. */
 export const harnessFiles = (m) => tree(m.home, [".local/share/mixtape", ".local/state/mixtape-client"]);
 
 /** The local copy of a source on a machine. */

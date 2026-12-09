@@ -1,5 +1,5 @@
 //! Machine-only overrides (Local Mixtape): a skill or hook turned off on this machine stays
-//! out of what mixtaped installs here, comes back when turned on again, and is reported.
+//! out of what mxtp installs here, comes back when turned on again, and is reported.
 
 use std::fs;
 

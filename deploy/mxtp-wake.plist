@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- mixtaped wake on macOS: a launchd agent for this login that listens to the hub and
-     kickstarts mixtaped's own agent (dev.mixtapeai.mixtaped) as soon as the hub has a newer
-     update, like mixtaped-wake.service on Linux. mixtaped.plist's every-minute run stays the
+<!-- mxtp wake on macOS: a launchd agent for this login that listens to the hub and
+     kickstarts mxtp's own agent (dev.mxtp.mxtp) as soon as the hub has a newer
+     update, like mxtp-wake.service on Linux. mxtp.plist's every-minute run stays the
      fallback. The installer fills in __HOME__ and writes it to
-     ~/Library/LaunchAgents/mixtaped-wake.plist. -->
+     ~/Library/LaunchAgents/mxtp-wake.plist. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>dev.mixtapeai.mixtaped-wake</string>
+  <string>dev.mxtp.mxtp-wake</string>
   <key>ProgramArguments</key>
   <array>
     <string>__HOME__/.local/bin/mxtp</string>
@@ -33,8 +33,8 @@
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
-  <string>__HOME__/Library/Logs/mixtaped.log</string>
+  <string>__HOME__/Library/Logs/mxtp.log</string>
   <key>StandardErrorPath</key>
-  <string>__HOME__/Library/Logs/mixtaped.log</string>
+  <string>__HOME__/Library/Logs/mxtp.log</string>
 </dict>
 </plist>

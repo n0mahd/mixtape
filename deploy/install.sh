@@ -49,7 +49,7 @@ trap cleanup EXIT
 # --- Checks, before anything is downloaded, built or written -------------------------
 
 [[ "$(uname -s)" == Linux ]] ||
-  die "The Mixtape hub runs on Linux only, so it can't be installed on this $(uname -s) machine. (mixtaped, the client, also runs on macOS.)"
+  die "The Mixtape hub runs on Linux only, so it can't be installed on this $(uname -s) machine. (mxtp, the client, also runs on macOS.)"
 command -v git >/dev/null ||
   die "git isn't installed. Install it with your package manager and run this again."
 command -v tailscale >/dev/null ||
@@ -305,7 +305,7 @@ fi
 # --- Download or build ---------------------------------------------------------------
 
 hub_bin=""
-built_mixtaped=""
+built_mxtp=""
 if ((use_download)); then
   download_and_verify() {
     local name="$1" sum
@@ -349,7 +349,7 @@ else
     cargo build --release -p mixtape-cli
     hub_bin="$target/release/mxtp"
   fi
-  built_mixtaped="$hub_bin"
+  built_mxtp="$hub_bin"
 fi
 
 # --- Install -------------------------------------------------------------------------
@@ -359,14 +359,16 @@ if ((use_download)); then
   if ((${#client_assets[@]})); then
     # The service wants its state folder closed to others (StateDirectoryMode=0700).
     install -d -m700 "$state" "$state/dist"
+    rm -f "$state/dist"/mixtaped-*
     for name in "${client_assets[@]}"; do
       install -m755 "$tmp/$name" "$state/dist/$name"
     done
   fi
-elif [[ -n "$built_mixtaped" ]]; then
+elif [[ -n "$built_mxtp" ]]; then
   # The service wants its state folder closed to others (StateDirectoryMode=0700).
   install -d -m700 "$state" "$state/dist"
-  install -m755 "$built_mixtaped" "$dist"
+  rm -f "$state/dist"/mixtaped-*
+  install -m755 "$built_mxtp" "$dist"
 fi
 
 if ((starter)); then

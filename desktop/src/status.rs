@@ -1,4 +1,4 @@
-//! What the window and the tray show about this machine, read from the files mixtaped
+//! What the window and the tray show about this machine, read from the files mxtp
 //! keeps (`~/.config/mixtape/client.toml`, `~/.local/state/mixtape-client/state.json` and
 //! `last-update.json`). Read only, never written, and never the machine's token: the
 //! [`Status`] the window gets has no field that could hold it.
@@ -16,7 +16,7 @@ use crate::services::{ServiceState, Services};
 /// every-minute pass.
 pub const NO_TIMER: &str = "Background sync isn't set up, so updates arrive only when you press Sync now. Run the hub's install command in a terminal to add it.";
 
-/// Where mixtaped keeps its files for one login (the same paths as
+/// Where mxtp keeps its files for one login (the same paths as
 /// `mixtape_client::config::Paths`).
 #[derive(Clone, Debug)]
 pub struct Files {
@@ -36,7 +36,7 @@ impl Files {
     }
 }
 
-/// The machine's token, kept only to blank it out of anything mixtaped prints before the
+/// The machine's token, kept only to blank it out of anything mxtp prints before the
 /// window sees it. No `Serialize`, and `Debug` hides it.
 #[derive(Clone, Default, Deserialize)]
 pub struct Token(String);
@@ -125,7 +125,7 @@ pub struct Pairing {
     pub cookies: CookiesFile,
 }
 
-/// The fields of `state.json` the desktop reads, under mixtaped's own names.
+/// The fields of `state.json` the desktop reads, under mxtp's own names.
 #[allow(clippy::struct_field_names)]
 #[derive(Clone, Debug, Default, Deserialize)]
 struct TrustState {
@@ -202,15 +202,15 @@ pub struct Status {
     pub last_change_at: Option<u64>,
     pub problems: Vec<Problem>,
     pub agents: Vec<Agent>,
-    pub mixtaped_version: Option<String>,
-    pub mixtaped_found: bool,
+    pub mxtp_version: Option<String>,
+    pub mxtp_found: bool,
     pub services: Services,
     pub cookies: CookiesConsent,
     /// A file that exists but couldn't be read.
     pub read_error: Option<String>,
 }
 
-/// What the files say, before the slower facts (agents, mixtaped, services) are added.
+/// What the files say, before the slower facts (agents, mxtp, services) are added.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub pairing: Option<Pairing>,
@@ -260,7 +260,7 @@ impl Snapshot {
         self.pairing.is_some()
     }
 
-    /// The token, to blank out of mixtaped's output.
+    /// The token, to blank out of mxtp's output.
     #[must_use]
     pub fn token(&self) -> Option<&str> {
         self.pairing
@@ -346,8 +346,8 @@ impl Snapshot {
         &self,
         syncing: bool,
         agents: Vec<Agent>,
-        mixtaped_version: Option<String>,
-        mixtaped_found: bool,
+        mxtp_version: Option<String>,
+        mxtp_found: bool,
         services: Services,
     ) -> Status {
         let hub_url = self.hub_url();
@@ -370,8 +370,8 @@ impl Snapshot {
             last_change_at: (self.last.at > 0).then_some(self.last.at),
             problems,
             agents,
-            mixtaped_version,
-            mixtaped_found,
+            mxtp_version,
+            mxtp_found,
             services,
             cookies: self
                 .pairing
@@ -410,7 +410,7 @@ pub fn display_host(origin: &str) -> String {
     rest.split(':').next().unwrap_or(rest).to_owned()
 }
 
-/// Whether a line from mixtaped is a machine-sync fault to fix here. Notes waiting to be
+/// Whether a line from mxtp is a machine-sync fault to fix here. Notes waiting to be
 /// brought in, skipped hooks, unmanaged local skill/instruction files, and hand-configured
 /// MCP servers belong in their own tabs or Home, never as red machine faults (decision 0089).
 #[must_use]
@@ -471,7 +471,7 @@ project_roots = ["~/Projects"]
         serde_json::to_string(&snapshot.status(
             false,
             Vec::new(),
-            Some("mixtaped 0.1.0".into()),
+            Some("mxtp 0.1.0".into()),
             true,
             Services::default(),
         ))

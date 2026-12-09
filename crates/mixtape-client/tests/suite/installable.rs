@@ -1,4 +1,4 @@
-//! What mixtaped installs from a pinned repo must be a regular file or real folder, or a
+//! What mxtp installs from a pinned repo must be a regular file or real folder, or a
 //! link that stays inside the item's own folder (for a skill, also a link to a plain file
 //! elsewhere in the same repo); anything else is skipped and named in the machine's report.
 

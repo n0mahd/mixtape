@@ -3,7 +3,7 @@
 Saved changes become a numbered update (decisions 0019, 0024). Since decision 0108 the
 owner's passkey is checked once, and background sync then signs and sends every saved
 change on its own; an owner-signed Send remains for when sync is paused or a new passkey
-list or mixtaped build waits. The UI says "update", never "release".
+list or mxtp build waits. The UI says "update", never "release".
 
 ## Routes
 - `POST /send/review` (no-JS: builds the pending update and goes to its check page)
@@ -60,7 +60,7 @@ list or mixtaped build waits. The UI says "update", never "release".
   expiry unless a script asks for a `ttl`, `POST /delegation/finish`, Pause through
   `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status` with
   `never_expires` and `paused`): full scope, so machines take every content and config
-  change and refuse only a changed passkey list or mixtaped build
+  change and refuse only a changed passkey list or mxtp build
   (`crates/mixtape-client/tests/full_delegation.rs`, `crates/mixtape-web/src/delegation.rs`).
   Delegations signed before 0108 keep the routine-only scope and its strict checks
   (`crates/mixtape-client/tests/delegation.rs`).
@@ -116,9 +116,9 @@ Also used by every other distribute journey (`sendNow` in `e2e/lib/distribute.mj
 - a closed passkey prompt on Resume leaves it paused and says so in place
 
 `e2e/journeys/day-in-the-life/multi-machine-day.spec.mjs` (two paired machines, real
-mixtaped, sign counts checked at every step):
+mxtp, sign counts checked at every step):
 - two machines pair and take the newest update; the one tap is Send update for the
-  world's new mixtaped build, and both show up to date
+  world's new mxtp build, and both show up to date
 - background sync is on from the first check: the sync key reads Synced, Home shows no Send
 - a skill edit, the global AGENTS.md, a memory note brought in, a skill turned off for
   Claude Code and a new hook each become a delegation-signed update with no tap and apply
@@ -141,13 +141,13 @@ mixtaped, sign counts checked at every step):
 - Two tabs sending at once (one pending update per hub) isn't driven.
 
 ## Gotchas
-- Every world publishes a mixtaped build to the hub's `dist`, so after enrolment Update 1
+- Every world publishes an mxtp build to the hub's `dist`, so after enrolment Update 1
   is background sync's (no builds) and the first `sendNow` taps Send update for Update 2.
   Read update numbers from Settings; never assume "Update 1".
 - Background sync picks up a commit made outside the hub within a few seconds (the
   watcher polls the refs every 2 s); `sendNow` waits for it rather than pressing anything.
 - A first owner-signed update lists every hook, so after a worker restarts (a failed test gives a fresh world) the next Send update shows the check page again.
-- Hook scripts must be committed executable (`git update-index --chmod=+x`), or mixtaped skips them and the page flags them; `seed.mjs` commits `*.sh` as 0755.
+- Hook scripts must be committed executable (`git update-index --chmod=+x`), or mxtp skips them and the page flags them; `seed.mjs` commits `*.sh` as 0755.
 - With nothing new, Send update answers "Your machines already have everything." in place, with no navigation.
 - The hub reuses a read of the store for 3 s; after a commit made by hand outside Mixtape,
   wait 3 s before expecting Home's "N changes" count to move (Send itself invalidates).

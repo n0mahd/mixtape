@@ -134,13 +134,13 @@ pub fn lookup(keyring: &Keyring, os: Os) -> Lookup {
 pub const fn hint(issue: KeyringIssue) -> &'static str {
     match issue {
         KeyringIssue::ToolMissing => {
-            "install libsecret (secret-tool) or kwallet-query so mixtaped can read Chromium's Safe Storage key"
+            "install libsecret (secret-tool) or kwallet-query so mxtp can read Chromium's Safe Storage key"
         }
         KeyringIssue::Unavailable => {
             "unlock your login keyring and open the browser once so its Safe Storage key is available"
         }
         KeyringIssue::KeychainDenied => {
-            "run `mixtaped cookies doctor` while unlocked and choose Allow (not Always Allow) on the macOS Keychain prompt"
+            "run `mxtp cookies doctor` while unlocked and choose Allow (not Always Allow) on the macOS Keychain prompt"
         }
     }
 }

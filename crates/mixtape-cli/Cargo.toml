@@ -17,6 +17,8 @@ mixtape-client = { path = "../mixtape-client" }
 mixtape-hub = { path = "../mixtape-hub" }
 
 [dev-dependencies]
+mixtape-core = { path = "../mixtape-core" }
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

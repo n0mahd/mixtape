@@ -102,14 +102,14 @@
 <p>It is optional and <strong>off by default</strong>.</p>
 <h2 id="turn-it-on">Turn it on<a class="heading-anchor" href="#turn-it-on" aria-label="Link to Turn it on">#</a></h2>
 <p>Open <strong>Settings → Artifacts</strong> on the hub and turn it on, or run:</p>
-<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped settings artifacts on</code></pre></div>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp settings artifacts on</code></pre></div>
 <p>The <strong>Artifacts</strong> page (<code>/artifacts</code>) then lists your artifacts. Turning it off hides every artifact page and stops serving them; nothing is deleted.</p>
 <h2 id="publish">Publish<a class="heading-anchor" href="#publish" aria-label="Link to Publish">#</a></h2>
 <p>There are three ways to publish. Each one makes a new version.</p>
 <ul><li><strong>In the browser.</strong> On the Artifacts page, drop a folder, an <code>.html</code> or <code>.md</code> file, or a <code>.zip</code>, or choose files or a folder. Give it a title, a name for its address (the slug) and a note on what changed.</li><li><p><strong>From a terminal.</strong></p>
-<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped artifacts publish ./report --slug q3-report --title &quot;Q3 report&quot; --message &quot;First draft&quot;
-mixtaped artifacts publish chart.html --slug sales-chart
-mixtaped artifacts publish site.zip --slug docs-preview --preview</code></pre></div>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp artifacts publish ./report --slug q3-report --title &quot;Q3 report&quot; --message &quot;First draft&quot;
+mxtp artifacts publish chart.html --slug sales-chart
+mxtp artifacts publish site.zip --slug docs-preview --preview</code></pre></div>
 <p>Only changed files are uploaded. The command prints the hub links.</p></li><li><strong>From an agent</strong>, with the built-in MCP tool <a href="/mcp-tools/#publishartifact"><code>publish_artifact</code></a>.</li></ul>
 <p>A slug is 1 to 50 lowercase letters, digits and single hyphens. A few names are reserved because they would clash with hub paths (<code>www</code>, <code>api</code>, <code>admin</code>, <code>mixtape</code>, <code>hub</code>, <code>static</code>, <code>s</code>, <code>a</code>, <code>well-known</code>, <code>domains</code>, <code>upload</code>, <code>index</code>, <code>blob</code>).</p>
 <p>Use relative links between files (<code>img/chart.svg</code>, not <code>/img/chart.svg</code>), so the site works at every address it is served from.</p>
@@ -117,24 +117,24 @@ mixtaped artifacts publish site.zip --slug docs-preview --preview</code></pre></
 <h2 id="versions-preview-and-live">Versions, preview and live<a class="heading-anchor" href="#versions-preview-and-live" aria-label="Link to Versions, preview and live">#</a></h2>
 <p>Versions are numbered <code>v1</code>, <code>v2</code> and so on. One version can be <strong>live</strong> (what the artifact's links show) and one can be <strong>preview</strong> (waiting for you).</p>
 <ul><li><strong>Promote</strong> makes a version live. <strong>Roll back</strong> makes an older version live again. Both are instant: nothing is rebuilt.</li><li><code>--preview</code> on publish (or <code>target: &quot;preview&quot;</code> over MCP) publishes without changing what is live.</li><li>On an artifact's page you can open any version, view it at phone, tablet or desktop width, and see its files.</li></ul>
-<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped artifacts versions q3-report
-mixtaped artifacts promote q3-report 3
-mixtaped artifacts rollback q3-report          # the version just before the live one
-mixtaped artifacts rollback q3-report 2</code></pre></div>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp artifacts versions q3-report
+mxtp artifacts promote q3-report 3
+mxtp artifacts rollback q3-report          # the version just before the live one
+mxtp artifacts rollback q3-report 2</code></pre></div>
 <h2 id="comments">Comments<a class="heading-anchor" href="#comments" aria-label="Link to Comments">#</a></h2>
 <p>On an artifact's page, add a comment to a version, optionally on one file. Agents can list comments with <a href="/mcp-tools/#listartifactcomments"><code>list_artifact_comments</code></a>, publish a fix, and answer with <a href="/mcp-tools/#replyartifactcomment"><code>reply_artifact_comment</code></a>, such as &quot;Fixed in v4&quot;. Only you resolve or reopen a comment.</p>
 <h2 id="export-delete-and-restore">Export, delete and restore<a class="heading-anchor" href="#export-delete-and-restore" aria-label="Link to Export, delete and restore">#</a></h2>
-<ul><li><strong>Export .zip</strong> on an artifact's page, or <code>mixtaped artifacts export &lt;slug&gt; [--version N] [--out file.zip]</code>, downloads one version.</li><li><code>mixtaped artifacts pull &lt;slug&gt; [--version N] [--out folder]</code> writes one version's files into a folder, each checked against its hash.</li><li><strong>Delete</strong> moves an artifact to <strong>Recently deleted</strong> at the bottom of the Artifacts page. It is kept for 30 days, then removed for good. <strong>Restore</strong> brings it back. While it is there, nobody can publish a new artifact with the same slug.</li></ul>
+<ul><li><strong>Export .zip</strong> on an artifact's page, or <code>mxtp artifacts export &lt;slug&gt; [--version N] [--out file.zip]</code>, downloads one version.</li><li><code>mxtp artifacts pull &lt;slug&gt; [--version N] [--out folder]</code> writes one version's files into a folder, each checked against its hash.</li><li><strong>Delete</strong> moves an artifact to <strong>Recently deleted</strong> at the bottom of the Artifacts page. It is kept for 30 days, then removed for good. <strong>Restore</strong> brings it back. While it is there, nobody can publish a new artifact with the same slug.</li></ul>
 <h2 id="how-previews-are-kept-safe">How previews are kept safe<a class="heading-anchor" href="#how-previews-are-kept-safe" aria-label="Link to How previews are kept safe">#</a></h2>
 <p>The hub shows each artifact at <code>/a/&lt;slug&gt;/</code> (or <code>/a/&lt;slug&gt;--v&lt;n&gt;/</code> for one version). A page is treated as untrusted:</p>
 <ul><li>It runs in a sandbox with an opaque origin. Its scripts can't read the hub's cookies or storage, or call the hub as you.</li><li>Sites with several files work: CSS, JavaScript, SVG, JSON and images load from the same artifact through a short-lived preview grant in the address (<code>/a/~&lt;grant&gt;/&lt;slug&gt;/</code>).</li><li>Other web sites can't load an artifact's files, and hub pages can't run an artifact's scripts.</li><li>Markdown files are rendered as pages (add <code>?raw</code> for the source).</li></ul>
 <h2 id="who-can-see-it">Who can see it<a class="heading-anchor" href="#who-can-see-it" aria-label="Link to Who can see it">#</a></h2>
 <p>Every artifact is <strong>Private</strong> at first: only you, in the hub.</p>
 <ul><li><strong>Public</strong> serves it to anyone at the domains you attach (see <a href="#custom-domains">Custom domains</a>).</li><li><strong>Share links</strong> work for private and public artifacts. Each link is shown <strong>once</strong> (the hub keeps only a fingerprint of it), can expire (a day, a week, 30 days or never), can show the live version or stay pinned to one version, and can have a password. Revoke a link at any time.</li></ul>
-<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped artifacts visibility q3-report public
-mixtaped artifacts share q3-report --label &quot;for Sam&quot; --expires 7d --password
-mixtaped artifacts shares q3-report
-mixtaped artifacts unshare q3-report &lt;share-id&gt;</code></pre></div>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp artifacts visibility q3-report public
+mxtp artifacts share q3-report --label &quot;for Sam&quot; --expires 7d --password
+mxtp artifacts shares q3-report
+mxtp artifacts unshare q3-report &lt;share-id&gt;</code></pre></div>
 <p><code>--password</code> reads the password from a hidden prompt or standard input, never from an argument. A wrong password is limited to five tries per link every 15 minutes.</p>
 <p>Public artifacts and share links need the <strong>public listener</strong>, below.</p>
 <h2 id="the-public-listener">The public listener<a class="heading-anchor" href="#the-public-listener" aria-label="Link to The public listener">#</a></h2>
@@ -153,11 +153,11 @@ artifact_public_url = &quot;https://share.example.org&quot;   # the address shar
 <p>For each domain the page walks you through:</p>
 <ol><li><strong>Add the domain</strong> (and pick which artifact — or every public artifact — it serves).</li><li><strong>Add the DNS records</strong> (<code>TXT</code> at <code>_mixtape-challenge.&lt;domain&gt;</code> to prove ownership, plus an <code>A</code>, <code>AAAA</code>, or <code>CNAME</code> pointing at your proxy or tunnel) and copy the ready-made proxy snippet for Caddy (with on-demand TLS, which asks the hub before issuing a certificate), <code>cloudflared</code>, Nginx or Tailscale Funnel. Funnel serves only the machine's own <code>*.ts.net</code> name, so use it as the share address rather than for custom domains.</li><li><strong>Check now</strong>, which looks up the TXT record and fetches a small file over HTTPS through your proxy. Once live, adjust listener or share-link settings anytime from the collapsible <strong>Public listener settings</strong> panel at the bottom of the page.</li></ol>
 <p>From a terminal:</p>
-<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped artifacts domains
-mixtaped artifacts domains add report.example.org --target q3-report
-mixtaped artifacts domains check report.example.org
-mixtaped artifacts domains attach report.example.org --target sales-chart
-mixtaped artifacts domains remove report.example.org</code></pre></div>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp artifacts domains
+mxtp artifacts domains add report.example.org --target q3-report
+mxtp artifacts domains check report.example.org
+mxtp artifacts domains attach report.example.org --target sales-chart
+mxtp artifacts domains remove report.example.org</code></pre></div>
 <p>The hub's own address and the share address can't be added as custom domains.</p>
 <h2 id="routing-and-headers">Routing and headers<a class="heading-anchor" href="#routing-and-headers" aria-label="Link to Routing and headers">#</a></h2>
 <p>Put an optional <code>mixtape-artifact.json</code> (or <code>sf.jsonc</code>) at the root of an upload to control how the site is served. Unknown keys and bad entries become warnings; the site still publishes.</p>
@@ -182,7 +182,7 @@ mixtaped artifacts domains remove report.example.org</code></pre></div>
 mirror = true      # default
 max_mb = 2048      # default; the newest versions are kept when it is full</code></pre></div></li></ul>
 <p>Agents have fewer powers than you:</p>
-<ul><li>On a paired machine, <code>mixtaped artifacts …</code> acts as the machine (an agent). Add <code>--as-owner</code> in an interactive terminal to use your CLI token instead.</li><li>An agent may publish, promote a private artifact nobody else can see, and read and answer comments.</li><li>An agent's publish to a public artifact, or to one with a live share link, always lands in <strong>preview</strong> for you to promote.</li><li>An agent can't change who sees an artifact, create share links, manage domains, delete or restore, or turn Artifacts on or off.</li></ul>
+<ul><li>On a paired machine, <code>mxtp artifacts …</code> acts as the machine (an agent). Add <code>--as-owner</code> in an interactive terminal to use your CLI token instead.</li><li>An agent may publish, promote a private artifact nobody else can see, and read and answer comments.</li><li>An agent's publish to a public artifact, or to one with a live share link, always lands in <strong>preview</strong> for you to promote.</li><li>An agent can't change who sees an artifact, create share links, manage domains, delete or restore, or turn Artifacts on or off.</li></ul>
 <p>See <a href="/agents/#artifacts">For AI agents</a> for how agents should use it.</p>
 <h2 id="backups">Backups<a class="heading-anchor" href="#backups" aria-label="Link to Backups">#</a></h2>
 <p>Artifacts live in <code>&lt;state_dir&gt;/artifacts/</code> on the hub, not in git. Back them up with the hub's state folder.</p>

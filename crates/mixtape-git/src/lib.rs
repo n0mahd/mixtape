@@ -36,7 +36,7 @@ pub const MIXTAPE_TRAILER: &str = "Mixtape-Change: hub";
 pub const MIXTAPE_MCP_TRAILER: &str = "Mixtape-Change: mcp";
 /// The trailer commits made by the hub's background skill auto-updater carry.
 pub const MIXTAPE_AUTO_UPDATE_TRAILER: &str = "Mixtape-Change: auto-update";
-/// The trailer commits the owner's CLI (`mixtaped`, with a CLI token) makes carry. Background
+/// The trailer commits the owner's CLI (`mxtp`, with a CLI token) makes carry. Background
 /// sync may send them like the hub's own saves, under the same routine-only rules.
 pub const MIXTAPE_CLI_TRAILER: &str = "Mixtape-Change: cli";
 /// The trailer commits bringing in a hook or an edit a machine proposed carry: background
@@ -145,7 +145,7 @@ const CLEARED_ENV: &[&str] = &[
 /// Maximum pack size accepted when streaming from or unpacking a hub tree pack (256 MiB).
 pub const MAX_PACK_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Bounds on a pinned tree served by the hub or unpacked by mixtaped.
+/// Bounds on a pinned tree served by the hub or unpacked by mxtp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TreeLimits {
     /// Maximum number of entries (files and symlinks) in the tree.
@@ -1414,9 +1414,9 @@ impl Repo {
         Ok(out.status.success().then(|| trimmed(&out.stdout)))
     }
 
-    /// The newest commit HEAD's reflog shows mixtaped checking out: an entry whose subject
-    /// is `checkout: moving from … to <its own full id>` (mixtaped checks out by full id, so
-    /// a person's `git checkout <branch>` doesn't count). What an older mixtaped last checked
+    /// The newest commit HEAD's reflog shows mxtp checking out: an entry whose subject
+    /// is `checkout: moving from … to <its own full id>` (mxtp checks out by full id, so
+    /// a person's `git checkout <branch>` doesn't count). What an older mxtp last checked
     /// out, before Mixtape recorded it in [`APPLIED`].
     fn last_checkout(&self) -> Result<Option<String>, GitError> {
         let out = self.run(
@@ -1447,7 +1447,7 @@ impl Repo {
     }
 
     /// What this copy's changes are taken against: the commit Mixtape recorded, else the one
-    /// mixtaped's newest checkout moved to, else the newest common ancestor of HEAD and
+    /// mxtp's newest checkout moved to, else the newest common ancestor of HEAD and
     /// `target` (the commit about to be checked out; `target` itself when they share none),
     /// else HEAD. None: no commit at all.
     fn base(&self, target: Option<&str>) -> Result<Option<String>, GitError> {
@@ -2657,7 +2657,7 @@ impl Repo {
         }
     }
 
-    /// The tree object id of the commit last checked out by mixtaped
+    /// The tree object id of the commit last checked out by mxtp
     /// (`refs/mixtape/applied^{tree}`), or `None` if nothing has been applied here yet.
     ///
     /// # Errors
@@ -3591,7 +3591,7 @@ fn put_back(aside: &Path, dir: &Path, e: GitError) -> GitError {
 }
 
 /// Removes every `*.lock` in `git_dir` (refs included, objects not) older than
-/// [`STALE_LOCK`]: under mixtaped's own lock, nothing of Mixtape's holds one that long.
+/// [`STALE_LOCK`]: under mxtp's own lock, nothing of Mixtape's holds one that long.
 fn clear_stale_locks(git_dir: &Path) -> Result<(), GitError> {
     let mut dirs = vec![git_dir.to_path_buf()];
     while let Some(dir) = dirs.pop() {

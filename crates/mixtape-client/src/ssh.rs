@@ -1,7 +1,7 @@
-//! Installing mixtaped on another machine over SSH from the owner's workstation.
+//! Installing mxtp on another machine over SSH from the owner's workstation.
 //!
 //! The only SSH installer in Mixtape: the hub runs no SSH (decision "Remove SSH from the
-//! hub"). `mixtaped machines add` runs in the owner's own terminal, so it inherits stdio
+//! hub"). `mxtp machines add` runs in the owner's own terminal, so it inherits stdio
 //! and lets SSH use the workstation's keys, agent, or interactive prompts.
 
 use std::ffi::OsStr;
@@ -89,8 +89,8 @@ fn ssh_args(origin: &str, code: &str, target: &Target) -> Vec<String> {
     ]
 }
 
-/// Runs `ssh` from this machine to install and pair `mixtaped` on `target`. The caller
-/// still checks with the hub that a machine paired (`mixtaped machines add`).
+/// Runs `ssh` from this machine to install and pair `mxtp` on `target`. The caller
+/// still checks with the hub that a machine paired (`mxtp machines add`).
 ///
 /// # Errors
 /// If the origin/code cannot be passed safely, `ssh` can't start, or the remote install fails.

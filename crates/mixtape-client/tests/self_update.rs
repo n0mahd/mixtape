@@ -1,4 +1,4 @@
-//! mixtaped swapping itself for a build the owner's passkey signed: the versioned layout,
+//! mxtp swapping itself for a build the owner's passkey signed: the versioned layout,
 //! the digest check before anything runs, the first-run check with automatic rollback, and
 //! a pass that has nothing to do writing nothing (decision 0042).
 // Builds are A, B, C and D, as the decision names them.
@@ -44,7 +44,7 @@ fn build(bytes: &[u8]) -> ClientBuild {
     }
 }
 
-/// A stand-in mixtaped: answers `--version` as `version` says, writes its arguments to
+/// A stand-in mxtp: answers `--version` as `version` says, writes its arguments to
 /// `mark` when run, and ends with `exit`.
 fn program(name: &str, version: &str, mark: &Path, exit: u8) -> Vec<u8> {
     format!(
@@ -88,7 +88,7 @@ struct Machine {
 }
 
 impl Machine {
-    /// A home with the install script's plain `~/.local/bin/mixtaped` (`running`).
+    /// A home with the install script's plain `~/.local/bin/mxtp` (`running`).
     fn new(running: &[u8]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_path_buf();
@@ -201,7 +201,7 @@ fn a_signed_build_is_swapped_in_kept_beside_the_old_one_and_older_ones_pruned() 
     assert_eq!(
         fs::read_link(&m.layout.bin_link).unwrap(),
         m.layout.current(),
-        "~/.local/bin/mixtaped now leads to current"
+        "~/.local/bin/mxtp now leads to current"
     );
     assert_eq!(fs::read(&m.layout.bin_link).unwrap(), b_bytes);
     let r = m.record();
@@ -388,8 +388,8 @@ fn the_signed_build_already_running_or_a_binary_from_elsewhere_writes_nothing() 
         "the signed build already runs: nothing written"
     );
 
-    // A mixtaped from a build folder or a package is someone else's to replace.
-    let elsewhere = m.home.join("target/mixtaped");
+    // An mxtp from a build folder or a package is someone else's to replace.
+    let elsewhere = m.home.join("target/mxtp");
     fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
     fs::write(&elsewhere, &a).unwrap();
     fs::remove_file(&m.layout.bin_link).unwrap();
@@ -397,27 +397,13 @@ fn the_signed_build_already_running_or_a_binary_from_elsewhere_writes_nothing() 
     let linked_elsewhere = m.footprint();
     assert_eq!(m.update(&build(b"other"), &hub, NOW), Outcome::Idle);
     assert_eq!(m.footprint(), linked_elsewhere, "nothing was written");
-    // And with no ~/.local/bin/mixtaped at all.
+    // And with no ~/.local/bin/mxtp at all.
     fs::remove_file(&m.layout.bin_link).unwrap();
     let none = m.footprint();
     assert_eq!(m.update(&build(b"other"), &hub, NOW), Outcome::Idle);
     assert_eq!(m.footprint(), none, "nothing was written");
     assert_eq!(hub.asked.get(), 0, "nothing was downloaded");
     assert!(!m.layout.lib.exists());
-}
-
-/// The probe a new build must pass before it is swapped in.
-#[test]
-fn mixtaped_says_its_version() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mixtaped"))
-        .arg("--version")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        format!("mxtp {}\n", env!("CARGO_PKG_VERSION"))
-    );
 }
 
 /// Only an update the owner's passkey signed names a build to act on; one that names none

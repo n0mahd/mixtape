@@ -14,7 +14,7 @@
     </ul>
     {% endif %}
     {% if !builds.is_empty() %}
-    <div class="section-head"><span class="num">{{ builds_num }}</span><h2>mixtaped builds</h2><span class="count">{{ builds.len() }}</span></div>
+    <div class="section-head"><span class="num">{{ builds_num }}</span><h2>mxtp builds</h2><span class="count">{{ builds.len() }}</span></div>
     <p class="section-note">Each machine of this kind swaps in the new build after you send, and goes back to the build it runs now if the new one fails.</p>
     <ul class="rows" data-builds>
       {% for b in builds %}

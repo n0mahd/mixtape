@@ -20,7 +20,7 @@
 - **Refused before saving or sending**: a value the agent would fill in (`${…}`, `{env:…}`,
   `{file:…}`), and a server whose command, arguments or env values name a file in the
   knowledge repo (any case, through links), with "A server can't run files from the knowledge
-  repo yet."; mixtaped refuses the same.
+  repo yet."; mxtp refuses the same.
 - **Add / edit / rename / remove** (signed in; **Add a server** in the In Mixtape header,
   **Edit** and **Remove** in a row, Remove asking first): one commit of `mcp.toml` ("Add the MCP server
   x in Mixtape"), through the save path; Save sends. A stale page (mcp.toml changed since it
@@ -45,7 +45,7 @@ Outside Mixtape row for **Import**. The form's agents choice is one segmented co
 
 ## Journeys
 `e2e/journeys/catalog/mcp.spec.mjs` (desktop; screenshots at 1280 and 390 in light and
-dark, and 320 in light): the owner adds an MCP server, checks it and sends it; servers outside Mixtape: one brought in, one with a key left on its machine (then a paired laptop runs mixtaped and the grid shows it). Also covered in Rust: `mixtape-web` `mcp::tests` (add, edit, rename,
+dark, and 320 in light): the owner adds an MCP server, checks it and sends it; servers outside Mixtape: one brought in, one with a key left on its machine (then a paired laptop runs mxtp and the grid shows it). Also covered in Rust: `mixtape-web` `mcp::tests` (add, edit, rename,
 remove, refusal without echo, stale page, CSRF, outside list and bring in, the grid) and
 `distribute::tests` (`first_send_lists_every_mcp_server_without_its_keys`,
 `a_changed_mcp_server_shows_its_diff`, `links_in_mcp_are_flagged`, …).

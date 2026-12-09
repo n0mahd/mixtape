@@ -1,6 +1,6 @@
 //! Undoing an update of one of Mixtape's copies puts back exactly what was there: the old tree
 //! it replaced (not another one left beside it), the commit it had recorded, and nothing
-//! saved in the new tree is lost on the way. An older mixtaped's copy whose hub history was
+//! saved in the new tree is lost on the way. An older mxtp's copy whose hub history was
 //! rewritten keeps everything that differs from the new commit.
 //!
 //! A kill at one exact git step is stood in for by copying Mixtape's copies at that moment
@@ -229,7 +229,7 @@ fn in_child_an_interrupted_checkout_puts_the_recorded_commit_back_too() {
     );
 }
 
-/// N2: a save into the new tree of a failed checkout while mixtaped compares it is kept or
+/// N2: a save into the new tree of a failed checkout while mxtp compares it is kept or
 /// refused, never lost.
 #[test]
 fn a_save_while_a_failed_checkouts_new_tree_is_compared_is_never_lost() {
@@ -319,7 +319,7 @@ fn in_child_a_new_tree_whose_saves_couldnt_be_kept() {
 
 // ------------------------------------------------------------ older copies
 
-/// Item 5: an older mixtaped's copy, its reflog expired, after the hub's history was
+/// Item 5: an older mxtp's copy, its reflog expired, after the hub's history was
 /// rewritten: what differs from the new commit is kept, the person's commit included.
 #[test]
 fn a_rewritten_hub_history_keeps_what_differs_from_the_new_commit() {

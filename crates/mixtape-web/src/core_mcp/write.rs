@@ -721,7 +721,7 @@ fn prepare_hook(args: UpsertHookArgs) -> Result<PreparedHook, (&'static str, Str
         };
         (reason, r.message)
     })?;
-    // Uses Mixtape's OWN_FOLDER wrapper form so mixtaped recognises the carried script
+    // Uses Mixtape's OWN_FOLDER wrapper form so mxtp recognises the carried script
     // inside the hook's folder on every machine without flagging a relative path.
     let run_sh = format!("#!/bin/sh\nexec {OWN_FOLDER}{script_filename}\"\n");
 
@@ -734,7 +734,7 @@ fn prepare_hook(args: UpsertHookArgs) -> Result<PreparedHook, (&'static str, Str
     })
 }
 
-/// Writes a Global hook for the owner's CLI (`mixtaped hooks`). The built-in MCP server
+/// Writes a Global hook for the owner's CLI (`mxtp hooks`). The built-in MCP server
 /// doesn't offer it (decision 0109): a hook is a script every paired machine runs.
 pub(crate) async fn upsert_hook(s: &AppState, actor: Actor<'_>, args: Value) -> WriteResult {
     let args: UpsertHookArgs = match serde_json::from_value(args) {

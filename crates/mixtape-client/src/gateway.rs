@@ -1,5 +1,5 @@
 //! This login's MCP gateway token: what lets its agents reach the hub's hub and remote
-//! servers. mixtaped asks the hub for it with its own client token
+//! servers. mxtp asks the hub for it with its own client token
 //! (`POST /api/gateway/token`) when it is missing, and keeps it in three files under
 //! [`DIR`] (folder 0700, files 0600), one per form an agent reads it in. Agents' configs
 //! name these files, never the token, and no agent gets an upstream key: those stay in
@@ -70,7 +70,7 @@ pub fn store(home: &Path, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What mixtaped says when the owner revoked this login's gateway token.
+/// What mxtp says when the owner revoked this login's gateway token.
 pub const REVOKED: &str = "this machine's gateway token was revoked on the hub, so its agents can't reach hub and remote MCP servers until it is paired again";
 
 /// What to do about the token files, given what the hub says it holds for this login

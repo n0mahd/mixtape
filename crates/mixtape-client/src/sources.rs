@@ -290,7 +290,7 @@ fn keep_changes(
                 Err(e) => Err(format!("it was listed but can't be read ({e})")),
             },
         }
-        .map_err(|e| format!("{shown} couldn't be kept ({e}); move it out of Mixtape's copy to let mixtaped update it"))?;
+        .map_err(|e| format!("{shown} couldn't be kept ({e}); move it out of Mixtape's copy to let mxtp update it"))?;
         kept.push((original, copy));
     }
     Ok(kept)
@@ -486,7 +486,7 @@ pub fn sync(
     sync_with(release, sources_dir, hub, keeper, &mut Warm::cold(), false)
 }
 
-/// [`sync`] for a pass that remembers between passes ([`Warm`], `mixtaped daemon`).
+/// [`sync`] for a pass that remembers between passes ([`Warm`], `mxtp daemon`).
 ///
 /// `applied_before`: this very update (the digest of the last one applied, not newer) was
 /// applied here before, so its delegated scope was checked then and isn't again. For such

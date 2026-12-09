@@ -2,7 +2,7 @@
   "name": "mixtape-verify",
   "private": true,
   "type": "module",
-  "description": "End-to-end verification of Mixtape: a throwaway hub and mixtaped driven as the owner would. See .agents/skills/verify/SKILL.md.",
+  "description": "End-to-end verification of Mixtape: a throwaway hub and mxtp driven as the owner would. See .agents/skills/verify/SKILL.md.",
   "scripts": {
     "verify": "playwright test",
     "verify:vm": "playwright test -c playwright.vm.config.mjs",

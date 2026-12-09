@@ -2,7 +2,7 @@
 //! cross-agent subagents"). Folders come from the skills' solver over each agent's command
 //! or subagent folders; a folder in the store's format (Claude Code's) gets a link to the
 //! store file, and any other format a link to the file `mixtape_harness::commands` renders
-//! for it, which mixtaped keeps in its own folder (`<sources>/rendered/`, read-only). Every
+//! for it, which mxtp keeps in its own folder (`<sources>/rendered/`, read-only). Every
 //! entry Mixtape makes in an agent's folder is therefore a link into its own folders, under
 //! the same rules as skill links: only links into managed roots are created, repointed or
 //! removed, and an own file is left alone unless it is the same bytes as what Mixtape
@@ -28,7 +28,7 @@ use crate::plan::{Action, Digests, Plan, link_dir, unlink_all};
 /// rendering only drops keys).
 const MAX_RENDERED: u64 = 1024 * 1024;
 
-/// The folder under the first managed root (mixtaped's copies) that holds rendered files,
+/// The folder under the first managed root (mxtp's copies) that holds rendered files,
 /// as `<format>/<commands|agents>/<entry>`.
 #[must_use]
 pub fn rendered_root(own: &Path) -> PathBuf {
@@ -200,7 +200,7 @@ fn same_file(path: &Path, target: &Path, bytes: Option<&[u8]>) -> Option<Vec<u8>
     (held == want).then_some(held)
 }
 
-/// Plans writing one rendered file in mixtaped's own folder, unless it already holds
+/// Plans writing one rendered file in mxtp's own folder, unless it already holds
 /// `bytes`.
 fn write_rendered(plan: &mut Plan, home: &Path, path: &Path, bytes: Vec<u8>, what: String) {
     let was = match fs::symlink_metadata(path) {

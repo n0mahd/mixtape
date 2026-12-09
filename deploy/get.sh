@@ -25,7 +25,7 @@ main() {
   trap cleanup EXIT
 
   [ "$(uname -s)" = Linux ] ||
-    die "The Mixtape hub runs on Linux only, so it can't be installed on this $(uname -s) machine. (mixtaped, the client, also runs on macOS.)"
+    die "The Mixtape hub runs on Linux only, so it can't be installed on this $(uname -s) machine. (mxtp, the client, also runs on macOS.)"
   command -v bash >/dev/null 2>&1 || die "bash isn't installed."
   command -v curl >/dev/null 2>&1 || die "curl isn't installed."
   command -v tar >/dev/null 2>&1 || die "tar isn't installed."

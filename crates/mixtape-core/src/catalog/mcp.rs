@@ -56,7 +56,7 @@ pub enum McpKind {
     Remote,
 }
 
-/// How `mixtaped` wires gateway (`hub` and `remote`) servers into each harness.
+/// How `mxtp` wires gateway (`hub` and `remote`) servers into each harness.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GatewayMode {
@@ -64,7 +64,7 @@ pub enum GatewayMode {
     #[default]
     PerServer,
     /// One unified lazy entry (`mixtape-gateway` → `/gateway/all`) for all gateway servers,
-    /// plus `mixtaped mcp-proxy` stdio entries for harnesses that can't read token files.
+    /// plus `mxtp mcp-proxy` stdio entries for harnesses that can't read token files.
     Unified,
 }
 
@@ -169,7 +169,7 @@ fn percent_decoded(piece: &str) -> Option<String> {
 
 /// Text an agent fills in when it starts a server (`$VAR`, `${VAR}`, `{env:VAR}`,
 /// `{file:path}`): what would run then isn't what the owner was shown. A leading `$HOME/`
-/// is the one exception, since mixtaped writes the home in itself.
+/// is the one exception, since mxtp writes the home in itself.
 #[must_use]
 pub fn filled_in(value: &str) -> bool {
     if value.contains("${") || value.contains("{env:") || value.contains("{file:") {

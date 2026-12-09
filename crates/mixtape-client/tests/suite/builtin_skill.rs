@@ -1,4 +1,4 @@
-//! mixtaped's built-in `mixtape` skill: written read-only beside the sources, linked into
+//! mxtp's built-in `mixtape` skill: written read-only beside the sources, linked into
 //! every present agent, left out when the owner has their own `mixtape` skill or turned it
 //! off in `placements.toml`, and an idle pass writes nothing (decision 0042).
 

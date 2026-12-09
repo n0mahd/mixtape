@@ -1,5 +1,5 @@
-//! Gateway tokens: one per paired client (mixtaped on a machine and account), separate
-//! from its mixtaped token, kept only as a SHA-256 hash in `<state>/gateway-tokens.json`
+//! Gateway tokens: one per paired client (mxtp on a machine and account), separate
+//! from its mxtp token, kept only as a SHA-256 hash in `<state>/gateway-tokens.json`
 //! (0600). An agent sends it as `Authorization: Bearer atg_…`.
 //!
 //! Revoking keeps the record, marked revoked, so the machine can't simply ask for a new
@@ -42,7 +42,7 @@ impl Record {
     }
 }
 
-/// What the hub holds for one client's gateway token, as mixtaped is told it (the hash
+/// What the hub holds for one client's gateway token, as mxtp is told it (the hash
 /// only, which is all the hub keeps and opens nothing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Held {

@@ -2,12 +2,12 @@
 
 The app a person opens on any of their machines. It shows what Mixtape manages on this
 machine and what it found here that isn't in Mixtape, and lets them act on it. Phase 3's
-last piece (decision "Local Mixtape is `mixtaped ui`").
+last piece (decision "Local Mixtape is `mxtp ui`").
 
 ## What it is
-`mixtaped ui`: the mixtaped every machine already has serves a small web UI for this login and
+`mxtp ui`: the mxtp every machine already has serves a small web UI for this login and
 opens it in the system browser. Same look as the hub (its stylesheet, fonts, scripts and
-agent marks are built into mixtaped from `crates/mixtape-web/`, the stylesheet and script
+agent marks are built into mxtp from `crates/mixtape-web/`, the stylesheet and script
 minified by `crates/mixtape-client/build.rs`), server-rendered with askama and the hub's
 small script (its `data-load` parts fetch the slow sections after the page), under the
 hub's strict CSP. The code is `crates/mixtape-client/src/ui/`.
@@ -40,7 +40,7 @@ hand-off, and opens there any page that needs a tap.
   or `Sec-Fetch-Site: same-origin`). No CORS headers, no framing, no referrer, no caching.
 - It stops after an hour with no request, or on Ctrl-C, a closed terminal or SIGTERM, at
   once (a half-sent request from another user can't hold it open), and clears its
-  address. A second `mixtaped ui` reuses a running one only while that one holds the lock
+  address. A second `mxtp ui` reuses a running one only while that one holds the lock
   file the address is written in, never because something answers on the old port
   (another user could be listening there).
 - What it shows from this machine (skills found, an agent's edits, diffs) is untrusted
@@ -49,8 +49,8 @@ hand-off, and opens there any page that needs a tap.
   `client.toml`.
 
 ## How it talks to the hub
-With this machine's own token from pairing, over the address mixtaped uses. It reads the
-latest signed update and checks it exactly as mixtaped does (`release::check`). It adds:
+With this machine's own token from pairing, over the address mxtp uses. It reads the
+latest signed update and checks it exactly as mxtp does (`release::check`). It adds:
 
 - `POST /api/proposals` and `GET /api/proposals` (planned on the hub; the client's outbox
   and sender are built, and hub storage/approval land next): send a proposal; see this login's.
@@ -67,7 +67,7 @@ passkey session; approving is an ordinary Mixtape change (one commit, and Save s
   and named) and sends the files.
 - **Edited here**: a change to something global, made on this machine. Today that is a
   file in Mixtape's copy that differs from the update it came with: an agent edited a skill
-  through mixtaped's link. mixtaped keeps such edits instead of resetting them; Local Mixtape
+  through mxtp's link. mxtp keeps such edits instead of resetting them; Local Mixtape
   lists each one with its diff and sends it with the commit it was edited from. Approving
   applies it only where Knowledge still holds that commit's text; otherwise the owner sees
   both versions.
@@ -81,10 +81,10 @@ passkey session; approving is an ordinary Mixtape change (one commit, and Save s
   "in Mixtape", so the line beside the tap counts them as changed outside Mixtape, and a hook
   is shown in full on the check before sending.
 - On the machine nothing moves when a proposal goes. Once the update holding the item
-  arrives, mixtaped swaps the person's folder for Mixtape's link only if it is an exact copy
+  arrives, mxtp swaps the person's folder for Mixtape's link only if it is an exact copy
   (decision 0027) and keeps a copy of anything else it replaces.
 - **Offline**: proposals wait in `~/.local/state/mixtape-client/outbox/` (0600) and go when
-  the hub answers: from the page, or from the next `mixtaped run`, every minute.
+  the hub answers: from the page, or from the next `mxtp run`, every minute.
 - Limits, checked by the hub before it keeps anything: the request body is capped before
   it is parsed; 1 MB and 200 files per proposal, paths at most 8 deep and 255 bytes,
   plain relative parts only (no `..`, `.git`, `\`, NUL or control characters, no two
@@ -95,7 +95,7 @@ passkey session; approving is an ordinary Mixtape change (one commit, and Save s
 
 ## Machine-only overrides
 Kept in `~/.config/mixtape/overrides.toml`, on this machine only. They only turn things
-off (a skill or a hook here), never on, so nothing runs that didn't arrive signed. mixtaped
+off (a skill or a hook here), never on, so nothing runs that didn't arrive signed. mxtp
 leaves them out when it plans, and its report lists them for the hub's Machines page.
 
 ## Project skills
@@ -113,7 +113,7 @@ below) is planned next.
 1. In Local Mixtape, "Check and send" opens the system browser on the hub, which builds the
    next update in the owner's passkey session and holds its exact bytes (decision 0040).
 2. Planned: Local Mixtape reads those bytes with `GET /api/pending` and, before anything else, saves
-   the number and SHA-256 it is about to show, so mixtaped on this machine refuses any other
+   the number and SHA-256 it is about to show, so mxtp on this machine refuses any other
    update with that number. It fetches each pinned tree from the hub (or from the source's
    optional git remote) into a preview copy, checks it against the pinned tree hash, and
    shows from those copies what changes compared with what this machine has: every new or
@@ -127,7 +127,7 @@ below) is planned next.
 What it protects against: a hub bug that misdescribes an update. What you read comes from
 commits this machine checked, not from the hub's words. It also catches the hub storing
 something other than what you checked, if the hub then serves that update to this
-machine: Local Mixtape says so, and mixtaped here refuses it.
+machine: Local Mixtape says so, and mxtp here refuses it.
 
 What it does not protect against: a hub that is taken over, which includes anything that
 can run script on the hub's origin. The tap happens on a page the hub serves, and a
@@ -146,7 +146,7 @@ That changes what machines accept, so it waits for the owner. A smaller step a m
 could opt into: refuse any update its own signing view didn't show.
 
 ## Installing it
-Nothing new to download: Local Mixtape is in mixtaped, which the install script already puts
+Nothing new to download: Local Mixtape is in mxtp, which the install script already puts
 on each machine and the release workflow builds for every platform. The install script
 adds a launcher entry with the Mixtape icon where there is a desktop (a `.desktop` file on
 Linux, a small app in `~/Applications` on a Mac).

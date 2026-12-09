@@ -1,4 +1,4 @@
-// Signed self-updating mixtaped (decision "Signed self-updating mixtaped"). A machine
+// Signed self-updating mxtp (decision "Signed self-updating mxtp"). A machine
 // installed with build A takes the owner's update that names A, and writes nothing more. The owner
 // puts build B in the hub's dist folder: Home and Settings say it is ready, Check before
 // sending lists it, and the passkey signs it. The machine's next run checks B's digest,
@@ -6,8 +6,8 @@
 // Then a broken build C: the machine swaps it in, C's first run fails, B comes back on its
 // own, Machines shows the fault, and the next run neither downloads nor runs C again.
 //
-// Builds here are small programs (the real debug mixtaped is larger than the 64 MiB a
-// machine downloads), each a different file that runs the debug mixtaped, so every swap
+// Builds here are small programs (the real debug mxtp is larger than the 64 MiB a
+// machine downloads), each a different file that runs the debug mxtp, so every swap
 // is a real one: real downloads from the hub, real digests, real runs.
 
 import crypto from "node:crypto";
@@ -26,9 +26,9 @@ const ARCH = { x64: "x86_64", arm64: "aarch64" }[process.arch] ?? process.arch;
 const TARGET = `linux-${ARCH}`;
 const sha = (text) => crypto.createHash("sha256").update(text).digest("hex");
 
-/** A mixtaped build: a program of its own that runs the debug mixtaped. */
+/** An mxtp build: a program of its own that runs the debug mxtp. */
 const build = (name, before = "") =>
-  `#!/bin/sh\n# mixtaped build ${name} (verify)\n${before}exec "${path.join(BIN, "mixtaped")}" "$@"\n`;
+  `#!/bin/sh\n# mxtp build ${name} (verify)\n${before}exec "${path.join(BIN, "mxtp")}" "$@"\n`;
 const A = build("A");
 const B = build("B");
 // Starts (it answers --version) but can't run a pass.
@@ -39,10 +39,10 @@ let dist;
 const lib = (rel = "") => path.join(m.home, ".local/lib/mixtape", rel);
 const installed = () => path.join(m.home, ".local/bin/mxtp");
 
-/** `mixtaped run` as the service runs it: the installed ~/.local/bin/mixtaped. */
+/** `mxtp run` as the service runs it: the installed ~/.local/bin/mxtp. */
 async function runInstalled(label) {
   const r = await run(installed(), ["run"], { env: sandboxEnv(m.home) });
-  test.info().attach(`mixtaped run: ${label}`, { body: r.out });
+  test.info().attach(`mxtp run: ${label}`, { body: r.out });
   return r;
 }
 
@@ -97,7 +97,7 @@ test("a new build is shown before the tap, then swapped in on the machine", asyn
   await owner.goto("/");
   await expect(owner.getByText(ready)).toBeVisible();
   await noSideScroll(owner);
-  await shot(owner, "home: a new mixtaped build is ready");
+  await shot(owner, "home: a new mxtp build is ready");
   await owner.goto("/settings#updates");
   // Background sync never sends a build: Settings offers Send update for it.
   await expect(owner.locator("#updates [data-send-update]")).toContainText(ready);
@@ -109,12 +109,12 @@ test("a new build is shown before the tap, then swapped in on the machine", asyn
     await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL(/\/send\/review\//);
     const section = owner.locator("section[data-pending]");
-    await expect(section.getByRole("heading", { name: "mixtaped builds" })).toBeVisible();
+    await expect(section.getByRole("heading", { name: "mxtp builds" })).toBeVisible();
     const row = section.locator(`[data-build="${TARGET}"]`);
     await expect(row).toContainText(TARGET);
     await expect(row).toContainText(`New build ${sha(B).slice(0, 12)} (was ${sha(A).slice(0, 12)})`);
     await noSideScroll(owner);
-    await shot(owner, "check before sending lists the new mixtaped build");
+    await shot(owner, "check before sending lists the new mxtp build");
     await section.locator("[data-action='send']").click();
     await owner.waitForURL(/flash=sent/);
   } finally {
@@ -145,7 +145,7 @@ test("a new build is shown before the tap, then swapped in on the machine", asyn
   await noSideScroll(owner);
   await shot(owner, "machines: up to date on build B");
   await owner.goto("/");
-  await expect(owner.getByText(/mixtaped build/)).toHaveCount(0);
+  await expect(owner.getByText(/mxtp build/)).toHaveCount(0);
 
   const footprint = libFootprint();
   const idle = await runInstalled("idle on build B");
@@ -172,7 +172,7 @@ test("a build that fails its first run is rolled back and not tried again", asyn
   await expect(fault.locator("summary")).toContainText("New mxtp build failed here");
   await fault.locator("summary").click();
   await expect(fault.locator(".fault-detail")).toContainText(
-    new RegExp(`the mixtaped build ${sha(C).slice(0, 8)} your passkey signed didn't work here`, "i"),
+    new RegExp(`the mxtp build ${sha(C).slice(0, 8)} your passkey signed didn't work here`, "i"),
   );
   await expect(fault.locator(".fault-detail")).toContainText(`went back to build ${sha(B).slice(0, 8)}`);
   await noSideScroll(owner);

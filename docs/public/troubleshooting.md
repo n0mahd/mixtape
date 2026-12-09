@@ -34,18 +34,18 @@ The hub machine is signed into Tailscale with a tag (tagged devices have no user
 
 ## Adding a machine & pairing
 
-### `command not found: mixtaped`
+### `command not found: mxtp`
 
-- Use the full `curl <hub>/install | sh -s -- <code>` command from **Machines → Add a machine**; it downloads and pairs `mixtaped` in one step.
-- On macOS (or minimal shells), `~/.local/bin` may not be on your `PATH`. Run `~/.local/bin/mixtaped` or add `~/.local/bin` to your shell profile.
+- Use the full `curl <hub>/install | sh -s -- <code>` command from **Machines → Add a machine**; it downloads and pairs `mxtp` in one step.
+- On macOS (or minimal shells), `~/.local/bin` may not be on your `PATH`. Run `~/.local/bin/mxtp` or add `~/.local/bin` to your shell profile.
 
 ### `curl: (22) … error: 403`
 
 The hub only answers logins listed in `allowed_logins`. Run `tailscale status` on the machine to confirm it is on your tailnet and signed in as your personal login (not a tagged device).
 
-### `curl: (22) … error: 400` or "This hub has no mixtaped build for …"
+### `curl: (22) … error: 400` or "This hub has no mxtp build for …"
 
-The hub's `<state_dir>/dist/` folder does not have a `mixtaped-<os>-<cpu>` build for this machine. Re-run `deploy/get.sh` on the hub to download all four platform builds, or build the missing target manually ([Installing the Hub](/install-hub/#providing-mxtp-builds-to-hand-out)).
+The hub's `<state_dir>/dist/` folder does not have a `mxtp-<os>-<cpu>` build for this machine. Re-run `deploy/get.sh` on the hub to download all four platform builds, or build the missing target manually ([Installing the Hub](/install-hub/#providing-mxtp-builds-to-hand-out)).
 
 ### "That pairing code is wrong, has expired or was already used"
 
@@ -75,7 +75,7 @@ Some authenticators generate RSA keys only, which Mixtape does not accept for si
 
 Ensure you are opening the hub over its `https://` `ts.net` URL in a current browser. Passkeys do not work over plain `http://` or raw IP addresses.
 
-## Syncing & `mixtaped`
+## Syncing & `mxtp`
 
 ### A machine is not picking up changes
 
@@ -83,29 +83,29 @@ First inspect **Machines** on the hub to see the last update applied and last se
 
 Linux:
 ```sh
-systemctl --user status mixtaped.timer
-systemctl --user status mixtaped-wake
-journalctl --user -u mixtaped -n 50
-mixtaped run --dry-run
+systemctl --user status mxtp.timer
+systemctl --user status mxtp-wake
+journalctl --user -u mxtp -n 50
+mxtp run --dry-run
 ```
 
 macOS:
 ```sh
-launchctl print "gui/$(id -u)/dev.mixtapeai.mixtaped" | grep -E 'state|last exit'
-tail -n 50 ~/Library/Logs/mixtaped.log
-~/.local/bin/mixtaped run --dry-run
+launchctl print "gui/$(id -u)/dev.mxtp.mxtp" | grep -E 'state|last exit'
+tail -n 50 ~/Library/Logs/mxtp.log
+~/.local/bin/mxtp run --dry-run
 ```
 
 If the Linux timer is inactive, re-enable it:
 
 ```sh
-systemctl --user enable --now mixtaped.timer mixtaped-wake.service
+systemctl --user enable --now mxtp.timer mxtp-wake.service
 loginctl enable-linger "$USER"
 ```
 
 ### Delegated update refused because the clock is not synchronized (Linux)
 
-On Linux, `mixtaped` checks `timedatectl` before accepting a delegated update to ensure delegation expiry checks are trustworthy. Fix NTP sync on the machine, send an owner-signed update, or set `MIXTAPE_SKIP_CLOCK_SYNC_CHECK=1` if the machine syncs time outside systemd.
+On Linux, `mxtp` checks `timedatectl` before accepting a delegated update to ensure delegation expiry checks are trustworthy. Fix NTP sync on the machine, send an owner-signed update, or set `MIXTAPE_SKIP_CLOCK_SYNC_CHECK=1` if the machine syncs time outside systemd.
 
 ### Newly paired machine refuses background updates
 
@@ -114,15 +114,15 @@ If your hub's updates already include signed `client_builds` digests, a freshly 
 ### "refused release …"
 
 - The machine trusts the passkeys it learned at pairing (plus newer passkeys introduced by updates signed by an already-trusted passkey). If you signed with a newly added passkey before the machine learned about it, send one update with an older passkey first — or pair the machine again.
-- If a machine is running a very old `mixtaped` build from before full-scope background sync, upgrade `mixtaped` on that machine or send an owner-signed update.
+- If a machine is running a very old `mxtp` build from before full-scope background sync, upgrade `mxtp` on that machine or send an owner-signed update.
 
 ### "… is your own folder or file" or "… was left alone"
 
-`mixtaped` never overwrites your own unmanaged files or symlinks. To let Mixtape take over links previously created by an older dotfiles script pointing into a folder (such as `~/Knowledge`), add `adopt = ["~/Knowledge"]` to `~/.config/mixtape/client.toml` (or pass `--adopt ~/Knowledge` to `mixtaped pair`).
+`mxtp` never overwrites your own unmanaged files or symlinks. To let Mixtape take over links previously created by an older dotfiles script pointing into a folder (such as `~/Knowledge`), add `adopt = ["~/Knowledge"]` to `~/.config/mixtape/client.toml` (or pass `--adopt ~/Knowledge` to `mxtp pair`).
 
 ### Skill links keep changing back
 
-Another dotfiles manager or old link script is still running on the machine and competing with `mixtaped`. Disable the older script or timer.
+Another dotfiles manager or old link script is still running on the machine and competing with `mxtp`. Disable the older script or timer.
 
 ## Saving edits
 
@@ -139,27 +139,27 @@ The hub requires root-owned `bubblewrap` (`/usr/bin/bwrap` or `/bin/bwrap`, or `
 
 ### `project_roots` outside `$HOME` fails on Linux
 
-`mixtaped.service` runs with `ProtectSystem=strict`. Run `mixtaped sandbox-paths` to print the `ReadWritePaths=` lines needed for paths outside `$HOME`, add them to your unit (or re-run the installer), and reload systemd (`systemctl --user daemon-reload`).
+`mxtp.service` runs with `ProtectSystem=strict`. Run `mxtp sandbox-paths` to print the `ReadWritePaths=` lines needed for paths outside `$HOME`, add them to your unit (or re-run the installer), and reload systemd (`systemctl --user daemon-reload`).
 
 ## Cookie sync
 
-Start with `mixtaped cookies doctor` on the machine. It prints counts only, never cookie names or values. See [Cookie Sync](/cookies/).
+Start with `mxtp cookies doctor` on the machine. It prints counts only, never cookie names or values. See [Cookie Sync](/cookies/).
 
 ### Nothing syncs
 
 Check `mxtp cookies doctor` first. On a sharing (**source**) machine, both keys must agree: local sharing consent (`mxtp cookies enable --source`) and a **Shares sign-ins** or **Both** role on the hub's **Cookies** page. On a receiving (**sink**) machine, only the hub's **Receives sign-ins** or **Both** role and an open synced Chromium browser (`mxtp cookies launch`) are needed. In **Only allowed sites** mode, nothing is read from browsers or synced until you add at least one site with **Add website** on `/cookies`.
 
-### "CDP on 127.0.0.1:9223: … Run `mixtaped cookies launch` …"
+### "CDP on 127.0.0.1:9223: … Run `mxtp cookies launch` …"
 
-No browser answers on the sink's DevTools port. Run `mixtaped cookies launch` (or click **Open synced browser** in Mixtape desktop) to open a dedicated Chromium profile listening on `127.0.0.1:9223` — note that Chrome/Chromium 136+ ignores `--remote-debugging-port` on the default profile directory unless a separate `--user-data-dir` is passed. Firefox-family browsers can't be sinks.
+No browser answers on the sink's DevTools port. Run `mxtp cookies launch` (or click **Open synced browser** in Mixtape desktop) to open a dedicated Chromium profile listening on `127.0.0.1:9223` — note that Chrome/Chromium 136+ ignores `--remote-debugging-port` on the default profile directory unless a separate `--user-data-dir` is passed. Firefox-family browsers can't be sinks.
 
 ### "refusing CDP port …: owned by another user"
 
-The browser listening on that port runs as a different OS user, so `mixtaped` won't send it anything. Start the browser as the same user that runs `mixtaped`, or pick a port no other user's browser uses.
+The browser listening on that port runs as a different OS user, so `mxtp` won't send it anything. Start the browser as the same user that runs `mxtp`, or pick a port no other user's browser uses.
 
 ### "… can't be decrypted here"
 
-A Chromium browser's cookies are encrypted with a key from the OS keyring. On macOS, choose **Allow** when the Keychain asks for the browser's Safe Storage after `mixtaped` starts (not **Always Allow**, which lets any program read that key without asking). On Linux, `mixtaped` reads the Secret Service through `secret-tool` (`libsecret`) and falls back to KDE KWallet (`kwallet-query`); check that one of those tools is installed and your login keyring is unlocked.
+A Chromium browser's cookies are encrypted with a key from the OS keyring. On macOS, choose **Allow** when the Keychain asks for the browser's Safe Storage after `mxtp` starts (not **Always Allow**, which lets any program read that key without asking). On Linux, `mxtp` reads the Secret Service through `secret-tool` (`libsecret`) and falls back to KDE KWallet (`kwallet-query`); check that one of those tools is installed and your login keyring is unlocked.
 
 ### Revoked, but still signed in
 

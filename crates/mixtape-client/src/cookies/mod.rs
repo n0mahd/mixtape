@@ -19,11 +19,11 @@
 //! - `firefox`, `chromium` (+ `keyring`): reading each family's store.
 //! - `wire`: the sync JSON. `ws` + `cdp`: `DevTools` over a WebSocket on 127.0.0.1;
 //!   `owner`: that the port's listener is this user's before anything is sent to it.
-//! - `sink_state`: what a sink injected. `doctor`, `cli`: `mixtaped cookies …`.
+//! - `sink_state`: what a sink injected. `doctor`, `cli`: `mxtp cookies …`.
 //!
-//! [`tick`] is one sync: `mixtaped daemon` runs one every [`TICK`] on its own thread
+//! [`tick`] is one sync: `mxtp daemon` runs one every [`TICK`] on its own thread
 //! ([`serve`]), keeping derived keyring keys and what it last sent in memory; a timer's
-//! `mixtaped run` runs one after its pass ([`once`]).
+//! `mxtp run` runs one after its pass ([`once`]).
 
 pub mod cdp;
 pub mod chromium;
@@ -55,7 +55,7 @@ use discover::{Os, Profile};
 use sink_state::{InjectedCookie, SinkState};
 use wire::{InCookie, SyncAnswer, SyncRequest};
 
-/// How often `mixtaped daemon` syncs cookies.
+/// How often `mxtp daemon` syncs cookies.
 pub const TICK: Duration = Duration::from_secs(30);
 
 /// One cookie read from a browser: its metadata and its value. The value's length and a
@@ -714,7 +714,7 @@ fn apply(
         Ok(c) => c,
         Err(e) => {
             t.problems.push(format!(
-                "cookies weren't injected: {e}. Run `mixtaped cookies launch` (or start Chromium with --remote-debugging-port={})",
+                "cookies weren't injected: {e}. Run `mxtp cookies launch` (or start Chromium with --remote-debugging-port={})",
                 local.cdp_port
             ));
             return;
@@ -805,7 +805,7 @@ pub fn probe_source(paths: &Paths, local: &CookiesConfig, os: Os) -> SourceStatu
 }
 
 /// Tells the hub this machine's consent and current browser readiness (after
-/// `mixtaped cookies enable` or `disable`), with nothing pushed and nothing asked for.
+/// `mxtp cookies enable` or `disable`), with nothing pushed and nothing asked for.
 /// Best effort.
 pub fn report_consent(paths: &Paths, config: &Config, source_status: Option<SourceStatus>) {
     let os = Os::here();
@@ -850,7 +850,7 @@ pub fn once(paths: &Paths) {
     }
 }
 
-/// `mixtaped daemon`'s cookie thread: a tick every [`TICK`], with keyring keys, cached
+/// `mxtp daemon`'s cookie thread: a tick every [`TICK`], with keyring keys, cached
 /// policy version and what it sent kept in memory between ticks. A problem is printed once,
 /// until it changes.
 pub fn serve(paths: &Paths) -> ! {

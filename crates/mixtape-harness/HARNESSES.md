@@ -54,7 +54,7 @@ Notes behind the table:
   Two things a person should know (geminicli.com/docs): `context.fileName` renames the home
   file too, so with `["AGENTS.md"]` set Gemini never reads Mixtape's `GEMINI.md` link; and its
   memory tool saves personal memories into `~/.gemini/GEMINI.md`, which through Mixtape's link
-  edits the local copy of the global file (mixtaped puts the copy back on its next run, so
+  edits the local copy of the global file (mxtp puts the copy back on its next run, so
   such a memory is lost) or replaces the link with a file of its own (then reported as the
   owner's). A change to `skills.disabled` takes effect at Gemini's next start.
 - Copilot CLI keeps its files in `$COPILOT_HOME` (default `~/.copilot`; Mixtape uses the
@@ -102,8 +102,8 @@ What Mixtape does with these (decisions 0078 and 0079):
 
 - A command or subagent is kept once, in Claude Code's format, at
   `<knowledge>/commands/<name>.md` and `<knowledge>/agents/<name>.md`. Where a harness reads
-  that format (Claude Code, Grok Build, and Pi for commands), mixtaped links the store file.
-  Otherwise `mixtape_harness::commands` renders the harness's own file, mixtaped writes it to
+  that format (Claude Code, Grok Build, and Pi for commands), mxtp links the store file.
+  Otherwise `mixtape_harness::commands` renders the harness's own file, mxtp writes it to
   its own folder (`~/.local/share/mixtape/sources/rendered/`) and links that, so every entry
   Mixtape makes in a harness folder is a link into its own folders, as for skills. An own
   file that holds the exact bytes of Mixtape's copy becomes the link; one that differs stays
@@ -130,7 +130,7 @@ is set up for the login.
 | Harness | File | Shape | Mixtape's entries | Source |
 |---|---|---|---|---|
 | Claude Code | `.claude/skills/mixtape-mcp`, a plugin folder Mixtape owns: `.claude-plugin/plugin.json` and `.mcp.json` | `{"mcpServers": {"<name>": {"type": "stdio", "command", "args", "env"}}}` | the whole folder; `plugin.json` names it `mixtape-mcp` with Mixtape's description, version `"<n>.0.0"` | verified (`e2e/lib/mcp-probe.mjs`, Claude Code 2.1.332): `claude -p /context` lists the plugin `mixtape-mcp@skills-dir` at version 1.0.0, the server `plugin:mixtape-mcp:<server>` connected, and the tool `mcp__plugin_mixtape-mcp_<server>__<tool>` |
-| Codex | `.codex/config.toml` | `[mcp_servers.<name>]` with `command`, `args`, and `[mcp_servers.<name>.env]` | header lines end `# mixtape:<name>`, and mixtaped's record `~/.local/state/mixtape-client/codex-mcp.json` (name → what it wrote) | verified (`e2e/lib/mcp-probe.mjs`, Codex 0.172.0): `codex mcp list` lists the table; `codex mcp add` keeps its command, args and env but drops the `# mixtape:` comments and any unknown key, so the record is what keeps it Mixtape's, and mixtaped puts the mark back |
+| Codex | `.codex/config.toml` | `[mcp_servers.<name>]` with `command`, `args`, and `[mcp_servers.<name>.env]` | header lines end `# mixtape:<name>`, and mxtp's record `~/.local/state/mixtape-client/codex-mcp.json` (name → what it wrote) | verified (`e2e/lib/mcp-probe.mjs`, Codex 0.172.0): `codex mcp list` lists the table; `codex mcp add` keeps its command, args and env but drops the `# mixtape:` comments and any unknown key, so the record is what keeps it Mixtape's, and mxtp puts the mark back |
 | OpenCode | `.config/opencode/opencode.jsonc` (never `opencode.json`, which OpenCode rewrites) | `"mcp": {"<name>": {"type": "local", "command": [cmd, ...args], "environment", "enabled": true}}` | one line each, ending `// mixtape:<name>` | docs (opencode.ai/docs/mcp-servers); not run |
 | Pi | `.pi/agent/mcp.json` | `{"mcpServers": {"<name>": {"command", "args", "env"}}}` | names listed under top-level `"mixtape:mcpServers"` | verified (`e2e/lib/mcp-probe.mjs`, Pi 1.7.0): `pi mcp list` lists the server with the extra key present, and `pi mcp add` keeps the key |
 | Antigravity | `.gemini/config/mcp_config.json` (may exist as an empty file, read as `{}`) | `{"mcpServers": {"<name>": {"command", "args", "env"}}}` | names listed under top-level `"mixtape:mcpServers"` | verified (`e2e/lib/mcp-probe.mjs`, Antigravity CLI 1.5.19): `agy mcp list` lists the server with the extra key present, and `agy mcp add` keeps the key (reordering keys) |
@@ -140,7 +140,7 @@ is set up for the login.
 | Grok Build | later: `[mcp_servers.<name>]` in `.grok/config.toml` | Codex's shape | not written yet | verified (file) |
 
 Hub and remote servers (`kind = "hub"` and `"remote"`) reach an agent as the hub's
-gateway, `<hub>/gateway/<name>`, with this login's gateway token read from a file mixtaped
+gateway, `<hub>/gateway/<name>`, with this login's gateway token read from a file mxtp
 keeps in `~/.local/state/mixtape-client/gateway/` (0600): never the token itself, never an
 upstream key. Only agents that read a token from a file get them.
 
@@ -159,7 +159,7 @@ Notes behind the table:
   by hand in Claude Code; remove it there to avoid duplicates"), since the plugin's copy
   has other tool names and both would run.
 - The plugin folder sits in `.claude/skills` but holds no `SKILL.md`, so no harness that
-  reads that folder takes it for a skill; mixtaped's skill links and the hub's harness scan
+  reads that folder takes it for a skill; mxtp's skill links and the hub's harness scan
   skip it by name. `plugin.json`'s `version` goes up by one whenever the server list
   changes. A folder of that name that isn't Mixtape's (another `plugin.json`, or other
   files) is reported and left alone.
@@ -167,12 +167,12 @@ Notes behind the table:
   as it is, gets no Mixtape copy beside it, and is reported. OpenCode's `opencode.json` is
   also read for such names, since OpenCode merges it with the `.jsonc`.
 - `~/` and `$HOME/` at the start of a command, an argument, an env value or a `requires`
-  path become the login's home when mixtaped writes the entry; nothing else is expanded.
-- T3 Code user themes and keybindings (zero-fork): when `~/.t3` exists, mixtaped links
+  path become the login's home when mxtp writes the entry; nothing else is expanded.
+- T3 Code user themes and keybindings (zero-fork): when `~/.t3` exists, mxtp links
   the built-in `Mixtape Light` and `Mixtape Dark` themes (`~/.local/share/mixtape/builtin-t3-themes/`)
   plus any valid `<knowledge>/t3/themes/<slug>.json` files into `.t3/userdata/themes/`
   (owner themes override built-ins of the same slug). When `<knowledge>/t3/keybindings.json`
-  exists and is a valid JSON array of objects, mixtaped links it into
+  exists and is a valid JSON array of objects, mxtp links it into
   `.t3/userdata/keybindings.json` without clobbering a divergent local file; when absent,
   any local `keybindings.json` is never touched. Machine-local T3 state
   (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `providers/`,
@@ -236,7 +236,7 @@ the owner's T3 Code (`apps/server/src/skills/*SkillSettings.ts`, branch
 | Copilot CLI | home `.copilot/settings.json`; no repo file | `"disabledSkills": ["<name>"]}`, any letter case | names listed under top-level `"mixtape:disabledSkills"` | verified: `copilot skill list` on 1.0.117 with a throwaway home marks a listed name `(disabled)` and reads a file with comments and trailing commas; `copilot skill disable` and `enable` keep the extra key but drop comments and sort the keys |
 | Antigravity, Amp, Muse, Grok Build, Cursor, Kiro | none | no per-skill setting in their docs (T3 found the same for Antigravity and Grok); Cursor's bundle has none (its editor's skill toggles aren't in a file); Kiro's `permissions.yaml` has a `skill` capability whose matching isn't documented | reported as `stuck_on` | docs; T3; Cursor's bundle |
 
-Every format marks Mixtape's entries in the file itself, so mixtaped needs no record of its
+Every format marks Mixtape's entries in the file itself, so mxtp needs no record of its
 own of what it switched off, and an owner's entry made before Mixtape wanted the same skill
 off is never taken for Mixtape's. An entry of the owner's
 for a skill, on or off, is left as it is and Mixtape adds none beside it.
@@ -371,6 +371,6 @@ loaded where the project has no CLAUDE.md; by its instructionFiles option, loade
 CLAUDE.md, left out, or with the project instructions dropped". The `@builtin` suffix is
 from the T3 table only.
 
-Not checked: whether Amp reads both of its home files (mixtaped links both, which would
+Not checked: whether Amp reads both of its home files (mxtp links both, which would
 load the global file twice), and whether Grok Build expands Claude's `@<path>` imports in
 `~/.claude/CLAUDE.md` (the table assumes not, so Grok reaches Global only through a link).

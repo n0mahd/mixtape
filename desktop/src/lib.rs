@@ -4,7 +4,7 @@
 //! and a small "This machine" window that pairs it and shows how it syncs.
 //!
 //! For machine sync it holds no Mixtape logic of its own: it runs the real `mxtp` binary
-//! for everything that changes this machine, and reads mixtaped's files (never its token)
+//! for everything that changes this machine, and reads mxtp's files (never its token)
 //! for what it shows.
 
 pub mod agents;

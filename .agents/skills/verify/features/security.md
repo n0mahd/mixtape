@@ -1,10 +1,10 @@
 # Security
 
 The threats in `documents/architecture.md`, the trust model, `documents/guide/security.md`
-and the debt register's security notes, each driven against a real hub and a real mixtaped.
+and the debt register's security notes, each driven against a real hub and a real mxtp.
 These journeys play attackers, so they use raw HTTP (`request`, `rawRequest`); each test
 says which attacker it plays. They assert through public interfaces only (HTTP, the UI,
-mixtaped, git remotes), never the hub's file layout: a compromised hub is played by
+mxtp, git remotes), never the hub's file layout: a compromised hub is played by
 intercepting `GET /api/release` at the test proxy (`interceptRelease`), and expiry is
 driven by a clock shim (`e2e/lib/clock-shim.c`, `restartHubWithClock`, `advanceClock`).
 Only the secrets journey looks at files on disk, because leaked files are its subject. Tests marked `test.fail()` carry a `bug` annotation and are expected to fail
@@ -67,11 +67,11 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 
 | Threat / promise | Proven by |
 |---|---|
-| Hub compromise: the hub can't sign | `updates.spec.mjs`: edited update bytes refused; update signed by a key the machine never enrolled refused (with a control signed by the owner's key, accepted); `send.spec.mjs`: a stolen session can't finish a send without the passkey, and an old owner assertion can't sign a new update. Background sync's delegation (`POST /delegation/start`, `POST /delegation/finish`, Pause via `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status`; also signed by the sign-in tap) requires a passkey tap, ends everywhere with Pause's revocation epoch, and can never change the trusted passkeys or mixtaped builds on any client (`crates/mixtape-verify/tests/verify.rs`, `crates/mixtape-client/tests/full_delegation.rs`, `crates/mixtape-client/tests/delegation.rs`, `crates/mixtape-web/src/delegation.rs`) |
+| Hub compromise: the hub can't sign | `updates.spec.mjs`: edited update bytes refused; update signed by a key the machine never enrolled refused (with a control signed by the owner's key, accepted); `send.spec.mjs`: a stolen session can't finish a send without the passkey, and an old owner assertion can't sign a new update. Background sync's delegation (`POST /delegation/start`, `POST /delegation/finish`, Pause via `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status`; also signed by the sign-in tap) requires a passkey tap, ends everywhere with Pause's revocation epoch, and can never change the trusted passkeys or mxtp builds on any client (`crates/mixtape-verify/tests/verify.rs`, `crates/mixtape-client/tests/full_delegation.rs`, `crates/mixtape-client/tests/delegation.rs`, `crates/mixtape-web/src/delegation.rs`) |
 | Passkey enrolment | `enrolment.spec.mjs`: first-run window closes after 30m (`mxtp hub setup`), setup link expires after 15m; first run claimed once; enrol needs a session and its CSRF token once a passkey exists; setup link works once |
 | Another tailnet device | `socket.spec.mjs` (no login, near-miss logins, stranger login, forged header replaced by the proxy, no first-run enrolment, socket 0600 in a 0700 folder); `sessions.spec.mjs`; `secrets.spec.mjs` (API tokens) |
-| A taken-over hub reaching machines over SSH | The hub runs no SSH: `distribute/cli.spec.mjs` (the old `/machines/pair/ssh` route answers 404, `mixtape-hub add-machine` gone, nothing reaches ssh); installs over SSH run only from the owner's computer with `mixtaped machines add` |
-| Poisoned content (skills, memory, hooks) | `paths.spec.mjs` (sanitised rendering, CSP stops a beacon, editor shows text; the content scanner's flag in Home's To review, on the skills and memory rows and each page, and on the check before sending; escaping hook flagged on the hub and never installed by mixtaped) |
+| A taken-over hub reaching machines over SSH | The hub runs no SSH: `distribute/cli.spec.mjs` (the old `/machines/pair/ssh` route answers 404, `mixtape-hub add-machine` gone, nothing reaches ssh); installs over SSH run only from the owner's computer with `mxtp machines add` |
+| Poisoned content (skills, memory, hooks) | `paths.spec.mjs` (sanitised rendering, CSP stops a beacon, editor shows text; the content scanner's flag in Home's To review, on the skills and memory rows and each page, and on the check before sending; escaping hook flagged on the hub and never installed by mxtp) |
 | Secret leaks | `secrets.spec.mjs`: passkey private key, session cookie, CSRF token and used pairing code appear in no file of the world; each token only in its own 0600 machine file; hub state 0600/0700 |
 | Bad client writes | `updates.spec.mjs`: every refusal leaves the machine's files byte-identical; `paths.spec.mjs` |
 | Replay of an old release | `updates.spec.mjs`: update 1 after update 2 refused (no rollbacks); update 1 relabelled as 3 refused |
@@ -80,7 +80,7 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 | Live parts of a page (filters, polled lists, parts loaded later) | `live-swap.spec.mjs`: a hostile skill description stays text after a live filter and its drawer; a swapped fragment's `<script>` and inline handler never run; a cross-origin `data-poll`, `data-live` or `data-load` asks the other origin nothing; Back reloads; without script the filters are plain GETs |
 | Signed-in pages kept in the browser by the installable app | `headers.spec.mjs`: `/sw.js` carries the headers, registers at scope `/`, serves no response itself (`fromServiceWorker()` false) and leaves CacheStorage empty after browsing signed in |
 | Sessions last 12 hours; passkey ceremonies 5 minutes; an unsigned Send 10 minutes | `expiry.spec.mjs`: a session survives a hub restart at 11 h 50 and writes, then is refused (403, pages signed out) after 12 h and stays refused after another restart; a sign-in and an added passkey finished after 5 minutes are refused with a clear message, a Send signed after 10 minutes is refused and stores nothing; each has a just-inside-the-window control that works |
-| Install script checks the download | `distribute/install.spec.mjs`: a tampered mixtaped download is refused: non-zero exit, nothing installed, no pairing, no units, the binary never runs, and the same pairing code still works with the genuine build; a hub with only another architecture's build says so and spends nothing |
+| Install script checks the download | `distribute/install.spec.mjs`: a tampered mxtp download is refused: non-zero exit, nothing installed, no pairing, no units, the binary never runs, and the same pairing code still works with the genuine build; a hub with only another architecture's build says so and spends nothing |
 | One-time pairing codes, 15 minutes | `pairing.spec.mjs`: single use, wrong codes, wrong hub address doesn't spend a code, 5/min rate limit, 20-wrong void, expiry (with a 14-minute control) |
 | Per-machine tokens, removable | `secrets.spec.mjs`: missing/malformed/unknown/cross-kind tokens refused; unpaired machine loses access; revoked CLI token stops working |
 | Socket open to others | `socket.spec.mjs`: the hub exits for folders 0755, 0770, 0701, 0707 |
@@ -93,14 +93,14 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 - Send: any save, sent by background sync once the passkey was checked; while sync is
   paused, Settings → Updates → **Send update** (one passkey tap).
 - Pair: Machines → **Pair** shows `curl … | sh -s -- <code>`; the journeys run
-  `mixtaped pair <hub> <code>` with that code.
+  `mxtp pair <hub> <code>` with that code.
 - CLI token: Settings → CLI tokens → name → **Create token**; revoke with the bin icon.
 - Unpair: Machines → **Unpair** on a client row.
 - Problems: the front page's **To Review**; hooks show **Script missing**.
 
 ## Journeys
-- `e2e/journeys/security/gateway.spec.mjs` (MCP part 2; desktop only): a machine's gateway token reaches only the servers its `machines` list allows and only their `tools`, and each key goes only to its own server (with positive controls); an unsent edit to mcp.toml is never served (a repointed address gets no request, so no key; a new server isn't reachable); the use log holds no arguments or results, and no key is in any file, git history or page; no token, a made-up one or a mixtaped token is refused at the gateway, and a gateway token can't fetch updates.
-- `e2e/journeys/security/mcp.spec.mjs` (MCP slice 1; desktop only, nothing depends on the width): a key typed into the MCP form reaches no file, commit or log; a key held by a server set up by hand stays in that one file after Send and a mixtaped run; a server written into mcp.toml outside Mixtape is shown on "Check before sending" before it can be signed, with a right-to-left override shown as `\u{202E}`; a server pushed while the check page is open is not sent, and waits for its own look.
+- `e2e/journeys/security/gateway.spec.mjs` (MCP part 2; desktop only): a machine's gateway token reaches only the servers its `machines` list allows and only their `tools`, and each key goes only to its own server (with positive controls); an unsent edit to mcp.toml is never served (a repointed address gets no request, so no key; a new server isn't reachable); the use log holds no arguments or results, and no key is in any file, git history or page; no token, a made-up one or an mxtp token is refused at the gateway, and a gateway token can't fetch updates.
+- `e2e/journeys/security/mcp.spec.mjs` (MCP slice 1; desktop only, nothing depends on the width): a key typed into the MCP form reaches no file, commit or log; a key held by a server set up by hand stays in that one file after Send and an mxtp run; a server written into mcp.toml outside Mixtape is shown on "Check before sending" before it can be signed, with a right-to-left override shown as `\u{202E}`; a server pushed while the check page is open is not sent, and waits for its own look.
 - `e2e/journeys/security/hub-sandbox.spec.mjs` (desktop; screenshots at 1280 and 390, light and dark): a compromised hub-run MCP server, set up through the real hub with its key and sent in a signed update, tries to read the keystore identity, its own key's age file, `hub.toml`, the knowledge, skills and projects folders and `~/.ssh` and reads none; of the state folder it sees only `mcp-servers`; its tool call through the gateway still works and its key arrived; the check page flags it, by a red "!", with "Runs on the hub. Can use the network, read what Mixtape shows, and reach other services on this machine." (also the title of its "Hub" mark on the MCP page); a fake `bwrap` first on the hub's PATH is never run; the child's environment holds none of the hub's (its config path, `STATE_DIRECTORY`, a token) and a PATH of only folders it can see; the MCP page shows no warning.
 - `e2e/journeys/security/hub-sandbox-refused.spec.mjs` (desktop; screenshots at 1280 and 390, light and dark): a hub whose PATH has no `bwrap` logs that hub-run servers won't start, never starts one (not even its folder), and the MCP page marks it with a red "!" titled "Not started: this hub can't isolate servers (install bubblewrap)"; also the short Outside Mixtape notes.
 - `e2e/journeys/security/sessions.spec.mjs`: cookies are HttpOnly, Secure, SameSite=Strict and host-only; every write is refused without a session, with a wrong CSRF token, or from another origin (15 routes × 8 attempts, plus a control); passkey ceremonies refuse another origin; a cross-site form in the owner's own browser can't write; the owner can find Sign out on every width; signing out ends the session: the old cookie replayed is refused.
@@ -122,11 +122,11 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
   Machines page listing each machine's refusal reason, To Review listing skipped links
   and the escaping hook, the poisoned pages rendered inert, a stranger refused, the
   framed hub replaced by Chromium's error page.
-- Side effects asserted: mixtaped's exit code and its "refused release N: …" line; a hash
+- Side effects asserted: mxtp's exit code and its "refused release N: …" line; a hash
   of every file in the machine's home before and after a refused run; the hub state
   folder and each repo's HEAD before and after 128 refused writes; files under the world
   root searched for each secret; file modes of the state folder and token files.
-- Annotations: `mixtaped said` (substitution case), `mixtaped` (paths), `frame url`, and
+- Annotations: `mxtp said` (substitution case), `mxtp` (paths), `frame url`, and
   `bug` on expected failures.
 
 ## Paper only: green here doesn't mean covered
@@ -143,10 +143,10 @@ says why, so a green run isn't read as proof of them.
   fake `ssh` runs whatever it is given.
 - **`Secret<T>` (no Debug/Display/Serialize, zeroed on drop)**: a type-level rule; the
   secrets journey only sees what reaches a file or log, not values held in memory.
-- **Atomic writes in mixtaped**: nothing injects a crash mid-write, so a non-atomic write
+- **Atomic writes in mxtp**: nothing injects a crash mid-write, so a non-atomic write
   would still pass every journey.
-- **mixtaped's own tree-hash comparison**: git's object check refuses a tampered tree
-  first, so removing mixtaped's comparison fails no journey.
+- **mxtp's own tree-hash comparison**: git's object check refuses a tampered tree
+  first, so removing mxtp's comparison fails no journey.
 - **Supply chain (cargo-deny, locked deps, pinned actions, signed binaries)**: outside
   what an end-to-end run can exercise.
 - **Content scanner patterns**: the journeys check that flags show and never block; each
@@ -155,7 +155,7 @@ says why, so a green run isn't read as proof of them.
   not end to end.
 
 ## Gaps
-- mixtaped's own tree-hash comparison is not reached: an object stored under the pinned id
+- mxtp's own tree-hash comparison is not reached: an object stored under the pinned id
   is refused earlier by git's object hash check. Reaching it needs a SHA-1 collision.
 - Install builds aren't signed yet (debt register): the checksum arrives in the script
   over the same connection as the binary, so the journey covers a swapped download, not a
@@ -165,12 +165,12 @@ says why, so a green run isn't read as proof of them.
   separately.
 
 ## Gotchas
-- mixtaped must run asynchronously: the proxy runs in the test's own event loop, so a
-  synchronous mixtaped that talks to the hub deadlocks. These specs use `mixtaped(m, ...)`
+- mxtp must run asynchronously: the proxy runs in the test's own event loop, so a
+  synchronous mxtp that talks to the hub deadlocks. These specs use `mxtp(m, ...)`
   from `e2e/lib/security.mjs`.
 - Before restarting a stopped hub, delete its stale socket, or the wait for the socket
   returns before the new hub listens.
-- mixtaped writes nothing on a machine without a harness; `pairedMachine` creates
+- mxtp writes nothing on a machine without a harness; `pairedMachine` creates
   `~/.claude` so a run has something to write.
 - To make a pinned commit unreachable, amend it (rewrite history); a commit on top keeps
   it reachable and `git gc` won't prune it.

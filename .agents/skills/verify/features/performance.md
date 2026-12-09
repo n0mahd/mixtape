@@ -29,12 +29,12 @@ and apply.
 - Time to first render (first contentful paint) and load (Navigation Timing) of every
   screen, read cold (after the 3 s store cache expires).
 - Save → commit with send-on-save switched off, then Send (start → finish).
-- `mixtaped pair` with a code from `mixtape-hub pair-code`, then one timed `mixtaped run` that
+- `mxtp pair` with a code from `mixtape-hub pair-code`, then one timed `mxtp run` that
   places all 300 bulk skills in `~/.claude/skills`.
 
 ## How to get to it (owner's view)
 Skills → a skill →
-Edit → Save; front page → Send. On the machine: the install command's code, then mixtaped.
+Edit → Save; front page → Send. On the machine: the install command's code, then mxtp.
 
 ## Journeys
 - `e2e/journeys/perf/big-store.spec.mjs`: `a big store stays quick to read, save, send and apply`.
@@ -42,10 +42,10 @@ Edit → Save; front page → Send. On the machine: the install command's code, 
 ## Evidence
 `target/verify/<run>/perf.json` (per project), compared with `e2e/perf-baseline.json`:
 a number fails only when it is over 2× its baseline and over a floor (1 s for page
-timings, 2 s Save, 3 s Send and mixtaped run). Screenshots of the bulk skills list, the
-save and the send; `mixtaped-run.txt` holds the run's output.
+timings, 2 s Save, 3 s Send and mxtp run). Screenshots of the bulk skills list, the
+save and the send; `mxtp-run.txt` holds the run's output.
 First recorded numbers (desktop): pages 88–363 ms to load, Save 175 ms, Send 311 ms,
-`mixtaped run` 284 ms.
+`mxtp run` 284 ms.
 
 ## Gaps
 - The Debt register's "batched git status" item isn't visible: Save checks `git status`
@@ -55,9 +55,9 @@ First recorded numbers (desktop): pages 88–363 ms to load, Save 175 ms, Send 3
   hence the wide tolerance.
 
 ## Gotchas
-- `machine().mixtaped()` used execFileSync, which blocked this process's event loop and with
+- `machine().mxtp()` used execFileSync, which blocked this process's event loop and with
   it the world's proxy, so `pair` and `run` fail with "error sending request". Use
-  `mixtapedAsync` from `e2e/lib/screens.mjs`.
+  `mxtpAsync` from `e2e/lib/screens.mjs`.
 - Run it alone with `npm run perf` (one worker, desktop): beside other workers a 300-skill page took 1.2 s against 0.2 s alone.
 - Re-record with `MIXTAPE_PERF_RECORD=1` and say why in the commit.
 - The journey creates `~/.claude` on the machine so Claude Code counts as installed and the skills have somewhere to go.

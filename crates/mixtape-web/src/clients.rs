@@ -1,4 +1,4 @@
-//! Paired machines: each client (mixtaped, one per machine and OS account) has its own
+//! Paired machines: each client (mxtp, one per machine and OS account) has its own
 //! token, kept here only as a hash, and its last report.
 
 use std::path::PathBuf;
@@ -18,8 +18,8 @@ pub struct Client {
     pub paired: u64,
     pub last_seen: Option<u64>,
     pub report: Option<Report>,
-    /// The mixtaped build it last ran, such as `0.1.0`: from its report, or from the
-    /// `User-Agent: mixtaped/<version>` of its last request (older builds too). Absent
+    /// The mxtp build it last ran, such as `0.1.0`: from its report, or from the
+    /// `User-Agent: mxtp/<version>` (or legacy `mixtaped/<version>`) of its last request. Absent
     /// until it has been in touch since the hub learned to keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_version: Option<String>,
@@ -33,7 +33,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Its mixtaped is older than this hub's protocol (or hasn't said which it speaks), so
+    /// Its mxtp build is older than this hub's protocol (or hasn't said which it speaks), so
     /// it refuses an update signed under a never-expiring delegation until it is updated.
     #[must_use]
     pub fn needs_newer_client(&self) -> bool {
@@ -41,7 +41,7 @@ impl Client {
     }
 }
 
-/// The paired machines (by name, once each, sorted) whose mixtaped won't accept a
+/// The paired machines (by name, once each, sorted) whose mxtp build won't accept a
 /// never-expiring delegation yet ([`Client::needs_newer_client`]).
 #[must_use]
 pub fn older_machines(list: &[Client]) -> Vec<String> {
@@ -55,10 +55,10 @@ pub fn older_machines(list: &[Client]) -> Vec<String> {
     names
 }
 
-/// Which mixtaped a request came from, as its headers say.
+/// Which mxtp build a request came from, as its headers say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Build {
-    /// From `User-Agent: mixtaped/<version>`, which every mixtaped sends.
+    /// From `User-Agent: mxtp/<version>` (or legacy `mixtaped/<version>`), which every client sends.
     pub version: Option<String>,
     /// From `X-Mixtape-Protocol`, which only protocol 2 and later send.
     pub protocol: Option<u32>,
@@ -70,7 +70,10 @@ impl Build {
         let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
         Self {
             version: text(header::USER_AGENT.as_str())
-                .and_then(|ua| ua.strip_prefix("mixtaped/"))
+                .and_then(|ua| {
+                    ua.strip_prefix("mxtp/")
+                        .or_else(|| ua.strip_prefix("mixtaped/"))
+                })
                 .and_then(version_text),
             protocol: text(PROTOCOL_HEADER).and_then(|p| p.trim().parse().ok()),
         }
@@ -90,7 +93,7 @@ fn version_text(raw: &str) -> Option<String> {
 }
 
 /// A client checking in with nothing new rewrites `clients.json` at most this often
-/// (seconds), so mixtaped's every-minute run isn't a disk write on the hub each time. A
+/// (seconds), so mxtp's every-minute run isn't a disk write on the hub each time. A
 /// hub restart can lose up to this much of `last_seen`.
 const SEEN_EVERY: u64 = 60;
 
@@ -218,7 +221,7 @@ impl Clients {
     /// Registers a machine and returns its id, token and the name it is known by.
     ///
     /// `replaces` is the token of the client this login was paired as before, sent by
-    /// `mixtaped pair` when it pairs again with the same hub: that client (and only that
+    /// `mxtp pair` when it pairs again with the same hub: that client (and only that
     /// one) is replaced, so a machine pairing again doesn't leave its old entry behind. No
     /// other client is ever removed. A different machine and account that arrives under a
     /// name already paired for that account (images and installers leave many machines
@@ -289,7 +292,7 @@ impl Clients {
             .cloned()
     }
 
-    /// Records a client's report (and that it was seen), and which mixtaped it runs: the
+    /// Records a client's report (and that it was seen), and which mxtp build it runs: the
     /// report's word for it, else its request's headers (`build`). When nothing but the
     /// time moved (no report, or the same one again, from the same build), `clients.json`
     /// is rewritten at most once a minute per client; the newer time stays in memory in
@@ -699,17 +702,13 @@ mod tests {
             }
             h
         };
-        // An older mixtaped names its build in its user agent and nothing else.
+        // A legacy mixtaped build names its version in its user agent and nothing else.
         clients
             .record(&old.id, None, &Build::of(&headers("mixtaped/0.0.9", None)))
             .unwrap();
-        // A current one also says its protocol, in its headers and its report.
+        // A current mxtp build also says its protocol, in its headers and its report.
         clients
-            .record(
-                &new.id,
-                None,
-                &Build::of(&headers("mixtaped/0.1.0", Some("2"))),
-            )
+            .record(&new.id, None, &Build::of(&headers("mxtp/0.1.0", Some("2"))))
             .unwrap();
         let on_disk = |id: &str| {
             Clients::open(tmp.path())
@@ -747,7 +746,7 @@ mod tests {
         assert_eq!(older_machines(&clients.list()), ["pi"]);
 
         // Something that isn't a version is never kept.
-        assert_eq!(Build::of(&headers("mixtaped/<script>", None)).version, None);
+        assert_eq!(Build::of(&headers("mxtp/<script>", None)).version, None);
         assert_eq!(Build::of(&headers("curl/8.0", Some("x"))), Build::default());
         // A clients.json from before keeps loading.
         let before = r#"[{"id":"c","machine":"m","user":"u","token_hash":"x","paired":0,"last_seen":null,"report":null}]"#;

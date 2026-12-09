@@ -1,4 +1,4 @@
-//! The artifacts API for `mixtaped artifacts` and paired machines (decision 0111): bearer
+//! The artifacts API for `mxtp artifacts` and paired machines (decision 0111): bearer
 //! routes that speak [`mixtape_core::artifacts::wire`] as JSON.
 //!
 //! Who calls decides what they may do ([`Caller`]):

@@ -5,7 +5,7 @@
 # entry with desktop-file-validate (desktop-file-utils, added here with git; a full
 # upgrade, since Arch doesn't support partial ones). Headless otherwise: no display, and
 # no polkit, so logind refuses mix's own lingering; the journeys check the install says so
-# and that mixtaped waits for a login after a reboot.
+# and that mxtp waits for a login after a reboot.
 # @SSH_PUBLIC_KEY@ is replaced at bake time with the cache's own throwaway key.
 hostname: mixtape-arch
 ssh_pwauth: false

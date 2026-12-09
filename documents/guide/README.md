@@ -15,13 +15,13 @@ Mixtape is early software by one developer: expect breaking changes.
 
 - **The hub** runs on one Linux machine you pick. You open its web page from any device
   on your Tailscale network (your "tailnet"). Nothing is on the public internet.
-- **mixtaped** runs on each machine, as your own account. `mixtaped wake` applies new
+- **mxtp** runs on each machine, as your own account. `mxtp wake` applies new
   updates within a second or two, and a 1-minute systemd user timer (launchd agent on
   macOS) stays active as a fallback.
 - **Everything is stored in git.** Every save is a commit, so nothing is lost and any
   change can be undone.
 - **Your passkey authorises changes.** Reading needs only your Tailscale login. Sign in
-  once with your passkey to turn on background sync; passkey changes, new `mixtaped`
+  once with your passkey to turn on background sync; passkey changes, new `mxtp`
   builds, and sensitive account actions always ask for a fresh passkey tap.
 
 ## Pages
@@ -43,9 +43,9 @@ Optional features are documented on the docs site:
 ## What works today
 
 - Viewing and editing skills, instruction files, memory, hooks, subagents and MCP servers
-  in the hub, via `mixtaped` CLI, or via the built-in `mixtape` MCP server.
+  in the hub, via `mxtp` CLI, or via the built-in `mixtape` MCP server.
 - Encrypted MCP secrets keystore and sandboxed hub-run (`bubblewrap`) and remote MCP gateway.
-- mixtaped on Linux (x86_64 and ARM) and macOS (Apple silicon and Intel), with signed
-  self-updates and Local Mixtape (`mixtaped ui`).
+- mxtp on Linux (x86_64 and ARM) and macOS (Apple silicon and Intel), with signed
+  self-updates and Local Mixtape (`mxtp ui`).
 - Optional cookie sync (Settings → Cookies) and Artifacts (Settings → Artifacts), both off
   by default.

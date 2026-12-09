@@ -3,7 +3,7 @@
 //! Pure, like `hooks` and `switches`: current bytes plus the desired servers give a
 //! [`Change`]. Only entries Mixtape wrote are touched; an entry of the owner's with the
 //! same name as one of Mixtape's is left as it is and named in [`McpRender::hand_made`], so
-//! mixtaped can report it. Running a format on its own output gives [`Change::Unchanged`].
+//! mxtp can report it. Running a format on its own output gives [`Change::Unchanged`].
 //!
 //! - Claude Code: Mixtape doesn't edit `~/.claude.json` (Claude rewrites it all the time).
 //!   It owns a plugin folder in Claude's skills folder, [`CLAUDE_PLUGIN_DIR`], holding
@@ -77,7 +77,7 @@ impl McpEntry {
 }
 
 /// How an agent reaches one server through the hub's gateway: its URL, and the files
-/// mixtaped keeps this machine's gateway token in (0600). Each agent is pointed at the file
+/// mxtp keeps this machine's gateway token in (0600). Each agent is pointed at the file
 /// in the form it reads: Claude Code runs `headersHelper` (`cat` of a JSON headers file),
 /// `OpenCode` fills `{file:<token>}` in, Pi runs a header value that starts with `!`. The
 /// token itself is never written into an agent's config.
@@ -115,7 +115,7 @@ pub struct McpRender {
     pub hand_made: Vec<String>,
 }
 
-/// What mixtaped remembers of the Codex servers it wrote: name → fingerprints of what it
+/// What mxtp remembers of the Codex servers it wrote: name → fingerprints of what it
 /// wrote ([`fingerprint`]). Codex drops Mixtape's comment marks when it rewrites its file.
 pub type Known = BTreeMap<String, BTreeSet<String>>;
 
@@ -157,7 +157,7 @@ pub fn render_mcp(
     render_mcp_known(kind, current, servers, leave, &Known::new())
 }
 
-/// [`render_mcp`] with what mixtaped remembers of the Codex servers it wrote, for a Codex file
+/// [`render_mcp`] with what mxtp remembers of the Codex servers it wrote, for a Codex file
 /// that Codex rewrote itself.
 ///
 /// # Errors

@@ -1,11 +1,11 @@
-//! What mixtaped carries for Artifacts while it is on in the signed update
+//! What mxtp carries for Artifacts while it is on in the signed update
 //! (`mixtape/artifacts.toml`, decision 0111): the `mixtape-artifacts` skill, and a
 //! `PostToolUse` hook that reminds an agent which just wrote a page to publish it and give
 //! the user the hub link rather than a file path.
 //!
 //! The hook runs nothing it was sent: its command is a wrapper,
 //! `~/.local/share/mixtape/builtin-hooks/artifacts/run.sh` (0555), whose one line runs this
-//! signed mixtaped as `mixtaped artifacts nudge`. The nudge reads the harness's event on
+//! signed mxtp as `mxtp artifacts nudge`. The nudge reads the harness's event on
 //! stdin, never blocks and always exits 0; it says something only for an `.html`, `.htm`
 //! or `.svg` written outside a git work tree (or anywhere under the temp folder).
 //!
@@ -33,7 +33,7 @@ pub const NAME: &str = "mixtape-artifacts";
 pub const SKILL_MD: &str = include_str!("../assets/artifacts-skill/SKILL.md");
 
 /// What the nudge tells the agent.
-pub const NUDGE: &str = "Mixtape Artifacts is on: publish with `mixtaped artifacts publish <dir> --slug <s>` (or `publish_artifact`) and give the user the hub link, not the file path.";
+pub const NUDGE: &str = "Mixtape Artifacts is on: publish with `mxtp artifacts publish <dir> --slug <s>` (or `publish_artifact`) and give the user the hub link, not the file path.";
 
 /// The tools whose writes the hook hears about.
 pub const MATCHER: &str = "Write|Edit|MultiEdit";
@@ -66,7 +66,7 @@ pub fn wrapper(builtin_hooks: &Path) -> PathBuf {
 /// The `mxtp` binary the wrapper runs: the installed `~/.local/bin/mxtp` (which a signed
 /// self-update repoints) when there is one, else this very binary.
 #[must_use]
-pub fn mixtaped(home: &Path) -> Option<PathBuf> {
+pub fn mxtp_bin(home: &Path) -> Option<PathBuf> {
     let installed = home.join(".local/bin/mxtp");
     if installed.exists() {
         return Some(installed);
@@ -147,9 +147,9 @@ pub fn add(
         return;
     }
     let script = wrapper(&paths.builtin_hooks);
-    let Some(text) = mixtaped(&paths.home).as_deref().and_then(wrapper_text) else {
+    let Some(text) = mxtp_bin(&paths.home).as_deref().and_then(wrapper_text) else {
         problems.push(format!(
-            "couldn't find a mixtaped path to run for the built-in {NAME} hook"
+            "couldn't find an mxtp path to run for the built-in {NAME} hook"
         ));
         return;
     };
@@ -163,7 +163,7 @@ pub fn add(
     desired.hooks.push(hook(&script));
 }
 
-/// `mixtaped artifacts nudge`: reads the event on stdin and prints the nudge when it is
+/// `mxtp artifacts nudge`: reads the event on stdin and prints the nudge when it is
 /// due. Never fails: whatever goes wrong, it says nothing.
 pub fn nudge_stdin() {
     let mut input = Vec::new();
@@ -341,7 +341,7 @@ mod tests {
         let front = SKILL_MD.split("---").nth(1).unwrap();
         assert!(front.contains("\nname: mixtape-artifacts\n"), "{front}");
         for needle in [
-            "mixtaped artifacts publish",
+            "mxtp artifacts publish",
             "publish_artifact",
             "relative URLs",
             "list_artifact_comments",
@@ -355,10 +355,10 @@ mod tests {
     #[test]
     fn only_a_plain_absolute_path_goes_in_the_wrapper() {
         assert_eq!(
-            wrapper_text(Path::new("/home/u/.local/bin/mixtaped")).unwrap(),
-            "#!/bin/sh\nexec \"/home/u/.local/bin/mixtaped\" artifacts nudge\n"
+            wrapper_text(Path::new("/home/u/.local/bin/mxtp")).unwrap(),
+            "#!/bin/sh\nexec \"/home/u/.local/bin/mxtp\" artifacts nudge\n"
         );
-        for bad in ["rel/mixtaped", "/a\"b", "/a$(x)", "/a`x`", "/a\\b", "/a\nb"] {
+        for bad in ["rel/mxtp", "/a\"b", "/a$(x)", "/a`x`", "/a\\b", "/a\nb"] {
             assert_eq!(wrapper_text(Path::new(bad)), None, "{bad:?}");
         }
     }

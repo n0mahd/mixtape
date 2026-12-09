@@ -60,7 +60,7 @@ Changes: each confirmation page, commit subjects and files per repo (Global befo
 project for Move to Global), the `<!-- mixtape: from … -->` marker and text at HEAD, git
 seeing CLAUDE.md → AGENTS.md as a rename, `/CLAUDE.local.md` in `.git/info/exclude` with
 nothing committed and the repo clean, the `[instructions]` table in placements.toml, and
-the hub's own Codex file left for mixtaped.
+the hub's own Codex file left for mxtp.
 
 ## Gaps
 - Not driven in a browser (HTTP tests in `crates/mixtape-web/tests/instructions.rs`): the
@@ -69,7 +69,7 @@ the hub's own Codex file left for mixtaped.
 - With a project's CLAUDE.md seeded (instructions-manage), the list's "reads the other
   file" note still isn't asserted.
 - The "Not read by <agents>" flag shows only once the hub's own machine has applied every
-  update (`snap.delivered`); no world runs mixtaped on the hub's machine, so it isn't driven.
+  update (`snap.delivered`); no world runs mxtp on the hub's machine, so it isn't driven.
 
 ## Gotchas
 - Containment is checked on the whole text: a file with one new line is appended in full.

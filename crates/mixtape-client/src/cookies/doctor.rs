@@ -1,4 +1,4 @@
-//! `mixtaped cookies doctor`: what cookie sync can see and reach on this machine. The
+//! `mxtp cookies doctor`: what cookie sync can see and reach on this machine. The
 //! browsers and profiles found, each store's schema version and how its values are kept
 //! (`plain`, `v10`, `v11 keyring`, `keychain`) and how many decrypt; this machine's
 //! consent; the hub's role for it; and whether a browser answers on the CDP port. Counts

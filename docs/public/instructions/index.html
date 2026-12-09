@@ -99,30 +99,30 @@
       <div class="prose">
         <p>Instruction files tell your agents how to behave globally (coding style, preferences, tool habits) and inside specific repositories. Instead of maintaining separate copies of <code>CLAUDE.md</code>, <code>AGENTS.md</code>, <code>GEMINI.md</code>, and <code>copilot-instructions.md</code> across every laptop and server, you maintain one global file in your knowledge repo and Mixtape connects every installed agent to it.</p>
 <h2 id="global-instructions">Global instructions<a class="heading-anchor" href="#global-instructions" aria-label="Link to Global instructions">#</a></h2>
-<p>Your global instructions live at <code>&lt;knowledge&gt;/AGENTS.md</code>. On every paired machine, <code>mixtaped</code> connects each installed agent's home instruction path to that single file:</p>
+<p>Your global instructions live at <code>&lt;knowledge&gt;/AGENTS.md</code>. On every paired machine, <code>mxtp</code> connects each installed agent's home instruction path to that single file:</p>
 <div class="table-wrap"><table><thead><tr><th>Agent</th><th>How Mixtape connects global <code>AGENTS.md</code></th></tr></thead><tbody><tr><td><strong>Claude Code</strong></td><td>Adds a single <code>@&lt;path&gt;</code> import line inside <code>~/.claude/CLAUDE.md</code>, keeping any other lines you wrote yourself.</td></tr><tr><td><strong>Codex</strong></td><td>Symlinks <code>~/.codex/AGENTS.md</code></td></tr><tr><td><strong>OpenCode</strong></td><td>Symlinks <code>~/.config/opencode/AGENTS.md</code></td></tr><tr><td><strong>Pi</strong></td><td>Symlinks <code>~/.pi/agent/AGENTS.md</code></td></tr><tr><td><strong>Antigravity</strong></td><td>Symlinks <code>~/.gemini/config/AGENTS.md</code></td></tr><tr><td><strong>Amp</strong></td><td>Symlinks <code>~/.config/amp/AGENTS.md</code> and <code>~/.config/AGENTS.md</code></td></tr><tr><td><strong>Muse</strong></td><td>Symlinks <code>~/.config/muse/AGENTS.md</code></td></tr><tr><td><strong>Grok Build</strong></td><td>Symlinks <code>~/.grok/AGENTS.md</code></td></tr><tr><td><strong>Gemini CLI</strong></td><td>Symlinks <code>~/.gemini/GEMINI.md</code></td></tr><tr><td><strong>Copilot CLI</strong></td><td>Symlinks <code>~/.copilot/copilot-instructions.md</code></td></tr><tr><td><strong>Kiro</strong></td><td>Symlinks <code>~/.kiro/steering/AGENTS.md</code></td></tr><tr><td><strong>Cursor</strong></td><td>No home file (Cursor User Rules live inside its editor settings, not a markdown file).</td></tr></tbody></table></div>
-<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>If an agent's home instruction file already exists as a regular file you wrote by hand, <code>mixtaped</code> leaves it untouched and reports it rather than overwriting your work. You can import its contents into Mixtape and then remove or move the local file aside.</p></aside>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>If an agent's home instruction file already exists as a regular file you wrote by hand, <code>mxtp</code> leaves it untouched and reports it rather than overwriting your work. You can import its contents into Mixtape and then remove or move the local file aside.</p></aside>
 <h2 id="project-instructions">Project instructions<a class="heading-anchor" href="#project-instructions" aria-label="Link to Project instructions">#</a></h2>
 <p>When <code>projects_dir</code> is set in <code>hub.toml</code>, Mixtape discovers repositories containing agent files and shows each project's <code>AGENTS.md</code> and <code>CLAUDE.md</code> on the <strong>Instructions</strong> page.</p>
 <ul><li>Edits to project instruction files commit directly to that repository's <code>main</code> branch.</li><li>Saves refuse if the repository is not on <code>main</code> or if the file has uncommitted changes outside Mixtape.</li></ul>
 <h2 id="claude-codes-agentsmd-mode">Claude Code's <code>AGENTS.md</code> mode<a class="heading-anchor" href="#claude-codes-agentsmd-mode" aria-label="Link to Claude Code&#39;s AGENTS.md mode">#</a></h2>
 <p>Claude Code supports reading <code>AGENTS.md</code> in project repositories via its built-in plugin setting (<code>instructionFiles</code> in <code>~/.claude/settings.json</code>). You can manage this setting across your machines from the hub's <strong>Instructions</strong> page or via the CLI:</p>
-<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mixtaped instructions claude-mode claude-md-or-agents-md</code></pre></div>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp instructions claude-mode claude-md-or-agents-md</code></pre></div>
 <p>Available modes:</p>
 <ul><li><code>claude-md-or-agents-md</code> (default): loads <code>AGENTS.md</code> when a project has no <code>CLAUDE.md</code>.</li><li><code>claude-md-and-agents-md</code>: loads both <code>CLAUDE.md</code> and <code>AGENTS.md</code>.</li><li><code>claude-md</code>: ignores <code>AGENTS.md</code> and loads only <code>CLAUDE.md</code>.</li><li><code>managed-only</code>: drops project instruction files.</li></ul>
 <h2 id="editing-from-the-terminal-or-an-agent">Editing from the terminal or an agent<a class="heading-anchor" href="#editing-from-the-terminal-or-an-agent" aria-label="Link to Editing from the terminal or an agent">#</a></h2>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh"># List all global and project instruction files
-mixtaped instructions list
+mxtp instructions list
 
 # Read global AGENTS.md
-mixtaped instructions show global
+mxtp instructions show global
 
 # Replace global AGENTS.md from a file or stdin
-mixtaped instructions set global --file ./AGENTS.md
-cat AGENTS.md | mixtaped instructions set global --file -
+mxtp instructions set global --file ./AGENTS.md
+cat AGENTS.md | mxtp instructions set global --file -
 
 # Update a project's CLAUDE.md
-mixtaped instructions set my-project --file ./CLAUDE.md --claude</code></pre></div>
+mxtp instructions set my-project --file ./CLAUDE.md --claude</code></pre></div>
 <p>Agents can also call <code>list_instructions</code>, <code>read_instruction</code>, and <code>upsert_instruction</code> on the built-in <code>mixtape</code> MCP server.</p>
       </div>
     </article>

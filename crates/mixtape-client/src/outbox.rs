@@ -1,11 +1,11 @@
 //! Proposals waiting to reach the hub (Local Mixtape works offline): one 0600 file each in
-//! `~/.local/state/mixtape-client/outbox/`, sent from the page or by the next `mixtaped run`.
+//! `~/.local/state/mixtape-client/outbox/`, sent from the page or by the next `mxtp run`.
 //! The hub knows each by the machine's key, so sending one twice makes one proposal.
 //!
 //! A proposal the hub answers "not now" for (a server error, too many requests) waits
-//! its own turn ([`Backoff`]: 1, 5, 15, then 60 minutes) inside `mixtaped daemon`, so one
+//! its own turn ([`Backoff`]: 1, 5, 15, then 60 minutes) inside `mxtp daemon`, so one
 //! stuck note doesn't hold up the others or cost a request every pass. The waits live in
-//! memory only: a manual `mixtaped run`, or the Local Mixtape page, tries every one.
+//! memory only: a manual `mxtp run`, or the Local Mixtape page, tries every one.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -105,7 +105,7 @@ const WAITS: [Duration; 4] = [
 ];
 
 /// When each proposal the hub couldn't take may be tried again, kept in memory by
-/// `mixtaped daemon` between its passes.
+/// `mxtp daemon` between its passes.
 #[derive(Clone, Debug, Default)]
 pub struct Backoff {
     /// By proposal key: times in a row the hub couldn't take it, and when it may go next.

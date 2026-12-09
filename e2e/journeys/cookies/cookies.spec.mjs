@@ -1,5 +1,5 @@
 // Cookie sync end to end (decision 0110), with nothing faked: a throwaway hub, two real
-// mixtaped machines (a source whose HOME holds a real Firefox profile, and a sink), and a
+// mxtp machines (a source whose HOME holds a real Firefox profile, and a sink), and a
 // real headless Chromium started with --remote-debugging-port as the sink's browser. The
 // owner drives /cookies in a real browser with a virtual passkey.
 //
@@ -8,7 +8,7 @@
 // answer, page, drawer and file on the hub and the machines is searched for all four.
 //
 // The hub's own host here is `localhost` (public_url must be https, or http on localhost,
-// and mixtaped pairs only with the origin the hub names itself by). A `localhost` cookie
+// and mxtp pairs only with the origin the hub names itself by). A `localhost` cookie
 // is dropped on the source as IP-like before the host hard block is asked, so this journey
 // proves it never leaves the source and can't be kept; the host block itself on a real
 // name is covered by the client's and hub's Rust tests.
@@ -21,7 +21,7 @@ import zlib from "node:zlib";
 import { chromium, devices } from "@playwright/test";
 import { test, expect, shot, allowConsole, watchConsole } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
-import { mixtaped, pairCode } from "../../lib/distribute.mjs";
+import { mxtp, pairCode } from "../../lib/distribute.mjs";
 
 test.use({ worldOptions: { tag: "cookies" } });
 
@@ -227,9 +227,9 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
     procs.push(await startSinkBrowser(cdpPort, sinkData));
     const outputs = [];
     const run = async (m, args) => {
-      const r = await mixtaped(m, args);
-      outputs.push(`${m.name}$ mixtaped ${args.join(" ")}\n${r.out}`);
-      expect(r.code, `${m.name}: mixtaped ${args.join(" ")}\n${r.out}`).toBe(0);
+      const r = await mxtp(m, args);
+      outputs.push(`${m.name}$ mxtp ${args.join(" ")}\n${r.out}`);
+      expect(r.code, `${m.name}: mxtp ${args.join(" ")}\n${r.out}`).toBe(0);
       return r.out;
     };
     for (const m of [source, sink]) {

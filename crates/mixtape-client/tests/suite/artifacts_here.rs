@@ -3,22 +3,20 @@
 //! non-blocking `PostToolUse` hook into each agent's settings; off, both go; the owner's
 //! own of that name wins. After the update is applied, the pass syncs the Artifacts copy,
 //! and a hub that says nothing changed means nothing is written. The hook itself, the real
-//! `mixtaped artifacts nudge`, speaks only for a page written outside a git work tree (or
+//! `mxtp artifacts nudge`, speaks only for a page written outside a git work tree (or
 //! in the temp folder), in every harness's event shape, and always exits 0.
 
 use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::sync::Mutex;
 
 use crate::common::{Key, World, exists, link, signed, snapshot};
 use mixtape_client::artifacts::{ArtifactSource, Index};
-use mixtape_client::builtin_artifacts::{self as builtin, NAME, NUDGE};
+use mixtape_client::builtin_artifacts::{self as builtin, NAME};
 use mixtape_client::pass::{self, Fetched};
 use mixtape_client::sources::Hub;
 use mixtape_core::artifacts::wire::{ArtifactIndex, ArtifactSummary};
@@ -321,162 +319,4 @@ fn bytes_that_dont_match_their_hash_are_refused_and_the_pass_goes_on() {
     );
     pass_with(&mut w, &hub, 1, &key);
     assert_eq!(hub.asked(), ["index -", "manifest", "blob"]);
-}
-
-// ---------------------------------------------------------------- the nudge itself
-
-/// Runs the real `mixtaped artifacts nudge` with `event` on stdin and `tmp` as `TMPDIR`.
-fn nudge(event: &str, tmp: &Path) -> (i32, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mixtaped"))
-        .args(["artifacts", "nudge"])
-        .env("TMPDIR", tmp)
-        .env_remove("HOME")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(event.as_bytes())
-        .unwrap_or_else(|e| panic!("the nudge must read all it is sent: {e}"));
-    let out = child.wait_with_output().unwrap();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8(out.stdout).unwrap(),
-    )
-}
-
-fn said(out: &str, event: &str) {
-    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{out:?}: {e}"));
-    assert_eq!(v["hookSpecificOutput"]["hookEventName"], event, "{out}");
-    assert_eq!(v["hookSpecificOutput"]["additionalContext"], NUDGE);
-}
-
-#[test]
-fn the_nudge_speaks_for_pages_in_every_harness_shape() {
-    let tmp = tempfile::tempdir().unwrap();
-    let t = tmp.path().canonicalize().unwrap();
-    let page = t.join("report.html");
-    let p = page.display();
-    let codex_patch = format!(
-        "*** Begin Patch\n*** Add File: {}\n+<svg/>\n*** End Patch\n",
-        t.join("chart.svg").display()
-    );
-    let cases: Vec<(String, &str)> = vec![
-        // Claude Code
-        (
-            format!(
-                r#"{{"hook_event_name":"PostToolUse","tool_name":"Write","cwd":"{}","tool_input":{{"file_path":"{p}","content":"x"}}}}"#,
-                t.display()
-            ),
-            "PostToolUse",
-        ),
-        // Claude Code, a relative path against cwd
-        (
-            format!(
-                r#"{{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"{}","tool_input":{{"file_path":"report.HTM"}}}}"#,
-                t.display()
-            ),
-            "PostToolUse",
-        ),
-        // Codex: apply_patch
-        (
-            serde_json::json!({
-                "hook_event_name": "PostToolUse",
-                "tool_name": "apply_patch",
-                "tool_input": {"command": codex_patch},
-            })
-            .to_string(),
-            "PostToolUse",
-        ),
-        // Gemini CLI
-        (
-            format!(
-                r#"{{"hook_event_name":"AfterTool","tool_name":"write_file","tool_input":{{"file_path":"{p}"}}}}"#
-            ),
-            "AfterTool",
-        ),
-        // Copilot CLI: the arguments as a JSON string
-        (
-            serde_json::json!({
-                "toolName": "create",
-                "cwd": t,
-                "toolArgs": serde_json::json!({"path": page}).to_string(),
-            })
-            .to_string(),
-            "PostToolUse",
-        ),
-        // Antigravity
-        (
-            format!(
-                r#"{{"hookEventName":"PostToolUse","toolCall":{{"name":"write_to_file","args":{{"filePath":"{p}"}}}}}}"#
-            ),
-            "PostToolUse",
-        ),
-    ];
-    for (event, name) in &cases {
-        let (code, out) = nudge(event, &t);
-        assert_eq!(code, 0, "{event}");
-        said(&out, name);
-    }
-}
-
-#[test]
-fn the_nudge_is_silent_in_a_git_work_tree_but_not_in_the_temp_folder() {
-    // This crate's own target folder is inside the repo's work tree, and not a temp folder.
-    let in_repo = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("nudge-in-repo");
-    fs::create_dir_all(&in_repo).unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
-    let event = |path: &Path| {
-        format!(
-            r#"{{"hook_event_name":"PostToolUse","tool_input":{{"file_path":"{}"}}}}"#,
-            path.display()
-        )
-    };
-    let (code, out) = nudge(&event(&in_repo.join("page.html")), elsewhere.path());
-    assert_eq!(
-        (code, out.as_str()),
-        (0, ""),
-        "a page in a repo is the repo's"
-    );
-
-    // A git work tree inside the temp folder: still worth publishing.
-    let tmp = tempfile::tempdir().unwrap();
-    let scratch = tmp.path().canonicalize().unwrap().join("scratch");
-    fs::create_dir_all(scratch.join(".git")).unwrap();
-    let (code, out) = nudge(&event(&scratch.join("page.svg")), tmp.path());
-    assert_eq!(code, 0);
-    said(&out, "PostToolUse");
-
-    // And with TMPDIR pointing at the repo, the repo's pages count as temp ones.
-    let (code, out) = nudge(&event(&in_repo.join("page.html")), &in_repo);
-    assert_eq!(code, 0);
-    said(&out, "PostToolUse");
-}
-
-#[test]
-fn the_nudge_says_nothing_otherwise_and_always_exits_0() {
-    let tmp = tempfile::tempdir().unwrap();
-    let t = tmp.path();
-    let big = format!(
-        r#"{{"tool_input":{{"file_path":"{}/x.html","content":"{}"}}}}"#,
-        t.display(),
-        "a".repeat(2 << 20)
-    );
-    for event in [
-        String::new(),
-        "not json".to_owned(),
-        "[]".to_owned(),
-        r#"{"tool_input":{"file_path":"/tmp/notes.md"}}"#.to_owned(),
-        r#"{"tool_input":{"file_path":"/tmp/script.html.rs"}}"#.to_owned(),
-        r#"{"tool_input":{"file_path":42}}"#.to_owned(),
-        r#"{"toolArgs":"not json either"}"#.to_owned(),
-        big,
-    ] {
-        let (code, out) = nudge(&event, t);
-        assert_eq!((code, out.as_str()), (0, ""), "{event:.80}");
-    }
 }

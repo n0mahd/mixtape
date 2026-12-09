@@ -197,7 +197,7 @@ pub struct OutsideSkill {
     pub digest: Option<String>,
 }
 
-/// A copy mixtaped kept of a file or folder before it replaced or removed it, because
+/// A copy mxtp kept of a file or folder before it replaced or removed it, because
 /// what took its place doesn't hold the same bytes. Copying it back restores it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KeptCopy {
@@ -210,14 +210,14 @@ pub struct KeptCopy {
 /// The client protocol this build speaks, sent in every report ([`Report::protocol_version`])
 /// and in the `X-Mixtape-Protocol` header of every request to the hub.
 ///
-/// - `1` (or absent): mixtaped from before never-expiring delegations and typed problems.
+/// - `1` (or absent): mxtp from before never-expiring delegations and typed problems.
 ///   Such a machine refuses an update signed under a delegation with no expiry, so routine
 ///   updates wait there for the passkey.
 /// - `2`: accepts never-expiring delegations, reports [`Report::problem_items`] and its
 ///   contact with the hub ([`Report::last_hub_ok_at`], [`Report::last_contact_error`]).
 pub const PROTOCOL_VERSION: u32 = 2;
 
-/// The header every mixtaped request carries its [`PROTOCOL_VERSION`] in.
+/// The header every mxtp request carries its [`PROTOCOL_VERSION`] in.
 pub const PROTOCOL_HEADER: &str = "x-mixtape-protocol";
 
 /// Why a machine couldn't reach the hub, as far as its network library could tell.
@@ -275,10 +275,10 @@ pub enum ProblemKind {
     /// A project has its own skill of the name of a global skill placed there, so the
     /// global one isn't linked in it.
     SkillShadowed { name: String, project: String },
-    /// The hub served a mixtaped build that isn't the one the owner's passkey signed, so
+    /// The hub served an mxtp build that isn't the one the owner's passkey signed, so
     /// this machine kept its own. Expected while the hub holds a build no update names yet.
     BuildRefused,
-    /// The signed mixtaped build failed here, so this machine went back to its old one.
+    /// The signed mxtp build failed here, so this machine went back to its old one.
     BuildRolledBack,
     /// Any other fault, including a kind a newer client names.
     #[serde(other)]
@@ -302,7 +302,7 @@ impl ProblemKind {
     }
 }
 
-/// One problem a pass reports: its kind, and the sentence mixtaped printed.
+/// One problem a pass reports: its kind, and the sentence mxtp printed.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReportedProblem {
     #[serde(flatten)]
@@ -310,7 +310,7 @@ pub struct ReportedProblem {
     pub text: String,
 }
 
-/// A time mixtaped couldn't reach the hub: when the run of failures began, and why.
+/// A time mxtp couldn't reach the hub: when the run of failures began, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContactError {
     /// Seconds since the Unix epoch.
@@ -358,11 +358,11 @@ pub struct Report {
     /// Absent in reports from older clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<OutsideSkill>,
-    /// Copies kept this run of what mixtaped replaced or removed, at most
+    /// Copies kept this run of what mxtp replaced or removed, at most
     /// [`MAX_KEPT_EDITS`]. Absent in reports from older clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<KeptCopy>,
-    /// Files changed or added on this machine inside Mixtape's local copies that mixtaped kept
+    /// Files changed or added on this machine inside Mixtape's local copies that mxtp kept
     /// before updating a copy in the last seven days and still holds (at most
     /// [`MAX_KEPT_EDITS`], newest first). Absent in reports from older clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -382,7 +382,7 @@ pub struct Report {
     /// The client's [`PROTOCOL_VERSION`]; absent from older clients (protocol 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<u32>,
-    /// The mixtaped build, such as `0.1.0`; absent from older clients.
+    /// The mxtp build, such as `0.1.0`; absent from older clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_version: Option<String>,
     /// When this machine last reached the hub before this run, as its state recorded it
@@ -408,10 +408,10 @@ impl Report {
 /// so nothing runs on a machine that didn't arrive in a signed update.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Overrides {
-    /// Skills mixtaped doesn't link on this machine, by name.
+    /// Skills mxtp doesn't link on this machine, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills_off: Vec<String>,
-    /// Hooks mixtaped doesn't install on this machine, by name.
+    /// Hooks mxtp doesn't install on this machine, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks_off: Vec<String>,
 }
@@ -448,7 +448,7 @@ pub struct MachineSummary {
     pub clients: Vec<ClientSummary>,
 }
 
-/// The hub's machine inventory for `mixtaped machines`.
+/// The hub's machine inventory for `mxtp machines`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MachinesListResponse {
     pub hub: String,

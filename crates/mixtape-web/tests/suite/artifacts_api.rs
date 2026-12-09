@@ -184,7 +184,7 @@ impl Hub {
         assert_eq!(r.json()["committed"], true, "{}", r.text());
     }
 
-    /// start, the missing blobs, finish: as `mixtaped artifacts publish` does.
+    /// start, the missing blobs, finish: as `mxtp artifacts publish` does.
     async fn publish(&self, token: &str, slug: &str, files: &[(&str, &[u8])], target: &str) -> Res {
         let wire: Vec<_> = files
             .iter()

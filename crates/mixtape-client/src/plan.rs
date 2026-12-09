@@ -111,7 +111,7 @@ pub enum Action {
         /// The lines of `was` the new text no longer has, as they were.
         dropped: Vec<String>,
     },
-    /// A file mixtaped renders in its own folder for an agent that doesn't read the store's
+    /// A file mxtp renders in its own folder for an agent that doesn't read the store's
     /// format (`OpenCode`'s and Codex's subagents, `OpenCode`'s commands), planned from `was`;
     /// it is written read-only and linked from the agent's folder. `keep`: `was` is
     /// copied first, because it was made writable, so someone may have edited it.
@@ -358,7 +358,7 @@ impl Plan {
                 display(home, &path.with_file_name(base))
             });
             self.conflicts.push(format!(
-                "{} was left by a mixtaped run that stopped part-way; it may hold the original of \
+                "{} was left by an mxtp run that stopped part-way; it may hold the original of \
                  {of}, so look inside before deleting it",
                 display(home, path)
             ));
@@ -410,7 +410,7 @@ fn present_mcp(home: &Path) -> Vec<&'static Layout> {
 
 /// Plans every present harness: skill, command and subagent links, skill switches,
 /// instruction files and hook configs. Links into `managed_roots` are Mixtape's; the first
-/// is its own local copies, which only mixtaped links into.
+/// is its own local copies, which only mxtp links into.
 #[must_use]
 pub fn plan(home: &Path, desired: &Desired, managed_roots: &[PathBuf]) -> Plan {
     plan_machine(home, desired, managed_roots, &Machine::default())
@@ -491,7 +491,7 @@ pub fn plan_machine(
     let mcp_harnesses = present_mcp(home);
     let (mut mcp_steps, pending) = match &desired.mcp {
         Some(servers) => {
-            // The knowledge folder by its usual name too, wherever mixtaped was told it is.
+            // The knowledge folder by its usual name too, wherever mxtp was told it is.
             let mut repos = managed.to_vec();
             repos.push(home.join("Knowledge"));
             if let MemoryStore::At(knowledge) = &machine.memory {

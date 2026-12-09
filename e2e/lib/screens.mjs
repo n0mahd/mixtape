@@ -111,14 +111,14 @@ export async function strangerPage(browser, world, info, credentials = []) {
 }
 
 /**
- * Runs mixtaped on machine `m` without blocking. `m.mixtaped()` uses execFileSync, which
- * stalls this process's event loop, and with it the world's proxy, so any mixtaped command
+ * Runs mxtp on machine `m` without blocking. `m.mxtp()` uses execFileSync, which
+ * stalls this process's event loop, and with it the world's proxy, so any mxtp command
  * that talks to the hub (pair, run) can't get an answer. Resolves to { code, out, ms }.
  */
-export function mixtapedAsync(m, ...args) {
+export function mxtpAsync(m, ...args) {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const p = spawn(path.join(BIN, "mixtaped"), args, { env: sandboxEnv(m.home), stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn(path.join(BIN, "mxtp"), args, { env: sandboxEnv(m.home), stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     p.stdout.on("data", (c) => (out += c));
     p.stderr.on("data", (c) => (out += c));

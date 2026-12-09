@@ -21,7 +21,7 @@ is gone (decision 0030, documents/skills.md).
 ## Sub-features
 - **Import** per skill, note or hook, and **Import all** per kind: the item is
   copied into the Knowledge repo (a skill without the links inside it; a note byte for
-  byte; a hook as a valid `hook.toml` and executable script) and committed once. mixtaped
+  byte; a hook as a valid `hook.toml` and executable script) and committed once. mxtp
   then replaces the outside copy, keeping a copy of anything not byte-identical under
   `~/.local/state/mixtape-client/replaced/<date>/`.
 - A clash with an identical item in Mixtape copies nothing; a different one shows
@@ -74,7 +74,7 @@ with a different copy of pdf-tools; Pi with lint-notes; `~/.agents` with scratch
   Keep in shop deletes Global's copy and keeps the project's;
   Keep in Global deletes the project's copy and keeps Global's
 
-mixtaped's side (adoption, memory links, the replaced copies) is in `mixtaped.md`.
+mxtp's side (adoption, memory links, the replaced copies) is in `mxtp.md`.
 
 ## Evidence
 Commits in the Knowledge repo (one per change), the files at `HEAD`, placements.toml
@@ -106,7 +106,7 @@ Knowledge, so nothing is sent ("Tidied and committed.").
   not git: Knowledge is already pushed when the page shows.
 - Hand-made outside items written during a journey need `SNAPSHOT_TTL_MS` before the
   next page load.
-- The hub never deletes the outside copy itself; mixtaped replaces it on the machine after
+- The hub never deletes the outside copy itself; mxtp replaces it on the machine after
   the update arrives.
 - A project-only Tidy up (Keep in Global) commits only the project's repo, and the hub
   sends only Knowledge changes: wait for `/skills/tidy?saved=<sha>`, not `sent=1`.

@@ -1,6 +1,6 @@
-# mixtaped (apply, dry run, hand edits kept, every harness)
+# mxtp (apply, dry run, hand edits kept, every harness)
 
-mixtaped pulls the latest signed update, checks it, fetches the pinned trees and writes only
+mxtp pulls the latest signed update, checks it, fetches the pinned trees and writes only
 the entries it manages in each present harness (decisions 0020, 0023, 0026, 0028).
 Each tree an update pins comes from the hub as a git pack of that tree alone
 (`/api/source/{key}/{commit}`, machine token only, `VerifiedRelease`-pinned commits only,
@@ -38,17 +38,17 @@ the hub can't serve it and the update names one (decision 00XX).
 
 ## Sub-features
 - **The hub from the terminal** (decision 0098, "Full CLI parity and built-in mixtape
-  agent skill"): `mixtaped login <hub> [token]` (the token from stdin or a hidden prompt
-  when not given) saves `~/.config/mixtape/cli.toml`; then `mixtaped skills|instructions|
+  agent skill"): `mxtp login <hub> [token]` (the token from stdin or a hidden prompt
+  when not given) saves `~/.config/mixtape/cli.toml`; then `mxtp skills|instructions|
   memory|hooks|mcp|proposals|settings|sync …` do what the hub's pages do, with `--json`
-  for the hub's answer. 401 without a live CLI token (the message names `mixtaped login`),
+  for the hub's answer. 401 without a live CLI token (the message names `mxtp login`),
   403 on a read-only hub. Each change is one commit with `Mixtape-Change: cli` and
   `Mixtape-Cli-Token: <id>` (never the token). With background sync on, every change,
   hooks and MCP servers included, is sent ("Saved to hub and sent to your machines as
   update N."); while it is paused or off, `{committed: true, sent: false, needs_passkey:
-  true, hub_url}` and a message naming `<hub>/settings#sync`. `mixtaped sync pause`
+  true, hub_url}` and a message naming `<hub>/settings#sync`. `mxtp sync pause`
   (`lock`, its old name) pauses background sync; there is no resume, passkey or signing
-  route for a token. `mixtaped mcp secrets set <name>` reads
+  route for a token. `mxtp mcp secrets set <name>` reads
   the value from stdin or a no-echo prompt (a value as an argument is refused before
   anything is sent); the hub stores it in the keystore and never answers with it;
   `secrets list` gives names only.
@@ -58,7 +58,7 @@ the hub can't serve it and the update names one (decision 00XX).
   (`~/.claude/skills/mixtape`, `~/.agents/skills/mixtape`, …). The owner's own `mixtape`
   skill wins; `placements.toml` or this machine's switches turn it off. It isn't counted on
   the Machines page and isn't offered under Bring in.
-- **Instant wake** (decision 0094): `mixtaped wake
+- **Instant wake** (decision 0094): `mxtp wake
   [--trigger=systemd|launchd|exec]` holds `GET /api/events` open with the machine token
   ("Listening to <hub> for new updates."). The hub sends `event: release` /
   `data: {"latest":N}` on connect and for each update stored (passkey or delegation), a
@@ -69,8 +69,8 @@ the hub can't serve it and the update names one (decision 00XX).
   login isn't paired; waiting to be paired again" once and tries each minute. A lost
   stream is retried after 1, 2, 4… 60 s.
 - **Self-update** (decision 0095): an update the owner's passkey
-  signed names a SHA-256 per target (`client_builds`); when `~/.local/bin/mixtaped` isn't
-  that build, `mixtaped run` downloads `/install/mixtaped-<target>`, checks the digest
+  signed names a SHA-256 per target (`client_builds`); when `~/.local/bin/mxtp` isn't
+  that build, `mxtp run` downloads `/install/mxtp-<target>`, checks the digest
   before anything runs (a mismatch runs nothing, changes nothing, says "isn't the one your
   passkey signed" and waits an hour), checks `--version` (5 s), keeps the old build, swaps
   `~/.local/lib/mixtape/{current,previous}` and the bin link, and the new build runs the
@@ -79,8 +79,8 @@ the hub can't serve it and the update names one (decision 00XX).
   on Machines, and never downloads or runs that digest again. State in
   `~/.local/state/mixtape-client/update-state.json` (0600). An idle run on the signed build
   writes nothing; a bin link leading outside `versions/` is never replaced. A delegated
-  update that changes the builds is refused ("requires a passkey tap"). `mixtaped
-  --version` prints `mixtaped <version>`.
+  update that changes the builds is refused ("requires a passkey tap"). `mxtp
+  --version` prints `mxtp <version>`.
 - Claude Code's notes go back to the hub (decision "Hub proposals storage and
   cross-machine memory return"): after a run that reached the hub, every `.md` note in Claude Code's memory
   folder of a project checked out here that is a real folder (not Mixtape's link), that
@@ -93,10 +93,10 @@ the hub can't serve it and the update names one (decision 00XX).
   it holds a key (line 2) …", never the key). The hub refuses a key, a bad path or an
   oversized body (400/413), keeps one key per machine once (200 the second time), and says
   429 past 20 waiting per login or 200 in all.
-- `mixtaped pair <hub> <code> --machine NAME` (config mode 600), `mixtaped run --dry-run`
+- `mxtp pair <hub> <code> --machine NAME` (config mode 600), `mxtp run --dry-run`
   (changes no agent's files; before the first run it fetches the knowledge and public
   skills copies, Mixtape's own, and shows the whole first plan, the same steps the run then
-  takes), `mixtaped run`, `mixtaped status` (hub, machine, last applied update, trusted
+  takes), `mxtp run`, `mxtp status` (hub, machine, last applied update, trusted
   passkeys, plan).
 - Mixtape's copies (`~/.local/share/mixtape/sources/*`) are read-only after every run, files
   and folders: an edit, new file, rename or delete through a skill or `AGENTS.md` link
@@ -109,7 +109,7 @@ the hub can't serve it and the update names one (decision 00XX).
   that removes it. One pass at a time (`<sources>/.lock`, waiting up to 2 s); a stale git
   lock (any `*.lock` in a copy's `.git`) is cleared; each pass first puts back a copy an
   interrupted update left aside, even when the hub can't be reached. Entries git was told
-  to hide (assume-unchanged, skip-worktree), a commit in a copy an older mixtaped made, and a
+  to hide (assume-unchanged, skip-worktree), a commit in a copy an older mxtp made, and a
   save into the old tree during the update are kept too; a mode-only change isn't an edit.
   A copy partly removed by hand refuses with the command that finishes removing it. A
   failed checkout keeps what was saved in its sealed new tree; an interrupted checkout is
@@ -160,7 +160,7 @@ the hub can't serve it and the update names one (decision 00XX).
 - Reports: the Machines page shows each present harness's counts and the client's update.
 
 ## How to get to it (owner's view)
-Machines → Pair → run the command on the machine; then `mixtaped run`. Status shows on the
+Machines → Pair → run the command on the machine; then `mxtp run`. Status shows on the
 Machines page after each run.
 
 ## Journeys
@@ -168,11 +168,11 @@ Machines page after each run.
 - a Save reaches a listening machine within five seconds, by passkey and by background sync
 - unpairing the machine ends its wake stream, and the listener waits to be paired again
 
-`e2e/journeys/distribute/mixtaped.spec.mjs`:
+`e2e/journeys/distribute/mxtp.spec.mjs`:
 - laptop: pair, dry run, run, status: every harness gets its files and the owner's stay
 - harnesses that read both Claude's and Codex's folders see each skill once
 - box: only Codex, OpenCode and Grok Build; Grok gets its own hook file
-- hub down: harness files stay, mixtaped says why, and recovers when the hub is back
+- hub down: harness files stay, mxtp says why, and recovers when the hub is back
 
 `e2e/journeys/distribute/self-update.spec.mjs`:
 - a machine on the signed build writes nothing
@@ -190,12 +190,12 @@ Machines page after each run.
 
 ## Evidence
 - Files under `<world>/machines/{laptop,box,laptop-offline}`: the links, `CLAUDE.md`, hook
-  files, owner files compared byte for byte; `mixtaped output` attachments.
+  files, owner files compared byte for byte; `mxtp output` attachments.
 - Screenshots: machines: laptop reported, laptop one update behind, box reported,
   machines after the hub came back, skill counts per harness.
 
 ## Gaps
-- Host-scoped memory: mixtaped places no memory (decision 0008: memory goes straight to git);
+- Host-scoped memory: mxtp places no memory (decision 0008: memory goes straight to git);
   the journey only checks `memory/hosts/laptop/` arrives in the pinned knowledge copy.
 - A dry run plans an existing copy as it stands, so it can't preview the files of a new
   update until a real run has checked that update out.
@@ -204,12 +204,12 @@ Machines page after each run.
 - Release refusal paths (bad signature, rollback, tree mismatch, key rotation) are covered
   by `crates/mixtape-client/tests/run.rs`, not by a journey: they need a forged release.
 - Self-update on macOS and a hub serving a real release build over the 64 MiB cap are not
-  driven: the journey's builds are small programs that run the debug mixtaped. Swap,
+  driven: the journey's builds are small programs that run the debug mxtp. Swap,
   refusal, probe and rollback edges are in `crates/mixtape-client/tests/self_update.rs`.
 - `adopt` roots (taking over links an older script made) aren't driven end to end.
 
 ## Gotchas
-- Use the async `mixtaped(m, args)` from `e2e/lib/distribute.mjs`, not `machine().mixtaped`.
+- Use the async `mxtp(m, args)` from `e2e/lib/distribute.mjs`, not `machine().mxtp`.
 - Sessions live in the hub's memory: after `stopHub`/`startHub`, sign in again.
 - With Claude Code and Codex both present, the multi-folder harnesses count every skill
   twice on the Machines page (the bug journey above).

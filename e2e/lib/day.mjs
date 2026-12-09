@@ -53,7 +53,7 @@ export function filesUnder(dir) {
   return out.sort();
 }
 
-/** Makes a read-only file in one of mixtaped's copies writable, as an owner would to edit it. */
+/** Makes a read-only file in one of mxtp's copies writable, as an owner would to edit it. */
 export function makeWritable(file) {
   fs.chmodSync(path.dirname(file), 0o755);
   fs.chmodSync(file, 0o644);

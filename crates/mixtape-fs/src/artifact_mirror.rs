@@ -1,6 +1,6 @@
 //! A machine's read-only copy of the hub's Artifacts (decision 0111), so an agent can read
 //! an artifact's files where it works. Pure file work inside one cap-std folder: a link or
-//! a folder someone swapped in can't make it write anywhere else. `mixtaped` fetches what
+//! a folder someone swapped in can't make it write anywhere else. `mxtp` fetches what
 //! the hub has and calls [`Mirror::apply`]; nothing here talks to the network.
 //!
 //! ```text

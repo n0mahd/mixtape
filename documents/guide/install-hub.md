@@ -90,9 +90,9 @@ It then:
 1. downloads `mixtape-hub` for this CPU from the latest release, checks its SHA-256 against
    `SHA256SUMS`, and installs it as `~/.local/bin/mixtape-hub` (or builds it with `cargo`
    when building from source),
-2. downloads all four `mixtaped` client builds (`linux-x86_64`, `linux-aarch64`,
+2. downloads all four `mxtp` client builds (`linux-x86_64`, `linux-aarch64`,
    `macos-x86_64`, `macos-aarch64`), checks their SHA-256 sums, and puts them where the
-   hub hands them out (see [mixtaped builds](#give-the-hub-mixtaped-builds-to-hand-out); when
+   hub hands them out (see [mxtp builds](#give-the-hub-mxtp-builds-to-hand-out); when
    building from source it builds only this machine's CPU),
 3. makes the starter knowledge repo, if `~/Knowledge` doesn't exist,
 4. writes `~/.config/mixtape/hub.toml`, if there isn't one, letting in your Tailscale
@@ -177,12 +177,12 @@ your phone.
 Add a second passkey in **Settings → Passkeys** (a phone or a security key), so losing
 one device doesn't lock you out. Adding it asks for a tap from your first passkey.
 
-## Give the hub mixtaped builds to hand out
+## Give the hub mxtp builds to hand out
 
-Machines install mixtaped from the hub, so the hub needs a build for each kind of machine.
+Machines install mxtp from the hub, so the hub needs a build for each kind of machine.
 It keeps them in `~/.local/state/mixtape-hub/dist/` (the hub's state folder; `state_dir`
-in the config changes it), named `mixtaped-<os>-<cpu>`: `mixtaped-linux-x86_64`,
-`mixtaped-linux-aarch64`, `mixtaped-macos-x86_64`, `mixtaped-macos-aarch64`. You only need the
+in the config changes it), named `mxtp-<os>-<cpu>`: `mxtp-linux-x86_64`,
+`mxtp-linux-aarch64`, `mxtp-macos-x86_64`, `mxtp-macos-aarch64`. You only need the
 ones for the machines you use.
 
 When you install from a GitHub release (`deploy/get.sh` or `deploy/install.sh --download`,
@@ -205,21 +205,21 @@ cargo install cargo-zigbuild
 rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 for arch in x86_64 aarch64; do
   cargo zigbuild --release -p mixtape-client --target $arch-unknown-linux-musl
-  install -Dm755 target/$arch-unknown-linux-musl/release/mixtaped \
-    ~/.local/state/mixtape-hub/dist/mixtaped-linux-$arch
+  install -Dm755 target/$arch-unknown-linux-musl/release/mxtp \
+    ~/.local/state/mixtape-hub/dist/mxtp-linux-$arch
 done
 ```
 
 For Macs, build on a Mac (Apple silicon shown; use `x86_64` for Intel) and copy the
-result to the hub. mixtaped links Apple's Security framework, so it can't be cross-built
+result to the hub. mxtp links Apple's Security framework, so it can't be cross-built
 from Linux:
 
 ```sh
 cargo build --release -p mixtape-client
-scp target/release/mixtaped <hub>:.local/state/mixtape-hub/dist/mixtaped-macos-aarch64
+scp target/release/mxtp <hub>:.local/state/mixtape-hub/dist/mxtp-macos-aarch64
 ```
 
-Repeat this when mixtaped changes; machines get the new build the next time you install it
+Repeat this when mxtp changes; machines get the new build the next time you install it
 on them.
 
 ## Check it

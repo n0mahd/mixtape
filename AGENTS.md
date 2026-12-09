@@ -25,7 +25,7 @@ merge, so two branches never claim the same one.
   always keep both maintained and up to date in the same commit as any change that affects
   setup/install steps, hub UI workflows, background sync, security/trust rules,
   configuration options (`hub.toml`, `client.toml`, `mcp.toml`, `hook.toml`), supported
-  harnesses, `mixtaped`/`mixtape-hub` CLI commands, or built-in MCP server tools. Edit
+  harnesses, `mxtp`/`mixtape-hub` CLI commands, or built-in MCP server tools. Edit
   the source Markdown in `docs/content/`, rebuild `docs/public/` with `node docs/build.mjs`,
   verify with `node docs/build.mjs --check` (which checks internal links, MCP tool
   coverage, CLI noun coverage, and that `docs/public/` is fresh; CI enforces it on every

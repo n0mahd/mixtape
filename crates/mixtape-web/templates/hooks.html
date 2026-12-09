@@ -76,7 +76,7 @@ harnesses = ["claude-code"]</pre>
                 <summary class="button-plain button-small warn-btn">Delete hook</summary>
                 <form method="post" action="/hooks/{{ h.scope_key }}/{{ h.name }}/delete" class="confirm-box" data-send-on-save>
                   <input type="hidden" name="csrf" value="{{ page.csrf }}">
-                  <span class="confirm-text">Delete <strong>{{ h.name }}</strong>? Git keeps the history, and mixtaped removes it from your machines.</span>
+                  <span class="confirm-text">Delete <strong>{{ h.name }}</strong>? Git keeps the history, and mxtp removes it from your machines.</span>
                   <button class="button-ink button-small danger" type="submit">Delete</button>
                   <p class="marginalia warn-note" data-error hidden role="alert"></p>
                 </form>

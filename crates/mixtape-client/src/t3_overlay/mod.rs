@@ -163,7 +163,7 @@ pub fn spawn_in_daemon(paths: Paths, port: u16) {
         let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("mixtaped: t3-overlay couldn't listen on 127.0.0.1:{port}: {e}");
+                eprintln!("mxtp: t3-overlay couldn't listen on 127.0.0.1:{port}: {e}");
                 return;
             }
         };
@@ -176,7 +176,7 @@ pub fn spawn_in_daemon(paths: Paths, port: u16) {
         let state = match OverlayState::new(paths, actual_port) {
             Ok(s) => Arc::new(s),
             Err(e) => {
-                eprintln!("mixtaped: t3-overlay couldn't start: {e}");
+                eprintln!("mxtp: t3-overlay couldn't start: {e}");
                 return;
             }
         };

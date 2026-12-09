@@ -305,7 +305,7 @@ impl Tree {
 
     /// The fingerprint only when the folder holds nothing but plain files and folders.
     /// A folder with a link, a `.git` or anything else Mixtape would not copy never counts
-    /// as an exact copy, so mixtaped never replaces it (nothing is lost).
+    /// as an exact copy, so mxtp never replaces it (nothing is lost).
     #[must_use]
     pub fn exact_digest(&self) -> Option<String> {
         self.skipped.is_empty().then(|| self.digest())

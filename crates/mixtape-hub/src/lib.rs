@@ -410,7 +410,7 @@ fn create_token(home: &Path, config: &Config, name: &str) {
     let tokens = mixtape_web::tokens::CliTokens::open(&state_dir(home, config));
     let (record, raw) = tokens.create(name).unwrap_or_else(|e| fail(e));
     println!(
-        "Created CLI token \"{}\" (shown once; revoke anytime in Settings → CLI tokens).\n\nRun on that machine, and paste the token when it asks (it stays out of shell history):\n\n  mixtaped login {origin}\n\nToken:\n\n  {raw}",
+        "Created CLI token \"{}\" (shown once; revoke anytime in Settings → CLI tokens).\n\nRun on that machine, and paste the token when it asks (it stays out of shell history):\n\n  mxtp login {origin}\n\nToken:\n\n  {raw}",
         record.name
     );
 }
@@ -420,7 +420,7 @@ fn pair_code(home: &Path, config: &Config) {
     let (origin, code) = pairing(home, config);
     let cmd = mixtape_web::install::install_command(&origin, &code);
     println!(
-        "On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  {cmd}\n\nOr from another computer:\n\n  ssh you@machine '{cmd}'\n\nOr, from a computer where mixtaped has a CLI token (`mixtape-hub token <name>`):\n\n  mixtaped machines add you@machine"
+        "On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  {cmd}\n\nOr from another computer:\n\n  ssh you@machine '{cmd}'\n\nOr, from a computer where mxtp has a CLI token (`mixtape-hub token <name>`):\n\n  mxtp machines add you@machine"
     );
 }
 

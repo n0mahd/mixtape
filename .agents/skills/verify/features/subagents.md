@@ -16,7 +16,7 @@
 ## Sub-features
 - Store: `<knowledge>/commands/<name>.md` and `<knowledge>/agents/<name>.md` in Claude
   Code's format (decisions 0028, 0078, 0079).
-- Placement by mixtaped (`crates/mixtape-client/src/defs.rs`, `crates/mixtape-harness/src/commands.rs`):
+- Placement by mxtp (`crates/mixtape-client/src/defs.rs`, `crates/mixtape-harness/src/commands.rs`):
   - Slash commands: Claude Code (`~/.claude/commands`, shared by Grok Build), Grok Build
     (`~/.grok/commands` when Claude Code is off/absent), Pi (`~/.pi/agent/prompts`), and
     OpenCode (`~/.config/opencode/commands`, rendered into
@@ -46,7 +46,7 @@
 ## How to get to it (owner's view)
 Enable **Settings → Subagents** (or visit `/subagents` and press **Turn on Subagents**),
 then open rail **Subagents** (below **MCP**) or the Home **Subagents** tile → **New subagent**,
-a row, or an outside row's drawer. Slash commands are placed on machines by `mixtaped run` (no
+a row, or an outside row's drawer. Slash commands are placed on machines by `mxtp run` (no
 hub page yet).
 
 ## Journeys

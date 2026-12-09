@@ -1,4 +1,4 @@
-//! One pass of `mixtaped run`: everything after the release has been fetched.
+//! One pass of `mxtp run`: everything after the release has been fetched.
 //!
 //! Releases are "updates" in everything a person reads, and harnesses are "agents".
 
@@ -40,7 +40,7 @@ pub struct Pass {
     pub problems: Vec<String>,
     /// The problems that are only things Mixtape left alone because they aren't its own.
     pub left_alone: Vec<String>,
-    /// Two or three lines for `mixtaped run --summary`: what was linked for which agents,
+    /// Two or three lines for `mxtp run --summary`: what was linked for which agents,
     /// and whether anything of the person's was replaced. Empty when no update was
     /// applied (the problems say why).
     pub summary: Vec<String>,
@@ -54,7 +54,7 @@ pub struct Pass {
     pub state: State,
     pub report: Report,
     /// The network library's own words for why the hub couldn't be reached, which can
-    /// differ from run to run: `mixtaped run` logs them only when the problems change.
+    /// differ from run to run: `mxtp run` logs them only when the problems change.
     pub detail: Option<String>,
     /// The project checkouts this pass planned with, and the projects it looked for: what
     /// sending Claude Code's notes back needs, found once ([`Pass::checkouts_for`]).
@@ -170,7 +170,7 @@ pub fn run_with(
     )
 }
 
-/// [`run_with`], remembering between passes in `warm` (`mixtaped daemon`): a copy that
+/// [`run_with`], remembering between passes in `warm` (`mxtp daemon`): a copy that
 /// hasn't changed in any way since it was last checked in full, for the update already
 /// applied, is used without running git, and outside skill folders that haven't changed
 /// aren't read again ([`Warm`]). Everything else is as [`run_with`]: the plan is made
@@ -459,7 +459,7 @@ fn begin(paths: &Paths, keeper: &Keeper, out: &mut Outcome) -> Result<Option<std
     Ok(lock)
 }
 
-/// A pass that changed nothing because another holds mixtaped's lock.
+/// A pass that changed nothing because another holds mxtp's lock.
 fn busy(
     paths: &Paths,
     config: &Config,
@@ -468,8 +468,7 @@ fn busy(
     mut out: Outcome,
 ) -> Pass {
     out.lines.push(
-        "another mixtaped run is busy with this login's files, so this one changed nothing"
-            .to_owned(),
+        "another mxtp run is busy with this login's files, so this one changed nothing".to_owned(),
     );
     // Said to the hub once it has gone on for a few runs: a run paused in a terminal holds
     // the lock until it is finished or stopped.
@@ -485,8 +484,8 @@ fn busy(
     let _ = crate::fsx::write_atomic(&counter, n.to_string().as_bytes(), None);
     if n >= BUSY_RUNS {
         out.problems.push(format!(
-            "mixtaped couldn't take its lock for {n} runs in a row: another mixtaped run holds it \
-             (a `mixtaped run` or `mixtaped status` paused in a terminal?). Finish or stop it, and \
+            "mxtp couldn't take its lock for {n} runs in a row: another mxtp run holds it \
+             (a `mxtp run` or `mxtp status` paused in a terminal?). Finish or stop it, and \
              the next run carries on"
         ));
     }
@@ -500,10 +499,10 @@ fn busy(
     )
 }
 
-/// After this many runs in a row that found mixtaped's lock held, each says so to the hub.
+/// After this many runs in a row that found mxtp's lock held, each says so to the hub.
 const BUSY_RUNS: u32 = 3;
 
-/// Counts the runs in a row that found mixtaped's lock held, beside its state file.
+/// Counts the runs in a row that found mxtp's lock held, beside its state file.
 fn busy_counter(paths: &Paths) -> PathBuf {
     paths.state.with_file_name("busy-runs")
 }
@@ -540,19 +539,15 @@ fn finish(
     }
 }
 
-/// How long a pass waits for another to let go of mixtaped's lock.
+/// How long a pass waits for another to let go of mxtp's lock.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The lock one pass holds while it changes Mixtape's copies and the agents' files
-/// (`<sources>/.lock`), so a manual `mixtaped run` or `status` and the timer never take each
+/// (`<sources>/.lock`), so a manual `mxtp run` or `status` and the timer never take each
 /// other's half-finished work for edits. None: another pass holds it.
 fn one_at_a_time(sources: &Path) -> Result<Option<std::fs::File>, String> {
-    let fail = |e: std::io::Error| {
-        format!(
-            "couldn't take mixtaped's lock in {}: {e}",
-            sources.display()
-        )
-    };
+    let fail =
+        |e: std::io::Error| format!("couldn't take mxtp's lock in {}: {e}", sources.display());
     std::fs::create_dir_all(sources).map_err(fail)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -632,7 +627,7 @@ struct Outcome {
     problems: Vec<String>,
     left_alone: Vec<String>,
     summary: Vec<String>,
-    /// Originals mixtaped copied before replacing them, for the report.
+    /// Originals mxtp copied before replacing them, for the report.
     kept: Vec<KeptCopy>,
     /// Problems the report carries every pass that are said only the first time.
     standing: Vec<String>,
@@ -734,7 +729,7 @@ fn mirror_artifacts(
     }
 }
 
-/// Adds mixtaped's built-in skills, T3 Code themes, and optional Artifacts/Dreaming helpers to `desired`.
+/// Adds mxtp's built-in skills, T3 Code themes, and optional Artifacts/Dreaming helpers to `desired`.
 fn add_builtins(
     paths: &Paths,
     knowledge: Option<&Path>,
@@ -770,7 +765,7 @@ fn apply_release(
     let knowledge = copies.dirs.get(&SourceId::Knowledge);
     if dry_run && knowledge.is_none() {
         out.lines.push(
-            "Nothing to plan without a local copy of the knowledge repo; run `mixtaped run` once."
+            "Nothing to plan without a local copy of the knowledge repo; run `mxtp run` once."
                 .to_owned(),
         );
         return true;
@@ -865,7 +860,7 @@ fn apply_release(
 }
 
 /// Hooks skipped on this machine: in the report every pass, said in the output the first
-/// time (mixtaped runs every minute) and by every dry run. The lines already said are kept beside
+/// time (mxtp runs every minute) and by every dry run. The lines already said are kept beside
 /// `state.json`, written only when they change and never by a dry run.
 fn said_once(paths: &Paths, skipped: Vec<ReportedProblem>, dry_run: bool, out: &mut Outcome) {
     let lines: Vec<String> = skipped.iter().map(|p| p.text.clone()).collect();
@@ -876,7 +871,7 @@ fn said_once(paths: &Paths, skipped: Vec<ReportedProblem>, dry_run: bool, out: &
         .lines()
         .map(str::to_owned)
         .collect();
-    // A dry run (`mixtaped run --dry-run`, `mixtaped status`) shows every one: it is a look.
+    // A dry run (`mxtp run --dry-run`, `mxtp status`) shows every one: it is a look.
     out.lines.extend(
         lines
             .iter()
@@ -901,8 +896,8 @@ fn said_once(paths: &Paths, skipped: Vec<ReportedProblem>, dry_run: bool, out: &
     };
 }
 
-/// Whether `mixtaped run` prints a pass's problems. They go to the hub in every report;
-/// printing them every minute too would fill the journal (or `~/Library/Logs/mixtaped.log`,
+/// Whether `mxtp run` prints a pass's problems. They go to the hub in every report;
+/// printing them every minute too would fill the journal (or `~/Library/Logs/mxtp.log`,
 /// which nothing rotates) with the same lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Said {
@@ -914,7 +909,7 @@ pub enum Said {
     Cleared,
 }
 
-/// Whether `mixtaped run` prints a pass's `problems`: compares them with those the last
+/// Whether `mxtp run` prints a pass's `problems`: compares them with those the last
 /// real run printed, kept beside `state.json` in `problems-said.json` (0600), written only
 /// when they change and never by a dry run. Called by the binary after a pass, so a pass
 /// itself (an unreachable hub, a refused update) still leaves the home as it was.
@@ -1181,7 +1176,7 @@ fn summarise(
         });
     if agents.is_empty() && !t3_touched {
         return vec![format!(
-            "Update {number} has nothing to link here: no agents are set up for this login yet. mixtaped links them on its next run after you install one."
+            "Update {number} has nothing to link here: no agents are set up for this login yet. mxtp links them on its next run after you install one."
         )];
     }
     let folders = Folders {
@@ -1365,7 +1360,7 @@ fn yours_lines(
     }
     if left_alone > 0 {
         lines.push(format!(
-            "Left {} alone because Mixtape doesn't manage {}; `mixtaped status` lists {}.",
+            "Left {} alone because Mixtape doesn't manage {}; `mxtp status` lists {}.",
             plural(left_alone, "thing", "things"),
             if left_alone == 1 { "it" } else { "them" },
             if left_alone == 1 { "it" } else { "them" },

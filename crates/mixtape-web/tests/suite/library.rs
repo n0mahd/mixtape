@@ -885,7 +885,7 @@ async fn a_global_skill_its_only_project_shadows_shows_on_home_and_skills_not_ma
     assert!(!machines.body.contains("has its own"), "{}", machines.body);
 }
 
-/// Links Knowledge's `name` into Claude Code's skills folder, as mixtaped would, and makes
+/// Links Knowledge's `name` into Claude Code's skills folder, as mxtp would, and makes
 /// Codex's folder, so both agents are set up on the hub's machine.
 fn claude_has(hub: &Hub, name: &str) {
     fs::create_dir_all(hub.home.join(".codex/skills")).unwrap();

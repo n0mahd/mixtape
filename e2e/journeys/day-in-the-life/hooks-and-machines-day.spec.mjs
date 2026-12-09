@@ -1,6 +1,6 @@
 // Hooks across two machines, and what the Machines page says about each. The owner
 // writes hooks in the hub's editor (New hook, Edit hook): one holding a key is refused in
-// place, a clean one is created, edited and sent with a passkey tap, and mixtaped writes
+// place, a clean one is created, edited and sent with a passkey tap, and mxtp writes
 // it into Claude Code, Codex and Gemini CLI. A hook that wraps a script only workstation
 // has goes in there, is skipped on laptop, and comes out of workstation's settings again
 // once the script is gone. Last, laptop's Claude Code memory notes that Mixtape doesn't
@@ -20,7 +20,7 @@ import { execFileSync } from "node:child_process";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
 import { atHead, lastCommit } from "../../lib/catalog.mjs";
-import { copy, installHarnesses, mixtaped, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { copy, installHarnesses, mxtp, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { press, remoteHead } from "../../lib/library.mjs";
 import { clientRow, noSideScroll, taps } from "../../lib/day.mjs";
 
@@ -37,10 +37,10 @@ const memoryKey = (dir) => dir.replace(/[^A-Za-z0-9]/g, "-");
 let workstation;
 let laptop;
 
-/** Runs mixtaped on `m`; returns its output. */
+/** Runs mxtp on `m`; returns its output. */
 async function run(m) {
-  const r = await mixtaped(m, ["run"]);
-  test.info().attach(`mixtaped run on ${m.name}`, { body: r.out });
+  const r = await mxtp(m, ["run"]);
+  test.info().attach(`mxtp run on ${m.name}`, { body: r.out });
   expect(r.code, r.out).toBe(0);
   return r.out;
 }
@@ -227,7 +227,7 @@ test("laptop's memory notes wait on Home, skipped skills stay off Machines, and 
   await noSideScroll(owner);
   await shot(owner, "machines: laptop's notes aren't a fault");
 
-  // laptop's mixtaped sent them to the hub (decision "Hub proposals storage and
+  // laptop's mxtp sent them to the hub (decision "Hub proposals storage and
   // cross-machine memory return"), so they wait on Home's To review as one line for the machine, leading to
   // Memory where they can be brought in; the "aren't in Mixtape yet" line isn't repeated.
   expect(out).toContain("Sent the proposal note staging to the hub.");
@@ -263,13 +263,13 @@ test("laptop's memory notes wait on Home, skipped skills stay off Machines, and 
   await shot(owner, "machines: skipped skill stays off laptop's card");
 
   // A genuine machine-level I/O fault (unwritable harness config directory) DOES show in
-  // red on laptop's card, in a short headline that opens to mixtaped's full sentence.
+  // red on laptop's card, in a short headline that opens to mxtp's full sentence.
   const geminiDir = path.join(laptop.home, ".gemini");
   fs.rmSync(path.join(geminiDir, "settings.json"));
   fs.chmodSync(geminiDir, 0o500);
   try {
-    const failed = await mixtaped(laptop, ["run"]);
-    test.info().attach("mixtaped run on laptop (write fault)", { body: failed.out });
+    const failed = await mxtp(laptop, ["run"]);
+    test.info().attach("mxtp run on laptop (write fault)", { body: failed.out });
     expect(failed.code, failed.out).not.toBe(0);
     expect(failed.out).toContain("~/.gemini/settings.json");
 

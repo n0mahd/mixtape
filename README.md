@@ -5,14 +5,14 @@ servers, carried to every machine, harness and login.
 
 **Documentation:** [docs.mxtp.dev](https://docs.mxtp.dev/) (and [`llms.txt`](https://docs.mxtp.dev/llms.txt) / [`llms-full.txt`](https://docs.mxtp.dev/llms-full.txt) for AI agents).
 
-The hub runs on Linux. mixtaped, the client, runs on Linux (x86_64 and ARM) and macOS
+The hub runs on Linux. mxtp, the client, runs on Linux (x86_64 and ARM) and macOS
 (Apple silicon and Intel).
 
 - **Hub:** a web app, reached over your Tailscale network, that keeps everything in a git
   repo of your own. Sign in once with your passkey to turn on background sync; every save
   commits to git and reaches your machines automatically, while MCP secrets stay encrypted
   in the hub keystore.
-- **mixtaped:** a small service on each machine that applies signed updates to each
+- **mxtp:** a small service on each machine that applies signed updates to each
   agent's own config (Claude Code, Codex, OpenCode, Pi, Antigravity and others) and
   reports what it applied.
 
@@ -50,7 +50,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/m
   | sh -s -- https://hub.example.ts.net:7443
 ```
 
-1. That downloads the latest GitHub release (`mixtape-hub` and all four `mixtaped` client
+1. That downloads the latest GitHub release (`mixtape-hub` and all four `mxtp` client
    builds, checked against `SHA256SUMS`), sets up a starter knowledge repo if you have
    none, starts the user service, puts it on your tailnet, and prints a link to create
    your passkey. Adding a remote to the knowledge repo, as the script shows, is

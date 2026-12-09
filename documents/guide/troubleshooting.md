@@ -18,15 +18,15 @@ missing. The rest:
 
 ## Adding a machine
 
-### `command not found: mixtaped`
+### `command not found: mxtp`
 
-mixtaped isn't installed on this machine yet, or the shell can't see it.
+mxtp isn't installed on this machine yet, or the shell can't see it.
 
 - Use the whole install command from **Machines → Add a machine**
   (`curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- <code>`). It installs
-  mixtaped and pairs it in one go. Don't run `mixtaped pair` on its own first.
-- mixtaped lives in `~/.local/bin`. If that folder isn't on your `PATH`, run it as
-  `~/.local/bin/mixtaped`, or add the folder to `PATH` in your shell's startup file.
+  mxtp and pairs it in one go. Don't run `mxtp pair` on its own first.
+- mxtp lives in `~/.local/bin`. If that folder isn't on your `PATH`, run it as
+  `~/.local/bin/mxtp`, or add the folder to `PATH` in your shell's startup file.
 
 ### "That pairing code is wrong, has expired or was already used"
 
@@ -52,18 +52,18 @@ always get a 403; sign the machine in as yourself instead.
 
 ### `curl: (22) … error: 400`
 
-Most often the hub has no mixtaped builds yet. Put them in
+Most often the hub has no mxtp builds yet. Put them in
 `~/.local/state/mixtape-hub/dist/` on the hub ([install the hub](install-hub.md)).
 
-### "mixtaped isn't available for …"
+### "mxtp isn't available for …"
 
-mixtaped runs on Linux and macOS, on x86_64 and ARM (aarch64). Other systems and CPUs
+mxtp runs on Linux and macOS, on x86_64 and ARM (aarch64). Other systems and CPUs
 aren't supported yet.
 
-### "This hub has no mixtaped build for … on …"
+### "This hub has no mxtp build for … on …"
 
 The hub has builds for other kinds of machine, but not this one. Add it to
-`~/.local/state/mixtape-hub/dist/` on the hub ([install the hub](install-hub.md#give-the-hub-mixtaped-builds-to-hand-out)).
+`~/.local/state/mixtape-hub/dist/` on the hub ([install the hub](install-hub.md#give-the-hub-mxtp-builds-to-hand-out)).
 
 ## Passkeys
 
@@ -97,54 +97,54 @@ code). It works once, for 15 minutes.
 ## A machine isn't picking up changes
 
 First check the hub: **Machines** shows each account's last update and when it was last
-seen. "Hasn't applied an update" or a growing "seen … ago" means mixtaped isn't running or
+seen. "Hasn't applied an update" or a growing "seen … ago" means mxtp isn't running or
 can't reach the hub.
 
 On the machine:
 
 ```sh
-systemctl --user status mixtaped.timer        # is the timer running?
-systemctl --user status mixtaped-wake         # is the instant-update listener running?
-journalctl --user -u mixtaped -n 50           # what did the last runs say?
-mixtaped run --dry-run                        # run once now, changing nothing
+systemctl --user status mxtp.timer        # is the timer running?
+systemctl --user status mxtp-wake         # is the instant-update listener running?
+journalctl --user -u mxtp -n 50           # what did the last runs say?
+mxtp run --dry-run                        # run once now, changing nothing
 ```
 
 On macOS:
 
 ```sh
-launchctl print gui/$(id -u)/dev.mixtapeai.mixtaped | grep -E 'state|last exit'   # is the agent loaded?
-tail -n 50 ~/Library/Logs/mixtaped.log                               # what did the last runs say?
-~/.local/bin/mixtaped run --dry-run
+launchctl print gui/$(id -u)/dev.mxtp.mxtp | grep -E 'state|last exit'   # is the agent loaded?
+tail -n 50 ~/Library/Logs/mxtp.log                               # what did the last runs say?
+~/.local/bin/mxtp run --dry-run
 ```
 
 If the timer is inactive:
 
 ```sh
-systemctl --user enable --now mixtaped.timer
+systemctl --user enable --now mxtp.timer
 loginctl enable-linger "$USER"   # keep running after you log out
 ```
 
 ### "couldn't reach the hub … harnesses keep using the local copies"
 
-The machine is offline, or the hub is down. That's safe: mixtaped changes nothing, and your
+The machine is offline, or the hub is down. That's safe: mxtp changes nothing, and your
 agents keep working from the copies they already have. It catches up on the next run.
 
 ### "couldn't fetch the knowledge repo"
 
-mixtaped fetches each update's files from the hub. The message says what the hub answered:
+mxtp fetches each update's files from the hub. The message says what the hub answered:
 a 404 means the hub no longer has that commit (send a new update), a 422 means the tree
 failed safety checks (such as a symlink escaping the repo), a 503 means the hub was busy,
 and an unreachable hub means the machine can't reach it right now. When your knowledge repo
-has a remote, mixtaped then tries it; for that the machine needs access to the remote (the
+has a remote, mxtp then tries it; for that the machine needs access to the remote (the
 same URL the hub's copy uses), so check that `git clone <that URL>` works from this
 account. "the update names no remote for it" means there was nothing to fall back on.
 
 "what it sent isn't the tree the update pins" means the files that arrived don't match
-your signed update. mixtaped refused them and changed nothing.
+your signed update. mxtp refused them and changed nothing.
 
 ### "refused release …"
 
-mixtaped calls an update a release in its messages. It checks every update's signature and
+mxtp calls an update a release in its messages. It checks every update's signature and
 number. It refuses one that isn't signed by a passkey it trusts, or that is older than
 one it already applied.
 
@@ -156,15 +156,15 @@ one update with an older passkey first. If that's lost, pair the machine again.
 
 Two tools are managing the same links. Usually it's an older link script or dotfiles
 tool you set up before Mixtape, run by hand, a timer or a sync job. On a machine with
-mixtaped, stop the old script from running; mixtaped does that job now.
+mxtp, stop the old script from running; mxtp does that job now.
 
 ### "… is your own folder or file" or "… was left alone"
 
-mixtaped only changes links it made (or was told to take over). Your own folders, files and
+mxtp only changes links it made (or was told to take over). Your own folders, files and
 links elsewhere are left alone and reported on the Machines page. Move yours aside if you
 want Mixtape to manage that place. To hand over links an older script made into a folder,
 add that folder to `adopt` in `~/.config/mixtape/client.toml`, for example
-`adopt = ["~/Knowledge"]`, or pair with `mixtaped pair <hub-url> <code> --adopt ~/Knowledge`.
+`adopt = ["~/Knowledge"]`, or pair with `mxtp pair <hub-url> <code> --adopt ~/Knowledge`.
 The installer doesn't adopt any folder on its own.
 
 ## Saving

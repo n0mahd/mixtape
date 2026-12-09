@@ -1,4 +1,4 @@
-//! Running mixtaped and the few system tools the desktop asks: no shell, fixed argument
+//! Running mxtp and the few system tools the desktop asks: no shell, fixed argument
 //! lists, a time limit, and output made safe to show (the machine's token blanked out,
 //! terminal colour codes dropped, length capped).
 
@@ -144,7 +144,7 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
-/// mixtaped where the install script puts it, else on `$PATH`.
+/// mxtp where the install script puts it, else on `$PATH`.
 #[must_use]
 pub fn find_tool(home: &Path, name: &str) -> Option<PathBuf> {
     let local = home.join(".local/bin").join(name);

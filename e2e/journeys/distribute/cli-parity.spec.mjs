@@ -1,26 +1,26 @@
 // The hub from the terminal (decision "Full CLI parity and built-in mixtape agent skill"):
-// a CLI token from Settings saved with `mixtaped login` (token on stdin), then skills,
+// a CLI token from Settings saved with `mxtp login` (token on stdin), then skills,
 // memory, an MCP key through stdin (never in output or git), settings and background sync, all
-// through `/api/admin/*`. A paired machine gets mixtaped's built-in `mixtape` skill.
+// through `/api/admin/*`. A paired machine gets mxtp's built-in `mixtape` skill.
 
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine } from "../../lib/world.mjs";
-import { createCliToken, installHarnesses, mixtaped, pairMachine, sendNow } from "../../lib/distribute.mjs";
+import { createCliToken, installHarnesses, mxtp, pairMachine, sendNow } from "../../lib/distribute.mjs";
 
 test.use({ worldOptions: { tag: "cli-parity" } });
 
-const mixtapedIn = (m, args, input) => mixtaped(m, args, { input });
+const mxtpIn = (m, args, input) => mxtp(m, args, { input });
 
 const SECRET = "e2e-key-value-never-shown-5c1d";
 
-test("mixtaped drives the hub's pages from the terminal and machines get the mixtape skill", async ({ owner, world }) => {
+test("mxtp drives the hub's pages from the terminal and machines get the mixtape skill", async ({ owner, world }) => {
   const ws = machine(world, "workstation");
   const { token } = await createCliToken(owner, "workstation");
 
   // login reads the token from stdin, so it never sits in the process list or history.
-  const login = await mixtapedIn(ws, ["login", world.url], `${token}\n`);
+  const login = await mxtpIn(ws, ["login", world.url], `${token}\n`);
   expect(login.code, login.out).toBe(0);
   expect(login.out).toContain(`Saved CLI token for ${world.url}`);
   expect(login.out).not.toContain(token);
@@ -30,7 +30,7 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   fs.mkdirSync(folder, { recursive: true });
   fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: release-notes\ndescription: Writes release notes\n---\n# Release notes\n");
   fs.writeFileSync(path.join(folder, "template.md"), "## Changes\n");
-  const add = await mixtaped(ws, ["skills", "add", folder]);
+  const add = await mxtp(ws, ["skills", "add", folder]);
   expect(add.code, add.out).toBe(0);
   expect(add.out).toMatch(/^Saved to hub/m);
   expect(fs.readFileSync(path.join(world.knowledge, "skills/release-notes/template.md"), "utf8")).toBe("## Changes\n");
@@ -38,51 +38,51 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   expect(trailer).toContain("Mixtape-Change: cli");
   expect(trailer).not.toContain(token);
 
-  const list = await mixtaped(ws, ["skills", "list"]);
+  const list = await mxtp(ws, ["skills", "list"]);
   expect(list.out).toContain("release-notes  (private)");
-  const listed = JSON.parse((await mixtaped(ws, ["skills", "list", "--json"])).out);
+  const listed = JSON.parse((await mxtp(ws, ["skills", "list", "--json"])).out);
   expect(listed.skills.map((s) => s.name)).toContain("release-notes");
 
-  const off = await mixtaped(ws, ["skills", "toggle", "release-notes", "--agent", "codex", "--off"]);
+  const off = await mxtp(ws, ["skills", "toggle", "release-notes", "--agent", "codex", "--off"]);
   expect(off.code, off.out).toBe(0);
-  expect((await mixtaped(ws, ["skills", "list"])).out).toMatch(/release-notes {2}\(private\) {2}off for codex/);
+  expect((await mxtp(ws, ["skills", "list"])).out).toMatch(/release-notes {2}\(private\) {2}off for codex/);
   await owner.goto("/skills");
   await expect(owner.getByText("release-notes").first()).toBeVisible();
   await shot(owner, "skills: release-notes added from the CLI");
 
   // Memory from stdin.
-  const note = await mixtapedIn(ws, ["memory", "set", "deploy-notes", "--file", "-"], "# Deploy\nRun the tests first.\n");
+  const note = await mxtpIn(ws, ["memory", "set", "deploy-notes", "--file", "-"], "# Deploy\nRun the tests first.\n");
   expect(note.code, note.out).toBe(0);
-  expect((await mixtaped(ws, ["memory", "list"])).out).toContain("deploy-notes.md");
-  expect((await mixtaped(ws, ["memory", "show", "deploy-notes"])).out).toContain("Run the tests first.");
+  expect((await mxtp(ws, ["memory", "list"])).out).toContain("deploy-notes.md");
+  expect((await mxtp(ws, ["memory", "show", "deploy-notes"])).out).toContain("Run the tests first.");
 
   // An MCP key: never an argument, read from stdin, never answered with or committed.
-  const argv = await mixtaped(ws, ["mcp", "secrets", "set", "search-key", SECRET]);
+  const argv = await mxtp(ws, ["mcp", "secrets", "set", "search-key", SECRET]);
   expect(argv.code).not.toBe(0);
   expect(argv.out).toContain("never goes on the command line");
-  const set = await mixtapedIn(ws, ["mcp", "secrets", "set", "search-key"], `${SECRET}\n`);
+  const set = await mxtpIn(ws, ["mcp", "secrets", "set", "search-key"], `${SECRET}\n`);
   expect(set.code, set.out).toBe(0);
   expect(set.out).toContain("search-key");
   expect(set.out).not.toContain(SECRET);
-  const keys = await mixtaped(ws, ["mcp", "secrets", "list", "--json"]);
+  const keys = await mxtp(ws, ["mcp", "secrets", "list", "--json"]);
   expect(JSON.parse(keys.out).secrets).toContain("search-key");
   expect(keys.out).not.toContain(SECRET);
   expect(git(world, world.knowledge, "log", "-p", "--all")).not.toContain(SECRET);
 
   // Settings and background sync (decision 0108).
-  const settings = await mixtaped(ws, ["settings", "show"]);
+  const settings = await mxtp(ws, ["settings", "show"]);
   expect(settings.out).toMatch(/Push after save: (on|off)/);
   expect(settings.out).not.toContain("Send on save");
-  const changed = await mixtaped(ws, ["settings", "set", "--push-after-save", "false"]);
+  const changed = await mxtp(ws, ["settings", "set", "--push-after-save", "false"]);
   expect(changed.code, changed.out).toBe(0);
   expect(changed.out).toContain("Push after save: off");
-  const sync = await mixtaped(ws, ["sync", "status"]);
+  const sync = await mxtp(ws, ["sync", "status"]);
   expect(sync.out).toContain("Background sync: on");
   // A CLI token can pause background sync, never resume it: that takes the passkey.
-  const pause = await mixtaped(ws, ["sync", "pause", "--json"]);
+  const pause = await mxtp(ws, ["sync", "pause", "--json"]);
   expect(pause.code, pause.out).toBe(0);
   expect(JSON.parse(pause.out).paused).toBe(true);
-  expect((await mixtaped(ws, ["sync", "status"])).out).toContain("Background sync: paused");
+  expect((await mxtp(ws, ["sync", "status"])).out).toContain("Background sync: paused");
   for (const p of ["/api/admin/sync/unlock", "/api/admin/sync/start"]) {
     const res = await fetch(`${world.url}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
     expect(res.status, p).toBeGreaterThanOrEqual(400);
@@ -93,7 +93,7 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   installHarnesses(laptop, ["claude"]);
   await sendNow(owner);
   await pairMachine(owner, world, laptop);
-  const run = await mixtaped(laptop, ["run"]);
+  const run = await mxtp(laptop, ["run"]);
   expect(run.code, run.out).toBe(0);
   const skill = laptop.read(".claude/skills/mixtape/SKILL.md");
   expect(skill).toContain("name: mixtape");
@@ -102,7 +102,7 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   expect(fs.statSync(built).mode & 0o777).toBe(0o444);
   expect(laptop.link(".claude/skills/release-notes")).toContain("knowledge/skills/release-notes");
   const before = fs.statSync(built).mtimeMs;
-  const idle = await mixtaped(laptop, ["run"]);
+  const idle = await mxtp(laptop, ["run"]);
   expect(idle.code, idle.out).toBe(0);
   expect(fs.statSync(built).mtimeMs, "an idle run leaves it alone").toBe(before);
 
@@ -111,7 +111,7 @@ test("mixtaped drives the hub's pages from the terminal and machines get the mix
   await owner.locator("#cli-tokens summary", { hasText: "Revoke" }).click();
   await owner.getByRole("button", { name: "Confirm revoke workstation" }).click();
   await expect(owner.locator(".flash")).toHaveText("CLI token revoked.");
-  const locked = await mixtaped(ws, ["skills", "list"]);
+  const locked = await mxtp(ws, ["skills", "list"]);
   expect(locked.code).not.toBe(0);
   expect(locked.out).toContain("mxtp login");
 });

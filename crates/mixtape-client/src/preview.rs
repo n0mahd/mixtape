@@ -1,4 +1,4 @@
-//! What an update would change on this machine before mixtaped applies it, for Local
+//! What an update would change on this machine before mxtp applies it, for Local
 //! Mixtape: the next update the hub has, or one the owner is about to sign.
 //!
 //! A preview checkout of each pinned commit is made under `~/.cache/mixtape-client/preview`
@@ -6,7 +6,7 @@
 //! own planning runs on it with the real copies counted as Mixtape's. Every path in the plan
 //! is then moved from the preview to the real copies, and a step that comes out the same
 //! as what is already there (a link repointed to where it already points, a file written
-//! with the bytes it holds) is dropped. What is left is what `mixtaped run` will do.
+//! with the bytes it holds) is dropped. What is left is what `mxtp run` will do.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,7 +74,7 @@ fn existing_commit(
 /// copies are only read from; the hub's tree pack endpoint is tried first (supporting
 /// repos with no remote), falling back to the update's optional remote without naming it a
 /// remote on any copy, so an address in an update not yet applied (or not yet signed) never
-/// reaches the copies mixtaped uses.
+/// reaches the copies mxtp uses.
 fn checkouts(
     paths: &Paths,
     config: &Config,
@@ -464,7 +464,7 @@ fn headline(number: u64, actions: &[Action]) -> String {
     };
     let kept = if keeps > 0 {
         format!(
-            "; mixtaped would keep a copy of {} first",
+            "; mxtp would keep a copy of {} first",
             if keeps == 1 {
                 "what it replaces"
             } else {

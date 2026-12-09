@@ -1,4 +1,4 @@
-//! Before mixtaped updates one of its copies it keeps everything in it that differs from the
+//! Before mxtp updates one of its copies it keeps everything in it that differs from the
 //! commit it last checked out there, whatever put it there and whatever it is named; the
 //! copy's folders are read-only, so nothing gets in through a link; and the hub hears only
 //! of recent kept edits.
@@ -32,7 +32,7 @@ fn kept_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
     out
 }
 
-/// Gives a path (through a link too) its owner's write bit, as an older mixtaped left it.
+/// Gives a path (through a link too) its owner's write bit, as an older mxtp left it.
 fn writable(path: &Path) {
     let mode = fs::metadata(path).unwrap().permissions().mode();
     fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
@@ -272,7 +272,7 @@ fn a_stale_git_lock_is_cleared_and_the_kept_list_is_capped() {
     assert_eq!(pass.report.kept.len(), 50, "capped");
 }
 
-/// One pass at a time: while another holds mixtaped's lock, a run changes nothing.
+/// One pass at a time: while another holds mxtp's lock, a run changes nothing.
 #[test]
 fn a_run_while_another_runs_changes_nothing() {
     let key = Key::new(1, "Laptop");
@@ -284,7 +284,7 @@ fn a_run_while_another_runs_changes_nothing() {
     assert!(
         pass.lines
             .iter()
-            .any(|l| l.contains("another mixtaped run is busy")),
+            .any(|l| l.contains("another mxtp run is busy")),
         "{:?}",
         pass.lines
     );

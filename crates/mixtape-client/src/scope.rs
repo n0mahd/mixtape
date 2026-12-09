@@ -1,6 +1,6 @@
 //! Client-side cryptographic scope enforcement for delegated releases.
 //!
-//! `mixtaped` never trusts the hub's word about what a delegated update may change. Before
+//! `mxtp` never trusts the hub's word about what a delegated update may change. Before
 //! checking out any copy or touching any harness for a [`TrustLevel::Delegated`] release,
 //! this module independently verifies what the delegation's owner-signed scope allows.
 //!
@@ -8,9 +8,9 @@
 //!
 //! - Trusted owner keys are unchanged (`manifest.owner_keys == state.owner_keys`): adding or
 //!   removing a passkey always needs the owner's own signature over the update.
-//! - The mixtaped builds it names are unchanged (`manifest.client_builds ==
+//! - The mxtp builds it names are unchanged (`manifest.client_builds ==
 //!   state.last_client_builds`): swapping the client binary runs new code on every machine,
-//!   so it always needs the owner's passkey (decision "Signed self-updating mixtaped"). A
+//!   so it always needs the owner's passkey (decision "Signed self-updating mxtp"). A
 //!   machine's very first update under a full delegation may name no builds at all.
 //!
 //! A [`DelegationScope::Full`] delegation (seamless background sync) then allows every
@@ -121,7 +121,7 @@ pub fn check_manifest(
 }
 
 /// What a full-scope delegation may never change: the trusted owner passkeys and the
-/// mixtaped builds machines run. A machine's first update may name no builds, or the ones
+/// mxtp builds machines run. A machine's first update may name no builds, or the ones
 /// it already knows.
 fn check_full(manifest: &Manifest, state: &State) -> Result<(), String> {
     if manifest.owner_keys != state.owner_keys {

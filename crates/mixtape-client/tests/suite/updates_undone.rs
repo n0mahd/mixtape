@@ -1,7 +1,7 @@
 //! An update of one of Mixtape's copies that fails or is interrupted part way is undone with
 //! nothing lost: saves in its new tree are kept, an interrupted checkout is put back whole
 //! (offline too), and what is left for the owner is said once and reported to the hub. An
-//! older mixtaped's copy is compared with what mixtaped checked out, and runs that keep finding
+//! older mxtp's copy is compared with what mxtp checked out, and runs that keep finding
 //! the lock held reach the hub. Tests that need a save or a failure at one exact git step,
 //! or a lock held by another process, run parts of themselves in a child process.
 
@@ -175,7 +175,7 @@ fn in_child_a_save_in_a_failed_checkouts_new_tree() {
     );
 }
 
-/// Holds mixtaped's lock in a child process (so no child of this process can keep a copy of
+/// Holds mxtp's lock in a child process (so no child of this process can keep a copy of
 /// it) until `release` is removed.
 #[test]
 #[ignore = "run by repeated_busy_runs_reach_the_hub"]
@@ -194,7 +194,7 @@ fn in_child_hold_the_lock() {
     }
 }
 
-/// Item 6: runs that keep finding mixtaped's lock held say so to the hub.
+/// Item 6: runs that keep finding mxtp's lock held say so to the hub.
 #[test]
 fn repeated_busy_runs_reach_the_hub() {
     let key = Key::new(1, "Laptop");
@@ -359,9 +359,9 @@ fn an_old_tree_left_for_the_owner_is_said_once_and_reported_every_run() {
 
 // ------------------------------------------------------------ older copies
 
-/// Item 5: a person's own branch checked out again isn't taken as what mixtaped checked out.
+/// Item 5: a person's own branch checked out again isn't taken as what mxtp checked out.
 #[test]
-fn an_older_copys_baseline_is_mixtapeds_own_checkout_not_a_branch() {
+fn an_older_copys_baseline_is_mxtps_own_checkout_not_a_branch() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);

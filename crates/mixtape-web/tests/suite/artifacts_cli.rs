@@ -1,4 +1,4 @@
-//! `mixtaped artifacts` and the machines' Artifacts copy against a real hub on a real
+//! `mxtp artifacts` and the machines' Artifacts copy against a real hub on a real
 //! socket (decision 0111): the CLI turns Artifacts on, publishes a folder (only changed
 //! files go up), pulls and exports it; a machine's own token publishes as an agent and is
 //! refused the owner's commands; the copy a machine keeps fills from the hub over HTTP,
@@ -90,8 +90,8 @@ async fn hub() -> Hub {
     }
 }
 
-/// `mixtaped <noun> <args…>` with `token`, as `main` runs it.
-async fn mixtaped(hub: &str, token: &str, noun: &str, args: &[&str]) -> Result<(), String> {
+/// `mxtp <noun> <args…>` with `token`, as `main` runs it.
+async fn mxtp(hub: &str, token: &str, noun: &str, args: &[&str]) -> Result<(), String> {
     let (hub, token, noun) = (hub.to_owned(), token.to_owned(), noun.to_owned());
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     tokio::task::spawn_blocking(move || {
@@ -143,9 +143,9 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
     let slug = SiteSlug::new("site").unwrap();
 
     // Off: the CLI's commands answer the hub's 404, until the CLI turns it on.
-    let off = mixtaped(&h.url, &h.cli, "artifacts", &["list"]).await;
+    let off = mxtp(&h.url, &h.cli, "artifacts", &["list"]).await;
     assert!(off.is_err(), "{off:?}");
-    mixtaped(&h.url, &h.cli, "settings", &["artifacts", "on"])
+    mxtp(&h.url, &h.cli, "settings", &["artifacts", "on"])
         .await
         .unwrap();
 
@@ -155,7 +155,7 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
     write(&site.join(".git/HEAD"), "ref: x");
     write(&site.join(".DS_Store"), "x");
     let dir = site.to_str().unwrap();
-    mixtaped(
+    mxtp(
         &h.url,
         &h.cli,
         "artifacts",
@@ -179,7 +179,7 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
 
     // Only what changed goes up.
     write(&site.join("index.html"), "<h1>two</h1>");
-    mixtaped(
+    mxtp(
         &h.url,
         &h.cli,
         "artifacts",
@@ -198,7 +198,7 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
     // A single page, as the front page.
     let page = h.root.join("work/report.html");
     write(&page, "<p>report</p>");
-    mixtaped(
+    mxtp(
         &h.url,
         &h.cli,
         "artifacts",
@@ -215,12 +215,12 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
     assert_eq!(r1.files.keys().next().unwrap().as_str(), "index.html");
 
     // Rollback, pull and export.
-    mixtaped(&h.url, &h.cli, "artifacts", &["rollback", "site"])
+    mxtp(&h.url, &h.cli, "artifacts", &["rollback", "site"])
         .await
         .unwrap();
     assert_eq!(h.store.get(&slug).unwrap().unwrap().live, VersionNo::new(1));
     let pulled = h.root.join("pulled");
-    mixtaped(
+    mxtp(
         &h.url,
         &h.cli,
         "artifacts",
@@ -244,7 +244,7 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
         "h1{}"
     );
     let zip = h.root.join("site.zip");
-    mixtaped(
+    mxtp(
         &h.url,
         &h.cli,
         "artifacts",
@@ -256,7 +256,7 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
 
     // A machine's own token is an agent's: it publishes, and is refused the owner's.
     write(&site.join("index.html"), "<h1>agent</h1>");
-    mixtaped(
+    mxtp(
         &h.url,
         &h.machine,
         "artifacts",
@@ -276,12 +276,12 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
         &["delete", "site"],
         &["domains"],
     ] {
-        let r = mixtaped(&h.url, &h.machine, "artifacts", cmd).await;
+        let r = mxtp(&h.url, &h.machine, "artifacts", cmd).await;
         assert!(r.is_err(), "{cmd:?}: {r:?}");
     }
-    let r = mixtaped(&h.url, &h.machine, "settings", &["artifacts", "off"]).await;
+    let r = mxtp(&h.url, &h.machine, "settings", &["artifacts", "off"]).await;
     assert!(r.is_err(), "{r:?}");
-    mixtaped(
+    mxtp(
         &h.url,
         &h.cli,
         "artifacts",
@@ -290,7 +290,7 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
     .await
     .unwrap();
     write(&site.join("index.html"), "<h1>agent again</h1>");
-    mixtaped(
+    mxtp(
         &h.url,
         &h.machine,
         "artifacts",
@@ -357,7 +357,7 @@ async fn the_cli_publishes_and_a_machine_keeps_a_copy() {
     );
 
     // A promote moves the copy's link; the version that leaves goes.
-    mixtaped(&h.url, &h.cli, "artifacts", &["promote", "site", "4"])
+    mxtp(&h.url, &h.cli, "artifacts", &["promote", "site", "4"])
         .await
         .unwrap();
     let done = sync(src()).await.unwrap().unwrap().unwrap();

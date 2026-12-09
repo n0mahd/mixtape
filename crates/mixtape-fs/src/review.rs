@@ -273,7 +273,7 @@ pub struct Review {
     pub keys: Vec<KeyChange>,
     /// First update only: every passkey the machines will trust (listed, not a change).
     pub trusted: Vec<String>,
-    /// mixtaped builds machines will swap in or stop being given, against the last update.
+    /// mxtp builds machines will swap in or stop being given, against the last update.
     /// None on the first update: machines run the builds they were installed from.
     pub builds: Vec<BuildChange>,
     /// What else changed outside Mixtape (or since the last update), for the line on the page.
@@ -286,7 +286,7 @@ pub struct Review {
 
 impl Review {
     /// Whether the owner must look before signing: a hook, an MCP server, a trusted
-    /// passkey or a mixtaped build changes, or the scanner flags something new or changed.
+    /// passkey or an mxtp build changes, or the scanner flags something new or changed.
     /// The page only shows; Send stays.
     #[must_use]
     pub fn needs_look(&self) -> bool {
@@ -386,18 +386,18 @@ impl KeyChange {
     }
 }
 
-/// How an update changes one target's mixtaped build.
+/// How an update changes one target's mxtp build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildChangeKind {
     /// Machines of this kind get a build they had none of.
     Added,
-    /// Machines of this kind swap their mixtaped for another build.
+    /// Machines of this kind swap their mxtp for another build.
     Changed,
     /// No build is named for this kind any more; machines keep the one they run.
     Removed,
 }
 
-/// One target's mixtaped build an update names differently: a binary every such machine
+/// One target's mxtp build an update names differently: a binary every such machine
 /// will run, so the owner always sees it before signing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildChange {
@@ -424,7 +424,7 @@ impl BuildChange {
     }
 }
 
-/// The mixtaped builds that differ between two updates, by target.
+/// The mxtp builds that differ between two updates, by target.
 fn build_changes(previous: &Manifest, next: &Manifest) -> Vec<BuildChange> {
     let short = |b: &mixtape_core::release::ClientBuild| b.sha256.chars().take(12).collect();
     let mut targets: Vec<&String> = previous
@@ -1677,7 +1677,7 @@ enum RoutineKind {
     Placements,
     ProjectLock,
     /// `mixtape/artifacts.toml`: the hub's Artifacts switch. Machines read it to add the
-    /// built-in Artifacts skill and hook (which run only the signed mixtaped) and the mirror.
+    /// built-in Artifacts skill and hook (which run only the signed mxtp) and the mirror.
     ArtifactsSettings,
     /// `mixtape/dream.toml`: the hub's Dreaming policy. Machines read it to schedule memory
     /// consolidation passes with an allowlisted agent CLI.
@@ -2542,10 +2542,10 @@ mod tests {
         routine_diff_reasons(repo, source, old, new, PublicSkillsTrees::Unknown).unwrap()
     }
 
-    /// A new mixtaped build is a binary every machine of that kind runs: the owner always
+    /// A new mxtp build is a binary every machine of that kind runs: the owner always
     /// looks first. The first update names what machines were installed from: no change.
     #[test]
-    fn a_changed_mixtaped_build_needs_a_look() {
+    fn a_changed_mxtp_build_needs_a_look() {
         use mixtape_core::release::ClientBuild;
         let with = |builds: &[(&str, char)]| Manifest {
             format: 1,

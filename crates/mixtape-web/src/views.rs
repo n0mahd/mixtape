@@ -882,7 +882,7 @@ fn notes_notice(machine: &str, notes: usize, projects: usize) -> Option<Notice> 
 /// machine (every account on it together). These lines never show on Machines: they are
 /// not faults (decision 0089). The hub's own machine is left out; its notes are counted
 /// from the hub's own look ([`crate::home::Found`]). So is a client in `returning`: its
-/// mixtaped sends those notes as proposals, which have their own line
+/// mxtp sends those notes as proposals, which have their own line
 /// (`proposal_review::home_notices`).
 fn machine_notes(
     hub: &str,
@@ -2811,12 +2811,12 @@ pub struct ReportedLine<'a> {
     /// How many project memory folders a [`ClientMessage::NotesToBringIn`] covers.
     pub folders: usize,
     pub text: &'a str,
-    /// Its kind, when the machine's mixtaped sent kinds (protocol 2 and later).
+    /// Its kind, when the machine's mxtp sent kinds (protocol 2 and later).
     pub kind: Option<&'a ProblemKind>,
 }
 
-/// Every problem in `report`, with where it belongs: by the kind mixtaped gave it when it
-/// gave kinds (`problem_items`), else, for an older mixtaped, by its words
+/// Every problem in `report`, with where it belongs: by the kind mxtp gave it when it
+/// gave kinds (`problem_items`), else, for an older mxtp, by its words
 /// ([`classify_client_message`]).
 #[must_use]
 pub fn reported_lines(report: &Report) -> Vec<ReportedLine<'_>> {
@@ -2829,7 +2829,7 @@ pub fn reported_lines(report: &Report) -> Vec<ReportedLine<'_>> {
                         (ClientMessage::NotesToBringIn(*count), *folders)
                     }
                     k if !k.is_fault() => (ClientMessage::NotAFault, 0),
-                    // No kind of its own (a mixtaped that predates its kind, or a fault
+                    // No kind of its own (an mxtp that predates its kind, or a fault
                     // with none): its words, as for an older build.
                     ProblemKind::Other => {
                         let m = classify_client_message(&p.text);
@@ -2864,8 +2864,8 @@ pub fn reported_lines(report: &Report) -> Vec<ReportedLine<'_>> {
         .collect()
 }
 
-/// What one reported line from an older mixtaped (no `problem_items`) is, read from its
-/// words; see [`ClientMessage`]. A current mixtaped's lines are read by their kind
+/// What one reported line from an older mxtp (no `problem_items`) is, read from its
+/// words; see [`ClientMessage`]. A current mxtp's lines are read by their kind
 /// ([`reported_lines`]).
 #[must_use]
 pub fn classify_client_message(text: &str) -> ClientMessage {
@@ -2919,12 +2919,12 @@ fn pending_notes(text: &str) -> Option<usize> {
 }
 
 /// One fault a paired machine reported, on the Machines page in problem red: a few words
-/// to scan, and the sentence mixtaped wrote behind them for whoever opens it.
+/// to scan, and the sentence mxtp wrote behind them for whoever opens it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientNote {
     /// The fault in a few words, the only part shown until it is opened.
     pub headline: String,
-    /// The sentence mixtaped wrote.
+    /// The sentence mxtp wrote.
     pub text: String,
     /// The headline is the whole sentence, so there is nothing to open.
     pub whole: bool,
@@ -2940,7 +2940,7 @@ impl ClientNote {
         }
     }
 
-    /// What the line opens to: mixtaped's sentence.
+    /// What the line opens to: mxtp's sentence.
     #[must_use]
     pub fn detail(&self) -> String {
         let mut chars = self.text.chars();
@@ -2955,11 +2955,11 @@ impl ClientNote {
 }
 
 /// A fault in a few words, and whether they are the whole sentence: by its kind when
-/// mixtaped gave one that says enough, else the sentence's first clause, with home
+/// mxtp gave one that says enough, else the sentence's first clause, with home
 /// folders written `~`.
 fn headline(kind: Option<&ProblemKind>, text: &str) -> (String, bool) {
     let by_kind = match kind {
-        Some(ProblemKind::BuildRefused) => Some("Didn't take the hub's mixtaped build".to_owned()),
+        Some(ProblemKind::BuildRefused) => Some("Didn't take the hub's mxtp build".to_owned()),
         Some(ProblemKind::BuildRolledBack) => Some("New mxtp build failed here".to_owned()),
         Some(ProblemKind::HubUnreachable { cause }) => {
             Some(format!("Can't reach the hub ({})", cause.label()))
@@ -3026,14 +3026,14 @@ pub struct PairedClient {
     /// "Update 4, up to date · seen just now", "… · asleep or offline for 3 h" or
     /// "… · can't reach the hub (TLS) · last seen 3 h ago".
     pub status: String,
-    /// The mixtaped it runs, in muted words ("mixtaped 0.1.0"); empty when unknown.
+    /// The mxtp it runs, in muted words ("mxtp 0.1.0"); empty when unknown.
     pub version: String,
     /// When a machine that's behind will catch up; empty when it's up to date.
     pub next: &'static str,
     pub class: &'static str,
     /// What it reported that needs fixing there; only faults ([`ClientMessage::Fault`]).
     pub problems: Vec<ClientNote>,
-    /// One line saying mixtaped kept files edited on this machine in its copies; empty when
+    /// One line saying mxtp kept files edited on this machine in its copies; empty when
     /// it holds none.
     pub kept_edits: String,
     /// It has sent at least one report (paired but silent doesn't count as reporting).
@@ -3213,7 +3213,7 @@ pub(crate) fn ago(secs: u64) -> String {
     }
 }
 
-/// A machine quiet for longer than this (mixtaped checks every minute) isn't checking in.
+/// A machine quiet for longer than this (mxtp checks every minute) isn't checking in.
 const QUIET_AFTER: u64 = 5 * 60;
 
 /// "12 min", "3 h", "2 days": how long a machine has been quiet.
@@ -3267,7 +3267,7 @@ fn version_line(c: &crate::clients::Client) -> String {
     }
 }
 
-/// `unsigned_builds`: the hub's `dist` holds a mixtaped build the latest update doesn't
+/// `unsigned_builds`: the hub's `dist` holds an mxtp build the latest update doesn't
 /// name ([`crate::distribute::builds_waiting`]), which every machine refuses until the
 /// owner's passkey signs it; that is the owner's next Send, not a fault on the machine.
 fn paired(c: &crate::clients::Client, latest: Option<u64>, unsigned_builds: bool) -> PairedClient {
@@ -3289,10 +3289,10 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>, unsigned_builds: bool
         .last_seen
         .is_some_and(|t| now.saturating_sub(t) < QUIET_AFTER);
     let lines = c.report.as_ref().map_or_else(Vec::new, reported_lines);
-    // mixtaped refuses an update signed by background sync's delegation when it carries
+    // mxtp refuses an update signed by background sync's delegation when it carries
     // more than routine changes for this machine (it missed an owner-signed update, or is
     // newly paired), the delegation has expired, or the clock can't judge it; it says so in
-    // its report and waits for one the passkey signs. An older mixtaped says it only in
+    // its report and waits for one the passkey signs. An older mxtp says it only in
     // words.
     let needs_tap = lines.iter().any(|l| match l.kind {
         Some(k) => matches!(
@@ -3308,7 +3308,7 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>, unsigned_builds: bool
         |l: &ReportedLine| unsigned_builds && matches!(l.kind, Some(ProblemKind::BuildRefused));
     let next = match (behind, needs_tap, checking) {
         (false, ..) if lines.iter().any(waits_for_build) => {
-            "Gets the new mixtaped build with your next passkey-signed update"
+            "Gets the new mxtp build with your next passkey-signed update"
         }
         (false, ..) => "",
         (true, true, _) => "Needs an update signed with your passkey: Send update in Settings",
@@ -3340,8 +3340,8 @@ fn paired(c: &crate::clients::Client, latest: Option<u64>, unsigned_builds: bool
     }
 }
 
-/// "Kept 2 local edits" (files edited on this machine in Mixtape's copies, which mixtaped
-/// keeps in ~/.local/state/mixtape-client/replaced), or nothing when mixtaped holds none.
+/// "Kept 2 local edits" (files edited on this machine in Mixtape's copies, which mxtp
+/// keeps in ~/.local/state/mixtape-client/replaced), or nothing when mxtp holds none.
 fn kept_edits_line(kept: &[mixtape_core::distribution::KeptCopy]) -> String {
     let n = kept.len();
     if n == 0 {
@@ -3579,7 +3579,7 @@ mod tests {
             .unwrap()
         };
         let tap = "Needs an update signed with your passkey: Send update in Settings";
-        // What mixtaped says (crates/mixtape-client/src/pass.rs and scope.rs).
+        // What mxtp says (crates/mixtape-client/src/pass.rs and scope.rs).
         for refused in [
             "refused update 9: this delegated update goes outside routine sync scope and needs an owner passkey tap: hooks/no-rm/check.sh changes hooks (requires a passkey tap)",
             "refused update 9: the first update on this machine must be signed with an owner passkey, not a delegation",
@@ -3694,7 +3694,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Lines mixtaped reports that are not machine-sync faults on Machines, in the words
+    /// Lines mxtp reports that are not machine-sync faults on Machines, in the words
     /// `mixtape-client` writes them (`project::adopt_notes`, `desired::keep_what_runs_here`,
     /// `plan`, `plan::mcp`, `defs`).
     const NOT_FAULTS: &[&str] = &[
@@ -3798,11 +3798,11 @@ mod tests {
         );
     }
 
-    /// The classifier reads meaning out of mixtaped's sentences, so a reworded line in
+    /// The classifier reads meaning out of mxtp's sentences, so a reworded line in
     /// `mixtape-client` would silently land on the Machines page in red. Its wording is
     /// pinned here, at the source.
     #[test]
-    fn the_wording_the_classifier_reads_is_what_mixtaped_writes() {
+    fn the_wording_the_classifier_reads_is_what_mxtp_writes() {
         let project = include_str!("../../mixtape-client/src/project.rs");
         let desired = include_str!("../../mixtape-client/src/desired.rs");
         let gateway = include_str!("../../mixtape-client/src/gateway.rs");
@@ -3868,14 +3868,14 @@ mod tests {
         }
     }
 
-    /// A fault reads in a few words, with the sentence mixtaped wrote one click away. The
-    /// inputs are real reports from the owner's machines (2026-12-05), as an older mixtaped
+    /// A fault reads in a few words, with the sentence mxtp wrote one click away. The
+    /// inputs are real reports from the owner's machines (2026-12-05), as an older mxtp
     /// sent them (kind `other`) and as a current one does (typed).
     #[test]
     fn a_fault_is_a_few_words_that_open_to_the_whole_sentence() {
         use super::{ClientNote, ProblemKind};
         let shadowed = "/home/me/Projects/shop has its own skill shop-books, so the global skill of that name isn't linked there";
-        let refused = "the hub's mixtaped build isn't the one your passkey signed (it has SHA-256 2c85a6a3…, not 2ade8c76…), so this machine stays at build 2c85a6a3; put the signed build back in the hub's dist folder, or send an update to sign the new one";
+        let refused = "the hub's mxtp build isn't the one your passkey signed (it has SHA-256 2c85a6a3…, not 2ade8c76…), so this machine stays at build 2c85a6a3; put the signed build back in the hub's dist folder, or send an update to sign the new one";
         let cases: [(&str, Option<ProblemKind>, &str); 5] = [
             (
                 shadowed,
@@ -3885,12 +3885,12 @@ mod tests {
             (
                 refused,
                 None,
-                "The hub's mixtaped build isn't the one your passkey signed",
+                "The hub's mxtp build isn't the one your passkey signed",
             ),
             (
                 refused,
                 Some(ProblemKind::BuildRefused),
-                "Didn't take the hub's mixtaped build",
+                "Didn't take the hub's mxtp build",
             ),
             (
                 "can't write /home/u/.config/mixtape/client.toml: Read-only file system (os error 30)",
@@ -3916,11 +3916,11 @@ mod tests {
         assert!(short.whole, "nothing to open when the headline says it all");
         let long = ClientNote::fault(refused.to_owned(), None);
         assert!(!long.whole);
-        assert!(long.detail().starts_with("The hub's mixtaped build"));
+        assert!(long.detail().starts_with("The hub's mxtp build"));
         assert!(long.detail().ends_with("sign the new one."));
     }
 
-    /// While the hub holds a mixtaped build no update names yet, every machine refuses it:
+    /// While the hub holds an mxtp build no update names yet, every machine refuses it:
     /// that waits on the owner's next Send, so it reads as a calm next step, not a red
     /// fault on each card. With no such build on the hub, a refusal is a fault.
     #[test]
@@ -3938,17 +3938,17 @@ mod tests {
         assert!(waiting.problems.is_empty(), "{:?}", waiting.problems);
         assert_eq!(
             waiting.next,
-            "Gets the new mixtaped build with your next passkey-signed update"
+            "Gets the new mxtp build with your next passkey-signed update"
         );
         let fault = paired(&client, Some(14), false);
         assert_eq!(fault.next, "");
         assert_eq!(
             fault.problems[0].headline,
-            "Didn't take the hub's mixtaped build"
+            "Didn't take the hub's mxtp build"
         );
     }
 
-    /// A current mixtaped sends each problem's kind, and the hub routes by it, never by
+    /// A current mxtp sends each problem's kind, and the hub routes by it, never by
     /// its words: here the words would all read as faults, but only the faults are red.
     #[test]
     fn typed_problems_are_routed_by_their_kind_not_their_words() {
@@ -4032,7 +4032,7 @@ mod tests {
             ["3 notes across 2 projects on laptop aren't in Mixtape yet"]
         );
 
-        // An older mixtaped sends no kinds: its words are read as before.
+        // An older mxtp sends no kinds: its words are read as before.
         let legacy = reporting("laptop", NOT_FAULTS);
         assert!(
             reported_lines(legacy.report.as_ref().unwrap())
@@ -4125,7 +4125,7 @@ mod tests {
     }
 
     #[test]
-    fn each_machine_names_its_mixtaped_calmly() {
+    fn each_machine_names_its_mxtp_calmly() {
         let client = |v: serde_json::Value| {
             let mut c = serde_json::json!({
                 "id": "c1", "machine": "box", "user": "me", "token_hash": "x", "paired": 0,

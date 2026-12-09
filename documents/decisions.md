@@ -4191,3 +4191,48 @@ machine fault at all: a global skill whose only project has its own skill of tha
   weakening the hub's CSP or passkey security boundaries.
 
 
+
+## 00XX · 2026-12-09 · Complete migration from `mixtaped` to `mxtp` and `dev.mixtapeai.*` to `dev.mxtp.*`
+
+- **Context.** Decision 0122 unified client and hub commands into the single `mxtp` binary,
+  and the canonical domain moved to `mxtp.dev` / `docs.mxtp.dev`, but systemd user units
+  (`mixtaped.{service,timer}`, `mixtaped-wake.service`, `mixtaped-daemon.service`), macOS
+  launchd plists (`dev.mixtapeai.mixtaped*`), the legacy `[[bin]] name = "mixtaped"` target
+  in `crates/mixtape-client`, desktop/iOS reverse-DNS identifiers (`dev.mixtapeai.*`),
+  client `User-Agent`, hub templates, user/agent docs, and E2E harnesses still carried
+  `mixtaped` and `dev.mixtapeai.*`. Live paired Linux and macOS machines already run those
+  legacy units, so migrating without clean teardown and fallback would leave duplicate
+  timers/daemons or break wake triggers on self-updated machines.
+- **Decision.**
+  - **Drop the legacy `mixtaped` binary target.** Remove `[[bin]] name = "mixtaped"` and
+    `crates/mixtape-client/src/main.rs`; `crates/mixtape-cli` (`mxtp`) is the sole binary
+    for client, hub, and relay commands. Move binary-invoking client integration tests to
+    `crates/mixtape-cli/tests/client_cli.rs` (`CARGO_BIN_EXE_mxtp`).
+  - **Rename client service units and reverse-DNS identifiers.** Rename `deploy/mixtaped*`
+    to `deploy/mxtp.service`, `deploy/mxtp.timer`, `deploy/mxtp-wake.service`,
+    `deploy/mxtp-daemon.service`, `deploy/mxtp.plist` (`dev.mxtp.mxtp`),
+    `deploy/mxtp-wake.plist` (`dev.mxtp.mxtp-wake`), and `deploy/mxtp-daemon.plist`
+    (`dev.mxtp.mxtp-daemon`), logging to `~/Library/Logs/mxtp.log`. Rename Desktop Tauri
+    identifier to `dev.mxtp.desktop` and iOS QR scanner queue to
+    `dev.mxtp.app.qr-scanner`. Keep `deploy/mixtape-hub.service` unchanged so live hub
+    restarts stay seamless.
+  - **Upgrade-safe migration for live paired machines.**
+    - `crates/mixtape-web/src/install.rs` stops, disables, and removes legacy
+      `mixtaped.{service,timer}`, `mixtaped-wake.service`, `mixtaped-daemon.service`, and
+      macOS `dev.mixtapeai.mixtaped*` agents and plists when installing `mxtp.*` /
+      `dev.mxtp.mxtp*` (and restores the legacy timer/plist if interrupted mid-install).
+    - `deploy/install.sh` removes stale `$state/dist/mixtaped-*` builds when placing
+      `mxtp-*` builds.
+    - `crates/mixtape-client/src/wake.rs` triggers `mxtp.service` / `dev.mxtp.mxtp` first
+      and falls back to legacy `mixtaped.service` / `dev.mixtapeai.mixtaped` so machines
+      that self-update before re-running `/install` keep instant wake.
+    - `crates/mixtape-web/src/clients.rs` accepts both `User-Agent: mxtp/<ver>` and legacy
+      `mixtaped/<ver>`; `desktop/src/services.rs` checks `mxtp.*` / `dev.mxtp.mxtp*` with
+      read-only fallback to legacy units; Desktop and iOS pairing parsers accept both
+      `mxtp pair` and legacy `mixtaped pair`.
+  - **Update UI, docs, E2E, CI, and verification docs.** Switch hub templates, CLI help,
+    error strings, `docs/content/`, `documents/`, `.github/workflows/ci.yml`, `e2e/`, and
+    `.agents/skills/verify/` to `mxtp`, updating the four affected E2E text baselines.
+- **Consequences.** `mxtp` and `dev.mxtp.*` are now consistent end-to-end across binaries,
+  services, UI, docs, and tests, while existing paired Linux and macOS machines upgrade
+  cleanly without duplicate timers, broken wake triggers, or hub downtime.

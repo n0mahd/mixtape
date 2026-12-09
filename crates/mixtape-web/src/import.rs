@@ -6,7 +6,7 @@
 //! `memory:<folder>/<file>`, `hook:<config>#<fingerprint>`) and re-finds it in a fresh scan
 //! of this machine, so no path from a request is ever opened. Each is one change through
 //! [`crate::change::commit_change`]: a passkey session, the git lock, clean paths, one
-//! commit per repo. Mixtape copies; mixtaped later swaps the original for Mixtape's link on each
+//! commit per repo. Mixtape copies; mxtp later swaps the original for Mixtape's link on each
 //! machine, and only where it is an exact copy.
 
 use std::collections::BTreeSet;
@@ -49,14 +49,22 @@ pub(crate) fn done_text(code: &str) -> Option<String> {
     }
     Some(
         match code {
-            "already" => "Mixtape already has this skill. The next update links Mixtape's copy in its place.",
+            "already" => {
+                "Mixtape already has this skill. The next update links Mixtape's copy in its place."
+            }
             "kept" => "It stays outside Mixtape and isn't offered again.",
             "hook" => "The next update swaps the hand-made entry for Mixtape's.",
             "hook-deleted" => "Removed from Mixtape; the next update takes it off your machines.",
-            "subagent-deleted" => "Removed from Mixtape; the next update takes its link off your machines.",
-            "script" => "Its script is in Mixtape now, so the next update carries it to your machines.",
+            "subagent-deleted" => {
+                "Removed from Mixtape; the next update takes its link off your machines."
+            }
+            "script" => {
+                "Its script is in Mixtape now, so the next update carries it to your machines."
+            }
             "machine" => "From the next update it runs on this machine only.",
-            "notes" => "Once every note there is in Mixtape, mixtaped links Claude Code's folder to Mixtape's.",
+            "notes" => {
+                "Once every note there is in Mixtape, mxtp links Claude Code's folder to Mixtape's."
+            }
             "theirs" => "Mixtape now holds this machine's copy.",
             "proposal" => "It's in Mixtape now, and reaches your machines with the next update.",
             "declined" => "Declined. That machine won't offer it again unless it changes.",
@@ -86,12 +94,12 @@ pub struct SkillRow {
     /// The project it was found in, which it may go to instead of Global.
     pub project: Option<String>,
     pub compare: Option<String>,
-    /// What a copy leaves out, as one line; mixtaped won't replace such an original.
+    /// What a copy leaves out, as one line; mxtp won't replace such an original.
     pub left_out: String,
 }
 
 /// A skill on this machine that Mixtape lists and leaves where it is: built into an agent,
-/// from a plugin or a tool, already in Mixtape (mixtaped swaps it for Mixtape's link), or broken.
+/// from a plugin or a tool, already in Mixtape (mxtp swaps it for Mixtape's link), or broken.
 #[derive(Debug, Clone)]
 pub struct BuiltInRow {
     pub name: String,

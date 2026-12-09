@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- mixtaped on macOS: a launchd agent for this login that runs `mixtaped run` every minute,
-     like mixtaped.timer on Linux. The installer fills in __HOME__ and writes it to
-     ~/Library/LaunchAgents/mixtaped.plist. -->
+<!-- mxtp on macOS: a launchd agent for this login that runs `mxtp run` every minute,
+     like mxtp.timer on Linux. The installer fills in __HOME__ and writes it to
+     ~/Library/LaunchAgents/mxtp.plist. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>dev.mixtapeai.mixtaped</string>
+  <string>dev.mxtp.mxtp</string>
   <key>ProgramArguments</key>
   <array>
     <string>__HOME__/.local/bin/mxtp</string>
@@ -30,8 +30,8 @@
   <key>AbandonProcessGroup</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>__HOME__/Library/Logs/mixtaped.log</string>
+  <string>__HOME__/Library/Logs/mxtp.log</string>
   <key>StandardErrorPath</key>
-  <string>__HOME__/Library/Logs/mixtaped.log</string>
+  <string>__HOME__/Library/Logs/mxtp.log</string>
 </dict>
 </plist>

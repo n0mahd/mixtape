@@ -1,7 +1,7 @@
-//! A bounded model check of how mixtaped accepts updates.
+//! A bounded model check of how mxtp accepts updates.
 //!
 //! A compromised hub may serve any release it likes, in any order, as often as it likes.
-//! This explores every state mixtaped can reach when the hub picks from a small universe of
+//! This explores every state mxtp can reach when the hub picks from a small universe of
 //! releases (numbers 1–3, two contents, three owner-key lists, signed by either of the
 //! owner's keys or by an attacker's), using the real [`release::check`] and the same state
 //! update `pass::run` makes when a release applies or fails to apply. Every reachable
@@ -138,7 +138,7 @@ fn universe() -> Vec<Offer> {
     out
 }
 
-/// What mixtaped keeps, plus the history the invariants need.
+/// What mxtp keeps, plus the history the invariants need.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Node {
     trusted: BTreeSet<Who>,

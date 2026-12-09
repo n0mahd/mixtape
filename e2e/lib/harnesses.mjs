@@ -1,5 +1,5 @@
 // The real harnesses, asked offline what they loaded from a machine's HOME: the outcome
-// check behind every file mixtaped writes. Each probe runs the installed binary (resolved once
+// check behind every file mxtp writes. Each probe runs the installed binary (resolved once
 // with `mise which` under the real HOME) with the machine's sandbox env, no API keys, a hard
 // timeout and, where it works, no network (`unshare -rn`). Claude Code needs its own network
 // stack to start, so it gets a dead API address instead. Everything a probe starts is killed
@@ -29,7 +29,7 @@ export const HARNESSES = {
   kiro: { bin: "kiro-cli", marker: ".kiro" },
 };
 
-// The markers are `Layout::marker` in crates/mixtape-harness/src/lib.rs: mixtaped treats a
+// The markers are `Layout::marker` in crates/mixtape-harness/src/lib.rs: mxtp treats a
 // harness as set up for a login when that path exists.
 export function createMarkers(home) {
   for (const { marker } of Object.values(HARNESSES)) fs.mkdirSync(path.join(home, marker), { recursive: true });
@@ -46,14 +46,14 @@ export function pairCode(world) {
 }
 
 /**
- * mixtaped as `m`'s login, without blocking: the world's proxy runs in this process, so the
- * synchronous `m.mixtaped()` can't reach the hub. Resolves to { code, out }.
+ * mxtp as `m`'s login, without blocking: the world's proxy runs in this process, so the
+ * synchronous `m.mxtp()` can't reach the hub. Resolves to { code, out }.
  */
-export function mixtaped(m, ...args) {
+export function mxtp(m, ...args) {
   return new Promise((resolve) => {
     // USER names the login on the Machines page, as it does on a real machine.
     const env = sandboxEnv(m.home, { USER: "verify" });
-    const child = spawn(path.join(BIN, "mixtaped"), args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(path.join(BIN, "mxtp"), args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
@@ -61,10 +61,10 @@ export function mixtaped(m, ...args) {
   });
 }
 
-/** `mixtaped pair` for `m`; throws with mixtaped's output when it fails. */
+/** `mxtp pair` for `m`; throws with mxtp's output when it fails. */
 export async function pair(world, m, name = m.name) {
-  const r = await mixtaped(m, "pair", world.url, pairCode(world), "--machine", name);
-  if (r.code !== 0) throw new Error(`mixtaped pair failed:\n${r.out}`);
+  const r = await mxtp(m, "pair", world.url, pairCode(world), "--machine", name);
+  if (r.code !== 0) throw new Error(`mxtp pair failed:\n${r.out}`);
   return r.out;
 }
 
@@ -345,7 +345,7 @@ async function codex({ home, cwd, marker }) {
     skills: skills.map((s) => s.name),
     off: skills.filter((s) => s.enabled === false).map((s) => s.name),
     // Codex shows the instructions' text, not the file it read; the home file is the only
-    // one mixtaped writes for it.
+    // one mxtp writes for it.
     instructions: found ? [path.join(home, ".codex/AGENTS.md")] : [],
     hooks: hooks.map((h) => ({
       event: h.eventName,

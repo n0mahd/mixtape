@@ -5,7 +5,7 @@
 //! (the file's name without `.md`) and `description`, then the prompt. The format is
 //! Claude Code's (`crates/mixtape-harness/HARNESSES.md`); the folder each agent reads comes
 //! from its layout's `agent_dirs`, so another harness's subagents join by adding its folder
-//! there once its format is checked. Nothing here follows a link: mixtaped skips a linked
+//! there once its format is checked. Nothing here follows a link: mxtp skips a linked
 //! definition (`library::installable_file`), so the store never gains one.
 
 use std::fs;
@@ -24,7 +24,7 @@ pub const MAX_BYTES: u64 = 256 * 1024;
 /// Definitions listed from any one folder.
 const MAX_ENTRIES: usize = 500;
 
-/// `<name>.md`, exactly as mixtaped counts a definition (lowercase extension).
+/// `<name>.md`, exactly as mxtp counts a definition (lowercase extension).
 fn is_md(file: &str) -> bool {
     Path::new(file).extension().is_some_and(|e| e == "md")
 }
@@ -255,7 +255,7 @@ pub fn exists(knowledge: &Path, name: &Slug) -> bool {
 pub enum State {
     /// Mixtape has none of that name.
     New,
-    /// Mixtape has it byte for byte; mixtaped puts Mixtape's link in its place.
+    /// Mixtape has it byte for byte; mxtp puts Mixtape's link in its place.
     Same,
     /// Mixtape has one of that name with other text.
     Differs,
@@ -295,7 +295,7 @@ fn read_home_file(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// The regular `*.md` files in each present agent's subagent folder (links are Mixtape's or
-/// left alone by mixtaped, so they aren't listed), each compared with the store.
+/// left alone by mxtp, so they aren't listed), each compared with the store.
 #[must_use]
 pub fn outside(home: &Path, knowledge: &Path, keep: &Keep) -> Vec<OutsideAgent> {
     let mut out = Vec::new();

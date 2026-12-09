@@ -1,7 +1,7 @@
-//! Built-in `dream` skill carried by `mixtaped` while Memory Dreaming is enabled in the
+//! Built-in `dream` skill carried by `mxtp` while Memory Dreaming is enabled in the
 //! signed update (`mixtape/dream.toml`).
 //!
-//! When `enabled = true` in a valid `mixtape/dream.toml`, `mixtaped` materializes
+//! When `enabled = true` in a valid `mixtape/dream.toml`, `mxtp` materializes
 //! `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (mode `0444`, rewritten only when
 //! bytes differ so idle passes write nothing) and registers it in `desired.skills` unless
 //! the owner already has their own `skills/dream` in Knowledge (owner's skill always wins).

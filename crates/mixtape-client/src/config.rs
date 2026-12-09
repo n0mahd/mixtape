@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::fsx;
 
 /// How to pair, for every message that says this login isn't paired.
-pub const HOW_TO_PAIR: &str = "To pair, choose Pair on the hub's Machines page and run the command it shows on this machine, or run `mixtaped pair <hub-url> <code>`.";
+pub const HOW_TO_PAIR: &str = "To pair, choose Pair on the hub's Machines page and run the command it shows on this machine, or run `mxtp pair <hub-url> <code>`.";
 
 /// Why the pairing or trust file can't be read: a missing one means this login was never
 /// paired (or is missing one of the two files), which deserves plain words naming the
@@ -40,13 +40,13 @@ pub struct Paths {
     pub state: PathBuf,
     /// `~/.local/share/mixtape/sources`: one local copy per release source.
     pub sources: PathBuf,
-    /// `~/.local/share/mixtape/builtin-skills`: skills mixtaped carries itself, such as the
+    /// `~/.local/share/mixtape/builtin-skills`: skills mxtp carries itself, such as the
     /// `mixtape` skill that tells agents how to use Mixtape ([`crate::builtin`]).
     pub builtin_skills: PathBuf,
     /// `~/.local/share/mixtape/builtin-t3-themes`: built-in Mixtape Light and Mixtape Dark
     /// themes for T3 Code ([`crate::builtin_t3`]).
     pub builtin_t3_themes: PathBuf,
-    /// `~/.local/state/mixtape-client/replaced`: copies of what mixtaped replaced or removed
+    /// `~/.local/state/mixtape-client/replaced`: copies of what mxtp replaced or removed
     /// when what took its place doesn't hold the same bytes, by UTC date ([`crate::keep`]).
     pub replaced: PathBuf,
     /// `~/.local/state/mixtape-client/last-update.json`: what the last run that changed
@@ -60,7 +60,7 @@ pub struct Paths {
     /// `~/.config/mixtape/overrides.toml`: what is turned off on this machine only
     /// ([`crate::overrides`]).
     pub overrides: PathBuf,
-    /// `~/.local/share/mixtape/builtin-hooks`: the wrappers of hooks mixtaped carries
+    /// `~/.local/share/mixtape/builtin-hooks`: the wrappers of hooks mxtp carries
     /// itself, such as the Artifacts nudge ([`crate::builtin_artifacts`]).
     pub builtin_hooks: PathBuf,
     /// `~/.local/share/mixtape/artifacts`: this machine's copy of the hub's Artifacts
@@ -134,7 +134,7 @@ impl CliConfig {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| {
             format!(
-                "can't read {}: {e}. Create a CLI token in Settings → CLI tokens, then run `mixtaped login <hub-url>`.",
+                "can't read {}: {e}. Create a CLI token in Settings → CLI tokens, then run `mxtp login <hub-url>`.",
                 path.display()
             )
         })?;
@@ -175,7 +175,7 @@ pub struct Config {
     pub token: String,
     pub machine: String,
     /// Folders that older setups linked skills to (such as `~/Knowledge/skills`).
-    /// Links into them count as Mixtape's, so mixtaped may repoint them. `~/` is the home.
+    /// Links into them count as Mixtape's, so mxtp may repoint them. `~/` is the home.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adopt: Vec<String>,
     /// Folders whose direct children are the owner's project checkouts. `~/` is the home.
@@ -200,7 +200,7 @@ pub struct Config {
 pub const DEFAULT_CDP_PORT: u16 = 9223;
 
 /// `[cookies]` in `client.toml`: what this machine's owner agreed to here
-/// (`mixtaped cookies enable`), the browser `DevTools` port a sink injects through, and
+/// (`mxtp cookies enable`), the browser `DevTools` port a sink injects through, and
 /// which browser profiles a source reads (`firefox:default-release`, `chrome:Default`, or
 /// a bare browser for its default profile; empty lets the hub's pick or the most recently
 /// used one decide).
@@ -424,9 +424,9 @@ impl Config {
             .collect()
     }
 
-    /// Folders outside the home that mixtaped writes to (`project_roots` and
+    /// Folders outside the home that mxtp writes to (`project_roots` and
     /// `memory_store`, links followed). On Linux the service's sandbox
-    /// (`ProtectSystem=strict` in `deploy/mixtaped.service`) leaves the whole system
+    /// (`ProtectSystem=strict` in `deploy/mxtp.service`) leaves the whole system
     /// read-only but the home, so the unit must name each of these in `ReadWritePaths=`
     /// ([`unit_line`]). Each is its path, or why systemd can't safely be given it.
     #[must_use]
@@ -522,7 +522,7 @@ pub struct State {
     /// introduce a new source repo, drop one, or alter a source's remote or metadata.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_sources: Vec<Source>,
-    /// The mixtaped builds the last applied owner-signed release named, so a delegated
+    /// The mxtp builds the last applied owner-signed release named, so a delegated
     /// update cannot change them ([`crate::scope`]): swapping the client is never routine.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_client_builds: BTreeMap<String, ClientBuild>,

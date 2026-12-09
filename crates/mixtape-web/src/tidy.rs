@@ -4,7 +4,7 @@
 //! - bring outside skills into Mixtape, or leave them outside (`[keep]`);
 //! - drop a project's copy of a skill that is also Global (with Compare);
 //! - move skills out of a project's Claude-only `.claude/skills` into `.agents/skills`, where
-//!   every agent finds them (mixtaped links them back for Claude Code);
+//!   every agent finds them (mxtp links them back for Claude Code);
 //! - turn project skills back on for agents they were switched off for.
 //!
 //! Nothing changes until the owner confirms. Then it is one change: Knowledge first (it

@@ -210,7 +210,7 @@ Answers `brought_in` (ids), `left` (`{ id, why }` for each item that stayed: gon
 
 These seven tools appear only while [Artifacts](/artifacts/) is on. They act with an agent's narrower powers: an agent may publish, promote a private artifact nobody else can see, and read and answer comments. A publish to an artifact others can see (public, or with a live share link) always lands in **preview** for the owner to promote. Agents can't change visibility, share links or domains, delete or restore artifacts, resolve comments, or turn Artifacts on or off.
 
-There are no cookie tools: [cookie sync](/cookies/) is managed only on the hub and with `mixtaped cookies`.
+There are no cookie tools: [cookie sync](/cookies/) is managed only on the hub and with `mxtp cookies`.
 
 ### `list_artifacts`
 

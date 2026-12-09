@@ -362,7 +362,7 @@ impl AppState {
             })
     }
 
-    /// The names machines were paired under (mixtaped's `--machine`).
+    /// The names machines were paired under (mxtp's `--machine`).
     pub(crate) fn paired_machines(&self) -> Vec<String> {
         self.writer
             .as_ref()
@@ -1362,12 +1362,12 @@ pub(crate) struct SendReviewPage {
     pub mcp: Vec<review::McpChange>,
     pub keys: Vec<review::KeyChange>,
     pub trusted: Vec<String>,
-    /// mixtaped builds machines will swap in, or stop being given.
+    /// mxtp builds machines will swap in, or stop being given.
     pub builds: Vec<review::BuildChange>,
     pub others: Option<views::OthersView>,
     /// New or changed files the content scanner flags.
     pub flagged: Vec<FlaggedFileView>,
-    /// Section numerals: mixtaped builds, hooks, then MCP servers, then flagged files
+    /// Section numerals: mxtp builds, hooks, then MCP servers, then flagged files
     /// (after Passkeys when shown).
     pub builds_num: &'static str,
     pub hooks_num: &'static str,
@@ -1403,7 +1403,7 @@ struct MachinesPage {
     pair_qr_svg: Option<String>,
     /// The machine whose inline forget confirmation is open (empty when none).
     confirm_forget: String,
-    /// The hub has mixtaped builds to hand out; without them there is no install command.
+    /// The hub has mxtp builds to hand out; without them there is no install command.
     builds: bool,
 }
 
@@ -1427,7 +1427,7 @@ pub(crate) struct MachinesView {
     pub flash: &'static str,
 }
 
-/// Whether this hub has mixtaped builds to hand out.
+/// Whether this hub has mxtp builds to hand out.
 pub(crate) fn has_builds(s: &AppState) -> bool {
     s.writer
         .as_ref()
@@ -1591,7 +1591,7 @@ async fn overview(
     let mut from = proposal_review::home_notices(&s);
     from.append(&mut v.notices);
     v.notices = from;
-    // New mixtaped builds wait for the passkey, never for background sync.
+    // New mxtp builds wait for the passkey, never for background sync.
     if let Some(text) = distribute::builds_waiting(&s).await {
         v.notices.push(views::Notice {
             text,

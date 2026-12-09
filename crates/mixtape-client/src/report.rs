@@ -180,7 +180,7 @@ pub fn outside(home: &Path, managed: &[std::path::PathBuf]) -> Vec<OutsideSkill>
 }
 
 /// [`outside`], taking each folder's digest from `warm` while nothing in the folder has
-/// changed since it was read ([`crate::warm::Warm`]), so `mixtaped daemon` reads a big
+/// changed since it was read ([`crate::warm::Warm`]), so `mxtp daemon` reads a big
 /// folder of the owner's own skills once rather than every minute.
 #[must_use]
 pub fn outside_with(

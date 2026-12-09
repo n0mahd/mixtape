@@ -1,5 +1,5 @@
 # Runs what AGENTS.md asks for before a merge, on the platforms Mixtape runs on: x86_64
-# and arm64 Linux (hub and mixtaped) and Apple Silicon macOS (mixtaped), plus the
+# and arm64 Linux (hub and mxtp) and Apple Silicon macOS (mxtp), plus the
 # end-to-end journeys in two shards. The toolchain comes from rust-toolchain.toml;
 # actions are pinned by commit. The slower levels (phone width, perf, real VMs) run in
 # nightly.yml.
@@ -66,10 +66,10 @@ jobs:
       - name: Hub installer
         if: runner.os == 'Linux'
         run: deploy/test-install.sh
-      # A Mac runs mixtaped only: its crates, on APFS (case-insensitive), under bash 3.2.
+      # A Mac runs mxtp only: its crates, on APFS (case-insensitive), under bash 3.2.
       - name: Test (macOS crates)
         if: runner.os == 'macOS'
-        run: cargo nextest run --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client
+        run: cargo nextest run --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client -p mixtape-cli
       - name: macOS checks
         if: runner.os == 'macOS'
         env:
@@ -93,7 +93,7 @@ jobs:
         with:
           key: build-e2e
       - name: Build E2E binaries
-        run: cargo build --locked -p mixtape-cli -p mixtape-hub -p mixtape-client
+        run: cargo build --locked -p mixtape-cli -p mixtape-hub
       - name: Upload E2E binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -101,7 +101,6 @@ jobs:
           path: |
             target/debug/mxtp
             target/debug/mixtape-hub
-            target/debug/mixtaped
           retention-days: 1
 
   e2e:
@@ -134,8 +133,8 @@ jobs:
           path: target/debug
       - name: Mark E2E binaries executable
         run: |
-          chmod +x target/debug/mxtp target/debug/mixtape-hub target/debug/mixtaped
-          ls -lh target/debug/mxtp target/debug/mixtape-hub target/debug/mixtaped
+          chmod +x target/debug/mxtp target/debug/mixtape-hub
+          ls -lh target/debug/mxtp target/debug/mixtape-hub
       - name: Bubblewrap
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap

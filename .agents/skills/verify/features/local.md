@@ -1,7 +1,7 @@
-# Local Mixtape (`mixtaped ui`)
+# Local Mixtape (`mxtp ui`)
 
-The page mixtaped serves for its own login on `127.0.0.1` and opens in the system browser
-(`documents/local-mixtape.md`). Its routes are mixtaped's, not the hub's, so they are written
+The page mxtp serves for its own login on `127.0.0.1` and opens in the system browser
+(`documents/local-mixtape.md`). Its routes are mxtp's, not the hub's, so they are written
 here without a method in front (the hub's route check reads only `METHOD /path` spans).
 
 ## Routes
@@ -16,9 +16,9 @@ here without a method in front (the hub's route check reads only `METHOD /path` 
   `<secret>/alive`, `<secret>/static/<file>`.
 
 ## Sub-features
-- `mixtaped ui` opens the browser through a 0600 redirect file in the runtime folder (or a
-  snap browser's folder there); `mixtaped ui --print` prints the address instead. A second
-  `mixtaped ui` reuses the running one (whose locked lock file holds the address) and
+- `mxtp ui` opens the browser through a 0600 redirect file in the runtime folder (or a
+  snap browser's folder there); `mxtp ui --print` prints the address instead. A second
+  `mxtp ui` reuses the running one (whose locked lock file holds the address) and
   rewrites its own opening page from it. It stops after an hour without a request, or at
   once on Ctrl-C, SIGTERM or SIGHUP even with a half-sent request open, and empties the
   lock file and removes the opening page.
@@ -32,7 +32,7 @@ here without a method in front (the hub's route check reads only `METHOD /path` 
   the owner's hooks, notes); the last update that changed something (`last-update.json`,
   written only by a run that changed something) with its summary and every change; the next
   update's dry run. An update the hub has and this machine hasn't applied is checked as
-  mixtaped checks it, its pinned trees fetched into `~/.cache/mixtape-client/preview` and
+  mxtp checks it, its pinned trees fetched into `~/.cache/mixtape-client/preview` and
   verified against their signed tree hashes, and planned there; the plan is moved onto the
   real copies and steps that change nothing are dropped, so only the real changes show.
 - Unpaired login: the page says only how to pair.
@@ -41,7 +41,7 @@ here without a method in front (the hub's route check reads only `METHOD /path` 
   cookies, no CORS headers, `Referrer-Policy: no-referrer`, the hub's CSP.
 
 ## How to get to it (owner's view)
-On a paired machine: `mixtaped ui` (or the launcher entry once installed).
+On a paired machine: `mxtp ui` (or the launcher entry once installed).
 
 ## Journeys
 - `e2e/journeys/local/machine.spec.mjs`: laptop: This machine shows the agents, what's

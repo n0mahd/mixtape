@@ -51,7 +51,7 @@ pub(crate) const HARD_BLOCK_NAMES: &[&str] = &[crate::auth::COOKIE];
 pub(crate) struct MachineState {
     #[serde(default)]
     pub role: Role,
-    /// The browser it reads as a source; None lets mixtaped pick.
+    /// The browser it reads as a source; None lets mxtp pick.
     #[serde(default)]
     pub browser: Option<Browser>,
     #[serde(default)]

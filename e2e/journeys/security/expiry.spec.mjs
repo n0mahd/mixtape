@@ -108,7 +108,7 @@ test("a Send signed after 10 minutes is refused and stores nothing; Send again w
   const before = await owner.locator("#updates .rows li").count();
   let stop = await lateFinish(owner, world, "/send/finish", 10 * MIN + 5);
   await owner.getByRole("button", { name: "Send update" }).click();
-  // The world's new mixtaped build waits for the owner's Send update. The first
+  // The world's new mxtp build waits for the owner's Send update. The first
   // owner-signed update carries hooks/passkeys, so Send goes through Check before sending
   // where the owner fixture taps Send and /send/finish is held past the 10-minute window.
   await expect(owner.locator("[data-error]").first()).toHaveText("That request expired. Send again.");

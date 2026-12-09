@@ -28,7 +28,7 @@ pub struct Skipped {
 /// upstream (the hub pushes that exact commit after the passkey tap) and otherwise at its
 /// upstream; public skills with a remote are pinned at their upstream, since Mixtape never
 /// pushes them. A repo without a remote is pinned at its HEAD and its manifest entry leaves
-/// `remote` out. Project repos aren't pinned, because mixtaped doesn't distribute them; each
+/// `remote` out. Project repos aren't pinned, because mxtp doesn't distribute them; each
 /// is named with its remote (a user name taken out of http(s) addresses) so machines can find
 /// their own checkouts, sorted by name so the signed bytes don't depend on the order projects
 /// were registered in. A project whose remote holds a password or token is left out with a
@@ -165,9 +165,9 @@ pub fn build_from(
     Ok((manifest, skipped))
 }
 
-/// The mixtaped builds in the hub's `dist` folder (`mixtaped-<target>`), by target with
+/// The mxtp builds in the hub's `dist` folder (`mxtp-<target>`), by target with
 /// their SHA-256: what an update the owner's passkey signs names for machines to run
-/// (decision "Signed self-updating mixtaped"). Only owner-signed updates take them from here;
+/// (decision "Signed self-updating mxtp"). Only owner-signed updates take them from here;
 /// a delegated one carries the last signed update's forward. Every file is hashed afresh:
 /// what an update names is never taken from a memo (pages use [`client_builds_shown`]).
 #[must_use]
@@ -331,7 +331,7 @@ fn pin(
 /// What a machine says it last applied, asking for an update (`/api/release?applied=`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
-    /// An older mixtaped, which doesn't say: it gets the newest, as before.
+    /// An older mxtp, which doesn't say: it gets the newest, as before.
     NotSaid,
     /// Nothing yet (`applied=none`).
     Nothing,
@@ -469,7 +469,7 @@ impl Store {
     /// }
     /// ```
     ///
-    /// Nor can it store what mixtaped may re-apply without a fresh check:
+    /// Nor can it store what mxtp may re-apply without a fresh check:
     ///
     /// ```compile_fail
     /// fn store_reapplied(store: &mixtape_web::release::Store, release: &mixtape_verify::ApplicableRelease) {
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(
             to(Applied::NotSaid),
             4,
-            "an older mixtaped gets the newest, as before"
+            "an older mxtp gets the newest, as before"
         );
         assert_eq!(
             to(Applied::Nothing),

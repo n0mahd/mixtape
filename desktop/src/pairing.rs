@@ -1,7 +1,7 @@
 //! What the owner pastes to pair this machine: the hub's one-line install command
 //! (`curl -fsSL <hub>/install | sh -s -- <code>`, from Machines → Add a machine), or a hub
 //! address and a code typed apart. Nothing here runs anything: the result only becomes
-//! separate arguments to `mixtaped pair`, never a shell line.
+//! separate arguments to `mxtp pair`, never a shell line.
 
 use serde::Serialize;
 
@@ -19,7 +19,7 @@ const SHELL_META: &[char] = &[
     ';', '&', '$', '`', '(', ')', '<', '>', '\\', '"', '{', '}', '*', '?', '!', '#', '~',
 ];
 
-/// Reads the install command the hub shows, or `mixtaped pair <hub> <code>`.
+/// Reads the install command the hub shows, or `mxtp pair <hub> <code>` (legacy `mixtaped pair` also accepted).
 ///
 /// # Errors
 /// A plain sentence saying what is wrong with the line.
@@ -163,7 +163,7 @@ pub fn pairing_code(text: &str) -> Result<String, String> {
     Ok(code.to_ascii_uppercase())
 }
 
-/// What this machine is called on the hub. Empty means mixtaped's default, the host name.
+/// What this machine is called on the hub. Empty means mxtp's default, the host name.
 ///
 /// # Errors
 /// Too long, or holding anything but letters, digits, `.`, `_` and `-`.
@@ -212,9 +212,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_mixtaped_pair_line() {
-        let p = ok("mixtaped pair https://hub.example.ts.net:7443 K7QF-9XMR2D");
+    fn reads_an_mxtp_or_legacy_pair_line() {
+        let p = ok("mxtp pair https://hub.example.ts.net:7443 K7QF-9XMR2D");
         assert_eq!(p.hub, "https://hub.example.ts.net:7443");
+        let legacy = ok("mixtaped pair https://hub.example.ts.net:7443 K7QF-9XMR2D");
+        assert_eq!(legacy, p);
     }
 
     #[test]
@@ -245,7 +247,7 @@ mod tests {
             "curl -fsSL https://evil@hub.example.ts.net/install | sh -s -- K7QF-9XMR2D",
             "curl -fsSL https://hub.example.ts.net/other | sh -s -- K7QF-9XMR2D",
             "curl -fsSL https://a.example/install https://b.example/install | sh -s -- K7QF",
-            "mixtaped pair https://hub.example.ts.net K7QF --machine x",
+            "mxtp pair https://hub.example.ts.net K7QF --machine x",
             "",
         ] {
             assert!(parse_command(line).is_err(), "accepted {line:?}");

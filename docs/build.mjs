@@ -851,7 +851,7 @@ function verifyCodeParity(pages) {
     if (nounsMatch) {
       const nouns = [...nounsMatch[1].matchAll(/"([a-z-]+)"/g)].map((m) => m[1]);
       for (const noun of nouns) {
-        if (!cliPage.body.includes(`mxtp ${noun}`) && !cliPage.body.includes(`mixtaped ${noun}`)) {
+        if (!cliPage.body.includes(`mxtp ${noun}`)) {
           errors.push(`docs/content/cli.md is missing CLI command group \`mxtp ${noun}\``);
         }
       }

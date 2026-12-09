@@ -1,8 +1,6 @@
-//! mixtaped runs every minute. A standing problem goes to the hub in every report but is
-//! printed (to the journal, or `~/Library/Logs/mixtaped.log` on a Mac) only when the set of
+//! mxtp runs every minute. A standing problem goes to the hub in every report but is
+//! printed (to the journal, or `~/Library/Logs/mxtp.log` on a Mac) only when the set of
 //! problems changes, so the log doesn't grow by the same lines every minute.
-
-use std::process::Command;
 
 use crate::common::{Key, World};
 use mixtape_client::pass::{self, Fetched, Said};
@@ -22,7 +20,7 @@ fn unreachable(w: &mut World, why: &str, dry_run: bool) -> Run {
     said(w, p, dry_run)
 }
 
-/// A pass, with what `mixtaped run` decides to print of its problems after it.
+/// A pass, with what `mxtp run` decides to print of its problems after it.
 struct Run {
     pass: pass::Pass,
     said: Said,
@@ -109,61 +107,6 @@ fn the_kept_list_is_private_and_a_clean_start_says_nothing() {
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
         0o600
-    );
-}
-
-/// The real binary, run ten times against a hub that can't be reached: the problem is
-/// printed once, and `--dry-run` and `status` print it every time.
-#[test]
-fn the_timers_run_prints_a_standing_problem_once() {
-    let home = tempfile::tempdir().unwrap();
-    let paths = mixtape_client::config::Paths::new(home.path());
-    mixtape_client::config::Config {
-        // Nothing listens on port 1.
-        hub: "https://127.0.0.1:1".into(),
-        client_id: "c1".into(),
-        token: "t".into(),
-        machine: "box".into(),
-        adopt: Vec::new(),
-        project_roots: Vec::new(),
-        memory_store: None,
-        cookies: mixtape_client::config::CookiesConfig::default(),
-        artifacts: mixtape_client::config::ArtifactsConfig::default(),
-    }
-    .save(&paths.config)
-    .unwrap();
-    mixtape_client::config::State {
-        owner_keys: vec![Key::new(1, "Laptop").owner()],
-        ..Default::default()
-    }
-    .save(&paths.state)
-    .unwrap();
-    let mixtaped = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_mixtaped"))
-            .args(args)
-            .env_clear()
-            .env("HOME", home.path())
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
-    };
-    let mut log = String::new();
-    for _ in 0..10 {
-        log += &mixtaped(&["run"]);
-    }
-    assert_eq!(
-        log.matches("problem: couldn't reach the hub").count(),
-        1,
-        "{log}"
-    );
-    for _ in 0..2 {
-        assert!(mixtaped(&["run", "--dry-run"]).contains("problem: couldn't reach the hub"));
-        assert!(mixtaped(&["status"]).contains("problem: couldn't reach the hub"));
-    }
-    assert!(
-        !mixtaped(&["run"]).contains("problem:"),
-        "a look changes nothing"
     );
 }
 

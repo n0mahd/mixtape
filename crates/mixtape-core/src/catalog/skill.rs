@@ -59,7 +59,7 @@ pub struct Skill {
     pub executables: Vec<String>,
     /// Commands or paths that must exist on a machine for this skill to install there.
     pub requires: Vec<String>,
-    /// Why machines won't install it, in mixtaped's words, when the folder breaks the rule
+    /// Why machines won't install it, in mxtp's words, when the folder breaks the rule
     /// for what Mixtape installs (a link leading out of the skill's own folder).
     pub skipped: Option<String>,
     pub body: Untrusted<Markdown>,

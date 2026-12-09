@@ -60,7 +60,7 @@ pub struct Writer {
     pub clients: crate::clients::Clients,
     /// Tracked machine names (seeded from `hub.toml`, editable via UI and CLI).
     pub machines: crate::clients::Machines,
-    /// Passkey-issued tokens for the remote CLI (`mixtaped machines ...`).
+    /// Passkey-issued tokens for the remote CLI (`mxtp machines ...`).
     pub tokens: crate::tokens::CliTokens,
     /// What paired machines asked to bring into Mixtape, kept out of git until decided.
     pub proposals: crate::proposals::Proposals,
@@ -68,7 +68,7 @@ pub struct Writer {
     pub dream_runs: crate::dream::DreamRuns,
     /// Sent updates (signed releases).
     pub releases: crate::release::Store,
-    /// Wakes paired machines' `mixtaped wake` when an update is stored, and ends the
+    /// Wakes paired machines' `mxtp wake` when an update is stored, and ends the
     /// stream of a machine that is unpaired (`events`).
     pub wake: crate::events::Wake,
     /// Routine background sync delegation, for the lifetime the owner chose.
@@ -996,11 +996,11 @@ struct SettingsPage {
     /// "3 changes aren't on your machines yet", when some are waiting.
     waiting: Option<String>,
     /// Offer Send (one passkey tap over the update): sync is paused or off, or an update
-    /// needs the owner's own signature (new passkeys, new mixtaped builds).
+    /// needs the owner's own signature (new passkeys, new mxtp builds).
     offers_send: bool,
     /// Why an update waits for the owner's own passkey, when one does.
     needs_tap: Option<String>,
-    /// New mixtaped builds waiting for the next passkey-signed update.
+    /// New mxtp builds waiting for the next passkey-signed update.
     builds_waiting: Option<String>,
     updates: Vec<crate::distribute::UpdateRow>,
     flash: String,
@@ -1070,7 +1070,7 @@ struct TokenRow {
 
 struct NewToken {
     name: String,
-    /// `mixtaped login <origin>`: it asks for the token without echoing it, so the token
+    /// `mxtp login <origin>`: it asks for the token without echoing it, so the token
     /// stays out of shell history and the process list.
     command: String,
     token: String,
@@ -3817,7 +3817,7 @@ mod tests {
             page.contains(&format!(">mxtp login {ORIGIN}</pre>")),
             "{page}"
         );
-        assert!(!page.contains("mixtaped auth"), "{page}");
+        assert!(!page.contains("mxtp auth"), "{page}");
         assert!(
             page.contains("<pre class=\"ink-block wrap\" data-token>"),
             "{page}"

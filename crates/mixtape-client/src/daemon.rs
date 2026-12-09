@@ -1,6 +1,6 @@
-//! `mixtaped daemon`: the same passes as `mixtaped run`, from one long-lived process, for
-//! a login that opts into it (`deploy/mixtaped-daemon.service`, or
-//! `deploy/mixtaped-daemon.plist` on macOS) instead of the minute timer.
+//! `mxtp daemon`: the same passes as `mxtp run`, from one long-lived process, for
+//! a login that opts into it (`deploy/mxtp-daemon.service`, or
+//! `deploy/mxtp-daemon.plist` on macOS) instead of the minute timer.
 //!
 //! It runs a pass at once, then every [`TICK`], and whenever something pokes its socket.
 //! Between passes it keeps, in memory only, what makes an idle pass cheap
@@ -13,7 +13,7 @@
 //! `~/.local/state/mixtape-client/run/apply.sock`; mode 0600 in a 0700 folder, so only this
 //! login reaches it) carries nothing: a connection is a poke and is closed unread. A poke
 //! starts a pass no sooner than [`COOLDOWN`] after the last, so a flood of pokes costs at
-//! most a pass every few seconds. `mixtaped wake` pokes it when the hub has a newer update,
+//! most a pass every few seconds. `mxtp wake` pokes it when the hub has a newer update,
 //! and starts a pass the old way when nothing listens there.
 
 use std::io;
@@ -34,7 +34,7 @@ pub const COOLDOWN: Duration = crate::wake::COOLDOWN;
 pub const SOCKET: &str = "apply.sock";
 
 /// Where the daemon listens: in the login's runtime folder (`$XDG_RUNTIME_DIR`, which the
-/// service manager makes and only this login can enter), else beside mixtaped's state.
+/// service manager makes and only this login can enter), else beside mxtp's state.
 #[must_use]
 pub fn socket_path(paths: &Paths, runtime: Option<&Path>) -> PathBuf {
     runtime.filter(|r| r.is_absolute()).map_or_else(
@@ -83,7 +83,7 @@ pub fn listen(path: &Path) -> Result<UnixListener, String> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => {
             if UnixStream::connect(path).is_ok() {
-                return Err(format!("another mixtaped daemon is listening at {shown}"));
+                return Err(format!("another mxtp daemon is listening at {shown}"));
             }
             std::fs::remove_file(path).map_err(|e| format!("couldn't replace {shown}: {e}"))?;
         }
@@ -126,7 +126,7 @@ pub enum Why {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
     Continue,
-    /// Stop with this code: a new mixtaped build is in place and the service manager starts
+    /// Stop with this code: a new mxtp build is in place and the service manager starts
     /// it.
     Exit(u8),
 }
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(mode(&dir), 0o700, "the folder is closed to others");
         // A second daemon is refused while the first listens.
         let again = listen(&path).unwrap_err();
-        assert!(again.contains("another mixtaped daemon"), "{again}");
+        assert!(again.contains("another mxtp daemon"), "{again}");
         poke(&path).unwrap();
         let (mut conn, _) = listener.accept().unwrap();
         let mut got = Vec::new();

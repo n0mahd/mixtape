@@ -1,7 +1,7 @@
 // Bringing things into Mixtape (documents/skills.md, "Bringing things in"): the Outside Mixtape
 // parts of Skills, Memory and Hooks, Compare, Leave it outside, and Tidy up. Requests
 // carry an item's key, never a path; each action is one change with one commit per repo.
-// On the hub only the store changes: the originals stay until mixtaped on each machine
+// On the hub only the store changes: the originals stay until mxtp on each machine
 // replaces exact copies with Mixtape's links (not driven here; see the Gaps).
 //
 // Seed, all on the hub's own machine: Claude Code with a real skill folder (pr-review), a
@@ -99,7 +99,7 @@ test("Outside Mixtape lists what agents have that Mixtape doesn't; Import copies
   expect(commit.files).toEqual(["skills/pr-review/SKILL.md"]);
   expect(atHead(world, world.knowledge, "skills/pr-review/SKILL.md")).toBe(PR_REVIEW.trimEnd());
   expect(remoteHead(world, "Knowledge"), "sent").toBe(commit.sha);
-  // The original stays on this machine until mixtaped swaps it for Mixtape's link.
+  // The original stays on this machine until mxtp swaps it for Mixtape's link.
   expect(read(path.join(world.home, ".claude/skills/pr-review/SKILL.md"))).toBe(PR_REVIEW);
   await expect(outsideRow(owner, "pr-review")).toHaveCount(0);
   await expect(owner.locator("section#global .row-name", { hasText: /^pr-review$/ })).toHaveCount(1);

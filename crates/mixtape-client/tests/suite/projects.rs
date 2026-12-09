@@ -1,4 +1,4 @@
-//! Projects on each machine (decision 0027): mixtaped finds the owner's checkouts by their
+//! Projects on each machine (decision 0027): mxtp finds the owner's checkouts by their
 //! remote and links skills inside them, keeps those links out of `git status` with its
 //! exclude block, never writes a path git tracks, and switches skills off in the agents'
 //! own files.

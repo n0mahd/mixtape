@@ -420,9 +420,9 @@ async fn count_changes_since_sent(s: &AppState) -> Option<Waiting> {
     .ok()
 }
 
-/// New mixtaped builds in the hub's `dist` folder that the latest update doesn't name yet,
+/// New mxtp builds in the hub's `dist` folder that the latest update doesn't name yet,
 /// in a calm line: they reach machines only with the next update the owner's passkey signs,
-/// never through background sync (decision "Signed self-updating mixtaped"). None before
+/// never through background sync (decision "Signed self-updating mxtp"). None before
 /// the first update, which names whatever is there.
 pub(crate) async fn builds_waiting(s: &AppState) -> Option<String> {
     let w = s.writer.as_ref()?;
@@ -446,7 +446,7 @@ pub(crate) async fn builds_waiting(s: &AppState) -> Option<String> {
 }
 
 /// Whether this machine's agents show what the owner asked for, so a difference there is
-/// worth flagging: an update has been sent, mixtaped on the hub's own machine reported
+/// worth flagging: an update has been sent, mxtp on the hub's own machine reported
 /// applying the latest one, and no saved change waits to be sent. Until then every
 /// difference is just "not sent yet", and Home's Send line is the one signal.
 pub(crate) async fn delivered(s: &AppState) -> bool {
@@ -659,8 +659,8 @@ fn prepare(
     .into_iter()
     .flatten()
     .max();
-    // Only an update the owner's passkey signs names new mixtaped builds; the check page
-    // lists any that change (decision "Signed self-updating mixtaped").
+    // Only an update the owner's passkey signs names new mxtp builds; the check page
+    // lists any that change (decision "Signed self-updating mxtp").
     manifest.client_builds = release::client_builds(&writer.state_dir.join("dist"));
     notes.extend(
         skipped
@@ -1592,16 +1592,16 @@ pub(crate) async fn api_pair(
 
 #[derive(Deserialize)]
 pub(crate) struct ReleaseQuery {
-    /// The update the machine last applied, or `none`. Older mixtaped leave it out.
+    /// The update the machine last applied, or `none`. Older mxtp leave it out.
     #[serde(default)]
     applied: Option<String>,
 }
 
-/// The newest update's number, so mixtaped that was handed an older owner-signed one to
+/// The newest update's number, so mxtp that was handed an older owner-signed one to
 /// start from knows to ask again at once.
 pub(crate) const LATEST_HEADER: &str = "x-mixtape-latest";
 /// What the hub holds for this client's gateway token (`sha256:<hex>`, `revoked` or
-/// `none`), so mixtaped can replace a token the hub no longer knows. Never the token.
+/// `none`), so mxtp can replace a token the hub no longer knows. Never the token.
 pub(crate) const GATEWAY_HEADER: &str = "x-mixtape-gateway";
 
 /// `GET /api/release`: the update for this machine (see [`release::Store::for_machine`]),
@@ -1922,7 +1922,7 @@ pub(crate) mod tests {
         );
         assert!(!html.contains("local edit"), "{html}");
 
-        // Edits mixtaped kept from its copies show in one line on the machine's row.
+        // Edits mxtp kept from its copies show in one line on the machine's row.
         let kept = r#"{"original":"~/.local/share/mixtape/sources/knowledge/skills/a/SKILL.md","copy":"~/.local/state/mixtape-client/replaced/2026-11-28/.local/share/mixtape/sources/knowledge/skills/a/SKILL.md"}"#;
         let report = format!(
             r#"{{"release":null,"at":1,"harnesses":[],"problems":[],"kept_edits":[{kept},{kept}]}}"#
@@ -1937,10 +1937,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Each paired machine's mixtaped, from its requests' user agent (older builds too)
+    /// Each paired machine's mxtp, from its requests' user agent (older builds too)
     /// and its report: shown in muted words on Machines and kept in `clients.json`.
     #[tokio::test]
-    async fn the_hub_keeps_which_mixtaped_each_machine_runs() {
+    async fn the_hub_keeps_which_mxtp_each_machine_runs() {
         let (_tmp, state, app) = pairing_hub();
         let (status, body) = call(&app, pair_request(&fresh_code(&state))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1970,9 +1970,9 @@ pub(crate) mod tests {
             "a build that never named itself is an older one: {html}"
         );
 
-        // An older mixtaped names its build only in its user agent.
+        // An older mxtp names its build only in its user agent.
         assert_eq!(
-            call(&app, get("mixtaped/0.0.9")).await.0,
+            call(&app, get("mxtp/0.0.9")).await.0,
             StatusCode::NO_CONTENT
         );
         let (_, html) = call(&app, page()).await;
@@ -1980,7 +1980,7 @@ pub(crate) mod tests {
 
         // A current one says its protocol in its report too, and stops counting as older.
         let report = r#"{"release":null,"at":2,"harnesses":[],"problems":[],"protocol_version":2,"client_version":"0.1.0"}"#;
-        let post = request(Request::post("/api/report"), "mixtaped/0.1.0")
+        let post = request(Request::post("/api/report"), "mxtp/0.1.0")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(report))
             .unwrap();
@@ -2129,7 +2129,7 @@ pub(crate) mod tests {
             let shop = pushed_repo(&home, "shop");
             let state_dir = home.join("state");
             enrol(&state_dir);
-            // One mixtaped build to hand out, or the page offers no install command.
+            // One mxtp build to hand out, or the page offers no install command.
             std::fs::create_dir_all(state_dir.join("dist")).unwrap();
             std::fs::write(state_dir.join("dist/mxtp-linux-x86_64"), b"build").unwrap();
             let writer =
@@ -2482,7 +2482,7 @@ pub(crate) mod tests {
             .find("mxtp\" run --summary")
             .expect("first run in the foreground");
         let enable = script
-            .find("systemctl --user enable --now mixtaped.timer\n")
+            .find("systemctl --user enable --now mxtp.timer\n")
             .expect("timer enabled");
         assert!(run < enable, "{script}");
     }
@@ -2552,7 +2552,7 @@ pub(crate) mod tests {
     }
 
     /// The hub runs no SSH (decision "Remove SSH from the hub"): the old install route is
-    /// gone, and Add a machine offers the command to run over SSH by hand and `mixtaped
+    /// gone, and Add a machine offers the command to run over SSH by hand and `mxtp
     /// machines add` from the owner's own computer.
     #[tokio::test]
     async fn the_hub_offers_ssh_commands_but_runs_none() {
@@ -2866,11 +2866,11 @@ pub(crate) mod tests {
         assert_eq!(names, vec!["Laptop", "Phone"]);
     }
 
-    /// An update the passkey signs names the mixtaped builds in `dist` by digest; a new one
+    /// An update the passkey signs names the mxtp builds in `dist` by digest; a new one
     /// alone is worth sending, is said calmly on Home and Settings until then, and is shown
     /// on the check page before the tap.
     #[tokio::test]
-    async fn a_new_mixtaped_build_is_named_shown_before_the_tap_and_signed() {
+    async fn a_new_mxtp_build_is_named_shown_before_the_tap_and_signed() {
         let hub = SendHub::new();
         hub.send_all().await;
         let hex = |b: &[u8]| sha256_hex(std::str::from_utf8(b).unwrap());
@@ -2895,7 +2895,7 @@ pub(crate) mod tests {
 
         let opts = hub.start("").await;
         let (id, page) = review_page(&hub, &opts).await;
-        assert!(page.contains("mixtaped builds"), "{page}");
+        assert!(page.contains("mxtp builds"), "{page}");
         let short = |b: &[u8]| hex(b)[..12].to_owned();
         assert!(
             page.contains(&format!(
@@ -2919,7 +2919,7 @@ pub(crate) mod tests {
         assert_eq!(signed["macos-aarch64"].sha256, hex(b"mac"));
         assert!(super::builds_waiting(&hub.state).await.is_none());
         let (_, html) = call(&hub.app, hub.get("/")).await;
-        assert!(!html.contains("mixtaped build"), "{html}");
+        assert!(!html.contains("mxtp build"), "{html}");
     }
 
     #[tokio::test]
@@ -4653,7 +4653,7 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK, "recovers once permit freed: {body}");
     }
 
-    /// mixtaped itself, over real HTTP, on a machine that has no remote and no git
+    /// mxtp itself, over real HTTP, on a machine that has no remote and no git
     /// credentials for one: everything comes from the hub, copies stay read-only, and a
     /// second run asks for nothing.
     #[tokio::test]

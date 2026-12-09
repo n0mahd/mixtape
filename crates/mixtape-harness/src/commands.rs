@@ -34,7 +34,7 @@ impl Format {
         }
     }
 
-    /// The folder under mixtaped's own copies that holds this format's rendered files.
+    /// The folder under mxtp's own copies that holds this format's rendered files.
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
@@ -83,7 +83,7 @@ pub fn format_of(kind: DefKind, dir: &str) -> Option<Format> {
 pub enum Rendered {
     /// A link to the store file itself.
     Store,
-    /// A file of the agent's own format, which mixtaped writes in its own folder and links.
+    /// A file of the agent's own format, which mxtp writes in its own folder and links.
     File(Vec<u8>),
     /// Nothing: the definition can't be written for this agent without changing what it
     /// does. The reason is in plain words.

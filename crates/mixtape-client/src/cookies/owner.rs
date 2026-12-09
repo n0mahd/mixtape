@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn the_effective_user_is_the_uid_lines_second() {
-        let status = "Name:\tmixtaped\nUid:\t1000\t1001\t1000\t1000\nGid:\t100\t100\t100\t100\n";
+        let status = "Name:\tmxtp\nUid:\t1000\t1001\t1000\t1000\nGid:\t100\t100\t100\t100\n";
         assert_eq!(effective_uid(status), Some(1001));
         assert_eq!(effective_uid("Name:\tx\n"), None);
     }

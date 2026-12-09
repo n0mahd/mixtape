@@ -64,7 +64,7 @@ Rail **Hooks** → **New hook**; or expand a Global row → **Edit hook**.
 - Delete hook in its drawer removes it from Mixtape in one commit (through Check before sending, as every hook change)
 
 `e2e/journeys/catalog/hook-scripts.spec.mjs`:
-- a hook brought in before is flagged on Check before sending, skipped by mixtaped where its
+- a hook brought in before is flagged on Check before sending, skipped by mxtp where its
   script is missing ("hook legacy skipped here: … is not on this machine"), and repaired
   from Home with **Import** (its script); the paired machine then runs it
 - bringing in a hook that calls a script carries it, Check before sending shows the copy,
@@ -73,12 +73,12 @@ Rail **Hooks** → **New hook**; or expand a Global row → **Edit hook**.
 `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs` (two paired machines with
 Claude Code, Codex and Gemini CLI):
 - New hook refuses a script holding a key in place (nothing committed or written), then a
-  clean hook is created with one tap and mixtaped writes it into Claude Code, Codex and
+  clean hook is created with one tap and mxtp writes it into Claude Code, Codex and
   Gemini CLI with its matcher and timeout
 - Edit hook changes its tools (`Bash|Edit`) and script; the next update rewrites every
   agent's entry on both machines
 - a hook wrapping `~/.claude/hooks/guard.py`, which only workstation has: installed there,
-  skipped on laptop (a line in `mixtaped run`, never a red line on Machines: decision
+  skipped on laptop (a line in `mxtp run`, never a red line on Machines: decision
   0089); once the script is deleted from workstation
   the next run takes the managed entry out of every agent's settings there
 - (New hook while sync is Live still asks for the passkey and shows Check
@@ -98,7 +98,7 @@ that commit (sent), the flash "Removed from Mixtape…" and "0 in Mixtape".
 - Project hooks (`.agents/hooks`) and the "Script missing" flag aren't driven (no seeded
   broken hook). **Import** and **Import all** are driven in
   `import.md`.
-- What mixtaped installs from a hook is the client area's journey.
+- What mxtp installs from a hook is the client area's journey.
 
 ## Gotchas
 - A Mixtape hook's drawer holds the Delete hook `<summary>`: open the row with

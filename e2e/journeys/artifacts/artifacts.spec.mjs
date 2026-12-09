@@ -1,7 +1,7 @@
 // Artifacts end to end (decision 0111), with nothing faked: a throwaway hub restarted with
 // its public listener (`artifact_bind` on an ephemeral loopback port), a share address
 // (`artifact_public_url`) and a DNS resolver (`artifact_dns_resolver`) that is a real UDP
-// DNS server in this process, two real mixtaped machines (one publishes from the CLI, one
+// DNS server in this process, two real mxtp machines (one publishes from the CLI, one
 // keeps the read-only mirror), and the owner in a real Chromium with a virtual passkey.
 //
 // The uploaded page is a probe: its own script, running inside the preview's sandboxed
@@ -21,7 +21,7 @@ import path from "node:path";
 import { devices } from "@playwright/test";
 import { test, expect, shot, allowConsole, watchConsole, enrolFirstRun } from "../../lib/owner.mjs";
 import { machine, startHub, stopHub } from "../../lib/world.mjs";
-import { mixtaped, pairCode, installHarnesses, sendNow } from "../../lib/distribute.mjs";
+import { mxtp, pairCode, installHarnesses, sendNow } from "../../lib/distribute.mjs";
 
 const SLUG = "isolation-probe";
 const TITLE = "Isolation probe";
@@ -240,9 +240,9 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
     });
 
     const run = async (m, args) => {
-      const r = await mixtaped(m, args);
-      outputs.push(`${m.name}$ mixtaped ${args.join(" ")}\n${r.out}`);
-      expect(r.code, `${m.name}: mixtaped ${args.join(" ")}\n${r.out}`).toBe(0);
+      const r = await mxtp(m, args);
+      outputs.push(`${m.name}$ mxtp ${args.join(" ")}\n${r.out}`);
+      expect(r.code, `${m.name}: mxtp ${args.join(" ")}\n${r.out}`).toBe(0);
       return r.out;
     };
     const maker = machine(world, "artifact-maker");
@@ -449,7 +449,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       expect(c.resolved).toBe(false);
       // Machine 1 acts as an agent: it may reply, never resolve.
       expect(await run(maker, ["artifacts", "reply", SLUG, c.id, "It does now, in v2."])).toContain(`Answered ${c.id} on ${SLUG}.`);
-      const refused = await mixtaped(maker, ["artifacts", "reply", SLUG, c.id, "--resolve"]);
+      const refused = await mxtp(maker, ["artifacts", "reply", SLUG, c.id, "--resolve"]);
       expect(refused.code, refused.out).not.toBe(0);
       expect(refused.out).toContain("Agents can't resolve comments");
 
@@ -462,7 +462,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       const login = (await owner.locator("#cli-tokens pre.ink-block").first().textContent()).trim();
       const cliToken = (await owner.locator("#cli-tokens pre[data-token]").textContent()).trim();
       const workstation = machine(world, "owner-workstation");
-      const saved = await mixtaped(workstation, login.split(" ").slice(1), { input: `${cliToken}\n` });
+      const saved = await mxtp(workstation, login.split(" ").slice(1), { input: `${cliToken}\n` });
       expect(saved.code, saved.out).toBe(0);
       expect(await run(workstation, ["artifacts", "reply", SLUG, c.id, "--resolve"])).toContain(`Answered ${c.id} on ${SLUG}.`);
       const after = JSON.parse(await run(maker, ["artifacts", "comments", SLUG, "--json"]));
@@ -732,7 +732,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       expect(post, JSON.stringify(settings.hooks ?? {}, null, 2)).toHaveLength(1);
       expect(post[0].matcher).toBe("Write|Edit|MultiEdit");
       const wrapper = path.join(mirror.home, ".local/share/mixtape/builtin-hooks/artifacts/run.sh");
-      expect(fs.readFileSync(wrapper, "utf8")).toMatch(/^#!\/bin\/sh\nexec ".*mixtaped" artifacts nudge\n$/);
+      expect(fs.readFileSync(wrapper, "utf8")).toMatch(/^#!\/bin\/sh\nexec ".*mxtp" artifacts nudge\n$/);
 
       // A second pass with nothing new writes nothing.
       const before = fs.statSync(index).mtimeMs;
@@ -786,6 +786,6 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
     });
   } finally {
     dns.close();
-    fs.writeFileSync(path.join(world.root, "artifacts-mixtaped.log"), outputs.join("\n\n"));
+    fs.writeFileSync(path.join(world.root, "artifacts-mxtp.log"), outputs.join("\n\n"));
   }
 });

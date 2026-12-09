@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 /// Camera sheet that scans a Mixtape pairing QR code (`mixtape://pair?hub=...&code=...` or
-/// `mixtaped pair ...`) and returns the decoded string once.
+/// `mxtp pair ...`) and returns the decoded string once.
 struct QRScannerSheet: View {
     let onScanned: (String) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -145,7 +145,7 @@ private final class QRScannerController: UIViewController, AVCaptureMetadataOutp
     var onError: ((String) -> Void)?
 
     private let session = AVCaptureSession()
-    private let sessionQueue = DispatchQueue(label: "dev.mixtapeai.app.qr-scanner")
+    private let sessionQueue = DispatchQueue(label: "dev.mxtp.app.qr-scanner")
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var didScan = false
     private var configured = false

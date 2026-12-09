@@ -385,7 +385,7 @@ fn two_commits(src: &std::path::Path) -> (String, String) {
     (first, git(src, &["rev-parse", "HEAD"]))
 }
 
-/// Makes a path in a sealed copy writable again, as an older mixtaped left its copies.
+/// Makes a path in a sealed copy writable again, as an older mxtp left its copies.
 fn unseal(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt as _;
     let mode = std::fs::symlink_metadata(path)

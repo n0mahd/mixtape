@@ -57,7 +57,7 @@ Each feature file starts with an H1 title and a short user-facing summary, keeps
 ### Sync, machines & harnesses
 - [Sending updates & background sync](./send.md) — Delegated background sync, pause/resume, passkey-signed Send, check before sending, and SSE wake.
 - [Machines](./machines.md) — Pairing, `mxtp machines add`, tracked machines, reports, faults vs notices, and unpairing.
-- [Client (`mxtp`)](./mixtaped.md) — Fetch, signature/tree verification, pure plan, atomic apply, daemon, wake, self-update, and CLI parity.
+- [Client (`mxtp`)](./mxtp.md) — Fetch, signature/tree verification, pure plan, atomic apply, daemon, wake, self-update, and CLI parity.
 - [Local Mixtape (`mxtp ui`)](./local.md) — Machine-local localhost UI for dry-run, status, and local troubleshooting.
 - [Real harnesses](./harnesses.md) — Offline verification against real installed agent binaries (Claude Code, Codex, OpenCode, Pi, Antigravity, etc.).
 

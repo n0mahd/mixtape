@@ -1,5 +1,5 @@
 //! "Use Global instead" and the other instruction rules: the containment check that lets
-//! mixtaped swap an agent's own file for the link or import, the merge format, Claude
+//! mxtp swap an agent's own file for the link or import, the merge format, Claude
 //! Code's AGENTS.md setting and Mixtape's block in `.git/info/exclude`.
 
 use std::fs;
@@ -146,7 +146,7 @@ fn merging_appends_a_marked_section_once() {
         "no newline\n\n<!-- mixtape: from a->b -->\n\nx\n",
         "the marker can't close its comment early"
     );
-    // What was appended is now contained, so mixtaped may link the source.
+    // What was appended is now contained, so mxtp may link the source.
     assert!(contained("Run the tests.\n  - twice\n", &out, |_| false));
 }
 

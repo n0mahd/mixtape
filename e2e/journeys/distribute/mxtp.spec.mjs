@@ -1,4 +1,4 @@
-// mixtaped on two fake machines: pair with a code from the Machines page, a dry run that
+// mxtp on two fake machines: pair with a code from the Machines page, a dry run that
 // writes nothing, a real run that writes every present harness's files (skill links,
 // instructions, hooks, subagents) while keeping the owner's own entries, status, drift on
 // the Machines page, and the hub going down and coming back.
@@ -8,7 +8,7 @@ import path from "node:path";
 import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
 import { machine, startHub, stopHub } from "../../lib/world.mjs";
 import {
-  mixtaped,
+  mxtp,
   commitFiles,
   copy,
   harnessFiles,
@@ -19,14 +19,14 @@ import {
   updateCount,
 } from "../../lib/distribute.mjs";
 
-test.use({ worldOptions: { tag: "mixtaped" } });
+test.use({ worldOptions: { tag: "mxtp" } });
 // Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
 test.use({ sync: false });
 
 const SKILLS = ["deploy", "pdf-tools", "review"];
 const json = (v) => JSON.stringify(v, null, 2) + "\n";
 
-// The owner's own files, written before mixtaped ever runs.
+// The owner's own files, written before mxtp ever runs.
 const claudeSettings = {
   theme: "dark",
   permissions: { allow: ["Bash(ls:*)"] },
@@ -79,14 +79,14 @@ test("laptop: pair, dry run, run, status: every harness gets its files and the o
     return files;
   };
   const before = agentFiles();
-  const dry = await mixtaped(m, ["run", "--dry-run"]);
+  const dry = await mxtp(m, ["run", "--dry-run"]);
   expect(dry.code, dry.out).toBe(0);
   expect(dry.out).toContain("fetched the knowledge repo to plan from");
   expect(dry.out).toContain(`would link ~/.claude/skills/deploy → ~/.local/share/mixtape/sources/knowledge/skills/deploy`);
   expect(agentFiles(), "a dry run changes no agent's files").toEqual(before);
   expect(JSON.parse(m.read(".local/state/mixtape-client/state.json")).last_applied).toBeNull();
 
-  const run = await mixtaped(m, ["run"]);
+  const run = await mxtp(m, ["run"]);
   expect(run.code, run.out).toBe(0);
   expect(run.out).toContain(`Update ${n} is applied.`);
   // The run did what the dry run said, step for step (ignoring post-apply backup notes).
@@ -146,27 +146,27 @@ test("laptop: pair, dry run, run, status: every harness gets its files and the o
 
   // A second run changes nothing.
   const after = harnessFiles(m);
-  const again = await mixtaped(m, ["run"]);
+  const again = await mxtp(m, ["run"]);
   expect(again.code, again.out).toBe(0);
   expect(harnessFiles(m), "idempotent").toEqual(after);
 
   // Drift: a removed link shows in a dry run without being made, and a run repairs it.
   fs.rmSync(path.join(m.home, ".gemini/config/skills/deploy"));
   const drift = harnessFiles(m);
-  const plan = await mixtaped(m, ["run", "--dry-run"]);
+  const plan = await mxtp(m, ["run", "--dry-run"]);
   expect(plan.out).toContain(`would link ~/.gemini/config/skills/deploy → ~/.local/share/mixtape/sources/knowledge/skills/deploy`);
   expect(harnessFiles(m)).toEqual(drift);
-  await mixtaped(m, ["run"]);
+  await mxtp(m, ["run"]);
   expect(m.link(".gemini/config/skills/deploy")).toBe(copy(m, "knowledge/skills/deploy"));
 
-  const status = await mixtaped(m, ["status"]);
+  const status = await mxtp(m, ["status"]);
   expect(status.code, status.out).toBe(0);
   expect(status.out).toContain(`Hub: ${world.url}`);
   expect(status.out).toContain("Machine: laptop");
   expect(status.out).toContain(`Last applied update: ${n}`);
   expect(status.out).toContain("Trusted passkeys: Verify laptop");
   expect(status.out).toContain("Nothing to change.");
-  test.info().attach("mixtaped output", { body: [paired.out, dry.out, run.out, plan.out, status.out].join("\n---\n") });
+  test.info().attach("mxtp output", { body: [paired.out, dry.out, run.out, plan.out, status.out].join("\n---\n") });
 
   // The Machines page shows what laptop reported (own-folder skill conflicts belong on
   // Home/Skills, not as red machine faults on Machines; decision 0089).
@@ -188,7 +188,7 @@ test("laptop: pair, dry run, run, status: every harness gets its files and the o
   await owner.goto("/machines");
   await expect(ledger.locator(".client-row")).toContainText(`Update ${n}, 1 behind`);
   await shot(owner, "machines: laptop one update behind");
-  const caught = await mixtaped(m, ["run"]);
+  const caught = await mxtp(m, ["run"]);
   expect(caught.out).toContain(`Update ${n + 1} is applied.`);
   expect(m.link(".claude/skills/release-notes")).toBe(copy(m, "knowledge/skills/release-notes"));
   await owner.reload();
@@ -200,7 +200,7 @@ test("harnesses that read both Claude's and Codex's folders see each skill once"
   installHarnesses(m, ["claude", "codex", "opencode"]);
   await sendNow(owner);
   await pairMachine(owner, world, m);
-  expect((await mixtaped(m, ["run"])).code).toBe(0);
+  expect((await mxtp(m, ["run"])).code).toBe(0);
   await owner.goto("/machines");
   const ledger = owner.locator("section.ledger", { has: owner.getByRole("heading", { name: "twice", exact: true }) });
   await shot(owner, "machines: skill counts per harness");
@@ -223,7 +223,7 @@ test("box: only Codex, OpenCode and Grok Build; Grok gets its own hook file", as
   await sendNow(owner);
   const n = await updateCount(owner);
   await pairMachine(owner, world, m);
-  const run = await mixtaped(m, ["run"]);
+  const run = await mxtp(m, ["run"]);
   expect(run.code, run.out).toBe(0);
   expect(run.out).toContain(`Update ${n} is applied.`);
 
@@ -247,20 +247,20 @@ test("box: only Codex, OpenCode and Grok Build; Grok gets its own hook file", as
   await shot(owner, "machines: box reported");
 });
 
-test("hub down: harness files stay, mixtaped says why, and recovers when the hub is back", async ({ owner, world }) => {
+test("hub down: harness files stay, mxtp says why, and recovers when the hub is back", async ({ owner, world }) => {
   const m = machine(world, "laptop-offline");
   installHarnesses(m, ["claude", "codex"]);
   await sendNow(owner);
   const n = await updateCount(owner);
   await pairMachine(owner, world, m);
-  expect((await mixtaped(m, ["run"])).code).toBe(0);
+  expect((await mxtp(m, ["run"])).code).toBe(0);
   const files = harnessFiles(m);
   const state = m.read(".local/state/mixtape-client/state.json");
 
   await stopHub(world);
   try {
-    const down = await mixtaped(m, ["run"]);
-    test.info().attach("mixtaped with the hub down", { body: down.out });
+    const down = await mxtp(m, ["run"]);
+    test.info().attach("mxtp with the hub down", { body: down.out });
     expect(down.code, "a down hub isn't a failed run").toBe(0);
     expect(down.out).toContain("couldn't reach the hub");
     expect(down.out).toContain(`agents keep using the local copies (update ${n})`);
@@ -271,9 +271,9 @@ test("hub down: harness files stay, mixtaped says why, and recovers when the hub
     const { last_contact_error: _, ...rest } = broke;
     expect(rest).toEqual(JSON.parse(state));
     const again = m.read(".local/state/mixtape-client/state.json");
-    expect((await mixtaped(m, ["run"])).code).toBe(0);
+    expect((await mxtp(m, ["run"])).code).toBe(0);
     expect(m.read(".local/state/mixtape-client/state.json"), "a second run in the same outage writes nothing").toBe(again);
-    const status = await mixtaped(m, ["status"]);
+    const status = await mxtp(m, ["status"]);
     expect(status.out).toContain(`Last applied update: ${n}`);
     expect(status.out).toContain("couldn't reach the hub");
   } finally {
@@ -285,7 +285,7 @@ test("hub down: harness files stay, mixtaped says why, and recovers when the hub
   await expect(owner.locator('meta[name="mixtape-csrf"]'), "still signed in after the restart").toHaveCount(1);
   commitFiles(world, world.knowledge, { "skills/after-outage/SKILL.md": "---\nname: after-outage\ndescription: Added while a machine was offline\n---\n# after-outage\n" }, "A skill while the hub was down");
   await sendNow(owner);
-  const back = await mixtaped(m, ["run"]);
+  const back = await mxtp(m, ["run"]);
   expect(back.code, back.out).toBe(0);
   expect(back.out).toContain(`Update ${n + 1} is applied.`);
   expect(JSON.parse(m.read(".local/state/mixtape-client/state.json")).last_contact_error, "cleared once the hub has heard").toBeUndefined();
@@ -317,8 +317,8 @@ test("a hook whose script isn't executable is flagged before sending and skipped
   } finally {
     manualReview(owner, false);
   }
-  const run = await mixtaped(m, ["run"]);
-  test.info().attach("mixtaped run", { body: run.out, contentType: "text/plain" });
+  const run = await mxtp(m, ["run"]);
+  test.info().attach("mxtp run", { body: run.out, contentType: "text/plain" });
   expect(run.out).toContain("its script run.sh isn't executable (mark it with chmod +x and commit)");
   // Mixtape marks each command it manages with "# mixtape:<name>".
   expect(m.read(".claude/settings.json")).not.toContain("# mixtape:loose");

@@ -136,7 +136,7 @@ test("the file's page says how each agent reads the global file, and the list ma
     .toMatch(/reads it through/);
   const readers = owner.locator(".instr-readers li");
   await expect(readers.filter({ hasText: "Claude" })).toHaveText(/^\s*Claude reads it through ~\/\.claude\/CLAUDE\.md, a link to it\s*$/);
-  await expect(readers.filter({ hasText: "Codex" })).toHaveText(/^\s*Codex no ~\/\.codex\/AGENTS\.md yet; mixtaped links it\s*$/);
+  await expect(readers.filter({ hasText: "Codex" })).toHaveText(/^\s*Codex no ~\/\.codex\/AGENTS\.md yet; mxtp links it\s*$/);
   await shot(owner, "agents reading the global file");
 
   await owner.goto("/instructions");

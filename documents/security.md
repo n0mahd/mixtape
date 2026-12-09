@@ -32,7 +32,7 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
 - **No key goes in git.** One detector (`mixtape_core::catalog::secret`) checks every value
   and every file Mixtape is asked to commit: `mcp.toml`, hooks and their scripts, skills
   and their files, instruction files, memory notes and subagents, whether they come from
-  the hub's pages, the `mixtaped` CLI, the built-in MCP server or a machine's proposal. A
+  the hub's pages, the `mxtp` CLI, the built-in MCP server or a machine's proposal. A
   line that looks like a key is refused, named by its line number, never repeated. It knows
   the shapes of the common providers' keys (GitHub, GitLab, Slack, AWS, Google, OpenAI,
   Anthropic, Stripe, Hugging Face, npm, Tailscale, SendGrid, Groq, xAI, Replicate, PyPI,
@@ -42,8 +42,8 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
 - **Machines hold no keys.** A paired machine has only revocable tokens of its own: its
   client token and its gateway token (`atg_…`), each revocable on the Machines page. Its
   agents reach MCP servers through the hub's gateway, which adds the key on the hub.
-- **CLI tokens stay out of your shell history.** `mixtaped login <hub>` asks for the token
-  without echoing it (or reads it from stdin). `mixtaped auth <hub> <token>` still works
+- **CLI tokens stay out of your shell history.** `mxtp login <hub>` asks for the token
+  without echoing it (or reads it from stdin). `mxtp auth <hub> <token>` still works
   but is deprecated: the token lands in history and the process list.
 
 ## Signing in and what your passkey signs
@@ -53,7 +53,7 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
 - **What machines trust is signed.** A machine applies an update only if your passkey
   signed it, or background sync's key signed it under a delegation your passkey signed
   (decision 0108). That key can carry content and config, but never a new list of your
-  passkeys or a new `mixtaped` build: those always wait for your own tap. **Pause sync**
+  passkeys or a new `mxtp` build: those always wait for your own tap. **Pause sync**
   in Settings ends the delegation at once, and machines refuse updates it signed after.
 - **A cloned passkey is refused.** A passkey's signature counter must go up between taps
   (or stay 0, as synced passkeys send); one that goes backwards is what a cloned
@@ -101,7 +101,7 @@ their machine's gateway token. With background sync on, what they write reaches 
 machine without you looking, so the server holds them to less than you:
 
 - **No hooks.** A hook is a script every machine runs, so the MCP server has no
-  `upsert_hook`; only you add hooks, on the Hooks page or with `mixtaped hooks`.
+  `upsert_hook`; only you add hooks, on the Hooks page or with `mxtp hooks`.
 - **No executable files.** Files an agent writes into a skill are never executable, even
   where the file it replaces was.
 - **Nothing the scanner flags.** Skills, instruction files and memory notes an agent writes
@@ -121,7 +121,7 @@ Cookie sync (decision 0110) carries signed-in sessions from a workstation's brow
 source) to agent machines' Chromium (a sink). It is the most sensitive thing Mixtape holds.
 
 - **Two keys.** A machine captures or injects only when the owner gave it a role on the hub
-  *and* its own `client.toml` agrees (`mixtaped cookies enable`). Turning cookie sync on,
+  *and* its own `client.toml` agrees (`mxtp cookies enable`). Turning cookie sync on,
   switching to **Blocklist** mode, and **Revoke all** need a fresh passkey tap; turning it
   off, switching to Allowlist, and revoking one site never do, and a CLI token can only
   take away.
@@ -161,7 +161,7 @@ treated as hostile:
   PBKDF2-HMAC-SHA256 with 600,000 rounds, five tries per link per 15 minutes, and unlocks a
   signed 12-hour path grant (`/s/<token>/~<grant>/`) instead of a cookie.
 - **Agents publish to preview.** An agent's publish to a public or shared artifact never
-  goes live; you promote it. On paired machines `mixtaped artifacts` defaults to the machine
+  goes live; you promote it. On paired machines `mxtp artifacts` defaults to the machine
   token (owner actions require `--as-owner` from a terminal). Agents can't change who sees
   an artifact, share links, domains or the Artifacts switch, overwrite trashed slugs, or
   delete anything.
@@ -182,6 +182,6 @@ treated as hostile:
   each server its own key with the least access its provider allows.
 - **CLI tokens on machines you trust.** A CLI token can change everything a page can
   (hooks included) except passkeys and turning sync back on. An agent with a shell on a
-  machine where `mixtaped login` saved a token can use it. Keep tokens only on your own
+  machine where `mxtp login` saved a token can use it. Keep tokens only on your own
   workstations and revoke ones you no longer use in Settings → CLI tokens.
 - **Your passkeys.** Enrol at least two, and remove a lost one in Settings at once.
