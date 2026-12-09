@@ -13,6 +13,7 @@ pub mod proxy;
 pub mod upstream;
 
 use std::future::IntoFuture as _;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
@@ -29,6 +30,17 @@ pub use upstream::UpstreamOrigin;
 
 /// Default loopback port for `mxtp t3-overlay`.
 pub const DEFAULT_PORT: u16 = DEFAULT_T3_OVERLAY_PORT;
+
+/// Optional test override for desktop detection in `/__mixtape__/api/open-hub`.
+#[derive(Clone, Debug, Default)]
+pub struct DesktopOpenConfig {
+    /// Unix socket paths to try for focusing an already-running Mixtape Desktop instance.
+    pub socket_candidates: Vec<PathBuf>,
+    /// Binary paths (Linux) or `.app` bundle paths (macOS) to try launching.
+    pub binary_candidates: Vec<PathBuf>,
+    /// Whether to also search `$PATH` for `mixtape-desktop` on Linux.
+    pub search_path: bool,
+}
 
 /// Shared server state for the overlay proxy and loopback API.
 #[derive(Debug)]
@@ -47,6 +59,8 @@ pub struct OverlayState {
     pub max_bytes: usize,
     /// Optional test override `(hub_origin, gateway_token)` bypassing disk lookup.
     pub gateway_override: Option<(String, Zeroizing<String>)>,
+    /// Optional test override for Mixtape Desktop socket/binary detection in `/open-hub`.
+    pub desktop_open_override: Option<DesktopOpenConfig>,
     /// True while a local sync pass triggered from the drawer is running.
     pub syncing: AtomicBool,
     /// Disables spawning `mxtp run` during tests.
@@ -93,6 +107,7 @@ impl OverlayState {
             startup_retry_budget: proxy::DEFAULT_STARTUP_RETRY_BUDGET,
             max_bytes: proxy::DESKTOP_FRONTEND_MAX_BYTES,
             gateway_override: None,
+            desktop_open_override: None,
             syncing: AtomicBool::new(false),
             disable_local_sync: false,
             shutdown_tx,

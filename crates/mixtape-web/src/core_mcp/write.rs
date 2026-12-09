@@ -1090,6 +1090,95 @@ pub(crate) async fn add_skill_from_github(
     }
 }
 
+// ---------------------------------------------------------------- upsert_subagent / delete_subagent
+
+#[derive(Deserialize)]
+struct UpsertSubagentArgs {
+    name: String,
+    content: String,
+}
+
+pub(crate) async fn upsert_subagent(s: &AppState, actor: Actor<'_>, args: Value) -> WriteResult {
+    if !crate::subagent_pages::enabled(s) {
+        return refuse(
+            "subagents off",
+            "Subagents is off on this hub; the owner can turn it on in Settings.",
+        );
+    }
+    let args: UpsertSubagentArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return refuse("invalid arguments", format!("Invalid arguments: {e}")),
+    };
+    let Ok(slug) = Slug::new(args.name.trim()) else {
+        return refuse(
+            "invalid input",
+            "Subagent name must be lowercase a-z, 0-9 and single hyphens.",
+        );
+    };
+    let content = args.content.replace("\r\n", "\n");
+    if let Err(msg) = mixtape_fs::subagents::check(slug.as_str(), &content) {
+        return refuse("invalid input", msg);
+    }
+    let rel = mixtape_fs::subagents::rel(&slug);
+    if let Err((reason, msg)) =
+        check_no_secrets(&rel, &content).and_then(|()| agent_scan(actor, &rel, &content))
+    {
+        return refuse(reason, msg);
+    }
+    let root = s.sources.knowledge.clone();
+    let existed = mixtape_fs::subagents::exists(&root, &slug);
+    let message = if existed {
+        format!("Update subagent {slug} via MCP")
+    } else {
+        format!("Create subagent {slug} via MCP")
+    };
+    let rel_apply = rel.clone();
+    let repos = vec![RepoChange {
+        kind: RepoKind::Knowledge,
+        root: root.clone(),
+        paths: vec![PathBuf::from(&rel)],
+        message,
+    }];
+    let apply: Apply = Box::new(move || {
+        library::write_file_mode(&root, &rel_apply, content.as_bytes(), false)
+            .map_err(|e| format!("{e}."))
+    });
+    match change::commit_as(s, actor, repos, apply).await {
+        Ok(outcome) => done(outcome, "knowledge", &[rel]),
+        Err(e) => Err(change_refusal(e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteSubagentArgs {
+    name: String,
+}
+
+pub(crate) async fn delete_subagent(s: &AppState, actor: Actor<'_>, args: Value) -> WriteResult {
+    if !crate::subagent_pages::enabled(s) {
+        return refuse(
+            "subagents off",
+            "Subagents is off on this hub; the owner can turn it on in Settings.",
+        );
+    }
+    let args: DeleteSubagentArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return refuse("invalid arguments", format!("Invalid arguments: {e}")),
+    };
+    let Ok(slug) = Slug::new(args.name.trim()) else {
+        return refuse("invalid input", "Subagent name must be a valid slug.");
+    };
+    let rel = mixtape_fs::subagents::rel(&slug);
+    let (repos, apply) = match crate::subagent_ops::plan_delete(&s.sources.knowledge, &slug) {
+        Ok(p) => p,
+        Err(msg) => return refuse("not found", msg),
+    };
+    match change::commit_as(s, actor, repos, apply).await {
+        Ok(outcome) => done(outcome, "knowledge", &[rel]),
+        Err(e) => Err(change_refusal(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

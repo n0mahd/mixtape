@@ -18,6 +18,34 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     { id: "mcp", label: "MCP", color: "#3EC6E0" },
   ];
 
+  const OPTIONAL_TABS = [
+    { id: "subagents", label: "Subagents", color: "#7C6CF0" },
+    { id: "artifacts", label: "Artifacts", color: "#D85AA8" },
+  ];
+
+  const MEMORY_KINDS = [
+    { id: "all", label: "All" },
+    { id: "user", label: "User" },
+    { id: "feedback", label: "Feedback" },
+    { id: "project", label: "Project" },
+    { id: "reference", label: "Reference" },
+  ];
+
+  const DEFAULT_AGENTS = [
+    { id: "claude-code", name: "Claude Code" },
+    { id: "codex", name: "Codex" },
+    { id: "open-code", name: "OpenCode" },
+    { id: "pi", name: "Pi" },
+    { id: "antigravity", name: "Antigravity" },
+    { id: "amp", name: "Amp" },
+    { id: "muse", name: "Muse" },
+    { id: "grok", name: "Grok Build" },
+    { id: "cursor", name: "Cursor" },
+    { id: "gemini", name: "Gemini CLI" },
+    { id: "copilot", name: "Copilot CLI" },
+    { id: "kiro", name: "Kiro" },
+  ];
+
   const CSS = `
     :host {
       all: initial;
@@ -327,11 +355,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     .mx-header {
+      position: relative;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 12px 14px;
+      gap: 6px;
+      padding: 10px 12px;
       background: var(--surface-head);
       border-bottom: 1px solid var(--hair);
       flex-shrink: 0;
@@ -339,12 +368,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-brand {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       min-width: 0;
+      flex: 1 1 auto;
     }
     .mx-brand-mark {
-      width: 24px;
-      height: 24px;
+      width: 22px;
+      height: 22px;
       flex: none;
       display: block;
       border-radius: 5px;
@@ -353,30 +383,207 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-wordmark {
       font-family: var(--display);
       font-weight: 400;
-      font-size: 14.5px;
+      font-size: 13.5px;
       line-height: 1;
       letter-spacing: 0.04em;
       text-transform: uppercase;
       color: var(--ink);
+      flex-shrink: 0;
     }
     .mx-status-chip {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 3px 8px;
+      gap: 5px;
+      padding: 3px 7px;
+      border: 1px solid transparent;
       border-radius: 999px;
       background: var(--well);
       box-shadow: var(--well-shadow);
+      font-family: var(--ui);
       font-size: 11px;
-      font-weight: 500;
+      font-weight: 600;
       color: var(--muted);
       white-space: nowrap;
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+    }
+    .mx-status-chip:hover {
+      border-color: var(--hair-strong);
+      color: var(--ink);
+    }
+    .mx-status-chip:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .mx-status-chip[data-attention="true"] {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      box-shadow: none;
+      color: var(--warn-ink);
     }
     .mx-header-actions {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       flex-shrink: 0;
+    }
+    .mx-header-actions .mx-btn {
+      padding: 0 8px;
+      font-size: 11.5px;
+    }
+    .mx-header-actions .mx-btn.icon {
+      padding: 0;
+    }
+
+    /* Header Settings Popover (anchored top-right inside header) */
+    .mx-popover {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 12px;
+      z-index: 30;
+      width: 248px;
+      padding: 10px 12px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--hair-strong);
+      background: var(--surface);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24), inset 0 1px 0 var(--bevel);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .mx-popover-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .mx-icon-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .mx-icon-opt {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 10px 8px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--hair-strong);
+      background: var(--surface-head);
+      color: var(--ink);
+      font-family: var(--ui);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+    }
+    .mx-icon-opt:hover {
+      border-color: var(--accent);
+    }
+    .mx-icon-opt:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .mx-icon-opt.active,
+    .mx-icon-opt[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+    .mx-icon-opt-preview {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid var(--dock-border);
+      background: var(--dock-bg);
+    }
+    .mx-icon-opt-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .mx-icon-opt-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      opacity: 0;
+      transform: scale(0.6);
+      transition: opacity 120ms ease, transform 120ms ease;
+    }
+    .mx-icon-opt[aria-pressed="true"] .mx-icon-opt-dot {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    /* Crisp Amber Attention Notice Bar */
+    .mx-attention-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 8px 14px;
+      border: 0;
+      border-bottom: 1px solid var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn-ink);
+      font-family: var(--ui);
+      font-size: 12px;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: filter 120ms ease;
+    }
+    .mx-attention-bar:hover {
+      filter: brightness(0.97);
+    }
+    .mx-attention-bar:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+    .mx-attention-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .mx-attention-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--warn-ink);
+      color: #FFFDF7;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .mx-root[data-theme="dark"] .mx-attention-count {
+      color: #14120A;
+    }
+    .mx-attention-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mx-attention-cta {
+      flex-shrink: 0;
+      font-size: 11.5px;
+      opacity: 0.9;
     }
 
     /* Tactile hardware keycap buttons */
@@ -443,29 +650,38 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       flex-shrink: 0;
     }
     .mx-tabs {
-      display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 4px;
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: stretch;
+      gap: 3px;
       padding: 3px;
       border-radius: 8px;
       background: var(--well);
       box-shadow: var(--well-shadow);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .mx-tabs::-webkit-scrollbar {
+      display: none;
     }
     .mx-tab {
       position: relative;
+      flex: 1 0 auto;
+      min-width: 54px;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
       gap: 4px;
-      padding: 6px 4px 5px;
+      padding: 6px 6px 5px;
       border: 1px solid transparent;
       border-radius: 6px;
       background: transparent;
       color: var(--muted);
       font-family: var(--ui);
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
+      white-space: nowrap;
       cursor: pointer;
       transition: background 120ms ease, color 120ms ease;
     }
@@ -611,6 +827,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-chip {
       display: inline-flex;
       align-items: center;
+      flex-shrink: 0;
       padding: 1px 6px;
       border-radius: 4px;
       background: var(--well);
@@ -618,6 +835,314 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       font-family: var(--mono);
       font-size: 10.5px;
       font-weight: 500;
+      max-width: 200px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mx-chip.warn {
+      background: var(--warn-bg);
+      color: var(--warn-ink);
+      border: 1px solid var(--warn-border);
+    }
+    .mx-chip.ok {
+      background: var(--ok-bg);
+      color: var(--ok-ink);
+    }
+    .mx-chip.muted {
+      opacity: 0.72;
+    }
+
+    /* Skill row with inline switch */
+    .mx-skill-row {
+      padding: 0;
+      flex-direction: row;
+      align-items: stretch;
+      gap: 0;
+      cursor: default;
+    }
+    .mx-skill-row.is-off {
+      opacity: 0.76;
+    }
+    .mx-skill-main {
+      flex: 1;
+      min-width: 0;
+      padding: 10px 10px 10px 12px;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .mx-skill-main:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+      border-radius: 6px;
+    }
+    .mx-skill-toggle-wrap {
+      display: flex;
+      align-items: center;
+      padding: 0 12px 0 4px;
+      flex-shrink: 0;
+    }
+
+    /* Tactile hardware toggle switch */
+    .mx-switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      width: 34px;
+      height: 20px;
+      padding: 2px;
+      border-radius: 999px;
+      border: 1px solid var(--hair-strong);
+      background: var(--well);
+      box-shadow: var(--well-shadow);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+    .mx-switch[aria-checked="true"] {
+      background: #3DBE7A;
+      border-color: #2A965E;
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18);
+    }
+    .mx-switch:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    .mx-switch:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .mx-switch-thumb {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #FFFDF9;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+      transform: translateX(0);
+      transition: transform 140ms cubic-bezier(.2,.8,.2,1);
+    }
+    .mx-switch[aria-checked="true"] .mx-switch-thumb {
+      transform: translateX(14px);
+    }
+
+    /* Skill Placement & Agents control card */
+    .mx-control-card {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--hair);
+      background: var(--surface);
+      box-shadow: var(--sheet-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .mx-control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .mx-control-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .mx-control-sub {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .mx-agent-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .mx-agent-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 999px;
+      border: 1px solid var(--hair-strong);
+      background: var(--surface-head);
+      color: var(--ink);
+      font-family: var(--ui);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    }
+    .mx-agent-pill:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+    .mx-agent-pill:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    .mx-agent-pill-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #3DBE7A;
+    }
+    .mx-agent-pill[aria-pressed="false"] {
+      background: var(--well);
+      border-style: dashed;
+      color: var(--muted);
+      opacity: 0.72;
+    }
+    .mx-agent-pill[aria-pressed="false"] .mx-agent-pill-dot {
+      background: var(--muted);
+      opacity: 0.45;
+    }
+    .mx-project-checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .mx-check-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--hair-strong);
+      background: var(--surface-head);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink);
+      cursor: pointer;
+      user-select: none;
+    }
+    .mx-check-pill input {
+      margin: 0;
+      accent-color: var(--accent);
+    }
+    .mx-inline-add {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .mx-inline-add .mx-input {
+      height: 28px;
+      font-size: 12px;
+    }
+    .mx-help {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .mx-divider {
+      height: 1px;
+      background: var(--hair);
+    }
+
+    /* Review & Notices cards */
+    .mx-review-card {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--hair);
+      border-left: 3px solid var(--warn-border);
+      background: var(--surface);
+      box-shadow: var(--sheet-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .mx-review-card[data-fix="bring_in"] {
+      border-left-color: #3DBE7A;
+    }
+    .mx-review-card[data-fix="owner"],
+    .mx-review-card[data-fix="tool"] {
+      border-left-color: #3EC6E0;
+    }
+    .mx-review-card .mx-card-top {
+      align-items: flex-start;
+    }
+    .mx-review-how {
+      font-size: 12px;
+      color: var(--ink-soft);
+      line-height: 1.45;
+    }
+    .mx-review-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    /* Filter pills (Memory kinds) & Artifact/MCP subsections */
+    .mx-filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 4px;
+    }
+    .mx-filter-pill {
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid var(--hair-strong);
+      background: var(--surface);
+      color: var(--muted);
+      font-family: var(--ui);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+    .mx-filter-pill:hover {
+      color: var(--ink);
+      border-color: var(--accent);
+    }
+    .mx-filter-pill[aria-pressed="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--ink);
+    }
+    .mx-section-card {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--hair);
+      background: var(--surface);
+      box-shadow: var(--sheet-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .mx-sub-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--surface-head);
+      border: 1px solid var(--hair);
+      font-size: 12px;
+    }
+    .mx-sub-row-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .mx-mono {
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .mx-btn.sm {
+      height: 24px;
+      padding: 0 8px;
+      font-size: 11px;
     }
 
     /* Detail & Editor */
@@ -807,28 +1332,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       white-space: pre;
     }
 
-    .mx-footer {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 8px 14px;
-      background: var(--surface-head);
-      border-top: 1px solid var(--hair);
-      flex-shrink: 0;
-    }
-    .mx-footer-label {
-      font-size: 11.5px;
-      font-weight: 500;
-      color: var(--muted);
-    }
-    .mx-footer .mx-seg button {
-      padding: 3px 9px;
-      font-size: 11px;
-    }
-
     @media (prefers-reduced-motion: reduce) {
-      .mx-pill, .mx-drawer, .mx-backdrop, .mx-led, .mx-reel-hub {
+      .mx-pill, .mx-drawer, .mx-backdrop, .mx-led, .mx-reel-hub, .mx-switch-thumb {
         transition: none !important;
         animation: none !important;
       }
@@ -1182,17 +1687,145 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       .join("/");
   }
 
+  function cassetteStripesEl() {
+    return el(
+      "span",
+      { class: "mx-stripes", "aria-hidden": "true" },
+      TABS.map((t) => el("span", { class: "mx-stripe", style: { background: t.color } })),
+    );
+  }
+
+  function gearIconSvg() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svgEl = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, String(v));
+      }
+      return node;
+    };
+    const svg = svgEl("svg", {
+      width: "14",
+      height: "14",
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "2",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "3" }));
+    svg.appendChild(
+      svgEl("path", {
+        d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+      }),
+    );
+    return svg;
+  }
+
   function statusLabel(st) {
     switch (st) {
       case "synced":
         return "Synced";
       case "syncing":
-        return "Syncing…";
+        return "Syncing";
       case "needs_attention":
         return "Attention";
       default:
         return "Offline";
     }
+  }
+
+  function reviewKindLabel(kind) {
+    switch (kind) {
+      case "skill-outside":
+        return "Outside skill";
+      case "mcp-outside":
+        return "Outside MCP";
+      case "mcp-duplicate":
+        return "Duplicate MCP";
+      case "hook-outside":
+        return "Outside hook";
+      case "hook-runs-outside":
+        return "Hook script";
+      case "note-outside":
+        return "Outside note";
+      case "notes-unknown-project":
+        return "Unregistered repo";
+      case "subagent-outside":
+        return "Outside subagent";
+      case "proposal":
+        return "Proposal";
+      case "store-problem":
+        return "Store problem";
+      case "notice":
+        return "Hub notice";
+      case "machine-fault":
+        return "Machine fault";
+      case "local-notice":
+        return "This machine";
+      case "skill-in-two-places":
+        return "Duplicate skill";
+      case "skill-claude-only":
+        return "Claude-only skill";
+      default:
+        return kind ? String(kind).replace(/-/g, " ") : "Notice";
+    }
+  }
+
+  function extractHubPath(text, hubUrl) {
+    if (!text || typeof text !== "string") return "";
+    const m = /https?:\/\/[^\s)]+/.exec(text);
+    if (!m) return "";
+    try {
+      const u = new URL(m[0]);
+      if (hubUrl) {
+        const h = new URL(hubUrl);
+        if (u.origin !== h.origin) return "";
+      }
+      return `${u.pathname}${u.search}${u.hash}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function reviewItemHubPath(item, hubUrl) {
+    if (item && typeof item.hub_path === "string" && item.hub_path.startsWith("/")) {
+      return item.hub_path;
+    }
+    const fromHow = extractHubPath(item && item.how, hubUrl);
+    if (fromHow) return fromHow;
+    const kind = String((item && item.kind) || "");
+    if (kind.startsWith("mcp")) return "/mcp";
+    if (kind.startsWith("hook")) return "/hooks";
+    if (kind.startsWith("skill")) return "/skills";
+    if (kind.startsWith("note")) return "/memory";
+    if (kind === "subagent-outside") return "/subagents";
+    return "/";
+  }
+
+  function cleanReviewHow(how) {
+    if (!how || typeof how !== "string") return "";
+    return how
+      .replace(/:\s*https?:\/\/[^\s)]+\.?$/i, ".")
+      .replace(/\s*\(https?:\/\/[^\s)]+\)/gi, "")
+      .replace(/^https?:\/\/[^\s)]+$/i, "Open the hub to review this notice.")
+      .trim();
+  }
+
+  function skillScopeLabel(skill) {
+    const scope = skill && skill.scope ? skill.scope : "private";
+    const only =
+      skill && skill.placement && Array.isArray(skill.placement.only_projects)
+        ? skill.placement.only_projects
+        : null;
+    if ((scope === "private" || scope === "public") && only && only.length > 0) {
+      return `Only: ${only.join(", ")}`;
+    }
+    if (scope === "private") return "Global";
+    if (scope === "public") return "Public";
+    return scope;
   }
 
   class MixtapeOverlay {
@@ -1203,17 +1836,37 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state = {
         open: false,
+        settingsOpen: false,
         tab: "skills",
         search: "",
+        memoryKind: "all",
         pillIcon: readPillIconPref(),
         status: {
           state: "offline",
           hub_reachable: false,
           release: null,
           hub_url: "",
+          machine: "",
           review_count: 0,
           problems: [],
+          artifacts_enabled: null,
+          subagents_enabled: null,
+          agents: DEFAULT_AGENTS,
         },
+        features: {
+          artifacts: false,
+          subagents: false,
+          probedArtifacts: false,
+          probedSubagents: false,
+        },
+        review: null, // { items, count, can_bring_in, hub_reachable, hub_error }
+        reviewLoading: false,
+        reviewBusyId: null,
+        skillBusyKey: null,
+        placementBusy: false,
+        importingGithub: false,
+        secretLinkBusy: null,
+        artifactBusy: false,
         lastError: null,
         loading: false,
         saving: false,
@@ -1225,8 +1878,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           memory: null,
           hooks: null,
           mcp: null,
+          subagents: null,
+          artifacts: null,
         },
-        view: { kind: "list" }, // "list" | "detail" | "new"
+        view: { kind: "list" }, // "list" | "detail" | "new" | "review"
       };
 
       const style = document.createElement("style");
@@ -1439,11 +2094,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     buildShell() {
       // Header-docked Mixtape toolbar button
       this.pillReelEl = cassetteReelSvg();
-      this.pillStripesEl = el(
-        "span",
-        { class: "mx-stripes", "aria-hidden": "true" },
-        TABS.map((t) => el("span", { class: "mx-stripe", style: { background: t.color } })),
-      );
+      this.pillStripesEl = cassetteStripesEl();
       this.pillIconSlot = el("span", { class: "mx-pill-icon", "aria-hidden": "true" });
       this.pillLed = el("span", { class: "mx-led", "data-state": "offline" });
       this.pillText = el("span", { class: "mx-pill-label" }, "Offline");
@@ -1482,24 +2133,59 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.drawerLed = el("span", { class: "mx-led", "data-state": "offline" });
       this.drawerStatusText = el("span", null, "Offline");
+      this.statusChipBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "mx-status-chip",
+          "aria-label": "Mixtape status and notices",
+          title: "Mixtape status",
+          onClick: () => {
+            if (this.state.view.kind === "review") {
+              this.state.view = { kind: "list" };
+              this.renderBody();
+            } else {
+              this.openReviewPanel();
+            }
+          },
+        },
+        this.drawerLed,
+        this.drawerStatusText,
+      );
       this.syncBtn = el(
         "button",
         {
           type: "button",
           class: "mx-btn",
+          title: "Sync now",
           onClick: () => this.triggerSync(),
         },
-        "Sync now",
+        "Sync",
       );
-      this.hubLink = el(
-        "a",
+      this.hubBtn = el(
+        "button",
         {
+          type: "button",
           class: "mx-btn mx-hidden",
-          href: "#",
-          target: "_blank",
-          rel: "noopener noreferrer",
+          onClick: () => this.openHub(this.contextualHubPath()),
         },
         "Open Hub ↗",
+      );
+      this.settingsBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "mx-btn icon mx-settings-btn",
+          "aria-label": "Overlay settings",
+          "aria-haspopup": "true",
+          "aria-expanded": "false",
+          title: "Overlay settings",
+          onClick: (e) => {
+            e.stopPropagation();
+            this.setSettingsOpen(!this.state.settingsOpen);
+          },
+        },
+        gearIconSvg(),
       );
       const closeBtn = el(
         "button",
@@ -1512,6 +2198,49 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         "×",
       );
 
+      this.iconToggleButtons = {};
+      const iconOptions = [
+        { id: "reel", label: "Reel", preview: () => cassetteReelSvg() },
+        { id: "stripes", label: "Stripes", preview: () => cassetteStripesEl() },
+      ].map((opt) => {
+        const active = this.state.pillIcon === opt.id;
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            class: active ? "mx-icon-opt active" : "mx-icon-opt",
+            "data-icon-choice": opt.id,
+            "aria-pressed": active ? "true" : "false",
+            onClick: () => this.setPillIcon(opt.id),
+          },
+          el("span", { class: "mx-icon-opt-preview", "aria-hidden": "true" }, opt.preview()),
+          el(
+            "span",
+            { class: "mx-icon-opt-label" },
+            el("span", { class: "mx-icon-opt-dot", "aria-hidden": "true" }),
+            el("span", null, opt.label),
+          ),
+        );
+        this.iconToggleButtons[opt.id] = btn;
+        return btn;
+      });
+
+      this.settingsPopover = el(
+        "div",
+        {
+          class: "mx-popover mx-hidden",
+          role: "dialog",
+          "aria-label": "Overlay settings",
+          onClick: (e) => e.stopPropagation(),
+        },
+        el("div", { class: "mx-popover-title" }, "Toolbar button icon"),
+        el(
+          "div",
+          { class: "mx-icon-grid", role: "group", "aria-label": "Toolbar button icon" },
+          iconOptions,
+        ),
+      );
+
       const header = el(
         "div",
         { class: "mx-header" },
@@ -1520,35 +2249,24 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           { class: "mx-brand" },
           cassetteMarkSvg(),
           el("span", { class: "mx-wordmark" }, "MIXTAPE"),
-          el("span", { class: "mx-status-chip" }, this.drawerLed, this.drawerStatusText),
+          this.statusChipBtn,
         ),
-        el("div", { class: "mx-header-actions" }, this.syncBtn, this.hubLink, closeBtn),
+        el(
+          "div",
+          { class: "mx-header-actions" },
+          this.syncBtn,
+          this.hubBtn,
+          this.settingsBtn,
+          closeBtn,
+        ),
+        this.settingsPopover,
       );
 
+      this.attentionSlot = el("div");
+
       this.tabButtons = {};
-      const tabsBar = el(
-        "div",
-        { class: "mx-tabs", role: "tablist" },
-        TABS.map((t) => {
-          const btn = el(
-            "button",
-            {
-              type: "button",
-              class: "mx-tab",
-              role: "tab",
-              "aria-selected": t.id === this.state.tab ? "true" : "false",
-              onClick: () => this.selectTab(t.id),
-            },
-            el("span", {
-              class: "mx-tab-lamp",
-              style: { background: t.color, color: t.color },
-            }),
-            el("span", null, t.label),
-          );
-          this.tabButtons[t.id] = btn;
-          return btn;
-        }),
-      );
+      this.tabsBar = el("div", { class: "mx-tabs", role: "tablist" });
+      this.renderTabs();
 
       this.searchInput = el("input", {
         type: "search",
@@ -1567,41 +2285,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           class: "mx-btn primary",
           onClick: () => this.openNewForm(),
         },
-        "+ New",
+        "+ Add skill",
       );
       this.toolbar = el("div", { class: "mx-toolbar" }, this.searchInput, this.newBtn);
       this.bannerSlot = el("div");
       this.body = el("div", { class: "mx-body" });
-
-      this.iconToggleButtons = {};
-      const iconSwitch = el(
-        "div",
-        { class: "mx-seg", role: "group", "aria-label": "Button icon" },
-        [
-          { id: "reel", label: "Reel" },
-          { id: "stripes", label: "Stripes" },
-        ].map((opt) => {
-          const btn = el(
-            "button",
-            {
-              type: "button",
-              "data-icon-choice": opt.id,
-              "aria-pressed": this.state.pillIcon === opt.id ? "true" : "false",
-              class: this.state.pillIcon === opt.id ? "active" : "",
-              onClick: () => this.setPillIcon(opt.id),
-            },
-            opt.label,
-          );
-          this.iconToggleButtons[opt.id] = btn;
-          return btn;
-        }),
-      );
-      this.footer = el(
-        "div",
-        { class: "mx-footer" },
-        el("span", { class: "mx-footer-label" }, "Button icon"),
-        iconSwitch,
-      );
 
       this.drawer = el(
         "aside",
@@ -1609,14 +2297,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           class: "mx-drawer mx-hidden",
           role: "dialog",
           "aria-label": "Mixtape",
+          onClick: () => {
+            if (this.state.settingsOpen) this.setSettingsOpen(false);
+          },
         },
         el("div", { class: "mx-trim" }),
         header,
-        el("div", { class: "mx-tabs-wrap" }, tabsBar),
+        this.attentionSlot,
+        el("div", { class: "mx-tabs-wrap" }, this.tabsBar),
         this.toolbar,
         this.bannerSlot,
         this.body,
-        this.footer,
       );
 
       this.updatePillIcon();
@@ -1624,6 +2315,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.root.appendChild(this.pill);
       this.root.appendChild(this.backdrop);
       this.root.appendChild(this.drawer);
+    }
+
+    setSettingsOpen(open) {
+      const next = Boolean(open);
+      this.state.settingsOpen = next;
+      if (this.settingsPopover) {
+        this.settingsPopover.classList.toggle("mx-hidden", !next);
+      }
+      if (this.settingsBtn) {
+        this.settingsBtn.setAttribute("aria-expanded", next ? "true" : "false");
+      }
     }
 
     setPillIcon(mode) {
@@ -1652,7 +2354,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     bindGlobalEvents() {
       this._keyDockTimer = null;
       this._onKeydown = (e) => {
-        if (e.key === "Escape" && this.state.open) {
+        if (e.key === "Escape" && this.state.settingsOpen) {
+          e.preventDefault();
+          this.setSettingsOpen(false);
+        } else if (e.key === "Escape" && this.state.open) {
           e.preventDefault();
           this.setOpen(false);
         } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "m") {
@@ -1662,7 +2367,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.state.open &&
           (e.metaKey || e.ctrlKey) &&
           e.key.toLowerCase() === "s" &&
-          (this.state.view.kind === "detail" || this.state.view.kind === "new")
+          (this.state.view.kind === "detail" ||
+            (this.state.view.kind === "new" &&
+              (this.state.view.resource !== "skill" || this.state.view.mode === "write")))
         ) {
           if (this.state.view.editing || this.state.view.kind === "new") {
             e.preventDefault();
@@ -1814,41 +2521,285 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       );
     }
 
+    getAgents() {
+      const list = this.state.status && Array.isArray(this.state.status.agents) ? this.state.status.agents : null;
+      return list && list.length ? list : DEFAULT_AGENTS;
+    }
+
+    getDiscoveredProjects() {
+      const set = new Set();
+      const skills = (this.state.items.skills && this.state.items.skills.skills) || [];
+      for (const s of skills) {
+        if (s.scope && s.scope !== "private" && s.scope !== "public" && s.scope !== "global") {
+          set.add(s.scope);
+        }
+        if (s.placement && Array.isArray(s.placement.only_projects)) {
+          for (const p of s.placement.only_projects) {
+            if (p) set.add(p);
+          }
+        }
+      }
+      const instructions = (this.state.items.instructions && this.state.items.instructions.instructions) || [];
+      for (const i of instructions) {
+        if (i.scope && i.scope !== "global") set.add(i.scope);
+      }
+      const hooks = (this.state.items.hooks && this.state.items.hooks.hooks) || [];
+      for (const h of hooks) {
+        if (h.scope && h.scope !== "global") set.add(h.scope);
+      }
+      const v = this.state.view;
+      if (v && Array.isArray(v.selectedProjects)) {
+        for (const p of v.selectedProjects) {
+          if (p) set.add(p);
+        }
+      }
+      return Array.from(set).sort((a, b) => a.localeCompare(b));
+    }
+
+    visibleTabs() {
+      const list = [...TABS];
+      if (this.state.features.subagents) {
+        list.push(OPTIONAL_TABS[0]);
+      }
+      if (this.state.features.artifacts) {
+        list.push(OPTIONAL_TABS[1]);
+      }
+      return list;
+    }
+
+    renderTabs() {
+      if (!this.tabsBar) return;
+      const tabs = this.visibleTabs();
+      if (!tabs.some((t) => t.id === this.state.tab)) {
+        this.state.tab = "skills";
+      }
+      this.tabsBar.textContent = "";
+      this.tabButtons = {};
+      for (const t of tabs) {
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            class: "mx-tab",
+            role: "tab",
+            "data-tab": t.id,
+            "aria-selected": t.id === this.state.tab ? "true" : "false",
+            onClick: () => this.selectTab(t.id),
+          },
+          el("span", {
+            class: "mx-tab-lamp",
+            style: { background: t.color, color: t.color },
+          }),
+          el("span", null, t.label),
+        );
+        this.tabButtons[t.id] = btn;
+        this.tabsBar.appendChild(btn);
+      }
+    }
+
+    async syncFeatureFlags() {
+      const st = this.state.status || {};
+      let changed = false;
+
+      if (typeof st.artifacts_enabled === "boolean") {
+        if (this.state.features.artifacts !== st.artifacts_enabled) {
+          this.state.features.artifacts = st.artifacts_enabled;
+          changed = true;
+        }
+        this.state.features.probedArtifacts = true;
+      } else if (st.hub_reachable && this.state.open && !this.state.features.probedArtifacts) {
+        this.state.features.probedArtifacts = true;
+        api("/artifacts")
+          .then((res) => {
+            const on = Boolean(res && res.enabled);
+            if (on) this.state.items.artifacts = res;
+            if (this.state.features.artifacts !== on) {
+              this.state.features.artifacts = on;
+              this.renderTabs();
+            }
+          })
+          .catch(() => {});
+      }
+
+      if (typeof st.subagents_enabled === "boolean") {
+        if (this.state.features.subagents !== st.subagents_enabled) {
+          this.state.features.subagents = st.subagents_enabled;
+          changed = true;
+        }
+        this.state.features.probedSubagents = true;
+      } else if (st.hub_reachable && this.state.open && !this.state.features.probedSubagents) {
+        this.state.features.probedSubagents = true;
+        api("/subagents")
+          .then((res) => {
+            const on = Boolean(res && res.enabled);
+            if (on) this.state.items.subagents = res;
+            if (this.state.features.subagents !== on) {
+              this.state.features.subagents = on;
+              this.renderTabs();
+            }
+          })
+          .catch(() => {});
+      }
+
+      if (changed) {
+        this.renderTabs();
+      }
+    }
+
+    contextualHubPath() {
+      if (this.state.view && this.state.view.kind === "review") return "/";
+      switch (this.state.tab) {
+        case "skills":
+          return "/skills";
+        case "instructions":
+          return "/instructions";
+        case "memory":
+          return "/memory";
+        case "hooks":
+          return "/hooks";
+        case "mcp":
+          return "/mcp";
+        case "subagents":
+          return "/subagents";
+        case "artifacts":
+          return "/artifacts";
+        default:
+          return "/";
+      }
+    }
+
+    async openHub(path = "") {
+      const cleanPath = typeof path === "string" && path.startsWith("/") ? path : "";
+      try {
+        const res = await api("/open-hub", {
+          method: "POST",
+          body: JSON.stringify({ path: cleanPath }),
+        });
+        if (res && res.opened === "web" && res.url) {
+          const safe = safeHttpUrl(res.url);
+          if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+        } else if (res && res.opened === "desktop") {
+          this.setBanner(
+            "ok",
+            res.method === "focus" ? "Focused Mixtape Desktop." : "Launched Mixtape Desktop.",
+          );
+        }
+      } catch (err) {
+        const fallbackBase = safeHttpUrl(this.state.status && this.state.status.hub_url);
+        if (fallbackBase) {
+          const target = safeHttpUrl(`${fallbackBase.replace(/\/$/, "")}${cleanPath}`);
+          if (target) {
+            window.open(target, "_blank", "noopener,noreferrer");
+            return;
+          }
+        }
+        this.setBanner("error", (err && err.message) || "Couldn't open Mixtape hub.");
+      }
+    }
+
+    attentionCount() {
+      const st = this.state.status || {};
+      const problemsCount = Array.isArray(st.problems) ? st.problems.length : 0;
+      const reviewItemsCount =
+        this.state.review && Array.isArray(this.state.review.items)
+          ? this.state.review.items.length
+          : null;
+      if (reviewItemsCount !== null) return reviewItemsCount;
+      return Math.max(Number(st.review_count || 0), problemsCount);
+    }
+
+    renderAttentionBar() {
+      this.attentionSlot.textContent = "";
+      const count = this.attentionCount();
+      if (count <= 0) return;
+
+      const st = this.state.status || {};
+      const firstTitle =
+        (this.state.review &&
+          Array.isArray(this.state.review.items) &&
+          this.state.review.items[0] &&
+          this.state.review.items[0].title) ||
+        (Array.isArray(st.problems) && st.problems[0]) ||
+        (count === 1 ? "1 item needs review" : `${count} items need review`);
+
+      const viewingReview = this.state.view && this.state.view.kind === "review";
+      this.attentionSlot.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "mx-attention-bar",
+            "aria-expanded": viewingReview ? "true" : "false",
+            onClick: () => {
+              if (viewingReview) {
+                this.state.view = { kind: "list" };
+                this.renderBody();
+                this.renderAttentionBar();
+              } else {
+                this.openReviewPanel();
+              }
+            },
+          },
+          el(
+            "span",
+            { class: "mx-attention-left" },
+            el("span", { class: "mx-attention-count" }, String(count)),
+            el("span", { class: "mx-attention-text" }, `Attention: ${firstTitle}`),
+          ),
+          el("span", { class: "mx-attention-cta" }, viewingReview ? "Hide" : "Review →"),
+        ),
+      );
+    }
+
     updateStatusUi() {
       const st = this.state.status;
+      const attention = this.attentionCount();
       const stateKey =
         this.state.syncing || st.state === "syncing"
           ? "syncing"
-          : st.hub_reachable
-            ? "synced"
-            : "offline";
-      const label = statusLabel(stateKey);
+          : !st.hub_reachable
+            ? "offline"
+            : attention > 0 || st.state === "needs_attention"
+              ? "needs_attention"
+              : "synced";
+      const pillLabel = statusLabel(stateKey);
+      const drawerLabel = statusLabel(stateKey);
 
       this.pill.setAttribute("data-state", stateKey);
       this.pillLed.setAttribute("data-state", stateKey);
-      this.pillText.textContent = label;
-      const reviewCount = Number(st.review_count || 0);
-      if (reviewCount > 0) {
-        this.pillBadge.textContent = String(reviewCount);
+      this.pillText.textContent = pillLabel;
+      if (attention > 0) {
+        this.pillBadge.textContent = String(attention);
         this.pillBadge.classList.remove("mx-hidden");
       } else {
         this.pillBadge.classList.add("mx-hidden");
       }
 
       this.drawerLed.setAttribute("data-state", stateKey);
-      this.drawerStatusText.textContent =
-        st.release && stateKey === "synced" ? `${label} · #${st.release}` : label;
+      this.drawerStatusText.textContent = drawerLabel;
+      this.statusChipBtn.setAttribute("data-attention", attention > 0 ? "true" : "false");
+      const tooltipParts = [];
+      if (st.release) tooltipParts.push(`Update #${st.release}`);
+      if (st.machine) tooltipParts.push(st.machine);
+      if (attention > 0) {
+        tooltipParts.push(
+          attention === 1 ? "1 notice — click to review" : `${attention} notices — click to review`,
+        );
+      } else {
+        tooltipParts.push("Click for Review & Notices");
+      }
+      this.statusChipBtn.title = tooltipParts.join(" · ");
 
       const safeHub = safeHttpUrl(st.hub_url);
       if (safeHub) {
-        this.hubLink.href = safeHub;
-        this.hubLink.classList.remove("mx-hidden");
+        this.hubBtn.classList.remove("mx-hidden");
       } else {
-        this.hubLink.removeAttribute("href");
-        this.hubLink.classList.add("mx-hidden");
+        this.hubBtn.classList.add("mx-hidden");
       }
       this.syncBtn.disabled = this.state.syncing;
-      this.syncBtn.textContent = this.state.syncing ? "Syncing…" : "Sync now";
+      this.syncBtn.textContent = this.state.syncing ? "Syncing…" : "Sync";
+      this.syncFeatureFlags();
+      this.renderAttentionBar();
     }
 
     async refreshStatus() {
@@ -1871,6 +2822,219 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.updateStatusUi();
     }
 
+    async openReviewPanel() {
+      this.setSettingsOpen(false);
+      this.state.view = { kind: "review" };
+      this.renderBody();
+      this.renderAttentionBar();
+      await this.loadReview();
+    }
+
+    async loadReview() {
+      this.state.reviewLoading = true;
+      this.renderBody();
+      try {
+        const data = await api("/review");
+        this.state.review = data;
+        if (typeof data.count === "number") {
+          this.state.status = {
+            ...this.state.status,
+            review_count: data.count,
+          };
+        }
+      } catch (err) {
+        this.setBanner("error", (err && err.message) || "Couldn't load review items.");
+      } finally {
+        this.state.reviewLoading = false;
+        this.updateStatusUi();
+        this.renderBody();
+      }
+    }
+
+    async bringInReview(ids, all = false) {
+      if (this.state.reviewBusyId) return;
+      this.state.reviewBusyId = all ? "__all__" : ids[0] || "__one__";
+      this.setBanner(null, null);
+      this.renderBody();
+      try {
+        const payload = all ? { all: true } : { ids };
+        const res = await api("/review/bring-in", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const broughtList = Array.isArray(res && res.brought_in)
+          ? res.brought_in
+          : Array.isArray(res && res.brought)
+            ? res.brought
+            : [];
+        const brought = broughtList.length;
+        const left = Array.isArray(res && res.left) ? res.left : [];
+        if (left.length > 0 && brought === 0) {
+          const reason = (left[0] && left[0].why) || "Left for the owner on the hub.";
+          this.setBanner("warn", reason);
+        } else if (left.length > 0) {
+          this.setBanner(
+            "warn",
+            `Brought in ${brought}; ${left.length} left for the owner on the hub.`,
+          );
+        } else {
+          this.setBanner("ok", brought > 1 ? `Brought in ${brought} items · Syncing.` : "Brought in · Syncing to machines.");
+        }
+        this.state.items.skills = null;
+        this.state.items.memory = null;
+        this.state.items.hooks = null;
+        this.state.items.mcp = null;
+        await this.loadReview();
+        this.refreshStatus();
+      } catch (err) {
+        this.setBanner("error", (err && err.message) || "Bring in failed.");
+      } finally {
+        this.state.reviewBusyId = null;
+        this.renderBody();
+      }
+    }
+
+    renderReviewView() {
+      const review = this.state.review;
+      const items = (review && Array.isArray(review.items) ? review.items : []);
+      const canBringIn = items.filter((it) => it.fix === "bring_in" && it.id).length;
+      const hubUrl = (review && review.hub_url) || (this.state.status && this.state.status.hub_url) || "";
+
+      const backBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "mx-btn",
+          onClick: () => {
+            this.state.view = { kind: "list" };
+            this.renderBody();
+            this.renderAttentionBar();
+          },
+        },
+        "← Back",
+      );
+      const refreshBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "mx-btn",
+          disabled: this.state.reviewLoading,
+          onClick: () => this.loadReview(),
+        },
+        this.state.reviewLoading ? "Checking…" : "Refresh",
+      );
+      const bringAllBtn =
+        canBringIn > 0
+          ? el(
+              "button",
+              {
+                type: "button",
+                class: "mx-btn primary",
+                disabled: Boolean(this.state.reviewBusyId),
+                onClick: () => this.bringInReview([], true),
+              },
+              this.state.reviewBusyId === "__all__"
+                ? "Bringing in…"
+                : `Bring in all (${canBringIn})`,
+            )
+          : null;
+
+      this.body.appendChild(
+        el(
+          "div",
+          { class: "mx-detail-head" },
+          el(
+            "div",
+            { class: "mx-detail-bar" },
+            backBtn,
+            el("div", { class: "mx-header-actions" }, refreshBtn, bringAllBtn),
+          ),
+          el(
+            "div",
+            { class: "mx-detail-bar" },
+            el("h2", { class: "mx-detail-title" }, "Review & Notices"),
+            el("span", { class: items.length > 0 ? "mx-chip warn" : "mx-chip ok" }, String(items.length)),
+          ),
+        ),
+      );
+
+      if (review && review.hub_reachable === false && review.hub_error) {
+        this.body.appendChild(
+          el("div", { class: "mx-readonly-note" }, el("span", null, `Hub offline: ${review.hub_error}`)),
+        );
+      }
+
+      if (this.state.reviewLoading && !review) {
+        this.body.appendChild(el("div", { class: "mx-empty" }, "Checking hub & local notices…"));
+        return;
+      }
+
+      if (!items.length) {
+        this.body.appendChild(
+          el("div", { class: "mx-empty" }, "All clear — no pending review items or local machine notices."),
+        );
+        return;
+      }
+
+      this.body.appendChild(
+        el(
+          "div",
+          { class: "mx-list" },
+          items.map((item) => {
+            const canBring = item.fix === "bring_in" && typeof item.id === "string" && item.id;
+            const busy = Boolean(this.state.reviewBusyId);
+            const busyThis = this.state.reviewBusyId === item.id;
+            const hubPath = reviewItemHubPath(item, hubUrl);
+            const guidance = cleanReviewHow(item.how);
+
+            const actionBtns = [];
+            if (canBring) {
+              actionBtns.push(
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "mx-btn primary",
+                    disabled: busy,
+                    onClick: () => this.bringInReview([item.id], false),
+                  },
+                  busyThis ? "Bringing in…" : "Bring in",
+                ),
+              );
+            } else if (safeHttpUrl(hubUrl)) {
+              actionBtns.push(
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "mx-btn",
+                    onClick: () => this.openHub(hubPath),
+                  },
+                  "Open in Hub ↗",
+                ),
+              );
+            }
+
+            return el(
+              "div",
+              { class: "mx-review-card", "data-fix": item.fix || "on_machine" },
+              el(
+                "div",
+                { class: "mx-card-top" },
+                el("span", { class: "mx-card-name" }, item.title || "Notice"),
+                el("span", { class: canBring ? "mx-chip ok" : "mx-chip warn" }, reviewKindLabel(item.kind)),
+              ),
+              item.machine
+                ? el("div", { class: "mx-meta-row" }, el("span", { class: "mx-chip" }, item.machine))
+                : null,
+              guidance ? el("div", { class: "mx-review-how" }, guidance) : null,
+              actionBtns.length ? el("div", { class: "mx-review-actions" }, actionBtns) : null,
+            );
+          }),
+        ),
+      );
+    }
+
     async triggerSync() {
       if (this.state.syncing) return;
       this.state.syncing = true;
@@ -1879,8 +3043,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       try {
         const res = await api("/sync", { method: "POST" });
         if (res && res.status) this.state.status = res.status;
+        this.state.review = null;
         this.setBanner("ok", "Sync triggered.");
-        await this.loadTab(this.state.tab, true);
+        if (this.state.view.kind === "review") {
+          await this.loadReview();
+        } else {
+          await this.loadTab(this.state.tab, true);
+        }
+        if (res && (res.mode === "run" || (res.status && res.status.state === "syncing"))) {
+          window.setTimeout(() => this.refreshStatus(), 1200);
+          window.setTimeout(() => this.refreshStatus(), 3500);
+        }
       } catch (err) {
         this.setBanner("error", err.message);
       } finally {
@@ -1891,6 +3064,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     setOpen(open) {
       this.state.open = open;
+      this.setSettingsOpen(false);
       this.root.setAttribute("data-open", open ? "true" : "false");
       this.pill.setAttribute("aria-expanded", open ? "true" : "false");
       this.pill.setAttribute("aria-hidden", open ? "true" : "false");
@@ -1908,7 +3082,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.setBanner("error", this.state.lastError);
         }
         this.refreshStatus();
-        this.loadTab(this.state.tab, false);
+        if (this.state.view.kind === "review") {
+          this.loadReview();
+        } else {
+          this.loadTab(this.state.tab, false);
+        }
       } else {
         this.scheduleDockSync();
         this.backdrop.classList.remove("open");
@@ -1923,6 +3101,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     selectTab(tabId) {
+      this.setSettingsOpen(false);
       this.state.tab = tabId;
       this.state.view = { kind: "list" };
       this.state.search = "";
@@ -1932,15 +3111,21 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         btn.setAttribute("aria-selected", id === tabId ? "true" : "false");
       }
       this.updateToolbar();
+      this.renderAttentionBar();
       this.loadTab(tabId, false);
     }
 
     updateToolbar() {
       const showToolbar = this.state.view.kind === "list";
       this.toolbar.classList.toggle("mx-hidden", !showToolbar);
-      const canCreate = this.state.tab === "skills" || this.state.tab === "memory";
+      const canCreate =
+        this.state.tab === "skills" ||
+        this.state.tab === "memory" ||
+        this.state.tab === "subagents";
       this.newBtn.classList.toggle("mx-hidden", !canCreate);
-      this.newBtn.textContent = this.state.tab === "skills" ? "+ New skill" : "+ New note";
+      if (this.state.tab === "skills") this.newBtn.textContent = "+ Add skill";
+      else if (this.state.tab === "subagents") this.newBtn.textContent = "+ New subagent";
+      else this.newBtn.textContent = "+ New note";
     }
 
     async loadTab(tabId, force) {
@@ -1962,7 +3147,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     activeTabColor() {
-      const t = TABS.find((x) => x.id === this.state.tab);
+      const all = [...TABS, ...OPTIONAL_TABS];
+      const t = all.find((x) => x.id === this.state.tab);
       return t ? t.color : "#3EC6E0";
     }
 
@@ -1976,6 +3162,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         return;
       }
 
+      if (this.state.view.kind === "review") {
+        this.renderReviewView();
+        return;
+      }
       if (this.state.view.kind === "detail") {
         this.renderDetail();
         return;
@@ -2001,6 +3191,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         case "mcp":
           this.renderMcpList();
           break;
+        case "subagents":
+          this.renderSubagentsList();
+          break;
+        case "artifacts":
+          this.renderArtifactsList();
+          break;
       }
     }
 
@@ -2010,10 +3206,56 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       return fields.some((f) => String(f || "").toLowerCase().includes(q));
     }
 
+    findSkillSummary(scope, name) {
+      const list = (this.state.items.skills && this.state.items.skills.skills) || [];
+      return list.find((s) => (s.scope || "private") === scope && s.name === name) || null;
+    }
+
+    async toggleSkillMaster(skill, turnOn) {
+      const scope = skill.scope || "private";
+      const key = `${scope}:${skill.name}`;
+      if (this.state.skillBusyKey) return;
+      this.state.skillBusyKey = key;
+      this.setBanner(null, null);
+      this.renderBody();
+      try {
+        await api(`/skills/${encodeURIComponent(scope)}/${encodeURIComponent(skill.name)}/agents`, {
+          method: "POST",
+          body: JSON.stringify({ on: Boolean(turnOn) }),
+        });
+        const allIds = this.getAgents().map((a) => a.id);
+        const nextOff = turnOn ? [] : allIds;
+        if (!skill.placement) skill.placement = { agents_off: [], only_projects: null };
+        skill.placement.agents_off = nextOff;
+        this.setBanner(
+          "ok",
+          turnOn
+            ? `Enabled "${skill.name}" for all agents · Syncing.`
+            : `Disabled "${skill.name}" for all agents · Syncing.`,
+        );
+        this.state.items.skills = null;
+        await this.loadTab("skills", true);
+        this.refreshStatus();
+      } catch (err) {
+        this.setBanner("error", (err && err.message) || "Couldn't update skill.");
+      } finally {
+        this.state.skillBusyKey = null;
+        this.renderBody();
+      }
+    }
+
     renderSkillsList() {
       const data = this.state.items.skills;
       const list = (data && data.skills) || [];
-      const filtered = list.filter((s) => this.matchesSearch(s.name, s.scope, s.description));
+      const agents = this.getAgents();
+      const filtered = list.filter((s) =>
+        this.matchesSearch(
+          s.name,
+          s.scope,
+          skillScopeLabel(s),
+          s.description,
+        ),
+      );
       if (!filtered.length) {
         this.body.appendChild(
           el("div", { class: "mx-empty" }, list.length ? "No matching skills." : "No skills yet."),
@@ -2024,23 +3266,69 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         el(
           "div",
           { class: "mx-list" },
-          filtered.map((s) =>
-            el(
+          filtered.map((s) => {
+            const scope = s.scope || "private";
+            const agentsOff =
+              s.placement && Array.isArray(s.placement.agents_off) ? s.placement.agents_off : [];
+            const isAllOff = agents.length > 0 && agentsOff.length >= agents.length;
+            const isPartialOff = !isAllOff && agentsOff.length > 0;
+            const key = `${scope}:${s.name}`;
+            const busy = this.state.skillBusyKey === key;
+
+            const chips = [el("span", { class: "mx-chip" }, skillScopeLabel(s))];
+            if (isAllOff) {
+              chips.push(el("span", { class: "mx-chip muted" }, "Off"));
+            } else if (isPartialOff) {
+              chips.push(
+                el(
+                  "span",
+                  { class: "mx-chip warn" },
+                  agentsOff.length === 1 ? "Off for 1 agent" : `Off for ${agentsOff.length} agents`,
+                ),
+              );
+            }
+
+            const toggleSwitch = el(
               "button",
               {
                 type: "button",
-                class: "mx-card",
-                onClick: () => this.openSkill(s.scope || "private", s.name),
+                role: "switch",
+                class: "mx-switch",
+                "aria-checked": isAllOff ? "false" : "true",
+                "aria-label": isAllOff
+                  ? `Enable skill ${s.name} for all agents`
+                  : `Disable skill ${s.name} for all agents`,
+                title: isAllOff ? "Enable for all agents" : "Disable for all agents",
+                disabled: busy || Boolean(this.state.skillBusyKey),
+                onClick: (e) => {
+                  e.stopPropagation();
+                  this.toggleSkillMaster(s, isAllOff);
+                },
               },
+              el("span", { class: "mx-switch-thumb" }),
+            );
+
+            return el(
+              "div",
+              { class: isAllOff ? "mx-card mx-skill-row is-off" : "mx-card mx-skill-row" },
               el(
-                "div",
-                { class: "mx-card-top" },
-                el("span", { class: "mx-card-name" }, s.name),
-                el("span", { class: "mx-chip" }, s.scope === "private" ? "global" : s.scope),
+                "button",
+                {
+                  type: "button",
+                  class: "mx-skill-main",
+                  onClick: () => this.openSkill(scope, s.name),
+                },
+                el(
+                  "div",
+                  { class: "mx-card-top" },
+                  el("span", { class: "mx-card-name" }, s.name),
+                  el("div", { class: "mx-meta-row" }, chips),
+                ),
+                s.description ? el("div", { class: "mx-card-desc" }, s.description) : null,
               ),
-              s.description ? el("div", { class: "mx-card-desc" }, s.description) : null,
-            ),
-          ),
+              el("div", { class: "mx-skill-toggle-wrap" }, toggleSwitch),
+            );
+          }),
         ),
       );
     }
@@ -2089,9 +3377,37 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     renderMemoryList() {
       const data = this.state.items.memory;
       const list = (data && data.memory) || [];
-      const filtered = list.filter((m) =>
-        this.matchesSearch(m.name, m.description, m.kind, m.host, m.file),
+      const activeKind = this.state.memoryKind || "all";
+
+      this.body.appendChild(
+        el(
+          "div",
+          { class: "mx-filter-pills", role: "group", "aria-label": "Filter memory by kind" },
+          MEMORY_KINDS.map((k) =>
+            el(
+              "button",
+              {
+                type: "button",
+                class: "mx-filter-pill",
+                "data-memory-kind": k.id,
+                "aria-pressed": activeKind === k.id ? "true" : "false",
+                onClick: () => {
+                  this.state.memoryKind = k.id;
+                  this.renderBody();
+                },
+              },
+              k.label,
+            ),
+          ),
+        ),
       );
+
+      const filtered = list.filter((m) => {
+        if (activeKind !== "all" && String(m.kind || "").toLowerCase() !== activeKind) {
+          return false;
+        }
+        return this.matchesSearch(m.name, m.description, m.kind, m.host, m.file);
+      });
       if (!filtered.length) {
         this.body.appendChild(
           el("div", { class: "mx-empty" }, list.length ? "No matching notes." : "No memory notes yet."),
@@ -2141,8 +3457,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           el("span", null, "Hooks require passkey approval in the hub to edit."),
           hubUrl
             ? el(
-                "a",
-                { class: "mx-btn", href: hubUrl, target: "_blank", rel: "noopener noreferrer" },
+                "button",
+                { type: "button", class: "mx-btn", onClick: () => this.openHub("/hooks") },
                 "Open in Hub ↗",
               )
             : null,
@@ -2186,6 +3502,42 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       );
     }
 
+    async openMcpSecretLink({ keyName, oauthServer }) {
+      const busyKey = keyName ? `key:${keyName}` : `oauth:${oauthServer}`;
+      if (this.state.secretLinkBusy) return;
+      this.state.secretLinkBusy = busyKey;
+      this.setBanner(null, null);
+      this.renderBody();
+      try {
+        const payload = keyName
+          ? { key_name: keyName, note: "Opened from T3 Code overlay" }
+          : { oauth_server: oauthServer, note: "Opened from T3 Code overlay" };
+        const res = await api("/mcp/secret-link", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const connectUrl = safeHttpUrl(res && res.connect_url);
+        const hubUrl = (this.state.status && this.state.status.hub_url) || "";
+        const relPath = extractHubPath(connectUrl, hubUrl);
+        if (relPath) {
+          await this.openHub(relPath);
+        } else if (connectUrl) {
+          window.open(connectUrl, "_blank", "noopener,noreferrer");
+        }
+        this.setBanner(
+          "ok",
+          keyName
+            ? `Opened 30-minute secret link for "${keyName}".`
+            : `Opened 30-minute sign-in link for "${oauthServer}".`,
+        );
+      } catch (err) {
+        this.setBanner("error", (err && err.message) || "Couldn't create connection link.");
+      } finally {
+        this.state.secretLinkBusy = null;
+        this.renderBody();
+      }
+    }
+
     renderMcpList() {
       const data = this.state.items.mcp;
       const hubUrl = safeHttpUrl(
@@ -2198,8 +3550,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           el("span", null, "MCP servers and secrets are managed with your passkey in the hub."),
           hubUrl
             ? el(
-                "a",
-                { class: "mx-btn", href: hubUrl, target: "_blank", rel: "noopener noreferrer" },
+                "button",
+                { type: "button", class: "mx-btn", onClick: () => this.openHub("/mcp") },
                 "Open in Hub ↗",
               )
             : null,
@@ -2219,19 +3571,65 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.body.appendChild(el("div", { class: "mx-empty" }, "No matching MCP servers."));
         return;
       }
+      const keystoreSet = new Set(Array.isArray(data.keystore_key_names) ? data.keystore_key_names : []);
+
       this.body.appendChild(
         el(
           "div",
           { class: "mx-list" },
-          filtered.map((s) =>
-            el(
+          filtered.map((s) => {
+            const keyNames = Array.isArray(s.key_names) ? s.key_names : [];
+            const isOauth = s.auth === "oauth2";
+            const actionButtons = [];
+            if (isOauth) {
+              const busyKey = `oauth:${s.name}`;
+              actionButtons.push(
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "mx-btn sm primary",
+                    disabled: Boolean(this.state.secretLinkBusy),
+                    onClick: () => this.openMcpSecretLink({ oauthServer: s.name }),
+                  },
+                  this.state.secretLinkBusy === busyKey ? "Opening…" : "Sign in ↗",
+                ),
+              );
+            }
+            for (const keyName of keyNames) {
+              const busyKey = `key:${keyName}`;
+              const hasKey = keystoreSet.has(keyName);
+              actionButtons.push(
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: hasKey ? "mx-btn sm" : "mx-btn sm primary",
+                    disabled: Boolean(this.state.secretLinkBusy),
+                    onClick: () => this.openMcpSecretLink({ keyName }),
+                  },
+                  this.state.secretLinkBusy === busyKey
+                    ? "Opening…"
+                    : hasKey
+                      ? `Update secret (${keyName}) ↗`
+                      : `Set secret (${keyName}) ↗`,
+                ),
+              );
+            }
+
+            return el(
               "div",
               { class: "mx-card static" },
               el(
                 "div",
                 { class: "mx-card-top" },
                 el("span", { class: "mx-card-name" }, s.name),
-                el("span", { class: "mx-chip" }, s.kind || "mcp"),
+                el(
+                  "div",
+                  { class: "mx-meta-row" },
+                  isOauth ? el("span", { class: "mx-chip ok" }, "oauth2") : null,
+                  el("span", { class: "mx-chip" }, s.kind || "mcp"),
+                ),
               ),
               s.description ? el("div", { class: "mx-card-desc" }, s.description) : null,
               el(
@@ -2242,12 +3640,215 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
                 s.target && s.target.command
                   ? el("span", { class: "mx-chip" }, s.target.command)
                   : null,
-                ...(s.key_names || []).map((k) => el("span", { class: "mx-chip" }, `secret: ${k}`)),
+                ...keyNames.map((k) =>
+                  el(
+                    "span",
+                    { class: keystoreSet.has(k) ? "mx-chip ok" : "mx-chip warn" },
+                    keystoreSet.has(k) ? `secret: ${k}` : `missing secret: ${k}`,
+                  ),
+                ),
               ),
+              actionButtons.length ? el("div", { class: "mx-review-actions" }, actionButtons) : null,
+            );
+          }),
+        ),
+      );
+    }
+
+    renderSubagentsList() {
+      const data = this.state.items.subagents;
+      if (data && data.enabled === false) {
+        this.body.appendChild(
+          el("div", { class: "mx-empty" }, "Subagents is turned off on this hub."),
+        );
+        return;
+      }
+      const list = (data && data.subagents) || [];
+      const filtered = list.filter((d) =>
+        this.matchesSearch(d.name, d.description, d.file, d.problem),
+      );
+      if (!filtered.length) {
+        this.body.appendChild(
+          el(
+            "div",
+            { class: "mx-empty" },
+            list.length ? "No matching subagents." : "No subagents yet.",
+          ),
+        );
+        return;
+      }
+      this.body.appendChild(
+        el(
+          "div",
+          { class: "mx-list" },
+          filtered.map((d) =>
+            el(
+              "button",
+              {
+                type: "button",
+                class: "mx-card",
+                onClick: () => this.openSubagent(d.name),
+              },
+              el(
+                "div",
+                { class: "mx-card-top" },
+                el("span", { class: "mx-card-name" }, d.name),
+                d.problem
+                  ? el("span", { class: "mx-chip warn" }, "needs fix")
+                  : el("span", { class: "mx-chip" }, "subagent"),
+              ),
+              d.description ? el("div", { class: "mx-card-desc" }, d.description) : null,
+              Array.isArray(d.fields) && d.fields.length
+                ? el(
+                    "div",
+                    { class: "mx-meta-row" },
+                    d.fields
+                      .slice(0, 3)
+                      .map((f) => el("span", { class: "mx-chip" }, `${f.key}: ${f.value}`)),
+                  )
+                : null,
             ),
           ),
         ),
       );
+    }
+
+    async openSubagent(name, preserveBanner = false) {
+      if (!preserveBanner) this.setBanner(null, null);
+      this.state.loading = true;
+      this.renderBody();
+      try {
+        const data = await api(`/subagents/${encodeURIComponent(name)}`);
+        this.state.view = {
+          kind: "detail",
+          resource: "subagent",
+          name: data.name || name,
+          title: data.name || name,
+          badge: "subagent",
+          content: data.content || "",
+          draft: data.content || "",
+          editing: false,
+          confirmDelete: false,
+          readonly: false,
+        };
+      } catch (err) {
+        this.setBanner("error", err.message);
+      } finally {
+        this.state.loading = false;
+        this.renderBody();
+      }
+    }
+
+    renderArtifactsList() {
+      const data = this.state.items.artifacts;
+      if (data && data.enabled === false) {
+        this.body.appendChild(
+          el("div", { class: "mx-empty" }, "Artifacts is turned off on this hub."),
+        );
+        return;
+      }
+      const list = (data && data.artifacts) || [];
+      const filtered = list.filter((a) =>
+        this.matchesSearch(a.title, a.slug, a.visibility),
+      );
+      if (!filtered.length) {
+        this.body.appendChild(
+          el(
+            "div",
+            { class: "mx-empty" },
+            list.length ? "No matching artifacts." : "No artifacts published yet.",
+          ),
+        );
+        return;
+      }
+      this.body.appendChild(
+        el(
+          "div",
+          { class: "mx-list" },
+          filtered.map((a) => {
+            const vis = String(a.visibility || "private").toLowerCase();
+            const chips = [
+              el("span", { class: vis === "public" ? "mx-chip ok" : "mx-chip" }, vis),
+            ];
+            if (a.live) chips.push(el("span", { class: "mx-chip ok" }, `live v${a.live}`));
+            if (a.preview && a.preview !== a.live) {
+              chips.push(el("span", { class: "mx-chip warn" }, `preview v${a.preview}`));
+            }
+            if (a.shares > 0) {
+              chips.push(
+                el("span", { class: "mx-chip" }, a.shares === 1 ? "1 share" : `${a.shares} shares`),
+              );
+            }
+            return el(
+              "button",
+              {
+                type: "button",
+                class: "mx-card",
+                onClick: () => this.openArtifact(a.slug),
+              },
+              el(
+                "div",
+                { class: "mx-card-top" },
+                el("span", { class: "mx-card-name" }, a.title || a.slug),
+                el("div", { class: "mx-meta-row" }, chips),
+              ),
+              el("div", { class: "mx-card-desc mx-mono" }, a.slug),
+            );
+          }),
+        ),
+      );
+    }
+
+    async openArtifact(slug, preserveBanner = false) {
+      if (!preserveBanner) this.setBanner(null, null);
+      this.state.loading = true;
+      this.renderBody();
+      try {
+        const data = await api(`/artifacts/${encodeURIComponent(slug)}`);
+        const art = data.artifact || {};
+        this.state.view = {
+          kind: "detail",
+          resource: "artifact",
+          slug: art.slug || slug,
+          title: art.title || slug,
+          badge: String(art.visibility || "private").toLowerCase(),
+          artifact: art,
+          shares: Number(data.shares || 0),
+          versions: Array.isArray(data.versions) ? data.versions : [],
+          version: data.version || art.live || art.preview || art.latest || null,
+          files: Array.isArray(data.files) ? data.files : [],
+          comments: Array.isArray(data.comments) ? data.comments : [],
+          unresolvedComments: Number(data.unresolved_comments || 0),
+          links: data.links || {},
+          readonly: true,
+        };
+      } catch (err) {
+        this.setBanner("error", err.message);
+      } finally {
+        this.state.loading = false;
+        this.renderBody();
+      }
+    }
+
+    async promoteArtifactVersion(slug, version) {
+      if (this.state.artifactBusy) return;
+      this.state.artifactBusy = true;
+      this.setBanner(null, null);
+      this.renderBody();
+      try {
+        await api(`/artifacts/${encodeURIComponent(slug)}/promote`, {
+          method: "POST",
+          body: JSON.stringify({ version }),
+        });
+        this.state.items.artifacts = null;
+        this.setBanner("ok", `Promoted v${version} to live.`);
+        await this.openArtifact(slug, true);
+      } catch (err) {
+        this.setBanner("error", (err && err.message) || "Couldn't promote artifact version.");
+      } finally {
+        this.state.artifactBusy = false;
+        this.renderBody();
+      }
     }
 
     async openSkill(scope, name, preserveBanner = false) {
@@ -2255,19 +3856,42 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.state.loading = true;
       this.renderBody();
       try {
+        if (!this.state.items.skills) {
+          try {
+            this.state.items.skills = await api("/skills");
+          } catch {
+            // Continue opening skill even if list refresh fails.
+          }
+        }
         const data = await api(`/skills/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`);
+        const resolvedScope = data.scope || scope;
+        const resolvedName = data.name || name;
+        const summary = this.findSkillSummary(resolvedScope, resolvedName);
+        const placement = (summary && summary.placement) || {
+          agents_off: [],
+          only_projects: null,
+        };
+        const agentsOff = Array.isArray(placement.agents_off) ? [...placement.agents_off] : [];
+        const onlyProjects = Array.isArray(placement.only_projects)
+          ? [...placement.only_projects]
+          : null;
         this.state.view = {
           kind: "detail",
           resource: "skill",
-          scope: data.scope || scope,
-          name: data.name || name,
-          title: data.name || name,
-          badge: (data.scope || scope) === "private" ? "global" : data.scope || scope,
+          scope: resolvedScope,
+          name: resolvedName,
+          title: resolvedName,
+          badge: skillScopeLabel({ scope: resolvedScope, placement }),
+          agentsOff,
+          onlyProjects,
+          scopeMode: onlyProjects && onlyProjects.length > 0 ? "projects" : "all",
+          selectedProjects: onlyProjects ? [...onlyProjects] : [],
+          customProjectDraft: "",
           content: data.content || "",
           draft: data.content || "",
           editing: false,
           confirmDelete: false,
-          readonly: (data.scope || scope) === "public",
+          readonly: resolvedScope === "public",
         };
       } catch (err) {
         this.setBanner("error", err.message);
@@ -2364,6 +3988,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.view = {
           kind: "new",
           resource: "skill",
+          mode: "github", // "github" (primary default) | "write"
+          repo: "",
+          target: "private",
+          customTarget: "",
+          gitRef: "",
+          namesText: "",
           scope: "private",
           name: "",
           draft: "---\nname: my-skill\ndescription: Short description\n---\n\n# My Skill\n\nInstructions go here.\n",
@@ -2375,8 +4005,335 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           name: "",
           draft: "---\ntype: project\nhost: all\ndescription: Short summary\n---\n\nNotes go here.\n",
         };
+      } else if (this.state.tab === "subagents") {
+        this.state.view = {
+          kind: "new",
+          resource: "subagent",
+          name: "",
+          draft: "---\nname: my-subagent\ndescription: Short description of when to use this subagent\n---\n\nYou are my-subagent. Describe what this subagent does and what it reports back.\n",
+        };
       }
       this.renderBody();
+    }
+
+    async updateSkillAgents(on, agentId = null) {
+      const v = this.state.view;
+      if (v.kind !== "detail" || v.resource !== "skill" || this.state.placementBusy) return;
+      this.state.placementBusy = true;
+      this.setBanner(null, null);
+      this.renderBody();
+      try {
+        const payload = agentId ? { on: Boolean(on), agent: agentId } : { on: Boolean(on) };
+        await api(`/skills/${encodeURIComponent(v.scope)}/${encodeURIComponent(v.name)}/agents`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const allIds = this.getAgents().map((a) => a.id);
+        if (!agentId) {
+          v.agentsOff = on ? [] : allIds;
+        } else {
+          const set = new Set(v.agentsOff || []);
+          if (on) set.delete(agentId);
+          else set.add(agentId);
+          v.agentsOff = Array.from(set);
+        }
+        const summary = this.findSkillSummary(v.scope, v.name);
+        if (summary) {
+          if (!summary.placement) summary.placement = { agents_off: [], only_projects: null };
+          summary.placement.agents_off = [...v.agentsOff];
+        }
+        this.state.items.skills = null;
+        this.setBanner("ok", "Agent settings saved · Syncing.");
+        this.refreshStatus();
+      } catch (err) {
+        this.setBanner("error", (err && err.message) || "Couldn't update agents.");
+      } finally {
+        this.state.placementBusy = false;
+        this.renderBody();
+      }
+    }
+
+    async updateSkillOnlyProjects(onlyProjects) {
+      const v = this.state.view;
+      if (v.kind !== "detail" || v.resource !== "skill" || this.state.placementBusy) return;
+      this.state.placementBusy = true;
+      this.setBanner(null, null);
+      this.renderBody();
+      try {
+        await api(
+          `/skills/${encodeURIComponent(v.scope)}/${encodeURIComponent(v.name)}/placement`,
+          {
+            method: "POST",
+            body: JSON.stringify({ only_projects: onlyProjects }),
+          },
+        );
+        v.onlyProjects = onlyProjects ? [...onlyProjects] : null;
+        v.selectedProjects = onlyProjects ? [...onlyProjects] : [];
+        v.scopeMode = onlyProjects && onlyProjects.length > 0 ? "projects" : "all";
+        v.badge = skillScopeLabel({
+          scope: v.scope,
+          placement: { agents_off: v.agentsOff, only_projects: v.onlyProjects },
+        });
+        this.state.items.skills = null;
+        this.setBanner(
+          "ok",
+          onlyProjects && onlyProjects.length
+            ? `Scoped to ${onlyProjects.join(", ")} · Syncing.`
+            : "Scoped to every project · Syncing.",
+        );
+        this.refreshStatus();
+      } catch (err) {
+        this.setBanner("error", (err && err.message) || "Couldn't update project scope.");
+      } finally {
+        this.state.placementBusy = false;
+        this.renderBody();
+      }
+    }
+
+    renderSkillPlacementCard(v) {
+      const agents = this.getAgents();
+      const offSet = new Set(v.agentsOff || []);
+      const enabledCount = agents.filter((a) => !offSet.has(a.id)).length;
+      const allOn = enabledCount === agents.length && agents.length > 0;
+      const allOff = enabledCount === 0;
+      const summaryText = allOn
+        ? "On for every agent"
+        : allOff
+          ? "Off for every agent"
+          : `On for ${enabledCount} of ${agents.length} agents`;
+
+      const masterSwitch = el(
+        "button",
+        {
+          type: "button",
+          role: "switch",
+          class: "mx-switch",
+          "aria-checked": allOff ? "false" : "true",
+          "aria-label": allOn ? "Disable for all agents" : "Enable for all agents",
+          disabled: this.state.placementBusy,
+          onClick: () => this.updateSkillAgents(!allOn, null),
+        },
+        el("span", { class: "mx-switch-thumb" }),
+      );
+
+      const agentPills = el(
+        "div",
+        { class: "mx-agent-grid", role: "group", "aria-label": "Per-agent switches" },
+        agents.map((a) => {
+          const isOn = !offSet.has(a.id);
+          return el(
+            "button",
+            {
+              type: "button",
+              class: "mx-agent-pill",
+              "data-agent-id": a.id,
+              "aria-pressed": isOn ? "true" : "false",
+              disabled: this.state.placementBusy,
+              onClick: () => this.updateSkillAgents(!isOn, a.id),
+            },
+            el("span", { class: "mx-agent-pill-dot", "aria-hidden": "true" }),
+            el("span", null, a.name),
+          );
+        }),
+      );
+
+      const parts = [
+        el(
+          "div",
+          { class: "mx-control-row" },
+          el(
+            "div",
+            null,
+            el("div", { class: "mx-control-title" }, "Enabled for all agents"),
+            el("div", { class: "mx-control-sub" }, summaryText),
+          ),
+          masterSwitch,
+        ),
+        agentPills,
+      ];
+
+      const isGlobal = v.scope === "private" || v.scope === "public";
+      if (isGlobal) {
+        const scopeSeg = el(
+          "div",
+          { class: "mx-seg", role: "group", "aria-label": "Project scope" },
+          el(
+            "button",
+            {
+              type: "button",
+              class: v.scopeMode === "all" ? "active" : "",
+              disabled: this.state.placementBusy,
+              onClick: () => {
+                if (v.scopeMode === "all" && !v.onlyProjects) return;
+                this.updateSkillOnlyProjects(null);
+              },
+            },
+            "Every project",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: v.scopeMode === "projects" ? "active" : "",
+              disabled: this.state.placementBusy,
+              onClick: () => {
+                v.scopeMode = "projects";
+                this.renderBody();
+              },
+            },
+            "Only specific projects",
+          ),
+        );
+
+        parts.push(el("div", { class: "mx-divider" }));
+        parts.push(
+          el(
+            "div",
+            { class: "mx-control-row" },
+            el(
+              "div",
+              null,
+              el("div", { class: "mx-control-title" }, "Scope"),
+              el(
+                "div",
+                { class: "mx-control-sub" },
+                v.scopeMode === "projects"
+                  ? "Limit this Global skill to selected projects."
+                  : "Available in every project.",
+              ),
+            ),
+            scopeSeg,
+          ),
+        );
+
+        if (v.scopeMode === "projects") {
+          const discovered = this.getDiscoveredProjects();
+          const selectedSet = new Set(v.selectedProjects || []);
+
+          if (discovered.length > 0) {
+            parts.push(
+              el(
+                "div",
+                { class: "mx-project-checks" },
+                discovered.map((proj) => {
+                  const checked = selectedSet.has(proj);
+                  const cb = el("input", {
+                    type: "checkbox",
+                    checked,
+                    disabled: this.state.placementBusy,
+                    onChange: (e) => {
+                      const next = new Set(v.selectedProjects || []);
+                      if (e.target.checked) next.add(proj);
+                      else next.delete(proj);
+                      const arr = Array.from(next);
+                      v.selectedProjects = arr;
+                      if (arr.length > 0) {
+                        this.updateSkillOnlyProjects(arr);
+                      } else {
+                        this.renderBody();
+                      }
+                    },
+                  });
+                  return el("label", { class: "mx-check-pill" }, cb, el("span", null, proj));
+                }),
+              ),
+            );
+          }
+
+          const addProjInput = el("input", {
+            type: "text",
+            class: "mx-input",
+            placeholder: "Add registered project slug…",
+            value: v.customProjectDraft || "",
+            disabled: this.state.placementBusy,
+            onInput: (e) => {
+              v.customProjectDraft = e.target.value;
+            },
+            onKeydown: (e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                const slug = String(v.customProjectDraft || "").trim();
+                if (!slug) return;
+                const next = Array.from(new Set([...(v.selectedProjects || []), slug]));
+                v.customProjectDraft = "";
+                this.updateSkillOnlyProjects(next);
+              }
+            },
+          });
+          const addProjBtn = el(
+            "button",
+            {
+              type: "button",
+              class: "mx-btn",
+              disabled: this.state.placementBusy,
+              onClick: () => {
+                const slug = String(v.customProjectDraft || "").trim();
+                if (!slug) return;
+                const next = Array.from(new Set([...(v.selectedProjects || []), slug]));
+                v.customProjectDraft = "";
+                this.updateSkillOnlyProjects(next);
+              },
+            },
+            "Add",
+          );
+          parts.push(el("div", { class: "mx-inline-add" }, addProjInput, addProjBtn));
+        }
+      }
+
+      return el("div", { class: "mx-control-card" }, parts);
+    }
+
+    async submitGithubImport() {
+      const v = this.state.view;
+      if (v.kind !== "new" || v.resource !== "skill" || this.state.importingGithub) return;
+      const repo = String(v.repo || "").trim();
+      if (!repo) {
+        this.setBanner("error", "Enter a GitHub repository (owner/repo or URL).");
+        return;
+      }
+      const target =
+        v.target === "__custom__" ? String(v.customTarget || "").trim() : String(v.target || "private").trim();
+      if (!target) {
+        this.setBanner("error", "Enter a project slug for the target scope.");
+        return;
+      }
+      const payload = { repo, target };
+      const gitRef = String(v.gitRef || "").trim();
+      if (gitRef) payload.git_ref = gitRef;
+      const names = String(v.namesText || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (names.length > 0) payload.names = names;
+
+      this.state.importingGithub = true;
+      this.setBanner(null, null);
+      this.renderBody();
+      try {
+        const res = await api("/skills/import-github", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const imported = Array.isArray(res && res.files)
+          ? res.files
+          : Array.isArray(res && res.skills)
+            ? res.skills
+            : [];
+        this.state.items.skills = null;
+        this.state.view = { kind: "list" };
+        const label =
+          imported.length > 0
+            ? `Imported ${imported.join(", ")} · Syncing to machines.`
+            : "Imported from GitHub · Syncing to machines.";
+        this.setBanner("ok", label);
+        await this.loadTab("skills", true);
+        this.refreshStatus();
+      } catch (err) {
+        this.setBanner("error", (err && err.message) || "GitHub import failed.");
+      } finally {
+        this.state.importingGithub = false;
+        this.renderBody();
+      }
     }
 
     renderDetail() {
@@ -2406,12 +4363,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
               backBtn,
               v.hubUrl
                 ? el(
-                    "a",
+                    "button",
                     {
+                      type: "button",
                       class: "mx-btn primary",
-                      href: v.hubUrl,
-                      target: "_blank",
-                      rel: "noopener noreferrer",
+                      onClick: () => this.openHub("/hooks"),
                     },
                     "Edit in Hub ↗",
                   )
@@ -2433,6 +4389,175 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.body.appendChild(el("div", { class: "mx-label" }, "Script"));
           this.body.appendChild(el("pre", { class: "mx-code-block" }, v.runSh));
         }
+        return;
+      }
+
+      if (v.resource === "artifact") {
+        const art = v.artifact || {};
+        const vis = String(art.visibility || "private").toLowerCase();
+        const canPromoteSelf = vis === "private" && Number(v.shares || 0) === 0;
+        const formatSize = (bytes) => {
+          const n = Number(bytes || 0);
+          if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+          if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+          return `${n} B`;
+        };
+
+        this.body.appendChild(
+          el(
+            "div",
+            { class: "mx-detail-head" },
+            el(
+              "div",
+              { class: "mx-detail-bar" },
+              backBtn,
+              el(
+                "div",
+                { class: "mx-header-actions" },
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "mx-btn",
+                    onClick: () => this.openHub(`/a/${encodeURIComponent(v.slug)}/`),
+                  },
+                  "Open live ↗",
+                ),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "mx-btn primary",
+                    onClick: () => this.openHub(`/artifacts/${encodeURIComponent(v.slug)}`),
+                  },
+                  "Open in Hub ↗",
+                ),
+              ),
+            ),
+            el(
+              "div",
+              { class: "mx-detail-bar" },
+              el("h2", { class: "mx-detail-title" }, v.title),
+              el(
+                "div",
+                { class: "mx-meta-row" },
+                el("span", { class: vis === "public" ? "mx-chip ok" : "mx-chip" }, vis),
+                art.live ? el("span", { class: "mx-chip ok" }, `live v${art.live}`) : null,
+                art.preview && art.preview !== art.live
+                  ? el("span", { class: "mx-chip warn" }, `preview v${art.preview}`)
+                  : null,
+              ),
+            ),
+          ),
+        );
+
+        // Versions section
+        const versionRows = (v.versions || []).map((ver) => {
+          const isLive = Number(art.live) === Number(ver.version);
+          const isPreview = Number(art.preview) === Number(ver.version);
+          const showPromote = canPromoteSelf && !isLive;
+          return el(
+            "div",
+            { class: "mx-sub-row" },
+            el(
+              "div",
+              { class: "mx-sub-row-main" },
+              el(
+                "div",
+                { class: "mx-meta-row" },
+                el("span", { class: "mx-card-name" }, `v${ver.version}`),
+                isLive ? el("span", { class: "mx-chip ok" }, "Live") : null,
+                isPreview && !isLive ? el("span", { class: "mx-chip warn" }, "Preview") : null,
+                ver.files !== undefined
+                  ? el("span", { class: "mx-chip" }, ver.files === 1 ? "1 file" : `${ver.files} files`)
+                  : null,
+              ),
+              ver.message ? el("div", { class: "mx-control-sub" }, ver.message) : null,
+            ),
+            showPromote
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "mx-btn sm primary",
+                    disabled: this.state.artifactBusy,
+                    onClick: () => this.promoteArtifactVersion(v.slug, ver.version),
+                  },
+                  this.state.artifactBusy ? "Promoting…" : "Promote",
+                )
+              : null,
+          );
+        });
+        this.body.appendChild(
+          el(
+            "div",
+            { class: "mx-section-card" },
+            el(
+              "div",
+              { class: "mx-control-row" },
+              el("div", { class: "mx-control-title" }, "Versions"),
+              !canPromoteSelf
+                ? el("div", { class: "mx-control-sub" }, "Promote public/shared versions in the Hub")
+                : null,
+            ),
+            versionRows.length ? versionRows : el("div", { class: "mx-control-sub" }, "No versions yet."),
+          ),
+        );
+
+        // Files section
+        const fileRows = (v.files || []).map((f) =>
+          el(
+            "div",
+            { class: "mx-sub-row" },
+            el("span", { class: "mx-mono" }, f.path),
+            el("span", { class: "mx-chip" }, formatSize(f.size)),
+          ),
+        );
+        this.body.appendChild(
+          el(
+            "div",
+            { class: "mx-section-card" },
+            el("div", { class: "mx-control-title" }, `Files (v${v.version || "?"})`),
+            fileRows.length ? fileRows : el("div", { class: "mx-control-sub" }, "No files listed."),
+          ),
+        );
+
+        // Comments section
+        const commentRows = (v.comments || []).map((c) =>
+          el(
+            "div",
+            { class: "mx-sub-row" },
+            el(
+              "div",
+              { class: "mx-sub-row-main" },
+              el(
+                "div",
+                { class: "mx-meta-row" },
+                c.version ? el("span", { class: "mx-chip" }, `v${c.version}`) : null,
+                c.path ? el("span", { class: "mx-chip" }, c.path) : null,
+                el("span", { class: c.resolved ? "mx-chip ok" : "mx-chip warn" }, c.resolved ? "Resolved" : "Open"),
+              ),
+              el("div", { class: "mx-review-how" }, c.body || ""),
+            ),
+          ),
+        );
+        this.body.appendChild(
+          el(
+            "div",
+            { class: "mx-section-card" },
+            el(
+              "div",
+              { class: "mx-control-row" },
+              el("div", { class: "mx-control-title" }, "Comments"),
+              el(
+                "span",
+                { class: v.unresolvedComments > 0 ? "mx-chip warn" : "mx-chip" },
+                v.unresolvedComments > 0 ? `${v.unresolvedComments} open` : `${(v.comments || []).length} total`,
+              ),
+            ),
+            commentRows.length ? commentRows : el("div", { class: "mx-control-sub" }, "No comments yet."),
+          ),
+        );
         return;
       }
 
@@ -2482,7 +4607,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           ),
         );
       }
-      if (v.resource === "skill" && !v.readonly && !v.confirmDelete) {
+      if ((v.resource === "skill" || v.resource === "subagent") && !v.readonly && !v.confirmDelete) {
         actions.push(
           el(
             "button",
@@ -2514,11 +4639,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       );
 
       if (v.confirmDelete) {
+        const delLabel = v.resource === "subagent" ? `Delete subagent "${v.name}"?` : `Delete skill "${v.name}"?`;
         this.body.appendChild(
           el(
             "div",
             { class: "mx-confirm-bar" },
-            el("span", null, `Delete skill "${v.name}"?`),
+            el("span", null, delLabel),
             el(
               "div",
               { class: "mx-header-actions" },
@@ -2540,13 +4666,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
                   type: "button",
                   class: "mx-btn danger-solid",
                   disabled: this.state.saving,
-                  onClick: () => this.confirmDeleteSkill(),
+                  onClick: () =>
+                    v.resource === "subagent" ? this.confirmDeleteSubagent() : this.confirmDeleteSkill(),
                 },
                 this.state.saving ? "Deleting…" : "Confirm",
               ),
             ),
           ),
         );
+      }
+
+      if (v.resource === "skill") {
+        this.body.appendChild(this.renderSkillPlacementCard(v));
       }
 
       if (v.editing) {
@@ -2567,6 +4698,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     renderNewForm() {
       const v = this.state.view;
       const isSkill = v.resource === "skill";
+      const isGithub = isSkill && v.mode !== "write";
       const backBtn = el(
         "button",
         {
@@ -2580,30 +4712,209 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         },
         "← Back",
       );
-      const saveBtn = el(
-        "button",
-        {
-          type: "button",
-          class: "mx-btn primary",
-          disabled: this.state.saving,
-          onClick: () => this.saveActiveItem(),
-        },
-        this.state.saving ? "Saving…" : "Save",
-      );
 
+      const primaryBtn = isGithub
+        ? el(
+            "button",
+            {
+              type: "button",
+              class: "mx-btn primary",
+              disabled: this.state.importingGithub,
+              onClick: () => this.submitGithubImport(),
+            },
+            this.state.importingGithub ? "Importing…" : "Import",
+          )
+        : el(
+            "button",
+            {
+              type: "button",
+              class: "mx-btn primary",
+              disabled: this.state.saving,
+              onClick: () => this.saveActiveItem(),
+            },
+            this.state.saving ? "Saving…" : "Save",
+          );
+
+      const modeSwitcher = isSkill
+        ? el(
+            "div",
+            { class: "mx-seg", role: "tablist", "aria-label": "Add skill mode" },
+            el(
+              "button",
+              {
+                type: "button",
+                role: "tab",
+                "aria-selected": isGithub ? "true" : "false",
+                class: isGithub ? "active" : "",
+                onClick: () => {
+                  v.mode = "github";
+                  this.setBanner(null, null);
+                  this.renderBody();
+                },
+              },
+              "Import from GitHub",
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                role: "tab",
+                "aria-selected": !isGithub ? "true" : "false",
+                class: !isGithub ? "active" : "",
+                onClick: () => {
+                  v.mode = "write";
+                  this.setBanner(null, null);
+                  this.renderBody();
+                },
+              },
+              "Write a skill",
+            ),
+          )
+        : null;
+
+      const newTitle = isSkill
+        ? "Add skill"
+        : v.resource === "subagent"
+          ? "New subagent"
+          : "New memory note";
       this.body.appendChild(
         el(
           "div",
           { class: "mx-detail-head" },
-          el("div", { class: "mx-detail-bar" }, backBtn, saveBtn),
-          el("h2", { class: "mx-detail-title" }, isSkill ? "New skill" : "New memory note"),
+          el("div", { class: "mx-detail-bar" }, backBtn, primaryBtn),
+          el("h2", { class: "mx-detail-title" }, newTitle),
+          modeSwitcher,
         ),
       );
+
+      const discoveredProjects = this.getDiscoveredProjects();
+
+      if (isGithub) {
+        const repoInput = el("input", {
+          type: "text",
+          class: "mx-input",
+          placeholder: "owner/repo or https://github.com/owner/repo",
+          value: v.repo || "",
+          disabled: this.state.importingGithub,
+          onInput: (e) => {
+            v.repo = e.target.value;
+          },
+          onKeydown: (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              this.submitGithubImport();
+            }
+          },
+        });
+        this.body.appendChild(
+          el(
+            "div",
+            { class: "mx-form-row" },
+            el("label", { class: "mx-label" }, "GitHub repository"),
+            repoInput,
+            el(
+              "div",
+              { class: "mx-help" },
+              "Paste owner/repo, a GitHub repo URL, or a folder URL. Every file is verified and scanned.",
+            ),
+          ),
+        );
+
+        const scopeSelect = el(
+          "select",
+          {
+            class: "mx-input",
+            "aria-label": "Target scope",
+            disabled: this.state.importingGithub,
+            onChange: (e) => {
+              v.target = e.target.value;
+              this.renderBody();
+            },
+          },
+          el("option", { value: "private", selected: (v.target || "private") === "private" }, "Global (all projects)"),
+          ...discoveredProjects.map((p) =>
+            el("option", { value: p, selected: v.target === p }, `Project: ${p}`),
+          ),
+          el("option", { value: "__custom__", selected: v.target === "__custom__" }, "Other registered project…"),
+        );
+        this.body.appendChild(
+          el("div", { class: "mx-form-row" }, el("label", { class: "mx-label" }, "Target scope"), scopeSelect),
+        );
+
+        if (v.target === "__custom__") {
+          const customInput = el("input", {
+            type: "text",
+            class: "mx-input",
+            placeholder: "registered-project-slug",
+            value: v.customTarget || "",
+            disabled: this.state.importingGithub,
+            onInput: (e) => {
+              v.customTarget = e.target.value;
+            },
+          });
+          this.body.appendChild(
+            el("div", { class: "mx-form-row" }, el("label", { class: "mx-label" }, "Project slug"), customInput),
+          );
+        }
+
+        const refInput = el("input", {
+          type: "text",
+          class: "mx-input",
+          placeholder: "Default branch (optional)",
+          value: v.gitRef || "",
+          disabled: this.state.importingGithub,
+          onInput: (e) => {
+            v.gitRef = e.target.value;
+          },
+        });
+        this.body.appendChild(
+          el("div", { class: "mx-form-row" }, el("label", { class: "mx-label" }, "Branch, tag, or commit (optional)"), refInput),
+        );
+
+        const namesInput = el("input", {
+          type: "text",
+          class: "mx-input",
+          placeholder: "Comma-separated skill names (leave blank for all)",
+          value: v.namesText || "",
+          disabled: this.state.importingGithub,
+          onInput: (e) => {
+            v.namesText = e.target.value;
+          },
+        });
+        this.body.appendChild(
+          el("div", { class: "mx-form-row" }, el("label", { class: "mx-label" }, "Filter skill names (optional)"), namesInput),
+        );
+        return;
+      }
+
+      if (isSkill) {
+        const writeScopeSelect = el(
+          "select",
+          {
+            class: "mx-input",
+            "aria-label": "Skill scope",
+            onChange: (e) => {
+              v.scope = e.target.value;
+            },
+          },
+          el("option", { value: "private", selected: (v.scope || "private") === "private" }, "Global (all projects)"),
+          ...discoveredProjects.map((p) =>
+            el("option", { value: p, selected: v.scope === p }, `Project: ${p}`),
+          ),
+        );
+        this.body.appendChild(
+          el("div", { class: "mx-form-row" }, el("label", { class: "mx-label" }, "Scope"), writeScopeSelect),
+        );
+      }
 
       const nameInput = el("input", {
         type: "text",
         class: "mx-input",
-        placeholder: isSkill ? "lowercase-skill-slug" : "note-slug",
+        placeholder: isSkill
+          ? "lowercase-skill-slug"
+          : v.resource === "subagent"
+            ? "code-reviewer"
+            : "note-slug",
         value: v.name,
         onInput: (e) => {
           v.name = e.target.value;
@@ -2648,6 +4959,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             this.state.items.skills = null;
             this.setBanner("ok", "Saved · Syncing to machines.");
             await this.openSkill(v.scope || "private", slug, true);
+          } else if (v.resource === "subagent") {
+            await api(`/subagents/${encodeURIComponent(slug)}`, {
+              method: "PUT",
+              body: JSON.stringify({ content: v.draft }),
+            });
+            this.state.items.subagents = null;
+            this.setBanner("ok", "Saved · Syncing to machines.");
+            await this.openSubagent(slug, true);
           } else {
             await api(`/memory/${encodePath(slug)}`, {
               method: "PUT",
@@ -2689,6 +5008,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             body: JSON.stringify({ content: v.draft }),
           });
           this.state.items.memory = null;
+        } else if (v.resource === "subagent") {
+          await api(`/subagents/${encodeURIComponent(v.name)}`, {
+            method: "PUT",
+            body: JSON.stringify({ content: v.draft }),
+          });
+          this.state.items.subagents = null;
         }
         v.content = v.draft;
         v.editing = false;
@@ -2716,6 +5041,29 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.view = { kind: "list" };
         this.setBanner("ok", `Deleted "${v.name}".`);
         await this.loadTab("skills", true);
+        this.refreshStatus();
+      } catch (err) {
+        this.setBanner("error", err.message);
+      } finally {
+        this.state.saving = false;
+        this.renderBody();
+      }
+    }
+
+    async confirmDeleteSubagent() {
+      const v = this.state.view;
+      if (v.kind !== "detail" || v.resource !== "subagent" || this.state.saving) return;
+      this.state.saving = true;
+      this.setBanner(null, null);
+      this.renderBody();
+      try {
+        await api(`/subagents/${encodeURIComponent(v.name)}`, {
+          method: "DELETE",
+        });
+        this.state.items.subagents = null;
+        this.state.view = { kind: "list" };
+        this.setBanner("ok", `Deleted subagent "${v.name}".`);
+        await this.loadTab("subagents", true);
         this.refreshStatus();
       } catch (err) {
         this.setBanner("error", err.message);

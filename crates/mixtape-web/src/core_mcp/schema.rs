@@ -1,6 +1,7 @@
 //! Tool definitions and JSON Schemas for the built-in Mixtape MCP server, kept as plain
-//! data: each tool's `name`, `description` and `inputSchema`, in `tools.json`, and the
-//! Artifacts tools in `artifact_tools.json`, listed only while Artifacts is on.
+//! data: each tool's `name`, `description` and `inputSchema`, in `tools.json`, the
+//! Artifacts tools in `artifact_tools.json` (listed only while Artifacts is on), and the
+//! Subagents tools in `subagent_tools.json` (listed only while Subagents is on).
 
 use serde_json::Value;
 
@@ -21,12 +22,24 @@ pub(super) fn artifact_tools() -> &'static [Value] {
     &TOOLS
 }
 
+/// The Subagents tools, parsed once.
+pub(super) fn subagent_tools() -> &'static [Value] {
+    static TOOLS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("subagent_tools.json"))
+            .expect("subagent_tools.json is valid JSON")
+    });
+    &TOOLS
+}
+
 /// Every tool `/gateway/mixtape` lists, in stable order, as a JSON array: the Artifacts
-/// tools only while `artifacts` (Artifacts is on).
-pub(super) fn tools(artifacts: bool) -> Value {
+/// tools only while `artifacts` is on, and the Subagents tools only while `subagents` is on.
+pub(super) fn tools(artifacts: bool, subagents: bool) -> Value {
     let mut all = core().to_vec();
     if artifacts {
         all.extend_from_slice(artifact_tools());
+    }
+    if subagents {
+        all.extend_from_slice(subagent_tools());
     }
     Value::Array(all)
 }
@@ -35,7 +48,7 @@ pub(super) fn tools(artifacts: bool) -> Value {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{artifact_tools, tools};
+    use super::{artifact_tools, subagent_tools, tools};
 
     /// The names `dispatch_tool` answers, read from its match arms.
     fn dispatched() -> BTreeSet<String> {
@@ -62,7 +75,7 @@ mod tests {
 
     #[test]
     fn every_listed_tool_is_dispatched_and_every_dispatched_tool_is_listed() {
-        let all = tools(true);
+        let all = tools(true, true);
         let list = all.as_array().expect("an array");
         let mut names = BTreeSet::new();
         for tool in list {
@@ -73,13 +86,23 @@ mod tests {
             assert_eq!(tool.as_object().unwrap().len(), 3, "{name}");
         }
         assert_eq!(names, dispatched());
-        let off = tools(false);
+        let off = tools(false, false);
         let off = off.as_array().unwrap();
-        assert_eq!(off.len() + artifact_tools().len(), list.len());
+        assert_eq!(
+            off.len() + artifact_tools().len() + subagent_tools().len(),
+            list.len()
+        );
         for t in artifact_tools() {
             assert!(
                 !off.contains(t),
                 "{} is listed while Artifacts is off",
+                t["name"]
+            );
+        }
+        for t in subagent_tools() {
+            assert!(
+                !off.contains(t),
+                "{} is listed while Subagents is off",
                 t["name"]
             );
         }

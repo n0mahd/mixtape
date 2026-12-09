@@ -1,0 +1,67 @@
+[
+  {
+    "name": "list_subagents",
+    "description": "List subagent definitions in Mixtape (<knowledge>/agents/*.md): name, description, frontmatter fields, and any problem. Listed only while Subagents is on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "read_subagent",
+    "description": "Read a subagent definition from Mixtape (<knowledge>/agents/<name>.md), including frontmatter and prompt body.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Subagent slug (lowercase letters, digits, single hyphens)."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "upsert_subagent",
+    "description": "Create or update a subagent definition (<knowledge>/agents/<name>.md) in one git commit. Must have YAML frontmatter with matching `name` and `description`. Secrets and text the content scanner flags are refused. Background sync carries the change to the owner's machines.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Subagent slug (lowercase a-z, 0-9, single hyphens)."
+        },
+        "content": {
+          "type": "string",
+          "description": "Full markdown text of agents/<name>.md (YAML frontmatter + prompt body)."
+        }
+      },
+      "required": [
+        "name",
+        "content"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "delete_subagent",
+    "description": "Delete a subagent definition (<knowledge>/agents/<name>.md) in one git commit. Background sync removes its link on the owner's machines.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Subagent slug to delete."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

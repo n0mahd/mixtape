@@ -27,17 +27,21 @@
 //!   endpoint using this machine's `0600` gateway token — preserving the content scanner,
 //!   secret refusal, git commit, background sync, and passkey-only hooks/secrets invariants.
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use mixtape_core::kernel::HarnessKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -45,7 +49,7 @@ use zeroize::Zeroizing;
 use crate::config::{Config, State as ClientState};
 use crate::{daemon, gateway, last, mcp_proxy};
 
-use super::OverlayState;
+use super::{DesktopOpenConfig, OverlayState};
 
 /// Exact Origin sent by T3 Code's Electron custom protocol (`t3code://app`).
 pub const T3_DESKTOP_ORIGIN: &str = "t3code://app";
@@ -56,10 +60,18 @@ pub const T3_DESKTOP_DEV_ORIGIN: &str = "t3code-dev://app";
 pub(crate) fn router(state: Arc<OverlayState>) -> Router {
     let routes = Router::new()
         .route("/status", get(get_status))
+        .route("/review", get(get_review))
+        .route("/review/bring-in", post(review_bring_in))
         .route("/skills", get(list_skills))
+        .route("/skills/import-github", post(import_skill_from_github))
         .route(
             "/skills/{scope}/{name}",
             get(read_skill).put(upsert_skill).delete(delete_skill),
+        )
+        .route("/skills/{scope}/{name}/agents", post(set_skill_agents))
+        .route(
+            "/skills/{scope}/{name}/placement",
+            post(set_skill_placement),
         )
         .route("/memory", get(list_memory))
         .route("/memory/{*name}", get(read_memory).put(upsert_memory))
@@ -71,7 +83,19 @@ pub(crate) fn router(state: Arc<OverlayState>) -> Router {
         .route("/hooks", get(list_hooks))
         .route("/hooks/{scope}/{name}", get(read_hook))
         .route("/mcp", get(list_mcp))
+        .route("/mcp/secret-link", post(request_mcp_secret_link))
+        .route("/artifacts", get(list_artifacts))
+        .route("/artifacts/{slug}", get(read_artifact))
+        .route("/artifacts/{slug}/promote", post(promote_artifact))
+        .route("/subagents", get(list_subagents))
+        .route(
+            "/subagents/{name}",
+            get(read_subagent)
+                .put(upsert_subagent)
+                .delete(delete_subagent),
+        )
         .route("/sync", post(trigger_sync))
+        .route("/open-hub", post(open_hub))
         .fallback(api_not_found)
         .with_state(Arc::clone(&state));
 
@@ -462,14 +486,24 @@ async fn build_status(state: &OverlayState) -> Value {
             "instructions": v.pointer("/counts/instructions").and_then(Value::as_u64).unwrap_or(0),
             "memory": v.pointer("/counts/memory").and_then(Value::as_u64).unwrap_or(0),
             "hooks": v.pointer("/counts/hooks").and_then(Value::as_u64).unwrap_or(0),
+            "subagents": v.pointer("/counts/subagents").and_then(Value::as_u64).unwrap_or(0),
             "mcp": v.pointer("/counts/mcp_servers/total").and_then(Value::as_u64).unwrap_or(0),
         })
     });
+    let artifacts_enabled = hub_status
+        .as_ref()
+        .and_then(|v| v.get("artifacts_enabled"))
+        .and_then(Value::as_bool);
+    let subagents_enabled = hub_status
+        .as_ref()
+        .and_then(|v| v.get("subagents_enabled"))
+        .and_then(Value::as_bool);
 
+    let local_problem_count = local_problems.len() as u64;
     let review_count = if hub_reachable {
-        hub_review_count
+        hub_review_count.max(local_problem_count)
     } else {
-        local_problems.len() as u64
+        local_problem_count
     };
 
     let paired = config.is_some() || state.gateway_override.is_some();
@@ -483,6 +517,10 @@ async fn build_status(state: &OverlayState) -> Value {
         "synced"
     };
 
+    let agents: Vec<Value> = HarnessKind::agents()
+        .map(|k| json!({ "id": k.id(), "name": k.display_name() }))
+        .collect();
+
     json!({
         "state": status_word,
         "release": local_release.or(hub_release),
@@ -490,15 +528,202 @@ async fn build_status(state: &OverlayState) -> Value {
         "hub_url": hub_url,
         "machine": machine,
         "review_count": review_count,
+        "hub_review_count": hub_review_count,
         "problems": local_problems,
         "contact_error": contact_error,
         "hub_reachable": hub_reachable,
+        "artifacts_enabled": artifacts_enabled,
+        "subagents_enabled": subagents_enabled,
         "counts": counts,
+        "agents": agents,
     })
 }
 
 async fn get_status(State(state): State<Arc<OverlayState>>) -> Response {
     Json(build_status(&state).await).into_response()
+}
+
+fn local_notice_guidance(problem: &str) -> (&'static str, String) {
+    let lower = problem.to_ascii_lowercase();
+    if lower.contains("mcp server")
+        && (lower.contains("missing")
+            || lower.contains("isn't set up")
+            || lower.contains("not found"))
+    {
+        (
+            "/mcp",
+            "Install the required command or path on this machine, or open MCP in the hub to restrict this server to the machine where it lives.".to_owned(),
+        )
+    } else if lower.contains("mcp") {
+        (
+            "/mcp",
+            "Check this machine's MCP configuration or open MCP in the hub to review server settings.".to_owned(),
+        )
+    } else if lower.contains("hook") {
+        (
+            "/hooks",
+            "Check the hook script on this machine, or open Hooks in the hub to limit it to machines that have it.".to_owned(),
+        )
+    } else if lower.contains("skill") {
+        (
+            "/skills",
+            "Check the skill folder on this machine, or review it on the hub's Skills page."
+                .to_owned(),
+        )
+    } else {
+        (
+            "/",
+            "Run `mxtp status` on this machine for details, or open the hub to review.".to_owned(),
+        )
+    }
+}
+
+fn local_notice_item(problem: &str, machine: &str) -> Value {
+    let (hub_path, how) = local_notice_guidance(problem);
+    let mut obj = json!({
+        "id": Value::Null,
+        "kind": "local-notice",
+        "title": problem,
+        "fix": "on_machine",
+        "how": how,
+        "hub_path": hub_path,
+        "source": "local",
+    });
+    if !machine.is_empty() {
+        obj["machine"] = Value::String(machine.to_owned());
+    }
+    obj
+}
+
+async fn get_review(State(state): State<Arc<OverlayState>>) -> Response {
+    let config = Config::load(&state.paths.config).ok();
+    let machine = config
+        .as_ref()
+        .map_or_else(String::new, |c| c.machine.clone());
+    let hub_url = resolve_hub_origin(&state).unwrap_or_default();
+    let local_problems: Vec<String> =
+        last::LastUpdate::load(&state.paths.last_update).map_or_else(Vec::new, |u| u.problems);
+
+    match call_mcp_tool(
+        &state,
+        "list_review_items",
+        json!({}),
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(hub_val) => {
+            let mut items: Vec<Value> = hub_val
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let seen_titles: BTreeSet<String> = items
+                .iter()
+                .filter_map(|it| it.get("title").and_then(Value::as_str))
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect();
+            for problem in &local_problems {
+                let key = problem.trim().to_ascii_lowercase();
+                if !key.is_empty() && !seen_titles.contains(&key) {
+                    items.push(local_notice_item(problem, &machine));
+                }
+            }
+            let can_bring_in = items
+                .iter()
+                .filter(|v| v.get("fix").and_then(Value::as_str) == Some("bring_in"))
+                .count();
+            Json(json!({
+                "hub": hub_val.get("hub").cloned().unwrap_or(Value::Null),
+                "hub_url": hub_url,
+                "hub_reachable": true,
+                "count": items.len(),
+                "can_bring_in": can_bring_in,
+                "items": items,
+                "local_problems": local_problems,
+                "next_step": hub_val.get("next_step").cloned().unwrap_or(Value::Null),
+            }))
+            .into_response()
+        }
+        Err(err) if !local_problems.is_empty() => {
+            let hub_error = match err {
+                GatewayError::Unconfigured(m)
+                | GatewayError::Unreachable(m)
+                | GatewayError::Tool { message: m, .. } => m,
+            };
+            let items: Vec<Value> = local_problems
+                .iter()
+                .map(|p| local_notice_item(p, &machine))
+                .collect();
+            Json(json!({
+                "hub": Value::Null,
+                "hub_url": hub_url,
+                "hub_reachable": false,
+                "hub_error": hub_error,
+                "count": items.len(),
+                "can_bring_in": 0,
+                "items": items,
+                "local_problems": local_problems,
+                "next_step": Value::Null,
+            }))
+            .into_response()
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BringInBody {
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+fn validate_review_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+        || !trimmed.contains(':')
+    {
+        return Err("Invalid review item id.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn review_bring_in(
+    State(state): State<Arc<OverlayState>>,
+    Json(body): Json<BringInBody>,
+) -> Response {
+    if !body.all && body.ids.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Pass at least one item id, or set all: true.",
+        );
+    }
+    if body.ids.len() > 200 {
+        return json_error(StatusCode::BAD_REQUEST, "At most 200 ids at once.");
+    }
+    let args = if body.all {
+        json!({ "all": true })
+    } else {
+        let mut cleaned = Vec::with_capacity(body.ids.len());
+        for raw in &body.ids {
+            match validate_review_id(raw) {
+                Ok(id) => cleaned.push(id),
+                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+            }
+        }
+        json!({ "ids": cleaned })
+    };
+    match call_mcp_tool(&state, "bring_in", args, Duration::from_secs(30)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -523,7 +748,7 @@ async fn list_skills(
 
 async fn read_skill(
     State(state): State<Arc<OverlayState>>,
-    Path((scope, name)): Path<(String, String)>,
+    AxumPath((scope, name)): AxumPath<(String, String)>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
     if let Err(msg) =
@@ -553,7 +778,7 @@ struct UpsertSkillBody {
 
 async fn upsert_skill(
     State(state): State<Arc<OverlayState>>,
-    Path((scope, name)): Path<(String, String)>,
+    AxumPath((scope, name)): AxumPath<(String, String)>,
     Json(body): Json<UpsertSkillBody>,
 ) -> Response {
     if let Err(msg) =
@@ -577,7 +802,7 @@ async fn upsert_skill(
 
 async fn delete_skill(
     State(state): State<Arc<OverlayState>>,
-    Path((scope, name)): Path<(String, String)>,
+    AxumPath((scope, name)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(msg) =
         validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
@@ -586,6 +811,292 @@ async fn delete_skill(
     }
     let args = json!({ "scope": scope, "name": name });
     match call_mcp_tool(&state, "delete_skill", args, Duration::from_secs(20)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportGithubBody {
+    repo: String,
+    #[serde(default)]
+    git_ref: Option<String>,
+    #[serde(default)]
+    names: Option<Vec<String>>,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+fn validate_github_repo(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(
+            "Enter a GitHub repository like owner/repo or https://github.com/owner/repo."
+                .to_owned(),
+        );
+    }
+    if trimmed.contains("://") {
+        let Some(rest) = trimmed.strip_prefix("https://github.com/") else {
+            return Err(
+                "Only public https://github.com/ URLs or owner/repo slugs are supported."
+                    .to_owned(),
+            );
+        };
+        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+        if parts.len() < 2
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
+            return Err(
+                "Enter a GitHub repository URL like https://github.com/owner/repo.".to_owned(),
+            );
+        }
+    } else {
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.len() < 2
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
+            return Err(
+                "Enter a repository as owner/repo or a https://github.com/ URL.".to_owned(),
+            );
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_git_ref(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid git ref.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn import_skill_from_github(
+    State(state): State<Arc<OverlayState>>,
+    Json(body): Json<ImportGithubBody>,
+) -> Response {
+    let repo = match validate_github_repo(&body.repo) {
+        Ok(r) => r,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("repo".to_owned(), Value::String(repo));
+
+    if let Some(git_ref) = body
+        .git_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match validate_git_ref(git_ref) {
+            Ok(clean) => {
+                map.insert("git_ref".to_owned(), Value::String(clean));
+            }
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+        }
+    }
+    if let Some(target) = body
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(msg) = validate_segment(target, "target scope") {
+            return json_error(StatusCode::BAD_REQUEST, msg);
+        }
+        map.insert("target".to_owned(), Value::String(target.to_owned()));
+    }
+    if let Some(names) = body.names {
+        if names.len() > 100 {
+            return json_error(StatusCode::BAD_REQUEST, "At most 100 skill names at once.");
+        }
+        let mut cleaned = Vec::with_capacity(names.len());
+        for n in names {
+            let trimmed = n.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Err(msg) = validate_segment(trimmed, "skill name") {
+                return json_error(StatusCode::BAD_REQUEST, msg);
+            }
+            cleaned.push(Value::String(trimmed.to_owned()));
+        }
+        if !cleaned.is_empty() {
+            map.insert("names".to_owned(), Value::Array(cleaned));
+        }
+    }
+
+    match call_mcp_tool(
+        &state,
+        "add_skill_from_github",
+        Value::Object(map),
+        Duration::from_secs(45),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+fn validate_agent_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<HarnessKind>().ok().filter(|k| !k.is_host()) {
+        Some(k) => Ok(k.id().to_owned()),
+        None => Err(format!("Unknown agent {trimmed:?}.")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillAgentsBody {
+    on: bool,
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+async fn set_skill_agents(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath((scope, name)): AxumPath<(String, String)>,
+    Json(body): Json<SkillAgentsBody>,
+) -> Response {
+    if let Err(msg) =
+        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    let mut args = json!({
+        "scope": scope,
+        "name": name,
+        "on": body.on,
+    });
+    if let Some(agent_raw) = body
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("all"))
+    {
+        match validate_agent_id(agent_raw) {
+            Ok(id) => args["agent"] = Value::String(id),
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+        }
+    }
+    match call_mcp_tool(&state, "set_skill_agents", args, Duration::from_secs(20)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Default)]
+enum OnlyProjectsField {
+    #[default]
+    Omitted,
+    Clear,
+    Set(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for OnlyProjectsField {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match Option::<Vec<String>>::deserialize(d)? {
+            None => Self::Clear,
+            Some(list) => Self::Set(list),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillPlacementBody {
+    #[serde(default)]
+    agents_off: Option<Vec<String>>,
+    #[serde(default)]
+    only_projects: OnlyProjectsField,
+}
+
+async fn set_skill_placement(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath((scope, name)): AxumPath<(String, String)>,
+    Json(body): Json<SkillPlacementBody>,
+) -> Response {
+    if let Err(msg) =
+        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    if body.agents_off.is_none() && matches!(body.only_projects, OnlyProjectsField::Omitted) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Specify agents_off, only_projects, or both.",
+        );
+    }
+    let mut map = serde_json::Map::new();
+    map.insert("scope".to_owned(), Value::String(scope));
+    map.insert("name".to_owned(), Value::String(name));
+
+    if let Some(off) = body.agents_off {
+        if off.len() > 64 {
+            return json_error(StatusCode::BAD_REQUEST, "Too many agents in agents_off.");
+        }
+        let mut cleaned = Vec::with_capacity(off.len());
+        for raw in off {
+            match validate_agent_id(&raw) {
+                Ok(id) => cleaned.push(Value::String(id)),
+                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+            }
+        }
+        map.insert("agents_off".to_owned(), Value::Array(cleaned));
+    }
+
+    match body.only_projects {
+        OnlyProjectsField::Omitted => {}
+        OnlyProjectsField::Clear => {
+            map.insert("only_projects".to_owned(), Value::Null);
+        }
+        OnlyProjectsField::Set(projects) => {
+            if projects.len() > 200 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Too many projects in only_projects.",
+                );
+            }
+            let mut cleaned = Vec::with_capacity(projects.len());
+            for raw in projects {
+                let trimmed = raw.trim();
+                if let Err(msg) = validate_segment(trimmed, "project name") {
+                    return json_error(StatusCode::BAD_REQUEST, msg);
+                }
+                cleaned.push(Value::String(trimmed.to_owned()));
+            }
+            map.insert("only_projects".to_owned(), Value::Array(cleaned));
+        }
+    }
+
+    match call_mcp_tool(
+        &state,
+        "set_skill_placement",
+        Value::Object(map),
+        Duration::from_secs(20),
+    )
+    .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => e.into_response(),
     }
@@ -625,7 +1136,10 @@ async fn list_memory(
     }
 }
 
-async fn read_memory(State(state): State<Arc<OverlayState>>, Path(name): Path<String>) -> Response {
+async fn read_memory(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
     let name = match validate_rel_path(&name, "memory note name") {
         Ok(clean) => clean,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
@@ -644,7 +1158,7 @@ struct ContentBody {
 
 async fn upsert_memory(
     State(state): State<Arc<OverlayState>>,
-    Path(name): Path<String>,
+    AxumPath(name): AxumPath<String>,
     Json(body): Json<ContentBody>,
 ) -> Response {
     let name = match validate_rel_path(&name, "memory note name") {
@@ -674,7 +1188,7 @@ async fn list_instructions(
 
 async fn read_instruction(
     State(state): State<Arc<OverlayState>>,
-    Path((scope, file)): Path<(String, String)>,
+    AxumPath((scope, file)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(msg) =
         validate_segment(&scope, "scope").and_then(|()| validate_segment(&file, "instruction file"))
@@ -690,7 +1204,7 @@ async fn read_instruction(
 
 async fn upsert_instruction(
     State(state): State<Arc<OverlayState>>,
-    Path((scope, file)): Path<(String, String)>,
+    AxumPath((scope, file)): AxumPath<(String, String)>,
     Json(body): Json<ContentBody>,
 ) -> Response {
     if let Err(msg) =
@@ -728,7 +1242,7 @@ async fn list_hooks(
 
 async fn read_hook(
     State(state): State<Arc<OverlayState>>,
-    Path((scope, name)): Path<(String, String)>,
+    AxumPath((scope, name)): AxumPath<(String, String)>,
 ) -> Response {
     if let Err(msg) =
         validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "hook name"))
@@ -766,6 +1280,286 @@ async fn list_mcp(State(state): State<Arc<OverlayState>>) -> Response {
             }
             Json(v).into_response()
         }
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretLinkBody {
+    #[serde(default)]
+    key_name: Option<String>,
+    #[serde(default)]
+    oauth_server: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn request_mcp_secret_link(
+    State(state): State<Arc<OverlayState>>,
+    Json(body): Json<SecretLinkBody>,
+) -> Response {
+    let key_name = body
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let oauth_server = body
+        .oauth_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut args = serde_json::Map::new();
+    match (key_name, oauth_server) {
+        (Some(k), None) => {
+            if !mixtape_core::catalog::mcp_gateway::valid_key_name(k) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid key_name (lowercase letters, digits, '.', '-', '_').",
+                );
+            }
+            args.insert("key_name".to_owned(), Value::String(k.to_owned()));
+        }
+        (None, Some(sv)) => {
+            if let Err(msg) = validate_segment(sv, "oauth_server") {
+                return json_error(StatusCode::BAD_REQUEST, msg);
+            }
+            args.insert("oauth_server".to_owned(), Value::String(sv.to_owned()));
+        }
+        _ => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Pass exactly one of key_name or oauth_server.",
+            );
+        }
+    }
+
+    if let Some(note) = body
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if note.len() > 256 || note.chars().any(char::is_control) {
+            return json_error(StatusCode::BAD_REQUEST, "Invalid note.");
+        }
+        args.insert("note".to_owned(), Value::String(note.to_owned()));
+    }
+
+    match call_mcp_tool(
+        &state,
+        "request_secret_link",
+        Value::Object(args),
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+fn is_feature_disabled_err(err: &GatewayError, feature_phrase: &str) -> bool {
+    match err {
+        GatewayError::Tool { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            *status == StatusCode::BAD_REQUEST
+                || lower.contains(feature_phrase)
+                || lower.contains("unknown tool")
+        }
+        GatewayError::Unconfigured(_) | GatewayError::Unreachable(_) => false,
+    }
+}
+
+async fn list_artifacts(State(state): State<Arc<OverlayState>>) -> Response {
+    match call_mcp_tool(&state, "list_artifacts", json!({}), Duration::from_secs(20)).await {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("enabled".to_owned(), Value::Bool(true));
+                if let Some(hub) = resolve_hub_origin(&state) {
+                    obj.insert(
+                        "hub_url".to_owned(),
+                        Value::String(format!("{hub}/artifacts")),
+                    );
+                }
+            }
+            Json(v).into_response()
+        }
+        Err(ref e)
+            if is_feature_disabled_err(e, "artifacts is off")
+                || is_feature_disabled_err(e, "artifacts off") =>
+        {
+            Json(json!({ "enabled": false, "artifacts": [] })).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ArtifactReadQuery {
+    version: Option<u32>,
+}
+
+async fn read_artifact(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(slug): AxumPath<String>,
+    Query(q): Query<ArtifactReadQuery>,
+) -> Response {
+    if let Err(msg) = validate_segment(&slug, "artifact slug") {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    let mut args = json!({ "slug": slug });
+    if let Some(v) = q.version {
+        if v == 0 {
+            return json_error(StatusCode::BAD_REQUEST, "Version must be >= 1.");
+        }
+        args["version"] = json!(v);
+    }
+    let mut detail =
+        match call_mcp_tool(&state, "read_artifact", args, Duration::from_secs(20)).await {
+            Ok(v) => v,
+            Err(e) => return e.into_response(),
+        };
+    let comments_val = call_mcp_tool(
+        &state,
+        "list_artifact_comments",
+        json!({ "slug": slug }),
+        Duration::from_secs(20),
+    )
+    .await
+    .ok();
+    let comments = comments_val
+        .as_ref()
+        .and_then(|c| c.get("comments"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let unresolved = comments
+        .iter()
+        .filter(|c| !c.get("resolved").and_then(Value::as_bool).unwrap_or(false))
+        .count();
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert("comments".to_owned(), Value::Array(comments));
+        obj.insert("unresolved_comments".to_owned(), json!(unresolved));
+        if let Some(hub) = resolve_hub_origin(&state) {
+            obj.insert(
+                "hub_url".to_owned(),
+                Value::String(format!("{hub}/artifacts/{slug}")),
+            );
+        }
+    }
+    Json(detail).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromoteArtifactBody {
+    version: u64,
+}
+
+async fn promote_artifact(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<PromoteArtifactBody>,
+) -> Response {
+    if let Err(msg) = validate_segment(&slug, "artifact slug") {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    let Ok(version) = u32::try_from(body.version) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid artifact version.");
+    };
+    if version == 0 {
+        return json_error(StatusCode::BAD_REQUEST, "Version must be >= 1.");
+    }
+    let args = json!({ "slug": slug, "version": version });
+    match call_mcp_tool(&state, "promote_artifact", args, Duration::from_secs(20)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn list_subagents(State(state): State<Arc<OverlayState>>) -> Response {
+    match call_mcp_tool(&state, "list_subagents", json!({}), Duration::from_secs(20)).await {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("enabled".to_owned(), Value::Bool(true));
+                if let Some(hub) = resolve_hub_origin(&state) {
+                    obj.insert(
+                        "hub_url".to_owned(),
+                        Value::String(format!("{hub}/subagents")),
+                    );
+                }
+            }
+            Json(v).into_response()
+        }
+        Err(ref e)
+            if is_feature_disabled_err(e, "subagents is off")
+                || is_feature_disabled_err(e, "subagents off") =>
+        {
+            Json(json!({ "enabled": false, "subagents": [] })).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn read_subagent(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(msg) = validate_segment(&name, "subagent name") {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    match call_mcp_tool(
+        &state,
+        "read_subagent",
+        json!({ "name": name }),
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn upsert_subagent(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<ContentBody>,
+) -> Response {
+    if let Err(msg) = validate_segment(&name, "subagent name") {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    match call_mcp_tool(
+        &state,
+        "upsert_subagent",
+        json!({ "name": name, "content": body.content }),
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn delete_subagent(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(msg) = validate_segment(&name, "subagent name") {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    match call_mcp_tool(
+        &state,
+        "delete_subagent",
+        json!({ "name": name }),
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -817,6 +1611,223 @@ async fn trigger_sync(State(state): State<Arc<OverlayState>>) -> Response {
         "triggered": true,
         "mode": mode,
         "status": build_status(&state).await,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OpenHubBody {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// Validates a contextual hub path for `/open-hub`.
+///
+/// Accepts empty/`None` or a relative `/...` path without `//`, `\`, control chars, `..`,
+/// `.` segments, scheme markers, or percent-encoded path separators.
+fn validate_hub_path(raw: Option<&str>) -> Result<(String, String), String> {
+    let trimmed = raw.map_or("", str::trim);
+    if trimmed.is_empty() {
+        return Ok(("/".to_owned(), String::new()));
+    }
+    if trimmed.len() > 512
+        || !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.contains('\\')
+        || trimmed.contains("://")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err("Invalid hub path.".to_owned());
+    }
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if path_only.contains("//") || path_only.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err("Invalid hub path.".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for bad in ["%2e", "%2f", "%5c", "%00"] {
+        if lower.contains(bad) {
+            return Err("Invalid hub path.".to_owned());
+        }
+    }
+    Ok((trimmed.to_owned(), trimmed.to_owned()))
+}
+
+#[cfg(unix)]
+fn try_focus_desktop_socket(candidates: &[PathBuf], socket_path: &str) -> bool {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    for candidate in candidates {
+        if let Ok(mut stream) = UnixStream::connect(candidate) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let payload = format!("open {socket_path}\n");
+            if stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn try_focus_desktop_socket(_candidates: &[PathBuf], _socket_path: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn default_desktop_open_config(home: &Path) -> DesktopOpenConfig {
+    let mut socket_candidates = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        socket_candidates.push(PathBuf::from(runtime).join("mixtape-desktop.sock"));
+    }
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        socket_candidates.push(
+            PathBuf::from(state_home)
+                .join("mixtape-desktop")
+                .join("control.sock"),
+        );
+    }
+    socket_candidates.push(
+        home.join(".local")
+            .join("state")
+            .join("mixtape-desktop")
+            .join("control.sock"),
+    );
+
+    #[cfg(target_os = "macos")]
+    let (binary_candidates, search_path) = (
+        vec![
+            home.join("Applications").join("Mixtape.app"),
+            PathBuf::from("/Applications/Mixtape.app"),
+        ],
+        false,
+    );
+
+    #[cfg(not(target_os = "macos"))]
+    let (binary_candidates, search_path) = (
+        vec![
+            home.join(".local").join("bin").join("mixtape-desktop"),
+            PathBuf::from("/usr/local/bin/mixtape-desktop"),
+            PathBuf::from("/usr/bin/mixtape-desktop"),
+        ],
+        true,
+    );
+
+    DesktopOpenConfig {
+        socket_candidates,
+        binary_candidates,
+        search_path,
+    }
+}
+
+fn find_desktop_binary(cfg: &DesktopOpenConfig) -> Option<PathBuf> {
+    for candidate in &cfg.binary_candidates {
+        if is_executable_file(candidate) {
+            return Some(candidate.clone());
+        }
+    }
+    if cfg.search_path
+        && let Some(path_var) = std::env::var_os("PATH")
+    {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("mixtape-desktop");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn try_open_desktop(cfg: &DesktopOpenConfig, socket_path: &str) -> Option<&'static str> {
+    if try_focus_desktop_socket(&cfg.socket_candidates, socket_path) {
+        return Some("focus");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for app in &cfg.binary_candidates {
+            if app.is_dir()
+                && Command::new("/usr/bin/open")
+                    .arg("-a")
+                    .arg(app)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+            {
+                return Some("launch");
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(bin) = find_desktop_binary(cfg)
+            && Command::new(&bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+        {
+            return Some("launch");
+        }
+    }
+
+    None
+}
+
+async fn open_hub(
+    State(state): State<Arc<OverlayState>>,
+    body: Option<Json<OpenHubBody>>,
+) -> Response {
+    let body = body.map_or_default(|Json(b)| b);
+    let (socket_path, url_suffix) = match validate_hub_path(body.path.as_deref()) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let cfg = state
+        .desktop_open_override
+        .clone()
+        .unwrap_or_else(|| default_desktop_open_config(&state.paths.home));
+    let sock_arg = socket_path.clone();
+    let desktop_method = tokio::task::spawn_blocking(move || try_open_desktop(&cfg, &sock_arg))
+        .await
+        .ok()
+        .flatten();
+
+    if let Some(method) = desktop_method {
+        return Json(json!({
+            "opened": "desktop",
+            "method": method,
+        }))
+        .into_response();
+    }
+
+    let Some(hub) = resolve_hub_origin(&state).filter(|u| !u.is_empty()) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Mixtape hub URL is not configured on this machine.",
+        );
+    };
+    Json(json!({
+        "opened": "web",
+        "url": format!("{hub}{url_suffix}"),
     }))
     .into_response()
 }
