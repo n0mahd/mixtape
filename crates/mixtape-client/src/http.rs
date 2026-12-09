@@ -813,6 +813,45 @@ pub fn proposals(hub: &str, token: &str) -> Result<Vec<mixtape_core::proposal::S
         .map_err(|e| format!("the hub's answer isn't valid: {e}"))
 }
 
+/// `GET /api/dream/status`: fleet-wide Memory Dreaming policy and latest run timestamps.
+///
+/// # Errors
+/// The hub is unreachable, refused the token, or returned invalid JSON.
+pub fn dream_status(hub: &str, token: &str) -> Result<mixtape_core::dream::DreamStatus, String> {
+    let resp = client()?
+        .get(format!("{hub}/api/dream/status"))
+        .bearer_auth(token)
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(refused(resp));
+    }
+    resp.json()
+        .map_err(|e| format!("the hub's dream status isn't valid: {e}"))
+}
+
+/// `POST /api/dream/report`: reports a finished Memory Dreaming pass to the hub.
+///
+/// # Errors
+/// The hub is unreachable or refused the report.
+pub fn dream_report(
+    hub: &str,
+    token: &str,
+    report: &mixtape_core::dream::DreamRunReport,
+) -> Result<(), String> {
+    let resp = client()?
+        .post(format!("{hub}/api/dream/report"))
+        .bearer_auth(token)
+        .json(report)
+        .send()
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(refused(resp))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

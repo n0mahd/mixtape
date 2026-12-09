@@ -276,6 +276,13 @@ pub(crate) async fn off_page(State(ui): State<Ui>, Query(q): Query<Done>) -> Res
             false,
             &mut Vec::new(),
         );
+        crate::builtin_dream::add(
+            &paths,
+            Some(&sources.knowledge),
+            &mut desired,
+            false,
+            &mut Vec::new(),
+        );
         let (off, problem) = match overrides::load(&paths.overrides) {
             Ok(o) => (o, None),
             Err(e) => (Overrides::default(), Some(e)),

@@ -46,3 +46,41 @@ mixtaped proposals list --json
 mixtaped proposals approve <id>
 mixtaped proposals decline <id>
 ```
+
+## Memory Dreaming
+
+Memory Dreaming keeps your shared memory store compact, accurate, and contradiction-free by periodically consolidating recent agent sessions, pending proposals, and outside notes.
+
+### Enabling and scheduling on the hub
+
+Open **Memory** on the hub and turn on **Dreaming** (requires a verified passkey session; turning it off is 1-click). Mixtape stores the policy in `mixtape/dream.toml` in your knowledge repo and syncs it to paired machines in signed updates.
+
+- **Cadences:**
+  - **Weekly or every N sessions** (default: 15 sessions) — runs whenever 7 days have passed *or* at least N new agent sessions occurred since the last dream.
+  - **Daily** — every 24 hours.
+  - **Weekly** — every 7 days.
+  - **Every N sessions** — triggers by local session count (`1`–`500`).
+  - **Manual only** — installs the built-in `dream` skill without automatic background runs.
+- **Light vs. Deep passes:** Routine runs execute a **Light** pass (last 7–14 days of agent transcripts, pending proposals, and outside notes). Every 30 days by default (`deep_interval_days`, configurable `1`–`365`), Mixtape automatically recommends a **Deep** pass that audits the full store across global (`memory/*.md`), host (`memory/hosts/<host>/*.md`), and project (`memory/projects/<project>/*.md`) tiers.
+- **Machine & agent assignment:** Pick one paired machine and one allowlisted headless CLI agent (`claude-code`, `codex`, `opencode`, `gemini`, or `pi`). After a normal `mxtp` sync pass succeeds on that machine, `mxtp` checks whether a pass is due and spawns a detached background pass protected by an exclusive lock (`dream.lock`) and a 60-minute failure backoff (`dream-last-attempt`). Summaries are secret-masked and posted to `POST /api/dream/report`.
+
+### Built-in `dream` skill (and overriding it)
+
+While Dreaming is enabled, `mxtp` materializes a generalized read-only `dream` skill at `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (`0444`) and links it into your harnesses so any agent can run a consolidation pass on demand. When Dreaming is turned off, `mxtp` removes the built-in skill cleanly.
+
+If you keep your own `skills/dream/SKILL.md` in your knowledge repo, **your skill always wins** and the built-in copy is not installed.
+
+### Running Dreaming from the CLI
+
+```sh
+# Inspect policy, local session count since last dream, due state, and last run
+mxtp dream status
+
+# Run one pass now (auto-picks Light vs. Deep from deep_interval_days)
+mxtp dream run
+
+# Force Light or Deep mode, override the agent, or preview without running
+mxtp dream run --light
+mxtp dream run --deep --agent codex
+mxtp dream run --dry-run
+```

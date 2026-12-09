@@ -4101,3 +4101,47 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** T3 Code users gain an integrated, theme-adaptive Mixtape pill and
   drawer with zero T3 forks, zero new hub attack surface, and persistent post-quantum
   identity verified natively by T3 Desktop.
+
+
+## 00XX · 2026-12-08 · Built-in Memory Dreaming (skill, policy, and background runner)
+
+- **Context.** Shared agent memory accumulates stale notes, duplicates, relative dates,
+  and subtle contradictions across machines and harnesses over time. Users want automated,
+  low-friction memory consolidation ("dreaming") without maintaining bespoke cron jobs,
+  without letting arbitrary shell commands enter git, and without hardcoding any personal
+  hostnames or private-repo workflows into Mixtape.
+- **Decision.**
+  - **Signed policy & hub UI (`mixtape/dream.toml`).** Store Memory Dreaming policy in
+    `mixtape/dream.toml` (`crates/mixtape-core/src/dream.rs`, `crates/mixtape-web/src/dream.rs`),
+    enabled or edited on the hub's `/memory` page with passkey session verification (1-click
+    disable). Policy chooses a cadence (`both` weekly-or-N-sessions default, `daily`,
+    `weekly`, `sessions`, `manual`), Light vs. periodic Deep audit interval (default 30
+    days), one assigned paired machine, and one allowlisted `DreamAgent` (`claude-code`,
+    `codex`, `opencode`, `gemini`, `pi`). Recent run reports live outside git in
+    `<state_dir>/dream-runs.json` (`0600`, capped at 10, secret-masked).
+  - **Generalized built-in `dream` skill (`crates/mixtape-client/src/builtin_dream.rs`).**
+    While `mixtape/dream.toml` has `enabled = true`, `mxtp` materializes a generalized
+    read-only `dream` skill (`crates/mixtape-client/assets/dream-skill/SKILL.md`, mode
+    `0444`, zero content-scanner flags) covering Light/Deep modes, hub-first writes,
+    owner/agent provenance gating, the 3-tier `memory/` layout, no-secrets/no-drift rules,
+    and proposal-first instruction/skill upgrades. When disabled, `mxtp` removes the
+    built-in copy cleanly; if the owner has their own `skills/dream` in Knowledge, the
+    owner's skill always wins.
+  - **Cross-harness session counter, strict allowlisted headless runner, and detached
+    scheduler (`crates/mixtape-client/src/dream.rs`).** Count recent sessions via pure
+    `symlink_metadata` mtime checks across Claude Code, Codex, Pi, and Antigravity/T3
+    transcript locations (never reading contents, never following symlinks, depth `<= 5`,
+    entries `<= 10_000`). Map each `DreamAgent` directly to a fixed binary and argument
+    vector (`Command::new(bin).args(...)`, never `/bin/sh -c`), enforce non-overlapping
+    execution with `dream.lock` (`0600`, symlink-refused) and 60-minute failure backoff
+    with `dream-last-attempt` (`0600`, atomic), bound capture (`<= 64 KiB` per stream) and
+    timeout (15 minutes default), mask secrets and truncate summaries (`<= 4000` bytes
+    UTF-8 safe), and POST `DreamRunReport` to `/api/dream/report`. Provide `mxtp dream
+    status`, `mxtp dream run [--light|--deep] [--agent <slug>] [--dry-run]`, and internal
+    `mxtp dream maybe`, spawned detached after successful real sync passes when enabled on
+    the matching machine.
+- **Consequences.** Every Mixtape user gets one-toggle, cross-harness memory consolidation
+  out of the box with zero arbitrary command execution, zero impact on idle or normal sync
+  passes, full owner override for custom `dream` skills, and auditable run history on the
+  hub.
+

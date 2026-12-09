@@ -734,7 +734,7 @@ fn mirror_artifacts(
     }
 }
 
-/// Adds mixtaped's built-in skills, T3 Code themes, and optional Artifacts helper to `desired`.
+/// Adds mixtaped's built-in skills, T3 Code themes, and optional Artifacts/Dreaming helpers to `desired`.
 fn add_builtins(
     paths: &Paths,
     knowledge: Option<&Path>,
@@ -752,6 +752,7 @@ fn add_builtins(
     );
     out.artifacts_on = crate::builtin_artifacts::enabled(knowledge);
     crate::builtin_artifacts::add(paths, knowledge, desired, write, &mut out.problems);
+    crate::builtin_dream::add(paths, knowledge, desired, write, &mut out.problems);
 }
 
 /// Plans from the copies and, unless a dry run, applies. False when a change failed.

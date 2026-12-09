@@ -72,6 +72,12 @@ pub struct Paths {
     /// `~/.local/state/mixtape-client/t3-overlay-key.bin`: persistent 32-byte ML-DSA-44
     /// seed (mode `0600`) for `mxtp t3-overlay` ([`crate::t3_overlay`]).
     pub t3_overlay_key: PathBuf,
+    /// `~/.local/state/mixtape-client/dream.lock`: exclusive non-overlapping lock held
+    /// while a Memory Dreaming pass runs ([`crate::dream`]).
+    pub dream_lock: PathBuf,
+    /// `~/.local/state/mixtape-client/dream-last-attempt`: Unix timestamp of the last
+    /// scheduled dreaming attempt, enforcing failure backoff ([`crate::dream`]).
+    pub dream_last_attempt: PathBuf,
 }
 
 impl Paths {
@@ -94,6 +100,8 @@ impl Paths {
             artifacts: home.join(".local/share/mixtape/artifacts"),
             preview: home.join(".cache/mixtape-client/preview"),
             t3_overlay_key: home.join(".local/state/mixtape-client/t3-overlay-key.bin"),
+            dream_lock: home.join(".local/state/mixtape-client/dream.lock"),
+            dream_last_attempt: home.join(".local/state/mixtape-client/dream-last-attempt"),
         }
     }
 }

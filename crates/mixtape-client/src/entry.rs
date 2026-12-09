@@ -49,6 +49,9 @@ usage:
                                                   the browser; --print shows its address
   mxtp t3-overlay [--port 47391]                  run the loopback Mixtape overlay proxy for
                                                   T3 Code (View → Use Custom Frontend…)
+  mxtp dream status                               show Memory Dreaming status and due state
+  mxtp dream run [--light|--deep] [--agent A] [--dry-run]
+                                                  run one Memory Dreaming pass now
   mxtp login <hub-url>                            save a CLI token from Settings → CLI tokens;
                                                   asks for it without echoing it (or reads
                                                   it from stdin), so it stays out of shell
@@ -125,6 +128,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             ["ui"] => ui(&paths, crate::ui::Open::Browser),
             ["ui", "--print"] => ui(&paths, crate::ui::Open::Print),
             ["t3-overlay", rest @ ..] => t3_overlay(&paths, rest),
+            ["dream", rest @ ..] => crate::dream::run_cli(&paths, rest),
             ["auth" | "login", hub, token] => auth(&paths, hub, token),
             ["login", hub] => {
                 use crate::cli::Io as _;
@@ -644,6 +648,9 @@ fn run_in(
             && !pass.failed
         {
             reported(paths, &mut pass.state)?;
+        }
+        if !dry_run && reachable && !pass.failed {
+            crate::dream::spawn_maybe_if_due(paths, &config);
         }
         return Ok(Ran::Pass(if pass.failed {
             ExitCode::FAILURE
