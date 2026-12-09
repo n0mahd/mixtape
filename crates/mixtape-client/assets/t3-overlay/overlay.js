@@ -685,6 +685,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       cursor: pointer;
       transition: background 120ms ease, color 120ms ease;
     }
+    .mx-tabs[data-many="true"] {
+      gap: 2px;
+      padding: 2px;
+    }
+    .mx-tabs[data-many="true"] .mx-tab {
+      min-width: 0;
+      flex: 1 1 auto;
+      padding: 6px 4px 5px;
+      font-size: 10.5px;
+      letter-spacing: -0.015em;
+    }
     .mx-tab:hover {
       color: var(--ink);
     }
@@ -2574,6 +2585,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.tab = "skills";
       }
       this.tabsBar.textContent = "";
+      this.tabsBar.setAttribute("data-many", tabs.length > 5 ? "true" : "false");
       this.tabButtons = {};
       for (const t of tabs) {
         const btn = el(
@@ -2668,12 +2680,16 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
     }
 
-    async openHub(path = "") {
+    async openHub(path = "", opts = {}) {
       const cleanPath = typeof path === "string" && path.startsWith("/") ? path : "";
+      const preferBrowserIfCold = Boolean(opts && opts.preferBrowserIfCold);
       try {
         const res = await api("/open-hub", {
           method: "POST",
-          body: JSON.stringify({ path: cleanPath }),
+          body: JSON.stringify({
+            path: cleanPath,
+            ...(preferBrowserIfCold ? { prefer_browser_if_cold: true } : {}),
+          }),
         });
         if (res && res.opened === "web" && res.url) {
           const safe = safeHttpUrl(res.url);
@@ -2884,6 +2900,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.items.memory = null;
         this.state.items.hooks = null;
         this.state.items.mcp = null;
+        this.state.items.subagents = null;
         await this.loadReview();
         this.refreshStatus();
       } catch (err) {
@@ -3002,13 +3019,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
                 ),
               );
             } else if (safeHttpUrl(hubUrl)) {
+              const pathCritical = hubPath.includes("?") || hubPath.startsWith("/mcp/bring-in/");
               actionBtns.push(
                 el(
                   "button",
                   {
                     type: "button",
                     class: "mx-btn",
-                    onClick: () => this.openHub(hubPath),
+                    onClick: () => this.openHub(hubPath, { preferBrowserIfCold: pathCritical }),
                   },
                   "Open in Hub ↗",
                 ),
@@ -3520,7 +3538,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         const hubUrl = (this.state.status && this.state.status.hub_url) || "";
         const relPath = extractHubPath(connectUrl, hubUrl);
         if (relPath) {
-          await this.openHub(relPath);
+          await this.openHub(relPath, { preferBrowserIfCold: true });
         } else if (connectUrl) {
           window.open(connectUrl, "_blank", "noopener,noreferrer");
         }
@@ -4109,9 +4127,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           role: "switch",
           class: "mx-switch",
           "aria-checked": allOff ? "false" : "true",
-          "aria-label": allOn ? "Disable for all agents" : "Enable for all agents",
+          "aria-label": allOff ? "Enable for all agents" : "Disable for all agents",
           disabled: this.state.placementBusy,
-          onClick: () => this.updateSkillAgents(!allOn, null),
+          onClick: () => this.updateSkillAgents(allOff, null),
         },
         el("span", { class: "mx-switch-thumb" }),
       );
@@ -4419,7 +4437,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
                   {
                     type: "button",
                     class: "mx-btn",
-                    onClick: () => this.openHub(`/a/${encodeURIComponent(v.slug)}/`),
+                    onClick: () =>
+                      this.openHub(`/a/${encodeURIComponent(v.slug)}/`, {
+                        preferBrowserIfCold: true,
+                      }),
                   },
                   "Open live ↗",
                 ),

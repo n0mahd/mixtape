@@ -2208,7 +2208,8 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
     let client = reqwest::Client::new();
     let api_url = |p: &str| format!("http://127.0.0.1:{overlay_port}/__mixtape__/api{p}");
 
-    // Path traversal, protocol-relative, absolute URL, backslash, and control chars -> 400.
+    // Path traversal, protocol-relative, absolute URL, backslash, whitespace, `#`,
+    // control chars, and encoded sequences -> 400.
     for bad_path in [
         "https://evil.example/skills",
         "//evil.example/skills",
@@ -2216,7 +2217,16 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
         "/skills/./secret",
         "/skills\\evil",
         "/skills\nopen /evil",
+        "/skills foo",
+        "/skills\tbar",
+        "/skills#fragment",
         "/skills/%2e%2e/secret",
+        "/skills/%2fsecret",
+        "/skills/%5csecret",
+        "/skills/%00secret",
+        "/skills/%0aopen",
+        "/skills/%0dopen",
+        "/skills/%252e",
         "skills",
     ] {
         let r = client
@@ -2245,8 +2255,130 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
     assert_eq!(web_res["opened"], "web");
     assert_eq!(web_res["url"], "https://hub.example.test/skills");
 
-    // 2. Unix socket mock -> focuses running Mixtape Desktop and writes `open <path>\n`.
-    let sock_path = tmp.path().join("mixtape-desktop.sock");
+    // 2. Unix socket safety: symlinked socket & world-writable parent dir are refused (fall back to web).
+    let unsafe_dir = tmp.path().join("world-writable");
+    std::fs::create_dir_all(&unsafe_dir).unwrap();
+    std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let unsafe_sock = unsafe_dir.join("mixtape-desktop.sock");
+    let _unsafe_listener = tokio::net::UnixListener::bind(&unsafe_sock).unwrap();
+
+    let safe_dir = tmp.path().join("private-dir");
+    std::fs::create_dir_all(&safe_dir).unwrap();
+    std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let real_sock = safe_dir.join("real.sock");
+    let _real_listener = tokio::net::UnixListener::bind(&real_sock).unwrap();
+    let symlink_sock = safe_dir.join("link.sock");
+    std::os::unix::fs::symlink(&real_sock, &symlink_sock).unwrap();
+
+    let listener_unsafe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let overlay_port_unsafe = listener_unsafe.local_addr().unwrap().port();
+    let identity_unsafe = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+    let token_unsafe = identity_unsafe.api_token().to_owned();
+    let mut state_unsafe = OverlayState::with_parts(
+        paths.clone(),
+        identity_unsafe,
+        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port_unsafe),
+        overlay_port_unsafe,
+    )
+    .unwrap();
+    state_unsafe.gateway_override = Some((
+        "https://hub.example.test".to_owned(),
+        Zeroizing::new("atg_test_gateway_token".to_owned()),
+    ));
+    state_unsafe.desktop_open_override = Some(DesktopOpenConfig {
+        socket_candidates: vec![unsafe_sock, symlink_sock],
+        binary_candidates: vec![],
+        search_path: false,
+    });
+    let _handle_unsafe = tokio::spawn(async move {
+        let _ = axum::serve(listener_unsafe, app(Arc::new(state_unsafe))).await;
+    });
+    let refused_res: Value = client
+        .post(format!(
+            "http://127.0.0.1:{overlay_port_unsafe}/__mixtape__/api/open-hub"
+        ))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {token_unsafe}"))
+        .json(&json!({ "path": "/skills" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refused_res["opened"], "web");
+
+    // 3. prefer_browser_if_cold skips cold Desktop launch so path-critical URLs are never dropped,
+    //    while normal cold launch spawns & reaps the binary and returns `url` alongside.
+    let fake_bin = safe_dir.join("mixtape-desktop");
+    std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let listener_cold = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let overlay_port_cold = listener_cold.local_addr().unwrap().port();
+    let identity_cold = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+    let token_cold = identity_cold.api_token().to_owned();
+    let mut state_cold = OverlayState::with_parts(
+        paths.clone(),
+        identity_cold,
+        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port_cold),
+        overlay_port_cold,
+    )
+    .unwrap();
+    state_cold.gateway_override = Some((
+        "https://hub.example.test".to_owned(),
+        Zeroizing::new("atg_test_gateway_token".to_owned()),
+    ));
+    state_cold.desktop_open_override = Some(DesktopOpenConfig {
+        socket_candidates: vec![],
+        binary_candidates: vec![fake_bin],
+        search_path: false,
+    });
+    let _handle_cold = tokio::spawn(async move {
+        let _ = axum::serve(listener_cold, app(Arc::new(state_cold))).await;
+    });
+
+    let cold_browser: Value = client
+        .post(format!(
+            "http://127.0.0.1:{overlay_port_cold}/__mixtape__/api/open-hub"
+        ))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {token_cold}"))
+        .json(&json!({ "path": "/mcp/connect/tok_123", "prefer_browser_if_cold": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cold_browser["opened"], "web");
+    assert_eq!(
+        cold_browser["url"],
+        "https://hub.example.test/mcp/connect/tok_123"
+    );
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let cold_launch: Value = client
+            .post(format!(
+                "http://127.0.0.1:{overlay_port_cold}/__mixtape__/api/open-hub"
+            ))
+            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+            .header(header::AUTHORIZATION, format!("Bearer {token_cold}"))
+            .json(&json!({ "path": "/skills" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cold_launch["opened"], "desktop");
+        assert_eq!(cold_launch["method"], "launch");
+        assert_eq!(cold_launch["url"], "https://hub.example.test/skills");
+    }
+
+    // 4. Unix socket mock in 0700 owner dir -> focuses running Mixtape Desktop,
+    //    writes `open <path>\n`, and skips socket for query-string paths.
+    let sock_path = safe_dir.join("mixtape-desktop.sock");
     let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
     let received_task = tokio::spawn(async move {
         let (mut stream, _) = unix_listener.accept().await.unwrap();
@@ -2280,13 +2412,33 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
         let _ = axum::serve(listener2, overlay_router2).await;
     });
 
+    // Query-string path is not sent over the control socket; falls back to web.
+    let query_res: Value = client
+        .post(format!(
+            "http://127.0.0.1:{overlay_port2}/__mixtape__/api/open-hub"
+        ))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {token2}"))
+        .json(&json!({ "path": "/skills?outside=1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(query_res["opened"], "web");
+    assert_eq!(
+        query_res["url"],
+        "https://hub.example.test/skills?outside=1"
+    );
+
     let focus_res: Value = client
         .post(format!(
             "http://127.0.0.1:{overlay_port2}/__mixtape__/api/open-hub"
         ))
         .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
         .header(header::AUTHORIZATION, format!("Bearer {token2}"))
-        .json(&json!({ "path": "/mcp" }))
+        .json(&json!({ "path": "/mcp/connect/tok_123", "prefer_browser_if_cold": true }))
         .send()
         .await
         .unwrap()
@@ -2295,12 +2447,16 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
         .unwrap();
     assert_eq!(focus_res["opened"], "desktop");
     assert_eq!(focus_res["method"], "focus");
+    assert_eq!(
+        focus_res["url"],
+        "https://hub.example.test/mcp/connect/tok_123"
+    );
 
     let got_cmd = tokio::time::timeout(Duration::from_secs(2), received_task)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(got_cmd, "open /mcp\n");
+    assert_eq!(got_cmd, "open /mcp/connect/tok_123\n");
 }
 
 #[tokio::test]

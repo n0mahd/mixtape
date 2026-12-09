@@ -1620,45 +1620,92 @@ async fn trigger_sync(State(state): State<Arc<OverlayState>>) -> Response {
 struct OpenHubBody {
     #[serde(default)]
     path: Option<String>,
+    /// When true, if Mixtape Desktop is not already listening on its control socket,
+    /// fall back directly to opening the exact URL in the browser rather than cold-launching
+    /// Desktop to `/` (which would drop path-critical URLs like `/mcp/connect/<id>`).
+    #[serde(default)]
+    prefer_browser_if_cold: bool,
 }
 
 /// Validates a contextual hub path for `/open-hub`.
 ///
-/// Accepts empty/`None` or a relative `/...` path without `//`, `\`, control chars, `..`,
-/// `.` segments, scheme markers, or percent-encoded path separators.
-fn validate_hub_path(raw: Option<&str>) -> Result<(String, String), String> {
-    let trimmed = raw.map_or("", str::trim);
-    if trimmed.is_empty() {
-        return Ok(("/".to_owned(), String::new()));
+/// Accepts empty/`None` or a relative `/...` path without whitespace, `#`, `//`, `\`,
+/// `..`/`.` segments, scheme markers, control chars, or encoded traversal/separator/newline sequences.
+/// Returns `(optional_socket_path, url_suffix)` where `optional_socket_path` is `Some` only when
+/// the path portion strictly matches `[A-Za-z0-9/_-]+` (matching Desktop's control-socket allowlist).
+fn validate_hub_path(raw: Option<&str>) -> Result<(Option<String>, String), String> {
+    let Some(raw) = raw else {
+        return Ok((Some("/".to_owned()), String::new()));
+    };
+    if raw.is_empty() {
+        return Ok((Some("/".to_owned()), String::new()));
     }
-    if trimmed.len() > 512
-        || !trimmed.starts_with('/')
-        || trimmed.starts_with("//")
-        || trimmed.contains('\\')
-        || trimmed.contains("://")
-        || trimmed.chars().any(char::is_control)
+    if raw.len() > 512
+        || !raw.starts_with('/')
+        || raw.starts_with("//")
+        || raw.contains('\\')
+        || raw.contains('#')
+        || raw.contains("://")
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err("Invalid hub path.".to_owned());
     }
-    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    if path_only.contains("//") || path_only.split('/').any(|seg| seg == "." || seg == "..") {
-        return Err("Invalid hub path.".to_owned());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    for bad in ["%2e", "%2f", "%5c", "%00"] {
+    let lower = raw.to_ascii_lowercase();
+    for bad in ["%00", "%0a", "%0d", "%2e", "%2f", "%5c", "%25"] {
         if lower.contains(bad) {
             return Err("Invalid hub path.".to_owned());
         }
     }
-    Ok((trimmed.to_owned(), trimmed.to_owned()))
+    let path_only = raw.split('?').next().unwrap_or(raw);
+    if path_only.contains("//") || path_only.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err("Invalid hub path.".to_owned());
+    }
+    // Only send paths matching Desktop's strict `[A-Za-z0-9/_-]+` allowlist over the Unix
+    // control socket, and never send query strings over the socket.
+    let socket_path = (!raw.contains('?')
+        && path_only
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-')))
+    .then(|| path_only.to_owned());
+    Ok((socket_path, raw.to_owned()))
 }
 
 #[cfg(unix)]
-fn try_focus_desktop_socket(candidates: &[PathBuf], socket_path: &str) -> bool {
+fn current_euid(home: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Some(meta.uid());
+    }
+    std::fs::metadata(home).ok().map(|m| m.uid())
+}
+
+#[cfg(unix)]
+fn try_focus_desktop_socket(candidates: &[PathBuf], socket_path: &str, euid: u32) -> bool {
     use std::io::Write as _;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::os::unix::net::UnixStream;
 
     for candidate in candidates {
+        let Some(parent) = candidate.parent() else {
+            continue;
+        };
+        let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+            continue;
+        };
+        if parent_meta.file_type().is_symlink()
+            || !parent_meta.is_dir()
+            || parent_meta.uid() != euid
+            || (parent_meta.permissions().mode() & 0o022) != 0
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() || meta.uid() != euid {
+            continue;
+        }
         if let Ok(mut stream) = UnixStream::connect(candidate) {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -1672,8 +1719,25 @@ fn try_focus_desktop_socket(candidates: &[PathBuf], socket_path: &str) -> bool {
 }
 
 #[cfg(not(unix))]
-fn try_focus_desktop_socket(_candidates: &[PathBuf], _socket_path: &str) -> bool {
+fn try_focus_desktop_socket(_candidates: &[PathBuf], _socket_path: &str, _euid: u32) -> bool {
     false
+}
+
+fn spawn_reaped(mut cmd: Command) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let _ = std::thread::Builder::new()
+        .name("desktop-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    true
 }
 
 #[cfg(unix)]
@@ -1751,25 +1815,34 @@ fn find_desktop_binary(cfg: &DesktopOpenConfig) -> Option<PathBuf> {
     None
 }
 
-fn try_open_desktop(cfg: &DesktopOpenConfig, socket_path: &str) -> Option<&'static str> {
-    if try_focus_desktop_socket(&cfg.socket_candidates, socket_path) {
+fn try_open_desktop(
+    cfg: &DesktopOpenConfig,
+    socket_path: Option<&str>,
+    home: &Path,
+    prefer_browser_if_cold: bool,
+) -> Option<&'static str> {
+    #[cfg(unix)]
+    if let (Some(path), Some(euid)) = (socket_path, current_euid(home))
+        && try_focus_desktop_socket(&cfg.socket_candidates, path, euid)
+    {
         return Some("focus");
+    }
+    #[cfg(not(unix))]
+    let _ = (socket_path, home);
+
+    if prefer_browser_if_cold {
+        return None;
     }
 
     #[cfg(target_os = "macos")]
     {
         for app in &cfg.binary_candidates {
-            if app.is_dir()
-                && Command::new("/usr/bin/open")
-                    .arg("-a")
-                    .arg(app)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .is_ok()
-            {
-                return Some("launch");
+            if app.is_dir() {
+                let mut cmd = Command::new("/usr/bin/open");
+                cmd.arg("-a").arg(app);
+                if spawn_reaped(cmd) {
+                    return Some("launch");
+                }
             }
         }
     }
@@ -1777,12 +1850,7 @@ fn try_open_desktop(cfg: &DesktopOpenConfig, socket_path: &str) -> Option<&'stat
     #[cfg(not(target_os = "macos"))]
     {
         if let Some(bin) = find_desktop_binary(cfg)
-            && Command::new(&bin)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok()
+            && spawn_reaped(Command::new(&bin))
         {
             return Some("launch");
         }
@@ -1801,25 +1869,35 @@ async fn open_hub(
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
 
+    let web_url = resolve_hub_origin(&state)
+        .filter(|u| !u.is_empty())
+        .map(|hub| format!("{hub}{url_suffix}"));
+
     let cfg = state
         .desktop_open_override
         .clone()
         .unwrap_or_else(|| default_desktop_open_config(&state.paths.home));
-    let sock_arg = socket_path.clone();
-    let desktop_method = tokio::task::spawn_blocking(move || try_open_desktop(&cfg, &sock_arg))
-        .await
-        .ok()
-        .flatten();
+    let home = state.paths.home.clone();
+    let prefer_browser = body.prefer_browser_if_cold;
+    let desktop_method = tokio::task::spawn_blocking(move || {
+        try_open_desktop(&cfg, socket_path.as_deref(), &home, prefer_browser)
+    })
+    .await
+    .ok()
+    .flatten();
 
     if let Some(method) = desktop_method {
-        return Json(json!({
+        let mut out = json!({
             "opened": "desktop",
             "method": method,
-        }))
-        .into_response();
+        });
+        if let Some(url) = web_url {
+            out["url"] = Value::String(url);
+        }
+        return Json(out).into_response();
     }
 
-    let Some(hub) = resolve_hub_origin(&state).filter(|u| !u.is_empty()) else {
+    let Some(url) = web_url else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Mixtape hub URL is not configured on this machine.",
@@ -1827,7 +1905,7 @@ async fn open_hub(
     };
     Json(json!({
         "opened": "web",
-        "url": format!("{hub}{url_suffix}"),
+        "url": url,
     }))
     .into_response()
 }
