@@ -10,9 +10,15 @@ use serde::Serialize;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
+use tauri::{AppHandle, Emitter, Manager, State, Webview, WindowEvent, Wry};
+use zeroize::Zeroizing;
 
 use crate::pairing::{self, PairInput};
+use crate::passkey::{
+    CreateOptions, CreateResponse, GetOptions, GetResponse, IpcErrorPayload, PasskeyError,
+    PasskeyStatus, PasskeyStore, PinPromptRequest,
+};
+use crate::passkey_prompt::{self, TauriPinProvider};
 use crate::process::{self, RunOutput};
 use crate::setup::{self, HubSetup};
 use crate::status::{self, Files, Snapshot, Status};
@@ -34,9 +40,22 @@ pub struct Shared {
     home: PathBuf,
     files: Files,
     syncing: AtomicBool,
+    passkeys: Mutex<Option<Arc<PasskeyStore>>>,
 }
 
 impl Shared {
+    fn passkey_store(&self) -> Result<Arc<PasskeyStore>, PasskeyError> {
+        let mut slot = self
+            .passkeys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref existing) = *slot {
+            return Ok(Arc::clone(existing));
+        }
+        let store = Arc::new(PasskeyStore::open_default()?);
+        *slot = Some(Arc::clone(&store));
+        Ok(store)
+    }
     fn snapshot(&self) -> Snapshot {
         Snapshot::read(&self.files)
     }
@@ -281,6 +300,96 @@ async fn open_hub_first_run(shared: State<'_, Handles>) -> Result<(), String> {
     browser::open(&link)
 }
 
+#[tauri::command]
+async fn passkey_status(
+    webview: Webview,
+    shared: State<'_, Handles>,
+    allow_ids: Option<Vec<String>>,
+) -> Result<PasskeyStatus, IpcErrorPayload> {
+    let origin = hub_window::verify_hub_ipc(&webview).map_err(|e| e.to_ipc_payload())?;
+    let rp_id = tauri::Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .ok_or_else(|| {
+            PasskeyError::Security("Invalid paired hub origin.".to_owned()).to_ipc_payload()
+        })?;
+    let s = Arc::clone(&shared);
+    let allow = allow_ids.unwrap_or_default();
+    blocking(move || {
+        let store = s.passkey_store()?;
+        Ok::<_, PasskeyError>(store.status_for(&rp_id, &allow))
+    })
+    .await
+    .map_err(|e| PasskeyError::Store(e).to_ipc_payload())?
+    .map_err(|e| e.to_ipc_payload())
+}
+
+#[tauri::command]
+async fn passkey_create(
+    app: AppHandle,
+    webview: Webview,
+    shared: State<'_, Handles>,
+    options: CreateOptions,
+) -> Result<CreateResponse, IpcErrorPayload> {
+    let origin = hub_window::verify_hub_ipc(&webview).map_err(|e| e.to_ipc_payload())?;
+    let s = Arc::clone(&shared);
+    let provider = TauriPinProvider::new(app);
+    blocking(move || {
+        let store = s.passkey_store()?;
+        store.create(&origin, &options, &provider)
+    })
+    .await
+    .map_err(|e| PasskeyError::Store(e).to_ipc_payload())?
+    .map_err(|e| e.to_ipc_payload())
+}
+
+#[tauri::command]
+async fn passkey_get(
+    app: AppHandle,
+    webview: Webview,
+    shared: State<'_, Handles>,
+    options: GetOptions,
+) -> Result<GetResponse, IpcErrorPayload> {
+    let origin = hub_window::verify_hub_ipc(&webview).map_err(|e| e.to_ipc_payload())?;
+    let s = Arc::clone(&shared);
+    let provider = TauriPinProvider::new(app);
+    blocking(move || {
+        let store = s.passkey_store()?;
+        store.get(&origin, &options, &provider)
+    })
+    .await
+    .map_err(|e| PasskeyError::Store(e).to_ipc_payload())?
+    .map_err(|e| e.to_ipc_payload())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned Webview values.
+fn passkey_prompt_info(webview: Webview) -> Result<PinPromptRequest, String> {
+    if webview.label() != passkey_prompt::LABEL {
+        return Err("Unauthorized window.".to_owned());
+    }
+    passkey_prompt::current_info()
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
+fn passkey_prompt_submit(webview: Webview, pin: String) -> Result<(), String> {
+    if webview.label() != passkey_prompt::LABEL {
+        return Err("Unauthorized window.".to_owned());
+    }
+    passkey_prompt::submit_pin(Zeroizing::new(pin))
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned Webview values.
+fn passkey_prompt_cancel(webview: Webview) -> Result<(), String> {
+    if webview.label() != passkey_prompt::LABEL {
+        return Err("Unauthorized window.".to_owned());
+    }
+    passkey_prompt::cancel_active("Passkey prompt was cancelled.");
+    Ok(())
+}
+
 /// Tells the window and the tray that something changed.
 fn changed(app: &AppHandle) {
     refresh_tray(app);
@@ -426,6 +535,7 @@ pub fn run() {
         files: Files::new(&home),
         home,
         syncing: AtomicBool::new(false),
+        passkeys: Mutex::new(None),
     });
     tauri::Builder::default()
         .manage(shared)
@@ -442,6 +552,12 @@ pub fn run() {
             launch_cookie_browser,
             hub_setup_checks,
             open_hub_first_run,
+            passkey_status,
+            passkey_create,
+            passkey_get,
+            passkey_prompt_info,
+            passkey_prompt_submit,
+            passkey_prompt_cancel,
         ])
         .setup(|app| {
             build_tray(app.handle())?;
@@ -456,8 +572,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window keeps Mixtape in the tray; Quit is in the tray's menu.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            // Closing the dashboard or hub keeps Mixtape in the tray; Quit is in the tray's
+            // menu. The transient local passkey PIN modal closes normally and fails closed.
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.label() != passkey_prompt::LABEL
+            {
                 api.prevent_close();
                 let _ = window.hide();
             }

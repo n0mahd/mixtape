@@ -1,20 +1,38 @@
 //! Native pure-Rust WebAuthn Level 2 ES256 (`P-256`, COSE alg `-7`) passkey authenticator
-//! and private credential store for Mixtape Desktop.
+//! and agent-resistant credential store for Mixtape Desktop.
 //!
-//! Credentials are device-bound (non-exportable, non-synced) P-256 keys stored atomically
-//! with `0600` permissions inside a `0700` state directory, with `symlink_metadata` guards
-//! refusing symlinks on both directory and file. Every creation or assertion is gated by
-//! [`UserVerifier::verify_user`] and fails closed if verification is cancelled, denied, or
-//! unavailable.
+//! Private keys are **never** written in plaintext to any user-readable file on disk.
+//! Three key-custodian tiers are supported:
+//!
+//! - **Tier A (macOS Secure Enclave)**: P-256 keys live inside hardware
+//!   (`kSecAttrTokenIDSecureEnclave`) gated by `SecAccessControl` Touch ID / device
+//!   presence, falling back seamlessly to Tier B if the Secure Enclave or keychain
+//!   entitlement is unavailable.
+//! - **Tier B (Zero-root Argon2id + AES-256-GCM encrypted vault, default on Linux &
+//!   Windows and fallback on macOS)**: every P-256 private key is encrypted at rest under
+//!   a user-chosen Mixtape unlock PIN/passphrase (`>= 6` chars) with random 16-byte salt,
+//!   random 12-byte nonce, and AAD binding `(rp_id, credential_id)`. Only non-secret
+//!   metadata (`rp_id`, `credential_id`, `user_id`, `public_key_cose`, `sign_count`) is
+//!   readable without unlocking, so `status()`, `excludeCredentials`, and
+//!   `NoLocalCredential` pre-checks never prompt the user.
+//! - **Tier C (Optional Linux Polkit + `pam_fprintd` isolated helper)**: when the
+//!   root-owned `/usr/local/libexec/mixtape-passkey-helper` and its dedicated Polkit
+//!   policy (`dev.mxtp.passkey.sign`) are installed, private keys live in root-only
+//!   `/var/lib/mixtape-passkey/<uid>/passkeys.json` (`0600`) completely unreadable by
+//!   same-UID local coding agents, while a non-secret index in `passkeys.json` avoids
+//!   ever popping a Polkit Touch ID prompt when no local credential matches.
 
 use std::fmt;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aes_gcm::aead::{Aead as _, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce};
+use argon2::{Algorithm as ArgonAlg, Argon2, Params as ArgonParams, Version as ArgonVersion};
 use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use ciborium::Value as CborValue;
@@ -24,22 +42,25 @@ use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tauri::Url;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
-
-use crate::biometric::{UserVerifier, VerifyError};
+use zeroize::Zeroizing;
 
 /// COSE algorithm identifier for ES256 (ECDSA w/ SHA-256 on P-256).
-const COSE_ALG_ES256: i64 = -7;
+pub(crate) const COSE_ALG_ES256: i64 = -7;
 /// WebAuthn authenticator data flags for registration: UP (0x01) | UV (0x04) | AT (0x40).
-const FLAGS_CREATE: u8 = 0x45;
+pub(crate) const FLAGS_CREATE: u8 = 0x45;
 /// WebAuthn authenticator data flags for assertion: UP (0x01) | UV (0x04).
-const FLAGS_GET: u8 = 0x05;
+pub(crate) const FLAGS_GET: u8 = 0x05;
 /// Credential ID length in bytes.
-const CREDENTIAL_ID_LEN: usize = 32;
+pub(crate) const CREDENTIAL_ID_LEN: usize = 32;
 /// Maximum accepted challenge length in bytes.
 const MAX_CHALLENGE_LEN: usize = 4096;
-/// On-disk store format version.
-const STORE_VERSION: u32 = 1;
+/// On-disk vault format version (v2: encrypted keys / hardware refs / helper refs only).
+const STORE_VERSION: u32 = 2;
+/// Minimum unlock PIN/passphrase length in Unicode scalar values.
+pub const MIN_PIN_LEN: usize = 6;
+/// Domain-separated canary plaintext encrypted under the user's PIN to verify PIN consistency.
+const PIN_CHECK_CANARY: &[u8; 32] = b"mixtape-desktop-passkey-pin-v2!!";
+const PIN_CHECK_AAD: &[u8] = b"mixtape-passkey-v2-pin-check";
 
 /// Base64url without padding on encode; indifferent to padding on decode.
 const B64: GeneralPurpose = GeneralPurpose::new(
@@ -67,12 +88,66 @@ pub fn b64url_decode(input: &str, field: &'static str) -> Result<Vec<u8>, Passke
         .map_err(|_| PasskeyError::InvalidInput(format!("invalid base64url in {field}")))
 }
 
-/// Structured authenticator error mapped to WebAuthn `DOMException` names by the bridge.
+/// Active key-custodian backend reported to the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackendKind {
+    /// Tier A: macOS Secure Enclave + Touch ID.
+    SecureEnclave,
+    /// Tier B: Zero-root Argon2id + AES-256-GCM PIN-encrypted vault.
+    EncryptedVault,
+    /// Tier C: Linux root-isolated Polkit + `pam_fprintd` helper.
+    LinuxPolkitHelper,
+}
+
+impl BackendKind {
+    /// Short stable identifier exposed on `window.__MIXTAPE_NATIVE_PASSKEY__.backend`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SecureEnclave => "secure-enclave",
+            Self::EncryptedVault => "encrypted-vault",
+            Self::LinuxPolkitHelper => "linux-polkit-helper",
+        }
+    }
+}
+
+/// Argon2id parameters for Tier B key derivation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KdfParams {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl KdfParams {
+    /// Production parameters: 64 MiB RAM, 3 iterations, 1 lane.
+    pub const PRODUCTION: Self = Self {
+        m_cost_kib: 65_536,
+        t_cost: 3,
+        p_cost: 1,
+    };
+
+    /// Fast parameters for unit and integration tests (4 MiB, 1 iter, 1 lane).
+    pub const TESTING: Self = Self {
+        m_cost_kib: 4_096,
+        t_cost: 1,
+        p_cost: 1,
+    };
+}
+
+impl Default for KdfParams {
+    fn default() -> Self {
+        Self::PRODUCTION
+    }
+}
+
+/// Structured authenticator error mapped to WebAuthn `DOMException` names over IPC.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasskeyError {
     /// Origin/RP-ID mismatch, non-HTTPS origin (except localhost), IP origin, or phishing.
     Security(String),
-    /// Malformed request options or empty/invalid challenge.
+    /// Malformed request options, short PIN, or empty/invalid challenge.
     InvalidInput(String),
     /// Requested credential parameters do not allow ES256 (`-7`).
     NotSupported(String),
@@ -80,14 +155,14 @@ pub enum PasskeyError {
     InvalidState(String),
     /// No local credential exists for this RP / `allowCredentials` (returned without prompting).
     NoLocalCredential,
-    /// User verification was cancelled, denied, or unavailable (fail closed).
+    /// User cancelled, entered wrong PIN, or OS verification failed (fail closed).
     NotAllowed(String),
-    /// Local credential store I/O or integrity error.
+    /// Local credential store I/O, permission, symlink, or integrity error.
     Store(String),
 }
 
 impl PasskeyError {
-    /// Machine-readable error code returned over the loopback bridge.
+    /// Machine-readable error code returned to the hub init script.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -113,6 +188,25 @@ impl PasskeyError {
             Self::Store(_) => "UnknownError",
         }
     }
+
+    /// Wire JSON error payload returned by Tauri IPC commands.
+    #[must_use]
+    pub fn to_ipc_payload(&self) -> IpcErrorPayload {
+        IpcErrorPayload {
+            error: self.to_string(),
+            code: self.code().to_owned(),
+            dom_name: self.dom_name().to_owned(),
+        }
+    }
+}
+
+/// Structured IPC error serialized back to the `hub` webview init script.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcErrorPayload {
+    pub error: String,
+    pub code: String,
+    pub dom_name: String,
 }
 
 impl fmt::Display for PasskeyError {
@@ -131,10 +225,36 @@ impl fmt::Display for PasskeyError {
 
 impl std::error::Error for PasskeyError {}
 
-impl From<VerifyError> for PasskeyError {
-    fn from(err: VerifyError) -> Self {
-        Self::NotAllowed(err.to_string())
-    }
+/// Prompt mode for the local Tier B unlock PIN modal window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PinPromptKind {
+    /// First-ever Tier B enrolment: user chooses and confirms a new unlock PIN/passphrase.
+    CreateFirstPin,
+    /// Subsequent Tier B enrolment: user unlocks the existing vault PIN.
+    UnlockForCreate,
+    /// Signing an assertion (`webauthn.get`): user enters the unlock PIN.
+    UnlockForGet,
+}
+
+/// Context shown in the native local Tauri unlock modal (never in the remote hub webview).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinPromptRequest {
+    pub kind: PinPromptKind,
+    pub origin: String,
+    pub rp_id: String,
+    pub linux_helper_hint: bool,
+}
+
+/// Injectable unlock PIN/passphrase provider for Tier B encrypted vaults.
+/// Production uses the native local Tauri `passkey-prompt` modal window; tests inject a fake.
+pub trait PinProvider: fmt::Debug + Send + Sync {
+    /// Requests the user's unlock PIN/passphrase. Must fail closed on cancel or timeout.
+    ///
+    /// # Errors
+    /// Returns [`PasskeyError::NotAllowed`] on cancellation or denial.
+    fn request_pin(&self, req: &PinPromptRequest) -> Result<Zeroizing<String>, PasskeyError>;
 }
 
 /// WebAuthn `PublicKeyCredentialRpEntity`.
@@ -209,6 +329,15 @@ pub struct GetOptions {
     pub timeout: Option<u64>,
 }
 
+/// Status response returned by `passkey_status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyStatus {
+    pub available: bool,
+    pub has_credential: bool,
+    pub backend: BackendKind,
+}
+
 /// Attestation payload inside [`CreateResponse`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -262,55 +391,58 @@ struct CollectedClientData<'a> {
     cross_origin: bool,
 }
 
-/// Secret PKCS#8 DER bytes wrapped so they are always zeroized on drop and redacted from `Debug`.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-struct SecretPkcs8 {
-    der_b64: String,
-}
-
-impl fmt::Debug for SecretPkcs8 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<redacted-pkcs8>")
-    }
-}
-
-impl Serialize for SecretPkcs8 {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.der_b64)
-    }
-}
-
-impl<'de> Deserialize<'de> for SecretPkcs8 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let der_b64 = String::deserialize(deserializer)?;
-        Ok(Self { der_b64 })
-    }
-}
-
+/// Argon2id + AES-256-GCM encrypted blob stored in `passkeys.json` (Tier B).
 #[derive(Clone, Serialize, Deserialize)]
-struct StoredCredential {
-    rp_id: String,
-    credential_id: String,
-    pkcs8_der: SecretPkcs8,
-    sign_count: u32,
-    created_at: u64,
+struct EncryptedBlob {
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
 }
 
-impl fmt::Debug for StoredCredential {
+impl fmt::Debug for EncryptedBlob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoredCredential")
-            .field("rp_id", &self.rp_id)
-            .field("credential_id", &self.credential_id)
-            .field("sign_count", &self.sign_count)
-            .field("created_at", &self.created_at)
+        f.debug_struct("EncryptedBlob")
+            .field("m_cost_kib", &self.m_cost_kib)
+            .field("t_cost", &self.t_cost)
+            .field("p_cost", &self.p_cost)
             .finish_non_exhaustive()
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// Where a credential's private signing key lives — NEVER raw plaintext in `passkeys.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "storage", rename_all = "kebab-case")]
+enum StoredKeyMaterial {
+    /// Tier B: PKCS#8 DER encrypted under the user's PIN with Argon2id + AES-256-GCM.
+    Encrypted(EncryptedBlob),
+    /// Tier A (macOS): private key lives in Secure Enclave hardware under `label`.
+    SecureEnclave { label: String },
+    /// Tier C (Linux): private key lives in root-owned `/var/lib/mixtape-passkey/<uid>/`.
+    LinuxHelper,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredCredential {
+    rp_id: String,
+    credential_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
+    public_key_cose: String,
+    sign_count: u32,
+    created_at: u64,
+    #[serde(flatten)]
+    key: StoredKeyMaterial,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct StoreFile {
     #[serde(default = "default_store_version")]
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_check: Option<EncryptedBlob>,
     #[serde(default)]
     credentials: Vec<StoredCredential>,
 }
@@ -319,9 +451,11 @@ const fn default_store_version() -> u32 {
     STORE_VERSION
 }
 
-/// Device-bound ES256 WebAuthn authenticator backed by a private JSON file.
+/// Device-bound ES256 WebAuthn authenticator backed by an agent-resistant store.
 pub struct PasskeyStore {
     path: PathBuf,
+    kdf: KdfParams,
+    enable_os_backends: bool,
     state: Mutex<StoreFile>,
 }
 
@@ -330,12 +464,14 @@ impl fmt::Debug for PasskeyStore {
         let count = self.state.lock().map_or_default(|s| s.credentials.len());
         f.debug_struct("PasskeyStore")
             .field("path", &self.path)
+            .field("kdf", &self.kdf)
+            .field("enable_os_backends", &self.enable_os_backends)
             .field("credential_count", &count)
             .finish()
     }
 }
 
-/// Default per-user path for Mixtape Desktop's private passkey store:
+/// Default per-user path for Mixtape Desktop's passkey store:
 /// - macOS: `~/Library/Application Support/mixtape-desktop/passkeys.json`
 /// - Linux / Unix: `$XDG_STATE_HOME/mixtape-desktop/passkeys.json` or
 ///   `~/.local/state/mixtape-desktop/passkeys.json`
@@ -389,36 +525,58 @@ fn home_dir() -> Result<PathBuf, PasskeyError> {
 }
 
 impl PasskeyStore {
-    /// Opens (or initializes empty in memory) the passkey store at `path`.
-    /// Refuses symlinks on both the store file and its parent directory.
+    /// Opens (or initializes empty in memory) the passkey store at `path` with
+    /// production Argon2id parameters and OS hardware/Polkit tier auto-detection.
+    ///
+    /// Refuses symlinks (`O_NOFOLLOW`) and overly permissive files (`mode & 0o077 != 0`).
     ///
     /// # Errors
-    /// Returns [`PasskeyError::Store`] if `path` is a symlink or unreadable/corrupt.
+    /// Returns [`PasskeyError::Store`] on symlink, bad permissions, or corrupt JSON.
     pub fn open(path: PathBuf) -> Result<Self, PasskeyError> {
+        Self::open_with_options(path, KdfParams::PRODUCTION, true)
+    }
+
+    /// Opens an isolated Tier B encrypted vault with custom [`KdfParams`] and OS
+    /// hardware/helper backends disabled (used by deterministic tests).
+    ///
+    /// # Errors
+    /// Returns [`PasskeyError::Store`] on symlink, bad permissions, or corrupt JSON.
+    pub fn open_vault_only(path: PathBuf, kdf: KdfParams) -> Result<Self, PasskeyError> {
+        Self::open_with_options(path, kdf, false)
+    }
+
+    fn open_with_options(
+        path: PathBuf,
+        kdf: KdfParams,
+        enable_os_backends: bool,
+    ) -> Result<Self, PasskeyError> {
         let dir = path
             .parent()
             .ok_or_else(|| PasskeyError::Store("passkey store path has no parent".to_owned()))?;
         ensure_not_symlink(dir, "state directory")?;
-        ensure_not_symlink(&path, "passkey store file")?;
 
-        let file = match fs::read(&path) {
-            Ok(bytes) => {
-                let zeroized = Zeroizing::new(bytes);
-                serde_json::from_slice::<StoreFile>(&zeroized)
-                    .map_err(|e| PasskeyError::Store(format!("corrupt passkey store: {e}")))?
+        let file = match open_private_file_read(&path)? {
+            Some(bytes) => {
+                let parsed = serde_json::from_slice::<StoreFile>(&bytes)
+                    .map_err(|e| PasskeyError::Store(format!("corrupt passkey store: {e}")))?;
+                if parsed.version != STORE_VERSION {
+                    return Err(PasskeyError::Store(format!(
+                        "unsupported passkey store version {}; refusing legacy unencrypted store",
+                        parsed.version
+                    )));
+                }
+                parsed
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreFile {
+            None => StoreFile {
                 version: STORE_VERSION,
+                pin_check: None,
                 credentials: Vec::new(),
             },
-            Err(e) => {
-                return Err(PasskeyError::Store(format!(
-                    "couldn't read passkey store: {e}"
-                )));
-            }
         };
         Ok(Self {
             path,
+            kdf,
+            enable_os_backends,
             state: Mutex::new(file),
         })
     }
@@ -431,8 +589,26 @@ impl PasskeyStore {
         Self::open(default_store_path()?)
     }
 
+    /// Reports the active key-custodian backend that will be used for new passkeys.
+    #[must_use]
+    pub fn active_backend(&self) -> BackendKind {
+        if self.enable_os_backends {
+            #[cfg(target_os = "macos")]
+            {
+                return BackendKind::SecureEnclave;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if crate::linux_helper::is_helper_installed() {
+                    return BackendKind::LinuxPolkitHelper;
+                }
+            }
+        }
+        BackendKind::EncryptedVault
+    }
+
     /// Returns whether this store holds a local credential for `rp_id` (and matching at
-    /// least one entry in `allow_ids` when `allow_ids` is non-empty).
+    /// least one entry in `allow_ids` when `allow_ids` is non-empty). Never prompts.
     #[must_use]
     pub fn has_credential_for(&self, rp_id: &str, allow_ids: &[String]) -> bool {
         let rp = rp_id.trim().to_ascii_lowercase();
@@ -454,17 +630,29 @@ impl PasskeyStore {
         })
     }
 
+    /// Returns status metadata for `rp_id` without prompting the user.
+    #[must_use]
+    pub fn status_for(&self, rp_id: &str, allow_ids: &[String]) -> PasskeyStatus {
+        PasskeyStatus {
+            available: true,
+            has_credential: self.has_credential_for(rp_id, allow_ids),
+            backend: self.active_backend(),
+        }
+    }
+
     /// Creates a new device-bound ES256 passkey (`webauthn.create`), persisting it
     /// atomically before returning the WebAuthn attestation response.
     ///
+    /// On failure while saving, in-memory state is never mutated (clean rollback).
+    ///
     /// # Errors
     /// Rejects invalid origins, RP-ID mismatches, non-ES256 params, excluded credentials
-    /// (`InvalidStateError`), cancelled/failed OS verification, and storage errors.
+    /// (`InvalidStateError`), cancelled/wrong PIN or biometric auth, and storage errors.
     pub fn create(
         &self,
         origin: &str,
         options: &CreateOptions,
-        verifier: &dyn UserVerifier,
+        pin_provider: &dyn PinProvider,
     ) -> Result<CreateResponse, PasskeyError> {
         let (canonical_origin, rp_id) = validate_origin_and_rp(origin, options.rp.id.as_deref())?;
         let challenge_bytes = validate_challenge(&options.challenge)?;
@@ -480,7 +668,7 @@ impl PasskeyStore {
             ));
         }
 
-        // Check excludeCredentials BEFORE prompting for OS user verification.
+        // Check excludeCredentials BEFORE triggering any PIN modal or OS Touch ID prompt.
         let excluded: Vec<Vec<u8>> = options
             .exclude_credentials
             .iter()
@@ -488,113 +676,72 @@ impl PasskeyStore {
             .collect::<Result<_, _>>()?;
         if !excluded.is_empty() {
             let guard = self.lock();
-            let already_exists = guard.credentials.iter().any(|c| {
-                c.rp_id == rp_id
-                    && b64url_decode(&c.credential_id, "credential_id")
-                        .is_ok_and(|id| excluded.contains(&id))
-            });
-            if already_exists {
+            if has_excluded(&guard.credentials, &rp_id, &excluded) {
                 return Err(PasskeyError::InvalidState(
                     "A desktop passkey for this hub is already enrolled.".to_owned(),
                 ));
             }
         }
 
-        // Gate key generation and persistence behind OS biometric / local user verification.
-        verifier.verify_user(&format!("Create a Mixtape passkey for {rp_id}"))?;
+        let user_id = options
+            .user
+            .as_ref()
+            .map(|u| u.id.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
-        // Generate fresh P-256 signing key and 32-byte credential ID.
-        let signing_key = generate_p256_signing_key()?;
-        let pkcs8_doc = signing_key
-            .to_pkcs8_der()
-            .map_err(|e| PasskeyError::Store(format!("failed to encode P-256 key: {e}")))?;
-        let pkcs8_b64 = b64url_encode(pkcs8_doc.as_bytes());
-        drop(pkcs8_doc);
-
-        let mut cred_id = [0u8; CREDENTIAL_ID_LEN];
-        getrandom::fill(&mut cred_id)
-            .map_err(|e| PasskeyError::Store(format!("OS randomness failed: {e}")))?;
-        let cred_id_b64 = b64url_encode(&cred_id);
-
-        // Extract uncompressed SEC1 (0x04 || X(32) || Y(32)) coordinates for COSE_Key.
-        let verifying_key = signing_key.verifying_key();
-        let point = verifying_key.to_sec1_point(false);
-        let x = point
-            .x()
-            .ok_or_else(|| PasskeyError::Store("missing P-256 x coordinate".to_owned()))?;
-        let y = point
-            .y()
-            .ok_or_else(|| PasskeyError::Store("missing P-256 y coordinate".to_owned()))?;
-        let cose_key = encode_es256_cose_key(x.as_slice(), y.as_slice())?;
-
-        // authData = SHA256(rp_id) || 0x45 (UP|UV|AT) || 0u32 || [0;16] (AAGUID) || 32u16 || cred_id || cose_key
-        let rp_hash = Sha256::digest(rp_id.as_bytes());
-        let mut auth_data =
-            Vec::with_capacity(32 + 1 + 4 + 16 + 2 + CREDENTIAL_ID_LEN + cose_key.len());
-        auth_data.extend_from_slice(&rp_hash);
-        auth_data.push(FLAGS_CREATE);
-        auth_data.extend_from_slice(&0u32.to_be_bytes());
-        auth_data.extend_from_slice(&[0u8; 16]);
-        let cred_len = u16::try_from(cred_id.len())
-            .map_err(|_| PasskeyError::Store("credential id length overflow".to_owned()))?;
-        auth_data.extend_from_slice(&cred_len.to_be_bytes());
-        auth_data.extend_from_slice(&cred_id);
-        auth_data.extend_from_slice(&cose_key);
-
-        let attestation_object = encode_none_attestation(&auth_data)?;
-        let client_data_json =
-            serialize_client_data("webauthn.create", &challenge_b64, &canonical_origin)?;
-
-        // Persist atomically BEFORE returning the attestation response.
-        {
-            let mut guard = self.lock();
-            // Re-check excludeCredentials under the lock before persisting.
-            if !excluded.is_empty()
-                && guard.credentials.iter().any(|c| {
-                    c.rp_id == rp_id
-                        && b64url_decode(&c.credential_id, "credential_id")
-                            .is_ok_and(|id| excluded.contains(&id))
-                })
-            {
-                return Err(PasskeyError::InvalidState(
-                    "A desktop passkey for this hub is already enrolled.".to_owned(),
-                ));
-            }
-            guard.credentials.push(StoredCredential {
-                rp_id,
-                credential_id: cred_id_b64.clone(),
-                pkcs8_der: SecretPkcs8 { der_b64: pkcs8_b64 },
-                sign_count: 0,
-                created_at: now_unix(),
-            });
-            self.save_locked(&guard)?;
+        // Tier C: Linux Polkit isolated helper (when installed).
+        #[cfg(target_os = "linux")]
+        if self.enable_os_backends && crate::linux_helper::is_helper_installed() {
+            return self.create_via_linux_helper(
+                &canonical_origin,
+                &rp_id,
+                user_id,
+                options,
+                &excluded,
+            );
         }
 
-        Ok(CreateResponse {
-            id: cred_id_b64.clone(),
-            raw_id: cred_id_b64,
-            kind: "public-key".to_owned(),
-            response: AttestationResponse {
-                attestation_object: b64url_encode(&attestation_object),
-                client_data_json: b64url_encode(&client_data_json),
-                transports: vec!["internal".to_owned()],
-            },
-        })
+        // Tier A: macOS Secure Enclave (falls back to Tier B if unavailable).
+        #[cfg(target_os = "macos")]
+        if self.enable_os_backends {
+            match self.try_create_secure_enclave(
+                &canonical_origin,
+                &rp_id,
+                &challenge_b64,
+                user_id.clone(),
+                &excluded,
+            ) {
+                Ok(resp) => return Ok(resp),
+                Err(SeCreateErr::Unavailable) => {}
+                Err(SeCreateErr::Fatal(e)) => return Err(e),
+            }
+        }
+
+        // Tier B: Zero-root Argon2id + AES-256-GCM PIN-encrypted vault.
+        self.create_encrypted_vault(
+            &canonical_origin,
+            &rp_id,
+            &challenge_b64,
+            user_id,
+            &excluded,
+            pin_provider,
+        )
     }
 
     /// Signs a WebAuthn assertion (`webauthn.get`) using an enrolled local ES256 passkey.
     ///
     /// If no matching local credential exists for `rp_id` / `allowCredentials`, immediately
-    /// returns [`PasskeyError::NoLocalCredential`] **without** invoking `verifier`.
+    /// returns [`PasskeyError::NoLocalCredential`] **without** prompting the user.
     ///
     /// # Errors
     /// Rejects invalid origins, RP-ID mismatches, empty challenges, missing local
-    /// credentials, cancelled/failed OS verification, and storage errors.
+    /// credentials, cancelled/wrong PIN or biometric auth, and storage errors.
     pub fn get(
         &self,
         origin: &str,
         options: &GetOptions,
-        verifier: &dyn UserVerifier,
+        pin_provider: &dyn PinProvider,
     ) -> Result<GetResponse, PasskeyError> {
         let (canonical_origin, rp_id) = validate_origin_and_rp(origin, options.rp_id.as_deref())?;
         let challenge_bytes = validate_challenge(&options.challenge)?;
@@ -606,18 +753,160 @@ impl PasskeyStore {
             .map(|c| b64url_decode(&c.id, "allowCredentials.id"))
             .collect::<Result<_, _>>()?;
 
-        // Locate a matching local credential BEFORE prompting for OS user verification.
-        let target_cred_id = {
+        // Locate a matching local credential BEFORE triggering any prompt.
+        let matched = {
             let guard = self.lock();
-            find_matching_credential(&guard.credentials, &rp_id, &allowed)
-                .map(|c| c.credential_id.clone())
+            find_matching_credential(&guard.credentials, &rp_id, &allowed).cloned()
         };
-        let Some(target_cred_id) = target_cred_id else {
+        let Some(cred) = matched else {
             return Err(PasskeyError::NoLocalCredential);
         };
 
-        // Gate signing behind OS biometric / local user verification (fail closed).
-        verifier.verify_user(&format!("Verify your identity for {rp_id}"))?;
+        match &cred.key {
+            StoredKeyMaterial::Encrypted(_) => self.get_encrypted_vault(
+                &canonical_origin,
+                &rp_id,
+                &challenge_b64,
+                &cred.credential_id,
+                pin_provider,
+            ),
+            StoredKeyMaterial::SecureEnclave { label } => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.get_secure_enclave(
+                        &canonical_origin,
+                        &rp_id,
+                        &challenge_b64,
+                        &cred.credential_id,
+                        label,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = label;
+                    Err(PasskeyError::NotAllowed(
+                        "Secure Enclave credential is only usable on macOS.".to_owned(),
+                    ))
+                }
+            }
+            StoredKeyMaterial::LinuxHelper => {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::linux_helper::invoke_get(&canonical_origin, options)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(PasskeyError::NotAllowed(
+                        "Linux Polkit helper credential is only usable on Linux.".to_owned(),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn create_encrypted_vault(
+        &self,
+        canonical_origin: &str,
+        rp_id: &str,
+        challenge_b64: &str,
+        user_id: Option<String>,
+        excluded: &[Vec<u8>],
+        pin_provider: &dyn PinProvider,
+    ) -> Result<CreateResponse, PasskeyError> {
+        let existing_pin_check = { self.lock().pin_check.clone() };
+        let prompt_kind = if existing_pin_check.is_some() {
+            PinPromptKind::UnlockForCreate
+        } else {
+            PinPromptKind::CreateFirstPin
+        };
+        let pin = pin_provider.request_pin(&PinPromptRequest {
+            kind: prompt_kind,
+            origin: canonical_origin.to_owned(),
+            rp_id: rp_id.to_owned(),
+            linux_helper_hint: cfg!(target_os = "linux") && self.enable_os_backends,
+        })?;
+        validate_pin(&pin)?;
+
+        // If the vault already has a PIN check, verify the user entered the matching PIN.
+        if let Some(ref check) = existing_pin_check {
+            verify_pin_check(check, &pin)?;
+        }
+
+        // Generate fresh P-256 signing key and immediately wrap PKCS#8 DER in Zeroizing.
+        let signing_key = generate_p256_signing_key()?;
+        let pkcs8_doc = signing_key
+            .to_pkcs8_der()
+            .map_err(|e| PasskeyError::Store(format!("failed to encode P-256 key: {e}")))?;
+        let pkcs8_raw = Zeroizing::new(pkcs8_doc.as_bytes().to_vec());
+        drop(pkcs8_doc);
+
+        let cred_id = random_credential_id()?;
+        let cred_id_b64 = b64url_encode(&cred_id);
+
+        let cose_key = cose_key_from_signing_key(&signing_key)?;
+        let aad = credential_aad(rp_id, &cred_id_b64);
+        let encrypted_key = encrypt_blob(&pkcs8_raw, &pin, &aad, self.kdf)?;
+        drop(pkcs8_raw);
+        drop(signing_key);
+
+        let new_pin_check = if existing_pin_check.is_none() {
+            Some(encrypt_blob(
+                PIN_CHECK_CANARY,
+                &pin,
+                PIN_CHECK_AAD,
+                self.kdf,
+            )?)
+        } else {
+            None
+        };
+        drop(pin);
+
+        let response =
+            build_create_response(canonical_origin, rp_id, challenge_b64, &cred_id, &cose_key)?;
+
+        // Clone-then-save rollback: only swap in-memory state AFTER atomic persistence succeeds.
+        let mut guard = self.lock();
+        if !excluded.is_empty() && has_excluded(&guard.credentials, rp_id, excluded) {
+            return Err(PasskeyError::InvalidState(
+                "A desktop passkey for this hub is already enrolled.".to_owned(),
+            ));
+        }
+        let mut next = guard.clone();
+        if next.pin_check.is_none() {
+            next.pin_check = new_pin_check;
+        }
+        next.credentials.push(StoredCredential {
+            rp_id: rp_id.to_owned(),
+            credential_id: cred_id_b64,
+            user_id,
+            public_key_cose: b64url_encode(&cose_key),
+            sign_count: 0,
+            created_at: now_unix(),
+            key: StoredKeyMaterial::Encrypted(encrypted_key),
+        });
+        save_store_file(&self.path, &next)?;
+        let old = std::mem::replace(&mut *guard, next);
+        drop(guard);
+        drop(old);
+
+        Ok(response)
+    }
+
+    fn get_encrypted_vault(
+        &self,
+        canonical_origin: &str,
+        rp_id: &str,
+        challenge_b64: &str,
+        target_cred_id: &str,
+        pin_provider: &dyn PinProvider,
+    ) -> Result<GetResponse, PasskeyError> {
+        let pin = pin_provider.request_pin(&PinPromptRequest {
+            kind: PinPromptKind::UnlockForGet,
+            origin: canonical_origin.to_owned(),
+            rp_id: rp_id.to_owned(),
+            linux_helper_hint: cfg!(target_os = "linux") && self.enable_os_backends,
+        })?;
+        validate_pin(&pin)?;
 
         let mut guard = self.lock();
         let idx = guard
@@ -626,48 +915,259 @@ impl PasskeyStore {
             .position(|c| c.rp_id == rp_id && c.credential_id == target_cred_id)
             .ok_or(PasskeyError::NoLocalCredential)?;
 
+        let StoredKeyMaterial::Encrypted(ref blob) = guard.credentials[idx].key else {
+            return Err(PasskeyError::Store(
+                "unexpected credential storage tier".to_owned(),
+            ));
+        };
+
         let next_count = guard.credentials[idx]
             .sign_count
             .checked_add(1)
             .ok_or_else(|| PasskeyError::Store("passkey sign counter overflow".to_owned()))?;
 
-        let pkcs8_bytes = Zeroizing::new(b64url_decode(
-            &guard.credentials[idx].pkcs8_der.der_b64,
-            "pkcs8_der",
-        )?);
+        let aad = credential_aad(rp_id, target_cred_id);
+        let pkcs8_bytes = decrypt_blob(blob, &pin, &aad)
+            .map_err(|_| PasskeyError::NotAllowed("Incorrect passkey PIN.".to_owned()))?;
+        drop(pin);
+
         let signing_key = SigningKey::from_pkcs8_der(&pkcs8_bytes)
             .map_err(|e| PasskeyError::Store(format!("corrupt stored P-256 key: {e}")))?;
+        drop(pkcs8_bytes);
 
-        // authData = SHA256(rp_id) || 0x05 (UP|UV) || sign_count.to_be_bytes()
-        let rp_hash = Sha256::digest(rp_id.as_bytes());
-        let mut auth_data = Vec::with_capacity(37);
-        auth_data.extend_from_slice(&rp_hash);
-        auth_data.push(FLAGS_GET);
-        auth_data.extend_from_slice(&next_count.to_be_bytes());
-
-        let client_data_json =
-            serialize_client_data("webauthn.get", &challenge_b64, &canonical_origin)?;
-        let client_data_hash = Sha256::digest(&client_data_json);
-
-        let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
-        signed_payload.extend_from_slice(&auth_data);
-        signed_payload.extend_from_slice(&client_data_hash);
-
-        let sig: Signature = signing_key.sign(&signed_payload);
+        let parts = build_assertion_payload(canonical_origin, rp_id, challenge_b64, next_count)?;
+        let sig: Signature = signing_key.sign(&parts.signed_payload);
         let der_sig = sig.to_der();
+        drop(signing_key);
 
-        // Advance and persist monotonic sign_count atomically BEFORE returning.
-        guard.credentials[idx].sign_count = next_count;
-        self.save_locked(&guard)?;
+        // Clone-then-save rollback: only commit incremented sign_count after atomic write succeeds.
+        let mut next = guard.clone();
+        next.credentials[idx].sign_count = next_count;
+        save_store_file(&self.path, &next)?;
+        let old = std::mem::replace(&mut *guard, next);
+        drop(guard);
+        drop(old);
 
         Ok(GetResponse {
-            id: target_cred_id.clone(),
-            raw_id: target_cred_id,
+            id: target_cred_id.to_owned(),
+            raw_id: target_cred_id.to_owned(),
             kind: "public-key".to_owned(),
             response: AssertionResponse {
-                authenticator_data: b64url_encode(&auth_data),
-                client_data_json: b64url_encode(&client_data_json),
+                authenticator_data: b64url_encode(&parts.auth_data),
+                client_data_json: b64url_encode(&parts.client_data_json),
                 signature: b64url_encode(der_sig.as_bytes()),
+                user_handle: None,
+            },
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_via_linux_helper(
+        &self,
+        canonical_origin: &str,
+        rp_id: &str,
+        user_id: Option<String>,
+        options: &CreateOptions,
+        excluded: &[Vec<u8>],
+    ) -> Result<CreateResponse, PasskeyError> {
+        let resp = crate::linux_helper::invoke_create(canonical_origin, options)?;
+        let cose_b64 = extract_cose_from_attestation(&resp.response.attestation_object)?;
+
+        // Persist non-secret index marker so status/NoLocalCredential never triggers pkexec.
+        let mut guard = self.lock();
+        if !excluded.is_empty() && has_excluded(&guard.credentials, rp_id, excluded) {
+            return Err(PasskeyError::InvalidState(
+                "A desktop passkey for this hub is already enrolled.".to_owned(),
+            ));
+        }
+        let mut next = guard.clone();
+        next.credentials.push(StoredCredential {
+            rp_id: rp_id.to_owned(),
+            credential_id: resp.id.clone(),
+            user_id,
+            public_key_cose: cose_b64,
+            sign_count: 0,
+            created_at: now_unix(),
+            key: StoredKeyMaterial::LinuxHelper,
+        });
+        save_store_file(&self.path, &next)?;
+        let old = std::mem::replace(&mut *guard, next);
+        drop(guard);
+        drop(old);
+        Ok(resp)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_create_secure_enclave(
+        &self,
+        canonical_origin: &str,
+        rp_id: &str,
+        challenge_b64: &str,
+        user_id: Option<String>,
+        excluded: &[Vec<u8>],
+    ) -> Result<CreateResponse, SeCreateErr> {
+        use security_framework::access_control::{ProtectionMode, SecAccessControl};
+        use security_framework::item::Location;
+        use security_framework::key::{GenerateKeyOptions, KeyType, SecKey, Token};
+        use security_framework_sys::access_control::{
+            kSecAccessControlPrivateKeyUsage, kSecAccessControlUserPresence,
+        };
+
+        let cred_id = random_credential_id().map_err(SeCreateErr::Fatal)?;
+        let cred_id_b64 = b64url_encode(&cred_id);
+        let key_label = format!("dev.mxtp.passkey.{cred_id_b64}");
+
+        let access = SecAccessControl::create_with_protection(
+            Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+            kSecAccessControlUserPresence | kSecAccessControlPrivateKeyUsage,
+        )
+        .map_err(|_| SeCreateErr::Unavailable)?;
+
+        let mut opts = GenerateKeyOptions::default();
+        opts.set_key_type(KeyType::ec_sec_prime_random())
+            .set_size_in_bits(256)
+            .set_token(Token::SecureEnclave)
+            .set_location(Location::DataProtectionKeychain)
+            .set_label(&key_label)
+            .set_access_control(access);
+
+        let priv_key = SecKey::new(&opts).map_err(|_| SeCreateErr::Unavailable)?;
+
+        let pub_key = priv_key.public_key().ok_or_else(|| {
+            let _ = priv_key.delete();
+            SeCreateErr::Fatal(PasskeyError::Store(
+                "Secure Enclave key missing public key".to_owned(),
+            ))
+        })?;
+        let raw_pub = pub_key.external_representation().ok_or_else(|| {
+            let _ = priv_key.delete();
+            SeCreateErr::Fatal(PasskeyError::Store(
+                "Secure Enclave public key export failed".to_owned(),
+            ))
+        })?;
+        let pub_bytes = raw_pub.bytes();
+        if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
+            let _ = priv_key.delete();
+            return Err(SeCreateErr::Fatal(PasskeyError::Store(
+                "unexpected Secure Enclave P-256 public key format".to_owned(),
+            )));
+        }
+        let cose_key =
+            encode_es256_cose_key(&pub_bytes[1..33], &pub_bytes[33..65]).map_err(|e| {
+                let _ = priv_key.delete();
+                SeCreateErr::Fatal(e)
+            })?;
+
+        let response =
+            build_create_response(canonical_origin, rp_id, challenge_b64, &cred_id, &cose_key)
+                .map_err(|e| {
+                    let _ = priv_key.delete();
+                    SeCreateErr::Fatal(e)
+                })?;
+
+        let mut guard = self.lock();
+        if !excluded.is_empty() && has_excluded(&guard.credentials, rp_id, excluded) {
+            let _ = priv_key.delete();
+            return Err(SeCreateErr::Fatal(PasskeyError::InvalidState(
+                "A desktop passkey for this hub is already enrolled.".to_owned(),
+            )));
+        }
+        let mut next = guard.clone();
+        next.credentials.push(StoredCredential {
+            rp_id: rp_id.to_owned(),
+            credential_id: cred_id_b64,
+            user_id,
+            public_key_cose: b64url_encode(&cose_key),
+            sign_count: 0,
+            created_at: now_unix(),
+            key: StoredKeyMaterial::SecureEnclave { label: key_label },
+        });
+        if let Err(e) = save_store_file(&self.path, &next) {
+            let _ = priv_key.delete();
+            return Err(SeCreateErr::Fatal(e));
+        }
+        let old = std::mem::replace(&mut *guard, next);
+        drop(guard);
+        drop(old);
+        Ok(response)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn get_secure_enclave(
+        &self,
+        canonical_origin: &str,
+        rp_id: &str,
+        challenge_b64: &str,
+        target_cred_id: &str,
+        label: &str,
+    ) -> Result<GetResponse, PasskeyError> {
+        use security_framework::item::{ItemSearchOptions, KeyClass, Reference, SearchResult};
+        use security_framework::key::Algorithm;
+
+        let results = ItemSearchOptions::new()
+            .key_class(KeyClass::private())
+            .label(label)
+            .ignore_legacy_keychains()
+            .load_refs(true)
+            .search()
+            .map_err(|_| {
+                PasskeyError::NotAllowed("Secure Enclave passkey could not be loaded.".to_owned())
+            })?;
+        let sec_key = results
+            .into_iter()
+            .find_map(|r| match r {
+                SearchResult::Ref(Reference::Key(k)) => Some(k),
+                _ => None,
+            })
+            .ok_or(PasskeyError::NoLocalCredential)?;
+
+        let next_count = {
+            let guard = self.lock();
+            let cred = guard
+                .credentials
+                .iter()
+                .find(|c| c.rp_id == rp_id && c.credential_id == target_cred_id)
+                .ok_or(PasskeyError::NoLocalCredential)?;
+            cred.sign_count
+                .checked_add(1)
+                .ok_or_else(|| PasskeyError::Store("passkey sign counter overflow".to_owned()))?
+        };
+
+        let parts = build_assertion_payload(canonical_origin, rp_id, challenge_b64, next_count)?;
+
+        // SecKeyCreateSignature triggers native macOS Touch ID / user presence automatically.
+        let der_sig = sec_key
+            .create_signature(
+                Algorithm::ECDSASignatureMessageX962SHA256,
+                &parts.signed_payload,
+            )
+            .map_err(|_| {
+                PasskeyError::NotAllowed(
+                    "Touch ID verification was cancelled or failed.".to_owned(),
+                )
+            })?;
+
+        let mut guard = self.lock();
+        let idx = guard
+            .credentials
+            .iter()
+            .position(|c| c.rp_id == rp_id && c.credential_id == target_cred_id)
+            .ok_or(PasskeyError::NoLocalCredential)?;
+        let mut next = guard.clone();
+        next.credentials[idx].sign_count = next_count;
+        save_store_file(&self.path, &next)?;
+        let old = std::mem::replace(&mut *guard, next);
+        drop(guard);
+        drop(old);
+
+        Ok(GetResponse {
+            id: target_cred_id.to_owned(),
+            raw_id: target_cred_id.to_owned(),
+            kind: "public-key".to_owned(),
+            response: AssertionResponse {
+                authenticator_data: b64url_encode(&parts.auth_data),
+                client_data_json: b64url_encode(&parts.client_data_json),
+                signature: b64url_encode(&der_sig),
                 user_handle: None,
             },
         })
@@ -678,22 +1178,141 @@ impl PasskeyStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
 
-    fn save_locked(&self, file: &StoreFile) -> Result<(), PasskeyError> {
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| PasskeyError::Store("passkey store path has no parent".to_owned()))?;
-        ensure_private_dir(dir)?;
-        ensure_not_symlink(&self.path, "passkey store file")?;
+#[cfg(target_os = "macos")]
+enum SeCreateErr {
+    Unavailable,
+    Fatal(PasskeyError),
+}
 
-        let bytes = Zeroizing::new(
-            serde_json::to_vec_pretty(file)
-                .map_err(|e| PasskeyError::Store(format!("couldn't serialize store: {e}")))?,
-        );
-        write_private_atomic(&self.path, &bytes)
-            .map_err(|e| PasskeyError::Store(format!("couldn't write passkey store: {e}")))
+fn validate_pin(pin: &str) -> Result<(), PasskeyError> {
+    if pin.chars().count() < MIN_PIN_LEN {
+        return Err(PasskeyError::InvalidInput(format!(
+            "Passkey PIN/passphrase must be at least {MIN_PIN_LEN} characters."
+        )));
     }
+    Ok(())
+}
+
+fn credential_aad(rp_id: &str, credential_id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(20 + rp_id.len() + credential_id.len());
+    aad.extend_from_slice(b"mixtape-passkey-v2\0");
+    aad.extend_from_slice(rp_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(credential_id.as_bytes());
+    aad
+}
+
+fn derive_vault_key(
+    pin: &str,
+    salt: &[u8],
+    kdf: KdfParams,
+) -> Result<Zeroizing<[u8; 32]>, PasskeyError> {
+    let params = ArgonParams::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
+        .map_err(|e| PasskeyError::Store(format!("invalid Argon2id parameters: {e}")))?;
+    let argon2 = Argon2::new(ArgonAlg::Argon2id, ArgonVersion::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(pin.as_bytes(), salt, key.as_mut())
+        .map_err(|e| PasskeyError::Store(format!("Argon2id key derivation failed: {e}")))?;
+    Ok(key)
+}
+
+fn encrypt_blob(
+    plaintext: &[u8],
+    pin: &str,
+    aad: &[u8],
+    kdf: KdfParams,
+) -> Result<EncryptedBlob, PasskeyError> {
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::fill(&mut salt)
+        .map_err(|e| PasskeyError::Store(format!("OS randomness failed: {e}")))?;
+    getrandom::fill(&mut nonce_bytes)
+        .map_err(|e| PasskeyError::Store(format!("OS randomness failed: {e}")))?;
+
+    let key_bytes = derive_vault_key(pin, &salt, kdf)?;
+    let cipher = Aes256Gcm::new_from_slice(key_bytes.as_ref())
+        .map_err(|_| PasskeyError::Store("invalid AES-256-GCM key length".to_owned()))?;
+    drop(key_bytes);
+
+    let nonce = Nonce::from(nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| PasskeyError::Store("AEAD encryption failed".to_owned()))?;
+
+    Ok(EncryptedBlob {
+        salt: b64url_encode(&salt),
+        nonce: b64url_encode(&nonce_bytes),
+        ciphertext: b64url_encode(&ciphertext),
+        m_cost_kib: kdf.m_cost_kib,
+        t_cost: kdf.t_cost,
+        p_cost: kdf.p_cost,
+    })
+}
+
+fn decrypt_blob(
+    blob: &EncryptedBlob,
+    pin: &str,
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, PasskeyError> {
+    let salt = b64url_decode(&blob.salt, "salt")?;
+    let nonce_bytes = b64url_decode(&blob.nonce, "nonce")?;
+    let ciphertext = b64url_decode(&blob.ciphertext, "ciphertext")?;
+    if salt.len() != 16 || nonce_bytes.len() != 12 {
+        return Err(PasskeyError::Store(
+            "corrupt encrypted vault entry".to_owned(),
+        ));
+    }
+    let kdf = KdfParams {
+        m_cost_kib: blob.m_cost_kib,
+        t_cost: blob.t_cost,
+        p_cost: blob.p_cost,
+    };
+    let key_bytes = derive_vault_key(pin, &salt, kdf)?;
+    let cipher = Aes256Gcm::new_from_slice(key_bytes.as_ref())
+        .map_err(|_| PasskeyError::Store("invalid AES-256-GCM key length".to_owned()))?;
+    drop(key_bytes);
+
+    let nonce_arr: [u8; 12] = nonce_bytes
+        .try_into()
+        .map_err(|_| PasskeyError::Store("corrupt nonce length".to_owned()))?;
+    let nonce = Nonce::from(nonce_arr);
+    let plaintext = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| PasskeyError::NotAllowed("Incorrect passkey PIN.".to_owned()))?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+fn verify_pin_check(check: &EncryptedBlob, pin: &str) -> Result<(), PasskeyError> {
+    let decrypted = decrypt_blob(check, pin, PIN_CHECK_AAD)?;
+    if decrypted.as_slice() != PIN_CHECK_CANARY {
+        return Err(PasskeyError::NotAllowed(
+            "Incorrect passkey PIN.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn has_excluded(creds: &[StoredCredential], rp_id: &str, excluded: &[Vec<u8>]) -> bool {
+    creds.iter().any(|c| {
+        c.rp_id == rp_id
+            && b64url_decode(&c.credential_id, "credential_id")
+                .is_ok_and(|id| excluded.contains(&id))
+    })
 }
 
 fn find_matching_credential<'a>(
@@ -716,7 +1335,7 @@ fn find_matching_credential<'a>(
 /// - Host must be a domain name (never an IP literal)
 /// - Scheme must be `https`, or `http` ONLY for `localhost`
 /// - When `requested_rp_id` is supplied, it must strictly equal `origin`'s hostname.
-fn validate_origin_and_rp(
+pub(crate) fn validate_origin_and_rp(
     origin: &str,
     requested_rp_id: Option<&str>,
 ) -> Result<(String, String), PasskeyError> {
@@ -765,7 +1384,7 @@ fn validate_origin_and_rp(
     Ok((canonical, rp_id))
 }
 
-fn validate_challenge(challenge: &str) -> Result<Vec<u8>, PasskeyError> {
+pub(crate) fn validate_challenge(challenge: &str) -> Result<Vec<u8>, PasskeyError> {
     let bytes = b64url_decode(challenge, "challenge")?;
     if bytes.is_empty() || bytes.len() > MAX_CHALLENGE_LEN {
         return Err(PasskeyError::InvalidInput(
@@ -775,7 +1394,14 @@ fn validate_challenge(challenge: &str) -> Result<Vec<u8>, PasskeyError> {
     Ok(bytes)
 }
 
-fn generate_p256_signing_key() -> Result<SigningKey, PasskeyError> {
+pub(crate) fn random_credential_id() -> Result<[u8; CREDENTIAL_ID_LEN], PasskeyError> {
+    let mut cred_id = [0u8; CREDENTIAL_ID_LEN];
+    getrandom::fill(&mut cred_id)
+        .map_err(|e| PasskeyError::Store(format!("OS randomness failed: {e}")))?;
+    Ok(cred_id)
+}
+
+pub(crate) fn generate_p256_signing_key() -> Result<SigningKey, PasskeyError> {
     let mut raw = Zeroizing::new([0u8; 32]);
     for _ in 0..16 {
         getrandom::fill(raw.as_mut())
@@ -789,9 +1415,21 @@ fn generate_p256_signing_key() -> Result<SigningKey, PasskeyError> {
     ))
 }
 
+pub(crate) fn cose_key_from_signing_key(signing_key: &SigningKey) -> Result<Vec<u8>, PasskeyError> {
+    let verifying_key = signing_key.verifying_key();
+    let point = verifying_key.to_sec1_point(false);
+    let x = point
+        .x()
+        .ok_or_else(|| PasskeyError::Store("missing P-256 x coordinate".to_owned()))?;
+    let y = point
+        .y()
+        .ok_or_else(|| PasskeyError::Store("missing P-256 y coordinate".to_owned()))?;
+    encode_es256_cose_key(x.as_slice(), y.as_slice())
+}
+
 /// Encodes a P-256 public key as a canonical CBOR `COSE_Key` map:
 /// `{ 1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x(32), -3: y(32) }`.
-fn encode_es256_cose_key(x: &[u8], y: &[u8]) -> Result<Vec<u8>, PasskeyError> {
+pub(crate) fn encode_es256_cose_key(x: &[u8], y: &[u8]) -> Result<Vec<u8>, PasskeyError> {
     if x.len() != 32 || y.len() != 32 {
         return Err(PasskeyError::Store(
             "unexpected P-256 coordinate length".to_owned(),
@@ -823,7 +1461,7 @@ fn encode_es256_cose_key(x: &[u8], y: &[u8]) -> Result<Vec<u8>, PasskeyError> {
 }
 
 /// Encodes `attestationObject = CBOR({ "fmt": "none", "attStmt": {}, "authData": auth_data })`.
-fn encode_none_attestation(auth_data: &[u8]) -> Result<Vec<u8>, PasskeyError> {
+pub(crate) fn encode_none_attestation(auth_data: &[u8]) -> Result<Vec<u8>, PasskeyError> {
     let map = CborValue::Map(vec![
         (
             CborValue::Text("fmt".to_owned()),
@@ -844,7 +1482,104 @@ fn encode_none_attestation(auth_data: &[u8]) -> Result<Vec<u8>, PasskeyError> {
     Ok(out)
 }
 
-fn serialize_client_data(
+pub(crate) fn build_create_response(
+    canonical_origin: &str,
+    rp_id: &str,
+    challenge_b64: &str,
+    cred_id: &[u8],
+    cose_key: &[u8],
+) -> Result<CreateResponse, PasskeyError> {
+    let rp_hash = Sha256::digest(rp_id.as_bytes());
+    let mut auth_data = Vec::with_capacity(32 + 1 + 4 + 16 + 2 + cred_id.len() + cose_key.len());
+    auth_data.extend_from_slice(&rp_hash);
+    auth_data.push(FLAGS_CREATE);
+    auth_data.extend_from_slice(&0u32.to_be_bytes());
+    auth_data.extend_from_slice(&[0u8; 16]);
+    let cred_len = u16::try_from(cred_id.len())
+        .map_err(|_| PasskeyError::Store("credential id length overflow".to_owned()))?;
+    auth_data.extend_from_slice(&cred_len.to_be_bytes());
+    auth_data.extend_from_slice(cred_id);
+    auth_data.extend_from_slice(cose_key);
+
+    let attestation_object = encode_none_attestation(&auth_data)?;
+    let client_data_json =
+        serialize_client_data("webauthn.create", challenge_b64, canonical_origin)?;
+    let cred_id_b64 = b64url_encode(cred_id);
+
+    Ok(CreateResponse {
+        id: cred_id_b64.clone(),
+        raw_id: cred_id_b64,
+        kind: "public-key".to_owned(),
+        response: AttestationResponse {
+            attestation_object: b64url_encode(&attestation_object),
+            client_data_json: b64url_encode(&client_data_json),
+            transports: vec!["internal".to_owned()],
+        },
+    })
+}
+
+pub(crate) struct AssertionParts {
+    pub auth_data: Vec<u8>,
+    pub client_data_json: Vec<u8>,
+    pub signed_payload: Vec<u8>,
+}
+
+pub(crate) fn build_assertion_payload(
+    canonical_origin: &str,
+    rp_id: &str,
+    challenge_b64: &str,
+    sign_count: u32,
+) -> Result<AssertionParts, PasskeyError> {
+    let rp_hash = Sha256::digest(rp_id.as_bytes());
+    let mut auth_data = Vec::with_capacity(37);
+    auth_data.extend_from_slice(&rp_hash);
+    auth_data.push(FLAGS_GET);
+    auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+    let client_data_json = serialize_client_data("webauthn.get", challenge_b64, canonical_origin)?;
+    let client_data_hash = Sha256::digest(&client_data_json);
+
+    let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
+    signed_payload.extend_from_slice(&auth_data);
+    signed_payload.extend_from_slice(&client_data_hash);
+
+    Ok(AssertionParts {
+        auth_data,
+        client_data_json,
+        signed_payload,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn extract_cose_from_attestation(att_b64: &str) -> Result<String, PasskeyError> {
+    let bytes = b64url_decode(att_b64, "attestationObject")?;
+    let val: CborValue = ciborium::from_reader(bytes.as_slice())
+        .map_err(|_| PasskeyError::Store("helper returned invalid attestation CBOR".to_owned()))?;
+    let CborValue::Map(entries) = val else {
+        return Err(PasskeyError::Store(
+            "helper attestation is not a CBOR map".to_owned(),
+        ));
+    };
+    let auth_data = entries
+        .into_iter()
+        .find_map(|(k, v)| match (k, v) {
+            (CborValue::Text(s), CborValue::Bytes(b)) if s == "authData" => Some(b),
+            _ => None,
+        })
+        .ok_or_else(|| PasskeyError::Store("helper attestation missing authData".to_owned()))?;
+    if auth_data.len() < 55 {
+        return Err(PasskeyError::Store("helper authData too short".to_owned()));
+    }
+    let cred_len = usize::from(u16::from_be_bytes([auth_data[53], auth_data[54]]));
+    if auth_data.len() <= 55 + cred_len {
+        return Err(PasskeyError::Store(
+            "helper authData missing COSE key".to_owned(),
+        ));
+    }
+    Ok(b64url_encode(&auth_data[55 + cred_len..]))
+}
+
+pub(crate) fn serialize_client_data(
     kind: &str,
     challenge_b64: &str,
     origin: &str,
@@ -859,13 +1594,13 @@ fn serialize_client_data(
         .map_err(|e| PasskeyError::Store(format!("couldn't encode clientDataJSON: {e}")))
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), PasskeyError> {
+pub(crate) fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), PasskeyError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -883,7 +1618,59 @@ fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), PasskeyError> {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), PasskeyError> {
+/// Opens an existing private file with `O_NOFOLLOW` on Unix (eliminating symlink TOCTOU)
+/// and verifies it is a regular file with no group/other permission bits (`mode & 0o077 == 0`).
+pub(crate) fn open_private_file_read(
+    path: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>, PasskeyError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(PasskeyError::Store(format!(
+                "refusing symlink for passkey store file: {}",
+                path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(PasskeyError::Store(format!(
+                "couldn't open passkey store: {e}"
+            )));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| PasskeyError::Store(format!("couldn't stat passkey store: {e}")))?;
+    if !meta.is_file() {
+        return Err(PasskeyError::Store(
+            "passkey store path is not a regular file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(PasskeyError::Store(format!(
+                "refusing passkey store with overly permissive mode {mode:04o} (expected 0600)"
+            )));
+        }
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut buf)
+        .map_err(|e| PasskeyError::Store(format!("couldn't read passkey store: {e}")))?;
+    Ok(Some(buf))
+}
+
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), PasskeyError> {
     ensure_not_symlink(dir, "state directory")?;
     #[cfg(unix)]
     {
@@ -906,9 +1693,24 @@ fn ensure_private_dir(dir: &Path) -> Result<(), PasskeyError> {
     Ok(())
 }
 
+fn save_store_file(path: &Path, file: &StoreFile) -> Result<(), PasskeyError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| PasskeyError::Store("passkey store path has no parent".to_owned()))?;
+    ensure_private_dir(dir)?;
+    ensure_not_symlink(path, "passkey store file")?;
+
+    let bytes = Zeroizing::new(
+        serde_json::to_vec_pretty(file)
+            .map_err(|e| PasskeyError::Store(format!("couldn't serialize store: {e}")))?,
+    );
+    write_private_atomic(path, &bytes)
+        .map_err(|e| PasskeyError::Store(format!("couldn't write passkey store: {e}")))
+}
+
 /// Atomically writes `bytes` to `path` with mode `0600` (on Unix) using a fresh
 /// `create_new` temp file beside `path`, `sync_all`, rename, and parent dir sync.
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -952,23 +1754,23 @@ mod tests {
     use super::*;
 
     #[derive(Debug)]
-    struct CountingVerifier {
+    struct StaticPinProvider {
         calls: AtomicUsize,
-        result: Result<(), VerifyError>,
+        result: Result<String, PasskeyError>,
     }
 
-    impl CountingVerifier {
-        fn allow() -> Self {
+    impl StaticPinProvider {
+        fn pin(pin: &str) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
-                result: Ok(()),
+                result: Ok(pin.to_owned()),
             }
         }
 
         fn cancel() -> Self {
             Self {
                 calls: AtomicUsize::new(0),
-                result: Err(VerifyError::Cancelled),
+                result: Err(PasskeyError::NotAllowed("cancelled".to_owned())),
             }
         }
 
@@ -977,10 +1779,10 @@ mod tests {
         }
     }
 
-    impl UserVerifier for CountingVerifier {
-        fn verify_user(&self, _reason: &str) -> Result<(), VerifyError> {
+    impl PinProvider for StaticPinProvider {
+        fn request_pin(&self, _req: &PinPromptRequest) -> Result<Zeroizing<String>, PasskeyError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.result.clone()
+            self.result.clone().map(Zeroizing::new)
         }
     }
 
@@ -1008,65 +1810,62 @@ mod tests {
     #[test]
     fn rejects_mismatched_rp_id_ip_non_https_and_empty_challenge() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = PasskeyStore::open(tmp.path().join("passkeys.json")).unwrap();
-        let verifier = CountingVerifier::allow();
+        let store =
+            PasskeyStore::open_vault_only(tmp.path().join("passkeys.json"), KdfParams::TESTING)
+                .unwrap();
+        let pin = StaticPinProvider::pin("123456");
 
-        // RP mismatch (phishing)
         let err = store
             .create(
                 "https://hub.example.ts.net:7443",
                 &sample_create_opts("evil.example"),
-                &verifier,
+                &pin,
             )
             .unwrap_err();
         assert!(matches!(err, PasskeyError::Security(_)), "{err:?}");
 
-        // IP origin
         let err = store
             .create(
                 "https://127.0.0.1:7443",
                 &sample_create_opts("127.0.0.1"),
-                &verifier,
+                &pin,
             )
             .unwrap_err();
         assert!(matches!(err, PasskeyError::Security(_)), "{err:?}");
 
-        // Plain HTTP non-localhost
         let err = store
             .create(
                 "http://hub.example.ts.net:7443",
                 &sample_create_opts("hub.example.ts.net"),
-                &verifier,
+                &pin,
             )
             .unwrap_err();
         assert!(matches!(err, PasskeyError::Security(_)), "{err:?}");
 
-        // Empty challenge
         let mut empty = sample_create_opts("hub.example.ts.net");
         empty.challenge = String::new();
         let err = store
-            .create("https://hub.example.ts.net:7443", &empty, &verifier)
+            .create("https://hub.example.ts.net:7443", &empty, &pin)
             .unwrap_err();
         assert!(matches!(err, PasskeyError::InvalidInput(_)), "{err:?}");
+        assert_eq!(pin.count(), 0);
 
-        // None of the invalid requests should ever prompt the OS biometric dialog.
-        assert_eq!(verifier.count(), 0);
-
-        // http://localhost is permitted for local dev/testing.
         let ok = store.create(
             "http://localhost:8080",
             &sample_create_opts("localhost"),
-            &verifier,
+            &pin,
         );
         assert!(ok.is_ok(), "{ok:?}");
-        assert_eq!(verifier.count(), 1);
+        assert_eq!(pin.count(), 1);
     }
 
     #[test]
     fn no_local_credential_returns_immediately_without_prompting() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = PasskeyStore::open(tmp.path().join("passkeys.json")).unwrap();
-        let verifier = CountingVerifier::allow();
+        let store =
+            PasskeyStore::open_vault_only(tmp.path().join("passkeys.json"), KdfParams::TESTING)
+                .unwrap();
+        let pin = StaticPinProvider::pin("123456");
 
         let opts = GetOptions {
             challenge: b64url_encode(b"challenge-bytes-1234567890"),
@@ -1079,18 +1878,18 @@ mod tests {
             timeout: Some(60_000),
         };
         let err = store
-            .get("https://hub.example.ts.net:7443", &opts, &verifier)
+            .get("https://hub.example.ts.net:7443", &opts, &pin)
             .unwrap_err();
         assert_eq!(err, PasskeyError::NoLocalCredential);
-        assert_eq!(verifier.count(), 0);
+        assert_eq!(pin.count(), 0);
     }
 
     #[test]
-    fn denied_verifier_fails_closed_without_persisting_or_signing() {
+    fn cancelled_pin_fails_closed_without_persisting() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("state/passkeys.json");
-        let store = PasskeyStore::open(path.clone()).unwrap();
-        let cancel = CountingVerifier::cancel();
+        let store = PasskeyStore::open_vault_only(path.clone(), KdfParams::TESTING).unwrap();
+        let cancel = StaticPinProvider::cancel();
 
         let err = store
             .create(
@@ -1100,26 +1899,26 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, PasskeyError::NotAllowed(_)));
-        assert!(!path.exists(), "must not persist key when verifier cancels");
+        assert!(!path.exists());
         assert!(!store.has_credential_for("hub.example.ts.net", &[]));
     }
 
     #[cfg(unix)]
     #[test]
-    fn refuses_symlink_store_and_enforces_0600_0700_permissions() {
+    fn enforces_o_nofollow_and_rejects_0644_vault_file() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         let path = state_dir.join("passkeys.json");
-        let store = PasskeyStore::open(path.clone()).unwrap();
-        let verifier = CountingVerifier::allow();
+        let store = PasskeyStore::open_vault_only(path.clone(), KdfParams::TESTING).unwrap();
+        let pin = StaticPinProvider::pin("correct-horse-pin");
 
         store
             .create(
                 "https://hub.example.ts.net:7443",
                 &sample_create_opts("hub.example.ts.net"),
-                &verifier,
+                &pin,
             )
             .unwrap();
 
@@ -1132,10 +1931,18 @@ mod tests {
             0o600
         );
 
-        // Symlinked file is refused on open.
+        // Symlink refused via O_NOFOLLOW.
         let link = tmp.path().join("link-passkeys.json");
         symlink(&path, &link).unwrap();
-        let err = PasskeyStore::open(link).unwrap_err();
+        let err = PasskeyStore::open_vault_only(link, KdfParams::TESTING).unwrap_err();
         assert!(matches!(err, PasskeyError::Store(_)), "{err:?}");
+
+        // Overly permissive mode (0644) refused on open.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = PasskeyStore::open_vault_only(path, KdfParams::TESTING).unwrap_err();
+        assert!(
+            matches!(&err, PasskeyError::Store(m) if m.contains("0644")),
+            "{err:?}"
+        );
     }
 }

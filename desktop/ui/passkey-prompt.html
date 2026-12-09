@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mixtape · Passkey</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="theme.js"></script>
+  <script src="passkey-prompt.js" defer></script>
+</head>
+<body>
+  <div class="trim" aria-hidden="true"></div>
+  <main>
+    <div class="sheet">
+      <div class="sheet-head">
+        <img class="mark" src="mark.svg" alt="" width="24" height="24">
+        <h2 id="prompt-title">Verify Mixtape passkey</h2>
+      </div>
+      <div class="sheet-body">
+        <p class="muted" id="prompt-lede">Unlock your Mixtape Desktop passkey vault.</p>
+        <p class="mono" id="prompt-origin"></p>
+
+        <form id="prompt-form" novalidate>
+          <label class="field" for="pin-input">
+            <span id="pin-label">Unlock PIN or passphrase</span>
+            <input id="pin-input" type="password" autocomplete="off" spellcheck="false" minlength="6" required autofocus>
+          </label>
+
+          <label class="field" for="pin-confirm" id="pin-confirm-wrap" hidden>
+            <span>Confirm PIN or passphrase</span>
+            <input id="pin-confirm" type="password" autocomplete="off" spellcheck="false" minlength="6">
+          </label>
+
+          <p class="notice problem" id="prompt-error" role="alert" hidden></p>
+
+          <p class="muted" id="linux-helper-hint" hidden>
+            Tip: Touch ID is available via the optional Linux Polkit helper (<code>desktop/linux/install-passkey-helper.sh</code>).
+          </p>
+
+          <div class="row-end">
+            <button type="button" class="key" id="prompt-cancel">Cancel</button>
+            <button type="submit" class="key primary" id="prompt-submit">Continue</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

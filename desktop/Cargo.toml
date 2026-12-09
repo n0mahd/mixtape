@@ -19,6 +19,10 @@ path = "src/lib.rs"
 name = "mixtape-desktop"
 path = "src/main.rs"
 
+[[bin]]
+name = "mixtape-passkey-helper"
+path = "src/bin/mixtape_passkey_helper.rs"
+
 [build-dependencies]
 tauri-build = { version = "2.6", features = [] }
 
@@ -27,6 +31,8 @@ tauri-build = { version = "2.6", features = [] }
 # which agents exist. Both are pure (no I/O).
 mixtape-core = { path = "../crates/mixtape-core" }
 mixtape-harness = { path = "../crates/mixtape-harness" }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 base64 = "0.23"
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
 getrandom = "0.4"
@@ -40,6 +46,13 @@ sha2 = "0.11"
 tauri = { version = "2.13", default-features = false, features = ["wry", "compression", "dbus", "tray-icon", "image-png", "x11", "common-controls-v6"] }
 toml = "1"
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3", features = ["OSX_10_15"] }
+security-framework-sys = { version = "2", features = ["OSX_10_15"] }
 
 [dev-dependencies]
 mixtape-signer = { path = "../crates/mixtape-signer" }
