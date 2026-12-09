@@ -3,7 +3,7 @@
 The target is hexagonal, kept lean: a pure core with ports, adapters in their own crates,
 and two binaries that wire them together (decision 0007). The code is part of the way
 there. This page marks what is **built** and what is **planned**; a planned item protects
-nothing yet, so never rely on one. `crates/mixtape-core/tests/architecture_map.rs` fails
+nothing yet, so never rely on one. `crates/mixtape-core/tests/suite/architecture_map.rs` fails
 when this page and the code disagree about which crates exist or which paths it names.
 
 ## Start here
@@ -83,7 +83,7 @@ Built:
 
 | Crate | Role |
 |---|---|
-| `mixtape-core` | Domain types, wire formats and pure rules. No I/O, no tokio, no axum: `crates/mixtape-core/tests/dependency_allowlist.rs` fails if it gains a dependency outside its allowlist. It defines one port so far, `ArtifactStore` (`crates/mixtape-core/src/artifacts/port.rs`), and no use cases yet. |
+| `mixtape-core` | Domain types, wire formats and pure rules. No I/O, no tokio, no axum: `crates/mixtape-core/tests/suite/dependency_allowlist.rs` fails if it gains a dependency outside its allowlist. It defines one port so far, `ArtifactStore` (`crates/mixtape-core/src/artifacts/port.rs`), and no use cases yet. |
 | `mixtape-harness` | One pure format per harness: desired entries + current bytes → new bytes. No I/O. Golden tests on real configs. |
 | `mixtape-fs` | Reads the store, each harness's folders and each project's agent folders; writes edits atomically; `artifacts`, the `ArtifactStore` adapter on disk (with `.zip` in and out behind the hub-only `zip` feature), and `artifact_mirror`, a machine's read-only copy of them; `change`, the one way to commit a change to a store repo or a checkout (lock, branch, clean paths, one commit per repo, everything put back on failure), which the hub and Local Mixtape both call; and `review`, what an update changes from its pinned commits. Writes into a repo go through a cap-std directory handle; the read-only scans of agent folders use plain `std::fs`. |
 | `mixtape-git` | Git through the `git` CLI: commit, push, clone, fetch and checkout of a pinned commit; a pack of one validated tree, or of what it adds to an earlier one (hub), and unpacking one into a staged copy, which may borrow the copy's own objects, before verifying the complete tree and moving it in (mixtaped). Many reads go through one `git cat-file --batch` session (`crates/mixtape-git/src/objects.rs`), and `remote_info` reads a branch, its upstream and remote at once. Updating one of mixtaped's copies moves its old tree aside, hands the caller every difference from the commit last checked out (`refs/mixtape/applied`) to keep, and only then checks out a fresh tree; the copy's files and folders are left read-only. |
@@ -333,7 +333,7 @@ cross-machine memory return"). A machine never commits.
   working bubblewrap starts none (found once at start). The hub's own unit (`deploy/mixtape-hub.service`)
   therefore has no setting that needs a mount namespace (PrivateTmp, ProtectSystem and the
   like): in a user service each maps only the hub's user, so bwrap no longer looks root's
-  and none would start (`crates/mixtape-hub/tests/service_unit.rs`). It starts only from a signed update
+  and none would start (`crates/mixtape-hub/tests/suite/service_unit.rs`). It starts only from a signed update
   the owner was shown, never from a file in the knowledge or public skills repo; the check
   page says where it runs. Setting, replacing or removing a key, and moving one in from an
   agent's file, each need a fresh tap; the page never holds a key.
@@ -357,7 +357,7 @@ manifests and mixtaped's state carry, and `mixtape-verify` checks with.
 
 `Secret<T>` (`crates/mixtape-keystore/src/secret.rs`): no Debug, Display, Serialize or
 Clone, zeroed on drop, reached only through `expose()`, whose production call sites
-`crates/mixtape-gateway/tests/expose_sites.rs` lists.
+`crates/mixtape-gateway/tests/suite/expose_sites.rs` lists.
 
 `Actor` (`crates/mixtape-web/src/change.rs`): who a change is from, and so which commit
 trailer it carries. `Owner` is a passkey session with its CSRF token (`Mixtape-Change:

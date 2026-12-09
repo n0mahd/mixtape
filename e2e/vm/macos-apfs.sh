@@ -67,8 +67,12 @@ status=0
 grep -q "Give the pairing code" "$tmp/install.out" || fail "the script without a code said: $(cat "$tmp/install.out")"
 echo "parsed and ran under /bin/sh"
 
-step "Crate tests on APFS"
-cargo test --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client
+if [ "${MIXTAPE_SKIP_CRATE_TESTS:-0}" = "1" ]; then
+  step "Crate tests on APFS (skipped: MIXTAPE_SKIP_CRATE_TESTS=1)"
+else
+  step "Crate tests on APFS"
+  cargo test --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client
+fi
 
 step "mixtaped against an empty home"
 cargo build --locked -q -p mixtape-client

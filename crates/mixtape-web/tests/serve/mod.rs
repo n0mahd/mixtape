@@ -5,7 +5,7 @@ use mixtape_tailscale::{Peer, Serve};
 use mixtape_web::{Access, AppState, router};
 
 /// The router admitting `login`, with every request arriving as if tailscaled (a
-/// stand-in user id) made the connection. `tests/peer.rs` covers real connections.
+/// stand-in user id) made the connection. `tests/suite/peer.rs` covers real connections.
 pub fn hub(state: AppState, login: &str) -> axum::Router {
     let tailscaled = 4242;
     router(

@@ -1,16 +1,44 @@
 //! Helpers shared by the HTTP tests.
 
+#![allow(dead_code)]
+
 use std::path::Path;
 use std::process::Command;
 
-fn rev(repo: &Path, what: &str) -> String {
+pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
-        .args(["rev-parse", what])
-        .current_dir(repo)
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .unwrap();
-    assert!(out.status.success());
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+pub fn git_trim(dir: &Path, args: &[&str]) -> String {
+    git(dir, args).trim().to_owned()
+}
+
+pub fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn rev(repo: &Path, what: &str) -> String {
+    git_trim(repo, &["rev-parse", what])
 }
 
 /// Makes `state` (a hub's state folder, before its `Writer` opens) hold update 1, pinning

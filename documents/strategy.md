@@ -31,19 +31,19 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   new content holding it byte for byte is kept first (`mixtape-client::keep`); a config file
   is written only if it still holds the bytes it was planned from; and what the plan shows
   (`mixtaped run --dry-run`) names every line, hook or layout that goes. Enforced by
-  `crates/mixtape-client/tests/keep.rs` and `nothing_lost.rs`.
+  `crates/mixtape-client/tests/suite/keep.rs` and `nothing_lost.rs`.
 - Mixtape's local copies (files and folders) are read-only between checkouts, and a copy is
   updated only after everything in it that differs from the commit last checked out there
   (working tree, index or a commit made in it) is kept; if it can't be kept, the copy stays
   as it was. One pass at a time changes them, and each pass first puts back a copy an
   interrupted update left aside, whether or not the hub can be reached.
-  Enforced by `crates/mixtape-client/tests/copies.rs`, `kept_before_update.rs`,
-  `nothing_lost.rs` and `crates/mixtape-git/tests/git.rs`.
+  Enforced by `crates/mixtape-client/tests/suite/copies.rs`, `kept_before_update.rs`,
+  `nothing_lost.rs` and `crates/mixtape-git/tests/suite/git.rs`.
 - A pass with nothing to do writes nothing (decision 0042). What makes idle passes fast is
   kept in memory only, never in a file (decision "Fast mixtaped idle passes and warm apply
   daemon"): a copy is taken as checked without git only when its whole stamp and its
   `HEAD` and applied ref are exactly as a full check left them, and any difference is the
-  full check, keeping first. Enforced by `crates/mixtape-client/tests/run.rs`,
+  full check, keeping first. Enforced by `crates/mixtape-client/tests/suite/run.rs`,
   `nothing_lost.rs` and `warm.rs`.
 - An update is applied only if the owner's passkey signed it — or an active, unexpired
   (or never-expiring) and unrevoked owner-signed delegation signed it within its scope,
@@ -67,7 +67,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   delegation at once, advances the revocation epoch the next update carries, and stays
   paused across sign-ins until the owner resumes it with a passkey tap. Enforced by the
   tests in `crates/mixtape-web/src/distribute/worker.rs`,
-  `crates/mixtape-web/src/delegation.rs` and `crates/mixtape-client/tests/full_delegation.rs`.
+  `crates/mixtape-web/src/delegation.rs` and `crates/mixtape-client/tests/suite/full_delegation.rs`.
 - The hub's two hottest paths stay cheap in git processes: a toggle synced in the
   background at most 18, an owner-signed Send at most 20. Enforced by `crates/mixtape-web/src/fork_budget.rs`.
 - The wake stream (`GET /api/events`) carries only the newest update's number, and
@@ -92,7 +92,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   built-in `mixtape` MCP server (`/gateway/mixtape`) commits changes to git
   (`Mixtape-Change: mcp`) and background sync sends them like any other save while it is
   on. Enforced by `the_hub_runs_a_command_only_from_the_signed_update` in
-  `crates/mixtape-web/src/gateway.rs`, `crates/mixtape-web/tests/core_mcp.rs` and
+  `crates/mixtape-web/src/gateway.rs`, `crates/mixtape-web/tests/suite/core_mcp.rs` and
   `crates/mixtape-web/src/delegation.rs`.
 - An agent writes less than the owner (decision 0109): `/gateway/mixtape` writes no hook
   or script of its own, never sets or keeps an execute bit on what it sends, and refuses a
@@ -101,7 +101,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   named by id and copied from the hub's own scan, byte for byte with its execute bits,
   through the owner's Bring in planners; an item holding a key-shaped line or text the
   scanner flags is left for the owner, and a key moves only through the owner's Import.
-  Enforced by `crates/mixtape-web/tests/core_mcp.rs` and the `core_mcp::write` and
+  Enforced by `crates/mixtape-web/tests/suite/core_mcp.rs` and the `core_mcp::write` and
   `core_mcp::schema` tests in `crates/mixtape-web/src/core_mcp/`.
 - A CLI token is never a passkey: through `/api/admin/*` it commits (`Mixtape-Change:
   cli`), sets MCP keys write-only and can pause background sync, and its changes go out
@@ -115,9 +115,9 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   Convention, helped by `Actor`: an operation the pages and the CLI share takes one.
 - A hub-run MCP server runs only walled off, out of sight of the hub's keystore, state,
   config, home and repos, and dies with its server; without a working bubblewrap none
-  runs. Enforced by `crates/mixtape-gateway/tests/sandbox.rs`,
+  runs. Enforced by `crates/mixtape-gateway/tests/suite/sandbox.rs`,
   `e2e/journeys/security/hub-sandbox.spec.mjs` and, for the hub's unit not breaking
-  bubblewrap, `crates/mixtape-hub/tests/service_unit.rs`.
+  bubblewrap, `crates/mixtape-hub/tests/suite/service_unit.rs`.
 - Project skills belong to their project repo; Mixtape commits edits there (to `main`).
   Enforced by tests in `crates/mixtape-web`.
 - Every front end that writes hooks refuses the same ones: the hub's editor and the CLI
@@ -127,13 +127,13 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `hook_repair` like the owner's Bring in. Enforced by the `core_mcp::write` tests in
   `crates/mixtape-web/src/core_mcp/write.rs` and
   `an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside` in
-  `crates/mixtape-web/tests/core_mcp.rs`.
+  `crates/mixtape-web/tests/suite/core_mcp.rs`.
 - Every state-changing route checks the passkey session and CSRF token (or, on
   `/api/admin/*`, a CLI token) before its handler runs, through the `change::Owner` and
   `admin_api` `Cli` extractors; the passkey ceremonies and the editor's save check by
   hand first. Convention for new routes; the extractor makes it the easy path.
 - The `Tailscale-User-Login` header counts only on connections from tailscaled's user id.
-  Enforced by `crates/mixtape-web/tests/peer.rs` and `e2e/journeys/security/socket.spec.mjs`.
+  Enforced by `crates/mixtape-web/tests/suite/peer.rs` and `e2e/journeys/security/socket.spec.mjs`.
 - A red line on a Machines card is a machine-level sync, trust, or I/O fault to fix on
   that machine, nothing else: notes to bring in go to Home's To review, hooks skipped go
   nowhere on Machines (decision 0089), and skill, instruction, subagent, or hand-configured
@@ -148,10 +148,10 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `a_quiet_machine_is_asleep_unless_its_last_report_says_it_was_failing` in
   `crates/mixtape-web/src/views.rs`,
   `a_global_skill_its_only_project_shadows_shows_on_home_and_skills_not_machines` in
-  `crates/mixtape-web/tests/library.rs`, and
+  `crates/mixtape-web/tests/suite/library.rs`, and
   `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs`.
 - `mixtape-core` stays pure. Enforced by
-  `crates/mixtape-core/tests/dependency_allowlist.rs`.
+  `crates/mixtape-core/tests/suite/dependency_allowlist.rs`.
 - The content scanner's fast paths never change an answer: each skip is a necessary
   condition of the check it skips, and a test-only copy of the plain scanner
   (`crates/mixtape-core/src/scan/oracle.rs`, `crates/mixtape-core/src/catalog/secret/oracle.rs`)
@@ -167,7 +167,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `a_read_begun_before_a_save_never_answers_after_it` and
   `the_light_pages_never_read_the_catalog` in `crates/mixtape-web/src/snapshot.rs`, and
   `the_page_cache_reads_the_store_as_a_fresh_read_would` in
-  `crates/mixtape-fs/tests/store.rs`; that release building takes no cache is convention.
+  `crates/mixtape-fs/tests/suite/store.rs`; that release building takes no cache is convention.
 - Release builds unwind on a panic, never abort: a save rolls back through
   `catch_unwind` (`crates/mixtape-fs/src/change.rs`), background sync survives a panicking
   check and each request's task is isolated. Their size comes from LTO, one codegen unit,
@@ -175,7 +175,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   for post-quantum key exchange), JSON and compression kept at `opt-level = 3` (root
   `Cargo.toml`). Convention; `readelf -S` on a release hub still shows
   `.gcc_except_table`.
-- The docs describe the code. `crates/mixtape-core/tests/architecture_map.rs` checks the
+- The docs describe the code. `crates/mixtape-core/tests/suite/architecture_map.rs` checks the
   crate tables and every repo path the living docs name; `node docs/build.mjs --check`
   checks internal links, MCP tool and CLI noun coverage, and that `docs/public/` matches
   `docs/content/` and `docs/assets/` (enforced in `.github/workflows/ci.yml`); the rest is
@@ -192,7 +192,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   The page's own live parts (`data-live`, `data-poll`, `data-load` in
   `crates/mixtape-web/static/mixtape.js`) fetch only same-origin GETs and never run script
   from what they swap in, and every such form still works as a plain GET without script.
-  Enforced by the tests in `compress.rs`, `crates/mixtape-web/tests/wire.rs`,
+  Enforced by the tests in `compress.rs`, `crates/mixtape-web/tests/suite/wire.rs`,
   `e2e/journeys/security/headers.spec.mjs` and `e2e/journeys/security/live-swap.spec.mjs`.
 - A cookie's value leaves the hub's vault only toward a hub-assigned sink's dedicated
   Chromium browser over UID-checked DevTools, never into git, HTML, a drawer, the admin
@@ -203,20 +203,20 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   non-allowlisted domains and counts never leave a source device (an empty allowlist skips
   opening or decrypting browser databases entirely) and are dropped and pruned from hub
   state. The hub's own host and `__Host-mixtape` are never synced.
-  Enforced by `crates/mixtape-web/tests/cookies.rs` (canary values searched for in the
+  Enforced by `crates/mixtape-web/tests/suite/cookies.rs` (canary values searched for in the
   answers and in every file under the hub's state) and the `.expose()` list in
-  `crates/mixtape-gateway/tests/expose_sites.rs`.
+  `crates/mixtape-gateway/tests/suite/expose_sites.rs`.
 - An artifact never runs on the hub's origin with `allow-same-origin`, and the public
   artifact listener serves no hub route and reads or sets no cookie (decision 0111).
   Enforced by `crates/mixtape-web/src/artifacts/gate.rs`'s tests and
-  `crates/mixtape-web/tests/artifacts.rs`.
+  `crates/mixtape-web/tests/suite/artifacts.rs`.
 - An agent's publish never moves `live` on a public or shared artifact: it lands in
   preview for the owner to promote, and an agent never changes who sees an artifact.
   Enforced by `mixtape_core::artifacts::policy::may`, which the store checks on every
-  change, and `crates/mixtape-web/tests/artifacts_api.rs`.
+  change, and `crates/mixtape-web/tests/suite/artifacts_api.rs`.
 - Artifacts are data: never in git, never in a signed update, never placed in a harness
   folder, never executable (blobs 0444, the mirror's folders 0555). Only the switch,
-  `mixtape/artifacts.toml`, is in git. Enforced by `crates/mixtape-fs/tests/artifact_mirror.rs`
+  `mixtape/artifacts.toml`, is in git. Enforced by `crates/mixtape-fs/tests/suite/artifact_mirror.rs`
   and the store's layout (`crates/mixtape-fs/src/artifacts/store.rs`); that nothing
   places them in a harness folder is convention.
 
@@ -353,7 +353,7 @@ Then the standing items:
   some way the kernel doesn't report.
 - The fonts are cut down by hand with fonttools (`crates/mixtape-web/static/fonts/LICENSES.md`
   holds the recipe): a new weight under 400, a new numeric feature or a wordmark that
-  isn't `MIXTAPE` needs them cut again. `crates/mixtape-web/tests/wordmark.rs` catches the
+  isn't `MIXTAPE` needs them cut again. `crates/mixtape-web/tests/suite/wordmark.rs` catches the
   last; the others show only as a fallback rendering. The icon sprite is drawn at start
   and only gzipped, since the Brotli encoder now runs only at build time in this crate.
 - Switches change at once and save in the background (`static/optimistic.js`, decision
@@ -497,7 +497,7 @@ Then the standing items:
   1,000 waiting entries uses are counted, never dropped unsaid). The stdio bridge holds at
   most 1,024 calls waiting for one child and answers more as busy; a call its caller gave
   up on frees its place within 30 seconds.
-- `crates/mixtape-gateway/tests/expose_sites.rs` matches `.expose()` as text; a call written
+- `crates/mixtape-gateway/tests/suite/expose_sites.rs` matches `.expose()` as text; a call written
   another way (a method path, a line break) would get past it.
 - Codex and Antigravity get no hub or remote servers: they take a bearer token only inline
   or from their environment, and Mixtape writes tokens only by file reference. A stdio bridge
@@ -613,7 +613,7 @@ Then the standing items:
   variables' paths, comments and import words; `{word}` inside a real value reads as a
   template; and `mixtape-web::review` reads a hook's script twice.
 - The script secret check and the check for files beside a carried script are best-effort
-  guards, kept to the corpus in `crates/mixtape-core/tests/script_secrets.rs`. Shapes known
+  guards, kept to the corpus in `crates/mixtape-core/tests/suite/script_secrets.rs`. Shapes known
   to get past them: keys passed positionally or through a library call
   (`Client("…", "…")`, `server.login(…)`, `TeleBot("…")`, `HTTPBasicAuth`,
   `setdefault`, argparse `default=`, `config.get(…, "…")`), a key in a CLI flag with a
