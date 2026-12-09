@@ -160,6 +160,8 @@ pub enum DreamAgent {
     Codex,
     #[serde(rename = "opencode")]
     OpenCode,
+    #[serde(rename = "antigravity")]
+    Antigravity,
     #[serde(rename = "gemini")]
     Gemini,
     #[serde(rename = "pi")]
@@ -168,10 +170,11 @@ pub enum DreamAgent {
 
 impl DreamAgent {
     /// All supported headless dreaming agents in display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::OpenCode,
+        Self::Antigravity,
         Self::Gemini,
         Self::Pi,
     ];
@@ -183,6 +186,7 @@ impl DreamAgent {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
             Self::Gemini => "gemini",
             Self::Pi => "pi",
         }
@@ -195,6 +199,7 @@ impl DreamAgent {
             "claude-code" => Some(Self::ClaudeCode),
             "codex" => Some(Self::Codex),
             "opencode" => Some(Self::OpenCode),
+            "antigravity" => Some(Self::Antigravity),
             "gemini" => Some(Self::Gemini),
             "pi" => Some(Self::Pi),
             _ => None,
@@ -208,6 +213,7 @@ impl DreamAgent {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
             Self::Gemini => "Gemini CLI",
             Self::Pi => "Pi",
         }
@@ -220,6 +226,7 @@ impl DreamAgent {
             Self::ClaudeCode => HarnessKind::ClaudeCode,
             Self::Codex => HarnessKind::Codex,
             Self::OpenCode => HarnessKind::OpenCode,
+            Self::Antigravity => HarnessKind::Antigravity,
             Self::Gemini => HarnessKind::Gemini,
             Self::Pi => HarnessKind::Pi,
         }
@@ -697,14 +704,40 @@ mod tests {
 
     #[test]
     fn agent_wire_names_match_spec() {
-        for (agent, expected) in [
-            (DreamAgent::ClaudeCode, "claude-code"),
-            (DreamAgent::Codex, "codex"),
-            (DreamAgent::OpenCode, "opencode"),
-            (DreamAgent::Gemini, "gemini"),
-            (DreamAgent::Pi, "pi"),
-        ] {
+        let cases = [
+            (
+                DreamAgent::ClaudeCode,
+                "claude-code",
+                "Claude Code",
+                HarnessKind::ClaudeCode,
+            ),
+            (DreamAgent::Codex, "codex", "Codex", HarnessKind::Codex),
+            (
+                DreamAgent::OpenCode,
+                "opencode",
+                "OpenCode",
+                HarnessKind::OpenCode,
+            ),
+            (
+                DreamAgent::Antigravity,
+                "antigravity",
+                "Antigravity",
+                HarnessKind::Antigravity,
+            ),
+            (
+                DreamAgent::Gemini,
+                "gemini",
+                "Gemini CLI",
+                HarnessKind::Gemini,
+            ),
+            (DreamAgent::Pi, "pi", "Pi", HarnessKind::Pi),
+        ];
+        assert_eq!(DreamAgent::ALL.len(), cases.len());
+        for (agent, expected, display, kind) in cases {
+            assert!(DreamAgent::ALL.contains(&agent));
             assert_eq!(agent.id(), expected);
+            assert_eq!(agent.display_name(), display);
+            assert_eq!(agent.harness_kind(), kind);
             assert_eq!(DreamAgent::parse(expected), Some(agent));
             let s = serde_json::to_string(&agent).unwrap();
             assert_eq!(s, format!("\"{expected}\""));
@@ -712,6 +745,7 @@ mod tests {
             assert_eq!(back, agent);
         }
         assert_eq!(DreamAgent::parse("open-code"), None);
+        assert_eq!(DreamAgent::parse("agy"), None);
         assert_eq!(DreamAgent::parse("bash"), None);
     }
 

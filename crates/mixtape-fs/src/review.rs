@@ -2736,6 +2736,9 @@ mod tests {
         assert!(dream_settings_ok(
             "enabled = true\ncadence = \"both\"\nsession_threshold = 15\ndeep_interval_days = 30\nmachine = \"laptop\"\nagent = \"claude-code\"\n"
         ));
+        assert!(dream_settings_ok(
+            "enabled = true\ncadence = \"both\"\nsession_threshold = 15\ndeep_interval_days = 30\nmachine = \"workstation\"\nagent = \"antigravity\"\n"
+        ));
         assert!(dream_settings_ok("enabled = false\n"));
         assert!(!dream_settings_ok(
             "enabled = true\ncommand = \"sh -c id\"\n"

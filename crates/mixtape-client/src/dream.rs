@@ -8,7 +8,7 @@
 //!   termination before the prompt.
 //! - Never reads transcript contents during session counting: pure `symlink_metadata` mtime
 //!   checks with bounded recursion depth (`<= 5`), bounded per-root visited entries
-//!   (`<= 2_500`, `<= 10_000` across all 4 roots), and symlink refusal.
+//!   (`<= 2_500`, `<= 12_500` across all 5 roots), and symlink refusal.
 //! - Prevents recursive dreaming via `MIXTAPE_DREAM_ACTIVE=1` set in the spawned agent's
 //!   environment and checked before spawning or running scheduled passes.
 //! - Enforces a non-overlapping exclusive lock (`dream.lock`, mode `0600`, symlink-refused,
@@ -43,7 +43,7 @@ pub const DREAM_ACTIVE_ENV: &str = "MIXTAPE_DREAM_ACTIVE";
 /// Maximum directory recursion depth when scanning session folders.
 pub const MAX_SCAN_DEPTH: usize = 5;
 
-/// Maximum directory entries visited per harness root in one session count (4 roots = 10,000 max).
+/// Maximum directory entries visited per harness root in one session count (5 roots = 12,500 max).
 pub const MAX_SCAN_ENTRIES_PER_ROOT: usize = 2_500;
 
 /// Default hard timeout for a headless dreaming pass (15 minutes).
@@ -76,7 +76,7 @@ const TIMEOUT_READER_GRACE: Duration = Duration::from_millis(150);
 const DREAM_USAGE: &str = "\
 usage:
   mxtp dream status
-  mxtp dream run [--light | --deep] [--agent <claude-code|codex|opencode|gemini|pi>] [--dry-run]
+  mxtp dream run [--light | --deep] [--agent <claude-code|codex|opencode|antigravity|gemini|pi>] [--dry-run]
   mxtp dream maybe";
 
 // ---------------------------------------------------------------- cross-harness session counter
@@ -91,6 +91,7 @@ usage:
 /// - Claude Code: `~/.claude/projects/*/*.jsonl`
 /// - Codex: `~/.codex/sessions/**/*.jsonl`
 /// - Pi: `~/.pi/agent/sessions/**/*.jsonl`
+/// - Antigravity CLI: `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`
 /// - Antigravity / T3: `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl`
 #[must_use]
 pub fn count_recent_sessions(home: &Path, since_unix: u64) -> u32 {
@@ -119,6 +120,14 @@ pub fn count_recent_sessions(home: &Path, since_unix: u64) -> u32 {
         since_unix,
         0,
         &mut pi_visited,
+        &mut count,
+    );
+
+    let mut agy_visited = 0usize;
+    count_antigravity_brain(
+        &home.join(".gemini/antigravity-cli/brain"),
+        since_unix,
+        &mut agy_visited,
         &mut count,
     );
 
@@ -230,6 +239,43 @@ fn count_recursive_jsonl(
     }
 }
 
+/// Scans `<brain>/*/.system_generated/logs/transcript.jsonl` without following symlinks.
+fn count_antigravity_brain(
+    brain_dir: &Path,
+    since_unix: u64,
+    visited: &mut usize,
+    count: &mut u32,
+) {
+    if *visited >= MAX_SCAN_ENTRIES_PER_ROOT || !is_real_dir(brain_dir) {
+        return;
+    }
+    let Ok(convs) = fs::read_dir(brain_dir) else {
+        return;
+    };
+    for conv in convs.flatten() {
+        if *visited >= MAX_SCAN_ENTRIES_PER_ROOT {
+            return;
+        }
+        *visited += 1;
+        let conv_dir = conv.path();
+        if !is_real_dir(&conv_dir) {
+            continue;
+        }
+        let sys_dir = conv_dir.join(".system_generated");
+        if !is_real_dir(&sys_dir) {
+            continue;
+        }
+        let logs_dir = sys_dir.join("logs");
+        if !is_real_dir(&logs_dir) {
+            continue;
+        }
+        let transcript = logs_dir.join("transcript.jsonl");
+        if is_newer_regular_file(&transcript, since_unix) {
+            *count = count.saturating_add(1);
+        }
+    }
+}
+
 /// Scans `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl`.
 fn count_antigravity_t3(root: &Path, since_unix: u64, visited: &mut usize, count: &mut u32) {
     if *visited >= MAX_SCAN_ENTRIES_PER_ROOT || !is_real_dir(root) {
@@ -251,35 +297,7 @@ fn count_antigravity_t3(root: &Path, since_unix: u64, visited: &mut usize, count
         if !is_real_dir(&acp_dir) {
             continue;
         }
-        let brain_dir = acp_dir.join("brain");
-        if !is_real_dir(&brain_dir) {
-            continue;
-        }
-        let Ok(convs) = fs::read_dir(&brain_dir) else {
-            continue;
-        };
-        for conv in convs.flatten() {
-            if *visited >= MAX_SCAN_ENTRIES_PER_ROOT {
-                return;
-            }
-            *visited += 1;
-            let conv_dir = conv.path();
-            if !is_real_dir(&conv_dir) {
-                continue;
-            }
-            let sys_dir = conv_dir.join(".system_generated");
-            if !is_real_dir(&sys_dir) {
-                continue;
-            }
-            let logs_dir = sys_dir.join("logs");
-            if !is_real_dir(&logs_dir) {
-                continue;
-            }
-            let transcript = logs_dir.join("transcript.jsonl");
-            if is_newer_regular_file(&transcript, since_unix) {
-                *count = count.saturating_add(1);
-            }
-        }
+        count_antigravity_brain(&acp_dir.join("brain"), since_unix, visited, count);
     }
 }
 
@@ -299,13 +317,14 @@ pub const fn executable_name(agent: DreamAgent) -> &'static str {
         DreamAgent::ClaudeCode => "claude",
         DreamAgent::Codex => "codex",
         DreamAgent::OpenCode => "opencode",
+        DreamAgent::Antigravity => "agy",
         DreamAgent::Gemini => "gemini",
         DreamAgent::Pi => "pi",
     }
 }
 
 /// Maps `agent` to its hardcoded executable name and fixed argument vector, terminating
-/// options (`--` or `--prompt=...`) so prompts can never be parsed as flags.
+/// options (`--`, `--print=...`, or `--prompt=...`) so prompts can never be parsed as flags.
 /// Never invokes a shell.
 #[must_use]
 pub fn build_command(agent: DreamAgent, prompt: &str) -> AgentCommand {
@@ -328,6 +347,10 @@ pub fn build_command(agent: DreamAgent, prompt: &str) -> AgentCommand {
         DreamAgent::OpenCode => AgentCommand {
             program: "opencode",
             args: vec!["run".to_owned(), "--".to_owned(), prompt.to_owned()],
+        },
+        DreamAgent::Antigravity => AgentCommand {
+            program: "agy",
+            args: vec![format!("--print={prompt}")],
         },
         DreamAgent::Gemini => AgentCommand {
             program: "gemini",
@@ -815,7 +838,7 @@ pub fn parse_run_options(args: &[&str]) -> Result<RunOptions, String> {
             "--agent" => {
                 let Some(slug) = args.get(i + 1) else {
                     return Err(
-                        "--agent requires an agent name (claude-code, codex, opencode, gemini, pi)"
+                        "--agent requires an agent name (claude-code, codex, opencode, antigravity, gemini, pi)"
                             .to_owned(),
                     );
                 };
@@ -838,7 +861,7 @@ pub fn parse_run_options(args: &[&str]) -> Result<RunOptions, String> {
 fn parse_agent_or_err(slug: &str) -> Result<DreamAgent, String> {
     DreamAgent::parse(slug).ok_or_else(|| {
         format!(
-            "unknown dreaming agent `{slug}` (supported: claude-code, codex, opencode, gemini, pi)"
+            "unknown dreaming agent `{slug}` (supported: claude-code, codex, opencode, antigravity, gemini, pi)"
         )
     })
 }
@@ -1032,7 +1055,7 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
         .unwrap_or_default();
 
     let agent = opts.agent.or(policy.agent).ok_or_else(|| {
-        "no dreaming agent configured; pass --agent <claude-code|codex|opencode|gemini|pi> or choose one on the hub's Memory page".to_owned()
+        "no dreaming agent configured; pass --agent <claude-code|codex|opencode|antigravity|gemini|pi> or choose one on the hub's Memory page".to_owned()
     })?;
 
     let now = release::now_secs();
@@ -1354,7 +1377,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_command_maps_all_five_agents_with_option_termination_and_no_shell() {
+    fn build_command_maps_all_six_agents_with_option_termination_and_no_shell() {
         let prompt = "-p --dangerous; $(rm -rf /)";
         assert_eq!(
             build_command(DreamAgent::ClaudeCode, prompt),
@@ -1382,6 +1405,13 @@ mod tests {
             AgentCommand {
                 program: "opencode",
                 args: vec!["run".into(), "--".into(), prompt.into()],
+            }
+        );
+        assert_eq!(
+            build_command(DreamAgent::Antigravity, prompt),
+            AgentCommand {
+                program: "agy",
+                args: vec![format!("--print={prompt}")],
             }
         );
         assert_eq!(
@@ -1477,6 +1507,14 @@ mod tests {
             RunOptions {
                 mode: Some(DreamMode::Deep),
                 agent: Some(DreamAgent::OpenCode),
+                dry_run: false,
+            }
+        );
+        assert_eq!(
+            parse_run_options(&["--light", "--agent=antigravity"]).unwrap(),
+            RunOptions {
+                mode: Some(DreamMode::Light),
+                agent: Some(DreamAgent::Antigravity),
                 dry_run: false,
             }
         );
@@ -1595,6 +1633,11 @@ mod tests {
         fs::create_dir_all(&pi_dir).unwrap();
         fs::write(pi_dir.join("chat.jsonl"), "{}\n").unwrap();
 
+        let agy_logs = home.join(".gemini/antigravity-cli/brain/conv0/.system_generated/logs");
+        fs::create_dir_all(&agy_logs).unwrap();
+        fs::write(agy_logs.join("transcript.jsonl"), "{}\n").unwrap();
+        fs::write(agy_logs.join("other.jsonl"), "{}\n").unwrap();
+
         let t3_logs = home.join(
             ".t3/userdata/providers/antigravity/acct1/antigravity-acp/brain/conv1/.system_generated/logs",
         );
@@ -1614,7 +1657,7 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("too-deep.jsonl"), "{}\n").unwrap();
 
-        assert_eq!(count_recent_sessions(home, 0), 4);
+        assert_eq!(count_recent_sessions(home, 0), 5);
 
         let future = release::now_secs() + 3600;
         assert_eq!(count_recent_sessions(home, future), 0);

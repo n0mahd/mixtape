@@ -759,3 +759,82 @@ async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
     assert!(html.contains("Claude Code (not installed)"));
     assert!(html.contains("data-dream-agent-warn hidden"));
 }
+
+#[tokio::test]
+async fn dream_supports_antigravity_agent_availability_and_saving() {
+    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
+    let sources = Sources {
+        home,
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
+    let (cookie, csrf) = writer.test_session();
+    writer.test_verify_session(&cookie);
+
+    let workstation = writer.clients.pair("workstation", "me", None).unwrap();
+    let laptop = writer.clients.pair("laptop", "me", None).unwrap();
+    record_harnesses(
+        &writer,
+        &workstation.id,
+        &[
+            (HarnessKind::Antigravity, true),
+            (HarnessKind::Gemini, false),
+        ],
+    );
+    record_harnesses(&writer, &laptop.id, &[(HarnessKind::Antigravity, false)]);
+
+    let app = serve::hub(
+        AppState::new(sources, "hub", Vec::new(), Some(writer)),
+        LOGIN,
+    );
+
+    // Saving Antigravity on a machine where it is installed writes `agent = "antigravity"`.
+    let (status, _, _) = send(
+        &app,
+        owner_post(
+            "/memory/dream",
+            &cookie,
+            &format!(
+                "csrf={csrf}&enabled=1&update=1&cadence=both&session_threshold=15&machine=workstation&agent=antigravity"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let saved: DreamConfig =
+        toml::from_str(&fs::read_to_string(knowledge.join(DREAM_FILE)).unwrap()).unwrap();
+    assert_eq!(saved.agent, Some(DreamAgent::Antigravity));
+
+    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(
+        r#"value="workstation" data-installed-agents="antigravity" data-missing-agents="gemini""#
+    ));
+    assert!(html.contains(r#"value="laptop" data-missing-agents="antigravity""#));
+    assert!(html.contains(r#"value="antigravity" data-agent-name="Antigravity" selected>Antigravity (installed)</option>"#));
+    assert!(html.contains("data-dream-agent-warn hidden"));
+
+    // Selecting Antigravity on a machine without it shows the inline uninstalled warning.
+    let (status, _, _) = send(
+        &app,
+        owner_post(
+            "/memory/dream",
+            &cookie,
+            &format!(
+                "csrf={csrf}&enabled=1&update=1&cadence=both&session_threshold=15&machine=laptop&agent=antigravity"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Antigravity (not installed)"));
+    assert!(!html.contains("data-dream-agent-warn hidden"));
+    assert!(html.contains(
+        r#"data-dream-agent-warn role="status">Antigravity isn&#39;t installed on laptop — pick an installed agent or install it there.</p>"#
+    ));
+}

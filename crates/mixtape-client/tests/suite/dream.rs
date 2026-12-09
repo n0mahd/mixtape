@@ -303,12 +303,17 @@ fn session_counter_filters_by_mtime_ignores_symlinks_and_bounds_depth() {
         cutoff - 1,
     );
     write_file_with_mtime(
+        &home.join(".gemini/antigravity-cli/brain/old/.system_generated/logs/transcript.jsonl"),
+        b"{}\n",
+        cutoff,
+    );
+    write_file_with_mtime(
         &home.join(".t3/userdata/providers/antigravity/p1/antigravity-acp/brain/old/.system_generated/logs/transcript.jsonl"),
         b"{}\n",
         cutoff,
     );
 
-    // Newer files (mtime > cutoff) across all 4 harnesses MUST be counted.
+    // Newer files (mtime > cutoff) across all 5 harness roots MUST be counted.
     write_file_with_mtime(
         &home.join(".claude/projects/repo-a/new1.jsonl"),
         b"{}\n",
@@ -328,6 +333,11 @@ fn session_counter_filters_by_mtime_ignores_symlinks_and_bounds_depth() {
         &home.join(".pi/agent/sessions/proj/s1.jsonl"),
         b"{}\n",
         cutoff + 200,
+    );
+    write_file_with_mtime(
+        &home.join(".gemini/antigravity-cli/brain/conv0/.system_generated/logs/transcript.jsonl"),
+        b"{}\n",
+        cutoff + 250,
     );
     write_file_with_mtime(
         &home.join(".t3/userdata/providers/antigravity/p1/antigravity-acp/brain/conv1/.system_generated/logs/transcript.jsonl"),
@@ -357,8 +367,11 @@ fn session_counter_filters_by_mtime_ignores_symlinks_and_bounds_depth() {
     fs::create_dir_all(&outside_logs).unwrap();
     write_file_with_mtime(&outside_logs.join("transcript.jsonl"), b"{}\n", cutoff + 10);
     std::os::unix::fs::symlink(&outside_logs, t3_sym_parent.join("logs")).unwrap();
+    let agy_sym_parent = home.join(".gemini/antigravity-cli/brain/sym/.system_generated");
+    fs::create_dir_all(&agy_sym_parent).unwrap();
+    std::os::unix::fs::symlink(&outside_logs, agy_sym_parent.join("logs")).unwrap();
 
-    assert_eq!(count_recent_sessions(home, cutoff), 5);
+    assert_eq!(count_recent_sessions(home, cutoff), 6);
 }
 
 #[test]
@@ -409,6 +422,12 @@ fn allowlisted_agent_commands_have_exact_argv_and_no_shell() {
     assert_eq!(
         build_command(DreamAgent::OpenCode, p).args,
         ["run", "--", p]
+    );
+
+    assert_eq!(build_command(DreamAgent::Antigravity, p).program, "agy");
+    assert_eq!(
+        build_command(DreamAgent::Antigravity, p).args,
+        [format!("--print={p}")]
     );
 
     assert_eq!(build_command(DreamAgent::Gemini, p).program, "gemini");
