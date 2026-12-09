@@ -347,20 +347,17 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
             r"
             const c = require('node:crypto');
             const [pk, hsPayload, hsSig, rPayload, rSig, expectedFp] = process.argv.slice(1);
-            let key;
             try {
-              key = c.createPublicKey({ key: Buffer.from(pk, 'base64url'), format: 'der', type: 'spki' });
-            } catch (e) {
-              if (/unsupported|unknown|invalid/i.test(String(e.message))) {
-                console.error('Node ' + process.version + ' lacks ML-DSA-44 SPKI support: ' + e.message);
+              const probe = c.generateKeyPairSync('ml-dsa-44');
+              if (probe.publicKey.asymmetricKeyType !== 'ml-dsa-44') {
+                console.error('Node ' + process.version + ' lacks ML-DSA-44 key type support');
                 process.exit(42);
               }
-              throw e;
-            }
-            if (key.asymmetricKeyType === undefined) {
-              console.error('Node ' + process.version + ' returned undefined asymmetricKeyType for ML-DSA-44');
+            } catch (e) {
+              console.error('Node ' + process.version + ' lacks ML-DSA-44 support: ' + e.message);
               process.exit(42);
             }
+            const key = c.createPublicKey({ key: Buffer.from(pk, 'base64url'), format: 'der', type: 'spki' });
             if (key.asymmetricKeyType !== 'ml-dsa-44') throw new Error('wrong type: ' + key.asymmetricKeyType);
             const fp = c.createHash('sha256').update(pk).digest('hex').slice(0, 24).replace(/.{4}(?=.)/g, '$& ');
             if (fp !== expectedFp) throw new Error('fp mismatch: ' + fp + ' vs ' + expectedFp);

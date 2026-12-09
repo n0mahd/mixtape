@@ -202,19 +202,34 @@ function startProxy(world) {
     const headers = { ...req.headers };
     // tailscale serve replaces any identity the client sent with the real one.
     delete headers["tailscale-user-login"];
+    delete headers.connection;
     if (world.login) headers["tailscale-user-login"] = world.login;
-    const up = http.request(
-      { socketPath: world.socket, path: req.url, method: req.method, headers },
-      (r) => {
-        res.writeHead(r.statusCode, r.headers);
-        r.pipe(res);
-      },
-    );
-    up.on("error", () => {
-      if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
-      res.end("hub unreachable");
+    const chunks = [];
+    req.on("error", () => res.destroy());
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = chunks.length ? Buffer.concat(chunks) : null;
+      if (body) {
+        delete headers["transfer-encoding"];
+        headers["content-length"] = String(body.length);
+      }
+      // Fresh Unix socket per request (`agent: false`) + single atomic write of headers
+      // and body prevents Node keep-alive pooling and hyper's early-401 close from
+      // racing `req.pipe(up)` into spurious EPIPE -> 502 errors.
+      const up = http.request(
+        { socketPath: world.socket, agent: false, path: req.url, method: req.method, headers },
+        (r) => {
+          res.writeHead(r.statusCode, r.headers);
+          r.pipe(res);
+        },
+      );
+      up.on("error", () => {
+        if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
+        res.end("hub unreachable");
+      });
+      if (body) up.end(body);
+      else up.end();
     });
-    req.pipe(up);
   });
   return new Promise((resolve) => server.listen(world.port, "127.0.0.1", () => resolve(server)));
 }
