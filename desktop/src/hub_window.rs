@@ -236,9 +236,7 @@ fn show_url(
             if let Some(url) = target {
                 wv.navigate(url)?;
             }
-            if let Some(bounds) = crate::app::shell_inner_bounds(&shell) {
-                let _ = wv.set_bounds(bounds);
-            }
+            crate::app::sync_webview_to_shell(&shell, &wv);
             wv.show()?;
             crate::app::hide_main_webview(app);
             return wv.set_focus();
@@ -259,7 +257,7 @@ fn show_url(
             (s.active_backend(), s.credential_backend_for(&rp_id, &[]))
         });
     let init_script = build_passkey_init_script(&canonical_origin, backend, credential_backend);
-    let (width, height) = crate::app::shell_logical_size(&shell);
+    let (width, height) = crate::app::child_logical_size(app, &shell);
 
     set_active_origin(Some(canonical_origin));
     let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))

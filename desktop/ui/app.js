@@ -401,6 +401,7 @@
     show(card, detected);
     if (!detected) {
       show(promoSlot, false);
+      show(calmSlot, false);
       return;
     }
 
@@ -413,6 +414,7 @@
     var targetSlot = promote ? promoSlot : calmSlot;
     if (card.parentNode !== targetSlot) targetSlot.appendChild(card);
     show(promoSlot, promote);
+    show(calmSlot, !promote);
     card.classList.toggle("t3-promo", promote);
 
     text($("t3-overlay-title"), promote ? "Add Mixtape to T3 Code" : "T3 Code overlay");

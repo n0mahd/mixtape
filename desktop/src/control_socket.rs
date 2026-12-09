@@ -500,6 +500,10 @@ mod tests {
             parse_command("open /mcp/server_1\n"),
             Ok("/mcp/server_1".to_owned())
         );
+        assert_eq!(
+            parse_command("open /_desktop/this-machine\n"),
+            Ok("/_desktop/this-machine".to_owned())
+        );
 
         for bad in [
             "",

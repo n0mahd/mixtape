@@ -12,8 +12,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::webview::WebviewBuilder;
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Rect, RunEvent,
-    State, Webview, WebviewUrl, Window, WindowBuilder, WindowEvent, Wry,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, Webview,
+    WebviewUrl, Window, WindowBuilder, WindowEvent, Wry,
 };
 use zeroize::Zeroizing;
 
@@ -268,9 +268,10 @@ async fn open_hub_path(
     path: String,
 ) -> Result<(), String> {
     let snap = shared.snapshot();
-    let url = snap
-        .hub_url()
-        .ok_or("This machine isn't paired with a hub yet.")?;
+    let Some(url) = snap.hub_url() else {
+        reset_hub_if_unpaired(&app, None);
+        return Err("This machine isn't paired with a hub yet.".to_owned());
+    };
     hub_window::show_path(&app, &url, snap.client_id(), &path)
 }
 
@@ -516,15 +517,21 @@ pub(crate) fn present_shell(app: &AppHandle) -> Option<Window> {
     Some(shell)
 }
 
-/// Current physical inner bounds of `"shell"` rooted at `(0, 0)` for child webviews.
-pub(crate) fn shell_inner_bounds(shell: &Window) -> Option<Rect> {
+/// Current logical inner bounds of `"shell"` rooted at `(0, 0)` for child webviews.
+///
+/// Uses logical coordinates so `wry` never divides physical pixels by a stale `scale_factor`
+/// on hidden or unrealized `HiDPI` child webviews.
+#[cfg(not(target_os = "linux"))]
+fn shell_inner_bounds(shell: &Window) -> Option<tauri::Rect> {
     let size = shell.inner_size().ok()?;
-    if size.width == 0 || size.height == 0 {
+    let sf = shell.scale_factor().ok()?;
+    if size.width == 0 || size.height == 0 || sf <= 0.0 {
         return None;
     }
-    Some(Rect {
-        position: PhysicalPosition::new(0_i32, 0_i32).into(),
-        size: size.into(),
+    let logical = size.to_logical::<f64>(sf);
+    Some(tauri::Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(logical.width, logical.height).into(),
     })
 }
 
@@ -541,7 +548,40 @@ pub(crate) fn shell_logical_size(shell: &Window) -> (f64, f64) {
         })
 }
 
-/// Keeps every child webview inside `"shell"` synced to its full inner size.
+/// Preferred logical size when attaching a sibling child webview (`"hub"`) inside `"shell"`.
+///
+/// Prefers the existing `"main"` child's logical bounds when available so `"hub"` matches
+/// GTK's `WebviewContainer` dimensions 1:1 even under Wayland CSD, falling back to
+/// [`shell_logical_size`].
+pub(crate) fn child_logical_size(app: &AppHandle, shell: &Window) -> (f64, f64) {
+    if let (Some(main_wv), Ok(sf)) = (app.get_webview(MAIN_LABEL), shell.scale_factor())
+        && sf > 0.0
+        && let Ok(bounds) = main_wv.bounds()
+    {
+        let logical = bounds.size.to_logical::<f64>(sf);
+        if logical.width > 0.0 && logical.height > 0.0 {
+            return (logical.width, logical.height);
+        }
+    }
+    shell_logical_size(shell)
+}
+
+/// Syncs one child webview's logical bounds to `"shell"` on non-Linux platforms.
+///
+/// On Linux/Wayland, GTK's `WebviewContainer` + `.auto_resize()` owns child bounds so
+/// calling `set_bounds(shell.inner_size())` must be avoided to preserve CSD ratios and
+/// avoid stale `scale_factor` clipping on hidden `HiDPI` webviews.
+pub(crate) fn sync_webview_to_shell(shell: &Window, wv: &Webview) {
+    #[cfg(not(target_os = "linux"))]
+    if let Some(bounds) = shell_inner_bounds(shell) {
+        let _ = wv.set_bounds(bounds);
+    }
+    #[cfg(target_os = "linux")]
+    let _ = (shell, wv);
+}
+
+/// Keeps every child webview inside `"shell"` synced to its logical inner size on non-Linux.
+#[cfg(not(target_os = "linux"))]
 fn sync_child_bounds(window: &Window) {
     let Some(bounds) = shell_inner_bounds(window) else {
         return;
@@ -558,10 +598,19 @@ pub(crate) fn hide_main_webview(app: &AppHandle) {
     }
 }
 
+/// Closes any lingering `"hub"` child webview and clears its bound `ACTIVE_HUB_ORIGIN` when
+/// this machine is no longer paired (for example after an external `mxtp unpair`).
+fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
+    if hub_url.is_none() && hub_window::active_origin().is_some() {
+        hub_window::reset(app);
+    }
+}
+
 /// Shows the `hub` child webview; returns `false` when there's no paired hub to show.
 fn show_hub(app: &AppHandle) -> bool {
     let snap = app.state::<Handles>().snapshot();
     let Some(url) = snap.hub_url() else {
+        reset_hub_if_unpaired(app, None);
         return false;
     };
     if let Err(e) = hub_window::show(app, &url, snap.client_id()) {
@@ -581,12 +630,18 @@ fn show_mixtape(app: &AppHandle) {
 /// Opens a validated relative hub path (or default hub view for `"/"`) in the running
 /// desktop app, falling back to `"This machine"` if this machine isn't paired yet.
 fn open_hub_path_or_default(app: &AppHandle, path: &str) {
+    if path == hub_window::THIS_MACHINE_PATH {
+        show_window(app);
+        let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
+        return;
+    }
     if path == "/" {
         show_mixtape(app);
         return;
     }
     let snap = app.state::<Handles>().snapshot();
     let Some(url) = snap.hub_url() else {
+        reset_hub_if_unpaired(app, None);
         show_window(app);
         return;
     };
@@ -603,9 +658,7 @@ pub(crate) fn show_window(app: &AppHandle) {
         return;
     };
     if let Some(main_wv) = app.get_webview(MAIN_LABEL) {
-        if let Some(bounds) = shell_inner_bounds(&shell) {
-            let _ = main_wv.set_bounds(bounds);
-        }
+        sync_webview_to_shell(&shell, &main_wv);
         let _ = main_wv.show();
         if let Some(hub_wv) = app.get_webview(hub_window::LABEL) {
             let _ = hub_wv.hide();
@@ -615,14 +668,15 @@ pub(crate) fn show_window(app: &AppHandle) {
 }
 
 fn refresh_tray(app: &AppHandle) {
+    let shared = app.state::<Handles>();
+    let snap = shared.snapshot();
+    let hub = snap.hub_url();
+    reset_hub_if_unpaired(app, hub.as_deref());
     let (Some(items), Some(tray)) = (app.try_state::<TrayItems>(), app.tray_by_id("main")) else {
         return;
     };
-    let shared = app.state::<Handles>();
-    let snap = shared.snapshot();
     let syncing = shared.syncing.load(Ordering::SeqCst);
     let headline = snap.headline(syncing);
-    let hub = snap.hub_url();
     let host = hub.as_deref().map(status::display_host);
     let machine = snap.pairing.as_ref().map(|p| p.machine.clone());
     let key = format!("{headline}|{host:?}|{machine:?}|{syncing}");
@@ -756,8 +810,13 @@ fn acquire_control_socket(
 
 fn handle_window_event(window: &Window, event: &WindowEvent) {
     match event {
-        // Keep both isolated child webviews synced to the single OS window's size.
-        WindowEvent::Resized(_) if window.label() == SHELL_LABEL => {
+        // On non-Linux (macOS/Windows), keep both isolated child webviews synced in logical
+        // coordinates on resize and display scale changes. On Linux/Wayland, GTK's
+        // WebviewContainer + `.auto_resize()` owns child bounds so CSD ratios stay intact.
+        #[cfg(not(target_os = "linux"))]
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+            if window.label() == SHELL_LABEL =>
+        {
             sync_child_bounds(window);
         }
         // Closing the unified window keeps Mixtape in the tray; Quit is in the tray's
