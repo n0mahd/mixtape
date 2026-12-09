@@ -320,6 +320,11 @@ fn session_counter_filters_by_mtime_ignores_symlinks_and_bounds_depth() {
         cutoff + 1,
     );
     write_file_with_mtime(
+        &home.join(".claude/projects/repo-a/new1/subagents/agent-1.jsonl"),
+        b"{}\n",
+        cutoff + 25,
+    );
+    write_file_with_mtime(
         &home.join(".claude/projects/repo-b/new2.jsonl"),
         b"{}\n",
         cutoff + 50,
@@ -345,10 +350,20 @@ fn session_counter_filters_by_mtime_ignores_symlinks_and_bounds_depth() {
         cutoff + 300,
     );
 
-    // Non-jsonl, nested Claude subdirs, symlinks, and depth > 5 must be ignored.
+    // Non-jsonl, non-subagent Claude subdirs, symlinks, and depth > 5 must be ignored.
     write_file_with_mtime(
         &home.join(".claude/projects/repo-a/readme.md"),
         b"hi",
+        cutoff + 10,
+    );
+    write_file_with_mtime(
+        &home.join(".claude/projects/repo-a/memory/ignored.jsonl"),
+        b"{}\n",
+        cutoff + 10,
+    );
+    write_file_with_mtime(
+        &home.join(".claude/projects/repo-a/new1/tool-results/ignored.jsonl"),
+        b"{}\n",
         cutoff + 10,
     );
     write_file_with_mtime(
@@ -371,7 +386,7 @@ fn session_counter_filters_by_mtime_ignores_symlinks_and_bounds_depth() {
     fs::create_dir_all(&agy_sym_parent).unwrap();
     std::os::unix::fs::symlink(&outside_logs, agy_sym_parent.join("logs")).unwrap();
 
-    assert_eq!(count_recent_sessions(home, cutoff), 6);
+    assert_eq!(count_recent_sessions(home, cutoff), 7);
 }
 
 #[test]

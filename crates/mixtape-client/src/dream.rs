@@ -81,18 +81,22 @@ usage:
 
 // ---------------------------------------------------------------- cross-harness session counter
 
-/// Counts distinct recent agent session transcript files under `home` whose `mtime > since_unix`,
-/// without reading any file contents and without following symlinks.
+/// Counts distinct recent agent session transcript files (both top-level and subagent sessions)
+/// under `home` whose `mtime > since_unix`, without reading any file contents and without
+/// following symlinks.
 ///
 /// Each harness root gets its own [`MAX_SCAN_ENTRIES_PER_ROOT`] visit budget so a large
 /// history in one harness cannot starve the others.
 ///
 /// Scanned locations (missing directories contribute `0`):
-/// - Claude Code: `~/.claude/projects/*/*.jsonl`
-/// - Codex: `~/.codex/sessions/**/*.jsonl`
-/// - Pi: `~/.pi/agent/sessions/**/*.jsonl`
+/// - Claude Code: `~/.claude/projects/*/*.jsonl` and `~/.claude/projects/*/*/subagents/**/*.jsonl`
+///   (skipping `~/.claude/projects/*/memory/` and workflow `journal.jsonl` logs, depth `<= 5`)
+/// - Codex: `~/.codex/sessions/**/*.jsonl` (includes nested rollouts and subagents, depth `<= 5`)
+/// - Pi: `~/.pi/agent/sessions/**/*.jsonl` (includes nested subagents, depth `<= 5`)
 /// - Antigravity CLI: `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`
+///   (native subagents each get their own top-level `brain/<conv-id>` transcript)
 /// - Antigravity / T3: `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl`
+///   (native subagents and T3 delegated tasks each get their own top-level `brain/<conv-id>` transcript)
 #[must_use]
 pub fn count_recent_sessions(home: &Path, since_unix: u64) -> u32 {
     let mut count = 0u32;
@@ -146,24 +150,31 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
 }
 
-fn is_newer_regular_file(path: &Path, since_unix: u64) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return false;
-    }
+fn mtime_is_newer(meta: &fs::Metadata, since_unix: u64) -> bool {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .is_some_and(|d| d.as_secs() > since_unix)
 }
 
+fn is_newer_regular_file(path: &Path, since_unix: u64) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.is_file() && !meta.file_type().is_symlink() && mtime_is_newer(&meta, since_unix)
+}
+
 fn is_jsonl_name(path: &Path) -> bool {
     path.extension().and_then(OsStr::to_str) == Some("jsonl")
 }
 
-/// Scans `~/.claude/projects/*/*.jsonl`.
+fn is_claude_subagent_jsonl(path: &Path) -> bool {
+    is_jsonl_name(path) && path.file_name() != Some(OsStr::new("journal.jsonl"))
+}
+
+/// Scans `~/.claude/projects/*/*.jsonl` and `~/.claude/projects/*/*/subagents/**/*.jsonl`
+/// (excluding `~/.claude/projects/*/memory/` and workflow `journal.jsonl` logs) without
+/// following symlinks.
 fn count_claude(root: &Path, since_unix: u64, visited: &mut usize, count: &mut u32) {
     if *visited >= MAX_SCAN_ENTRIES_PER_ROOT || !is_real_dir(root) {
         return;
@@ -180,17 +191,34 @@ fn count_claude(root: &Path, since_unix: u64, visited: &mut usize, count: &mut u
         if !is_real_dir(&proj_path) {
             continue;
         }
-        let Ok(files) = fs::read_dir(&proj_path) else {
+        let Ok(entries) = fs::read_dir(&proj_path) else {
             continue;
         };
-        for file_entry in files.flatten() {
+        for entry in entries.flatten() {
             if *visited >= MAX_SCAN_ENTRIES_PER_ROOT {
                 return;
             }
             *visited += 1;
-            let file_path = file_entry.path();
-            if is_jsonl_name(&file_path) && is_newer_regular_file(&file_path, since_unix) {
-                *count = count.saturating_add(1);
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() {
+                if is_jsonl_name(&entry_path) && mtime_is_newer(&meta, since_unix) {
+                    *count = count.saturating_add(1);
+                }
+            } else if meta.is_dir() && entry.file_name() != OsStr::new("memory") {
+                count_recursive_jsonl_matching(
+                    &entry_path.join("subagents"),
+                    since_unix,
+                    3,
+                    visited,
+                    count,
+                    is_claude_subagent_jsonl,
+                );
             }
         }
     }
@@ -203,6 +231,19 @@ fn count_recursive_jsonl(
     depth: usize,
     visited: &mut usize,
     count: &mut u32,
+) {
+    count_recursive_jsonl_matching(dir, since_unix, depth, visited, count, is_jsonl_name);
+}
+
+/// Recursively scans regular files matching `matches` up to [`MAX_SCAN_DEPTH`] without
+/// following symlinks.
+fn count_recursive_jsonl_matching(
+    dir: &Path,
+    since_unix: u64,
+    depth: usize,
+    visited: &mut usize,
+    count: &mut u32,
+    matches: fn(&Path) -> bool,
 ) {
     if depth > MAX_SCAN_DEPTH || *visited >= MAX_SCAN_ENTRIES_PER_ROOT || !is_real_dir(dir) {
         return;
@@ -224,16 +265,16 @@ fn count_recursive_jsonl(
         }
         if meta.is_dir() {
             if depth < MAX_SCAN_DEPTH {
-                count_recursive_jsonl(&path, since_unix, depth + 1, visited, count);
+                count_recursive_jsonl_matching(
+                    &path,
+                    since_unix,
+                    depth + 1,
+                    visited,
+                    count,
+                    matches,
+                );
             }
-        } else if meta.is_file()
-            && is_jsonl_name(&path)
-            && meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .is_some_and(|d| d.as_secs() > since_unix)
-        {
+        } else if meta.is_file() && matches(&path) && mtime_is_newer(&meta, since_unix) {
             *count = count.saturating_add(1);
         }
     }
@@ -1661,5 +1702,155 @@ mod tests {
 
         let future = release::now_secs() + 3600;
         assert_eq!(count_recent_sessions(home, future), 0);
+    }
+
+    fn write_with_mtime(path: &Path, content: &[u8], unix_secs: u64) {
+        use std::io::Write as _;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut file = File::create(path).unwrap();
+        file.write_all(content).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(unix_secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn count_recent_sessions_counts_claude_subagents_and_skips_non_session_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cutoff = 1_700_000_000u64;
+
+        let proj = home.join(".claude/projects/repo-a");
+        // Counted: top-level session, direct subagent, and workflow subagent (depth 5).
+        write_with_mtime(&proj.join("sess-1.jsonl"), b"{}\n", cutoff + 10);
+        write_with_mtime(
+            &proj.join("sess-1/subagents/agent-1.jsonl"),
+            b"{}\n",
+            cutoff + 20,
+        );
+        write_with_mtime(
+            &proj.join("sess-1/subagents/workflows/wf_1/agent-2.jsonl"),
+            b"{}\n",
+            cutoff + 30,
+        );
+
+        // Ignored: stale subagent (mtime <= cutoff).
+        write_with_mtime(
+            &proj.join("sess-1/subagents/agent-old.jsonl"),
+            b"{}\n",
+            cutoff,
+        );
+        // Ignored: non-jsonl metadata, workflow journal, memory/, tool-results/, depth > 5.
+        write_with_mtime(
+            &proj.join("sess-1/subagents/agent-1.meta.json"),
+            b"{}\n",
+            cutoff + 20,
+        );
+        write_with_mtime(
+            &proj.join("sess-1/subagents/workflows/wf_1/journal.jsonl"),
+            b"{}\n",
+            cutoff + 30,
+        );
+        write_with_mtime(&proj.join("memory/note.jsonl"), b"{}\n", cutoff + 40);
+        write_with_mtime(
+            &proj.join("memory/subagents/agent-mem.jsonl"),
+            b"{}\n",
+            cutoff + 40,
+        );
+        write_with_mtime(
+            &proj.join("sess-1/tool-results/out.jsonl"),
+            b"{}\n",
+            cutoff + 40,
+        );
+        write_with_mtime(
+            &proj.join("sess-1/subagents/a/b/c/too-deep.jsonl"),
+            b"{}\n",
+            cutoff + 40,
+        );
+
+        // Also verify Codex, Pi, Antigravity CLI, and T3 Antigravity subagent layouts.
+        write_with_mtime(
+            &home.join(".codex/sessions/2026/12/08/subagents/rollout-sub.jsonl"),
+            b"{}\n",
+            cutoff + 50,
+        );
+        write_with_mtime(
+            &home.join(".pi/agent/sessions/proj/subagents/agent-sub.jsonl"),
+            b"{}\n",
+            cutoff + 50,
+        );
+        // Native Antigravity subagents get their own top-level brain/<id> transcript,
+        // while parent `.system_generated/subagents/<id>.json` and `logs/chunks/` are ignored.
+        let t3_brain = home.join(".t3/userdata/providers/antigravity/acct1/antigravity-acp/brain");
+        write_with_mtime(
+            &t3_brain.join("parent/.system_generated/logs/transcript.jsonl"),
+            b"{}\n",
+            cutoff + 50,
+        );
+        write_with_mtime(
+            &t3_brain.join("parent/.system_generated/logs/transcript_full.jsonl"),
+            b"{}\n",
+            cutoff + 50,
+        );
+        write_with_mtime(
+            &t3_brain.join("parent/.system_generated/logs/chunks/0/00000000.jsonl"),
+            b"{}\n",
+            cutoff + 50,
+        );
+        write_with_mtime(
+            &t3_brain.join("parent/.system_generated/subagents/child.json"),
+            b"{}\n",
+            cutoff + 50,
+        );
+        write_with_mtime(
+            &t3_brain.join("child/.system_generated/logs/transcript.jsonl"),
+            b"{}\n",
+            cutoff + 60,
+        );
+
+        // 3 Claude + 1 Codex + 1 Pi + 2 T3 Antigravity (parent + child) = 7.
+        assert_eq!(count_recent_sessions(home, cutoff), 7);
+    }
+
+    #[test]
+    fn count_recent_sessions_refuses_symlinks_in_claude_subagent_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        let outside_file = home.join("outside.jsonl");
+        fs::write(&outside_file, "{}\n").unwrap();
+
+        let outside_subagents = home.join("outside-subagents");
+        fs::create_dir_all(outside_subagents.join("wf_1")).unwrap();
+        fs::write(outside_subagents.join("agent-1.jsonl"), "{}\n").unwrap();
+        fs::write(outside_subagents.join("wf_1/agent-2.jsonl"), "{}\n").unwrap();
+
+        let outside_session = home.join("outside-session");
+        fs::create_dir_all(outside_session.join("subagents")).unwrap();
+        fs::write(outside_session.join("subagents/agent-3.jsonl"), "{}\n").unwrap();
+
+        let proj = home.join(".claude/projects/repo-a");
+        fs::create_dir_all(&proj).unwrap();
+
+        // 1. Symlinked session directory containing subagents/.
+        std::os::unix::fs::symlink(&outside_session, proj.join("sess-link")).unwrap();
+
+        // 2. Symlinked subagents/ directory.
+        let s1 = proj.join("sess-1");
+        fs::create_dir_all(&s1).unwrap();
+        std::os::unix::fs::symlink(&outside_subagents, s1.join("subagents")).unwrap();
+
+        // 3. Symlinked subagent .jsonl file inside a real subagents/ directory.
+        let s2_sub = proj.join("sess-2/subagents");
+        fs::create_dir_all(&s2_sub).unwrap();
+        std::os::unix::fs::symlink(&outside_file, s2_sub.join("agent-link.jsonl")).unwrap();
+
+        // 4. Symlinked nested directory inside a real subagents/ directory.
+        let s3_sub = proj.join("sess-3/subagents");
+        fs::create_dir_all(&s3_sub).unwrap();
+        std::os::unix::fs::symlink(&outside_subagents, s3_sub.join("workflows")).unwrap();
+
+        assert_eq!(count_recent_sessions(home, 0), 0);
     }
 }
