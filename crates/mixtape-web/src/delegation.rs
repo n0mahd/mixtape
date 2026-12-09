@@ -895,9 +895,13 @@ impl SyncView {
             .latest()
             .and_then(|r| crate::distribute::decode_manifest(&r))
             .is_some_and(|m| m.owner_keys != keys);
+        let needs_recovery =
+            !keys_changed && crate::distribute::needs_trusted_key_recovery(w, &keys);
         let held = state.on() && matches!(last, Some(AutoReleaseOutcome::NeedsPasskey(_)));
         let needs_tap = if keys_changed {
             Some("Your passkeys changed. Machines take a new passkey list only from an update your passkey signs.".to_owned())
+        } else if needs_recovery {
+            Some("Your latest update wasn't signed by a passkey your machines trust yet. Send an update with an existing passkey so your machines can sync again.".to_owned())
         } else {
             held.then(|| {
                 "Some changes need your passkey before they reach your machines.".to_owned()

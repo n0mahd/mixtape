@@ -48,9 +48,20 @@
     link.textContent = "Open this page in your browser";
     el.append(link, " to finish.");
   }
-  function showNoLocalPasskey(el) {
+  function showNoLocalPasskey(el, reason) {
     if (!el) return;
     el.hidden = false;
+    if (reason) {
+      el.textContent = reason + " ";
+      var openInBrowser = document.createElement("a");
+      openInBrowser.href = location.pathname.indexOf("/send/review/") === 0 ? "/settings#updates" : location.href;
+      openInBrowser.target = "_blank";
+      openInBrowser.rel = "noopener";
+      openInBrowser.className = "link-cap";
+      openInBrowser.textContent = "Open in your browser";
+      el.append(openInBrowser, " to finish.");
+      return;
+    }
     el.textContent = "No passkey is saved in this app yet. ";
     var add = document.createElement("a");
     add.href = location.pathname === "/settings" ? "#passkeys" : "/settings#passkeys";
@@ -300,7 +311,7 @@
     var opts = await post("/send/start", { next: next, back: back, pending: pending || "" });
     if (opts.nothing) return { nothing: true, next: opts.next, note: opts.note, message: opts.message };
     if (opts.review) return { review: opts.review };
-    say(where, opts.summary);
+    say(where, [opts.summary, opts.note].filter(Boolean).join(" — "));
     var cred;
     try {
       cred = await navigator.credentials.get({ publicKey: {
@@ -314,6 +325,16 @@
       if (where) {
         var sending = where.querySelector("[data-sending]");
         if (sending) sending.remove();
+      }
+      if (opts.passkeyNote && isNoLocalPasskey(e)) {
+        try {
+          e.mixtapePasskeyNote = opts.passkeyNote;
+        } catch (_) {
+          var wrapped = new Error(opts.passkeyNote);
+          wrapped.mixtapeNoLocalPasskey = true;
+          wrapped.mixtapePasskeyNote = opts.passkeyNote;
+          throw wrapped;
+        }
       }
       throw e;
     }
@@ -375,7 +396,7 @@
     unlockSync().then(function () { location.reload(); }).catch(function (e) {
       button.disabled = false;
       if (hasNativePasskey() && isNoLocalPasskey(e)) {
-        showNoLocalPasskey(error);
+        showNoLocalPasskey(error, e.mixtapePasskeyNote);
         return;
       }
       fail(isCancelled(e) ? "The passkey prompt was closed, so sync stays paused." : (e.message || String(e)));
@@ -606,7 +627,7 @@
     var run = action === "enrol" ? enrol : action === "send" ? sendButton : signIn;
     run(box, button).catch(function (e) {
       if (hasNativePasskey() && isNoLocalPasskey(e)) {
-        showNoLocalPasskey(error);
+        showNoLocalPasskey(error, e.mixtapePasskeyNote);
         return;
       }
       if (error) {
