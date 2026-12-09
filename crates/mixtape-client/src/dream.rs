@@ -1230,36 +1230,25 @@ fn cli_maybe(paths: &Paths) -> Result<ExitCode, String> {
 
 // ---------------------------------------------------------------- background scheduler hook
 
-/// Builds the detached command for spawning `mxtp dream maybe`.
-///
-/// Under a Linux `systemd` service (`INVOCATION_ID` set) when `systemd-run` is available,
-/// wraps the invocation in `systemd-run --user --scope --quiet -- <exe> dream maybe` so
-/// the dream pass runs in an independent transient scope that survives `mixtaped.service`
-/// exiting. Otherwise invokes `<exe> dream maybe` directly.
+/// Builds the `systemd-run` argument list for launching `mxtp dream maybe` as an
+/// independent transient user service unit (`--no-block --collect --quiet`) outside
+/// `mixtaped.service`'s cgroup and `ProtectSystem=strict` mount namespace.
 #[must_use]
-pub fn detached_maybe_command(
-    exe: &Path,
-    in_systemd: bool,
-    systemd_run: Option<&Path>,
-) -> (PathBuf, Vec<String>) {
-    if in_systemd && let Some(sr) = systemd_run {
-        return (
-            sr.to_path_buf(),
-            vec![
-                "--user".to_owned(),
-                "--scope".to_owned(),
-                "--quiet".to_owned(),
-                "--".to_owned(),
-                exe.to_string_lossy().into_owned(),
-                "dream".to_owned(),
-                "maybe".to_owned(),
-            ],
-        );
+pub fn systemd_run_maybe_args(exe: &Path, path_env: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "--user".to_owned(),
+        "--no-block".to_owned(),
+        "--collect".to_owned(),
+        "--quiet".to_owned(),
+    ];
+    if let Some(p) = path_env.filter(|p| !p.is_empty()) {
+        args.push(format!("--setenv=PATH={p}"));
     }
-    (
-        exe.to_path_buf(),
-        vec!["dream".to_owned(), "maybe".to_owned()],
-    )
+    args.push("--".to_owned());
+    args.push(exe.to_string_lossy().into_owned());
+    args.push("dream".to_owned());
+    args.push("maybe".to_owned());
+    args
 }
 
 /// Checks whether `spawn_maybe_if_due` should spawn a detached `mxtp dream maybe` at `now`,
@@ -1326,34 +1315,32 @@ pub fn spawn_maybe_if_due(paths: &Paths, config: &Config) {
     );
 
     let in_systemd = cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some();
-    let systemd_run = if in_systemd {
-        find_in_path_env("systemd-run", std::env::var_os("PATH").as_deref())
-    } else {
-        None
-    };
+    if in_systemd
+        && let Some(sr) = find_in_path_env("systemd-run", std::env::var_os("PATH").as_deref())
+    {
+        let path_str = std::env::var("PATH").ok();
+        let args = systemd_run_maybe_args(&exe, path_str.as_deref());
+        // Fast D-Bus enqueue of an independent transient user service unit; falls back to
+        // direct detached spawn below if `systemd-run` fails or exits non-zero.
+        let enqueued = Command::new(sr)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if enqueued {
+            return;
+        }
+    }
 
-    let (program, args) = detached_maybe_command(&exe, in_systemd, systemd_run.as_deref());
-    let spawned = Command::new(&program)
-        .args(&args)
+    if let Ok(mut child) = Command::new(&exe)
+        .args(["dream", "maybe"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .or_else(|_| {
-            // Fall back to direct spawn if `systemd-run` failed to spawn.
-            if program == exe {
-                Err(io::Error::other("direct spawn already failed"))
-            } else {
-                Command::new(&exe)
-                    .args(["dream", "maybe"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            }
-        });
-
-    if let Ok(mut child) = spawned {
+    {
         // Reap in a tiny background thread so long-lived `mxtp daemon` never accumulates zombies,
         // while one-shot `mxtp run` returns immediately without waiting.
         let _ = std::thread::spawn(move || {
@@ -1414,16 +1401,28 @@ mod tests {
     }
 
     #[test]
-    fn detached_maybe_uses_systemd_run_scope_under_systemd_and_falls_back_otherwise() {
+    fn systemd_run_maybe_args_builds_transient_service_with_optional_path() {
         let exe = Path::new("/home/u/.local/bin/mxtp");
-        let sr = Path::new("/usr/bin/systemd-run");
-        let (prog, args) = detached_maybe_command(exe, true, Some(sr));
-        assert_eq!(prog, sr);
         assert_eq!(
-            args,
+            systemd_run_maybe_args(exe, Some("/usr/local/bin:/usr/bin")),
             [
                 "--user",
-                "--scope",
+                "--no-block",
+                "--collect",
+                "--quiet",
+                "--setenv=PATH=/usr/local/bin:/usr/bin",
+                "--",
+                "/home/u/.local/bin/mxtp",
+                "dream",
+                "maybe",
+            ]
+        );
+        assert_eq!(
+            systemd_run_maybe_args(exe, None),
+            [
+                "--user",
+                "--no-block",
+                "--collect",
                 "--quiet",
                 "--",
                 "/home/u/.local/bin/mxtp",
@@ -1431,14 +1430,19 @@ mod tests {
                 "maybe",
             ]
         );
-
-        let (prog2, args2) = detached_maybe_command(exe, true, None);
-        assert_eq!(prog2, exe);
-        assert_eq!(args2, ["dream", "maybe"]);
-
-        let (prog3, args3) = detached_maybe_command(exe, false, Some(sr));
-        assert_eq!(prog3, exe);
-        assert_eq!(args3, ["dream", "maybe"]);
+        assert_eq!(
+            systemd_run_maybe_args(exe, Some("")),
+            [
+                "--user",
+                "--no-block",
+                "--collect",
+                "--quiet",
+                "--",
+                "/home/u/.local/bin/mxtp",
+                "dream",
+                "maybe",
+            ]
+        );
     }
 
     #[test]
