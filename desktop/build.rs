@@ -5,6 +5,7 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "get_status",
+            "take_pending_pair",
             "parse_pair_input",
             "pair_machine",
             "sync_now",
@@ -17,6 +18,7 @@ fn main() {
             "set_t3_overlay",
             "hub_setup_checks",
             "open_hub_first_run",
+            "setup_local_hub",
             "passkey_status",
             "passkey_create",
             "passkey_get",

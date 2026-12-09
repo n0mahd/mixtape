@@ -13,6 +13,9 @@
   var cookiesFocused = window.location.hash === "#browser-signins";
   var pairBusy = false;
   var parsed = null;
+  var hubInfo = null;
+  var hubMode = "tailscale";
+  var hubWizardBusy = false;
 
   function $(id) { return document.getElementById(id); }
   function show(el, on) { if (el) el.hidden = !on; }
@@ -76,6 +79,7 @@
   }
 
   function busy(button, on, label) {
+    if (!button) return;
     button.disabled = on;
     button.classList.toggle("busy", on);
     var l = button.querySelector(".label-text");
@@ -118,8 +122,14 @@
     show($("onboarding"), onboarding);
     show($("dashboard"), !onboarding);
     show($("no-mxtp"), !s.mxtp_found);
+    var mxtpPill = $("pair-mxtp-pill");
+    if (mxtpPill) {
+      text(mxtpPill, s.mxtp_found ? "mxtp ready" : "Auto-install");
+      mxtpPill.classList.toggle("pill-on", !!s.mxtp_found);
+    }
     show($("to-dashboard"), s.paired && onboardingForced);
     updatePairButton();
+    updatePairCliPreview();
     if (!onboarding) renderDashboard(s);
   }
 
@@ -133,8 +143,8 @@
       ? (s.machine_name ? "Browser sign-ins on " + s.machine_name : "Browser sign-ins on this machine")
       : "Browser sign-ins");
     text($("cookies-intro"), focused
-      ? "These switches control this computer only. Turn on what you want this machine to send or receive — sites and roles are managed in your Hub."
-      : "Control whether this computer can send or receive kept browser sign-ins. Sites and roles are managed in your Hub.");
+      ? "Control whether this computer shares its browser sign-ins or launches a dedicated synced browser. Sites and roles are managed in your Hub."
+      : "Share this browser's sign-ins with your Hub, or open a dedicated synced browser with your kept sites.");
   }
 
   function setCookiesFocus(on) {
@@ -166,19 +176,17 @@
     $("act-cli").disabled = !s.mxtp_found;
 
     var c = s.cookies || { source: false, sink: false, cdp_port: 9223 };
-    var pill = c.source && c.sink ? "Source + Sink" : (c.source ? "Source" : (c.sink ? "Sink" : "Off"));
-    text($("cookies-pill"), pill);
+    var cookiesPill = $("cookies-pill");
+    text(cookiesPill, c.source ? "Sharing" : "Off");
+    cookiesPill.classList.toggle("pill-on", !!c.source);
     $("cookie-source-toggle").setAttribute("aria-checked", c.source ? "true" : "false");
-    text($("cookie-source-state"), c.source ? "On" : "Off");
+    text($("cookie-source-state"), c.source ? "Sharing" : "Off");
     $("cookie-source-toggle").disabled = !s.mxtp_found || cookieBusy;
-    $("cookie-sink-toggle").setAttribute("aria-checked", c.sink ? "true" : "false");
-    text($("cookie-sink-state"), c.sink ? "On" : "Off");
-    $("cookie-sink-toggle").disabled = !s.mxtp_found || cookieBusy;
-    text($("cookie-sink-desc"), "Injects kept sites into local Chromium (port " + (c.cdp_port || 9223) + ").");
-    $("cookies-launch").disabled = !s.mxtp_found || cookieBusy || !c.sink;
-    $("cookies-sync").disabled = !s.mxtp_found || cookieBusy || (!c.source && !c.sink);
+    $("cookies-launch").disabled = !s.mxtp_found || cookieBusy;
+    $("cookies-sync").disabled = !s.mxtp_found || cookieBusy;
     $("cookies-hub").disabled = !s.hub_url;
     $("cookies-done").disabled = !s.hub_url;
+
     renderT3Overlay(s);
     renderLinuxPasskeyHelper(s);
     applyCookiesFocus(s);
@@ -225,13 +233,32 @@
       .then(function () { refreshing = false; }, function () { refreshing = false; });
   }
 
-  // ---------------------------------------------------------------- onboarding
+  // ---------------------------------------------------------------- onboarding: Connect & Pair
   function choosePath(path) {
     show($("choices"), !path);
     show($("path-pair"), path === "pair");
     show($("path-hub"), path === "hub");
-    if (path === "pair") $("pair-command").focus();
+    if (path === "pair") {
+      if ($("pair-hub").value.trim() && $("pair-code").value.trim()) {
+        $("pair-go").focus();
+      } else {
+        $("pair-command").focus();
+      }
+    }
     if (path === "hub") checkHub();
+  }
+
+  function applyPrefillPair(input) {
+    if (!input || !input.hub || !input.code) return;
+    onboardingForced = true;
+    if (status) render(status);
+    choosePath("pair");
+    $("pair-hub").value = input.hub;
+    $("pair-code").value = input.code;
+    parsed = { hub: input.hub, code: input.code };
+    setParse(true, [chip("Hub", input.hub), chip("Code", input.code)]);
+    updatePairButton();
+    updatePairCliPreview();
   }
 
   function setParse(ok, nodes) {
@@ -258,13 +285,18 @@
       parsed = null;
       setParse(true, []);
       updatePairButton();
+      updatePairCliPreview();
       return;
     }
     invoke("parse_pair_input", { text: line }).then(function (p) {
       if (seq !== parseSeq) return;
       parsed = p;
+      // Auto-split pasted deep link or command straight into the Hub URL + Pairing code inputs.
+      $("pair-hub").value = p.hub;
+      $("pair-code").value = p.code;
       setParse(true, [chip("Hub", p.hub), chip("Code", p.code)]);
       updatePairButton();
+      updatePairCliPreview();
     }, function (e) {
       if (seq !== parseSeq) return;
       parsed = null;
@@ -274,51 +306,88 @@
   }
 
   function pairFields() {
-    if (parsed && $("pair-command").value.trim()) return { hub: parsed.hub, code: parsed.code };
     var hub = $("pair-hub").value.trim();
     var code = $("pair-code").value.trim();
-    return hub && code ? { hub: hub, code: code } : null;
+    if (hub && code) return { hub: hub, code: code };
+    if (parsed && $("pair-command").value.trim()) return { hub: parsed.hub, code: parsed.code };
+    return null;
+  }
+
+  function updatePairCliPreview() {
+    var f = pairFields();
+    var hub = (f && f.hub) ? f.hub.replace(/\/+$/, "") : "https://hub.example.ts.net:7443";
+    var code = (f && f.code) ? f.code : "<CODE>";
+    text($("pair-cli-command"), "curl -fsSL " + hub + "/install | sh -s -- " + code);
   }
 
   function updatePairButton() {
-    var ready = !!pairFields() && !pairBusy && !!(status && status.mxtp_found);
-    $("pair-go").disabled = !ready;
+    var ready = !!pairFields() && !pairBusy;
+    var btn = $("pair-go");
+    if (!pairBusy) {
+      btn.classList.remove("busy");
+      var l = btn.querySelector(".label-text");
+      if (l) text(l, "Connect & Set Up");
+    }
+    btn.disabled = !ready;
   }
 
-  function stepState(step, state) {
-    var li = document.querySelector('#pair-progress [data-step="' + step + '"]');
+  function stepState(containerId, step, state) {
+    var li = document.querySelector("#" + containerId + ' [data-step="' + step + '"]');
+    if (!li) return;
     if (state) li.setAttribute("data-state", state); else li.removeAttribute("data-state");
   }
 
   function pair() {
     var f = pairFields();
-    if (!f) return;
+    if (!f || pairBusy) return;
     pairBusy = true;
-    updatePairButton();
+    busy($("pair-go"), true, (status && !status.mxtp_found) ? "Installing & pairing…" : "Connecting…");
     show($("pair-progress"), true);
     show($("pair-output-wrap"), false);
-    stepState("pair", "running");
-    stepState("run", null);
+    ["install", "pair", "run", "background"].forEach(function (st) {
+      stepState("pair-progress", st, null);
+    });
+    stepState("pair-progress", (status && status.mxtp_found) ? "pair" : "install", "running");
+
     invoke("pair_machine", { hub: f.hub, code: f.code, machine: $("pair-machine").value })
       .then(function (r) {
-        stepState("pair", r.pair.ok ? "done" : "failed");
+        if (r.installed) {
+          stepState("pair-progress", "install", r.installed.ok ? "done" : "failed");
+        } else {
+          stepState("pair-progress", "install", "done");
+        }
+        stepState("pair-progress", "pair", r.pair.ok ? "done" : "failed");
+
+        var parts = [];
+        if (r.installed && r.installed.text) parts.push(r.installed.text.trim());
+        if (r.pair && r.pair.text) parts.push(r.pair.text.trim());
+        if (r.first_run && r.first_run.text) parts.push(r.first_run.text.trim());
+        if (r.background_sync && r.background_sync.text) parts.push(r.background_sync.text.trim());
+
         if (!r.pair.ok) {
-          output($("pair-output-wrap"), $("pair-output"), "Why pairing failed", r.pair);
+          output($("pair-output-wrap"), $("pair-output"), "Why setup stopped", { ok: false, text: parts.join("\n\n") });
           $("pair-output-wrap").open = true;
           return;
         }
-        stepState("run", r.first_run && r.first_run.ok ? "done" : "failed");
-        var log = r.pair.text.trim() + "\n\n" + (r.first_run ? r.first_run.text.trim() : "");
-        output($("pair-output-wrap"), $("pair-output"), "Output", { ok: r.first_run && r.first_run.ok, text: log });
+        stepState("pair-progress", "run", r.first_run && r.first_run.ok ? "done" : "failed");
+        stepState("pair-progress", "background", r.background_sync && r.background_sync.ok ? "done" : "failed");
+        output($("pair-output-wrap"), $("pair-output"), "Setup details", {
+          ok: !!(r.first_run && r.first_run.ok),
+          text: parts.join("\n\n")
+        });
         onboardingForced = false;
         return refresh();
       }, function (e) {
-        stepState("pair", "failed");
+        stepState("pair-progress", "pair", "failed");
         toast(errorText(e));
       })
-      .then(function () { pairBusy = false; updatePairButton(); });
+      .then(function () {
+        pairBusy = false;
+        updatePairButton();
+      });
   }
 
+  // ---------------------------------------------------------------- onboarding: Guided Linux Hub Wizard
   function checkItem(ok, what, why) {
     var li = document.createElement("li");
     li.setAttribute("data-ok", ok ? "yes" : "no");
@@ -335,30 +404,166 @@
     return li;
   }
 
+  function selectHubMode(mode) {
+    hubMode = mode;
+    document.querySelectorAll("[data-hub-mode]").forEach(function (card) {
+      var active = card.getAttribute("data-hub-mode") === mode;
+      card.setAttribute("aria-checked", active ? "true" : "false");
+    });
+    show($("hub-tailscale-fields"), mode === "tailscale");
+    show($("hub-cloudflare-fields"), mode === "cloudflare");
+    updateHubWizardControls();
+  }
+
+  function hubCliEquivalent() {
+    var forceFlag = $("hub-force").checked ? " --force" : "";
+    if (hubMode === "local") {
+      return "mxtp hub init --local" + forceFlag + " && mxtp hub";
+    }
+    if (hubMode === "cloudflare") {
+      var cfUrl = $("hub-cf-url").value.trim() || "https://hub.example.com";
+      var tok = $("hub-cf-token").value.trim()
+        ? " --tunnel-cloudflare-token-file ~/.config/mixtape/cloudflare-tunnel.token"
+        : "";
+      return "mxtp hub init --public-url " + cfUrl + tok + forceFlag + " && mxtp hub";
+    }
+    var tsUrl = $("hub-ts-url").value.trim()
+      || (hubInfo && hubInfo.suggested_url)
+      || "https://<this-machine>.tailnet.ts.net:7443";
+    if (hubInfo && !hubInfo.hub_installed) {
+      return hubInfo.install_command;
+    }
+    return "mxtp hub init --public-url " + tsUrl + forceFlag + " && mxtp hub";
+  }
+
+  function updateHubWizardControls() {
+    if (!hubInfo || !hubInfo.os_supported) return;
+    text($("hub-install-command"), hubCliEquivalent());
+
+    var btn = $("hub-wizard-go");
+    var needsOverwrite = !!hubInfo.hub_configured && !$("hub-force").checked;
+    var missingUrl = (hubMode === "cloudflare" && !$("hub-cf-url").value.trim())
+      || (hubMode === "tailscale" && !$("hub-ts-url").value.trim());
+
+    if (!hubWizardBusy) {
+      btn.classList.remove("busy");
+      var l = btn.querySelector(".label-text");
+      if (l) {
+        text(l, hubInfo.hub_installed ? "Set up & Open Hub" : "Download mxtp & Set up Hub");
+      }
+      btn.disabled = needsOverwrite || missingUrl;
+    }
+  }
+
   function checkHub() {
     var list = $("hub-checks");
     list.textContent = "";
     list.appendChild(checkItem(false, "Checking this machine…"));
     return invoke("hub_setup_checks").then(function (h) {
+      hubInfo = h;
       list.textContent = "";
       if (!h.os_supported) {
-        list.appendChild(checkItem(false, "The hub runs on Linux", "Set it up on a Linux machine that is usually on, then pair this one."));
+        list.appendChild(checkItem(false, "The Mixtape Hub runs on Linux", "Set up your Hub on a Linux computer or server, then use Connect to my Hub here."));
+        show($("hub-wizard"), false);
+        return;
       }
-      list.appendChild(checkItem(h.tailscale_installed && h.tailscale_running,
-        h.tailscale_running ? "Tailscale is running" : (h.tailscale_installed ? "Tailscale isn't connected" : "Tailscale isn't installed"),
-        h.tailscale_name ? "This machine is " + h.tailscale_name : "Install Tailscale and turn on HTTPS certificates in its admin console."));
-      list.appendChild(checkItem(h.hub_installed, h.hub_installed ? "mixtape-hub is installed" : "mixtape-hub isn't installed yet"));
-      if (h.hub_installed) {
-        list.appendChild(checkItem(h.hub_service === "active",
-          h.hub_service === "active" ? "The hub is running" : "The hub isn't running",
-          h.hub_url || "No public_url in ~/.config/mixtape/hub.toml"));
+
+      list.appendChild(checkItem(
+        h.tailscale_installed && h.tailscale_running,
+        h.tailscale_running ? "Tailscale is connected" : (h.tailscale_installed ? "Tailscale is installed (not signed in)" : "Tailscale not detected (optional)"),
+        h.tailscale_name ? "This machine is " + h.tailscale_name : "You can still use Cloudflare Tunnel or local mode without Tailscale."
+      ));
+      list.appendChild(checkItem(
+        h.hub_installed,
+        h.hub_installed ? "mxtp is installed" : "mxtp not installed yet",
+        h.hub_installed ? "Ready to initialize and start your Hub." : "Desktop will download and verify the Linux release binary automatically."
+      ));
+      if (h.hub_configured) {
+        list.appendChild(checkItem(
+          h.hub_service === "active",
+          h.hub_service === "active" ? "Hub service is running" : "Hub is configured",
+          h.hub_url || "~/.config/mixtape/hub.toml exists"
+        ));
       }
-      text($("hub-install-command"), h.install_command);
-      show($("hub-install"), h.os_supported && !h.hub_installed);
-      show($("hub-firstrun"), h.hub_installed && !!h.hub_url);
+
+      show($("hub-wizard"), true);
+      show($("hub-ts-badge"), !!h.tailscale_running);
+      text($("hub-ts-desc"), h.tailscale_name
+        ? "Private HTTPS at https://" + h.tailscale_name + ":7443."
+        : "Private HTTPS across your tailnet (connect Tailscale first).");
+      if (h.suggested_url && !$("hub-ts-url").value.trim()) {
+        $("hub-ts-url").value = h.suggested_url;
+      }
+      show($("hub-download-note"), !h.hub_installed);
+      show($("hub-existing-note"), !!h.hub_configured);
+      text($("hub-existing-url"), h.hub_url
+        ? "Current Hub address: " + h.hub_url + ". You can open passkey setup directly or replace the config."
+        : "~/.config/mixtape/hub.toml already exists. Check below to replace it.");
+      show($("hub-open-first-run"), h.hub_installed && !!h.hub_url);
+
+      // Default to Tailscale when detected and running, otherwise Local so 1-click works right away.
+      if (!h.tailscale_running && hubMode === "tailscale" && !$("hub-ts-url").value.trim()) {
+        selectHubMode("local");
+      } else {
+        selectHubMode(hubMode);
+      }
     }, function (e) {
       list.textContent = "";
       toast(errorText(e));
+    });
+  }
+
+  function runHubWizard() {
+    if (hubWizardBusy || !hubInfo || !hubInfo.os_supported) return;
+    var publicUrl = hubMode === "tailscale"
+      ? $("hub-ts-url").value.trim()
+      : (hubMode === "cloudflare" ? $("hub-cf-url").value.trim() : "");
+    var cfToken = hubMode === "cloudflare" ? $("hub-cf-token").value : "";
+
+    hubWizardBusy = true;
+    busy($("hub-wizard-go"), true, hubInfo.hub_installed ? "Setting up Hub…" : "Downloading & setting up…");
+    show($("hub-progress"), true);
+    show($("hub-notes"), false);
+    show($("hub-output-wrap"), false);
+    ["install", "init", "start", "open"].forEach(function (st) {
+      stepState("hub-progress", st, null);
+    });
+    stepState("hub-progress", hubInfo.hub_installed ? "init" : "install", "running");
+
+    invoke("setup_local_hub", {
+      request: {
+        mode: hubMode,
+        public_url: publicUrl,
+        cloudflare_token: cfToken,
+        force: $("hub-force").checked
+      }
+    }).then(function (r) {
+      // Clear sensitive token field immediately after sending to Rust.
+      $("hub-cf-token").value = "";
+      var notesList = $("hub-notes");
+      notesList.textContent = "";
+      if (r.notes && r.notes.length) {
+        r.notes.forEach(function (note) {
+          var li = document.createElement("li");
+          text(li, note);
+          notesList.appendChild(li);
+        });
+        show(notesList, true);
+      }
+      if (r.output) {
+        output($("hub-output-wrap"), $("hub-output"), r.ok ? "Hub setup output" : "Why Hub setup stopped", {
+          ok: r.ok,
+          text: r.output
+        });
+        if (!r.ok) $("hub-output-wrap").open = true;
+      }
+      return checkHub();
+    }, function (e) {
+      $("hub-cf-token").value = "";
+      toast(errorText(e));
+    }).then(function () {
+      hubWizardBusy = false;
+      updateHubWizardControls();
     });
   }
 
@@ -408,8 +613,6 @@
     var on = isT3OverlayOn(o);
     if (!on) t3OverlayJustEnabled = false;
 
-    // Promote right near the top of "This machine" when T3 Code is installed and overlay
-    // is not yet enabled; keep calm/compact in the integrations section once enabled.
     var promote = !on;
     var targetSlot = promote ? promoSlot : calmSlot;
     if (card.parentNode !== targetSlot) targetSlot.appendChild(card);
@@ -506,19 +709,44 @@
   }
 
   var cookieBusy = false;
-  function toggleCookieRole(role) {
+  function setCookiesFeedback(message, isProblem) {
+    var el = $("cookies-feedback");
+    if (!el) return;
+    if (!message) {
+      show(el, false);
+      return;
+    }
+    text(el, message);
+    el.classList.toggle("problem", !!isProblem);
+    show(el, true);
+  }
+
+  function toggleCookieSource() {
     if (cookieBusy || !status) return;
-    var current = !!(status.cookies && status.cookies[role]);
+    var targetOn = !(status.cookies && status.cookies.source);
     cookieBusy = true;
     $("cookie-source-toggle").disabled = true;
-    $("cookie-sink-toggle").disabled = true;
     $("cookies-launch").disabled = true;
     $("cookies-sync").disabled = true;
-    text($(role === "source" ? "cookie-source-state" : "cookie-sink-state"), "…");
-    invoke("set_cookie_consent", { role: role, enabled: !current }).then(function (r) {
-      output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Updated on this machine" : "Couldn't update", r);
-      if (!r.ok || (r.text && r.text.indexOf("Note:") !== -1)) $("cookies-output-wrap").open = true;
-    }, function (e) { toast(errorText(e)); }).then(function () {
+    text($("cookie-source-state"), targetOn ? "Enabling…" : "Turning off…");
+    setCookiesFeedback(null, false);
+    invoke("set_cookie_consent", { role: "source", enabled: targetOn }).then(function (r) {
+      if (r.ok) {
+        setCookiesFeedback(
+          targetOn
+            ? "Sharing enabled. Choose which sites to keep under Manage sites in your Hub."
+            : "Sharing turned off on this computer.",
+          false
+        );
+        output($("cookies-output-wrap"), $("cookies-output"), "Details", r);
+        $("cookies-output-wrap").open = !!(r.text && r.text.indexOf("Note:") !== -1);
+      } else {
+        setCookiesFeedback((r.text && r.text.trim()) || "Couldn't update browser sign-in sharing.", true);
+        output($("cookies-output-wrap"), $("cookies-output"), "Details", r);
+      }
+    }, function (e) {
+      setCookiesFeedback(errorText(e), true);
+    }).then(function () {
       cookieBusy = false;
       return refresh();
     });
@@ -529,16 +757,24 @@
     cookieBusy = true;
     busy($("cookies-launch"), true, "Opening…");
     $("cookie-source-toggle").disabled = true;
-    $("cookie-sink-toggle").disabled = true;
     $("cookies-sync").disabled = true;
+    setCookiesFeedback(null, false);
     invoke("launch_cookie_browser").then(function (r) {
-      output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Synced browser" : "Couldn't open browser", r);
-      $("cookies-output-wrap").open = true;
-    }, function (e) { toast(errorText(e)); }).then(function () {
+      if (r.ok) {
+        setCookiesFeedback("Synced browser is open and ready with your kept sign-ins.", false);
+        output($("cookies-output-wrap"), $("cookies-output"), "Details", r);
+        $("cookies-output-wrap").open = false;
+      } else {
+        setCookiesFeedback((r.text && r.text.trim()) || "Couldn't open the synced browser.", true);
+        output($("cookies-output-wrap"), $("cookies-output"), "Details", r);
+      }
+    }, function (e) {
+      setCookiesFeedback(errorText(e), true);
+    }).then(function () {
       cookieBusy = false;
       $("cookies-launch").classList.remove("busy");
       var l = $("cookies-launch").querySelector(".label-text");
-      if (l) text(l, "Open browser");
+      if (l) text(l, "Open synced browser");
       return refresh();
     });
   }
@@ -548,12 +784,19 @@
     cookieBusy = true;
     busy($("cookies-sync"), true, "Syncing…");
     $("cookie-source-toggle").disabled = true;
-    $("cookie-sink-toggle").disabled = true;
     $("cookies-launch").disabled = true;
+    setCookiesFeedback(null, false);
     invoke("sync_cookies_now").then(function (r) {
-      output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Cookie sync" : "Cookie sync failed", r);
-      $("cookies-output-wrap").open = true;
-    }, function (e) { toast(errorText(e)); }).then(function () {
+      if (r.ok) {
+        setCookiesFeedback("Browser sign-ins synced.", false);
+      } else {
+        setCookiesFeedback((r.text && r.text.trim()) || "Browser sign-in sync failed.", true);
+      }
+      output($("cookies-output-wrap"), $("cookies-output"), r.ok ? "Sync details" : "Why sync failed", r);
+      $("cookies-output-wrap").open = !r.ok;
+    }, function (e) {
+      setCookiesFeedback(errorText(e), true);
+    }).then(function () {
       cookieBusy = false;
       $("cookies-sync").classList.remove("busy");
       var l = $("cookies-sync").querySelector(".label-text");
@@ -583,12 +826,23 @@
       b.addEventListener("click", function () { choosePath(null); });
     });
     $("pair-command").addEventListener("input", parseCommand);
-    $("pair-hub").addEventListener("input", updatePairButton);
-    $("pair-code").addEventListener("input", updatePairButton);
+    $("pair-hub").addEventListener("input", function () { updatePairButton(); updatePairCliPreview(); });
+    $("pair-code").addEventListener("input", function () { updatePairButton(); updatePairCliPreview(); });
     $("pair-go").addEventListener("click", pair);
     $("copy-pair-command").addEventListener("click", function () {
-      copy($("pair-command").value.trim(), $("copy-pair-command"));
+      copy($("pair-cli-command").textContent, $("copy-pair-command"));
     });
+
+    document.querySelectorAll("[data-hub-mode]").forEach(function (card) {
+      card.addEventListener("click", function () {
+        selectHubMode(card.getAttribute("data-hub-mode"));
+      });
+    });
+    $("hub-ts-url").addEventListener("input", updateHubWizardControls);
+    $("hub-cf-url").addEventListener("input", updateHubWizardControls);
+    $("hub-cf-token").addEventListener("input", updateHubWizardControls);
+    $("hub-force").addEventListener("change", updateHubWizardControls);
+    $("hub-wizard-go").addEventListener("click", runHubWizard);
     $("hub-recheck").addEventListener("click", checkHub);
     $("copy-hub-command").addEventListener("click", function () {
       copy($("hub-install-command").textContent, $("copy-hub-command"));
@@ -626,11 +880,13 @@
     $("cookies-done").addEventListener("click", function () { openHubPath(null); });
     $("show-all-details").addEventListener("click", function () { setCookiesFocus(false); });
     $("act-cli").addEventListener("click", cliStatus);
-    $("cookie-source-toggle").addEventListener("click", function () { toggleCookieRole("source"); });
-    $("cookie-sink-toggle").addEventListener("click", function () { toggleCookieRole("sink"); });
+    $("cookie-source-toggle").addEventListener("click", toggleCookieSource);
     $("cookies-launch").addEventListener("click", launchCookieBrowser);
     $("cookies-sync").addEventListener("click", syncCookiesNow);
     $("cookies-hub").addEventListener("click", function () { openHubPath("/cookies"); });
+    $("copy-cookies-cli").addEventListener("click", function () {
+      copy("mxtp cookies enable --source && mxtp cookies launch", $("copy-cookies-cli"));
+    });
     $("t3-overlay-toggle").addEventListener("click", toggleT3Overlay);
     $("linux-helper-enable").addEventListener("click", enableLinuxPasskeyHelper);
     $("to-dashboard").addEventListener("click", function () {
@@ -645,6 +901,17 @@
     });
 
     listen("status-changed", refresh);
+    listen("pair-step", function (event) {
+      var p = event.payload;
+      if (p && p.step) stepState("pair-progress", p.step, p.state);
+    });
+    listen("hub-setup-step", function (event) {
+      var p = event.payload;
+      if (p && p.step) stepState("hub-progress", p.step, p.state);
+    });
+    listen("prefill-pair", function (event) {
+      applyPrefillPair(event.payload);
+    });
     listen("show-dashboard", function () {
       setCookiesFocus(false);
       refresh();
@@ -662,13 +929,18 @@
       var r = event.payload;
       output($("sync-output-wrap"), $("sync-output"), r.ok ? "Last sync" : "Last sync failed", r);
     });
-    // Poll only while the window is visible; the tray rereads the files itself.
+
     setInterval(function () { if (document.visibilityState === "visible") refresh(); }, POLL_MS);
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible") refresh();
     });
     window.addEventListener("focus", refresh);
-    refresh();
+
+    refresh().then(function () {
+      return invoke("take_pending_pair").then(function (pending) {
+        if (pending) applyPrefillPair(pending);
+      }, function () { /* ignore */ });
+    });
   }
 
   init();

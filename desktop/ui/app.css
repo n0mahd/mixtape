@@ -54,6 +54,7 @@
   --stripe-memory: #FFB800;
   --stripe-hooks: #3DBE7A;
   --stripe-mcp: #3EC6E0;
+  --stripe-cookies: #D85AA8;
   --ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --display: "Alfa Slab One", "Rockwell", serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -467,6 +468,8 @@ em { font-style: normal; font-weight: 400; }
 .steps li + li { margin-top: 2px; }
 
 .field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 500; color: var(--ink-soft); }
+.field-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 10px; }
+@media (max-width: 520px) { .field-grid { grid-template-columns: 1fr; } }
 .field input, .field textarea {
   width: 100%; padding: 8px 10px; border-radius: var(--rad-sm);
   background: var(--field); color: var(--ink); border: 1px solid var(--hair-strong);
@@ -509,10 +512,40 @@ em { font-style: normal; font-weight: 400; }
 .checks .what { font-weight: 500; }
 .checks .why { grid-column: 2; color: var(--muted); font-size: 12px; word-break: break-word; }
 
-#hub-install, #hub-firstrun { display: flex; flex-direction: column; gap: 8px; }
+#hub-wizard { display: flex; flex-direction: column; gap: 12px; }
+.wizard-step { display: flex; flex-direction: column; gap: 8px; }
+.step-label { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.mode-cards { display: grid; gap: 8px; }
+.mode-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left;
+  width: 100%; padding: 11px 13px; position: relative;
+  background: var(--surface); color: var(--ink);
+  border: 1px solid var(--hair); border-radius: var(--rad-sm);
+  box-shadow: inset 0 1px 0 var(--bevel), 0 1px 0 var(--plain-edge);
+  font: inherit; cursor: pointer;
+  transition: border-color .12s, background-color .12s, box-shadow .12s, transform .08s;
+}
+.mode-card:hover { background: var(--surface-head); border-color: var(--hair-strong); }
+.mode-card:active { transform: translateY(1px); }
+.mode-card[aria-checked="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 1px 0 var(--bevel), 0 0 0 1px var(--accent);
+}
+.mode-head { display: flex; align-items: center; gap: 8px; width: 100%; }
+.mode-title { font-weight: 600; font-size: 13.5px; color: var(--ink); }
+.pill-rec { color: var(--accent); font-weight: 600; font-size: 11px; padding: 1px 8px; }
+.wizard-fields { display: flex; flex-direction: column; gap: 10px; }
+.check-inline { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink); cursor: pointer; }
+.check-inline input { margin: 0; accent-color: var(--accent); }
+.notes-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink-soft); }
+.cli-disclosure { padding-top: 8px; border-top: 1px solid var(--hair); }
+.cli-disclosure summary { color: var(--muted); font-size: 12px; }
+.cli-disclosure summary:hover { color: var(--ink); }
+.cli-body { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .label-head { font-size: 12.5px; font-weight: 500; color: var(--ink-soft); }
 .code-line {
-  display: flex; gap: 8px; align-items: flex-start; padding: 8px 8px 8px 10px;
+  display: flex; gap: 8px; align-items: center; padding: 8px 8px 8px 10px;
   background: var(--code-bg); border-radius: var(--rad-sm);
 }
 .code-line code { flex: 1; color: var(--code-fg); font: 400 11.5px/1.5 var(--mono); word-break: break-all; }
@@ -536,6 +569,31 @@ em { font-style: normal; font-weight: 400; }
   font: 400 11.5px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word;
 }
 .drawer.failed summary { color: var(--problem); }
+
+/* Prominent 1-click Browser Sign-ins card (magenta Cookies stripe from design.md). */
+.sheet.cookies-card {
+  position: relative;
+  border-color: color-mix(in srgb, var(--stripe-cookies) 32%, var(--hair));
+}
+.sheet.cookies-card::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px;
+  background: var(--stripe-cookies);
+}
+.sheet.cookies-card .sheet-head,
+.sheet.cookies-card .sheet-body { padding-left: 18px; }
+.signin-control {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 12px 13px; border-radius: var(--rad-sm);
+  background: var(--surface-head); border: 1px solid var(--hair);
+  box-shadow: inset 0 1px 0 var(--bevel);
+}
+.signin-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.signin-actions .key.primary .btn-icon { width: 14px; height: 14px; color: currentColor; }
+.toggle.toggle-lg { min-height: 34px; padding: 0 12px 0 8px; font-weight: 600; font-size: 12.5px; }
+.toggle.toggle-lg .switch-track { width: 32px; height: 18px; }
+.toggle.toggle-lg .switch-track::after { width: 14px; height: 14px; }
+.toggle.toggle-lg[aria-checked="true"] .switch-track::after { transform: translateX(14px); }
+.toggle.toggle-lg .toggle-state { min-width: 44px; }
 
 .consent-rows { display: flex; flex-direction: column; gap: 10px; }
 @keyframes focus-pulse {

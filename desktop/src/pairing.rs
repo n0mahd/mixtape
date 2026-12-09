@@ -1,41 +1,90 @@
-//! What the owner pastes to pair this machine: the hub's one-line install command
-//! (`curl -fsSL <hub>/install | sh -s -- <code>`, from Machines → Add a machine), or a hub
-//! address and a code typed apart. Nothing here runs anything: the result only becomes
-//! separate arguments to `mxtp pair`, never a shell line.
+//! What the owner pastes to pair this machine: a `mixtape://pair?hub=...&code=...` deep
+//! link, the hub's one-line install command (`curl -fsSL <hub>/install | sh -s -- <code>`),
+//! `mxtp pair <hub> <code>`, or a hub address and a code typed apart. Nothing here runs
+//! anything: the result only becomes separate arguments to `mxtp pair`, never a shell line.
 
 use serde::Serialize;
+use tauri::Url;
 
 /// A hub address and a pairing code, both checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PairInput {
-    /// The hub's origin, `https://host[:port]`, with no path.
+    /// The hub's origin, `https://host[:port]` (or `http://localhost[:port]` /
+    /// `http://127.0.0.1[:port]` for local hubs), with no path.
     pub hub: String,
     /// The one-time code, as shown (`K7QF-9XMR2D`); the hub reads look-alikes loosely.
     pub code: String,
 }
 
-/// Characters that would let a pasted line do more than the hub's command does.
+/// Characters that would let a pasted shell line do more than the hub's command does.
 const SHELL_META: &[char] = &[
     ';', '&', '$', '`', '(', ')', '<', '>', '\\', '"', '{', '}', '*', '?', '!', '#', '~',
 ];
 
-/// Reads the install command the hub shows, or `mxtp pair <hub> <code>` (legacy `mixtaped pair` also accepted).
+/// Parses a `mixtape://pair?hub=<url>&code=<code>` deep link.
+///
+/// # Errors
+/// A plain sentence saying what is wrong with the link.
+pub fn parse_pair_uri(raw: &str) -> Result<PairInput, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 512 {
+        return Err("Paste a mixtape://pair link, hub address, or install command.".to_owned());
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("That pairing link contains invalid spaces or control characters.".to_owned());
+    }
+    let parsed =
+        Url::parse(raw).map_err(|_| "That doesn't look like a valid mixtape://pair link.")?;
+    if parsed.scheme() != "mixtape" || parsed.host_str() != Some("pair") {
+        return Err("Pairing links must start with mixtape://pair?hub=...&code=...".to_owned());
+    }
+    if !matches!(parsed.path(), "" | "/")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port().is_some()
+    {
+        return Err("That mixtape://pair link has unexpected path or fragment data.".to_owned());
+    }
+    let mut hub: Option<String> = None;
+    let mut code: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "hub" {
+            if hub.replace(v.into_owned()).is_some() {
+                return Err("The pairing link listed more than one hub address.".to_owned());
+            }
+        } else if k == "code" && code.replace(v.into_owned()).is_some() {
+            return Err("The pairing link listed more than one pairing code.".to_owned());
+        }
+    }
+    let hub = hub.ok_or_else(|| "The pairing link is missing the hub address.".to_owned())?;
+    let code = code.ok_or_else(|| "The pairing link is missing the pairing code.".to_owned())?;
+    pair_input(&hub, &code)
+}
+
+/// Reads a `mixtape://pair?hub=...&code=...` deep link, the install command the hub shows,
+/// or `mxtp pair <hub> <code>` (legacy `mixtaped pair` also accepted).
 ///
 /// # Errors
 /// A plain sentence saying what is wrong with the line.
 pub fn parse_command(line: &str) -> Result<PairInput, String> {
     let line = line.trim();
     if line.is_empty() {
-        return Err("Paste the command from the hub's Machines page.".to_owned());
+        return Err("Paste a mixtape://pair link or command from your hub.".to_owned());
     }
     if line.contains(['\n', '\r']) {
-        return Err("Paste the command as one line.".to_owned());
+        return Err("Paste the link or command as one line.".to_owned());
+    }
+    if line.len() >= 10 && line[..10].eq_ignore_ascii_case("mixtape://") {
+        return parse_pair_uri(line);
     }
     if let Some(c) = line
         .chars()
         .find(|c| SHELL_META.contains(c) || c.is_control())
     {
-        return Err(format!("That isn't the hub's command: it contains {c:?}."));
+        return Err(format!(
+            "That isn't a valid pairing link or command: it contains {c:?}."
+        ));
     }
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if matches!(tokens.first(), Some(&"mxtp" | &"mixtaped")) {
@@ -48,7 +97,7 @@ pub fn parse_command(line: &str) -> Result<PairInput, String> {
     let split = tokens.iter().position(|t| *t == "|");
     let (Some(split), 1) = (split, pipes) else {
         return Err(
-            "Expected the hub's command: curl … /install | sh -s -- <code>. Copy it from Machines → Add a machine."
+            "Paste a mixtape://pair link, `mxtp pair <hub> <code>`, or the hub's install command."
                 .to_owned(),
         );
     };
@@ -105,14 +154,18 @@ pub fn pair_input(hub: &str, code: &str) -> Result<PairInput, String> {
     })
 }
 
-/// `https://host[:port]`, lower-cased, without a trailing slash. Hubs only serve HTTPS,
-/// because passkeys need it.
+/// `https://host[:port]` (or `http://localhost[:port]` / `http://127.0.0.1[:port]` for
+/// local-only hubs), lower-cased, without a trailing slash.
 ///
 /// # Errors
-/// Anything else: another scheme, a user name, a path, a query or an odd host.
+/// Anything else: remote `http://`, another scheme, a user name, a path, a query or an odd host.
 pub fn hub_origin(text: &str) -> Result<String, String> {
     let text = text.trim();
-    let Some(rest) = text.strip_prefix("https://") else {
+    let (scheme, rest) = if let Some(rest) = text.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = text.strip_prefix("http://") {
+        ("http", rest)
+    } else {
         return Err("The hub's address must start with https://.".to_owned());
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
@@ -135,12 +188,16 @@ pub fn hub_origin(text: &str) -> Result<String, String> {
     if host.is_empty() || host.len() > 253 || !host.split('.').all(label_ok) {
         return Err(format!("{host:?} isn't a host name."));
     }
+    let host_lower = host.to_ascii_lowercase();
+    if scheme == "http" && host_lower != "localhost" && host_lower != "127.0.0.1" {
+        return Err("Remote hubs must use https:// (only localhost may use http://).".to_owned());
+    }
     if let Some(p) = port
         && !(p.len() <= 5 && p.parse::<u16>().is_ok_and(|n| n > 0))
     {
         return Err(format!("{p:?} isn't a port."));
     }
-    Ok(format!("https://{}", rest.to_ascii_lowercase()))
+    Ok(format!("{scheme}://{}", rest.to_ascii_lowercase()))
 }
 
 /// A one-time code: letters, digits, dashes and spaces, as the hub shows or a person types
@@ -150,6 +207,12 @@ pub fn hub_origin(text: &str) -> Result<String, String> {
 /// Empty, too long, or holding anything else.
 pub fn pairing_code(text: &str) -> Result<String, String> {
     let code = text.trim();
+    if code.starts_with('-') {
+        return Err("The pairing code cannot start with a dash.".to_owned());
+    }
+    if code.len() > 64 {
+        return Err("The pairing code is too long.".to_owned());
+    }
     let chars = code.chars().filter(char::is_ascii_alphanumeric).count();
     if !(4..=32).contains(&chars) {
         return Err("The pairing code looks like K7QF-9XMR2D.".to_owned());
@@ -220,6 +283,45 @@ mod tests {
     }
 
     #[test]
+    fn reads_mixtape_pair_deep_links() {
+        let encoded =
+            ok("mixtape://pair?hub=https%3A%2F%2Fhub.example.ts.net%3A7443&code=k7qf-9xmr2d");
+        assert_eq!(encoded.hub, "https://hub.example.ts.net:7443");
+        assert_eq!(encoded.code, "K7QF-9XMR2D");
+
+        let plain = ok("mixtape://pair?code=AB12CD&hub=https://hub.example.com/");
+        assert_eq!(plain.hub, "https://hub.example.com");
+        assert_eq!(plain.code, "AB12CD");
+
+        let local = ok("mixtape://pair?hub=http%3A%2F%2Flocalhost%3A7443&code=AB12CD");
+        assert_eq!(local.hub, "http://localhost:7443");
+        assert_eq!(local.code, "AB12CD");
+    }
+
+    #[test]
+    fn rejects_invalid_mixtape_pair_deep_links() {
+        for bad in [
+            "mixtape://other?hub=https://hub.example.com&code=AB12CD",
+            "mixtape://pair/extra?hub=https://hub.example.com&code=AB12CD",
+            "mixtape://pair?hub=https://hub.example.com",
+            "mixtape://pair?code=AB12CD",
+            "mixtape://pair?hub=http://remote.example.com&code=AB12CD",
+            "mixtape://pair?hub=https://hub.example.com&code=AB12CD#frag",
+            "mixtape://pair?hub=https://hub.example.com&code=bad;sh",
+            "mixtape://pair?hub=https://a.example&hub=https://b.example&code=AB12CD",
+            "mixtape://pair?hub=https://a.example&code=AB12CD&code=EF34GH",
+            "mixtape://user@pair?hub=https://hub.example.com&code=AB12CD",
+            "mixtape://pair?hub=https://hub.example.com&code=AB12CD extra",
+        ] {
+            assert!(parse_pair_uri(bad).is_err(), "accepted {bad:?}");
+            assert!(
+                parse_command(bad).is_err(),
+                "accepted via parse_command {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_other_schemes() {
         for line in [
             "curl -fsSL http://hub.example.ts.net/install | sh -s -- K7QF-9XMR2D",
@@ -260,8 +362,18 @@ mod tests {
             hub_origin("https://hub.example.ts.net:7443/").unwrap(),
             "https://hub.example.ts.net:7443"
         );
+        assert_eq!(
+            hub_origin("http://localhost:7443/").unwrap(),
+            "http://localhost:7443"
+        );
+        assert_eq!(
+            hub_origin("http://127.0.0.1:7443").unwrap(),
+            "http://127.0.0.1:7443"
+        );
         for bad in [
             "hub.example.ts.net",
+            "http://hub.example.com",
+            "http://hub.example.ts.net:7443",
             "https://",
             "https://hub.example.ts.net:0",
             "https://hub.example.ts.net:99999",
@@ -279,7 +391,18 @@ mod tests {
     #[test]
     fn checks_the_code() {
         assert_eq!(pairing_code(" k7qf 9xmr2d ").unwrap(), "K7QF 9XMR2D");
-        for bad in ["", "abc", "K7QF_9XMR2D", "K7QF-9XMR2D;", &"A".repeat(33)] {
+        assert_eq!(pairing_code("ab12cd").unwrap(), "AB12CD");
+        let padded_too_long = format!("K7QF{}", "-".repeat(62));
+        for bad in [
+            "",
+            "abc",
+            "-K7QF-9XMR2D",
+            "--machine",
+            "K7QF_9XMR2D",
+            "K7QF-9XMR2D;",
+            &"A".repeat(33),
+            &padded_too_long,
+        ] {
             assert!(pairing_code(bad).is_err(), "accepted {bad:?}");
         }
     }

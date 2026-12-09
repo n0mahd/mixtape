@@ -24,9 +24,9 @@ use crate::passkey::{
 };
 use crate::passkey_prompt::{self, TauriPinProvider};
 use crate::process::{self, RunOutput};
-use crate::setup::{self, HubSetup};
+use crate::setup::{self, HubInitRequest, HubInitResult, HubSetup};
 use crate::status::{self, Files, LinuxPasskeyHelperStatus, Snapshot, Status, T3OverlayStatus};
-use crate::{agents, control_socket, services};
+use crate::{agents, control_socket, install, services};
 use crate::{browser, hub_window};
 
 /// Single OS window hosting both isolated child webviews (`"main"` and `"hub"`).
@@ -55,9 +55,31 @@ pub struct Shared {
     files: Files,
     syncing: AtomicBool,
     passkeys: Mutex<Option<Arc<PasskeyStore>>>,
+    pending_pair: Mutex<Option<PairInput>>,
+    /// Origin opened for local Hub passkey setup before this machine is paired.
+    local_setup_origin: Mutex<Option<String>>,
 }
 
 impl Shared {
+    fn local_hub_url(&self) -> Option<String> {
+        std::fs::read_to_string(self.home.join(".config/mixtape/hub.toml"))
+            .ok()
+            .and_then(|t| setup::read_public_url(&t))
+    }
+
+    fn local_setup_origin(&self) -> Option<String> {
+        self.local_setup_origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_local_setup_origin(&self, origin: Option<String>) {
+        *self
+            .local_setup_origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = origin;
+    }
     fn passkey_store(&self) -> Result<Arc<PasskeyStore>, PasskeyError> {
         let mut slot = self
             .passkeys
@@ -162,11 +184,34 @@ struct TrayItems {
     last: Mutex<String>,
 }
 
-/// Pairing's two steps, for the window.
+/// Pairing's zero-terminal steps, for the window.
 #[derive(Clone, Debug, Serialize)]
 pub struct PairResult {
+    pub installed: Option<RunOutput>,
     pub pair: RunOutput,
     pub first_run: Option<RunOutput>,
+    pub background_sync: Option<RunOutput>,
+}
+
+/// Live progress update emitted to `"main"` during zero-terminal pair or Hub setup.
+#[derive(Clone, Debug, Serialize)]
+struct StepEvent<'a> {
+    step: &'a str,
+    state: &'a str,
+}
+
+fn emit_step(app: &AppHandle, event: &str, step: &str, state: &str) {
+    let _ = app.emit_to(MAIN_LABEL, event, StepEvent { step, state });
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri hands State by value.
+fn take_pending_pair(shared: State<'_, Handles>) -> Option<PairInput> {
+    shared
+        .pending_pair
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -187,6 +232,93 @@ fn parse_pair_input(text: String) -> Result<PairInput, String> {
     pairing::parse_command(&text)
 }
 
+fn run_pair_flow(
+    app_steps: &AppHandle,
+    s: &Shared,
+    input: &PairInput,
+    machine: Option<&str>,
+) -> PairResult {
+    let installed = if s.mxtp().is_some() {
+        emit_step(app_steps, "pair-step", "install", "done");
+        None
+    } else {
+        emit_step(app_steps, "pair-step", "install", "running");
+        match install::install_mxtp_from_hub(&s.home, &input.hub) {
+            Ok(outcome) => {
+                emit_step(app_steps, "pair-step", "install", "done");
+                Some(RunOutput {
+                    ok: true,
+                    code: Some(0),
+                    text: format!(
+                        "Installed mxtp ({}, {} bytes, SHA-256 verified) to {}.",
+                        outcome.target,
+                        outcome.bytes,
+                        outcome.path.display()
+                    ),
+                })
+            }
+            Err(err) => {
+                emit_step(app_steps, "pair-step", "install", "failed");
+                return PairResult {
+                    installed: Some(RunOutput::failed(err.clone())),
+                    pair: RunOutput::failed(err),
+                    first_run: None,
+                    background_sync: None,
+                };
+            }
+        }
+    };
+
+    emit_step(app_steps, "pair-step", "pair", "running");
+    let mut args = vec!["pair", input.hub.as_str(), input.code.as_str()];
+    if let Some(m) = machine {
+        args.extend(["--machine", m]);
+    }
+    let pair = s.run_mxtp(&args, PAIR_LIMIT);
+    emit_step(
+        app_steps,
+        "pair-step",
+        "pair",
+        if pair.ok { "done" } else { "failed" },
+    );
+    if !pair.ok {
+        return PairResult {
+            installed,
+            pair,
+            first_run: None,
+            background_sync: None,
+        };
+    }
+
+    emit_step(app_steps, "pair-step", "run", "running");
+    let first_run = s.run_mxtp(&["run", "--summary"], RUN_LIMIT);
+    emit_step(
+        app_steps,
+        "pair-step",
+        "run",
+        if first_run.ok { "done" } else { "failed" },
+    );
+
+    emit_step(app_steps, "pair-step", "background", "running");
+    let background_sync = s
+        .mxtp()
+        .map(|bin| install::enable_background_sync(&s.home, &bin));
+    let bg_ok = background_sync.as_ref().is_some_and(|r| r.ok);
+    emit_step(
+        app_steps,
+        "pair-step",
+        "background",
+        if bg_ok { "done" } else { "failed" },
+    );
+
+    PairResult {
+        installed,
+        pair,
+        first_run: Some(first_run),
+        background_sync,
+    }
+}
+
 #[tauri::command]
 async fn pair_machine(
     app: AppHandle,
@@ -201,22 +333,17 @@ async fn pair_machine(
     if s.syncing.swap(true, Ordering::SeqCst) {
         return Err("A sync is running. Try again when it finishes.".to_owned());
     }
+    let app_steps = app.clone();
     let result = blocking(move || {
-        let mut args = vec!["pair", input.hub.as_str(), input.code.as_str()];
-        if let Some(m) = &machine {
-            args.extend(["--machine", m.as_str()]);
-        }
-        let pair = s.run_mxtp(&args, PAIR_LIMIT);
-        let first_run = pair
-            .ok
-            .then(|| s.run_mxtp(&["run", "--summary"], RUN_LIMIT));
+        let out = run_pair_flow(&app_steps, &s, &input, machine.as_deref());
         s.syncing.store(false, Ordering::SeqCst);
-        PairResult { pair, first_run }
+        out
     })
     .await;
     shared.syncing.store(false, Ordering::SeqCst);
     changed(&app);
     if result.as_ref().is_ok_and(|r| r.pair.ok) {
+        shared.set_local_setup_origin(None);
         hub_window::reset(&app);
         show_mixtape(&app);
     }
@@ -276,16 +403,27 @@ async fn open_hub_path(
 }
 
 fn friendly_cookie_output(out: RunOutput) -> RunOutput {
-    if !out.ok
-        && (out.text.contains("cli.toml")
+    if !out.ok {
+        if out.text.contains("cli.toml")
             || out.text.contains("unknown: mxtp cookies")
             || out.text.contains("unknown: mixtaped cookies")
             || out.text.contains("isn't an mxtp command")
-            || out.text.contains("isn't a mixtaped command"))
-    {
-        return RunOutput::failed(
-            "This machine's mxtp is too old for local cookie sync. Send a signed update from the hub's Settings → Updates, then try again.",
-        );
+            || out.text.contains("isn't a mixtaped command")
+        {
+            return RunOutput::failed(
+                "This machine's mxtp is too old for local browser sign-ins. Send a signed update from the hub's Settings → Updates, then try again.",
+            );
+        }
+        if out.text.contains("no Chromium browser") {
+            return RunOutput::failed(
+                "No Chromium browser (Chrome, Chromium, Brave, or Edge) was found on this computer. Install one of those browsers to open a synced browser.",
+            );
+        }
+        if out.text.contains("DevTools didn't answer") {
+            return RunOutput::failed(
+                "The synced browser started, but didn't finish opening in time. Close any extra Mixtape browser window and try again.",
+            );
+        }
     }
     out
 }
@@ -369,10 +507,149 @@ async fn hub_setup_checks(shared: State<'_, Handles>) -> Result<HubSetup, String
 }
 
 #[tauri::command]
-async fn open_hub_first_run(shared: State<'_, Handles>) -> Result<(), String> {
+async fn open_hub_first_run(app: AppHandle, shared: State<'_, Handles>) -> Result<(), String> {
     let s = Arc::clone(&shared);
-    let link = blocking(move || setup::first_run_link(&s.home)).await??;
-    browser::open(&link)
+    let (origin, setup_path) = blocking(move || setup::first_run_setup_path(&s.home)).await??;
+    shared.set_local_setup_origin(Some(origin.clone()));
+    if hub_window::show_path(&app, &origin, None, &setup_path).is_ok() {
+        Ok(())
+    } else {
+        shared.set_local_setup_origin(None);
+        browser::open(&format!("{origin}{setup_path}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_setup_local_hub(
+    app_steps: &AppHandle,
+    s: &Shared,
+    request: &HubInitRequest,
+) -> Result<(HubInitResult, Option<(String, String)>), String> {
+    let checks = setup::check(&s.home);
+    let plan = setup::build_hub_init_plan(&s.home, request, checks.tailscale_name.as_deref())?;
+
+    let mut mxtp_installed_now = false;
+    let mut log_parts: Vec<String> = Vec::new();
+    let mxtp = if let Some(bin) = s.mxtp() {
+        emit_step(app_steps, "hub-setup-step", "install", "done");
+        bin
+    } else {
+        emit_step(app_steps, "hub-setup-step", "install", "running");
+        match install::install_mxtp_from_github(&s.home) {
+            Ok(installed) => {
+                mxtp_installed_now = true;
+                log_parts.push(format!(
+                    "Downloaded and verified mxtp ({}, {} bytes).",
+                    installed.target, installed.bytes
+                ));
+                emit_step(app_steps, "hub-setup-step", "install", "done");
+                installed.path
+            }
+            Err(e) => {
+                emit_step(app_steps, "hub-setup-step", "install", "failed");
+                return Err(e);
+            }
+        }
+    };
+
+    emit_step(app_steps, "hub-setup-step", "init", "running");
+    if let Some(ref token_path) = plan.cloudflare_token_path {
+        setup::write_private_token_file(token_path, &request.cloudflare_token)?;
+    }
+    let arg_refs: Vec<&str> = plan.args.iter().map(String::as_str).collect();
+    let trimmed_token = request.cloudflare_token.trim();
+    let secrets: Vec<&str> = if trimmed_token.is_empty() {
+        Vec::new()
+    } else {
+        vec![trimmed_token]
+    };
+    let init_out = process::run(&mxtp, &arg_refs, PAIR_LIMIT, &secrets);
+    if !init_out.text.trim().is_empty() {
+        log_parts.push(init_out.text.trim().to_owned());
+    }
+    if !init_out.ok {
+        emit_step(app_steps, "hub-setup-step", "init", "failed");
+        return Ok((
+            HubInitResult {
+                ok: false,
+                hub_url: Some(plan.public_url),
+                mxtp_installed_now,
+                setup_opened: false,
+                notes: Vec::new(),
+                output: log_parts.join("\n\n"),
+            },
+            None,
+        ));
+    }
+    emit_step(app_steps, "hub-setup-step", "init", "done");
+
+    emit_step(app_steps, "hub-setup-step", "start", "running");
+    let notes = match setup::start_local_hub(&s.home, &mxtp, &plan) {
+        Ok(n) => n,
+        Err(e) => {
+            emit_step(app_steps, "hub-setup-step", "start", "failed");
+            return Err(e);
+        }
+    };
+    emit_step(app_steps, "hub-setup-step", "start", "done");
+
+    emit_step(app_steps, "hub-setup-step", "open", "running");
+    let setup_target = setup::first_run_setup_path(&s.home).ok();
+    let res = HubInitResult {
+        ok: true,
+        hub_url: Some(plan.public_url),
+        mxtp_installed_now,
+        setup_opened: setup_target.is_some(),
+        notes,
+        output: log_parts.join("\n\n"),
+    };
+    Ok((res, setup_target))
+}
+
+#[tauri::command]
+async fn setup_local_hub(
+    app: AppHandle,
+    shared: State<'_, Handles>,
+    request: HubInitRequest,
+) -> Result<HubInitResult, String> {
+    if !cfg!(target_os = "linux") {
+        return Err(
+            "Setting up a Hub directly is supported on Linux only. Pair this computer with your Linux Hub instead."
+                .to_owned(),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, shared, request);
+        unreachable!()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let s = Arc::clone(&shared);
+        let app_steps = app.clone();
+        let (mut res, setup_target) =
+            blocking(move || run_setup_local_hub(&app_steps, &s, &request)).await??;
+        if let Some((origin, path)) = setup_target {
+            shared.set_local_setup_origin(Some(origin.clone()));
+            let opened = if hub_window::show_path(&app, &origin, None, &path).is_ok() {
+                true
+            } else {
+                shared.set_local_setup_origin(None);
+                browser::open(&format!("{origin}{path}")).is_ok()
+            };
+            emit_step(
+                &app,
+                "hub-setup-step",
+                "open",
+                if opened { "done" } else { "failed" },
+            );
+            res.setup_opened = opened;
+        } else if res.ok {
+            emit_step(&app, "hub-setup-step", "open", "failed");
+        }
+        changed(&app);
+        Ok(res)
+    }
 }
 
 #[tauri::command]
@@ -598,11 +875,64 @@ pub(crate) fn hide_main_webview(app: &AppHandle) {
     }
 }
 
+fn canonical_origin(raw: &str) -> Option<String> {
+    tauri::Url::parse(raw)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+}
+
+/// Decides whether an unpaired machine should tear down the active `"hub"` webview.
+///
+/// Preserves the `"hub"` webview when it is actively hosting local Hub first-run passkey
+/// setup (`hub.toml`'s `public_url` or an active local-setup origin), while still resetting
+/// a stale remote hub after an external `mxtp unpair`.
+#[must_use]
+pub(crate) fn should_reset_hub(
+    paired_hub_url: Option<&str>,
+    active_origin: Option<&str>,
+    local_hub_url: Option<&str>,
+    local_setup_origin: Option<&str>,
+) -> bool {
+    if paired_hub_url.is_some() {
+        return false;
+    }
+    let Some(active) = active_origin.and_then(canonical_origin) else {
+        return active_origin.is_some();
+    };
+    let matches_local = local_hub_url
+        .and_then(canonical_origin)
+        .is_some_and(|local| local == active);
+    let matches_setup = local_setup_origin
+        .and_then(canonical_origin)
+        .is_some_and(|setup| setup == active);
+    !(matches_local || matches_setup)
+}
+
 /// Closes any lingering `"hub"` child webview and clears its bound `ACTIVE_HUB_ORIGIN` when
-/// this machine is no longer paired (for example after an external `mxtp unpair`).
+/// this machine is no longer paired (for example after an external `mxtp unpair`), except
+/// while the user is actively completing local Hub first-run passkey setup.
+///
+/// Whenever `"hub"` is closed while `"shell"` is visible, reveals `"main"` so the user is
+/// never left staring at a blank window.
 fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
-    if hub_url.is_none() && hub_window::active_origin().is_some() {
+    let active = hub_window::active_origin();
+    let shared = app.state::<Handles>();
+    let local_hub = shared.local_hub_url();
+    let setup_origin = shared.local_setup_origin();
+    if should_reset_hub(
+        hub_url,
+        active.as_deref(),
+        local_hub.as_deref(),
+        setup_origin.as_deref(),
+    ) {
+        shared.set_local_setup_origin(None);
         hub_window::reset(app);
+        if app
+            .get_window(SHELL_LABEL)
+            .is_some_and(|shell| shell.is_visible().unwrap_or(false))
+        {
+            show_window(app);
+        }
     }
 }
 
@@ -779,6 +1109,21 @@ fn build_shell_window(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Handles a validated startup or single-instance control socket command.
+fn handle_control_command(app: &AppHandle, cmd: control_socket::ControlCommand) {
+    match cmd {
+        control_socket::ControlCommand::Open(path) => open_hub_path_or_default(app, &path),
+        control_socket::ControlCommand::Pair(input) => {
+            *app.state::<Handles>()
+                .pending_pair
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(input.clone());
+            show_window(app);
+            let _ = app.emit_to(MAIN_LABEL, "prefill-pair", &input);
+        }
+    }
+}
+
 /// Handles single-instance activation or binds the control socket on Unix.
 ///
 /// Returns `None` when an already-running instance handled the activation and this process
@@ -786,20 +1131,20 @@ fn build_shell_window(app: &tauri::App) -> tauri::Result<()> {
 #[cfg(unix)]
 fn acquire_control_socket(
     home: &std::path::Path,
-    initial_path: &str,
+    initial_cmd: &control_socket::ControlCommand,
 ) -> Option<(
     Option<std::os::unix::net::UnixListener>,
     control_socket::ControlSocketGuard,
 )> {
     let socket_path = control_socket::default_socket_path(home);
-    if control_socket::try_activate_existing(&socket_path, initial_path) {
+    if control_socket::try_activate_existing_command(&socket_path, initial_cmd) {
         return None;
     }
     match control_socket::bind_listener(&socket_path) {
         Ok((listener, guard)) => Some((Some(listener), guard)),
         Err(err) => {
             // Another instance may have won the bind race between probe and bind.
-            if control_socket::try_activate_existing(&socket_path, initial_path) {
+            if control_socket::try_activate_existing_command(&socket_path, initial_cmd) {
                 return None;
             }
             eprintln!("mixtape: control socket unavailable: {err}");
@@ -829,6 +1174,15 @@ fn handle_window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
+fn spawn_tray_poller(handle: AppHandle) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(TRAY_POLL);
+            refresh_tray(&handle);
+        }
+    });
+}
+
 /// Starts the app.
 ///
 /// # Panics
@@ -840,30 +1194,39 @@ pub fn run() {
         .expect("HOME is set");
 
     let args: Vec<String> = std::env::args().collect();
-    let requested_path = match control_socket::parse_open_path_arg(&args) {
-        Ok(path) => path,
+    let requested_cmd = match control_socket::parse_startup_arg(&args) {
+        Ok(cmd) => cmd,
         Err(e) => {
             eprintln!("mixtape: {e}");
             None
         }
     };
-    let initial_path = requested_path.as_deref().unwrap_or("/");
+    let initial_cmd = requested_cmd
+        .clone()
+        .unwrap_or_else(|| control_socket::ControlCommand::Open("/".to_owned()));
 
     #[cfg(unix)]
-    let Some((control_listener, control_guard)) = acquire_control_socket(&home, initial_path)
+    let Some((control_listener, control_guard)) = acquire_control_socket(&home, &initial_cmd)
     else {
         return;
     };
     #[cfg(not(unix))]
     let control_guard = control_socket::ControlSocketGuard::empty();
 
+    let initial_pending_pair = match &requested_cmd {
+        Some(control_socket::ControlCommand::Pair(p)) => Some(p.clone()),
+        _ => None,
+    };
+
     let shared: Handles = Arc::new(Shared {
         files: Files::new(&home),
         home,
         syncing: AtomicBool::new(false),
         passkeys: Mutex::new(None),
+        pending_pair: Mutex::new(initial_pending_pair),
+        local_setup_origin: Mutex::new(None),
     });
-    let startup_path = requested_path;
+    let startup_cmd = requested_cmd;
 
     #[cfg(unix)]
     let listener_slot = Mutex::new(control_listener);
@@ -872,6 +1235,7 @@ pub fn run() {
         .manage(shared)
         .invoke_handler(tauri::generate_handler![
             get_status,
+            take_pending_pair,
             parse_pair_input,
             pair_machine,
             sync_now,
@@ -884,6 +1248,7 @@ pub fn run() {
             set_t3_overlay,
             hub_setup_checks,
             open_hub_first_run,
+            setup_local_hub,
             passkey_status,
             passkey_create,
             passkey_get,
@@ -895,8 +1260,8 @@ pub fn run() {
         .setup(move |app| {
             build_shell_window(app)?;
             build_tray(app.handle())?;
-            if let Some(ref path) = startup_path {
-                open_hub_path_or_default(app.handle(), path);
+            if let Some(cmd) = startup_cmd {
+                handle_control_command(app.handle(), cmd);
             } else {
                 show_mixtape(app.handle());
             }
@@ -908,18 +1273,12 @@ pub fn run() {
                 .take()
             {
                 let control_handle = app.handle().clone();
-                control_socket::spawn_listener(listener, move |path| {
-                    open_hub_path_or_default(&control_handle, &path);
+                control_socket::spawn_command_listener(listener, move |cmd| {
+                    handle_control_command(&control_handle, cmd);
                 });
             }
 
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(TRAY_POLL);
-                    refresh_tray(&handle);
-                }
-            });
+            spawn_tray_poller(app.handle().clone());
             Ok(())
         })
         .on_window_event(handle_window_event)
@@ -937,4 +1296,49 @@ pub fn run() {
             let _ = app_handle;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_reset_hub;
+
+    #[test]
+    fn should_reset_hub_preserves_local_hub_setup_and_resets_stale_remote_hub() {
+        // Paired machine never resets.
+        assert!(!should_reset_hub(
+            Some("https://hub.example.ts.net:7443"),
+            Some("https://hub.example.ts.net:7443"),
+            None,
+            None,
+        ));
+        // Unpaired with no active hub webview never resets.
+        assert!(!should_reset_hub(None, None, None, None));
+        // Unpaired, actively viewing local hub.toml origin (first-run passkey setup) -> preserve!
+        assert!(!should_reset_hub(
+            None,
+            Some("http://localhost:7443"),
+            Some("http://localhost:7443/"),
+            None,
+        ));
+        // Unpaired, actively viewing explicit local_setup_origin -> preserve!
+        assert!(!should_reset_hub(
+            None,
+            Some("https://box.tailnet.ts.net:7443"),
+            None,
+            Some("https://box.tailnet.ts.net:7443"),
+        ));
+        // Unpaired externally while an old remote hub origin is still bound -> reset!
+        assert!(should_reset_hub(
+            None,
+            Some("https://old.example.ts.net:7443"),
+            Some("http://localhost:7443"),
+            None,
+        ));
+        assert!(should_reset_hub(
+            None,
+            Some("https://old.example.ts.net:7443"),
+            None,
+            None,
+        ));
+    }
 }
