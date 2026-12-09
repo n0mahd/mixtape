@@ -10,6 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mixtape_client::config::Paths;
+use mixtape_client::t3_overlay::api::{T3_DESKTOP_DEV_ORIGIN, T3_DESKTOP_ORIGIN};
 use mixtape_client::t3_overlay::crypto::{
     self, OverlayIdentity, handshake_proof_payload, response_proof_payload, sha256_hex,
     verify_proof,
@@ -216,6 +217,7 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
     .unwrap();
     state.heartbeat = Duration::from_millis(60);
     state.disable_local_sync = true;
+    state.startup_retry_budget = Duration::ZERO;
     let state = Arc::new(state);
     let overlay_router = app(Arc::clone(&state));
     let _overlay_handle = tokio::spawn(async move {
@@ -424,6 +426,14 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
     assert!(js_text.contains(state.identity.api_token()));
     assert!(js_text.contains(&format!("http://127.0.0.1:{overlay_port}/__mixtape__/api")));
     assert!(!js_text.contains("__MIXTAPE_API_TOKEN__"));
+    assert!(js_text.contains("-webkit-app-region: no-drag"));
+    assert!(js_text.contains("app-region: no-drag"));
+    assert!(js_text.contains("top: 6px;"));
+    assert!(js_text.contains("right: 112px;"));
+    assert!(js_text.contains(r#"addEventListener("click""#));
+    assert!(!js_text.contains("POS_KEY"));
+    assert!(!js_text.contains("enablePillDrag"));
+    assert!(!js_text.contains("restorePillPos"));
     assert!(verify_proof(
         &expected_pk,
         &response_proof_payload(
@@ -537,6 +547,7 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
         Zeroizing::new("atg_test_gateway_token".to_owned()),
     ));
     state.disable_local_sync = true;
+    state.startup_retry_budget = Duration::ZERO;
     let state = Arc::new(state);
     let overlay_router = app(state);
     let _handle = tokio::spawn(async move {
@@ -606,10 +617,10 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
         .unwrap();
     assert_eq!(wrong_token.status(), StatusCode::UNAUTHORIZED);
 
-    // 5. OPTIONS preflight returns exact validated Origin (never `*`).
+    // 5. OPTIONS preflight returns exact validated Origin (never `*`), Vary, and PNA when requested.
     let preflight = client
         .request(reqwest::Method::OPTIONS, api_url("/skills"))
-        .header(header::ORIGIN, "t3code://app")
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
         .send()
         .await
         .unwrap();
@@ -621,7 +632,22 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
             .unwrap()
             .to_str()
             .unwrap(),
-        "t3code://app"
+        T3_DESKTOP_ORIGIN
+    );
+    assert!(
+        preflight
+            .headers()
+            .get("access-control-allow-private-network")
+            .is_none()
+    );
+    assert_eq!(
+        preflight
+            .headers()
+            .get(header::VARY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Origin, Access-Control-Request-Private-Network"
     );
     let allowed_hdrs = preflight
         .headers()
@@ -631,6 +657,121 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
         .unwrap();
     assert!(allowed_hdrs.contains("Authorization"));
     assert!(allowed_hdrs.contains("Content-Type"));
+
+    // 5b. Chromium/Electron Private Network Access preflight on t3code://app and t3code-dev://app.
+    for allowed in [T3_DESKTOP_ORIGIN, T3_DESKTOP_DEV_ORIGIN] {
+        let pna = client
+            .request(reqwest::Method::OPTIONS, api_url("/status"))
+            .header(header::ORIGIN, allowed)
+            .header("access-control-request-private-network", "true")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pna.status(), StatusCode::NO_CONTENT, "{allowed}");
+        assert_eq!(
+            pna.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            allowed
+        );
+        assert_eq!(
+            pna.headers()
+                .get("access-control-allow-private-network")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            pna.headers().get(header::VARY).unwrap().to_str().unwrap(),
+            "Origin, Access-Control-Request-Private-Network"
+        );
+    }
+
+    // 5c. Disallowed Origin with PNA header is still strictly rejected (403) with no CORS/PNA headers.
+    let evil_pna = client
+        .request(reqwest::Method::OPTIONS, api_url("/status"))
+        .header(header::ORIGIN, "https://evil.example")
+        .header("access-control-request-private-network", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_pna.status(), StatusCode::FORBIDDEN);
+    assert!(
+        evil_pna
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+    assert!(
+        evil_pna
+            .headers()
+            .get("access-control-allow-private-network")
+            .is_none()
+    );
+
+    // 5d. t3code-dev://app is accepted for authenticated API calls.
+    let dev_status = client
+        .get(api_url("/status"))
+        .header(header::ORIGIN, T3_DESKTOP_DEV_ORIGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dev_status.status(), StatusCode::OK);
+    assert_eq!(
+        dev_status
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        T3_DESKTOP_DEV_ORIGIN
+    );
+
+    // 5e. Same-origin non-OPTIONS requests without Origin succeed when Sec-Fetch-Site: same-origin
+    //     and Bearer token both pass (with no ACAO header), and still require Bearer auth.
+    let same_origin_ok = client
+        .get(api_url("/status"))
+        .header("sec-fetch-site", "same-origin")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_origin_ok.status(), StatusCode::OK);
+    assert!(
+        same_origin_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+
+    let same_origin_no_token = client
+        .get(api_url("/status"))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_origin_no_token.status(), StatusCode::UNAUTHORIZED);
+
+    let cross_site_no_origin = client
+        .get(api_url("/status"))
+        .header("sec-fetch-site", "cross-site")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site_no_origin.status(), StatusCode::FORBIDDEN);
+
+    let options_no_origin = client
+        .request(reqwest::Method::OPTIONS, api_url("/status"))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(options_no_origin.status(), StatusCode::FORBIDDEN);
 
     // 6. Valid Origin: t3code://app + Bearer token -> full CRUD & read-only checks.
     let status: Value = client
@@ -914,6 +1055,7 @@ async fn rev30_security_hardening_overlay_js_paths_streaming_encoding_spa_and_ap
         Zeroizing::new("atg_test_gateway_token".to_owned()),
     ));
     state.disable_local_sync = true;
+    state.startup_retry_budget = Duration::ZERO;
     let state = Arc::new(state);
     let overlay_router = app(Arc::clone(&state));
     let _overlay_handle = tokio::spawn(async move {
@@ -1116,5 +1258,208 @@ async fn rev30_security_hardening_overlay_js_paths_streaming_encoding_spa_and_ap
     assert!(
         gw_log.calls.lock().unwrap().is_empty(),
         "invalid API params must be rejected locally before hitting gateway"
+    );
+}
+
+#[tokio::test]
+async fn proxy_startup_retry_waits_for_delayed_upstream() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Temporarily closed port that binds ~150ms later succeeds with 200 OK instead of 502.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let delayed_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let runtime_file = tmp.path().join(".t3/userdata/server-runtime.json");
+    std::fs::create_dir_all(runtime_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &runtime_file,
+        format!(r#"{{"origin":"http://127.0.0.1:{delayed_port}"}}"#),
+    )
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let overlay_port = listener.local_addr().unwrap().port();
+    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+    let mut state = OverlayState::with_parts(
+        paths,
+        identity,
+        UpstreamOrigin::from_runtime_path(runtime_file, overlay_port),
+        overlay_port,
+    )
+    .unwrap();
+    state.startup_retry_budget = Duration::from_secs(2);
+    state.disable_local_sync = true;
+    let overlay_router = app(Arc::new(state));
+    let _overlay_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, overlay_router).await;
+    });
+
+    // Bind the upstream listener after ~150ms (simulating T3 Code's backend starting up).
+    let delayed_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let up_listener = tokio::net::TcpListener::bind(("127.0.0.1", delayed_port))
+            .await
+            .unwrap();
+        let up_router = Router::new().route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><body>DELAYED-T3-READY</body></html>",
+                )
+            }),
+        );
+        let _ = axum::serve(up_listener, up_router).await;
+    });
+
+    let resp = client
+        .get(format!("http://127.0.0.1:{overlay_port}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("DELAYED-T3-READY"), "{body}");
+    assert!(body.contains(OVERLAY_SCRIPT_PATH), "{body}");
+    delayed_task.abort();
+}
+
+#[tokio::test]
+async fn proxy_startup_retry_handles_late_runtime_json_and_zero_budget() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Missing server-runtime.json that appears ~150ms later succeeds with 200 OK.
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let runtime_file = tmp.path().join(".t3/userdata/server-runtime.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let overlay_port = listener.local_addr().unwrap().port();
+    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+    let mut state = OverlayState::with_parts(
+        paths,
+        identity,
+        UpstreamOrigin::from_runtime_path(runtime_file.clone(), overlay_port),
+        overlay_port,
+    )
+    .unwrap();
+    state.startup_retry_budget = Duration::from_secs(2);
+    state.disable_local_sync = true;
+    let overlay_router = app(Arc::new(state));
+    let _overlay_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, overlay_router).await;
+    });
+
+    let delayed_file_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let up_router = Router::new().route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><body>LATE-RUNTIME-JSON</body></html>",
+                )
+            }),
+        );
+        let (up_port, _up_handle) = spawn_router(up_router).await;
+        std::fs::create_dir_all(runtime_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &runtime_file,
+            format!(r#"{{"origin":"http://127.0.0.1:{up_port}"}}"#),
+        )
+        .unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let resp = client
+        .get(format!("http://127.0.0.1:{overlay_port}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.text().await.unwrap().contains("LATE-RUNTIME-JSON"));
+    delayed_file_task.abort();
+
+    // 2. Zero retry budget returns 502 immediately on dead upstream.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let paths2 = Paths::new(tmp2.path());
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let overlay_port2 = listener2.local_addr().unwrap().port();
+    let identity2 = OverlayIdentity::load_or_create(&paths2.t3_overlay_key).unwrap();
+    let mut state2 = OverlayState::with_parts(
+        paths2,
+        identity2,
+        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port2),
+        overlay_port2,
+    )
+    .unwrap();
+    state2.startup_retry_budget = Duration::ZERO;
+    state2.disable_local_sync = true;
+    let overlay_router2 = app(Arc::new(state2));
+    let _overlay_handle2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, overlay_router2).await;
+    });
+
+    let dead = client
+        .get(format!("http://127.0.0.1:{overlay_port2}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dead.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn proxy_startup_retry_aborts_promptly_on_shutdown() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let overlay_port = listener.local_addr().unwrap().port();
+    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+    let mut state = OverlayState::with_parts(
+        paths,
+        identity,
+        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port),
+        overlay_port,
+    )
+    .unwrap();
+    state.startup_retry_budget = Duration::from_secs(10);
+    state.disable_local_sync = true;
+    let state = Arc::new(state);
+    let shutdown_tx = state.shutdown_tx.clone();
+    let overlay_router = app(state);
+    let _overlay_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, overlay_router).await;
+    });
+
+    let started = tokio::time::Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = shutdown_tx.send(());
+    });
+    let resp = client
+        .get(format!("http://127.0.0.1:{overlay_port}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown should interrupt startup retry promptly, took {:?}",
+        started.elapsed()
     );
 }

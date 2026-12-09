@@ -2,8 +2,13 @@
 //!
 //! Security boundary:
 //! - `Host` must be `127.0.0.1:<port>` or `localhost:<port>`.
-//! - `Origin` must be `t3code://app` or `http://127.0.0.1:<port>` / `http://localhost:<port>`
-//!   (echoed back verbatim in `Access-Control-Allow-Origin`, never `*`).
+//! - `Origin` must be `t3code://app`, `t3code-dev://app`, `http://127.0.0.1:<port>`, or
+//!   `http://localhost:<port>` (echoed back verbatim in `Access-Control-Allow-Origin`, never `*`).
+//!   Non-`OPTIONS` requests without an `Origin` header are accepted only with
+//!   `Sec-Fetch-Site: same-origin` (no `Access-Control-Allow-Origin` emitted).
+//! - `OPTIONS` preflight echoes `Access-Control-Allow-Private-Network: true` when requested by
+//!   an allowed origin (Chromium/Electron Private Network Access) and varies on both `Origin` and
+//!   `Access-Control-Request-Private-Network`.
 //! - Every non-`OPTIONS` request must present `Authorization: Bearer <ephemeral-token>`,
 //!   verified in constant time.
 //! - All reads and writes bridge cleanly to Mixtape's existing `/gateway/mixtape` MCP
@@ -32,6 +37,8 @@ use super::OverlayState;
 
 /// Exact Origin sent by T3 Code's Electron custom protocol (`t3code://app`).
 pub const T3_DESKTOP_ORIGIN: &str = "t3code://app";
+/// Exact Origin sent by T3 Code Desktop development builds (`t3code-dev://app`).
+pub const T3_DESKTOP_DEV_ORIGIN: &str = "t3code-dev://app";
 
 /// Builds the `/__mixtape__/api` router wrapped in the strict Host/Origin/Bearer gate.
 pub(crate) fn router(state: Arc<OverlayState>) -> Router {
@@ -63,7 +70,7 @@ async fn api_not_found() -> Response {
     json_error(StatusCode::NOT_FOUND, "Unknown Mixtape overlay API route.")
 }
 
-/// Validates `Host`, `Origin`, CORS preflight, and constant-time Bearer authentication.
+/// Validates `Host`, `Origin`, CORS/PNA preflight, and constant-time Bearer authentication.
 async fn api_gate(State(state): State<Arc<OverlayState>>, req: Request, next: Next) -> Response {
     let port = state.port();
     let headers = req.headers();
@@ -71,13 +78,30 @@ async fn api_gate(State(state): State<Arc<OverlayState>>, req: Request, next: Ne
     if !host_allowed(headers, port) {
         return json_error(StatusCode::FORBIDDEN, "Invalid Host header.");
     }
-    let Some(origin) = allowed_origin(headers, port) else {
-        return json_error(StatusCode::FORBIDDEN, "Origin not allowed.");
+    let origin = match headers.get(header::ORIGIN) {
+        Some(_) => {
+            let Some(allowed) = allowed_origin(headers, port) else {
+                return json_error(StatusCode::FORBIDDEN, "Origin not allowed.");
+            };
+            Some(allowed)
+        }
+        None if *req.method() != Method::OPTIONS && is_same_origin_fetch(headers) => None,
+        None => return json_error(StatusCode::FORBIDDEN, "Origin not allowed."),
     };
 
     if *req.method() == Method::OPTIONS {
         let mut res = StatusCode::NO_CONTENT.into_response();
-        apply_cors(res.headers_mut(), &origin);
+        apply_cors(res.headers_mut(), origin.as_deref());
+        res.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("Origin, Access-Control-Request-Private-Network"),
+        );
+        if requests_private_network(headers) {
+            res.headers_mut().insert(
+                "access-control-allow-private-network",
+                HeaderValue::from_static("true"),
+            );
+        }
         res.headers_mut().insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
@@ -99,12 +123,12 @@ async fn api_gate(State(state): State<Arc<OverlayState>>, req: Request, next: Ne
             StatusCode::UNAUTHORIZED,
             "Missing or invalid overlay token.",
         );
-        apply_cors(res.headers_mut(), &origin);
+        apply_cors(res.headers_mut(), origin.as_deref());
         return res;
     }
 
     let mut res = next.run(req).await;
-    apply_cors(res.headers_mut(), &origin);
+    apply_cors(res.headers_mut(), origin.as_deref());
     res
 }
 
@@ -113,6 +137,20 @@ pub(crate) fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
         return false;
     };
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+pub(crate) fn is_same_origin_fetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"))
+}
+
+fn requests_private_network(headers: &HeaderMap) -> bool {
+    headers
+        .get("access-control-request-private-network")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
 fn validate_segment(val: &str, label: &str) -> Result<(), String> {
@@ -147,6 +185,7 @@ fn validate_rel_path(val: &str, label: &str) -> Result<String, String> {
 fn allowed_origin(headers: &HeaderMap, port: u16) -> Option<String> {
     let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
     if origin == T3_DESKTOP_ORIGIN
+        || origin == T3_DESKTOP_DEV_ORIGIN
         || origin == format!("http://127.0.0.1:{port}")
         || origin == format!("http://localhost:{port}")
     {
@@ -166,8 +205,10 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-fn apply_cors(headers: &mut HeaderMap, origin: &str) {
-    if let Ok(val) = HeaderValue::from_str(origin) {
+fn apply_cors(headers: &mut HeaderMap, origin: Option<&str>) {
+    if let Some(origin) = origin
+        && let Ok(val) = HeaderValue::from_str(origin)
+    {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
     }
     headers.insert(header::VARY, HeaderValue::from_static("Origin"));
