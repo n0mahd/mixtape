@@ -548,6 +548,17 @@ pub(crate) fn answer(
     a
 }
 
+/// Strips a leading `www.` when there is a parent domain behind it (`www.example.com` →
+/// `example.com`) so pasted URLs match cookies on both `.example.com` and `www.example.com`.
+fn strip_www(domain: String) -> String {
+    if let Some(rest) = domain.strip_prefix("www.")
+        && rest.contains('.')
+    {
+        return rest.to_owned();
+    }
+    domain
+}
+
 /// Keeps a domain (a rule that syncs it and its subdomains) or, with `cookie`, lets one
 /// revoked cookie sync again (keeping its domain too if it wasn't).
 ///
@@ -561,11 +572,8 @@ pub(crate) fn keep(
     cookie: Option<(String, String)>,
 ) -> Done<()> {
     let mut domain = domain_of(domain)?;
-    if cookie.is_none()
-        && let Some(rest) = domain.strip_prefix("www.")
-        && rest.contains('.')
-    {
-        domain = rest.to_owned();
+    if cookie.is_none() {
+        domain = strip_www(domain);
     }
     if hard_blocked(cx, &domain) {
         return Err(StoreError::Bad(
@@ -591,13 +599,22 @@ pub(crate) fn keep(
 /// Revokes a domain (a rule that stops it and its subdomains, and their bundles removed
 /// now) or one cookie. Sinks remove them at their next sync. The session stays valid at
 /// the site until the owner signs out there.
+///
+/// When revoking a website domain (`cookie.is_none()`), a leading `www.` is stripped when
+/// there is a parent domain behind it (`www.bank.com` → `bank.com`) so pasted URLs block
+/// cookies on `.bank.com` and all subdomains as well as `www.bank.com`.
 pub(crate) fn revoke(
     idx: &mut Index,
     cx: &Ctx<'_>,
     domain: &str,
     cookie: Option<(String, String)>,
 ) -> Done<()> {
-    let domain = domain_of(domain)?;
+    let raw = domain_of(domain)?;
+    let domain = if cookie.is_none() {
+        strip_www(raw.clone())
+    } else {
+        raw.clone()
+    };
     bump(idx);
     bump_policy(idx);
     if let Some((name, path)) = cookie {
@@ -634,6 +651,12 @@ pub(crate) fn revoke(
         }
         stone(idx, cx, Tombstone::Cookie(key));
     } else {
+        if raw != domain {
+            idx.policy.rules.retain(|r| {
+                core::normalize_domain(r.pattern.trim_start_matches("*.")).as_deref()
+                    != Ok(raw.as_str())
+            });
+        }
         set_rule(idx, &domain, Verdict::Revoke);
         purge_where(idx, cx, |d, _| core::rule_matches(&domain, d))?;
         reviewed(idx, &domain);
@@ -646,13 +669,22 @@ pub(crate) fn revoke(
 /// Removes an explicit rule for a domain (and any per-cookie revocations on it), purging
 /// any stored cookies that are no longer kept and telling sinks to delete them.
 pub(crate) fn remove(idx: &mut Index, cx: &Ctx<'_>, domain: &str) -> Done<()> {
-    let domain = domain_of(domain)?;
-    let had_rule = idx.policy.rules.iter().any(|r| r.pattern == domain);
-    let had_revoked = idx.policy.revoked.iter().any(|k| k.domain == domain);
-    let had_bundle = idx.domains.contains_key(&domain);
-    if !had_rule && !had_revoked && !had_bundle {
-        return Ok(((), false));
-    }
+    let exact = domain_of(domain)?;
+    let has = |idx: &Index, d: &str| {
+        idx.policy.rules.iter().any(|r| r.pattern == d)
+            || idx.policy.revoked.iter().any(|k| k.domain == d)
+            || idx.domains.contains_key(d)
+    };
+    let domain = if has(idx, &exact) {
+        exact
+    } else {
+        let stripped = strip_www(exact);
+        if has(idx, &stripped) {
+            stripped
+        } else {
+            return Ok(((), false));
+        }
+    };
     idx.policy.rules.retain(|r| r.pattern != domain);
     idx.policy.revoked.retain(|k| k.domain != domain);
     reviewed(idx, &domain);
@@ -1254,6 +1286,99 @@ mod tests {
                 .rules
                 .iter()
                 .any(|r| r.pattern == "www.legacy.example")
+        );
+    }
+
+    #[test]
+    fn revoke_strips_leading_www_and_purges_apex_and_subdomains() {
+        let mut t = setup();
+        let c = cx(&t.vault);
+        set_role(&mut t.idx, &c, "src", Role::Source, None).unwrap();
+        set_mode(&mut t.idx, &c, Mode::Blocklist).unwrap();
+        let mut r = request(
+            vec![
+                cookie("bank.com", "apex", "v1"),
+                cookie("www.bank.com", "www", "v2"),
+                cookie("secure.bank.com", "sec", "v3"),
+                cookie("other.example", "ok", "v4"),
+            ],
+            BOTH,
+            0,
+        );
+        assert_eq!(sync(&mut t, "src", &mut r).accepted, 4);
+        assert!(t.idx.domains.contains_key("bank.com"));
+        assert!(t.idx.domains.contains_key("www.bank.com"));
+        assert!(t.idx.domains.contains_key("secure.bank.com"));
+
+        // Revoking a pasted www. URL blocks the apex domain and purges apex + subdomains.
+        let c = cx(&t.vault);
+        revoke(&mut t.idx, &c, "https://www.bank.com/login", None).unwrap();
+        assert!(
+            t.idx
+                .policy
+                .rules
+                .iter()
+                .any(|r| r.pattern == "bank.com" && r.verdict == Verdict::Revoke),
+            "stored rule strips leading www."
+        );
+        for d in ["bank.com", "www.bank.com", "secure.bank.com"] {
+            assert_eq!(
+                t.idx.policy.domain_status(d, &c.hard),
+                Status::Revoked,
+                "{d} should be revoked"
+            );
+            assert!(!t.idx.domains.contains_key(d), "{d} should be purged");
+            assert!(t.vault.get(&entry_name(d)).unwrap().is_none());
+        }
+        assert!(t.idx.domains.contains_key("other.example"));
+
+        // Removing via a pasted www. URL falls back to removing the apex rule cleanly.
+        let ((), changed) = remove(&mut t.idx, &c, "https://www.bank.com/settings").unwrap();
+        assert!(changed);
+        assert!(
+            !t.idx
+                .policy
+                .rules
+                .iter()
+                .any(|r| r.pattern == "bank.com" || r.pattern == "www.bank.com")
+        );
+
+        // Bare two-label www.com stays intact (no parent domain behind it).
+        revoke(&mut t.idx, &c, "www.com", None).unwrap();
+        assert!(
+            t.idx
+                .policy
+                .rules
+                .iter()
+                .any(|r| r.pattern == "www.com" && r.verdict == Verdict::Revoke)
+        );
+
+        // Revoking a site that had a legacy exact www.* keep rule cleans up that rule too.
+        set_rule(&mut t.idx, "www.legacy.example", Verdict::Keep);
+        revoke(&mut t.idx, &c, "www.legacy.example", None).unwrap();
+        assert_eq!(
+            t.idx.policy.domain_status("www.legacy.example", &c.hard),
+            Status::Revoked
+        );
+        assert_eq!(
+            t.idx.policy.domain_status("legacy.example", &c.hard),
+            Status::Revoked
+        );
+
+        // Single-cookie revocation keeps the exact cookie domain unstripped.
+        revoke(
+            &mut t.idx,
+            &c,
+            "www.sub.example",
+            Some(("sid".to_owned(), "/".to_owned())),
+        )
+        .unwrap();
+        assert!(
+            t.idx
+                .policy
+                .revoked
+                .iter()
+                .any(|k| { k.domain == "www.sub.example" && k.name == "sid" && k.path == "/" })
         );
     }
 

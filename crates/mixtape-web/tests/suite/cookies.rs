@@ -1264,3 +1264,173 @@ async fn cookies_hides_browser_select_on_sink_and_off_and_refreshes_page_totals(
         "expected updated masthead count in fragment, got: {body}"
     );
 }
+
+fn signin_add_form(html: &str) -> &str {
+    let start = html
+        .find("<form class=\"setting-row signin-add\"")
+        .expect("signin-add form missing");
+    let end = start + html[start..].find("</form>").expect("form end") + "</form>".len();
+    &html[start..end]
+}
+
+#[tokio::test]
+async fn domain_form_defaults_to_block_in_blocklist_mode_and_on_blocked_tab() {
+    let hub = hub(true);
+
+    // Only allowed sites mode, default tab: posts to /browser-signins/keep ("Allow website")
+    // with a quiet secondary "Block" button targeting /browser-signins/revoke via formaction.
+    let (status, body) = page(&hub, "/cookies").await;
+    assert_eq!(status, StatusCode::OK);
+    let form = signin_add_form(&body);
+    assert!(form.contains("action=\"/browser-signins/keep\""), "{form}");
+    assert!(form.contains(">Allow website</button>"), "{form}");
+    assert!(
+        form.contains("formaction=\"/browser-signins/revoke\">Block</button>"),
+        "{form}"
+    );
+    assert!(!form.contains(">Block website</button>"), "{form}");
+
+    // Only allowed sites mode, Blocked tab (?show=revoked): defaults to blocking.
+    let (status, body) = page(&hub, "/cookies?show=revoked").await;
+    assert_eq!(status, StatusCode::OK);
+    let form = signin_add_form(&body);
+    assert!(
+        form.contains("action=\"/browser-signins/revoke\""),
+        "{form}"
+    );
+    assert!(form.contains(">Block website</button>"), "{form}");
+    assert!(
+        form.contains("name=\"next\" value=\"/cookies?show=revoked\""),
+        "{form}"
+    );
+    assert!(!form.contains("Allow website"), "{form}");
+
+    // Switch to All except blocked (blocklist) mode: every tab defaults to blocking.
+    let (status, body) = owner_post(
+        &hub,
+        "/cookies/policy",
+        &[("mode", "blocklist"), ("grant", &hub.grants.0)],
+    )
+    .await;
+    assert!(status.is_redirection(), "{status} {body}");
+
+    for path in ["/cookies", "/cookies?show=all", "/cookies?show=revoked"] {
+        let (status, body) = page(&hub, path).await;
+        assert_eq!(status, StatusCode::OK);
+        let form = signin_add_form(&body);
+        assert!(
+            form.contains("action=\"/browser-signins/revoke\""),
+            "{path}: {form}"
+        );
+        assert!(form.contains(">Block website</button>"), "{path}: {form}");
+        assert!(!form.contains("Allow website"), "{path}: {form}");
+    }
+
+    // Switching back to Only allowed sites via AJAX refreshes #signin-domains to Allow website + Block.
+    let form = format!("csrf={}&mode=allowlist", urlencode(&hub.csrf));
+    let req = Request::post("/browser-signins/policy")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &hub.cookie)
+        .header(header::ACCEPT, "application/json")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("x-mixtape-page", "/cookies")
+        .header(
+            "x-mixtape-fragments",
+            "page-totals policy signin-tabs signin-domains",
+        )
+        .body(Body::from(form))
+        .unwrap();
+    let (status, _, body) = send(&hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let j: Value = serde_json::from_str(&body).unwrap();
+    let refreshed = j["fragments"]["signin-domains"].as_str().unwrap_or("");
+    let form = signin_add_form(refreshed);
+    assert!(form.contains("action=\"/browser-signins/keep\""), "{form}");
+    assert!(form.contains(">Allow website</button>"), "{form}");
+    assert!(
+        form.contains("formaction=\"/browser-signins/revoke\">Block</button>"),
+        "{form}"
+    );
+}
+
+#[tokio::test]
+async fn blocking_www_url_in_blocklist_mode_purges_apex_and_subdomains() {
+    let hub = hub(true);
+    let (status, _) = owner_post(
+        &hub,
+        &format!("/cookies/machines/{}/role", hub.laptop.0),
+        &[("role", "source")],
+    )
+    .await;
+    assert!(status.is_redirection());
+    let (status, body) = owner_post(
+        &hub,
+        "/cookies/policy",
+        &[("mode", "blocklist"), ("grant", &hub.grants.0)],
+    )
+    .await;
+    assert!(status.is_redirection(), "{status} {body}");
+
+    // Seed cookies for bank.com, www.bank.com, and secure.bank.com in blocklist mode.
+    let bank_push = json!({
+        "protocol": 1,
+        "consent": { "source": true, "sink": false },
+        "browsers": ["chrome"],
+        "since": 0,
+        "seen": [
+            { "domain": "bank.com", "cookies": 1 },
+            { "domain": "www.bank.com", "cookies": 1 },
+            { "domain": "secure.bank.com", "cookies": 1 },
+            { "domain": "github.com", "cookies": 1 },
+        ],
+        "cookies": [
+            cookie("bank.com", "apex_sid", KEPT),
+            cookie("www.bank.com", "www_sid", KEPT),
+            cookie("secure.bank.com", "sec_sid", KEPT),
+            cookie("github.com", "gh_sid", KEPT),
+        ],
+    });
+    let (status, _, body) = sync(&hub, &hub.laptop.1, &bank_push).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let a: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(a["accepted"].as_u64(), Some(4));
+
+    // Blocking https://www.bank.com/login blocks bank.com (NOT allows it) and purges
+    // bank.com, www.bank.com, and secure.bank.com while keeping github.com.
+    let (status, body) = owner_post(
+        &hub,
+        "/browser-signins/revoke",
+        &[
+            ("domain", "https://www.bank.com/login"),
+            ("next", "/cookies?show=revoked"),
+        ],
+    )
+    .await;
+    assert!(status.is_redirection(), "{status} {body}");
+    let idx: Value =
+        serde_json::from_slice(&fs::read(hub.state.join("cookies/index.json")).unwrap()).unwrap();
+    let rules = idx["policy"]["rules"].as_array().unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["pattern"] == "bank.com" && r["verdict"] == "revoke"),
+        "expected revoke rule for bank.com: {idx}"
+    );
+    assert!(
+        !rules
+            .iter()
+            .any(|r| r["pattern"] == "bank.com" && r["verdict"] == "keep"),
+        "bank.com must not be kept: {idx}"
+    );
+    let domains = idx["domains"].as_object().unwrap();
+    assert!(!domains.contains_key("bank.com"));
+    assert!(!domains.contains_key("www.bank.com"));
+    assert!(!domains.contains_key("secure.bank.com"));
+    assert!(domains.contains_key("github.com"));
+
+    let (status, revoked_page) = page(&hub, "/cookies?show=revoked").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(revoked_page.contains("bank.com"), "{revoked_page}");
+    assert!(revoked_page.contains("status-revoked"), "{revoked_page}");
+}
