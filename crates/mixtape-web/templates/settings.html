@@ -121,6 +121,34 @@
       <button class="button-plain" type="button" data-action="enrol">Add a passkey</button>
     </div>
     <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    <form method="post" action="/settings/passkey-window" class="setting-row" id="passkey-window" data-confirm="settings:passkey-window" data-confirm-above="{{ passkey_verification.current_secs }}">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="grant" value="">
+      <span class="row-main">
+        <span class="row-name">Sensitive-action verification<span class="info-wrap"><button type="button" class="info-btn" aria-label="About sensitive-action verification" aria-expanded="false" aria-controls="info-passkey-window">i</button><span class="info-pop" role="tooltip" id="info-passkey-window">How long one passkey tap covers sensitive actions such as adding or removing passkeys, creating CLI tokens, changing MCP secrets, or enabling cookie sync. Shortening takes effect right away; lengthening asks for your passkey.</span></span></span>
+        <span class="row-desc">Applies across your browser and Mixtape Desktop. Signing a new <code>mxtp</code> build or passkey list still uses a hardware passkey signature.</span>
+      </span>
+      <label class="sr" for="passkey-window-select">Sensitive-action verification window</label>
+      <select id="passkey-window-select" class="select" name="window">
+        {% for opt in passkey_verification.options %}<option value="{{ opt.secs }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}
+      </select>
+      <button class="button-plain" type="submit">Save</button>
+    </form>
+    {% if let Some(left) = passkey_verification.unlocked_left %}
+    <form method="post" action="/settings/passkey-lock" class="setting-row" id="passkey-lock">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <span class="row-main">
+        <span class="row-name plain">Unlocked for sensitive actions ({{ left }} left)</span>
+      </span>
+      <button class="button-plain button-small" type="submit">Lock now</button>
+    </form>
+    {% else %}
+    <div class="setting-row" id="passkey-lock">
+      <span class="row-main">
+        <span class="row-name plain">Locked — next sensitive action will ask for your passkey</span>
+      </span>
+    </div>
+    {% endif %}
     <form method="post" action="/settings/signout-everywhere" class="setting-row">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <span class="row-main"><span class="row-name">Sign out everywhere<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Sign out everywhere" aria-expanded="false" aria-controls="info-signout">i</button><span class="info-pop" role="tooltip" id="info-signout">Ends every passkey session, this one too. Each browser signs in again with a passkey.</span></span></span></span>

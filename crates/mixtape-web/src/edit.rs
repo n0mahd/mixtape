@@ -547,6 +547,7 @@ pub(crate) fn csrf_header(headers: &HeaderMap) -> &str {
 /// Actions that need a fresh tap from an enrolled passkey, on top of a session.
 const CONFIRM_ENROL: &str = "enrol";
 const CONFIRM_CREATE_TOKEN: &str = "create_token";
+pub(crate) const CONFIRM_PASSKEY_WINDOW: &str = "settings:passkey-window";
 fn confirm_remove_key(id: &str) -> String {
     format!("remove_key:{id}")
 }
@@ -560,6 +561,7 @@ pub struct ConfirmStart {
 pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bool {
     action == CONFIRM_ENROL
         || action == CONFIRM_CREATE_TOKEN
+        || action == CONFIRM_PASSKEY_WINDOW
         || action == crate::dream::CONFIRM_DREAM
         || (s.cookies.is_some()
             && (action == crate::cookies::pages::CONFIRM_COOKIES_ON
@@ -578,15 +580,16 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         })
 }
 
-/// Cross-session desktop hand-offs always require a fresh browser passkey tap, even when
-/// the browser session is already within its 24-hour sensitive-action window.
+/// Signing a brand-new unauthenticated desktop app into the hub always requires a fresh
+/// browser passkey tap, even when the browser session is already unlocked.
 fn requires_fresh_tap(action: &str) -> bool {
-    action.starts_with("app_signin:") || action.starts_with("app_confirm:")
+    action.starts_with("app_signin:")
 }
 
-/// Starts a confirmation for one sensitive action, by the signed-in owner. If this session
-/// already passed a passkey re-verification within the last 24 hours (and the action isn't a
-/// cross-session desktop approval), returns a single-use grant immediately without prompting.
+/// Starts a confirmation for one sensitive action, by the signed-in owner. If the owner
+/// already passed a passkey tap within the configured verification window (and the action
+/// isn't a new desktop sign-in hand-off), returns a single-use grant immediately without
+/// prompting.
 pub(crate) async fn confirm_start(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -641,7 +644,7 @@ struct Granted {
 }
 
 /// Checks the tap and answers a grant: single-use, for that action and session only.
-/// For ordinary sensitive actions, also marks this session verified for 24 hours.
+/// Always refreshes the shared owner verification window on any verified passkey tap.
 pub(crate) async fn confirm_finish(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -665,9 +668,7 @@ pub(crate) async fn confirm_finish(
     if w.signer.finish_sign_in(&req.credential, &state).is_err() {
         return Ok(forbidden("That passkey didn't check out.\n"));
     }
-    if !requires_fresh_tap(&action) {
-        w.auth.mark_verified(&session);
-    }
+    w.auth.mark_verified(&session);
     Ok(Json(Granted {
         grant: w.auth.grant(&session, &action),
     })
@@ -768,10 +769,15 @@ pub(crate) async fn enrol_finish(
         verify,
     })
     .into_response();
-    if !matches!(authority, Authority::Session(_)) {
-        let id = w.auth.sign_in(&key.id, None);
-        res.headers_mut()
-            .insert(header::SET_COOKIE, auth::set_cookie(&id));
+    match &authority {
+        Authority::Session(session) => {
+            w.auth.mark_verified(session);
+        }
+        Authority::FirstRun | Authority::SetupLink(_) => {
+            let id = w.auth.sign_in(&key.id, None);
+            res.headers_mut()
+                .insert(header::SET_COOKIE, auth::set_cookie(&id));
+        }
     }
     Ok(res)
 }
@@ -1006,6 +1012,45 @@ struct SettingsPage {
     auto_update_all: bool,
     /// The Artifacts switch and its listener, on a hub that has a store.
     artifacts: Option<crate::artifacts::pages::SettingsView>,
+    /// Sensitive-action passkey verification window and lock state.
+    passkey_verification: PasskeyVerificationView,
+}
+
+struct PasskeyWindowOption {
+    secs: u64,
+    label: &'static str,
+    selected: bool,
+}
+
+struct PasskeyVerificationView {
+    current_secs: u64,
+    options: Vec<PasskeyWindowOption>,
+    /// Remaining unlocked time like `"23h 45m"`, or `None` when locked or set to `Always ask`.
+    unlocked_left: Option<String>,
+}
+
+/// Formats remaining unlocked time concisely: `"45m"`, `"23h 45m"`, `"24h"`, `"6d 23h"`, `"7d"`.
+fn format_verify_remaining(secs: u64) -> String {
+    let mins = secs.div_ceil(60).max(1);
+    if mins >= 24 * 60 {
+        let days = mins / (24 * 60);
+        let rem_hours = (mins % (24 * 60)) / 60;
+        if rem_hours == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d {rem_hours}h")
+        }
+    } else if mins >= 60 {
+        let hours = mins / 60;
+        let rem_mins = mins % 60;
+        if rem_mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {rem_mins}m")
+        }
+    } else {
+        format!("{mins}m")
+    }
 }
 
 struct KeyRow {
@@ -1099,6 +1144,8 @@ pub(crate) async fn settings_page(
     }
     let flash = match q.flash.as_str() {
         "saved" => "Settings saved.",
+        "window_saved" => "Verification window updated.",
+        "locked" => "Sensitive actions locked.",
         "removed" => "Passkey removed.",
         "last" => "That's your only passkey, so it stays.",
         "unconfirmed_key" => "Confirm with your passkey to remove one.",
@@ -1205,6 +1252,24 @@ async fn render_settings(
         tokio::task::spawn_blocking(move || crate::distribute::history(&w_hist, &src_hist))
             .await
             .unwrap_or_default();
+    let current_window = w.auth.verify_ttl_secs();
+    let unlocked_left = w
+        .auth
+        .session_key(headers)
+        .and_then(|k| w.auth.verified_remaining_secs(&k))
+        .map(format_verify_remaining);
+    let passkey_verification = PasskeyVerificationView {
+        current_secs: current_window,
+        options: auth::VERIFY_TTL_OPTIONS
+            .iter()
+            .map(|&(secs, label)| PasskeyWindowOption {
+                secs,
+                label,
+                selected: secs == current_window,
+            })
+            .collect(),
+        unlocked_left,
+    };
     let mut res = Html(
         SettingsPage {
             page,
@@ -1226,6 +1291,7 @@ async fn render_settings(
             auto_update_all: mixtape_fs::library::read_placements(&s.sources.knowledge)
                 .is_ok_and(|(p, _)| p.updates.auto_update_all),
             artifacts: crate::artifacts::pages::settings_view(s).await,
+            passkey_verification,
         }
         .render()?,
     )
@@ -1326,6 +1392,76 @@ pub(crate) fn settings_saved(headers: &HeaderMap, next: &str) -> Response {
 }
 
 #[derive(Deserialize)]
+pub struct PasskeyWindowForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    window: String,
+    #[serde(default)]
+    grant: String,
+}
+
+crate::change::csrf_field!(PasskeyWindowForm);
+
+/// `POST /settings/passkey-window`: updates the sensitive-action passkey verification window.
+///
+/// Shortening (or keeping) the window takes effect immediately with owner session + CSRF and
+/// clamps any active verification window. Lengthening requires a passkey confirmation grant
+/// (`settings:passkey-window`).
+pub(crate) async fn save_passkey_window(
+    headers: HeaderMap,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<PasskeyWindowForm>>,
+) -> Result<Response, AppError> {
+    let Some(session) = w.auth.session_key(&headers) else {
+        return Ok(forbidden(
+            "Sign in again to change the verification window.\n",
+        ));
+    };
+    let Ok(secs) = f.window.trim().parse::<u64>() else {
+        return Ok(crate::change::form_error(
+            &headers,
+            AppError::Bad("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.".into()),
+        ));
+    };
+    match w
+        .auth
+        .update_verify_ttl(secs, &session, &f.grant, CONFIRM_PASSKEY_WINDOW)
+    {
+        Ok(()) => {}
+        Err(auth::WindowUpdateError::Invalid) => {
+            return Ok(crate::change::form_error(
+                &headers,
+                AppError::Bad("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.".into()),
+            ));
+        }
+        Err(auth::WindowUpdateError::NeedsConfirm) => {
+            return Ok(forbidden(
+                "Confirm with your passkey to lengthen the verification window.\n",
+            ));
+        }
+        Err(auth::WindowUpdateError::Unavailable) => return Err(AppError::Internal),
+    }
+    tracing::warn!(secs, "sensitive-action passkey verification window updated");
+    Ok(settings_saved(
+        &headers,
+        "/settings?flash=window_saved#passkeys",
+    ))
+}
+
+/// `POST /settings/passkey-lock`: immediately clears the shared sensitive-action
+/// verification window across all active sessions.
+pub(crate) async fn lock_passkey_verification(
+    headers: HeaderMap,
+    Owner { w, .. }: Owner<Form<CsrfForm>>,
+) -> Result<Response, AppError> {
+    w.auth.lock_verification();
+    tracing::warn!("sensitive-action passkey verification locked");
+    Ok(settings_saved(&headers, "/settings?flash=locked#passkeys"))
+}
+
+#[derive(Deserialize)]
 pub struct RemoveKeyForm {
     #[serde(default)]
     csrf: String,
@@ -1354,6 +1490,7 @@ pub(crate) async fn remove_key(
     let flash = match w.signer.remove(&id) {
         Ok(()) => {
             let ended = w.auth.end_sessions_of(&id);
+            w.auth.lock_verification();
             if let Err(e) = w.delegation.revoke() {
                 tracing::error!("{e}");
             }
@@ -1839,6 +1976,7 @@ mod tests {
         _tmp: tempfile::TempDir,
         knowledge: std::path::PathBuf,
         project: std::path::PathBuf,
+        app_state: AppState,
         app: axum::Router,
         cookie: String,
         csrf: String,
@@ -1898,12 +2036,13 @@ mod tests {
             .unwrap()
             .csrf;
         let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
-        let app = crate::test_router(state, &[LOGIN]);
+        let app = crate::test_router(state.clone(), &[LOGIN]);
         Hub {
             state: home.join("state"),
             _tmp: tmp,
             knowledge,
             project,
+            app_state: state,
             app,
             cookie,
             csrf,
@@ -2037,6 +2176,8 @@ mod tests {
             "/settings/sync/pause",
             "/settings/tokens",
             "/settings/signout-everywhere",
+            "/settings/passkey-window",
+            "/settings/passkey-lock",
             "/auth/signout",
             "/send/review",
             "/machines/pair",
@@ -2726,7 +2867,11 @@ mod tests {
 
     fn stored_sessions(hub: &Hub) -> usize {
         let text = fs::read_to_string(hub.state.join("sessions.json")).unwrap();
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value
+            .get("sessions")
+            .and_then(serde_json::Value::as_object)
+            .or_else(|| value.as_object())
             .unwrap()
             .len()
     }
@@ -2850,8 +2995,12 @@ mod tests {
             "the removed key's session ended"
         );
         assert_eq!(stored_sessions(&hub), sessions_before - 1, "and on disk");
-        let (status, ..) = page_as(&hub, "/settings", &owner).await;
+        let (status, _, settings_after) = page_as(&hub, "/settings", &owner).await;
         assert_eq!(status, StatusCode::OK, "other sessions stay");
+        assert!(
+            settings_after.contains("Locked — next sensitive action will ask for your passkey"),
+            "removing a passkey clears sensitive-action verification: {settings_after}"
+        );
     }
 
     #[tokio::test]
@@ -2999,6 +3148,31 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
+        // Fresh sign-in immediately unlocks sensitive actions in Desktop (no hand-off).
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").and_then(serde_json::Value::as_str).is_some(),
+            "fresh sign-in unlocks desktop immediately: {body}"
+        );
+
+        // Lock sensitive-action verification so Desktop must go through a browser hand-off.
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-lock",
+            &[("csrf", &owner.csrf)],
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
         // Start a hand-off for a valid action.
         let (status, _, body) = call_json(
             &hub,
@@ -3094,41 +3268,10 @@ mod tests {
         );
         assert!(
             v.get("approve").is_none(),
-            "no second browser hand-off within 24h"
+            "no second browser hand-off within configured window"
         );
-    }
 
-    /// Re-verifying once covers subsequent sensitive actions in the same session for 24 hours,
-    /// while cross-session desktop approvals always require a fresh browser passkey tap.
-    #[tokio::test]
-    async fn sensitive_action_verification_lasts_24_hours_and_desktop_approvals_still_tap() {
-        let hub = hub();
-        let mut laptop = Authenticator::new(45, Kind::Es256, ORIGIN);
-        let owner = first_passkey(&hub, &mut laptop).await;
-
-        // First sensitive action after sign-in asks for a WebAuthn passkey tap (no direct grant).
-        let (status, _, body) = call_json(
-            &hub,
-            "/auth/confirm/start",
-            &serde_json::json!({ "action": "create_token" }),
-            &owner,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert!(v.get("grant").is_none(), "first sensitive action must tap");
-        let (flow, opts) = options(&body);
-        let cred = laptop.assert(&opts);
-        let (status, _, body) = call_json(
-            &hub,
-            "/auth/confirm/finish",
-            &serde_json::json!({ "flow": flow, "credential": cred }),
-            &owner,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-
-        // Second sensitive action within 24 hours gets a single-use grant immediately.
+        // The approving browser session is also unlocked across sessions.
         let (status, _, body) = call_json(
             &hub,
             "/auth/confirm/start",
@@ -3140,11 +3283,82 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(
             v.get("grant").and_then(serde_json::Value::as_str).is_some(),
-            "reuses 24h verification: {body}"
+            "browser tap for app_confirm also unlocks browser: {body}"
+        );
+    }
+
+    /// Sign-in and passkey taps unlock subsequent sensitive actions across sessions for the
+    /// configured window (default 24h), while new desktop sign-in approvals (`app_signin:`)
+    /// always require a fresh browser passkey tap.
+    #[tokio::test]
+    async fn sensitive_action_verification_lasts_24_hours_and_desktop_approvals_still_tap() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(45, Kind::Es256, ORIGIN);
+        let owner = first_passkey(&hub, &mut laptop).await;
+
+        // Fresh sign-in immediately covers sensitive actions without a second prompt.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").and_then(serde_json::Value::as_str).is_some(),
+            "fresh sign-in unlocks sensitive actions immediately: {body}"
         );
         assert!(v.get("options").is_none(), "no second passkey prompt");
 
-        // Cross-session desktop sign-in approval STILL demands a fresh browser passkey tap.
+        // After locking, the next sensitive action asks for a WebAuthn passkey tap.
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-lock",
+            &[("csrf", &owner.csrf)],
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("grant").is_none(), "locked session must tap");
+        let (flow, opts) = options(&body);
+        let cred = laptop.assert(&opts);
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/finish",
+            &serde_json::json!({ "flow": flow, "credential": cred }),
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Second sensitive action within the window gets a single-use grant immediately.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/start",
+            &serde_json::json!({ "action": "enrol" }),
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").and_then(serde_json::Value::as_str).is_some(),
+            "reuses verification window: {body}"
+        );
+        assert!(v.get("options").is_none(), "no second passkey prompt");
+
+        // Cross-session desktop sign-in approval (`app_signin:`) STILL demands a fresh tap.
         let (status, _, body) = call_json(
             &hub,
             "/auth/app/start",
@@ -3167,10 +3381,13 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert!(v.get("grant").is_none(), "desktop approval always taps");
+        assert!(
+            v.get("grant").is_none(),
+            "desktop sign-in approval always taps"
+        );
         assert!(v.get("options").is_some(), "{body}");
 
-        // A fresh sign-in starts unverified and requires its own passkey re-verification.
+        // A fresh sign-in also immediately unlocks sensitive actions across sessions.
         let fresh = with_csrf(&hub, sign_in_with(&hub, &mut laptop).await.cookie).await;
         let (status, _, body) = call_json(
             &hub,
@@ -3181,8 +3398,388 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert!(v.get("grant").is_none(), "fresh session must re-verify");
+        assert!(
+            v.get("grant").and_then(serde_json::Value::as_str).is_some(),
+            "fresh passkey sign-in unlocks sensitive actions: {body}"
+        );
+    }
+
+    /// Settings controls for the configurable sensitive-action passkey verification window:
+    /// shortening applies immediately without a passkey grant, `Always ask` forces a tap
+    /// every time, lengthening requires `settings:passkey-window` confirmation, invalid
+    /// values are rejected cleanly, and `Lock now` clears verification across all sessions.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn configurable_passkey_window_settings_and_lock_now_work_end_to_end() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(46, Kind::Es256, ORIGIN);
+        let browser = first_passkey(&hub, &mut laptop).await;
+        let desktop = with_csrf(&hub, sign_in_with(&hub, &mut laptop).await.cookie).await;
+
+        // Default Settings page shows 24h selected, unlocked status, Lock now, and helper note.
+        let (status, _, page) = page_as(&hub, "/settings", &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains("Sensitive-action verification")
+                && page.contains(r#"data-confirm-above="86400""#)
+                && page.contains(r#"value="86400" selected"#)
+                && page.contains("Unlocked for sensitive actions (")
+                && page.contains("Lock now")
+                && page.contains("Applies across your browser and Mixtape Desktop."),
+            "{page}"
+        );
+
+        // Invalid durations are rejected with 400 Bad Request.
+        for bad in ["", "abc", "-1", "999", "120", "9999999"] {
+            let (status, ..) = form_as(
+                &hub,
+                "/settings/passkey-window",
+                &[("csrf", &browser.csrf), ("window", bad)],
+                &browser,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "bad window: {bad}");
+        }
+
+        // Shortening 24h -> 1h succeeds immediately with CSRF and no grant.
+        let (status, location, _) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[("csrf", &browser.csrf), ("window", "3600")],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location, "/settings?flash=window_saved#passkeys");
+        let (_, _, page) = page_as(&hub, "/settings", &browser).await;
+        assert!(page.contains(r#"value="3600" selected"#), "{page}");
+        assert!(
+            page.contains("Unlocked for sensitive actions (1h left)")
+                || page.contains("Unlocked for sensitive actions (59m left)")
+                || page.contains("Unlocked for sensitive actions (60m left)"),
+            "shortening clamps active window: {page}"
+        );
+
+        // Lock now immediately clears verification across BOTH browser and desktop.
+        let (status, location, _) = form_as(
+            &hub,
+            "/settings/passkey-lock",
+            &[("csrf", &browser.csrf)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location, "/settings?flash=locked#passkeys");
+        let (_, _, page) = page_as(&hub, "/settings", &browser).await;
+        assert!(
+            page.contains("Locked — next sensitive action will ask for your passkey"),
+            "{page}"
+        );
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["grant"].is_null(),
+            "desktop is locked too: {body}"
+        );
+
+        // Browser passkey confirmation tap unlocks Desktop too (no hand-off!).
+        let _ = confirm(&hub, &browser, &mut laptop, "create_token")
+            .await
+            .unwrap();
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["grant"].is_string(),
+            "browser tap immediately unlocks desktop: {body}"
+        );
+
+        // Setting Always ask (0) applies immediately, locks, and forces a tap every time.
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[("csrf", &browser.csrf), ("window", "0")],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, _, page) = page_as(&hub, "/settings", &browser).await;
+        assert!(page.contains(r#"value="0" selected"#), "{page}");
+        assert!(
+            page.contains("Locked — next sensitive action will ask for your passkey"),
+            "{page}"
+        );
+        // Even right after a passkey tap, Always ask still prompts again on the next action.
+        let _ = confirm(&hub, &browser, &mut laptop, "create_token")
+            .await
+            .unwrap();
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/confirm/start",
+            &serde_json::json!({ "action": "enrol" }),
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").is_none(),
+            "Always ask must prompt every time"
+        );
         assert!(v.get("options").is_some(), "{body}");
+
+        // Lengthening Always ask (0) -> 7d (604800) without grant or with wrong grant is 403.
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[("csrf", &browser.csrf), ("window", "604800")],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let wrong = confirm(&hub, &browser, &mut laptop, "create_token")
+            .await
+            .unwrap();
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[
+                ("csrf", &browser.csrf),
+                ("window", "604800"),
+                ("grant", &wrong),
+            ],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Lengthening with a valid `settings:passkey-window` grant succeeds.
+        let grant = confirm(&hub, &browser, &mut laptop, super::CONFIRM_PASSKEY_WINDOW)
+            .await
+            .unwrap();
+        let (status, location, _) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[
+                ("csrf", &browser.csrf),
+                ("window", "604800"),
+                ("grant", &grant),
+            ],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location, "/settings?flash=window_saved#passkeys");
+        let (_, _, page) = page_as(&hub, "/settings", &browser).await;
+        assert!(page.contains(r#"value="604800" selected"#), "{page}");
+        assert!(page.contains(r#"data-confirm-above="604800""#), "{page}");
+    }
+
+    /// Locking verification (`POST /settings/passkey-lock`) immediately invalidates minted
+    /// single-use grants and pending or already-approved desktop confirm hand-offs, and
+    /// `confirm_approve` / `confirm_poll` never re-unlock or extend `owner_verified_until`
+    /// without a fresh WebAuthn tap.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn lock_now_invalidates_grants_and_handoffs_and_approve_never_extends_window() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(47, Kind::Es256, ORIGIN);
+        let browser = first_passkey(&hub, &mut laptop).await;
+        let desktop = with_csrf(&hub, sign_in_with(&hub, &mut laptop).await.cookie).await;
+
+        // 1. A grant minted before Lock now cannot be redeemed after Lock now.
+        let pre_lock_grant = confirm(&hub, &browser, &mut laptop, "create_token")
+            .await
+            .unwrap();
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-lock",
+            &[("csrf", &browser.csrf)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, location, _) = form_as(
+            &hub,
+            "/settings/tokens",
+            &[
+                ("csrf", &browser.csrf),
+                ("name", "after-lock"),
+                ("grant", &pre_lock_grant),
+            ],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            location, "/settings?flash=unconfirmed#cli-tokens",
+            "Lock now must invalidate previously minted grants"
+        );
+
+        // 2. An approved desktop confirm hand-off waiting to be polled is invalidated by Lock
+        //    now and cannot issue a grant or re-unlock Desktop.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let poll = v["poll"].as_str().unwrap().to_owned();
+        let approve = v["approve"].as_str().unwrap().strip_prefix(ORIGIN).unwrap();
+        let id = approve.rsplit('/').next().unwrap();
+
+        let tap_grant = confirm(&hub, &browser, &mut laptop, &format!("app_confirm:{id}"))
+            .await
+            .unwrap();
+        let (status, _, _) = form_as(
+            &hub,
+            approve,
+            &[("csrf", &browser.csrf), ("grant", &tap_grant)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Owner clicks Lock now before Desktop polls.
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-lock",
+            &[("csrf", &browser.csrf)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        // Desktop poll is now rejected (410 Gone) and Desktop remains locked.
+        let (status, ..) = call_json(
+            &hub,
+            "/auth/app/confirm/poll",
+            &serde_json::json!({ "poll": poll }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "Lock now must clear approved confirm hand-offs"
+        );
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").is_none(),
+            "Desktop must stay locked after Lock now: {body}"
+        );
+        let poll2 = v["poll"].as_str().unwrap().to_owned();
+        let approve2 = v["approve"].as_str().unwrap().strip_prefix(ORIGIN).unwrap();
+        let id2 = approve2.rsplit('/').next().unwrap();
+
+        // 3. Verify dynamic window copy on `/auth/app/confirm/{id}` matches the configured window.
+        let (status, _, page) = page_as(&hub, approve2, &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("for 24 hours."), "{page}");
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[("csrf", &browser.csrf), ("window", "3600")],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, page) = page_as(&hub, approve2, &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("for 1 hour."), "{page}");
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[("csrf", &browser.csrf), ("window", "0")],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, page) = page_as(&hub, approve2, &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!page.contains("Approving also covers"), "{page}");
+
+        // 4. Approving a desktop confirm hand-off while already unlocked (no fresh tap) does
+        //    NOT extend `owner_verified_until` past its remaining time.
+        let grant_24h = confirm(&hub, &browser, &mut laptop, super::CONFIRM_PASSKEY_WINDOW)
+            .await
+            .unwrap();
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[
+                ("csrf", &browser.csrf),
+                ("window", "86400"),
+                ("grant", &grant_24h),
+            ],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        // Unlock via a real tap, clamp in-memory verification to 120s, and approve `approve2`
+        // without a fresh WebAuthn tap (confirm_start grants directly since already unlocked).
+        let _ = confirm(&hub, &browser, &mut laptop, "create_token")
+            .await
+            .unwrap();
+        let auth = &hub.app_state.writer.as_ref().unwrap().auth;
+        let short_window_until = crate::clients::now() + 120;
+        auth.set_verified_until_for_test(short_window_until);
+        let direct_grant = confirm(&hub, &browser, &mut laptop, &format!("app_confirm:{id2}"))
+            .await
+            .unwrap();
+        let (status, _, _) = form_as(
+            &hub,
+            approve2,
+            &[("csrf", &browser.csrf), ("grant", &direct_grant)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/poll",
+            &serde_json::json!({ "poll": poll2 }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            format!("{}={}", crate::auth::COOKIE, browser.cookie)
+                .parse()
+                .unwrap(),
+        );
+        let key = auth.session_key(&h).unwrap();
+        let rem = auth.verified_remaining_secs(&key).unwrap();
+        assert!(
+            rem <= 120,
+            "confirm_approve/confirm_poll must not extend owner_verified_until without a tap (rem={rem}s)"
+        );
     }
 
     #[tokio::test]

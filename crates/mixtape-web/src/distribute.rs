@@ -912,6 +912,7 @@ fn finish_send(
 /// is stored.
 pub(crate) async fn send_finish(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Owner {
         w,
         session,
@@ -944,6 +945,9 @@ pub(crate) async fn send_finish(
             ));
         }
     };
+    if let Some(session_key) = w.auth.session_key(&headers) {
+        w.auth.mark_verified(&session_key);
+    }
     let writer = Arc::clone(&w);
     let knowledge = s.sources.knowledge.clone();
     tokio::task::spawn_blocking(move || finish_send(&writer, &knowledge, &release))
@@ -4955,6 +4959,51 @@ pub(crate) mod tests {
             "env secret leaked in summary: {out}"
         );
         assert!(out.contains("Update config with"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn send_finish_passkey_tap_unlocks_sensitive_actions_across_sessions() {
+        let hub = SendHub::new();
+        let desktop_cookie = hub.writer().auth.sign_in("test-key", None);
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            format!("{}={desktop_cookie}", crate::auth::COOKIE)
+                .parse()
+                .unwrap(),
+        );
+        let desktop_csrf = hub.writer().auth.session(&h).unwrap().csrf;
+        let desktop_key = hub.writer().auth.session_key(&h).unwrap();
+
+        // Lock verification across all sessions before sending an update.
+        hub.writer().auth.lock_verification();
+        assert!(!hub.writer().auth.is_verified(&desktop_key));
+
+        // Signing an update via `/send/finish` verifies a real passkey tap and unlocks
+        // sensitive actions for both browser and Mixtape Desktop.
+        hub.send_all().await;
+        assert!(
+            hub.writer().auth.is_verified(&desktop_key),
+            "send_finish must refresh the shared owner verification window"
+        );
+        let req = Request::post("/auth/app/confirm/start")
+            .header("tailscale-user-login", LOGIN)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-mixtape-csrf", &desktop_csrf)
+            .header(
+                header::COOKIE,
+                format!("{}={desktop_cookie}", crate::auth::COOKIE),
+            )
+            .body(Body::from(r#"{"action":"create_token"}"#))
+            .unwrap();
+        let (status, body) = call(&hub.app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").and_then(serde_json::Value::as_str).is_some(),
+            "desktop confirm skips hand-off after send_finish tap: {body}"
+        );
     }
 }
 crate::change::csrf_field!(ReviewForm, PairForm, MachineNameForm);

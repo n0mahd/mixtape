@@ -251,6 +251,14 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
     });
 
     await test.step("turn on with a fresh passkey tap (cookies_on)", async () => {
+      // Fresh sign-in starts unlocked for sensitive actions; click Lock now in Settings so
+      // turning Cookie sync on exercises a fresh passkey tap.
+      await owner.goto("/settings#passkeys");
+      await expect(owner.locator("#passkey-lock")).toContainText("Unlocked for sensitive actions (");
+      await owner.locator("#passkey-lock").getByRole("button", { name: "Lock now" }).click();
+      await expect(owner.locator("#passkey-lock")).toContainText("Locked — next sensitive action will ask for your passkey");
+      await owner.goto("/cookies");
+
       const before = (await auth.credentials())[0].signCount;
       const confirm = owner.waitForResponse((r) => r.url().endsWith("/auth/confirm/finish") && r.ok());
       const start = owner.waitForRequest((r) => r.url().endsWith("/auth/confirm/start") && r.postData()?.includes('"cookies_on"'));
@@ -561,7 +569,8 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
       });
       try {
-        // Sign in a fresh desktop session (unverified for sensitive actions until first confirm).
+        // Sign in a fresh desktop session (browser approval tap unlocks sensitive actions
+        // across both browser and Mixtape Desktop immediately).
         const dpage = await desktopCtx.newPage();
         await dpage.goto("/signin?next=%2Fcookies");
         const signInPopup = dpage.waitForEvent("popup");
@@ -572,6 +581,19 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         await owner.getByRole("button", { name: "Approve with a passkey" }).click();
         await expect(owner.locator(".signin-lede")).toContainText("Approved");
         await dpage.waitForURL(/\/cookies$/);
+
+        // Fresh desktop sign-in is already unlocked: switching to All except blocked completes
+        // directly with no browser hand-off.
+        await dpage.locator("#policy").getByRole("button", { name: "All except blocked", exact: true }).click();
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("All except blocked");
+        await expect(dpage.locator("#policy [data-handoff]")).toHaveCount(0);
+        await dpage.locator("#policy").getByRole("button", { name: "Only allowed sites", exact: true }).click();
+        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Only allowed sites");
+
+        // Lock sensitive-action verification from the owner's browser so Desktop must hand off.
+        await owner.goto("/settings#passkeys");
+        await owner.locator("#passkey-lock").getByRole("button", { name: "Lock now" }).click();
+        await expect(owner.locator("#passkey-lock")).toContainText("Locked — next sensitive action will ask for your passkey");
 
         let unexpectedPopup = false;
         dpage.on("popup", () => { unexpectedPopup = true; });

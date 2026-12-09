@@ -16,8 +16,50 @@ use mixtape_signer::{PasskeyAuthentication, PasskeyRegistration};
 
 pub const COOKIE: &str = "__Host-mixtape";
 const SESSION_TTL: Duration = Duration::from_hours(24);
-/// How long one passkey re-verification covers subsequent sensitive actions in this session.
+/// Default sensitive-action passkey verification window (24 hours).
 pub const VERIFY_TTL: Duration = Duration::from_hours(24);
+/// Default sensitive-action passkey verification window in seconds.
+pub const DEFAULT_VERIFY_TTL_SECS: u64 = VERIFY_TTL.as_secs();
+/// Allowlisted sensitive-action passkey verification windows (in seconds) with UI labels.
+pub const VERIFY_TTL_OPTIONS: &[(u64, &str)] = &[
+    (0, "Always ask"),
+    (3_600, "1 hour"),
+    (28_800, "8 hours"),
+    (86_400, "24 hours"),
+    (604_800, "7 days"),
+];
+
+/// Whether `secs` is one of the allowlisted sensitive-action verification windows.
+#[must_use]
+pub fn is_allowed_verify_ttl(secs: u64) -> bool {
+    VERIFY_TTL_OPTIONS.iter().any(|(s, _)| *s == secs)
+}
+
+/// Human-readable label for a configured verification window (`None` for `0` / `Always ask`).
+#[must_use]
+pub fn verify_ttl_label(secs: u64) -> Option<&'static str> {
+    if secs == 0 {
+        return None;
+    }
+    VERIFY_TTL_OPTIONS
+        .iter()
+        .find_map(|&(s, label)| (s == secs).then_some(label))
+}
+
+/// Error returned by [`Auth::update_verify_ttl`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowUpdateError {
+    /// Duration is not in [`VERIFY_TTL_OPTIONS`].
+    Invalid,
+    /// Lengthening the window requires a valid passkey confirmation grant.
+    NeedsConfirm,
+    /// Session store lock could not be acquired.
+    Unavailable,
+}
+
+const fn default_verify_ttl_secs() -> u64 {
+    DEFAULT_VERIFY_TTL_SECS
+}
 const FLOW_TTL: Duration = Duration::from_mins(5);
 /// How long a confirmation grant stands for the one action it was made for.
 const GRANT_TTL: Duration = Duration::from_mins(2);
@@ -47,6 +89,46 @@ pub struct Session {
     /// Unix seconds until which sensitive actions in this session need no extra passkey tap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verified_until: Option<u64>,
+}
+
+/// On-disk state persisted in `sessions.json`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct SessionStore {
+    #[serde(default)]
+    sessions: HashMap<String, Session>,
+    #[serde(default = "default_verify_ttl_secs")]
+    verify_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_verified_until: Option<u64>,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            verify_ttl_secs: DEFAULT_VERIFY_TTL_SECS,
+            owner_verified_until: None,
+        }
+    }
+}
+
+/// Structured v2 `sessions.json` shape (`sessions` required, no unknown fields) so legacy
+/// flat `HashMap<String, Session>` files never match it accidentally.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSessionsV2 {
+    sessions: HashMap<String, Session>,
+    #[serde(default = "default_verify_ttl_secs")]
+    verify_ttl_secs: u64,
+    #[serde(default)]
+    owner_verified_until: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredSessions {
+    V2(StoredSessionsV2),
+    Legacy(HashMap<String, Session>),
 }
 
 /// Sessions are kept under the SHA-256 of their cookie token, so the file on disk can't
@@ -189,7 +271,7 @@ impl RateLimits {
 /// map from unauthenticated sign-in ceremonies (`Flow::SignIn`, `Flow::SignInSync`) so
 /// flooding `/auth/signin/start` can never evict an active owner enrolment or confirmation.
 pub struct Auth {
-    sessions: Mutex<HashMap<String, Session>>,
+    store: Mutex<SessionStore>,
     privileged_flows: Mutex<HashMap<String, PendingFlow>>,
     signin_flows: Mutex<HashMap<String, PendingFlow>>,
     grants: Mutex<HashMap<String, Grant>>,
@@ -219,7 +301,7 @@ impl Auth {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            store: Mutex::new(SessionStore::default()),
             privileged_flows: Mutex::new(HashMap::new()),
             signin_flows: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
@@ -235,14 +317,48 @@ impl Auth {
     pub fn open(state_dir: &Path) -> Self {
         let path = state_dir.join("sessions.json");
         let now = crate::clients::now();
-        let mut sessions: HashMap<String, Session> = std::fs::read(&path)
+        let mut store = match std::fs::read(&path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+            .and_then(|b| serde_json::from_slice::<StoredSessions>(&b).ok())
+        {
+            Some(StoredSessions::V2(v2)) => SessionStore {
+                sessions: v2.sessions,
+                verify_ttl_secs: if is_allowed_verify_ttl(v2.verify_ttl_secs) {
+                    v2.verify_ttl_secs
+                } else {
+                    DEFAULT_VERIFY_TTL_SECS
+                },
+                owner_verified_until: v2.owner_verified_until,
+            },
+            Some(StoredSessions::Legacy(sessions)) => {
+                let owner_verified_until = sessions
+                    .values()
+                    .filter(|s| s.expires > now && !s.credential.is_empty())
+                    .filter_map(|s| s.verified_until)
+                    .filter(|&u| u > now)
+                    .max();
+                SessionStore {
+                    sessions,
+                    verify_ttl_secs: DEFAULT_VERIFY_TTL_SECS,
+                    owner_verified_until,
+                }
+            }
+            None => SessionStore::default(),
+        };
         // Every session names the passkey that opened it, so removing a key can end them.
-        sessions.retain(|_, s| s.expires > now && !s.credential.is_empty());
+        store
+            .sessions
+            .retain(|_, s| s.expires > now && !s.credential.is_empty());
+        if store.verify_ttl_secs == 0 {
+            store.owner_verified_until = None;
+            for s in store.sessions.values_mut() {
+                s.verified_until = None;
+            }
+        } else if store.owner_verified_until.is_some_and(|u| u <= now) {
+            store.owner_verified_until = None;
+        }
         Self {
-            sessions: Mutex::new(sessions),
+            store: Mutex::new(store),
             privileged_flows: Mutex::new(HashMap::new()),
             signin_flows: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
@@ -253,9 +369,9 @@ impl Auth {
         }
     }
 
-    fn save(&self, sessions: &HashMap<String, Session>) {
+    fn save(&self, store: &SessionStore) {
         let Some(path) = &self.path else { return };
-        let result = serde_json::to_vec(sessions)
+        let result = serde_json::to_vec(store)
             .map_err(std::io::Error::other)
             .and_then(|bytes| mixtape_fs::atomic::write_private(path, &bytes));
         if let Err(e) = result {
@@ -300,32 +416,42 @@ impl Auth {
     }
 
     /// Starts a session opened by passkey `credential` and returns its cookie token.
-    /// `notice` is shown once on the first page it opens.
+    /// `notice` is shown once on the first page it opens. Because sign-in is a verified
+    /// passkey tap, it also refreshes the owner's sensitive-action verification window when
+    /// `verify_ttl_secs > 0`.
     pub fn sign_in(&self, credential: &str, notice: Option<String>) -> String {
         let id = token();
-        if let Ok(mut sessions) = self.sessions.lock() {
+        if let Ok(mut store) = self.store.lock() {
             let now = crate::clients::now();
-            sessions.retain(|_, s| s.expires > now);
-            sessions.insert(
+            store.sessions.retain(|_, s| s.expires > now);
+            let verified_until =
+                (store.verify_ttl_secs > 0).then(|| now.saturating_add(store.verify_ttl_secs));
+            if let Some(until) = verified_until {
+                store.owner_verified_until = Some(until);
+                for s in store.sessions.values_mut() {
+                    s.verified_until = Some(until);
+                }
+            }
+            store.sessions.insert(
                 stored_key(&id),
                 Session {
                     csrf: token(),
                     expires: now + SESSION_TTL.as_secs(),
                     credential: credential.to_owned(),
                     notice,
-                    verified_until: None,
+                    verified_until,
                 },
             );
-            self.save(&sessions);
+            self.save(&store);
         }
         id
     }
 
     pub fn sign_out(&self, headers: &HeaderMap) {
-        if let (Some(id), Ok(mut sessions)) = (cookie(headers), self.sessions.lock())
-            && sessions.remove(&stored_key(&id)).is_some()
+        if let (Some(id), Ok(mut store)) = (cookie(headers), self.store.lock())
+            && store.sessions.remove(&stored_key(&id)).is_some()
         {
-            self.save(&sessions);
+            self.save(&store);
         }
     }
 
@@ -334,23 +460,39 @@ impl Auth {
         self.end_where(|s| s.credential == credential)
     }
 
-    /// Ends every session, this one included.
+    /// Ends every session, this one included, and clears sensitive-action verification,
+    /// pending single-use grants, and desktop confirm hand-offs.
     pub fn end_all(&self) -> usize {
-        self.end_where(|_| true)
+        let Ok(mut store) = self.store.lock() else {
+            return 0;
+        };
+        let ended = store.sessions.len();
+        let had_verified = store.owner_verified_until.is_some();
+        store.sessions.clear();
+        store.owner_verified_until = None;
+        if ended > 0 || had_verified {
+            self.save(&store);
+        }
+        drop(store);
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.clear();
+        }
+        self.confirm_handoffs.clear();
+        ended
     }
 
     fn end_where(&self, ends: impl Fn(&Session) -> bool) -> usize {
-        let Ok(mut sessions) = self.sessions.lock() else {
+        let Ok(mut store) = self.store.lock() else {
             return 0;
         };
-        let before = sessions.len();
-        sessions.retain(|_, s| !ends(s));
-        let ended = before - sessions.len();
+        let before = store.sessions.len();
+        store.sessions.retain(|_, s| !ends(s));
+        let ended = before - store.sessions.len();
         if ended > 0 {
-            self.save(&sessions);
+            self.save(&store);
         }
         if let Ok(mut grants) = self.grants.lock() {
-            grants.retain(|_, g| sessions.contains_key(&g.session));
+            grants.retain(|_, g| store.sessions.contains_key(&g.session));
         }
         ended
     }
@@ -359,8 +501,9 @@ impl Auth {
     #[must_use]
     pub fn session(&self, headers: &HeaderMap) -> Option<Session> {
         let id = cookie(headers)?;
-        let sessions = self.sessions.lock().ok()?;
-        sessions
+        let store = self.store.lock().ok()?;
+        store
+            .sessions
             .get(&stored_key(&id))
             .filter(|s| s.expires > crate::clients::now())
             .cloned()
@@ -376,44 +519,183 @@ impl Auth {
     /// The session's one-time notice, which is then gone.
     pub fn take_notice(&self, headers: &HeaderMap) -> Option<String> {
         let id = cookie(headers)?;
-        let mut sessions = self.sessions.lock().ok()?;
-        let notice = sessions.get_mut(&stored_key(&id))?.notice.take()?;
-        self.save(&sessions);
+        let mut store = self.store.lock().ok()?;
+        let notice = store.sessions.get_mut(&stored_key(&id))?.notice.take()?;
+        self.save(&store);
         Some(notice)
     }
 
-    /// Marks `session_key` as freshly re-verified for sensitive actions for [`VERIFY_TTL`].
-    pub fn mark_verified(&self, session_key: &str) {
-        if let Ok(mut sessions) = self.sessions.lock()
-            && let Some(s) = sessions.get_mut(session_key)
-        {
-            let now = crate::clients::now();
-            if s.expires > now {
-                s.verified_until = Some(now + VERIFY_TTL.as_secs());
-                self.save(&sessions);
+    /// Configured sensitive-action passkey verification window in seconds (`0` = always ask).
+    #[must_use]
+    pub fn verify_ttl_secs(&self) -> u64 {
+        self.store
+            .lock()
+            .map_or(DEFAULT_VERIFY_TTL_SECS, |s| s.verify_ttl_secs)
+    }
+
+    fn apply_verify_ttl(store: &mut SessionStore, secs: u64, now: u64) {
+        store.verify_ttl_secs = secs;
+        if secs == 0 {
+            store.owner_verified_until = None;
+            for s in store.sessions.values_mut() {
+                s.verified_until = None;
+            }
+        } else {
+            let max_until = now.saturating_add(secs);
+            store.owner_verified_until = store
+                .owner_verified_until
+                .filter(|&u| u > now)
+                .map(|u| u.min(max_until));
+            for s in store.sessions.values_mut() {
+                s.verified_until = s
+                    .verified_until
+                    .filter(|&u| u > now)
+                    .map(|u| u.min(max_until));
             }
         }
     }
 
-    /// Whether `session_key` is live and still within its 24-hour sensitive-action verification window.
+    /// Updates the sensitive-action passkey verification window (must be in
+    /// [`VERIFY_TTL_OPTIONS`]), persists it, and clamps any active verification window to at
+    /// most `now + secs` (or clears it when `secs == 0`).
+    ///
+    /// # Errors
+    /// If `secs` is not one of the allowlisted durations.
+    pub fn set_verify_ttl(&self, secs: u64) -> Result<(), &'static str> {
+        if !is_allowed_verify_ttl(secs) {
+            return Err("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.");
+        }
+        let Ok(mut store) = self.store.lock() else {
+            return Err("Session store unavailable.");
+        };
+        Self::apply_verify_ttl(&mut store, secs, crate::clients::now());
+        self.save(&store);
+        Ok(())
+    }
+
+    /// Atomically checks whether `secs` lengthens the current verification window and applies
+    /// the change under the store lock, preventing TOCTOU races between reading the current
+    /// window and persisting the update. Lengthening consumes a single-use `action` grant for
+    /// `session_key`; shortening or keeping applies immediately and consumes any unused grant.
+    ///
+    /// # Errors
+    /// [`WindowUpdateError::Invalid`] if `secs` is not allowlisted,
+    /// [`WindowUpdateError::NeedsConfirm`] if lengthening without a valid grant, or
+    /// [`WindowUpdateError::Unavailable`] if the store lock is unavailable.
+    pub fn update_verify_ttl(
+        &self,
+        secs: u64,
+        session_key: &str,
+        grant: &str,
+        action: &str,
+    ) -> Result<(), WindowUpdateError> {
+        if !is_allowed_verify_ttl(secs) {
+            return Err(WindowUpdateError::Invalid);
+        }
+        let Ok(mut store) = self.store.lock() else {
+            return Err(WindowUpdateError::Unavailable);
+        };
+        if secs > store.verify_ttl_secs {
+            if !self.use_grant(grant, session_key, action) {
+                return Err(WindowUpdateError::NeedsConfirm);
+            }
+        } else if !grant.is_empty() {
+            let _ = self.use_grant(grant, session_key, action);
+        }
+        Self::apply_verify_ttl(&mut store, secs, crate::clients::now());
+        self.save(&store);
+        Ok(())
+    }
+
+    /// Immediately clears sensitive-action verification across every active session and the
+    /// shared owner window, invalidates all pending single-use confirmation grants and
+    /// desktop confirm hand-offs, and persists the locked state.
+    pub fn lock_verification(&self) {
+        if let Ok(mut store) = self.store.lock() {
+            store.owner_verified_until = None;
+            for s in store.sessions.values_mut() {
+                s.verified_until = None;
+            }
+            self.save(&store);
+        }
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.clear();
+        }
+        self.confirm_handoffs.clear();
+    }
+
+    /// Marks the owner (both `owner_verified_until` and every live session) as freshly
+    /// passkey-verified for the configured verification window, when `session_key` is live.
+    pub fn mark_verified(&self, session_key: &str) {
+        if let Ok(mut store) = self.store.lock() {
+            let now = crate::clients::now();
+            if store
+                .sessions
+                .get(session_key)
+                .is_none_or(|s| s.expires <= now)
+            {
+                return;
+            }
+            let until =
+                (store.verify_ttl_secs > 0).then(|| now.saturating_add(store.verify_ttl_secs));
+            store.owner_verified_until = until;
+            for s in store.sessions.values_mut() {
+                if s.expires > now {
+                    s.verified_until = until;
+                }
+            }
+            self.save(&store);
+        }
+    }
+
+    /// Whether `session_key` is live and covered by an active sensitive-action verification
+    /// window (`verify_ttl_secs > 0` and either this session or the shared owner window is
+    /// still valid).
     #[must_use]
     pub fn is_verified(&self, session_key: &str) -> bool {
-        let Ok(sessions) = self.sessions.lock() else {
-            return false;
-        };
+        self.verified_remaining_secs(session_key).is_some()
+    }
+
+    /// Seconds remaining in the active sensitive-action verification window for
+    /// `session_key`, or `None` when locked, expired, or set to `Always ask`.
+    #[must_use]
+    pub fn verified_remaining_secs(&self, session_key: &str) -> Option<u64> {
+        let store = self.store.lock().ok()?;
+        if store.verify_ttl_secs == 0 {
+            return None;
+        }
         let now = crate::clients::now();
-        sessions
+        let s = store
+            .sessions
             .get(session_key)
-            .is_some_and(|s| s.expires > now && s.verified_until.is_some_and(|u| u > now))
+            .filter(|s| s.expires > now)?;
+        let until = [s.verified_until, store.owner_verified_until]
+            .into_iter()
+            .flatten()
+            .max()?;
+        (until > now).then(|| until - now)
     }
 
     #[cfg(test)]
     pub(crate) fn expire_verification(&self, session_key: &str) {
-        if let Ok(mut sessions) = self.sessions.lock()
-            && let Some(s) = sessions.get_mut(session_key)
-        {
-            s.verified_until = Some(crate::clients::now().saturating_sub(1));
-            self.save(&sessions);
+        if let Ok(mut store) = self.store.lock() {
+            let expired = crate::clients::now().saturating_sub(1);
+            store.owner_verified_until = None;
+            if let Some(s) = store.sessions.get_mut(session_key) {
+                s.verified_until = Some(expired);
+            }
+            self.save(&store);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_verified_until_for_test(&self, until: u64) {
+        if let Ok(mut store) = self.store.lock() {
+            store.owner_verified_until = Some(until);
+            for s in store.sessions.values_mut() {
+                s.verified_until = Some(until);
+            }
+            self.save(&store);
         }
     }
 
@@ -755,27 +1037,127 @@ mod tests {
 
     #[test]
     fn sensitive_action_verification_persists_and_expires() {
-        let tmp = std::env::temp_dir().join(format!("mixtape-verify-test-{}", token()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let auth = Auth::open(&tmp);
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::open(tmp.path());
         let id = auth.sign_in("cred-1", None);
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, format!("{COOKIE}={id}").parse().unwrap());
         let key = auth.session_key(&h).unwrap();
-        assert!(!auth.is_verified(&key), "fresh sign-in starts unverified");
-
-        auth.mark_verified(&key);
-        assert!(auth.is_verified(&key));
+        assert!(
+            auth.is_verified(&key),
+            "fresh passkey sign-in immediately unlocks sensitive actions"
+        );
 
         // Persists across hub restarts.
-        let reopened = Auth::open(&tmp);
+        let reopened = Auth::open(tmp.path());
         assert!(reopened.is_verified(&key));
 
-        // Expiry clears the 24h window.
+        // Expiry clears the window, and mark_verified restores it.
         reopened.expire_verification(&key);
         assert!(!reopened.is_verified(&key));
+        reopened.mark_verified(&key);
+        assert!(reopened.is_verified(&key));
+    }
 
-        let _ = std::fs::remove_dir_all(&tmp);
+    #[test]
+    fn legacy_flat_sessions_json_loads_without_signing_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw_cookie = token();
+        let now = crate::clients::now();
+        let mut legacy = HashMap::new();
+        legacy.insert(
+            stored_key(&raw_cookie),
+            Session {
+                csrf: "legacy-csrf".to_owned(),
+                expires: now + 3_600,
+                credential: "cred-legacy".to_owned(),
+                notice: None,
+                verified_until: Some(now + 1_800),
+            },
+        );
+        std::fs::write(
+            tmp.path().join("sessions.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let reopened = Auth::open(tmp.path());
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            format!("{COOKIE}={raw_cookie}").parse().unwrap(),
+        );
+        let session = reopened.session(&h).expect("legacy session must stay live");
+        assert_eq!(session.csrf, "legacy-csrf");
+        assert_eq!(session.credential, "cred-legacy");
+        assert_eq!(reopened.verify_ttl_secs(), DEFAULT_VERIFY_TTL_SECS);
+        let key = reopened.session_key(&h).unwrap();
+        assert!(reopened.is_verified(&key));
+
+        // A second session added later upgrades the file cleanly to v2 without losing the first.
+        let second = reopened.sign_in("cred-2", None);
+        let reopened2 = Auth::open(tmp.path());
+        assert!(reopened2.session(&h).is_some());
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            header::COOKIE,
+            format!("{COOKIE}={second}").parse().unwrap(),
+        );
+        assert!(reopened2.session(&h2).is_some());
+    }
+
+    #[test]
+    fn verification_window_is_shared_configurable_clamped_and_lockable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::open(tmp.path());
+        let browser = auth.sign_in("cred-1", None);
+        let desktop = auth.sign_in("cred-1", None);
+        let key_of = |id: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, format!("{COOKIE}={id}").parse().unwrap());
+            auth.session_key(&h).unwrap()
+        };
+        let b_key = key_of(&browser);
+        let d_key = key_of(&desktop);
+        assert!(auth.is_verified(&b_key) && auth.is_verified(&d_key));
+
+        // Lock clears all sessions and persists across restart.
+        auth.lock_verification();
+        assert!(!auth.is_verified(&b_key) && !auth.is_verified(&d_key));
+        assert!(!Auth::open(tmp.path()).is_verified(&d_key));
+
+        // Verifying in browser immediately unlocks desktop as well.
+        auth.mark_verified(&b_key);
+        assert!(auth.is_verified(&b_key) && auth.is_verified(&d_key));
+
+        // Shortening to 1 hour clamps active remaining time to <= 3600s and persists.
+        assert!(auth.set_verify_ttl(999).is_err());
+        auth.set_verify_ttl(3_600).unwrap();
+        assert_eq!(auth.verify_ttl_secs(), 3_600);
+        let rem = auth.verified_remaining_secs(&d_key).unwrap();
+        assert!(rem <= 3_600, "clamped remaining: {rem}");
+        let reopened = Auth::open(tmp.path());
+        assert_eq!(reopened.verify_ttl_secs(), 3_600);
+        assert!(reopened.verified_remaining_secs(&d_key).unwrap() <= 3_600);
+
+        // Always ask (0) immediately clears verification and stays unverified even after sign-in/mark.
+        reopened.set_verify_ttl(0).unwrap();
+        assert!(!reopened.is_verified(&b_key) && !reopened.is_verified(&d_key));
+        reopened.mark_verified(&b_key);
+        assert!(!reopened.is_verified(&b_key));
+        let third = reopened.sign_in("cred-1", None);
+        let mut h3 = HeaderMap::new();
+        h3.insert(header::COOKIE, format!("{COOKIE}={third}").parse().unwrap());
+        let t_key = reopened.session_key(&h3).unwrap();
+        assert!(!reopened.is_verified(&t_key));
+
+        // end_all clears sessions and shared owner window.
+        reopened.set_verify_ttl(86_400).unwrap();
+        reopened.mark_verified(&b_key);
+        assert!(reopened.is_verified(&b_key));
+        assert_eq!(reopened.end_all(), 3);
+        let after = Auth::open(tmp.path());
+        assert!(!after.is_verified(&b_key));
     }
 
     /// Flooding unauthenticated sign-in ceremonies can never evict an active owner

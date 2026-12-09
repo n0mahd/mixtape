@@ -892,6 +892,49 @@ fn distribute_routes() -> Router<AppState> {
         )
 }
 
+/// Sign-in, passkey ceremonies, desktop app hand-offs, and Settings routes.
+fn auth_settings_routes() -> Router<AppState> {
+    Router::new()
+        .route("/signin", get(edit::signin_page))
+        .route("/setup/{token}", get(edit::setup_link))
+        .route("/auth/enrol/start", post(edit::enrol_start))
+        .route("/auth/enrol/finish", post(edit::enrol_finish))
+        .route("/auth/signin/start", post(edit::signin_start))
+        .route("/auth/signin/finish", post(edit::signin_finish))
+        .route("/auth/signout", post(edit::signout))
+        .route("/auth/confirm/start", post(edit::confirm_start))
+        .route("/auth/confirm/finish", post(edit::confirm_finish))
+        .route("/auth/app/start", post(app_signin::start))
+        .route("/auth/app/poll", post(app_signin::poll))
+        .route(
+            "/auth/app/approve/{id}",
+            get(app_signin::approve_page).post(app_signin::approve),
+        )
+        .route("/auth/app/confirm/start", post(app_signin::confirm_start))
+        .route("/auth/app/confirm/poll", post(app_signin::confirm_poll))
+        .route(
+            "/auth/app/confirm/{id}",
+            get(app_signin::confirm_page).post(app_signin::confirm_approve),
+        )
+        .route(
+            "/settings/signout-everywhere",
+            post(edit::signout_everywhere),
+        )
+        .route("/settings/passkey-window", post(edit::save_passkey_window))
+        .route(
+            "/settings/passkey-lock",
+            post(edit::lock_passkey_verification),
+        )
+        .route(
+            "/settings",
+            get(edit::settings_page).post(edit::settings_save),
+        )
+        .route("/settings/sync/pause", post(delegation::revoke))
+        .route("/settings/keys/{id}/remove", post(edit::remove_key))
+        .route("/settings/tokens", post(edit::create_token))
+        .route("/settings/tokens/{id}/remove", post(edit::remove_token))
+}
+
 /// Builds the hub's router.
 pub fn router(mut state: AppState, access: Access) -> Router {
     state.passkey_only = access.is_passkey_only();
@@ -929,39 +972,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .route("/machines", get(machines))
         .route("/machines/list", get(machines_list))
         .route("/_desktop/this-machine", get(desktop_this_machine))
-        .route("/signin", get(edit::signin_page))
-        .route("/setup/{token}", get(edit::setup_link))
-        .route("/auth/enrol/start", post(edit::enrol_start))
-        .route("/auth/enrol/finish", post(edit::enrol_finish))
-        .route("/auth/signin/start", post(edit::signin_start))
-        .route("/auth/signin/finish", post(edit::signin_finish))
-        .route("/auth/signout", post(edit::signout))
-        .route("/auth/confirm/start", post(edit::confirm_start))
-        .route("/auth/confirm/finish", post(edit::confirm_finish))
-        .route("/auth/app/start", post(app_signin::start))
-        .route("/auth/app/poll", post(app_signin::poll))
-        .route(
-            "/auth/app/approve/{id}",
-            get(app_signin::approve_page).post(app_signin::approve),
-        )
-        .route("/auth/app/confirm/start", post(app_signin::confirm_start))
-        .route("/auth/app/confirm/poll", post(app_signin::confirm_poll))
-        .route(
-            "/auth/app/confirm/{id}",
-            get(app_signin::confirm_page).post(app_signin::confirm_approve),
-        )
-        .route(
-            "/settings/signout-everywhere",
-            post(edit::signout_everywhere),
-        )
-        .route(
-            "/settings",
-            get(edit::settings_page).post(edit::settings_save),
-        )
-        .route("/settings/sync/pause", post(delegation::revoke))
-        .route("/settings/keys/{id}/remove", post(edit::remove_key))
-        .route("/settings/tokens", post(edit::create_token))
-        .route("/settings/tokens/{id}/remove", post(edit::remove_token))
+        .merge(auth_settings_routes())
         .merge(distribute_routes())
         .merge(admin_api::routes())
         .merge(cookie_routes())

@@ -5,6 +5,8 @@
 - `POST /auth/confirm/start` (a fresh tap before adding or removing a passkey or creating a CLI token; decision 0038)
 - `POST /auth/confirm/finish`
 - `POST /settings/signout-everywhere`
+- `POST /settings/passkey-window` (configure sensitive-action passkey verification window: Always ask, 1h, 8h, 24h, 7d)
+- `POST /settings/passkey-lock` (immediately lock sensitive-action verification across browser & Desktop)
 - `GET /setup/{token}`
 - `POST /auth/enrol/start`
 - `POST /auth/enrol/finish`

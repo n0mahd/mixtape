@@ -203,6 +203,7 @@ async fn memory_page_renders_dreaming_card_off_by_default_with_zero_plumbing_pro
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn enabling_dreaming_requires_passkey_verification_and_disabling_is_one_click() {
     let (_tmp, home, knowledge, state) = init_knowledge_and_state();
     let sources = Sources {
@@ -212,9 +213,7 @@ async fn enabling_dreaming_requires_passkey_verification_and_disabling_is_one_cl
         projects: Vec::new(),
     };
     let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
-    let (unverified_cookie, unverified_csrf) = writer.test_session();
-    let (verified_cookie, verified_csrf) = writer.test_session();
-    writer.test_verify_session(&verified_cookie);
+    let (cookie, csrf) = writer.test_session();
     let _laptop = writer.clients.pair("laptop", "me", None).unwrap();
 
     let app = serve::hub(
@@ -222,29 +221,14 @@ async fn enabling_dreaming_requires_passkey_verification_and_disabling_is_one_cl
         LOGIN,
     );
 
-    // 1. Fresh unverified session CANNOT enable Dreaming without passkey verification.
-    let (status, _, _) = send(
-        &app,
-        owner_post(
-            "/memory/dream",
-            &unverified_cookie,
-            &format!(
-                "csrf={unverified_csrf}&enabled=1&cadence=both&session_threshold=20&machine=laptop&agent=claude-code"
-            ),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(!knowledge.join(DREAM_FILE).exists());
-
-    // 2. Session within 24h verified_until window CAN enable and configure Dreaming.
+    // 1. Fresh passkey sign-in IS within the 24h verification window and can enable Dreaming.
     let (status, headers, _) = send(
         &app,
         owner_post(
             "/memory/dream",
-            &verified_cookie,
+            &cookie,
             &format!(
-                "csrf={verified_csrf}&enabled=1&update=1&cadence=both&session_threshold=20&machine=laptop&agent=claude-code"
+                "csrf={csrf}&enabled=1&update=1&cadence=both&session_threshold=20&machine=laptop&agent=claude-code"
             ),
         ),
     )
@@ -267,13 +251,13 @@ async fn enabling_dreaming_requires_passkey_verification_and_disabling_is_one_cl
         }
     );
 
-    // 3. Invalid inputs (out-of-range threshold or unknown agent) are rejected cleanly.
+    // 2. Invalid inputs (out-of-range threshold or unknown agent) are rejected cleanly.
     let (status, _, _) = send(
         &app,
         owner_post(
             "/memory/dream",
-            &verified_cookie,
-            &format!("csrf={verified_csrf}&enabled=1&session_threshold=0"),
+            &cookie,
+            &format!("csrf={csrf}&enabled=1&session_threshold=0"),
         ),
     )
     .await;
@@ -283,21 +267,24 @@ async fn enabling_dreaming_requires_passkey_verification_and_disabling_is_one_cl
         &app,
         owner_post(
             "/memory/dream",
-            &verified_cookie,
-            &format!("csrf={verified_csrf}&enabled=1&agent=bash"),
+            &cookie,
+            &format!("csrf={csrf}&enabled=1&agent=bash"),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 4. Disabling Dreaming is 1-click WITHOUT passkey re-verification.
+    // 3. Lock sensitive-action verification; disabling Dreaming is STILL 1-click without passkey.
+    let (status, _, _) = send(
+        &app,
+        owner_post("/settings/passkey-lock", &cookie, &format!("csrf={csrf}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
     let (status, headers, _) = send(
         &app,
-        owner_post(
-            "/memory/dream",
-            &unverified_cookie,
-            &format!("csrf={unverified_csrf}&enabled=0"),
-        ),
+        owner_post("/memory/dream", &cookie, &format!("csrf={csrf}&enabled=0")),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -313,6 +300,23 @@ async fn enabling_dreaming_requires_passkey_verification_and_disabling_is_one_cl
     let after_off: DreamConfig =
         toml::from_str(&fs::read_to_string(knowledge.join(DREAM_FILE)).unwrap()).unwrap();
     assert!(!after_off.enabled);
+
+    // 4. Locked session CANNOT re-enable Dreaming without passkey verification.
+    let (status, _, _) = send(
+        &app,
+        owner_post(
+            "/memory/dream",
+            &cookie,
+            &format!(
+                "csrf={csrf}&enabled=1&cadence=both&session_threshold=20&machine=laptop&agent=claude-code"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let still_off: DreamConfig =
+        toml::from_str(&fs::read_to_string(knowledge.join(DREAM_FILE)).unwrap()).unwrap();
+    assert!(!still_off.enabled);
     assert_eq!(after_off.machine.as_deref(), Some("laptop"));
     assert_eq!(after_off.agent, Some(DreamAgent::ClaudeCode));
 }

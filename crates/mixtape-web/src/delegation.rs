@@ -1047,6 +1047,7 @@ pub(crate) fn sign_count(signature: &Signature) -> Option<u32> {
 /// ([`crate::distribute::try_auto_release`]), and returns `{ active, expires_at, released }`.
 pub(crate) async fn finish(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Owner {
         w,
         session,
@@ -1077,6 +1078,9 @@ pub(crate) async fn finish(
             return Err(AppError::Internal);
         }
     };
+    if let Some(session_key) = w.auth.session_key(&headers) {
+        w.auth.mark_verified(&session_key);
+    }
     let released = match crate::distribute::try_auto_release(&s).await {
         AutoReleaseOutcome::Released(n) => Some(n),
         _ => None,
@@ -1562,13 +1566,22 @@ mod tests {
         for gone in [
             "Send on save",
             "Go live",
-            "Lock now",
             "sync-lifetime",
             "data-delegation-ttl",
         ] {
             assert!(!settings.contains(gone), "{gone}: {settings}");
             assert!(!home.contains(gone), "{gone}: {home}");
         }
+        assert!(!home.contains("Lock now"), "Lock now: {home}");
+        // Background sync (#sync) uses Pause sync, never Lock now (Lock now lives under #passkeys).
+        let sync_section = settings
+            .split(r#"id="passkeys""#)
+            .next()
+            .unwrap_or(&settings);
+        assert!(
+            !sync_section.contains("Lock now"),
+            "Lock now in #sync: {sync_section}"
+        );
 
         let _ = unlock(&hub).await;
         crate::distribute::settle(&hub.state).await;
@@ -2519,5 +2532,30 @@ mod tests {
             .unwrap()
             .encode();
         assert_eq!(boxed_sig.as_slice(), expanded_sig.as_slice());
+    }
+
+    #[tokio::test]
+    async fn delegation_finish_passkey_tap_unlocks_sensitive_actions_across_sessions() {
+        let hub = SendHub::new();
+        seed_owner_v1(&hub).await;
+        let desktop_cookie = hub.writer().auth.sign_in("test-key", None);
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            format!("{}={desktop_cookie}", crate::auth::COOKIE)
+                .parse()
+                .unwrap(),
+        );
+        let desktop_key = hub.writer().auth.session_key(&h).unwrap();
+
+        hub.writer().auth.lock_verification();
+        assert!(!hub.writer().auth.is_verified(&desktop_key));
+
+        let res = unlock(&hub).await;
+        assert_eq!(res["active"], true);
+        assert!(
+            hub.writer().auth.is_verified(&desktop_key),
+            "delegation::finish must refresh the shared owner verification window"
+        );
     }
 }
