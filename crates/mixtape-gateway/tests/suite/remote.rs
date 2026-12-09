@@ -366,12 +366,33 @@ async fn the_key_never_appears_outside_the_upstream_request() {
         !log.contains(KEY) && !log.contains("secret question"),
         "no keys or arguments in the log"
     );
+    w.gw.log.flush();
     let mut files = vec![w.tmp.path().to_path_buf()];
     while let Some(p) = files.pop() {
-        if p.is_dir() {
-            files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("{}: {e}", p.display()),
+        };
+        if meta.is_dir() {
+            let entries = match std::fs::read_dir(&p) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("{}: {e}", p.display()),
+            };
+            for entry in entries {
+                match entry {
+                    Ok(e) => files.push(e.path()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("{}: {e}", p.display()),
+                }
+            }
         } else {
-            let bytes = std::fs::read(&p).unwrap();
+            let bytes = match std::fs::read(&p) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("{}: {e}", p.display()),
+            };
             assert!(
                 !bytes.windows(KEY.len()).any(|x| x == KEY.as_bytes()),
                 "{}",

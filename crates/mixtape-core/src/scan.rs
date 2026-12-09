@@ -1032,9 +1032,11 @@ mod tests {
         s
     }
 
-    fn timed(text: &str) -> std::time::Duration {
+    fn timed_n(text: &str, iters: u32) -> std::time::Duration {
         let t = std::time::Instant::now();
-        let _ = scan(text, Format::Markdown);
+        for _ in 0..iters {
+            let _ = std::hint::black_box(scan(std::hint::black_box(text), Format::Markdown));
+        }
         t.elapsed()
     }
 
@@ -1069,14 +1071,23 @@ mod tests {
         for (what, unit, lines) in units {
             let large = repeat(unit, lines, MAX_SCAN_BYTES);
             let small = repeat(unit, lines, MAX_SCAN_BYTES / 8);
+            // Warm up once so cold caches / page faults do not skew the first sample.
+            let _ = std::hint::black_box(scan(&small, Format::Markdown));
             // Eight times the text: linear work takes about eight times as long, quadratic
-            // about sixty-four. Timing is noisy, so a slow sample is measured again.
-            let ratio = (0..3)
-                .map(|_| timed(&large).as_secs_f64() / timed(&small).as_secs_f64().max(1e-6))
-                .find(|r| *r < 24.0);
+            // about sixty-four. Measure small over 4 iterations (512 KiB) so sub-ms timer
+            // jitter doesn't inflate the ratio, and take the minimum of 5 interleaved samples
+            // because OS preemption only adds positive noise.
+            let mut small_secs = f64::INFINITY;
+            let mut large_secs = f64::INFINITY;
+            for _ in 0..5 {
+                small_secs = small_secs.min(timed_n(&small, 4).as_secs_f64() / 4.0);
+                large_secs = large_secs.min(timed_n(&large, 1).as_secs_f64());
+            }
+            let ratio = large_secs / small_secs.max(1e-6);
             assert!(
-                ratio.is_some(),
-                "{what} (lines: {lines}) grows faster than linearly"
+                ratio < 24.0,
+                "{what} (lines: {lines}) grows faster than linearly: \
+                 large={large_secs:.6}s, small={small_secs:.6}s, ratio={ratio:.2}x (limit 24.0x)"
             );
         }
     }
