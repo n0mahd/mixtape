@@ -2,12 +2,24 @@
 //!
 //! Security boundary:
 //! - `Host` must be `127.0.0.1:<port>` or `localhost:<port>`.
-//! - `Origin` must be `t3code://app`, `t3code-dev://app`, `http://127.0.0.1:<port>`, or
-//!   `http://localhost:<port>` (echoed back verbatim in `Access-Control-Allow-Origin`, never `*`).
-//!   Non-`OPTIONS` requests without an `Origin` header are accepted only with
-//!   `Sec-Fetch-Site: same-origin` (no `Access-Control-Allow-Origin` emitted).
-//! - `OPTIONS` preflight echoes `Access-Control-Allow-Private-Network: true` when requested by
-//!   an allowed origin (Chromium/Electron Private Network Access) and varies on both `Origin` and
+//! - `Origin` when present must be `t3code://app`, `t3code-dev://app`, `http://127.0.0.1:<port>`,
+//!   or `http://localhost:<port>` (echoed back verbatim in `Access-Control-Allow-Origin`, never
+//!   `*`); any other `Origin` returns `403`.
+//! - When `Origin` is absent and `Sec-Fetch-Site` is present, non-`OPTIONS` requests are accepted
+//!   only with `Sec-Fetch-Site: same-origin` (no `Access-Control-Allow-Origin` emitted); all other
+//!   values (`cross-site`, `same-site`, `none`) and `OPTIONS` return `403`.
+//! - When both `Origin` and `Sec-Fetch-Site` are absent on a validated loopback `Host`, this
+//!   matches production T3 Code Desktop's `stripDesktopOriginHeaders` (`webRequest` hook on
+//!   `http://*/*`), which strips `Origin` and `Sec-Fetch-*` while Chromium's `t3code://app`
+//!   renderer still enforces CORS. For this path, `OPTIONS` preflight requires
+//!   `Access-Control-Request-Method` and emits `Access-Control-Allow-Origin: t3code://app` (never
+//!   `*`), and non-`OPTIONS` requests still require constant-time 256-bit `Authorization: Bearer`
+//!   auth while emitting `Access-Control-Allow-Origin: t3code://app`. This remains fail-closed
+//!   against browser origins because web JS cannot strip `Origin`/`Sec-Fetch-Site` on cross-origin
+//!   fetches, `ACAO` is pinned strictly to `t3code://app`, and all API handlers require the
+//!   ephemeral Bearer token.
+//! - `OPTIONS` preflight echoes `Access-Control-Allow-Private-Network: true` when requested
+//!   (Chromium/Electron Private Network Access) and varies on both `Origin` and
 //!   `Access-Control-Request-Private-Network`.
 //! - Every non-`OPTIONS` request must present `Authorization: Bearer <ephemeral-token>`,
 //!   verified in constant time.
@@ -85,8 +97,24 @@ async fn api_gate(State(state): State<Arc<OverlayState>>, req: Request, next: Ne
             };
             Some(allowed)
         }
-        None if *req.method() != Method::OPTIONS && is_same_origin_fetch(headers) => None,
-        None => return json_error(StatusCode::FORBIDDEN, "Origin not allowed."),
+        None if headers.contains_key("sec-fetch-site") => {
+            if *req.method() != Method::OPTIONS && is_same_origin_fetch(headers) {
+                None
+            } else {
+                return json_error(StatusCode::FORBIDDEN, "Origin not allowed.");
+            }
+        }
+        // Production T3 Code Desktop installs `stripDesktopOriginHeaders` on `http://*/*`,
+        // stripping `Origin` and `Sec-Fetch-*` while Chromium's `t3code://app` renderer still
+        // enforces CORS. Pin `Access-Control-Allow-Origin` strictly to `T3_DESKTOP_ORIGIN`
+        // (never `*`), require `Access-Control-Request-Method` on stripped-origin `OPTIONS`,
+        // and still require the constant-time 256-bit Bearer token on every non-`OPTIONS` call.
+        None => {
+            if *req.method() == Method::OPTIONS && !has_cors_request_method(headers) {
+                return json_error(StatusCode::FORBIDDEN, "Origin not allowed.");
+            }
+            Some(T3_DESKTOP_ORIGIN.to_owned())
+        }
     };
 
     if *req.method() == Method::OPTIONS {
@@ -144,6 +172,13 @@ pub(crate) fn is_same_origin_fetch(headers: &HeaderMap) -> bool {
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"))
+}
+
+fn has_cors_request_method(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty())
 }
 
 fn requests_private_network(headers: &HeaderMap) -> bool {

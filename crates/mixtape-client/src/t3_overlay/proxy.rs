@@ -4,6 +4,8 @@
 //! - `GET /__mixtape__/overlay.js`: Host + T3-challenge/`Sec-Fetch-Site: same-origin` gated
 //!   Shadow-DOM overlay bundle carrying the per-process ephemeral API bearer token in memory
 //!   only, with `Cross-Origin-Resource-Policy: same-origin` and `nosniff`.
+//! - `GET /__mixtape__/fonts/alfa-slab-one.woff2`: Host + T3-challenge/`Sec-Fetch-Site: same-origin`
+//!   gated subsetted Alfa Slab One display webfont (`font/woff2`), ML-DSA-44 signed when challenged.
 //! - `GET /*`: proxies stock T3 UI assets from `server-runtime.json`'s `origin` with strict
 //!   path normalization checks, streaming 64 MiB cap, fail-closed `Content-Encoding` check,
 //!   SPA HTML injection of `<script type="module" src="/__mixtape__/overlay.js"></script>`
@@ -40,10 +42,13 @@ pub const DEFAULT_STARTUP_RETRY_BUDGET: Duration = Duration::from_secs(4);
 pub const DESKTOP_FRONTEND_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Overlay script path injected into T3's `index.html`.
 pub const OVERLAY_SCRIPT_PATH: &str = "/__mixtape__/overlay.js";
+/// Subsetted Alfa Slab One webfont served for the drawer's `MIXTAPE` wordmark.
+pub const OVERLAY_FONT_PATH: &str = "/__mixtape__/fonts/alfa-slab-one.woff2";
 
 const OVERLAY_SCRIPT_TAG: &str =
     "<script type=\"module\" src=\"/__mixtape__/overlay.js\"></script>";
 const OVERLAY_JS_TEMPLATE: &str = include_str!("../../assets/t3-overlay/overlay.js");
+const ALFA_SLAB_ONE_WOFF2: &[u8] = include_bytes!("../../assets/t3-overlay/alfa-slab-one.woff2");
 
 /// Prefixes T3 Desktop routes directly to its backend (`DEV_PROXIED_PATH_PREFIXES` in `devProxy.ts`).
 const DEV_PROXIED_PATH_PREFIXES: &[&str] = &["/api", "/oauth", "/.well-known", "/ws", "/mcp"];
@@ -270,6 +275,43 @@ pub(crate) async fn handle_overlay_js(
         StatusCode::OK,
         content_type,
         script.into_bytes(),
+    )
+}
+
+/// Handles `GET /__mixtape__/fonts/alfa-slab-one.woff2`: serves the subsetted Alfa Slab One
+/// webfont (`font/woff2`) for the Shadow-DOM drawer wordmark.
+///
+/// Requires loopback `Host` AND either T3 Desktop's 32-hex `x-t3code-desktop-frontend`
+/// challenge header or `Sec-Fetch-Site: same-origin`, returning an ML-DSA-44 signed response
+/// when challenged.
+pub(crate) async fn handle_overlay_font(
+    State(state): State<Arc<OverlayState>>,
+    req: Request,
+) -> Response {
+    if !host_allowed(req.headers(), state.port()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if *req.method() != Method::GET {
+        return method_rejected(req.headers());
+    }
+    let challenge = extract_challenge(req.headers());
+    if challenge.is_none() && !is_same_origin_fetch(req.headers()) {
+        let mut res = (StatusCode::FORBIDDEN, "Forbidden.\n").into_response();
+        apply_security_headers(res.headers_mut());
+        return res;
+    }
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or(OVERLAY_FONT_PATH, |pq| pq.as_str())
+        .to_owned();
+    signed_response(
+        &state,
+        challenge.as_deref(),
+        &path_and_query,
+        StatusCode::OK,
+        "font/woff2",
+        ALFA_SLAB_ONE_WOFF2.to_vec(),
     )
 }
 

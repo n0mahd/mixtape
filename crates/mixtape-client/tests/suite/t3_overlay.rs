@@ -17,7 +17,7 @@ use mixtape_client::t3_overlay::crypto::{
 };
 use mixtape_client::t3_overlay::proxy::{
     DESKTOP_FRONTEND_HEADER, DESKTOP_FRONTEND_KEY, DESKTOP_FRONTEND_PROOF,
-    DESKTOP_FRONTEND_WATCH_PATH, OVERLAY_SCRIPT_PATH,
+    DESKTOP_FRONTEND_WATCH_PATH, OVERLAY_FONT_PATH, OVERLAY_SCRIPT_PATH,
 };
 use mixtape_client::t3_overlay::{OverlayState, UpstreamOrigin, app};
 use serde_json::{Value, json};
@@ -439,6 +439,11 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         assert!(js_text.contains(color), "missing brand color {color}");
     }
     assert!(js_text.contains(r#"addEventListener("click""#));
+    assert!(js_text.contains(OVERLAY_FONT_PATH));
+    assert!(js_text.contains("new FontFace("));
+    assert!(js_text.contains("mx-reel-spin"));
+    assert!(js_text.contains("mixtape-t3-pill-icon"));
+    assert!(!js_text.contains(".innerHTML"));
     assert!(!js_text.contains("POS_KEY"));
     assert!(!js_text.contains("enablePillDrag"));
     assert!(!js_text.contains("restorePillPos"));
@@ -454,6 +459,120 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         ),
         &js_sig
     ));
+
+    // 7b. Signed /__mixtape__/fonts/alfa-slab-one.woff2 serves font/woff2 with ML-DSA-44 proof
+    //     and blocks requests lacking challenge + same-origin.
+    let font_challenge = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let font_resp = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
+        ))
+        .header(DESKTOP_FRONTEND_HEADER, font_challenge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(font_resp.status(), StatusCode::OK);
+    let font_ct = font_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(font_ct, "font/woff2");
+    assert_eq!(
+        font_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        font_resp
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "same-origin"
+    );
+    let font_sig = font_resp
+        .headers()
+        .get(DESKTOP_FRONTEND_PROOF)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let font_bytes = font_resp.bytes().await.unwrap();
+    assert!(
+        font_bytes.starts_with(b"wOF2"),
+        "expected WOFF2 magic header, got {:?}",
+        &font_bytes[..font_bytes.len().min(4)]
+    );
+    assert!(verify_proof(
+        &expected_pk,
+        &response_proof_payload(
+            font_challenge,
+            &expected_instance,
+            OVERLAY_FONT_PATH,
+            200,
+            &font_ct,
+            &sha256_hex(&font_bytes)
+        ),
+        &font_sig
+    ));
+
+    let font_same_origin = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
+        ))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(font_same_origin.status(), StatusCode::OK);
+    assert_eq!(
+        font_same_origin
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "font/woff2"
+    );
+    assert!(font_same_origin.bytes().await.unwrap().starts_with(b"wOF2"));
+
+    let font_bare = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(font_bare.status(), StatusCode::FORBIDDEN);
+
+    let font_cross_site = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
+        ))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(font_cross_site.status(), StatusCode::FORBIDDEN);
+
+    let font_bad_host = client
+        .get(format!(
+            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
+        ))
+        .header(header::HOST, "evil.example:47391")
+        .header(DESKTOP_FRONTEND_HEADER, font_challenge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(font_bad_host.status(), StatusCode::FORBIDDEN);
 
     // 8. Static assets pass through signed without HTML injection.
     let asset = client
@@ -565,22 +684,119 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
     let client = reqwest::Client::new();
     let api_url = |p: &str| format!("http://127.0.0.1:{overlay_port}/__mixtape__/api{p}");
 
-    // 1. Missing Origin -> 403, no CORS wildcard.
-    let no_origin = client
-        .get(api_url("/status"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+    // 1. Production Electron `stripDesktopOriginHeaders` path:
+    //    `Origin` and `Sec-Fetch-*` stripped on validated loopback `Host`.
+    // 1a. Stripped-origin OPTIONS preflight with Access-Control-Request-Method -> 204 + ACAO: t3code://app.
+    let stripped_preflight = client
+        .request(reqwest::Method::OPTIONS, api_url("/status"))
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
         .send()
         .await
         .unwrap();
-    assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+    assert_eq!(stripped_preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        stripped_preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        T3_DESKTOP_ORIGIN
+    );
+    assert_eq!(
+        stripped_preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_MAX_AGE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "600"
+    );
+    assert_eq!(
+        stripped_preflight
+            .headers()
+            .get(header::VARY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Origin, Access-Control-Request-Private-Network"
+    );
+
+    // 1b. Stripped-origin OPTIONS with PNA header echoes Access-Control-Allow-Private-Network: true.
+    let stripped_pna = client
+        .request(reqwest::Method::OPTIONS, api_url("/status"))
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .header("access-control-request-private-network", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stripped_pna.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        stripped_pna
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        T3_DESKTOP_ORIGIN
+    );
+    assert_eq!(
+        stripped_pna
+            .headers()
+            .get("access-control-allow-private-network")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+
+    // 1c. Stripped-origin OPTIONS WITHOUT Access-Control-Request-Method -> 403, no CORS headers.
+    let bare_options = client
+        .request(reqwest::Method::OPTIONS, api_url("/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare_options.status(), StatusCode::FORBIDDEN);
     assert!(
-        no_origin
+        bare_options
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none()
     );
 
-    // 2. Wrong Origin -> 403, no CORS header.
+    // 1d. Stripped-origin GET WITH valid Bearer -> 200 + ACAO: t3code://app.
+    let stripped_get_ok = client
+        .get(api_url("/status"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stripped_get_ok.status(), StatusCode::OK);
+    assert_eq!(
+        stripped_get_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        T3_DESKTOP_ORIGIN
+    );
+
+    // 1e. Stripped-origin GET WITHOUT Bearer -> 401 + ACAO: t3code://app.
+    let stripped_get_no_auth = client.get(api_url("/status")).send().await.unwrap();
+    assert_eq!(stripped_get_no_auth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        stripped_get_no_auth
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        T3_DESKTOP_ORIGIN
+    );
+
+    // 2. Wrong Origin -> 403, no CORS header (both GET and OPTIONS).
     let bad_origin = client
         .get(api_url("/status"))
         .header(header::ORIGIN, "https://evil.example")
@@ -591,6 +807,21 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
     assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
     assert!(
         bad_origin
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+
+    let bad_origin_options = client
+        .request(reqwest::Method::OPTIONS, api_url("/status"))
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin_options.status(), StatusCode::FORBIDDEN);
+    assert!(
+        bad_origin_options
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none()
@@ -764,22 +995,37 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
         .unwrap();
     assert_eq!(same_origin_no_token.status(), StatusCode::UNAUTHORIZED);
 
-    let cross_site_no_origin = client
-        .get(api_url("/status"))
-        .header("sec-fetch-site", "cross-site")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cross_site_no_origin.status(), StatusCode::FORBIDDEN);
+    for sfs in ["cross-site", "same-site", "none"] {
+        let disallowed_sfs = client
+            .get(api_url("/status"))
+            .header("sec-fetch-site", sfs)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disallowed_sfs.status(), StatusCode::FORBIDDEN, "{sfs}");
+        assert!(
+            disallowed_sfs
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
 
     let options_no_origin = client
         .request(reqwest::Method::OPTIONS, api_url("/status"))
         .header("sec-fetch-site", "same-origin")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
         .send()
         .await
         .unwrap();
     assert_eq!(options_no_origin.status(), StatusCode::FORBIDDEN);
+    assert!(
+        options_no_origin
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
 
     // 6. Valid Origin: t3code://app + Bearer token -> full CRUD & read-only checks.
     let status: Value = client

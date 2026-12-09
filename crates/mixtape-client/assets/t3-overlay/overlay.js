@@ -8,6 +8,8 @@ const API_TOKEN = "__MIXTAPE_API_TOKEN__";
 if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
   globalThis.__MIXTAPE_T3_OVERLAY__ = true;
 
+  const PILL_ICON_KEY = "mixtape-t3-pill-icon";
+
   const TABS = [
     { id: "skills", label: "Skills", color: "#FF4436" },
     { id: "instructions", label: "Instructions", color: "#FF8A1F" },
@@ -181,6 +183,31 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       pointer-events: none;
     }
 
+    .mx-pill-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .mx-reel {
+      width: 18px;
+      height: 18px;
+      display: block;
+      flex-shrink: 0;
+    }
+    .mx-reel-hub {
+      transform-origin: 0 0;
+      animation: mx-reel-spin 12s linear infinite;
+    }
+    .mx-pill[data-state="syncing"] .mx-reel-hub {
+      animation-duration: 2.4s;
+    }
+    @keyframes mx-reel-spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
     .mx-stripes {
       display: flex;
       flex-direction: column;
@@ -325,7 +352,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
     .mx-wordmark {
       font-family: var(--display);
-      font-weight: 700;
+      font-weight: 400;
       font-size: 14.5px;
       line-height: 1;
       letter-spacing: 0.04em;
@@ -780,8 +807,28 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       white-space: pre;
     }
 
+    .mx-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--surface-head);
+      border-top: 1px solid var(--hair);
+      flex-shrink: 0;
+    }
+    .mx-footer-label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    .mx-footer .mx-seg button {
+      padding: 3px 9px;
+      font-size: 11px;
+    }
+
     @media (prefers-reduced-motion: reduce) {
-      .mx-pill, .mx-drawer, .mx-backdrop, .mx-led {
+      .mx-pill, .mx-drawer, .mx-backdrop, .mx-led, .mx-reel-hub {
         transition: none !important;
         animation: none !important;
       }
@@ -854,6 +901,102 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     svg.appendChild(svgEl("circle", { cx: "24.5", cy: "41", r: "3.2", fill: "#FFF4DC" }));
     svg.appendChild(svgEl("circle", { cx: "39.5", cy: "41", r: "3.2", fill: "#FFF4DC" }));
     return svg;
+  }
+
+  function cassetteReelSvg() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svgEl = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, String(v));
+      }
+      return node;
+    };
+
+    const svg = svgEl("svg", {
+      class: "mx-reel",
+      width: "18",
+      height: "18",
+      viewBox: "-50 -50 100 100",
+      fill: "none",
+      "aria-hidden": "true",
+    });
+
+    // Outer dark housing so all 5 concentric tape rings stay crisp on both light and dark bars.
+    svg.appendChild(svgEl("circle", { r: "49", fill: "#17171A" }));
+
+    // 5 concentric colored tape rings (outer red -> inner cyan, matching #core on mxtp.dev).
+    const rings = [
+      { r: "46.2", stroke: "#FF4436" },
+      { r: "41.8", stroke: "#FF8A1F" },
+      { r: "37.4", stroke: "#FFB800" },
+      { r: "33.0", stroke: "#3DBE7A" },
+      { r: "28.6", stroke: "#3EC6E0" },
+    ];
+    for (const ring of rings) {
+      svg.appendChild(
+        svgEl("circle", {
+          r: ring.r,
+          fill: "none",
+          stroke: ring.stroke,
+          "stroke-width": "3.8",
+        }),
+      );
+    }
+
+    // Dark inner well separating the tape pack from the spinning cream cassette hub.
+    svg.appendChild(svgEl("circle", { r: "25.4", fill: "#17171A" }));
+
+    // Spinning warm-cream 3-spoke cassette hub (matches .core-hub on mxtp.dev).
+    const hub = svgEl("g", { class: "mx-reel-hub" });
+    hub.appendChild(svgEl("circle", { r: "21", fill: "#FFF4DC" }));
+    hub.appendChild(svgEl("circle", { cx: "0", cy: "-11.5", r: "4.6", fill: "#17171A" }));
+    hub.appendChild(svgEl("circle", { cx: "9.96", cy: "5.75", r: "4.6", fill: "#17171A" }));
+    hub.appendChild(svgEl("circle", { cx: "-9.96", cy: "5.75", r: "4.6", fill: "#17171A" }));
+    hub.appendChild(svgEl("circle", { cx: "0", cy: "0", r: "3.2", fill: "#17171A" }));
+    hub.appendChild(
+      svgEl("path", {
+        d: "M0-21v4.2M18.2-10.5l-3.6 2.1M18.2 10.5l-3.6-2.1M0 21v-4.2M-18.2 10.5l3.6-2.1M-18.2-10.5l3.6 2.1",
+        stroke: "#17171A",
+        "stroke-width": "2.4",
+        "stroke-linecap": "round",
+      }),
+    );
+    svg.appendChild(hub);
+    return svg;
+  }
+
+  function loadBrandFont() {
+    if (typeof FontFace === "undefined" || !document.fonts) return;
+    try {
+      const face = new FontFace(
+        "Alfa Slab One",
+        'url("/__mixtape__/fonts/alfa-slab-one.woff2") format("woff2")',
+        { weight: "400", style: "normal", display: "swap" },
+      );
+      document.fonts.add(face);
+      face.load().catch(() => {});
+    } catch {
+      // Ignore environments where FontFace construction is restricted.
+    }
+  }
+
+  function readPillIconPref() {
+    try {
+      const raw = window.localStorage.getItem(PILL_ICON_KEY);
+      if (raw === "reel" || raw === "stripes") return raw;
+    } catch {
+      // Ignore storage restrictions.
+    }
+    return "reel";
+  }
+
+  function writePillIconPref(mode) {
+    try {
+      window.localStorage.setItem(PILL_ICON_KEY, mode);
+    } catch {
+      // Ignore storage restrictions.
+    }
   }
 
   // Safe DOM-based Markdown renderer (zero innerHTML with untrusted content).
@@ -1062,6 +1205,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         open: false,
         tab: "skills",
         search: "",
+        pillIcon: readPillIconPref(),
         status: {
           state: "offline",
           hub_reachable: false,
@@ -1096,6 +1240,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       });
       this.shadow.appendChild(this.root);
 
+      loadBrandFont();
       this.buildShell();
       this.attachHost();
       this.bindGlobalEvents();
@@ -1293,11 +1438,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     buildShell() {
       // Header-docked Mixtape toolbar button
-      const stripes = el(
+      this.pillReelEl = cassetteReelSvg();
+      this.pillStripesEl = el(
         "span",
         { class: "mx-stripes", "aria-hidden": "true" },
         TABS.map((t) => el("span", { class: "mx-stripe", style: { background: t.color } })),
       );
+      this.pillIconSlot = el("span", { class: "mx-pill-icon", "aria-hidden": "true" });
       this.pillLed = el("span", { class: "mx-led", "data-state": "offline" });
       this.pillText = el("span", { class: "mx-pill-label" }, "Offline");
       this.pillBadge = el("span", { class: "mx-pill-badge mx-hidden" }, "0");
@@ -1306,11 +1453,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         {
           type: "button",
           class: "mx-pill",
+          "data-state": "offline",
+          "data-icon": this.state.pillIcon,
           "aria-label": "Open Mixtape",
           "aria-expanded": "false",
           title: "Mixtape (Alt+M)",
         },
-        stripes,
+        this.pillIconSlot,
         this.pillLed,
         this.pillText,
         this.pillBadge,
@@ -1424,6 +1573,36 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.bannerSlot = el("div");
       this.body = el("div", { class: "mx-body" });
 
+      this.iconToggleButtons = {};
+      const iconSwitch = el(
+        "div",
+        { class: "mx-seg", role: "group", "aria-label": "Button icon" },
+        [
+          { id: "reel", label: "Reel" },
+          { id: "stripes", label: "Stripes" },
+        ].map((opt) => {
+          const btn = el(
+            "button",
+            {
+              type: "button",
+              "data-icon-choice": opt.id,
+              "aria-pressed": this.state.pillIcon === opt.id ? "true" : "false",
+              class: this.state.pillIcon === opt.id ? "active" : "",
+              onClick: () => this.setPillIcon(opt.id),
+            },
+            opt.label,
+          );
+          this.iconToggleButtons[opt.id] = btn;
+          return btn;
+        }),
+      );
+      this.footer = el(
+        "div",
+        { class: "mx-footer" },
+        el("span", { class: "mx-footer-label" }, "Button icon"),
+        iconSwitch,
+      );
+
       this.drawer = el(
         "aside",
         {
@@ -1437,11 +1616,37 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.toolbar,
         this.bannerSlot,
         this.body,
+        this.footer,
       );
+
+      this.updatePillIcon();
 
       this.root.appendChild(this.pill);
       this.root.appendChild(this.backdrop);
       this.root.appendChild(this.drawer);
+    }
+
+    setPillIcon(mode) {
+      const next = mode === "stripes" ? "stripes" : "reel";
+      if (this.state.pillIcon === next) return;
+      this.state.pillIcon = next;
+      writePillIconPref(next);
+      this.updatePillIcon();
+      this.scheduleDockSync();
+    }
+
+    updatePillIcon() {
+      const mode = this.state.pillIcon === "stripes" ? "stripes" : "reel";
+      this.pillIconSlot.textContent = "";
+      this.pillIconSlot.appendChild(mode === "stripes" ? this.pillStripesEl : this.pillReelEl);
+      this.pill.setAttribute("data-icon", mode);
+      if (this.iconToggleButtons) {
+        for (const [id, btn] of Object.entries(this.iconToggleButtons)) {
+          const active = id === mode;
+          btn.classList.toggle("active", active);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+        }
+      }
     }
 
     bindGlobalEvents() {
@@ -1619,6 +1824,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             : "offline";
       const label = statusLabel(stateKey);
 
+      this.pill.setAttribute("data-state", stateKey);
       this.pillLed.setAttribute("data-state", stateKey);
       this.pillText.textContent = label;
       const reviewCount = Number(st.review_count || 0);
