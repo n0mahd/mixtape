@@ -47,6 +47,7 @@ pub mod scope;
 pub mod self_update;
 pub mod sources;
 pub mod ssh;
+pub mod t3_overlay;
 pub mod tree;
 pub mod ui;
 pub mod wake;
