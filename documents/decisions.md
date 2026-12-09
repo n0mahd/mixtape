@@ -4061,3 +4061,43 @@ machine fault at all: a global skill whose only project has its own skill of tha
   shared themes/keybindings without patching T3 Code, without foreign keys in `settings.json`,
   and without ever touching machine-local T3 state.
 
+
+## 00XX · 2026-12-08 · Zero-fork T3 Code Mixtape overlay (`mxtp t3-overlay`)
+
+- **Context.** Users working in T3 Code want an in-app Mixtape status indicator and quick
+  drawer for browsing and editing Skills, Instructions, and Memory (plus read-only views of
+  Hooks and MCP servers) without maintaining a fork of T3 Code or patching Electron bundles.
+  T3 Code Desktop provides a signed custom-frontend URL mechanism (**View → Use Custom
+  Frontend…**) that authenticates a local frontend server with an ML-DSA-44 keypair over
+  `GET /@t3code/desktop-frontend` and per-response `x-t3code-frontend-proof` signatures.
+- **Decision.**
+  - **Signed loopback reverse proxy (`crates/mixtape-client/src/t3_overlay/`).** Add
+    `mxtp t3-overlay [--port 47391]` (and optional `[t3] overlay = true` auto-start in
+    `mxtp daemon`). The server binds strictly to `127.0.0.1`, persists a 32-byte FIPS 204
+    ML-DSA-44 seed (`Zeroizing`, mode `0600`) at
+    `~/.local/state/mixtape-client/t3-overlay-key.bin` using workspace `ml-dsa` (zero new
+    crates; `mixtape-client` remains free of `age` and `ml-kem`), exports exact RFC 9881
+    SPKI DER (`id-ml-dsa-44`, OID `2.16.840.1.101.3.4.3.17`) and T3's 24-hex fingerprint,
+    serves the 15-second SSE heartbeat at `/@t3code/desktop-frontend`, dynamically resolves
+    stock T3 UI's loopback `origin` from `~/.t3/userdata/server-runtime.json` (reloading on
+    mtime change or connect error, never logging other fields), injects one module tag
+    (`<script type="module" src="/__mixtape__/overlay.js"></script>`) into `index.html`,
+    and signs every proxied response with pure ML-DSA-44.
+  - **Strict loopback JSON API (`/__mixtape__/api/*`).** Every request must carry a
+    validated loopback `Host` (`127.0.0.1:<port>` or `localhost:<port>`), an allowlisted
+    `Origin` (`t3code://app` or `http://127.0.0.1:<port>`, echoed verbatim in
+    `Access-Control-Allow-Origin`, never `*`), and an ephemeral per-process 32-byte CSPRNG
+    `Authorization: Bearer` token embedded only in memory inside `/__mixtape__/overlay.js`
+    and verified in constant time. Reads and writes bridge to the hub's existing
+    `/gateway/mixtape` MCP endpoint using the machine's `0600` gateway token — keeping the
+    hub's CSP untouched, preserving content-scanner and secret refusals, git commits, and
+    background sync, and keeping Hooks and MCP secrets passkey-only on the hub.
+  - **Isolated Shadow-DOM UI (`crates/mixtape-client/assets/t3-overlay/overlay.js`).**
+    Mounts inside a closed Shadow DOM on `document.body` (surviving React re-renders with
+    zero CSS leakage), rendering a draggable Tactile Studio `[5-stripes] ● Synced` capsule
+    pill and a 420–560 px slide-over drawer with spectral-stripe tabs, safe DOM-built
+    Markdown preview, editing (`Cmd/Ctrl+S`), inline Skill deletion confirmation, and
+    one-click Hub deep-links for Hooks and MCP.
+- **Consequences.** T3 Code users gain an integrated, theme-adaptive Mixtape pill and
+  drawer with zero T3 forks, zero new hub attack surface, and persistent post-quantum
+  identity verified natively by T3 Desktop.

@@ -73,6 +73,16 @@ When `~/.t3` exists on a paired machine, `mxtp` automatically installs the built
 - **`t3/themes/<slug>.json`** — synced into `~/.t3/userdata/themes/<slug>.json` (lowercase slug filenames; defining `t3/themes/mixtape-light.json` or `t3/themes/mixtape-dark.json` overrides the built-in theme).
 - **`t3/keybindings.json`** — synced into `~/.t3/userdata/keybindings.json` when present as a valid JSON array of binding objects. When absent from your knowledge repo, Mixtape never touches your machine's local `keybindings.json`.
 
+## T3 Code Mixtape overlay (`mxtp t3-overlay`)
+
+To manage Mixtape directly inside T3 Code without forking T3 Code, run the loopback overlay proxy:
+
+```sh
+mxtp t3-overlay                  # listens on http://127.0.0.1:47391 (override with --port)
+```
+
+Then open **View → Use Custom Frontend…** in T3 Code, paste `http://127.0.0.1:47391`, compare the printed **ML-DSA-44** fingerprint, and choose **Trust and Use**. Mixtape persists its ML-DSA-44 signing key at `~/.local/state/mixtape-client/t3-overlay-key.bin` (mode `0600`) so restarts do not re-prompt, discovers T3 Code's live stock UI origin from `~/.t3/userdata/server-runtime.json`, and mounts an isolated Shadow-DOM `[5-stripes] ● Synced` pill and slide-over drawer for Skills, Instructions, Memory, Hooks, and MCP servers. To run it automatically alongside `mxtp daemon`, add `[t3]` with `overlay = true` (and optional `overlay_port = 47391`) to `~/.config/mixtape/client.toml`.
+
 ## Agent-specific notes
 
 - **Gemini CLI vs Antigravity:** both live under `~/.gemini/`. Mixtape treats `~/.gemini/config` as Antigravity's marker and `~/.gemini/tmp` as Gemini CLI's marker so neither is misdetected.

@@ -1,0 +1,210 @@
+//! Zero-fork T3 Code Mixtape Overlay (`mxtp t3-overlay`).
+//!
+//! Runs a loopback-only (`127.0.0.1:<port>`) signed custom-frontend proxy speaking T3 Code's
+//! `View → Use Custom Frontend…` ML-DSA-44 protocol. Proxies T3's live stock UI from
+//! `~/.t3/userdata/server-runtime.json`, injects a closed Shadow-DOM Mixtape pill & drawer
+//! (`/ __mixtape__/overlay.js`), and serves a strict Origin/Host/Bearer-gated loopback JSON
+//! API (`/__mixtape__/api/*`) bridged to `<hub>/gateway/mixtape`.
+
+pub mod api;
+pub mod crypto;
+pub mod proxy;
+pub mod upstream;
+
+use std::future::IntoFuture as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::get;
+use tokio::sync::broadcast;
+use zeroize::Zeroizing;
+
+use crate::config::{DEFAULT_T3_OVERLAY_PORT, Paths};
+
+pub use crypto::OverlayIdentity;
+pub use upstream::UpstreamOrigin;
+
+/// Default loopback port for `mxtp t3-overlay`.
+pub const DEFAULT_PORT: u16 = DEFAULT_T3_OVERLAY_PORT;
+
+/// Shared server state for the overlay proxy and loopback API.
+#[derive(Debug)]
+pub struct OverlayState {
+    pub paths: Paths,
+    pub identity: OverlayIdentity,
+    pub upstream: UpstreamOrigin,
+    pub http: reqwest::Client,
+    /// Actual bound loopback port (updated after `TcpListener::bind` when port `0` is used).
+    port: AtomicU16,
+    /// Heartbeat cadence for `/@t3code/desktop-frontend` (15s in production; shorter in tests).
+    pub heartbeat: Duration,
+    /// Optional test override `(hub_origin, gateway_token)` bypassing disk lookup.
+    pub gateway_override: Option<(String, Zeroizing<String>)>,
+    /// True while a local sync pass triggered from the drawer is running.
+    pub syncing: AtomicBool,
+    /// Disables spawning `mxtp run` during tests.
+    pub disable_local_sync: bool,
+    /// Broadcast channel closed/sent on shutdown so open SSE streams end cleanly.
+    pub shutdown_tx: broadcast::Sender<()>,
+}
+
+impl OverlayState {
+    /// Builds production state for `paths` bound on `127.0.0.1:<port>`.
+    ///
+    /// # Errors
+    /// If the persistent ML-DSA-44 keypair or HTTP client cannot be initialized.
+    pub fn new(paths: Paths, port: u16) -> Result<Self, String> {
+        let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key)?;
+        let upstream = UpstreamOrigin::from_home(&paths.home, port);
+        Self::with_parts(paths, identity, upstream, port)
+    }
+
+    /// Builds state from explicit parts (used by [`Self::new`] and integration tests).
+    ///
+    /// # Errors
+    /// If the HTTP client cannot be constructed.
+    pub fn with_parts(
+        paths: Paths,
+        identity: OverlayIdentity,
+        upstream: UpstreamOrigin,
+        port: u16,
+    ) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| format!("couldn't build HTTP client: {e}"))?;
+        let (shutdown_tx, _) = broadcast::channel(4);
+        Ok(Self {
+            paths,
+            identity,
+            upstream,
+            http,
+            port: AtomicU16::new(port),
+            heartbeat: proxy::DESKTOP_FRONTEND_HEARTBEAT,
+            gateway_override: None,
+            syncing: AtomicBool::new(false),
+            disable_local_sync: false,
+            shutdown_tx,
+        })
+    }
+
+    /// The bound loopback port.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
+
+    /// Updates the recorded bound port (used when binding `127.0.0.1:0` in tests).
+    pub fn set_port(&self, port: u16) {
+        self.port.store(port, Ordering::Relaxed);
+    }
+}
+
+/// Constructs the full axum router for the T3 Code Mixtape overlay.
+pub fn app(state: Arc<OverlayState>) -> Router {
+    Router::new()
+        .route(proxy::DESKTOP_FRONTEND_WATCH_PATH, get(proxy::handle_watch))
+        .route(proxy::OVERLAY_SCRIPT_PATH, get(proxy::handle_overlay_js))
+        .fallback(proxy::handle_proxy)
+        .with_state(Arc::clone(&state))
+        .nest("/__mixtape__/api", api::router(state))
+}
+
+/// Runs `mxtp t3-overlay [--port PORT]` on `127.0.0.1:<port>` until Ctrl-C or SIGTERM.
+///
+/// # Errors
+/// If the ML-DSA-44 keypair, loopback socket, or Tokio runtime cannot be initialized.
+pub fn run(paths: &Paths, port: u16) -> Result<(), String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .map_err(|e| format!("can't listen on 127.0.0.1:{port}: {e}"))?;
+    let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+    let state = Arc::new(OverlayState::new(paths.clone(), actual_port)?);
+    println!("Mixtape T3 Code overlay listening at http://127.0.0.1:{actual_port}");
+    println!("Frontend fingerprint: {}", state.identity.fingerprint());
+    println!(
+        "In T3 Code, open View → Use Custom Frontend…, paste http://127.0.0.1:{actual_port}, and choose Trust and Use."
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+        let router = app(Arc::clone(&state));
+        let serve = axum::serve(listener, router.into_make_service()).into_future();
+        tokio::select! {
+            r = serve => r.map_err(|e| e.to_string()),
+            () = shutdown_signal() => {
+                let _ = state.shutdown_tx.send(());
+                Ok(())
+            }
+        }
+    });
+    drop(runtime);
+    res
+}
+
+/// Runs the T3 overlay silently on a background thread inside `mxtp daemon` when `[t3] overlay = true`.
+pub fn spawn_in_daemon(paths: Paths, port: u16) {
+    std::thread::spawn(move || {
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("mixtaped: t3-overlay couldn't listen on 127.0.0.1:{port}: {e}");
+                return;
+            }
+        };
+        let Ok(actual_port) = listener.local_addr().map(|a| a.port()) else {
+            return;
+        };
+        if listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        let state = match OverlayState::new(paths, actual_port) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                eprintln!("mixtaped: t3-overlay couldn't start: {e}");
+                return;
+            }
+        };
+        println!(
+            "T3 Code overlay listening at http://127.0.0.1:{actual_port} (fingerprint {}).",
+            state.identity.fingerprint()
+        );
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async {
+            let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                return;
+            };
+            let router = app(Arc::clone(&state));
+            let _ = axum::serve(listener, router.into_make_service()).await;
+        });
+    });
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let on = |kind| async move {
+        match signal(kind) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = on(SignalKind::terminate()) => {}
+    }
+}

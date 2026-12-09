@@ -20,6 +20,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp wake [--trigger=systemd\|launchd\|exec]` | Listen to `GET /api/events` on the hub and trigger a pass as soon as a newer update is stored. |
 | `mxtp status` | Show pairing details, last applied update, and any pending changes. |
 | `mxtp ui [--print]` | Start Local Mixtape on `127.0.0.1` and open it in the system browser (or print its URL with `--print`). |
+| `mxtp t3-overlay [--port 47391]` | Start the loopback zero-fork Mixtape overlay proxy for T3 Code (`View → Use Custom Frontend…`), printing its URL and ML-DSA-44 fingerprint. Can also auto-start with `mxtp daemon` via `[t3] overlay = true` in `client.toml`. |
 | `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mixtaped.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
 | `mxtp --version` | Print the installed `mxtp` version. |
 

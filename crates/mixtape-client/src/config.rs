@@ -69,6 +69,9 @@ pub struct Paths {
     /// `~/.cache/mixtape-client/preview`: checkouts of an update not applied yet, to show
     /// what it would change ([`crate::preview`]).
     pub preview: PathBuf,
+    /// `~/.local/state/mixtape-client/t3-overlay-key.bin`: persistent 32-byte ML-DSA-44
+    /// seed (mode `0600`) for `mxtp t3-overlay` ([`crate::t3_overlay`]).
+    pub t3_overlay_key: PathBuf,
 }
 
 impl Paths {
@@ -90,6 +93,7 @@ impl Paths {
             builtin_hooks: home.join(".local/share/mixtape/builtin-hooks"),
             artifacts: home.join(".local/share/mixtape/artifacts"),
             preview: home.join(".cache/mixtape-client/preview"),
+            t3_overlay_key: home.join(".local/state/mixtape-client/t3-overlay-key.bin"),
         }
     }
 }
@@ -128,7 +132,23 @@ impl CliConfig {
     /// # Errors
     /// The file couldn't be written.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        let mut text = toml::to_string(self).map_err(|e| e.to_string())?;
+        // Preserve any optional `[t3]` section already written to `client.toml`.
+        if let Ok(t3) = T3Config::load(path)
+            && !t3.is_default()
+        {
+            #[derive(Serialize)]
+            struct OnlyT3<'a> {
+                t3: &'a T3Config,
+            }
+            if let Ok(extra) = toml::to_string(&OnlyT3 { t3: &t3 }) {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push('\n');
+                text.push_str(&extra);
+            }
+        }
         fsx::write_private(path, text.as_bytes())
             .map_err(|e| format!("can't write {}: {e}", path.display()))
     }
@@ -255,6 +275,57 @@ impl ArtifactsConfig {
     }
 }
 
+/// Default loopback port for `mxtp t3-overlay`.
+pub const DEFAULT_T3_OVERLAY_PORT: u16 = 47391;
+
+/// Optional `[t3]` section in `client.toml` controlling the T3 Code overlay proxy
+/// (`mxtp t3-overlay` and automatic startup inside `mxtp daemon`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct T3Config {
+    /// Start the T3 Code overlay server automatically alongside `mxtp daemon`.
+    pub overlay: bool,
+    /// Loopback port for the T3 Code overlay server (default `47391`).
+    pub overlay_port: u16,
+}
+
+impl Default for T3Config {
+    fn default() -> Self {
+        Self {
+            overlay: false,
+            overlay_port: DEFAULT_T3_OVERLAY_PORT,
+        }
+    }
+}
+
+impl T3Config {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reads the optional `[t3]` table from `client.toml`. Returns [`Self::default`] when
+    /// the file or `[t3]` section is absent.
+    ///
+    /// # Errors
+    /// The file exists and isn't valid TOML or has an invalid `[t3]` section.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        #[derive(Deserialize, Default)]
+        struct ClientT3 {
+            #[serde(default)]
+            t3: T3Config,
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+        };
+        let parsed: ClientT3 =
+            toml::from_str(&text).map_err(|e| format!("{} isn't valid: {e}", path.display()))?;
+        Ok(parsed.t3)
+    }
+}
+
 /// Where project checkouts are looked for unless `client.toml` says otherwise.
 #[must_use]
 pub fn default_project_roots() -> Vec<String> {
@@ -377,7 +448,23 @@ impl Config {
     /// # Errors
     /// The file couldn't be written.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        let mut text = toml::to_string(self).map_err(|e| e.to_string())?;
+        // Preserve any optional `[t3]` section already written to `client.toml`.
+        if let Ok(t3) = T3Config::load(path)
+            && !t3.is_default()
+        {
+            #[derive(Serialize)]
+            struct OnlyT3<'a> {
+                t3: &'a T3Config,
+            }
+            if let Ok(extra) = toml::to_string(&OnlyT3 { t3: &t3 }) {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push('\n');
+                text.push_str(&extra);
+            }
+        }
         fsx::write_private(path, text.as_bytes())
             .map_err(|e| format!("can't write {}: {e}", path.display()))
     }
@@ -578,5 +665,21 @@ mod tests {
         .unwrap();
         assert!(partial.cookies.sink && !partial.cookies.source);
         assert_eq!(partial.cookies.cdp_port, DEFAULT_CDP_PORT);
+    }
+
+    #[test]
+    fn t3_overlay_config_defaults_loads_and_survives_config_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client.toml");
+        assert_eq!(T3Config::load(&path).unwrap(), T3Config::default());
+        let raw = "hub = \"https://hub.example.ts.net\"\nclient_id = \"c\"\ntoken = \"t\"\nmachine = \"box\"\n\n[t3]\noverlay = true\noverlay_port = 48000\n";
+        std::fs::write(&path, raw).unwrap();
+        let t3 = T3Config::load(&path).unwrap();
+        assert!(t3.overlay);
+        assert_eq!(t3.overlay_port, 48000);
+        // Config::load ignores [t3] cleanly, and Config::save preserves it.
+        let cfg = Config::load(&path).unwrap();
+        cfg.save(&path).unwrap();
+        assert_eq!(T3Config::load(&path).unwrap(), t3);
     }
 }
