@@ -1964,6 +1964,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.inFlightTabs = new Map();
       this.detailCache = new Map();
       this.detailVersions = new Map();
+      this._detailVersionSeq = 0;
       this.skillMutationChains = new Map();
       this.pendingSkillMutations = 0;
       this._skillMutationAnySucceeded = false;
@@ -2705,7 +2706,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     bumpDetailVersion(cacheKey) {
-      const next = this.getDetailVersion(cacheKey) + 1;
+      const next = ++this._detailVersionSeq;
       this.detailVersions.set(cacheKey, next);
       return next;
     }
@@ -3202,6 +3203,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (res && res.status) this.state.status = res.status;
         for (const tabId of Object.keys(this.tabFetchedAt)) {
           this.tabFetchedAt[tabId] = 0;
+          this.tabVersions[tabId] = (this.tabVersions[tabId] || 0) + 1;
         }
         this.setBanner("ok", "Sync triggered.");
         if (this.state.view.kind === "review") {
@@ -3438,6 +3440,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           return data;
         } catch (err) {
           clearEntry();
+          if ((this.tabVersions[tabId] || 0) !== startVersion) return null;
           if (this.state.items[tabId] === null && !entry.silent) {
             const msg = (err && err.message) || `Couldn't load ${tabId}.`;
             this.state.tabErrors[tabId] = msg;
@@ -3495,9 +3498,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         );
         return false;
       }
-      if (!this.inFlightTabs.has(tabId)) {
-        this.loadTab(tabId, { background: false, skipRender: true });
-      }
+      this.loadTab(tabId, { background: false, skipRender: true });
       this.body.appendChild(el("div", { class: "mx-empty" }, "Loading…"));
       return false;
     }
@@ -4192,10 +4193,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildSubagentDetailView(name, cached);
         this.renderBody();
-        const startVer = this.getDetailVersion(cacheKey);
+        const startSeq = this._detailVersionSeq;
         api(`/subagents/${encodeURIComponent(name)}`)
           .then((fresh) => {
-            if (this.getDetailVersion(cacheKey) !== startVer) return;
+            if (this.getDetailVersion(cacheKey) > startSeq) return;
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
             if (
@@ -4217,10 +4218,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
-      const startVer = this.getDetailVersion(cacheKey);
+      const startSeq = this._detailVersionSeq;
       try {
         const data = await api(`/subagents/${encodeURIComponent(name)}`);
-        if (this.getDetailVersion(cacheKey) === startVer) {
+        if (this.getDetailVersion(cacheKey) <= startSeq) {
           this.detailCache.set(cacheKey, data);
         }
         if (reqSeq !== this._detailReqSeq) return;
@@ -4327,10 +4328,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildArtifactDetailView(slug, cached);
         this.renderBody();
-        const startVer = this.getDetailVersion(cacheKey);
+        const startSeq = this._detailVersionSeq;
         api(`/artifacts/${encodeURIComponent(slug)}`)
           .then((fresh) => {
-            if (this.getDetailVersion(cacheKey) !== startVer) return;
+            if (this.getDetailVersion(cacheKey) > startSeq) return;
             const changed = safeSerialize(fresh) !== safeSerialize(cached);
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
@@ -4345,10 +4346,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
-      const startVer = this.getDetailVersion(cacheKey);
+      const startSeq = this._detailVersionSeq;
       try {
         const data = await api(`/artifacts/${encodeURIComponent(slug)}`);
-        if (this.getDetailVersion(cacheKey) === startVer) {
+        if (this.getDetailVersion(cacheKey) <= startSeq) {
           this.detailCache.set(cacheKey, data);
         }
         if (reqSeq !== this._detailReqSeq) return;
@@ -4461,10 +4462,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (this.state.items.skills === null) {
           this.loadTab("skills", { background: true, silent: true });
         }
-        const startVer = this.getDetailVersion(cacheKey);
+        const startSeq = this._detailVersionSeq;
         api(`/skills/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`)
           .then((fresh) => {
-            if (this.getDetailVersion(cacheKey) !== startVer) return;
+            if (this.getDetailVersion(cacheKey) > startSeq) return;
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
             if (
@@ -4487,7 +4488,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
-      const startVer = this.getDetailVersion(cacheKey);
+      const startSeq = this._detailVersionSeq;
       try {
         const listPromise =
           this.state.items.skills === null
@@ -4497,7 +4498,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           api(`/skills/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`),
           listPromise,
         ]);
-        if (this.getDetailVersion(cacheKey) === startVer) {
+        if (this.getDetailVersion(cacheKey) <= startSeq) {
           this.detailCache.set(cacheKey, data);
         }
         if (reqSeq !== this._detailReqSeq) return;
@@ -4539,10 +4540,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildInstructionDetailView(scope, file, cached);
         this.renderBody();
-        const startVer = this.getDetailVersion(cacheKey);
+        const startSeq = this._detailVersionSeq;
         api(`/instructions/${encodeURIComponent(scope)}/${encodeURIComponent(file)}`)
           .then((fresh) => {
-            if (this.getDetailVersion(cacheKey) !== startVer) return;
+            if (this.getDetailVersion(cacheKey) > startSeq) return;
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
             if (
@@ -4565,12 +4566,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
-      const startVer = this.getDetailVersion(cacheKey);
+      const startSeq = this._detailVersionSeq;
       try {
         const data = await api(
           `/instructions/${encodeURIComponent(scope)}/${encodeURIComponent(file)}`,
         );
-        if (this.getDetailVersion(cacheKey) === startVer) {
+        if (this.getDetailVersion(cacheKey) <= startSeq) {
           this.detailCache.set(cacheKey, data);
         }
         if (reqSeq !== this._detailReqSeq) return;
@@ -4615,12 +4616,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildMemoryDetailView(name, cached);
         this.renderBody();
-        const startVer = this.getDetailVersion(cacheKey);
+        const startSeq = this._detailVersionSeq;
         api(`/memory/${encodePath(name)}`)
           .then((fresh) => {
-            if (this.getDetailVersion(cacheKey) !== startVer) return;
             const fileKey = fresh.file ? `memory:${fresh.file}` : null;
-            if (fileKey && fileKey !== cacheKey && this.getDetailVersion(fileKey) !== startVer) {
+            if (
+              this.getDetailVersion(cacheKey) > startSeq ||
+              (fileKey && this.getDetailVersion(fileKey) > startSeq)
+            ) {
               return;
             }
             this.detailCache.set(cacheKey, fresh);
@@ -4645,17 +4648,24 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
-      const startVer = this.getDetailVersion(cacheKey);
+      const startSeq = this._detailVersionSeq;
       try {
         const data = await api(`/memory/${encodePath(name)}`);
-        if (this.getDetailVersion(cacheKey) === startVer) {
+        const fileKey = data.file ? `memory:${data.file}` : null;
+        if (
+          this.getDetailVersion(cacheKey) <= startSeq &&
+          (!fileKey || this.getDetailVersion(fileKey) <= startSeq)
+        ) {
           this.detailCache.set(cacheKey, data);
-          if (data.file && data.file !== name) {
-            this.detailCache.set(`memory:${data.file}`, data);
+          if (fileKey && fileKey !== cacheKey) {
+            this.detailCache.set(fileKey, data);
           }
         }
         if (reqSeq !== this._detailReqSeq) return;
-        this.state.view = this.buildMemoryDetailView(name, this.detailCache.get(cacheKey) || data);
+        this.state.view = this.buildMemoryDetailView(
+          name,
+          this.detailCache.get(cacheKey) || (fileKey && this.detailCache.get(fileKey)) || data,
+        );
       } catch (err) {
         if (reqSeq === this._detailReqSeq) {
           this.setBanner("error", err.message);
@@ -4692,10 +4702,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildHookDetailView(scope, name, hubUrl, cached);
         this.renderBody();
-        const startVer = this.getDetailVersion(cacheKey);
+        const startSeq = this._detailVersionSeq;
         api(`/hooks/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`)
           .then((fresh) => {
-            if (this.getDetailVersion(cacheKey) !== startVer) return;
+            if (this.getDetailVersion(cacheKey) > startSeq) return;
             const changed = safeSerialize(fresh) !== safeSerialize(cached);
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
@@ -4716,10 +4726,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
-      const startVer = this.getDetailVersion(cacheKey);
+      const startSeq = this._detailVersionSeq;
       try {
         const data = await api(`/hooks/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`);
-        if (this.getDetailVersion(cacheKey) === startVer) {
+        if (this.getDetailVersion(cacheKey) <= startSeq) {
           this.detailCache.set(cacheKey, data);
         }
         if (reqSeq !== this._detailReqSeq) return;
