@@ -60,7 +60,7 @@ pub(crate) async fn create(
     let cfg = s.artifact_rt.config();
     let Some(origin) = cfg.public_origin().filter(|_| cfg.listener()) else {
         return Err(AppError::Bad(
-            "Share links need the public listener and a share-link address. Turn them on in Settings → Artifacts (or set artifact_bind and artifact_public_url in hub.toml)."
+            "Share links need the public listener and a share-link address. Configure them in Settings → Artifacts."
                 .into(),
         ));
     };

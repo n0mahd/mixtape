@@ -92,13 +92,70 @@
     });
   });
 
-  // ---- The drop zone
+  // ---- The drop zone (both /artifacts and /artifacts/{slug})
 
   var drop = document.querySelector("[data-art-drop]");
   var sheet = document.querySelector("[data-art-sheet]");
   if (!drop || !sheet || !window.crypto || !crypto.subtle) return;
 
+  var uploadPanel = document.querySelector("[data-art-upload-panel]");
+  var uploadToggle = document.querySelector("[data-art-upload-toggle]");
+  var uploadClose = document.querySelector("[data-art-upload-close]");
+  var isBound = sheet.hasAttribute("data-art-bound-slug");
   var picked = null; // { files: [{path, file}], zip: File|null, config: File|null }
+
+  function setTarget(val) {
+    var next = val === "preview" ? "preview" : "live";
+    if (sheet.elements.target) sheet.elements.target.value = next;
+    sheet.querySelectorAll("[data-art-target-opt]").forEach(function (b) {
+      b.setAttribute("aria-pressed", b.getAttribute("data-art-target-opt") === next ? "true" : "false");
+    });
+  }
+
+  function resetTarget() {
+    setTarget(sheet.getAttribute("data-art-default-target") || "live");
+  }
+
+  function setPanelOpen(open) {
+    if (!uploadPanel) return;
+    uploadPanel.hidden = !open;
+    if (uploadToggle) uploadToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      var firstPick = drop.querySelector('[data-art-pick="files"]');
+      if (firstPick) firstPick.focus(); else drop.focus();
+    } else {
+      picked = null;
+      sheet.hidden = true;
+      say("", false);
+      resetTarget();
+      if (uploadToggle) uploadToggle.focus();
+    }
+  }
+
+  if (uploadPanel && uploadToggle) {
+    uploadToggle.addEventListener("click", function () {
+      setPanelOpen(uploadPanel.hidden);
+    });
+  }
+  if (uploadPanel && uploadClose) {
+    uploadClose.addEventListener("click", function () {
+      setPanelOpen(false);
+    });
+  }
+  if (uploadPanel) {
+    uploadPanel.addEventListener("keydown", function (e) {
+      var submit = sheet.querySelector('button[type="submit"]');
+      if (e.key === "Escape" && (!submit || !submit.disabled)) {
+        e.preventDefault();
+        setPanelOpen(false);
+      }
+    });
+  }
+
+  sheet.addEventListener("click", function (e) {
+    var opt = e.target.closest("[data-art-target-opt]");
+    if (opt) setTarget(opt.getAttribute("data-art-target-opt"));
+  });
 
   function slugFrom(text) {
     return text.toLowerCase().replace(/\.[a-z0-9]+$/, "").replace(/[^a-z0-9]+/g, "-")
@@ -163,15 +220,25 @@
     var total = list.reduce(function (n, e) { return n + e.file.size; }, zip ? zip.size : 0);
     var big = list.filter(function (e) { return e.file.size > MAX_FILE; });
     if (big.length) return say(big[0].path + " is over 25 MB.", true);
-    var title = name.replace(/\.[a-z0-9]+$/i, "");
-    sheet.elements.title.value = title;
-    sheet.elements.slug.value = slugFrom(title) || "untitled";
+    if (isBound) {
+      sheet.elements.slug.value = sheet.getAttribute("data-art-bound-slug") || "";
+      sheet.elements.title.value = sheet.getAttribute("data-art-bound-title") || "";
+    } else {
+      var title = name.replace(/\.[a-z0-9]+$/i, "");
+      sheet.elements.title.value = title;
+      sheet.elements.slug.value = slugFrom(title) || "untitled";
+    }
+    resetTarget();
     sheet.querySelector("[data-art-summary]").textContent = zip
       ? "A .zip of " + mb(total) + "."
       : list.length + " file" + (list.length === 1 ? "" : "s") + ", " + mb(total) + ".";
     sheet.hidden = false;
     say("", false);
-    sheet.elements.title.focus();
+    if (isBound && sheet.elements.message) {
+      sheet.elements.message.focus();
+    } else if (sheet.elements.title) {
+      sheet.elements.title.focus();
+    }
   }
 
   function mb(n) {
@@ -214,15 +281,21 @@
       choose(files.map(function (f) { return { path: f.name, file: f }; }), files.length === 1 ? files[0].name : "untitled");
     }
   });
-  drop.addEventListener("keydown", function (e) {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      var input = drop.querySelector("[data-art-files]");
-      if (input) input.click();
-    }
-  });
   var filesInput = drop.querySelector("[data-art-files]");
   var folderInput = drop.querySelector("[data-art-folder]");
+  drop.addEventListener("keydown", function (e) {
+    if (e.target === drop && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      if (filesInput) filesInput.click();
+    }
+  });
+  drop.querySelectorAll("[data-art-pick]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var kind = btn.getAttribute("data-art-pick");
+      if (kind === "folder" && folderInput) folderInput.click();
+      else if (filesInput) filesInput.click();
+    });
+  });
   if (filesInput) filesInput.addEventListener("change", function () {
     var files = Array.prototype.slice.call(filesInput.files);
     choose(files.map(function (f) { return { path: f.name, file: f }; }), files.length === 1 ? files[0].name : "untitled");
@@ -235,8 +308,14 @@
     folderInput.value = "";
   });
   sheet.querySelector("[data-art-cancel]").addEventListener("click", function () {
-    picked = null;
-    sheet.hidden = true;
+    if (uploadPanel) {
+      setPanelOpen(false);
+    } else {
+      picked = null;
+      sheet.hidden = true;
+      say("", false);
+      resetTarget();
+    }
   });
 
   function hex(buf) {
@@ -257,13 +336,15 @@
       });
   }
 
-  function publishZip(slug, title) {
+  function publishZip(slug, title, message, target) {
     say("Uploading the .zip…", false);
     var q = "?slug=" + encodeURIComponent(slug) + "&title=" + encodeURIComponent(title);
+    if (message) q += "&message=" + encodeURIComponent(message);
+    if (target === "preview") q += "&preview=1";
     return call("POST", "/artifacts/upload/zip" + q, picked.zip, "application/zip");
   }
 
-  function publishFiles(slug, title, message) {
+  function publishFiles(slug, title, message, target) {
     var files = picked.files;
     var done = 0;
     say("Reading " + files.length + " files…", false);
@@ -281,6 +362,7 @@
           slug: slug,
           title: title,
           message: message || null,
+          target: target === "preview" ? "preview" : "live",
           config: config,
           files: hashed.map(function (h) { return { path: h.path, sha256: h.sha256, size: h.size }; })
         };
@@ -315,13 +397,24 @@
     var slug = sheet.elements.slug.value.trim();
     var title = sheet.elements.title.value.trim();
     var message = sheet.elements.message.value.trim();
+    var target = sheet.elements.target ? sheet.elements.target.value : "live";
     var button = sheet.querySelector('button[type="submit"]');
+    var cancel = sheet.querySelector("[data-art-cancel]");
     button.disabled = true;
-    var go = picked.zip ? publishZip(slug, title) : publishFiles(slug, title, message);
+    if (cancel) cancel.disabled = true;
+    var go = picked.zip
+      ? publishZip(slug, title, message, target)
+      : publishFiles(slug, title, message, target);
     go.then(function (p) {
-      location.href = "/artifacts/" + encodeURIComponent(p.slug) + "?flash=published";
+      var flash = p.target === "preview" ? "published_preview" : "published";
+      if (isBound || p.target === "preview") {
+        location.href = "/artifacts/" + encodeURIComponent(p.slug) + "?tab=preview&v=" + encodeURIComponent(p.version) + "&flash=" + flash;
+      } else {
+        location.href = "/artifacts/" + encodeURIComponent(p.slug) + "?flash=" + flash;
+      }
     }).catch(function (err) {
       button.disabled = false;
+      if (cancel) cancel.disabled = false;
       say(err.message, true);
     });
   });

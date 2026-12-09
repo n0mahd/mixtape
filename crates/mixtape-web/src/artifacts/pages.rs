@@ -394,7 +394,7 @@ async fn list(
     let live_total = all.iter().filter(|a| a.deleted_at.is_none()).count();
     page.totals = format!("{live_total}");
     let empty_line = if live_total == 0 {
-        "Nothing published yet. Drop a folder, an .html or .md file, or a .zip above."
+        "Nothing published yet. Use Upload HTML / files, Upload folder, or drop files above."
     } else {
         "None match this filter."
     };
@@ -478,6 +478,7 @@ struct AttachedDomain {
 
 #[derive(Template)]
 #[template(path = "artifact.html")]
+#[allow(clippy::struct_excessive_bools)] // independent template display flags
 struct DetailPage {
     page: Page,
     slug: String,
@@ -485,6 +486,8 @@ struct DetailPage {
     description: String,
     vis: &'static str,
     public: bool,
+    /// Public or has at least one live share link (new uploads default to Preview).
+    seen_by_others: bool,
     tab: &'static str,
     tabs: Vec<TabLink>,
     /// The version the preview and the files show.
@@ -518,6 +521,7 @@ fn detail_flash(key: &str) -> &'static str {
         "resolved" => "Comment resolved.",
         "reopened" => "Comment reopened.",
         "published" => "Published.",
+        "published_preview" => "Published to Preview. Review it below, then promote it when ready.",
         "attached" => "Domain attached.",
         _ => "",
     }
@@ -669,7 +673,7 @@ async fn render_detail(
         .collect();
     comments.sort_by(|a, b| a.resolved.cmp(&b.resolved).then(b.at.cmp(&a.at)));
     let t = now();
-    let shares = shares
+    let shares: Vec<ShareRow> = shares
         .into_iter()
         .rev()
         .map(|l| ShareRow {
@@ -728,6 +732,8 @@ async fn render_detail(
     // The frame and Open go straight to the granted address, so the sandbox's own files
     // load (see `gate`).
     let grant = share::make_preview_grant(&st.grant_key(), &shown_ref, now());
+    let has_live_shares = shares.iter().any(|l| l.live);
+    let seen_by_others = a.visibility == Visibility::Public || has_live_shares;
     let html = DetailPage {
         page,
         slug: slug.to_string(),
@@ -735,6 +741,7 @@ async fn render_detail(
         description: a.description.clone(),
         vis: vis_word(a.visibility),
         public: a.visibility == Visibility::Public,
+        seen_by_others,
         tab,
         tabs,
         shown,
@@ -876,7 +883,7 @@ async fn visibility(
                 return Ok(change::form_error(
                     &headers,
                     AppError::Bad(
-                        "Public artifacts need the public listener. Turn it on in Settings → Artifacts or Custom domains (or set artifact_bind in hub.toml).".into(),
+                        "Public artifacts need the public listener. Turn it on in Settings → Artifacts or on the Custom domains page.".into(),
                     ),
                 ));
             }
@@ -1142,6 +1149,8 @@ pub(crate) struct ZipQuery {
     #[serde(default)]
     title: String,
     #[serde(default)]
+    message: String,
+    #[serde(default)]
     preview: Option<String>,
 }
 
@@ -1163,7 +1172,16 @@ async fn upload_zip(
         return json_error(StoreError::Invalid("Name the artifact first.".into()));
     };
     let title = (!q.title.trim().is_empty()).then(|| q.title.trim().to_owned());
-    let target = if q.preview.is_some() {
+    let message = if q.message.trim().is_empty() {
+        "Uploaded a .zip".to_owned()
+    } else {
+        q.message.trim().to_owned()
+    };
+    let target = if q
+        .preview
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "0" | "false"))
+    {
         Target::Preview
     } else {
         Target::Live
@@ -1172,7 +1190,7 @@ async fn upload_zip(
         super::publish_zip(
             st.as_ref(),
             &Publisher::Owner,
-            (slug, title, "Uploaded a .zip".to_owned()),
+            (slug, title, message),
             target,
             &body,
         )
@@ -1492,7 +1510,7 @@ fn needs_listener(s: &AppState, headers: &HeaderMap) -> Option<Response> {
         change::form_error(
             headers,
             AppError::Bad(
-                "Domains need the public listener. Turn it on in Settings → Artifacts or Custom domains (or set artifact_bind in hub.toml).".into(),
+                "Domains need the public listener. Turn it on in Settings → Artifacts or on the Custom domains page.".into(),
             ),
         )
     })

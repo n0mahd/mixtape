@@ -26,7 +26,7 @@ The **Artifacts** page (`/artifacts`) then lists your artifacts. Turning it off 
 
 There are three ways to publish. Each one makes a new version.
 
-- **In the browser.** On the Artifacts page, drop a folder, an `.html` or `.md` file, or a `.zip`, or choose files or a folder. Give it a title, a name for its address (the slug) and a note on what changed.
+- **In the browser.** On the Artifacts page, click **Upload HTML / files** or **Upload folder** (or drop a folder, an `.html` or `.md` file, or a `.zip`). Give it a title, a name for its address (the slug), an optional note on what changed, and choose **Live** or **Preview**. To publish an update to an existing artifact, open its page and click **Upload new version**.
 - **From a terminal.**
 
   ```sh
@@ -49,7 +49,7 @@ Limits: 25 MiB per file, 100 MiB and 5,000 files per version, 8 MiB per publish 
 Versions are numbered `v1`, `v2` and so on. One version can be **live** (what the artifact's links show) and one can be **preview** (waiting for you).
 
 - **Promote** makes a version live. **Roll back** makes an older version live again. Both are instant: nothing is rebuilt.
-- `--preview` on publish (or `target: "preview"` over MCP) publishes without changing what is live.
+- Choose **Preview** in the browser upload sheet, pass `--preview` on publish, or send `target: "preview"` over MCP to publish without changing what is live. On an artifact's page, **Upload new version** defaults to **Preview** when the artifact is public or has active share links.
 - On an artifact's page you can open any version, view it at phone, tablet or desktop width, and see its files.
 
 ```sh
@@ -105,7 +105,7 @@ You can turn it on live in the web UI — no hub restart needed:
 - Open **Settings → Artifacts** (or **Artifacts → Domains**), keep the default `127.0.0.1:8787` (or pick another loopback port `1024` or higher), optionally enter a **Share-link address** such as `https://share.example.org` (custom domains work even without one), and click **Turn on public listener**.
 - UI changes take effect immediately and are saved in `<state_dir>/artifacts/public.json` (`0600`) so they survive hub restarts. From the web UI, the listener only accepts loopback addresses (`127.0.0.1` or `[::1]`) on unprivileged ports (`>= 1024`) and requires an interactive owner passkey session (never callable by agents or CLI tokens).
 
-Or set it in `~/.config/mixtape/hub.toml` and restart the hub (values set in `hub.toml` take precedence and appear as config-file-managed in the UI):
+Or set it in `~/.config/mixtape/hub.toml` and restart the hub (values set in `hub.toml` take precedence and appear as managed by server config in the UI):
 
 ```toml
 artifact_bind = "127.0.0.1:8787"                    # where the public listener listens
