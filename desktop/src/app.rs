@@ -1207,6 +1207,26 @@ pub(crate) fn child_logical_size(app: &AppHandle, shell: &Window) -> (f64, f64) 
     shell_logical_size(shell)
 }
 
+/// Selects the authoritative logical room on Linux/Wayland without trusting a docked
+/// `"main"`'s narrower bounds when `"hub"` has been closed.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+fn select_linux_room(
+    hub_room: Option<(f64, f64)>,
+    main_room: Option<(f64, f64)>,
+    main_docked: bool,
+    cached_hub_room: Option<(f64, f64)>,
+    shell_room: (f64, f64),
+) -> (f64, f64) {
+    if let Some(room) = hub_room {
+        return room;
+    }
+    if !main_docked && let Some(room) = main_room {
+        return room;
+    }
+    cached_hub_room.unwrap_or(shell_room)
+}
+
 /// Logical room size for placing `"main"` inside `"shell"`.
 ///
 /// On Linux/Wayland, prefers `"hub"`'s `bounds()` (which tracks GTK's CSD-adjusted
@@ -1218,24 +1238,29 @@ fn room_logical_size_for_main(app: &AppHandle, shell: &Window) -> (f64, f64) {
     #[cfg(target_os = "linux")]
     {
         let shared = app.state::<Handles>();
-        if let (Some(hub_wv), Ok(sf)) = (app.get_webview(hub_window::LABEL), shell.scale_factor())
-            && let Ok(bounds) = hub_wv.bounds()
-            && let Some(room) = room_logical_size_from_bounds(bounds, sf)
-        {
+        let sf = shell.scale_factor().ok();
+        let hub_room = sf.and_then(|sf| {
+            let hub_wv = app.get_webview(hub_window::LABEL)?;
+            let room = room_logical_size_from_bounds(hub_wv.bounds().ok()?, sf)?;
             shared.cache_hub_room(room);
-            return room;
-        }
-        if !shared.main_docked.load(Ordering::SeqCst)
-            && let (Some(main_wv), Ok(sf)) = (app.get_webview(MAIN_LABEL), shell.scale_factor())
-            && let Ok(bounds) = main_wv.bounds()
-            && let Some(room) = room_logical_size_from_bounds(bounds, sf)
-        {
-            return room;
-        }
-        if let Some(room) = shared.cached_hub_room() {
-            return room;
-        }
-        shell_logical_size(shell)
+            Some(room)
+        });
+        let main_docked = shared.main_docked.load(Ordering::SeqCst);
+        let main_room = if main_docked {
+            None
+        } else {
+            sf.and_then(|sf| {
+                let main_wv = app.get_webview(MAIN_LABEL)?;
+                room_logical_size_from_bounds(main_wv.bounds().ok()?, sf)
+            })
+        };
+        select_linux_room(
+            hub_room,
+            main_room,
+            main_docked,
+            shared.cached_hub_room(),
+            shell_logical_size(shell),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1530,8 +1555,10 @@ fn show_main_undocked(app: &AppHandle, shell: &Window, focus_cookies: bool) {
     shared.pending_hide_main.store(false, Ordering::SeqCst);
     shared.hide_seq.fetch_add(1, Ordering::SeqCst);
 
-    let was_docked = shared.main_docked.swap(false, Ordering::SeqCst);
+    // Resolve the full room BEFORE clearing `main_docked` so Linux falls through to
+    // `cached_hub_room()` rather than reading `"main"`'s narrower docked bounds.
     let (room_w, room_h) = room_logical_size_for_main(app, shell);
+    let was_docked = shared.main_docked.swap(false, Ordering::SeqCst);
     let placement = compute_main_placement(room_w, room_h, false);
     shared.main_visible.store(true, Ordering::SeqCst);
     *shared
@@ -1539,29 +1566,20 @@ fn show_main_undocked(app: &AppHandle, shell: &Window, focus_cookies: bool) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = DockLayout::Full;
 
-    // On Linux/Wayland, if `"main"` was previously docked and we have no cached
-    // `WebviewContainer` room, recreate `"main"` with `.auto_resize()` so GTK computes
-    // exact 1:1 CSD ratios instead of inflating `width_rate`/`height_rate` > 1.0.
+    // On Linux/Wayland, only enable `auto_resize` when the room came from a real
+    // `WebviewContainer` measurement (never raw CSD `shell.inner_size()`), avoiding ratios > 1.0.
     #[cfg(target_os = "linux")]
-    let recreated_for_csd = was_docked && shared.cached_hub_room().is_none();
+    let enable_auto_resize = !(was_docked && shared.cached_hub_room().is_none());
     #[cfg(not(target_os = "linux"))]
-    let recreated_for_csd = {
+    let enable_auto_resize = {
         let _ = was_docked;
-        false
+        true
     };
 
-    let main_wv = if recreated_for_csd {
-        if let Some(existing) = app.get_webview(MAIN_LABEL) {
-            let _ = existing.close();
-        }
-        let Ok(wv) = build_main_webview(app, shell, placement) else {
-            return;
-        };
-        wv
-    } else if let Some(wv) = app.get_webview(MAIN_LABEL) {
+    let main_wv = if let Some(wv) = app.get_webview(MAIN_LABEL) {
         shared.set_main_rect(Some(placement.rect));
         let _ = wv.set_bounds(placement.rect.into());
-        let _ = wv.set_auto_resize(true);
+        let _ = wv.set_auto_resize(enable_auto_resize);
         wv
     } else if let Ok(wv) = build_main_webview(app, shell, placement) {
         wv
@@ -2185,6 +2203,30 @@ mod tests {
             shared.cache_hub_room((1084.0, 712.0));
             assert_eq!(shared.cached_hub_room(), Some((1084.0, 712.0)));
         }
+
+        // When undocking after `"hub"` closed while `"main"` was docked, `select_linux_room`
+        // must ignore `"main"`'s narrower docked bounds and use `cached_hub_room`.
+        assert_eq!(
+            super::select_linux_room(
+                None,
+                Some((880.0, 709.0)),
+                true,
+                Some((1084.0, 712.0)),
+                (1100.0, 760.0),
+            ),
+            (1084.0, 712.0)
+        );
+        // When `"main"` is already undocked and `"hub"` is absent, prefer `"main"`'s full room.
+        assert_eq!(
+            super::select_linux_room(
+                None,
+                Some((1084.0, 712.0)),
+                false,
+                Some((900.0, 600.0)),
+                (1100.0, 760.0),
+            ),
+            (1084.0, 712.0)
+        );
     }
 
     #[test]
