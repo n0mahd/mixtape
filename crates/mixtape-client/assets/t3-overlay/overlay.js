@@ -1963,7 +1963,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       };
       this.inFlightTabs = new Map();
       this.detailCache = new Map();
-      this.inFlightDetails = new Map();
+      this.detailVersions = new Map();
       this.skillMutationChains = new Map();
       this.pendingSkillMutations = 0;
       this._skillMutationAnySucceeded = false;
@@ -2700,8 +2700,23 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
     }
 
+    getDetailVersion(cacheKey) {
+      return this.detailVersions.get(cacheKey) || 0;
+    }
+
+    bumpDetailVersion(cacheKey) {
+      const next = this.getDetailVersion(cacheKey) + 1;
+      this.detailVersions.set(cacheKey, next);
+      return next;
+    }
+
+    setDetailCache(cacheKey, data) {
+      this.bumpDetailVersion(cacheKey);
+      this.detailCache.set(cacheKey, data);
+    }
+
     prefetchTab(tabId) {
-      if (!this.state.open) return;
+      if (!this.state.open || !this.state.status || !this.state.status.hub_reachable) return;
       if (this.state.items[tabId] !== null) return;
       if (this.inFlightTabs.has(tabId)) return;
       if (this.state.tabErrors[tabId]) return;
@@ -3018,6 +3033,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         const affectedTabs = ["skills", "memory", "hooks", "mcp", "subagents"];
         for (const t of affectedTabs) {
           this.tabFetchedAt[t] = 0;
+          this.tabVersions[t] = (this.tabVersions[t] || 0) + 1;
           if (this.state.items[t] !== null || this.state.tab === t) {
             this.loadTab(t, { background: true, force: true });
           }
@@ -3300,13 +3316,19 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const hasCached = this.state.items[tabId] !== null;
       const background = options.background !== undefined ? Boolean(options.background) : hasCached;
       const silent = Boolean(options.silent);
+      const skipRender = Boolean(options.skipRender);
       const age = Date.now() - (this.tabFetchedAt[tabId] || 0);
       const isFresh = hasCached && age < TAB_STALE_MS;
+
+      if (tabId === "skills" && this.pendingSkillMutations > 0 && !force && hasCached) {
+        return this.state.items.skills;
+      }
 
       if (!force && hasCached) {
         if (
           !background &&
           !silent &&
+          !skipRender &&
           this.state.open &&
           this.state.view.kind === "list" &&
           this.state.tab === tabId
@@ -3318,26 +3340,46 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         }
       }
 
-      if (this.inFlightTabs.has(tabId)) {
-        if (
-          !hasCached &&
-          !background &&
-          !silent &&
-          this.state.open &&
-          this.state.view.kind === "list" &&
-          this.state.tab === tabId
-        ) {
-          this.renderBody();
+      const startVersion = this.tabVersions[tabId] || 0;
+      const existing = this.inFlightTabs.get(tabId);
+      if (existing) {
+        const staleForForce = force && existing.version < startVersion;
+        if (!staleForForce) {
+          if (!silent && existing.silent) {
+            existing.silent = false;
+          }
+          if (
+            !hasCached &&
+            !background &&
+            !silent &&
+            !skipRender &&
+            this.state.open &&
+            this.state.view.kind === "list" &&
+            this.state.tab === tabId
+          ) {
+            this.renderBody();
+          }
+          return existing.promise;
         }
-        return this.inFlightTabs.get(tabId);
       }
 
       this.state.tabErrors[tabId] = null;
-      const startVersion = this.tabVersions[tabId] || 0;
+
+      const entry = {
+        promise: null,
+        version: startVersion,
+        silent,
+      };
+      const clearEntry = () => {
+        if (this.inFlightTabs.get(tabId) === entry) {
+          this.inFlightTabs.delete(tabId);
+        }
+      };
 
       const promise = (async () => {
         try {
           const data = await api(`/${tabId}`);
+          clearEntry();
           if (
             (this.tabVersions[tabId] || 0) !== startVersion ||
             (tabId === "skills" && this.pendingSkillMutations > 0)
@@ -3353,6 +3395,39 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.state.tabErrors[tabId] = null;
 
           if (
+            tabId === "skills" &&
+            this.pendingSkillMutations === 0 &&
+            this.state.view.kind === "detail" &&
+            this.state.view.resource === "skill"
+          ) {
+            const v = this.state.view;
+            const summary = this.findSkillSummary(v.scope, v.name);
+            if (summary) {
+              const placement = summary.placement || { agents_off: [], only_projects: null };
+              const nextOff = Array.isArray(placement.agents_off)
+                ? [...placement.agents_off]
+                : [];
+              const nextOnly = Array.isArray(placement.only_projects)
+                ? [...placement.only_projects]
+                : null;
+              const offChanged = safeSerialize(nextOff) !== safeSerialize(v.agentsOff || []);
+              const onlyChanged = safeSerialize(nextOnly) !== safeSerialize(v.onlyProjects || null);
+              if (offChanged || onlyChanged) {
+                v.agentsOff = nextOff;
+                v.onlyProjects = nextOnly;
+                if (onlyChanged) {
+                  v.selectedProjects = nextOnly ? [...nextOnly] : [];
+                  v.scopeMode = nextOnly && nextOnly.length > 0 ? "projects" : "all";
+                  v.badge = skillScopeLabel({ scope: v.scope, placement });
+                }
+                if (this.state.open && !v.editing) {
+                  this.renderBody();
+                }
+              }
+            }
+          }
+
+          if (
             changed &&
             this.state.open &&
             this.state.view.kind === "list" &&
@@ -3362,7 +3437,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           }
           return data;
         } catch (err) {
-          if (this.state.items[tabId] === null && !silent) {
+          clearEntry();
+          if (this.state.items[tabId] === null && !entry.silent) {
             const msg = (err && err.message) || `Couldn't load ${tabId}.`;
             this.state.tabErrors[tabId] = msg;
             if (this.state.open && this.state.tab === tabId) {
@@ -3374,15 +3450,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           }
           return null;
         } finally {
-          this.inFlightTabs.delete(tabId);
+          clearEntry();
         }
       })();
 
-      this.inFlightTabs.set(tabId, promise);
+      entry.promise = promise;
+      this.inFlightTabs.set(tabId, entry);
       if (
         !hasCached &&
         !background &&
         !silent &&
+        !skipRender &&
         this.state.open &&
         this.state.view.kind === "list" &&
         this.state.tab === tabId
@@ -3418,7 +3496,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         return false;
       }
       if (!this.inFlightTabs.has(tabId)) {
-        this.loadTab(tabId, { background: false });
+        this.loadTab(tabId, { background: false, skipRender: true });
       }
       this.body.appendChild(el("div", { class: "mx-empty" }, "Loading…"));
       return false;
@@ -3513,11 +3591,36 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       return next;
     }
 
+    isSkillMasterBusy(key) {
+      return this.state.busySkills.has(key) || this.state.busyControls.has(`agent:${key}:all`);
+    }
+
+    hasAnyAgentBusyForSkill(key) {
+      const prefix = `agent:${key}:`;
+      for (const c of this.state.busyControls) {
+        if (c.startsWith(prefix) && c !== `${prefix}all`) return true;
+      }
+      return false;
+    }
+
+    shouldRenderSkillView(scope, name) {
+      if (!this.state.open) return false;
+      const v = this.state.view;
+      if (v.kind === "list" && this.state.tab === "skills") return true;
+      return (
+        v.kind === "detail" &&
+        v.resource === "skill" &&
+        v.scope === scope &&
+        v.name === name
+      );
+    }
+
     finishSkillMutation(succeeded) {
       if (succeeded) this._skillMutationAnySucceeded = true;
       this.pendingSkillMutations = Math.max(0, this.pendingSkillMutations - 1);
       if (this.pendingSkillMutations === 0 && this._skillMutationAnySucceeded) {
         this._skillMutationAnySucceeded = false;
+        this.tabVersions.skills = (this.tabVersions.skills || 0) + 1;
         this.loadTab("skills", { background: true, force: true });
         this.refreshStatus();
       }
@@ -3526,7 +3629,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     async toggleSkillMaster(skill, turnOn) {
       const scope = skill.scope || "private";
       const key = `${scope}:${skill.name}`;
-      if (this.state.busySkills.has(key)) return;
+      if (this.isSkillMasterBusy(key) || this.hasAnyAgentBusyForSkill(key)) return;
       this.state.busySkills.add(key);
 
       const target = this.findSkillSummary(scope, skill.name) || skill;
@@ -3585,7 +3688,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.setBanner("error", (err && err.message) || "Couldn't update skill.");
         } finally {
           this.state.busySkills.delete(key);
-          this.renderBody();
+          if (this.shouldRenderSkillView(scope, skill.name)) {
+            this.renderBody();
+          }
           this.finishSkillMutation(ok);
         }
       });
@@ -3622,7 +3727,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             const isAllOff = agents.length > 0 && agentsOff.length >= agents.length;
             const isPartialOff = !isAllOff && agentsOff.length > 0;
             const key = `${scope}:${s.name}`;
-            const busy = this.state.busySkills.has(key);
+            const busy = this.isSkillMasterBusy(key) || this.hasAnyAgentBusyForSkill(key);
 
             const chips = [el("span", { class: "mx-chip" }, skillScopeLabel(s))];
             if (isAllOff) {
@@ -4087,8 +4192,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildSubagentDetailView(name, cached);
         this.renderBody();
+        const startVer = this.getDetailVersion(cacheKey);
         api(`/subagents/${encodeURIComponent(name)}`)
           .then((fresh) => {
+            if (this.getDetailVersion(cacheKey) !== startVer) return;
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
             if (
@@ -4110,11 +4217,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
+      const startVer = this.getDetailVersion(cacheKey);
       try {
         const data = await api(`/subagents/${encodeURIComponent(name)}`);
-        this.detailCache.set(cacheKey, data);
+        if (this.getDetailVersion(cacheKey) === startVer) {
+          this.detailCache.set(cacheKey, data);
+        }
         if (reqSeq !== this._detailReqSeq) return;
-        this.state.view = this.buildSubagentDetailView(name, data);
+        this.state.view = this.buildSubagentDetailView(name, this.detailCache.get(cacheKey) || data);
       } catch (err) {
         if (reqSeq === this._detailReqSeq) {
           this.setBanner("error", err.message);
@@ -4217,8 +4327,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildArtifactDetailView(slug, cached);
         this.renderBody();
+        const startVer = this.getDetailVersion(cacheKey);
         api(`/artifacts/${encodeURIComponent(slug)}`)
           .then((fresh) => {
+            if (this.getDetailVersion(cacheKey) !== startVer) return;
             const changed = safeSerialize(fresh) !== safeSerialize(cached);
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
@@ -4233,11 +4345,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
+      const startVer = this.getDetailVersion(cacheKey);
       try {
         const data = await api(`/artifacts/${encodeURIComponent(slug)}`);
-        this.detailCache.set(cacheKey, data);
+        if (this.getDetailVersion(cacheKey) === startVer) {
+          this.detailCache.set(cacheKey, data);
+        }
         if (reqSeq !== this._detailReqSeq) return;
-        this.state.view = this.buildArtifactDetailView(slug, data);
+        this.state.view = this.buildArtifactDetailView(slug, this.detailCache.get(cacheKey) || data);
       } catch (err) {
         if (reqSeq === this._detailReqSeq) {
           this.setBanner("error", err.message);
@@ -4267,14 +4382,20 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             if (updatedArt) Object.assign(item, updatedArt);
             else item.live = version;
           }
-          this.commitTabPatch("artifacts");
         }
+        this.commitTabPatch("artifacts");
         const cacheKey = `artifact:${slug}`;
         const cached = this.detailCache.get(cacheKey);
         if (cached) {
-          cached.artifact = updatedArt
-            ? { ...(cached.artifact || {}), ...updatedArt }
-            : { ...(cached.artifact || {}), live: version };
+          const nextCached = {
+            ...cached,
+            artifact: updatedArt
+              ? { ...(cached.artifact || {}), ...updatedArt }
+              : { ...(cached.artifact || {}), live: version },
+          };
+          this.setDetailCache(cacheKey, nextCached);
+        } else {
+          this.bumpDetailVersion(cacheKey);
         }
         if (
           this.state.view.kind === "detail" &&
@@ -4340,8 +4461,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (this.state.items.skills === null) {
           this.loadTab("skills", { background: true, silent: true });
         }
+        const startVer = this.getDetailVersion(cacheKey);
         api(`/skills/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`)
           .then((fresh) => {
+            if (this.getDetailVersion(cacheKey) !== startVer) return;
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
             if (
@@ -4364,6 +4487,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
+      const startVer = this.getDetailVersion(cacheKey);
       try {
         const listPromise =
           this.state.items.skills === null
@@ -4373,9 +4497,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           api(`/skills/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`),
           listPromise,
         ]);
-        this.detailCache.set(cacheKey, data);
+        if (this.getDetailVersion(cacheKey) === startVer) {
+          this.detailCache.set(cacheKey, data);
+        }
         if (reqSeq !== this._detailReqSeq) return;
-        this.state.view = this.buildSkillDetailView(scope, name, data);
+        this.state.view = this.buildSkillDetailView(scope, name, this.detailCache.get(cacheKey) || data);
       } catch (err) {
         if (reqSeq === this._detailReqSeq) {
           this.setBanner("error", err.message);
@@ -4413,8 +4539,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildInstructionDetailView(scope, file, cached);
         this.renderBody();
+        const startVer = this.getDetailVersion(cacheKey);
         api(`/instructions/${encodeURIComponent(scope)}/${encodeURIComponent(file)}`)
           .then((fresh) => {
+            if (this.getDetailVersion(cacheKey) !== startVer) return;
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
             if (
@@ -4437,13 +4565,20 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
+      const startVer = this.getDetailVersion(cacheKey);
       try {
         const data = await api(
           `/instructions/${encodeURIComponent(scope)}/${encodeURIComponent(file)}`,
         );
-        this.detailCache.set(cacheKey, data);
+        if (this.getDetailVersion(cacheKey) === startVer) {
+          this.detailCache.set(cacheKey, data);
+        }
         if (reqSeq !== this._detailReqSeq) return;
-        this.state.view = this.buildInstructionDetailView(scope, file, data);
+        this.state.view = this.buildInstructionDetailView(
+          scope,
+          file,
+          this.detailCache.get(cacheKey) || data,
+        );
       } catch (err) {
         if (reqSeq === this._detailReqSeq) {
           this.setBanner("error", err.message);
@@ -4480,9 +4615,16 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildMemoryDetailView(name, cached);
         this.renderBody();
+        const startVer = this.getDetailVersion(cacheKey);
         api(`/memory/${encodePath(name)}`)
           .then((fresh) => {
+            if (this.getDetailVersion(cacheKey) !== startVer) return;
+            const fileKey = fresh.file ? `memory:${fresh.file}` : null;
+            if (fileKey && fileKey !== cacheKey && this.getDetailVersion(fileKey) !== startVer) {
+              return;
+            }
             this.detailCache.set(cacheKey, fresh);
+            if (fileKey && fileKey !== cacheKey) this.detailCache.set(fileKey, fresh);
             const v = this.state.view;
             if (
               v.kind === "detail" &&
@@ -4503,14 +4645,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
+      const startVer = this.getDetailVersion(cacheKey);
       try {
         const data = await api(`/memory/${encodePath(name)}`);
-        this.detailCache.set(cacheKey, data);
-        if (data.file && data.file !== name) {
-          this.detailCache.set(`memory:${data.file}`, data);
+        if (this.getDetailVersion(cacheKey) === startVer) {
+          this.detailCache.set(cacheKey, data);
+          if (data.file && data.file !== name) {
+            this.detailCache.set(`memory:${data.file}`, data);
+          }
         }
         if (reqSeq !== this._detailReqSeq) return;
-        this.state.view = this.buildMemoryDetailView(name, data);
+        this.state.view = this.buildMemoryDetailView(name, this.detailCache.get(cacheKey) || data);
       } catch (err) {
         if (reqSeq === this._detailReqSeq) {
           this.setBanner("error", err.message);
@@ -4547,8 +4692,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.detailLoading = false;
         this.state.view = this.buildHookDetailView(scope, name, hubUrl, cached);
         this.renderBody();
+        const startVer = this.getDetailVersion(cacheKey);
         api(`/hooks/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`)
           .then((fresh) => {
+            if (this.getDetailVersion(cacheKey) !== startVer) return;
             const changed = safeSerialize(fresh) !== safeSerialize(cached);
             this.detailCache.set(cacheKey, fresh);
             const v = this.state.view;
@@ -4569,11 +4716,19 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
+      const startVer = this.getDetailVersion(cacheKey);
       try {
         const data = await api(`/hooks/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`);
-        this.detailCache.set(cacheKey, data);
+        if (this.getDetailVersion(cacheKey) === startVer) {
+          this.detailCache.set(cacheKey, data);
+        }
         if (reqSeq !== this._detailReqSeq) return;
-        this.state.view = this.buildHookDetailView(scope, name, hubUrl, data);
+        this.state.view = this.buildHookDetailView(
+          scope,
+          name,
+          hubUrl,
+          this.detailCache.get(cacheKey) || data,
+        );
       } catch (err) {
         if (reqSeq === this._detailReqSeq) {
           this.setBanner("error", err.message);
@@ -4629,7 +4784,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const name = v.name;
       const key = `${scope}:${name}`;
       const controlKey = `agent:${key}:${agentId || "all"}`;
-      if (this.state.busyControls.has(controlKey)) return;
+      if (!agentId) {
+        if (this.isSkillMasterBusy(key) || this.hasAnyAgentBusyForSkill(key)) return;
+      } else if (this.isSkillMasterBusy(key) || this.state.busyControls.has(controlKey)) {
+        return;
+      }
       this.state.busyControls.add(controlKey);
 
       const prevOff = Array.isArray(v.agentsOff) ? [...v.agentsOff] : [];
@@ -4693,7 +4852,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.setBanner("error", (err && err.message) || "Couldn't update agents.");
         } finally {
           this.state.busyControls.delete(controlKey);
-          this.renderBody();
+          if (this.shouldRenderSkillView(scope, name)) {
+            this.renderBody();
+          }
           this.finishSkillMutation(ok);
         }
       });
@@ -4779,7 +4940,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.setBanner("error", (err && err.message) || "Couldn't update project scope.");
         } finally {
           this.state.busyControls.delete(controlKey);
-          this.renderBody();
+          if (this.shouldRenderSkillView(scope, name)) {
+            this.renderBody();
+          }
           this.finishSkillMutation(ok);
         }
       });
@@ -4797,7 +4960,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           ? "Off for every agent"
           : `On for ${enabledCount} of ${agents.length} agents`;
       const key = `${v.scope}:${v.name}`;
-      const masterBusy = this.state.busyControls.has(`agent:${key}:all`);
+      const masterInFlight = this.isSkillMasterBusy(key);
+      const anyAgentInFlight = this.hasAnyAgentBusyForSkill(key);
       const projectsBusy = this.state.busyControls.has(`projects:${key}`);
 
       const masterSwitch = el(
@@ -4808,7 +4972,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           class: "mx-switch",
           "aria-checked": allOff ? "false" : "true",
           "aria-label": allOff ? "Enable for all agents" : "Disable for all agents",
-          disabled: masterBusy,
+          disabled: masterInFlight || anyAgentInFlight,
           onClick: () => this.updateSkillAgents(allOff, null),
         },
         el("span", { class: "mx-switch-thumb" }),
@@ -4819,7 +4983,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         { class: "mx-agent-grid", role: "group", "aria-label": "Per-agent switches" },
         agents.map((a) => {
           const isOn = !offSet.has(a.id);
-          const pillBusy = this.state.busyControls.has(`agent:${key}:${a.id}`);
+          const pillBusy = masterInFlight || this.state.busyControls.has(`agent:${key}:${a.id}`);
           return el(
             "button",
             {
@@ -5036,8 +5200,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             }
           }
           this.state.items.skills.count = this.state.items.skills.skills.length;
-          this.commitTabPatch("skills");
         }
+        this.commitTabPatch("skills");
         this.state.view = { kind: "list" };
         const label =
           imported.length > 0
@@ -5696,10 +5860,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
                 });
               }
               this.state.items.skills.count = this.state.items.skills.skills.length;
-              this.commitTabPatch("skills");
             }
             const detailData = { scope, name: slug, content: v.draft };
-            this.detailCache.set(`skill:${scope}:${slug}`, detailData);
+            this.setDetailCache(`skill:${scope}:${slug}`, detailData);
+            this.commitTabPatch("skills");
             this.state.view = this.buildSkillDetailView(scope, slug, detailData);
             this.setBanner("ok", "Saved · Syncing to machines.");
             this.loadTab("skills", { background: true, force: true });
@@ -5723,10 +5887,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
                 });
               }
               this.state.items.subagents.count = this.state.items.subagents.subagents.length;
-              this.commitTabPatch("subagents");
             }
             const detailData = { name: slug, content: v.draft };
-            this.detailCache.set(`subagent:${slug}`, detailData);
+            this.setDetailCache(`subagent:${slug}`, detailData);
+            this.commitTabPatch("subagents");
             this.state.view = this.buildSubagentDetailView(slug, detailData);
             this.setBanner("ok", "Saved · Syncing to machines.");
             this.loadTab("subagents", { background: true, force: true });
@@ -5755,10 +5919,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
                 });
               }
               this.state.items.memory.count = this.state.items.memory.memory.length;
-              this.commitTabPatch("memory");
             }
             const detailData = { name: slug, file: slug, kind, content: v.draft };
-            this.detailCache.set(`memory:${slug}`, detailData);
+            this.setDetailCache(`memory:${slug}`, detailData);
+            this.commitTabPatch("memory");
             this.state.view = this.buildMemoryDetailView(slug, detailData);
             this.setBanner("ok", "Saved · Syncing to machines.");
             this.loadTab("memory", { background: true, force: true });
@@ -5786,10 +5950,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           const summary = this.findSkillSummary(v.scope, v.name);
           if (summary && meta.description !== undefined) {
             summary.description = meta.description;
-            this.commitTabPatch("skills");
           }
+          this.commitTabPatch("skills");
           const cacheKey = `skill:${v.scope}:${v.name}`;
-          this.detailCache.set(cacheKey, {
+          this.setDetailCache(cacheKey, {
             ...(this.detailCache.get(cacheKey) || {}),
             scope: v.scope,
             name: v.name,
@@ -5810,11 +5974,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             );
             if (item) {
               item.bytes = utf8ByteLength(v.draft);
-              this.commitTabPatch("instructions");
             }
           }
+          this.commitTabPatch("instructions");
           const cacheKey = `instruction:${v.scope}:${v.file}`;
-          this.detailCache.set(cacheKey, {
+          this.setDetailCache(cacheKey, {
             ...(this.detailCache.get(cacheKey) || {}),
             scope: v.scope,
             file: v.file,
@@ -5834,18 +5998,22 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
               if (meta.type) item.kind = meta.type;
               if (meta.host) item.host = meta.host;
               if (meta.description !== undefined) item.description = meta.description;
-              this.commitTabPatch("memory");
             }
           }
+          this.commitTabPatch("memory");
           if (meta.type) v.badge = meta.type;
           const cacheKey = `memory:${v.name}`;
-          this.detailCache.set(cacheKey, {
+          const nextDetail = {
             ...(this.detailCache.get(cacheKey) || {}),
             name: v.title,
             file: v.name,
             kind: v.badge,
             content: v.draft,
-          });
+          };
+          this.setDetailCache(cacheKey, nextDetail);
+          if (v.title && v.title !== v.name) {
+            this.setDetailCache(`memory:${v.title}`, nextDetail);
+          }
           this.loadTab("memory", { background: true, force: true });
         } else if (v.resource === "subagent") {
           await api(`/subagents/${encodeURIComponent(v.name)}`, {
@@ -5857,11 +6025,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             if (item) {
               if (meta.description !== undefined) item.description = meta.description;
               item.problem = null;
-              this.commitTabPatch("subagents");
             }
           }
+          this.commitTabPatch("subagents");
           const cacheKey = `subagent:${v.name}`;
-          this.detailCache.set(cacheKey, {
+          this.setDetailCache(cacheKey, {
             ...(this.detailCache.get(cacheKey) || {}),
             name: v.name,
             content: v.draft,
@@ -5895,9 +6063,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             (s) => !((s.scope || "private") === v.scope && s.name === v.name),
           );
           this.state.items.skills.count = this.state.items.skills.skills.length;
-          this.commitTabPatch("skills");
         }
-        this.detailCache.delete(`skill:${v.scope}:${v.name}`);
+        this.commitTabPatch("skills");
+        const cacheKey = `skill:${v.scope}:${v.name}`;
+        this.bumpDetailVersion(cacheKey);
+        this.detailCache.delete(cacheKey);
         this.state.view = { kind: "list" };
         this.setBanner("ok", `Deleted "${v.name}".`);
         this.loadTab("skills", { background: true, force: true });
@@ -5925,9 +6095,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             (d) => d.name !== v.name,
           );
           this.state.items.subagents.count = this.state.items.subagents.subagents.length;
-          this.commitTabPatch("subagents");
         }
-        this.detailCache.delete(`subagent:${v.name}`);
+        this.commitTabPatch("subagents");
+        const cacheKey = `subagent:${v.name}`;
+        this.bumpDetailVersion(cacheKey);
+        this.detailCache.delete(cacheKey);
         this.state.view = { kind: "list" };
         this.setBanner("ok", `Deleted subagent "${v.name}".`);
         this.loadTab("subagents", { background: true, force: true });

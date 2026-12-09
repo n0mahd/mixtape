@@ -2766,4 +2766,12 @@ fn overlay_js_never_wipes_tab_caches_and_guards_all_list_renderers_for_swr() {
             && js.contains("onFocus: () => this.prefetchTab(t.id)"),
         "overlay.js must prefetch uncached tabs on hover and focus"
     );
+    assert!(
+        js.contains("!this.state.status.hub_reachable"),
+        "prefetchTab must skip firing requests when hub is offline/unreachable"
+    );
+    assert!(
+        js.contains("this.detailVersions = new Map()") && !js.contains("inFlightDetails"),
+        "overlay.js must guard detail SWR refreshes with detailVersions and drop dead inFlightDetails"
+    );
 }
