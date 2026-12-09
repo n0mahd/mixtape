@@ -684,6 +684,8 @@ enum Built {
         id: String,
         look: bool,
         note: Option<String>,
+        previous: Option<Box<Manifest>>,
+        history: TrustedHistory,
     },
 }
 
@@ -709,55 +711,93 @@ fn credential_in(credential_id: &str, keys: &[OwnerKey]) -> bool {
 }
 
 /// What paired machines currently trust from the hub's stored release history.
+#[derive(Clone, Debug)]
 struct TrustedHistory {
     /// The `owner_keys` set paired machines actually trust, computed by folding the
     /// release chain from oldest to newest. `None` when no readable release exists yet.
     owner_keys: Option<Vec<OwnerKey>>,
     /// Whether the newest readable release was owner-signed by a key machines already
-    /// trusted (so machines accepted it without needing another owner-signed update).
+    /// trusted (or established a fresh trust anchor after a full key-replacement recovery).
     latest_owner_trusted: bool,
+    /// Whether the newest readable release was owner-signed (vs delegated).
+    latest_is_owner: bool,
 }
 
 /// Folds the stored release history from oldest to newest to compute the exact
 /// `owner_keys` set that paired machines trust today. Starting from the first readable
-/// release's `manifest.owner_keys`, `trusted` advances only when a later release is
-/// owner-signed by a key already in `trusted` (delegated updates cannot change
-/// `owner_keys`, and an untrusted self-signed release is ignored so recovery still
-/// requires an already-trusted key).
+/// release's `manifest.owner_keys`, `trusted` advances when a later owner-signed release
+/// (with no `delegated` field and matching `manifest.number`) is signed by a key already
+/// in `trusted`, or when it performs a full key-replacement recovery (zero overlap with
+/// `trusted`, e.g. after losing every previously trusted passkey and falling back to a
+/// newly enrolled key). Delegated updates after the first release cannot change
+/// `owner_keys` and skip manifest decoding; broken self-signed introduction updates
+/// (where `manifest.owner_keys` still overlaps `trusted`) are ignored so recovery still
+/// requires an already-trusted key.
 fn trusted_history(releases: &release::Store) -> TrustedHistory {
     let mut trusted: Option<Vec<OwnerKey>> = None;
     let mut latest_owner_trusted = false;
+    let mut latest_is_owner = false;
     for n in releases.numbers() {
         let Some(r) = releases.get(n) else {
             continue;
         };
-        let Some(manifest) = decode_manifest(&r) else {
+        if r.number != n {
+            continue;
+        }
+        // Once we have an initial trusted key set, delegated releases cannot change
+        // `owner_keys` on paired machines, so skip base64 + JSON manifest decoding.
+        if trusted.is_some() && r.signature.is_none() {
+            latest_owner_trusted = false;
+            latest_is_owner = false;
+            continue;
+        }
+        let Some(manifest) = decode_manifest(&r).filter(|m| m.number == r.number) else {
             continue;
         };
-        match (&trusted, &r.signature) {
-            (None, Some(sig)) => {
+        match (&trusted, &r.signature, r.delegated.is_none()) {
+            (None, Some(sig), true) => {
+                latest_is_owner = true;
                 latest_owner_trusted = credential_in(&sig.credential_id, &manifest.owner_keys);
                 if !manifest.owner_keys.is_empty() {
                     trusted = Some(manifest.owner_keys);
                 }
             }
-            (None, None) => {
+            (None, None, false) => {
+                latest_is_owner = false;
                 latest_owner_trusted = false;
                 if !manifest.owner_keys.is_empty() {
                     trusted = Some(manifest.owner_keys);
                 }
             }
-            (Some(current), Some(sig)) => {
+            (Some(current), Some(sig), true) => {
+                latest_is_owner = true;
                 if credential_in(&sig.credential_id, current) {
                     latest_owner_trusted = true;
                     if !manifest.owner_keys.is_empty() {
                         trusted = Some(manifest.owner_keys);
                     }
                 } else {
-                    latest_owner_trusted = false;
+                    // Distinguish a broken self-signed introduction (an already-trusted
+                    // key is still in `manifest.owner_keys` and should have signed) from
+                    // a full key-replacement recovery (zero overlap with `current`).
+                    let overlaps_current = manifest
+                        .owner_keys
+                        .iter()
+                        .any(|k| current.iter().any(|c| same_key_identity(k, c)));
+                    if !overlaps_current
+                        && !manifest.owner_keys.is_empty()
+                        && credential_in(&sig.credential_id, &manifest.owner_keys)
+                    {
+                        latest_owner_trusted = true;
+                        trusted = Some(manifest.owner_keys);
+                    } else {
+                        latest_owner_trusted = false;
+                    }
                 }
             }
-            (Some(_), None) => {
+            _ => {
+                // Malformed release (both `signature` and `delegated` set, or neither).
+                latest_is_owner = false;
                 latest_owner_trusted = false;
             }
         }
@@ -765,7 +805,58 @@ fn trusted_history(releases: &release::Store) -> TrustedHistory {
     TrustedHistory {
         owner_keys: trusted,
         latest_owner_trusted,
+        latest_is_owner,
     }
+}
+
+/// Page-only memo of [`trusted_history`], keyed by the releases folder's stat key
+/// (`Store::stat_key`). Never feeds signing or release building; `/send/*` always reads
+/// fresh from disk inside `tokio::task::spawn_blocking`.
+fn trusted_history_shown(w: &Writer) -> TrustedHistory {
+    type Seen = std::collections::HashMap<
+        std::path::PathBuf,
+        (mixtape_fs::read_cache::PathKey, TrustedHistory),
+    >;
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<Seen>> = std::sync::OnceLock::new();
+    let Some(key) = w.releases.stat_key() else {
+        return trusted_history(&w.releases);
+    };
+    let seen = SEEN.get_or_init(std::sync::Mutex::default);
+    if let Ok(map) = seen.lock()
+        && let Some((k, cached)) = map.get(&w.state_dir)
+        && k == &key
+    {
+        return cached.clone();
+    }
+    let fresh = trusted_history(&w.releases);
+    if let Ok(mut map) = seen.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(w.state_dir.clone(), (key, fresh.clone()));
+    }
+    fresh
+}
+
+/// Whether the hub needs a one-time owner-signed recovery update because a historical
+/// update was signed by a key paired machines did not trust yet, while at least one
+/// already-trusted passkey is still enrolled. Used by `SyncView::of` so Settings and
+/// Home surface the "Send update" button immediately even while background sync is on.
+pub(crate) fn needs_trusted_key_recovery(w: &Writer, current_keys: &[OwnerKey]) -> bool {
+    let history = trusted_history_shown(w);
+    let Some(trusted) = history.owner_keys.as_ref() else {
+        return false;
+    };
+    let has_trusted = current_keys
+        .iter()
+        .any(|k| trusted.iter().any(|t| same_key_identity(k, t)));
+    if !has_trusted {
+        return false;
+    }
+    let has_untrusted = current_keys
+        .iter()
+        .any(|k| !trusted.iter().any(|t| same_key_identity(k, t)));
+    has_untrusted || (history.latest_is_owner && !history.latest_owner_trusted)
 }
 
 /// Passkeys eligible to sign the next owner-signed update, alongside any newly enrolled
@@ -802,14 +893,11 @@ impl SigningKeys {
     }
 }
 
-/// Computes the passkeys eligible to sign the next owner-signed update: the intersection
-/// of currently enrolled keys with the `owner_keys` paired machines already trust.
-/// Falls back to all enrolled keys when there are no prior releases or when every
-/// previously trusted key has been removed, so the owner is never permanently locked out.
-fn trusted_signing_keys(w: &Writer) -> SigningKeys {
-    let current = w.signer.owner_keys();
-    let history = trusted_history(&w.releases);
-    let Some(trusted) = history.owner_keys else {
+/// Intersects `current` enrolled keys with `history.owner_keys`, falling back to all
+/// enrolled keys when there are no prior releases or when every previously trusted key
+/// has been removed so the owner is never permanently locked out.
+fn signing_keys_from(current: Vec<OwnerKey>, history: &TrustedHistory) -> SigningKeys {
+    let Some(trusted) = history.owner_keys.as_ref() else {
         return SigningKeys {
             eligible: current,
             excluded: Vec::new(),
@@ -833,6 +921,14 @@ fn trusted_signing_keys(w: &Writer) -> SigningKeys {
     SigningKeys { eligible, excluded }
 }
 
+/// Computes the passkeys eligible to sign the next owner-signed update by reading the
+/// release history afresh from disk. Call inside `tokio::task::spawn_blocking`.
+fn trusted_signing_keys(w: &Writer) -> SigningKeys {
+    let current = w.signer.owner_keys();
+    let history = trusted_history(&w.releases);
+    signing_keys_from(current, &history)
+}
+
 /// Builds the next update from the commits machines can fetch now and keeps it, bytes
 /// fixed, for this session to sign.
 async fn build_pending(
@@ -848,9 +944,28 @@ async fn build_pending(
             "Add a passkey that can sign (ES256 or Ed25519) first.".into(),
         ));
     }
-    let latest = w.releases.latest();
-    let previous = latest.as_ref().and_then(decode_manifest);
-    let history = trusted_history(&w.releases);
+    let sources = Arc::clone(&s.sources);
+    let origin = w.origin().to_owned();
+    let writer = Arc::clone(w);
+    let keys_for_prepare = keys.clone();
+    let (latest, previous, history, number, built) = tokio::task::spawn_blocking(move || {
+        let latest = writer.releases.latest();
+        let previous = latest.as_ref().and_then(decode_manifest);
+        let history = trusted_history(&writer.releases);
+        let number = writer.releases.numbers().last().map_or(1, |n| n + 1);
+        let built = prepare(
+            &writer,
+            &sources,
+            previous.as_ref(),
+            number,
+            &origin,
+            keys_for_prepare,
+        );
+        (latest, previous, history, number, built)
+    })
+    .await
+    .map_err(|_| AppError::Internal)?;
+    s.invalidate().await;
     let has_trusted_key = history.owner_keys.as_ref().is_some_and(|t| {
         keys.iter()
             .any(|k| t.iter().any(|u| same_key_identity(k, u)))
@@ -862,17 +977,6 @@ async fn build_pending(
     // can recover them without needing an artificial commit.
     let latest_by_owner = latest.as_ref().is_some_and(|r| r.signature.is_some())
         && (history.latest_owner_trusted || !has_trusted_key);
-    let number = w.releases.numbers().last().map_or(1, |n| n + 1);
-    let sources = Arc::clone(&s.sources);
-    let origin = w.origin().to_owned();
-    let writer = Arc::clone(w);
-    let before = previous.clone();
-    let built = tokio::task::spawn_blocking(move || {
-        prepare(&writer, &sources, before.as_ref(), number, &origin, keys)
-    })
-    .await
-    .map_err(|_| AppError::Internal)?;
-    s.invalidate().await;
     let (manifest, review, notes) = built.map_err(AppError::Bad)?;
     let note = (!notes.is_empty()).then(|| notes.join(" "));
     if manifest.sources.is_empty() {
@@ -911,11 +1015,67 @@ async fn build_pending(
             expires: std::time::Instant::now() + PENDING_TTL,
         },
     );
-    Ok(Built::Kept { id, look, note })
+    Ok(Built::Kept {
+        id,
+        look,
+        note,
+        previous: previous.map(Box::new),
+        history,
+    })
 }
 
 fn review_href(id: &str) -> String {
     format!("/send/review/{id}")
+}
+
+fn build_sign_options(
+    w: &Writer,
+    id: String,
+    p: &Pending,
+    previous: Option<&Manifest>,
+    history: &TrustedHistory,
+    note: Option<String>,
+) -> Result<SignOptions, AppError> {
+    let manifest: Manifest = serde_json::from_slice(&p.bytes).map_err(|_| AppError::Internal)?;
+    let changed: Vec<String> = manifest
+        .sources
+        .iter()
+        .filter(|src| previous.and_then(|q| q.source(&src.id)) != Some(*src))
+        .map(|src| release::label(&src.id))
+        .collect();
+    // What the tap signs, in things the owner can check: "Update 4 · 1 note changed".
+    let summary = match p.review.changed.summary() {
+        Some(counts) => format!("Update {} · {counts}", p.number),
+        None if changed.is_empty() => format!("Update {} · passkeys", p.number),
+        None => format!("Update {} · {}", p.number, changed.join(", ")),
+    };
+    let signing = signing_keys_from(w.signer.owner_keys(), history);
+    let passkey_note = signing.exclusion_note();
+    let note = match (note, passkey_note.as_ref()) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    };
+    let allow = signing
+        .eligible
+        .into_iter()
+        .map(|k| AllowedKey {
+            id: k.credential_id,
+            kind: "public-key",
+        })
+        .collect();
+    Ok(SignOptions {
+        challenge: mixtape_signer::b64url(&p.digest),
+        rp_id: rp_id(w),
+        allow,
+        user_verification: "required",
+        timeout: 120_000,
+        pending: id,
+        summary,
+        note,
+        passkey_note,
+    })
 }
 
 /// Starts sending. Without `pending`: builds the next update without pushing anything to a
@@ -932,7 +1092,7 @@ pub(crate) async fn send_start(
         body: Json(req),
     }: Owner<Json<SendStart>>,
 ) -> Result<Response, AppError> {
-    let (id, note) = if req.pending.is_empty() {
+    let (id, note, built_state) = if req.pending.is_empty() {
         let next = next_or_settings(&req.next);
         let back = next_or_settings(&req.back);
         match build_pending(&s, &w, session.clone(), next.clone(), back).await? {
@@ -951,10 +1111,16 @@ pub(crate) async fn send_start(
                 })
                 .into_response());
             }
-            Built::Kept { id, note, .. } => (id, note),
+            Built::Kept {
+                id,
+                note,
+                previous,
+                history,
+                ..
+            } => (id, note, Some((previous, history))),
         }
     } else {
-        (req.pending.clone(), None)
+        (req.pending.clone(), None, None)
     };
     let found = w
         .pending
@@ -971,48 +1137,24 @@ pub(crate) async fn send_start(
         })
         .into_response());
     }
-    let previous = w.releases.latest().and_then(|r| decode_manifest(&r));
-    let manifest: Manifest = serde_json::from_slice(&p.bytes).map_err(|_| AppError::Internal)?;
-    let changed: Vec<String> = manifest
-        .sources
-        .iter()
-        .filter(|src| previous.as_ref().and_then(|q| q.source(&src.id)) != Some(*src))
-        .map(|src| release::label(&src.id))
-        .collect();
-    // What the tap signs, in things the owner can check: "Update 4 · 1 note changed".
-    let summary = match p.review.changed.summary() {
-        Some(counts) => format!("Update {} · {counts}", p.number),
-        None if changed.is_empty() => format!("Update {} · passkeys", p.number),
-        None => format!("Update {} · {}", p.number, changed.join(", ")),
-    };
-    let signing = trusted_signing_keys(&w);
-    let passkey_note = signing.exclusion_note();
-    let note = match (note, passkey_note.as_ref()) {
-        (Some(a), Some(b)) => Some(format!("{a} {b}")),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b.clone()),
-        (None, None) => None,
-    };
-    let allow = signing
-        .eligible
-        .into_iter()
-        .map(|k| AllowedKey {
-            id: k.credential_id,
-            kind: "public-key",
+    let (previous, history) = if let Some(pair) = built_state {
+        pair
+    } else {
+        let writer = Arc::clone(&w);
+        tokio::task::spawn_blocking(move || {
+            let previous = writer
+                .releases
+                .latest()
+                .and_then(|r| decode_manifest(&r))
+                .map(Box::new);
+            let history = trusted_history(&writer.releases);
+            (previous, history)
         })
-        .collect();
-    Ok(Json(SignOptions {
-        challenge: mixtape_signer::b64url(&p.digest),
-        rp_id: rp_id(&w),
-        allow,
-        user_verification: "required",
-        timeout: 120_000,
-        pending: id,
-        summary,
-        note,
-        passkey_note,
-    })
-    .into_response())
+        .await
+        .map_err(|_| AppError::Internal)?
+    };
+    let opts = build_sign_options(&w, id, &p, previous.as_deref(), &history, note)?;
+    Ok(Json(opts).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1097,7 +1239,10 @@ pub(crate) async fn send_finish(
         return Ok(forbidden("That request expired. Send again.\n"));
     };
     let rp_id = rp_id(&w);
-    let signing = trusted_signing_keys(&w);
+    let writer = Arc::clone(&w);
+    let signing = tokio::task::spawn_blocking(move || trusted_signing_keys(&writer))
+        .await
+        .map_err(|_| AppError::Internal)?;
     let used_excluded_key = credential_in(&req.credential.credential_id, &signing.excluded);
     let signed = SignedRelease::owner(p.number, mixtape_signer::b64url(&p.bytes), req.credential);
     let hub = mixtape_verify::Hub {
@@ -5503,6 +5648,173 @@ pub(crate) mod tests {
                 "Use an existing passkey (Work MacBook) once so your machines learn to trust Phone."
             ),
             "{opts}"
+        );
+    }
+
+    /// Lost-device full key-replacement recovery (Update 1 [K1] -> remove K1 + enroll K2
+    /// -> fallback Update 2 [K2] signed by K2) establishes [K2] as the new trust anchor so
+    /// enrolling K3 afterwards still requires K2 to sign Update 3 and refuses K3.
+    #[tokio::test]
+    async fn lost_device_fallback_establishes_new_trust_anchor_for_future_enrollments() {
+        const K2_CRED: &[u8] = &[5, 6, 7, 8];
+        const K3_CRED: &[u8] = &[9, 10, 11, 12];
+        let k2_id = mixtape_signer::b64url(K2_CRED);
+        let k3_id = mixtape_signer::b64url(K3_CRED);
+
+        let hub = SendHub::new();
+        hub.send_all().await;
+
+        // Lose K1: replace with only K2 and send fallback Update 2 ([K2], signed by K2).
+        write_keys(&hub.home.join("state"), &[("Replacement", 9, K2_CRED)]);
+        let hub = hub.reopen();
+        let opts = hub.start("").await;
+        let (id, _page) = review_page(&hub, &opts).await;
+        let opts = hub.start(&id).await;
+        assert_eq!(allow_ids(&opts), vec![k2_id.clone()]);
+        let (status, body) = hub.sign_with(&id, 9, K2_CRED).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
+
+        // Enroll K3 after recovery: Update 3 must require K2 and refuse K3.
+        write_keys(
+            &hub.home.join("state"),
+            &[("Replacement", 9, K2_CRED), ("New Phone", 13, K3_CRED)],
+        );
+        let hub = hub.reopen();
+        let opts = hub.start("").await;
+        let (id, _page) = review_page(&hub, &opts).await;
+        let opts = hub.start(&id).await;
+        assert_eq!(
+            allow_ids(&opts),
+            vec![k2_id.clone()],
+            "K3 must not sign its own introduction after K2 recovery: {opts}"
+        );
+        assert_eq!(
+            opts["passkeyNote"].as_str(),
+            Some(
+                "Use an existing passkey (Replacement) once so your machines learn to trust New Phone."
+            ),
+            "{opts}"
+        );
+        let (status, body) = hub.sign_with(&id, 13, K3_CRED).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.contains(
+                "Use an existing passkey to send this update so your machines learn to trust the new one."
+            ),
+            "{body}"
+        );
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
+
+        // Signing Update 3 with K2 succeeds, and Update 4 then accepts both K2 and K3.
+        let opts = hub.start("").await;
+        let (id, _page) = review_page(&hub, &opts).await;
+        let _ = hub.start(&id).await;
+        let (status, body) = hub.sign_with(&id, 9, K2_CRED).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3]);
+
+        commit(&hub.knowledge, "after-k3.md");
+        let opts = hub.start("").await;
+        let allowed = allow_ids(&opts);
+        assert!(
+            allowed.contains(&k2_id) && allowed.contains(&k3_id),
+            "{opts}"
+        );
+        let id = opts["pending"].as_str().unwrap().to_owned();
+        let (status, body) = hub.sign_with(&id, 13, K3_CRED).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// Even with background sync active and `latest.owner_keys == current_keys`, a hub
+    /// carrying a broken self-signed latest update surfaces the Settings "Send update"
+    /// recovery button immediately without requiring the owner to pause sync first.
+    #[tokio::test]
+    async fn settings_offers_send_update_for_broken_self_signed_recovery_while_sync_is_active() {
+        const K2_CRED: &[u8] = &[5, 6, 7, 8];
+
+        let hub = SendHub::new();
+        hub.send_all().await;
+
+        // Enable background sync (delegation active).
+        let (status, body) = call(&hub.app, hub.post("/delegation/start", "{}", true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let challenge = super::decode_b64(start["challenge"].as_str().unwrap()).unwrap();
+        let pending = start["pending"].as_str().unwrap();
+        let (status, body) = call(
+            &hub.app,
+            hub.post("/delegation/finish", &assertion(&challenge, pending), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Enroll K2 and store a broken self-signed Update 2 ([K1, K2] signed by K2).
+        write_keys(
+            &hub.home.join("state"),
+            &[("Laptop", 7, CRED_ID), ("Mixtape Desktop", 9, K2_CRED)],
+        );
+        let hub = hub.reopen();
+        let mut broken_manifest = hub.latest_manifest();
+        broken_manifest.number = 2;
+        broken_manifest.owner_keys = hub.writer().signer.owner_keys();
+        let broken_bytes = serde_json::to_vec(&broken_manifest).unwrap();
+        let broken_digest: [u8; 32] = Sha256::digest(&broken_bytes).into();
+        let finish_json: serde_json::Value =
+            serde_json::from_str(&assertion_with(9, K2_CRED, &broken_digest, "unused")).unwrap();
+        let broken_sig: mixtape_core::release::Signature =
+            serde_json::from_value(finish_json["credential"].clone()).unwrap();
+        let broken_release = mixtape_core::release::SignedRelease::owner(
+            2,
+            mixtape_signer::b64url(&broken_bytes),
+            broken_sig,
+        );
+        let verify_hub = mixtape_verify::Hub {
+            origin: ORIGIN,
+            rp_id: "hub.test",
+        };
+        let verified_broken = mixtape_verify::verify_release(
+            broken_release,
+            &hub.writer().signer.owner_keys(),
+            &verify_hub,
+        )
+        .unwrap();
+        hub.writer().releases.save(&verified_broken).unwrap();
+
+        // Sync is active, yet SyncView and /settings immediately offer "Send update".
+        let sync = crate::delegation::SyncView::of(&hub.state, true).unwrap();
+        assert!(sync.state.on(), "background sync is active");
+        assert!(
+            sync.offers_send(),
+            "recovery must surface Send update while sync is active"
+        );
+        assert!(
+            sync.needs_tap
+                .as_deref()
+                .is_some_and(|t| t.contains("existing passkey")),
+            "{:?}",
+            sync.needs_tap
+        );
+        let (status, settings) = call(&hub.app, hub.get("/settings")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(settings.contains("data-sync-needs-tap"), "{settings}");
+        assert!(settings.contains("data-send-update"), "{settings}");
+
+        // Signing recovery Update 3 with K1 clears the recovery notice while keeping sync on.
+        let opts = hub.start("").await;
+        let id = opts["pending"].as_str().unwrap().to_owned();
+        let (status, body) = hub.sign_with(&id, 7, CRED_ID).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let sync_after = crate::delegation::SyncView::of(&hub.state, true).unwrap();
+        assert!(sync_after.state.on());
+        assert!(!sync_after.offers_send(), "{:?}", sync_after.needs_tap);
+        assert!(sync_after.needs_tap.is_none());
+        let (status, settings_after) = call(&hub.app, hub.get("/settings")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !settings_after.contains("data-sync-needs-tap"),
+            "{settings_after}"
         );
     }
 }
