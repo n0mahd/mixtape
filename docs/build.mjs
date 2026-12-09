@@ -819,8 +819,8 @@ function verifyLinks(pages, generatedFiles) {
 function verifyCodeParity(pages) {
   const errors = [];
 
-  // 1. Every MCP tool in tools.json and artifact_tools.json must be documented in mcp-tools.md
-  const toolFiles = ["tools.json", "artifact_tools.json"];
+  // 1. Every MCP tool in tools.json, artifact_tools.json, and subagent_tools.json must be documented in mcp-tools.md
+  const toolFiles = ["tools.json", "artifact_tools.json", "subagent_tools.json"];
   const mcpPage = pages.find((p) => p.slug === "mcp-tools");
   if (!mcpPage) {
     errors.push("Missing docs/content/mcp-tools.md");

@@ -237,7 +237,10 @@ async fn handle_request(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": schema::tools(crate::artifacts::active(s).is_some()),
+                "tools": schema::tools(
+                    crate::artifacts::active(s).is_some(),
+                    crate::subagent_pages::enabled(s),
+                ),
             },
         }),
         Some("tools/call") => handle_tool_call(s, gw, machine, message, params).await,
@@ -357,6 +360,10 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
         "promote_artifact" => artifacts::promote_artifact(s, machine, args).await,
         "list_artifact_comments" => artifacts::list_artifact_comments(s, machine, args).await,
         "reply_artifact_comment" => artifacts::reply_artifact_comment(s, machine, args).await,
+        "list_subagents" => read::list_subagents(s).await,
+        "read_subagent" => read::read_subagent(s, args).await,
+        "upsert_subagent" => write::into_tool(s, write::upsert_subagent(s, agent, args).await),
+        "delete_subagent" => write::into_tool(s, write::delete_subagent(s, agent, args).await),
         _ => ToolOutcome::Unknown,
     }
 }

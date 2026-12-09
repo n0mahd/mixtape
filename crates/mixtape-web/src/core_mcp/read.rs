@@ -147,6 +147,16 @@ pub(crate) async fn mixtape_status(s: &AppState) -> ToolOutcome {
         .as_ref()
         .and_then(|w| w.releases.numbers().last().copied());
     let pending_review = review_summary(s, &snap);
+    let artifacts_enabled = crate::artifacts::active(s).is_some();
+    let subagents_enabled = crate::subagent_pages::enabled(s);
+    let subagents_count = if subagents_enabled {
+        let root = s.sources.knowledge.clone();
+        tokio::task::spawn_blocking(move || mixtape_fs::subagents::list(&root).len())
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     let origin = hub_url(s);
     let next_step = if can_send && !origin.is_empty() {
@@ -161,6 +171,8 @@ pub(crate) async fn mixtape_status(s: &AppState) -> ToolOutcome {
         "hub_name": &*s.hub,
         "hub_url": origin,
         "latest_update": latest_update,
+        "artifacts_enabled": artifacts_enabled,
+        "subagents_enabled": subagents_enabled,
         "counts": {
             "skills": {
                 "total": c.skills.len(),
@@ -171,6 +183,7 @@ pub(crate) async fn mixtape_status(s: &AppState) -> ToolOutcome {
             "instructions": c.instructions.len(),
             "memory": store_memory,
             "hooks": c.hooks.len(),
+            "subagents": subagents_count,
             "mcp_servers": {
                 "local": c.mcp_servers.len(),
                 "gateway": c.mcp_gateway.len(),
@@ -703,15 +716,26 @@ pub(crate) async fn list_mcp_servers(s: &AppState) -> ToolOutcome {
         .mcp_gateway
         .iter()
         .map(|sv| {
-            let (kind, target) = match &sv.kind {
-                GatewayKind::Hub { command, args, .. } => {
-                    ("hub", json!({ "command": command, "args": args }))
-                }
-                GatewayKind::Remote { url, .. } => ("remote", json!({ "url": url })),
+            let (kind, target, auth) = match &sv.kind {
+                GatewayKind::Hub { command, args, .. } => (
+                    "hub",
+                    json!({ "command": command, "args": args }),
+                    Value::Null,
+                ),
+                GatewayKind::Remote { url, oauth, .. } => (
+                    "remote",
+                    json!({ "url": url }),
+                    if oauth.is_some() {
+                        Value::String("oauth2".to_owned())
+                    } else {
+                        Value::Null
+                    },
+                ),
             };
             json!({
                 "name": sv.name.as_str(),
                 "kind": kind,
+                "auth": auth,
                 "target": target,
                 "key_names": sv.key_names(),
                 "tools": sv.tools.as_ref().map(|t| t.iter().collect::<Vec<_>>()),
@@ -801,5 +825,98 @@ pub(crate) fn list_machines(s: &AppState) -> ToolOutcome {
         "latest_update": latest_update,
         "tracked_machines": s.known_machines(),
         "paired_clients": paired,
+    }))
+}
+
+pub(crate) async fn list_subagents(s: &AppState) -> ToolOutcome {
+    if !crate::subagent_pages::enabled(s) {
+        return ToolOutcome::err(
+            "subagents off",
+            "Subagents is off on this hub; the owner can turn it on in Settings.",
+        );
+    }
+    let root = s.sources.knowledge.clone();
+    let Ok(list) = tokio::task::spawn_blocking(move || mixtape_fs::subagents::list(&root)).await
+    else {
+        return ToolOutcome::err("internal error", "Reading subagents stopped unexpectedly.");
+    };
+    let subagents: Vec<Value> = list
+        .into_iter()
+        .map(|d| {
+            let (description, fields) = match d.header {
+                Some(h) => (
+                    h.description,
+                    h.fields
+                        .into_iter()
+                        .map(|(k, v)| json!({ "key": k, "value": v }))
+                        .collect::<Vec<_>>(),
+                ),
+                None => (String::new(), Vec::new()),
+            };
+            json!({
+                "name": d.name,
+                "file": d.file,
+                "description": description,
+                "fields": fields,
+                "problem": d.problem,
+            })
+        })
+        .collect();
+    ToolOutcome::ok(json!({ "count": subagents.len(), "subagents": subagents }))
+}
+
+#[derive(Deserialize)]
+struct ReadSubagentArgs {
+    name: String,
+}
+
+pub(crate) async fn read_subagent(s: &AppState, args: Value) -> ToolOutcome {
+    if !crate::subagent_pages::enabled(s) {
+        return ToolOutcome::err(
+            "subagents off",
+            "Subagents is off on this hub; the owner can turn it on in Settings.",
+        );
+    }
+    let args: ReadSubagentArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
+    };
+    let Ok(slug) = Slug::new(args.name.trim()) else {
+        return ToolOutcome::err("invalid input", "Subagent name must be a valid slug.");
+    };
+    let root = s.sources.knowledge.clone();
+    let slug_for_read = slug.clone();
+    let loaded =
+        tokio::task::spawn_blocking(move || mixtape_fs::subagents::read(&root, &slug_for_read))
+            .await;
+    let content = match loaded {
+        Ok(Ok(text)) => text,
+        Ok(Err(why)) => {
+            return ToolOutcome::err("not found", format!("Subagent {slug}: {why}."));
+        }
+        Err(_) => {
+            return ToolOutcome::err(
+                "internal error",
+                "Reading the subagent stopped unexpectedly.",
+            );
+        }
+    };
+    let header = mixtape_fs::subagents::check(slug.as_str(), &content).ok();
+    let (description, fields) = match header {
+        Some(h) => (
+            h.description,
+            h.fields
+                .into_iter()
+                .map(|(k, v)| json!({ "key": k, "value": v }))
+                .collect::<Vec<_>>(),
+        ),
+        None => (String::new(), Vec::new()),
+    };
+    ToolOutcome::ok(json!({
+        "name": slug.as_str(),
+        "file": mixtape_fs::subagents::rel(&slug),
+        "description": description,
+        "fields": fields,
+        "content": content,
     }))
 }
