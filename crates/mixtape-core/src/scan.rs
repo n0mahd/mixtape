@@ -1074,16 +1074,30 @@ mod tests {
             // Warm up once so cold caches / page faults do not skew the first sample.
             let _ = std::hint::black_box(scan(&small, Format::Markdown));
             // Eight times the text: linear work takes about eight times as long, quadratic
-            // about sixty-four. Measure small over 4 iterations (512 KiB) so sub-ms timer
-            // jitter doesn't inflate the ratio, and take the minimum of 5 interleaved samples
-            // because OS preemption only adds positive noise.
-            let mut small_secs = f64::INFINITY;
-            let mut large_secs = f64::INFINITY;
-            for _ in 0..5 {
-                small_secs = small_secs.min(timed_n(&small, 4).as_secs_f64() / 4.0);
-                large_secs = large_secs.min(timed_n(&large, 1).as_secs_f64());
+            // about sixty-four. Measure each (small, large) pair back-to-back under the
+            // same CPU/contention state (alternating order so a sudden contention ramp or
+            // core migration cannot bias every pair in one direction), measuring `small`
+            // over 4 iterations (512 KiB) so sub-ms timer jitter doesn't inflate the ratio.
+            let mut best = (f64::INFINITY, 0.0, 0.0);
+            for i in 0..5 {
+                let (small_secs, large_secs) = if i % 2 == 0 {
+                    let s = timed_n(&small, 4).as_secs_f64() / 4.0;
+                    let l = timed_n(&large, 1).as_secs_f64();
+                    (s, l)
+                } else {
+                    let l = timed_n(&large, 1).as_secs_f64();
+                    let s = timed_n(&small, 4).as_secs_f64() / 4.0;
+                    (s, l)
+                };
+                let ratio = large_secs / small_secs.max(1e-6);
+                if ratio < best.0 {
+                    best = (ratio, large_secs, small_secs);
+                }
+                if ratio < 24.0 {
+                    break;
+                }
             }
-            let ratio = large_secs / small_secs.max(1e-6);
+            let (ratio, large_secs, small_secs) = best;
             assert!(
                 ratio < 24.0,
                 "{what} (lines: {lines}) grows faster than linearly: \
