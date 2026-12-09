@@ -481,6 +481,10 @@ struct SignOptions {
     summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// Set when newly enrolled passkeys are excluded from `allow` until paired machines
+    /// receive an update signed by an already-trusted passkey.
+    #[serde(rename = "passkeyNote", skip_serializing_if = "Option::is_none")]
+    passkey_note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -683,6 +687,152 @@ enum Built {
     },
 }
 
+/// Matches two owner keys by their cryptographic identity (algorithm, decoded credential
+/// id, and decoded public key bytes), ignoring display name changes.
+fn same_key_identity(a: &OwnerKey, b: &OwnerKey) -> bool {
+    a.alg == b.alg
+        && decode_b64(&a.credential_id)
+            .zip(decode_b64(&b.credential_id))
+            .is_some_and(|(x, y)| x == y)
+        && decode_b64(&a.public_key)
+            .zip(decode_b64(&b.public_key))
+            .is_some_and(|(x, y)| x == y)
+}
+
+/// Whether an assertion's base64url `credential_id` matches any key in `keys`.
+fn credential_in(credential_id: &str, keys: &[OwnerKey]) -> bool {
+    let Some(sig_id) = decode_b64(credential_id) else {
+        return false;
+    };
+    keys.iter()
+        .any(|k| decode_b64(&k.credential_id).is_some_and(|id| id == sig_id))
+}
+
+/// What paired machines currently trust from the hub's stored release history.
+struct TrustedHistory {
+    /// The `owner_keys` set paired machines actually trust, computed by folding the
+    /// release chain from oldest to newest. `None` when no readable release exists yet.
+    owner_keys: Option<Vec<OwnerKey>>,
+    /// Whether the newest readable release was owner-signed by a key machines already
+    /// trusted (so machines accepted it without needing another owner-signed update).
+    latest_owner_trusted: bool,
+}
+
+/// Folds the stored release history from oldest to newest to compute the exact
+/// `owner_keys` set that paired machines trust today. Starting from the first readable
+/// release's `manifest.owner_keys`, `trusted` advances only when a later release is
+/// owner-signed by a key already in `trusted` (delegated updates cannot change
+/// `owner_keys`, and an untrusted self-signed release is ignored so recovery still
+/// requires an already-trusted key).
+fn trusted_history(releases: &release::Store) -> TrustedHistory {
+    let mut trusted: Option<Vec<OwnerKey>> = None;
+    let mut latest_owner_trusted = false;
+    for n in releases.numbers() {
+        let Some(r) = releases.get(n) else {
+            continue;
+        };
+        let Some(manifest) = decode_manifest(&r) else {
+            continue;
+        };
+        match (&trusted, &r.signature) {
+            (None, Some(sig)) => {
+                latest_owner_trusted = credential_in(&sig.credential_id, &manifest.owner_keys);
+                if !manifest.owner_keys.is_empty() {
+                    trusted = Some(manifest.owner_keys);
+                }
+            }
+            (None, None) => {
+                latest_owner_trusted = false;
+                if !manifest.owner_keys.is_empty() {
+                    trusted = Some(manifest.owner_keys);
+                }
+            }
+            (Some(current), Some(sig)) => {
+                if credential_in(&sig.credential_id, current) {
+                    latest_owner_trusted = true;
+                    if !manifest.owner_keys.is_empty() {
+                        trusted = Some(manifest.owner_keys);
+                    }
+                } else {
+                    latest_owner_trusted = false;
+                }
+            }
+            (Some(_), None) => {
+                latest_owner_trusted = false;
+            }
+        }
+    }
+    TrustedHistory {
+        owner_keys: trusted,
+        latest_owner_trusted,
+    }
+}
+
+/// Passkeys eligible to sign the next owner-signed update, alongside any newly enrolled
+/// passkeys excluded until paired machines learn to trust them.
+struct SigningKeys {
+    eligible: Vec<OwnerKey>,
+    excluded: Vec<OwnerKey>,
+}
+
+fn format_key_names(keys: &[OwnerKey]) -> String {
+    keys.iter()
+        .map(|k| {
+            let trimmed = k.name.trim();
+            if trimmed.is_empty() {
+                "unnamed passkey"
+            } else {
+                trimmed
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl SigningKeys {
+    fn exclusion_note(&self) -> Option<String> {
+        if self.excluded.is_empty() {
+            return None;
+        }
+        let existing = format_key_names(&self.eligible);
+        let added = format_key_names(&self.excluded);
+        Some(format!(
+            "Use an existing passkey ({existing}) once so your machines learn to trust {added}."
+        ))
+    }
+}
+
+/// Computes the passkeys eligible to sign the next owner-signed update: the intersection
+/// of currently enrolled keys with the `owner_keys` paired machines already trust.
+/// Falls back to all enrolled keys when there are no prior releases or when every
+/// previously trusted key has been removed, so the owner is never permanently locked out.
+fn trusted_signing_keys(w: &Writer) -> SigningKeys {
+    let current = w.signer.owner_keys();
+    let history = trusted_history(&w.releases);
+    let Some(trusted) = history.owner_keys else {
+        return SigningKeys {
+            eligible: current,
+            excluded: Vec::new(),
+        };
+    };
+    let mut eligible = Vec::new();
+    let mut excluded = Vec::new();
+    for key in current {
+        if trusted.iter().any(|t| same_key_identity(&key, t)) {
+            eligible.push(key);
+        } else {
+            excluded.push(key);
+        }
+    }
+    if eligible.is_empty() {
+        return SigningKeys {
+            eligible: excluded,
+            excluded: Vec::new(),
+        };
+    }
+    SigningKeys { eligible, excluded }
+}
+
 /// Builds the next update from the commits machines can fetch now and keeps it, bytes
 /// fixed, for this session to sign.
 async fn build_pending(
@@ -700,10 +850,18 @@ async fn build_pending(
     }
     let latest = w.releases.latest();
     let previous = latest.as_ref().and_then(decode_manifest);
+    let history = trusted_history(&w.releases);
+    let has_trusted_key = history.owner_keys.as_ref().is_some_and(|t| {
+        keys.iter()
+            .any(|k| t.iter().any(|u| same_key_identity(k, u)))
+    });
     // A machine takes an update signed by background sync's delegation only when it holds
     // everything before it, so one that missed an owner-signed change (or was paired since)
-    // refuses it and waits for the passkey. Send then signs the same content again.
-    let latest_by_owner = latest.as_ref().is_some_and(|r| r.signature.is_some());
+    // refuses it and waits for the passkey. Send also signs again when the latest
+    // owner-signed update used a key machines didn't trust yet, so an already-trusted key
+    // can recover them without needing an artificial commit.
+    let latest_by_owner = latest.as_ref().is_some_and(|r| r.signature.is_some())
+        && (history.latest_owner_trusted || !has_trusted_key);
     let number = w.releases.numbers().last().map_or(1, |n| n + 1);
     let sources = Arc::clone(&s.sources);
     let origin = w.origin().to_owned();
@@ -827,9 +985,16 @@ pub(crate) async fn send_start(
         None if changed.is_empty() => format!("Update {} · passkeys", p.number),
         None => format!("Update {} · {}", p.number, changed.join(", ")),
     };
-    let allow = w
-        .signer
-        .owner_keys()
+    let signing = trusted_signing_keys(&w);
+    let passkey_note = signing.exclusion_note();
+    let note = match (note, passkey_note.as_ref()) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    };
+    let allow = signing
+        .eligible
         .into_iter()
         .map(|k| AllowedKey {
             id: k.credential_id,
@@ -845,6 +1010,7 @@ pub(crate) async fn send_start(
         pending: id,
         summary,
         note,
+        passkey_note,
     })
     .into_response())
 }
@@ -931,18 +1097,29 @@ pub(crate) async fn send_finish(
         return Ok(forbidden("That request expired. Send again.\n"));
     };
     let rp_id = rp_id(&w);
+    let signing = trusted_signing_keys(&w);
+    let used_excluded_key = credential_in(&req.credential.credential_id, &signing.excluded);
     let signed = SignedRelease::owner(p.number, mixtape_signer::b64url(&p.bytes), req.credential);
     let hub = mixtape_verify::Hub {
         origin: w.origin(),
         rp_id: &rp_id,
     };
-    let release = match mixtape_verify::verify_release(signed, &w.signer.owner_keys(), &hub) {
+    let release = match mixtape_verify::verify_release(signed, &signing.eligible, &hub) {
         Ok(release) => release,
         Err(e) => {
             tracing::warn!("update {} signature refused: {e:?}", p.number);
-            return Ok(forbidden(
-                "That signature didn't check out, so nothing was sent.\n",
-            ));
+            let msg = if used_excluded_key
+                && matches!(
+                    e,
+                    mixtape_verify::ReleaseRefused::Signature(
+                        mixtape_verify::VerifyError::UnknownKey
+                    )
+                ) {
+                "Use an existing passkey to send this update so your machines learn to trust the new one.\n"
+            } else {
+                "That signature didn't check out, so nothing was sent.\n"
+            };
+            return Ok(forbidden(msg));
         }
     };
     if let Some(session_key) = w.auth.session_key(&headers) {
@@ -2092,10 +2269,15 @@ pub(crate) mod tests {
         write_keys(state, &[("Laptop", 7, CRED_ID)]);
     }
 
-    /// Signs `challenge` for pending update `pending` exactly as a browser's passkey
-    /// prompt would, its signature counter going up with each tap as a hardware key's
-    /// does (the hub refuses one that goes backwards).
-    pub(crate) fn assertion(challenge: &[u8], pending: &str) -> String {
+    /// Signs `challenge` for pending update `pending` with the given key `(seed, cred_id)`
+    /// exactly as a browser's passkey prompt would, its signature counter going up with
+    /// each tap as a hardware key's does (the hub refuses one that goes backwards).
+    pub(crate) fn assertion_with(
+        seed: u8,
+        cred_id: &[u8],
+        challenge: &[u8],
+        pending: &str,
+    ) -> String {
         use p256::ecdsa::signature::Signer as _;
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let b64 = mixtape_signer::b64url;
@@ -2109,14 +2291,19 @@ pub(crate) mod tests {
         );
         let mut message = auth_data.clone();
         message.extend_from_slice(&Sha256::digest(client.as_bytes()));
-        let sig: p256::ecdsa::Signature = owner_key().sign(&message);
+        let sig: p256::ecdsa::Signature = key_from(seed).sign(&message);
         format!(
             r#"{{"next":"/memory/fact?saved=abc&sent=1","pending":"{pending}","credential":{{"credential_id":"{}","authenticator_data":"{}","client_data_json":"{}","signature":"{}"}}}}"#,
-            b64(CRED_ID),
+            b64(cred_id),
             b64(&auth_data),
             b64(client.as_bytes()),
             b64(sig.to_der().as_bytes())
         )
+    }
+
+    /// Signs `challenge` for pending update `pending` with the owner's primary passkey.
+    pub(crate) fn assertion(challenge: &[u8], pending: &str) -> String {
+        assertion_with(7, CRED_ID, challenge, pending)
     }
 
     pub(crate) struct SendHub {
@@ -2216,14 +2403,28 @@ pub(crate) mod tests {
             serde_json::from_str(&body).unwrap()
         }
 
-        /// Signs pending update `id` with the owner's passkey.
-        pub(crate) async fn sign(&self, id: &str) -> (StatusCode, String) {
+        /// Signs pending update `id` with a specific passkey `(seed, cred_id)`.
+        pub(crate) async fn sign_with(
+            &self,
+            id: &str,
+            seed: u8,
+            cred_id: &[u8],
+        ) -> (StatusCode, String) {
             let digest: [u8; 32] = Sha256::digest(self.pending_bytes(id)).into();
             call(
                 &self.app,
-                self.post("/send/finish", &assertion(&digest, id), true),
+                self.post(
+                    "/send/finish",
+                    &assertion_with(seed, cred_id, &digest, id),
+                    true,
+                ),
             )
             .await
+        }
+
+        /// Signs pending update `id` with the owner's passkey.
+        pub(crate) async fn sign(&self, id: &str) -> (StatusCode, String) {
+            self.sign_with(id, 7, CRED_ID).await
         }
 
         /// Sends everything waiting, looking at the check page first when there is one.
@@ -5013,6 +5214,295 @@ pub(crate) mod tests {
         assert!(
             v.get("grant").and_then(serde_json::Value::as_str).is_some(),
             "desktop confirm skips hand-off after send_finish tap: {body}"
+        );
+    }
+
+    fn allow_ids(opts: &serde_json::Value) -> Vec<String> {
+        opts["allowCredentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Enrolling a second passkey K2 after Update 1 ([K1]) must restrict Update 2's
+    /// signing prompt and verification to [K1] until Update 2 has been signed by K1;
+    /// once machines have Update 2 ([K1, K2]), Update 3 allows both K1 and K2.
+    #[tokio::test]
+    async fn newly_enrolled_passkey_cannot_sign_its_own_introduction_update() {
+        const K2_CRED: &[u8] = &[5, 6, 7, 8];
+        const UNKNOWN_CRED: &[u8] = &[9, 9, 9, 9];
+        let k1_id = mixtape_signer::b64url(CRED_ID);
+        let k2_id = mixtape_signer::b64url(K2_CRED);
+
+        let hub = SendHub::new();
+        hub.send_all().await;
+        assert_eq!(hub.writer().releases.numbers(), vec![1]);
+        let machine_keys_v1 = hub.latest_manifest().owner_keys;
+
+        // Enroll K2 (e.g. Mixtape Desktop passkey) after Update 1.
+        write_keys(
+            &hub.home.join("state"),
+            &[("Laptop", 7, CRED_ID), ("Mixtape Desktop", 9, K2_CRED)],
+        );
+        let hub = hub.reopen();
+
+        // Update 2: /send/start must offer ONLY K1 (not K2) and include a plain-English note.
+        let opts = hub.start("").await;
+        let (id, _page) = review_page(&hub, &opts).await;
+        let opts = hub.start(&id).await;
+        assert_eq!(
+            allow_ids(&opts),
+            vec![k1_id.clone()],
+            "K2 must not be offered to sign its own introduction: {opts}"
+        );
+        let expected_note = "Use an existing passkey (Laptop) once so your machines learn to trust Mixtape Desktop.";
+        assert_eq!(opts["note"].as_str(), Some(expected_note), "{opts}");
+        assert_eq!(opts["passkeyNote"].as_str(), Some(expected_note), "{opts}");
+
+        // /send/finish must refuse a valid cryptographic assertion from K2.
+        let (status, body) = hub.sign_with(&id, 9, K2_CRED).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.contains(
+                "Use an existing passkey to send this update so your machines learn to trust the new one."
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            hub.writer().releases.numbers(),
+            vec![1],
+            "nothing stored when K2 tries to sign its own introduction"
+        );
+
+        // An assertion from a completely unknown (unenrolled) key still gets the generic refusal.
+        let opts = hub.start("").await;
+        let (id, _page) = review_page(&hub, &opts).await;
+        let _ = hub.start(&id).await;
+        let (status, body) = hub.sign_with(&id, 11, UNKNOWN_CRED).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.contains("That signature didn't check out, so nothing was sent."),
+            "{body}"
+        );
+
+        // Signing Update 2 with K1 succeeds and verifies against paired machines' pinned [K1].
+        let opts = hub.start("").await;
+        let (id, _page) = review_page(&hub, &opts).await;
+        let opts = hub.start(&id).await;
+        assert_eq!(allow_ids(&opts), vec![k1_id.clone()]);
+        let (status, body) = hub.sign_with(&id, 7, CRED_ID).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
+        let r2 = hub.writer().releases.get(2).unwrap();
+        let verify_hub = mixtape_verify::Hub {
+            origin: ORIGIN,
+            rp_id: "hub.test",
+        };
+        let verified_r2 = mixtape_verify::verify_release(r2, &machine_keys_v1, &verify_hub)
+            .expect("paired machines trusting [K1] must accept Update 2");
+        let machine_keys_v2 = verified_r2.manifest().owner_keys.clone();
+        assert_eq!(machine_keys_v2.len(), 2);
+
+        // Update 3: now machines trust [K1, K2], so both keys are eligible and K2 can sign!
+        commit(&hub.knowledge, "after-k2.md");
+        let opts = hub.start("").await;
+        let allowed = allow_ids(&opts);
+        assert_eq!(allowed.len(), 2, "{opts}");
+        assert!(allowed.contains(&k1_id), "{opts}");
+        assert!(allowed.contains(&k2_id), "{opts}");
+        assert!(opts.get("passkeyNote").is_none(), "{opts}");
+        let id = opts["pending"].as_str().unwrap().to_owned();
+        let (status, body) = hub.sign_with(&id, 9, K2_CRED).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3]);
+        let r3 = hub.writer().releases.get(3).unwrap();
+        mixtape_verify::verify_release(r3, &machine_keys_v2, &verify_hub)
+            .expect("paired machines trusting [K1, K2] must accept Update 3 signed by K2");
+    }
+
+    /// Recovery fold: if history already contains a broken self-signed Update 2 ([K1, K2]
+    /// signed by K2) after Update 1 ([K1] signed by K1), Update 3 is still buildable with
+    /// no new commits and restricts signing to [K1] so K1 can recover all paired machines.
+    #[tokio::test]
+    async fn recovery_fold_ignores_broken_self_signed_update_and_allows_resigning_with_trusted_key()
+    {
+        const K2_CRED: &[u8] = &[5, 6, 7, 8];
+        let k1_id = mixtape_signer::b64url(CRED_ID);
+        let k2_id = mixtape_signer::b64url(K2_CRED);
+
+        let hub = SendHub::new();
+        hub.send_all().await;
+        let machine_keys_v1 = hub.latest_manifest().owner_keys;
+
+        // Enroll K2 and simulate the historical live bug: Update 2 carries [K1, K2]
+        // but was signed by K2 (which paired machines reject).
+        write_keys(
+            &hub.home.join("state"),
+            &[("Laptop", 7, CRED_ID), ("Mixtape Desktop", 9, K2_CRED)],
+        );
+        let hub = hub.reopen();
+        let mut broken_manifest = hub.latest_manifest();
+        broken_manifest.number = 2;
+        broken_manifest.owner_keys = hub.writer().signer.owner_keys();
+        let broken_bytes = serde_json::to_vec(&broken_manifest).unwrap();
+        let broken_digest: [u8; 32] = Sha256::digest(&broken_bytes).into();
+        let finish_json: serde_json::Value =
+            serde_json::from_str(&assertion_with(9, K2_CRED, &broken_digest, "unused")).unwrap();
+        let broken_sig: mixtape_core::release::Signature =
+            serde_json::from_value(finish_json["credential"].clone()).unwrap();
+        let broken_release = mixtape_core::release::SignedRelease::owner(
+            2,
+            mixtape_signer::b64url(&broken_bytes),
+            broken_sig,
+        );
+        let verify_hub = mixtape_verify::Hub {
+            origin: ORIGIN,
+            rp_id: "hub.test",
+        };
+        let verified_broken = mixtape_verify::verify_release(
+            broken_release,
+            &hub.writer().signer.owner_keys(),
+            &verify_hub,
+        )
+        .unwrap();
+        hub.writer().releases.save(&verified_broken).unwrap();
+
+        // Even with zero new git commits, Send must NOT say "nothing new": it must build
+        // Update 3 restricted to K1 so the owner can recover paired machines.
+        let opts = hub.start("").await;
+        assert!(
+            opts.get("nothing").is_none(),
+            "broken self-signed latest update must not short-circuit to Nothing: {opts}"
+        );
+        assert_eq!(
+            allow_ids(&opts),
+            vec![k1_id.clone()],
+            "Update 3 must restrict signing to K1: {opts}"
+        );
+        assert_eq!(
+            opts["passkeyNote"].as_str(),
+            Some(
+                "Use an existing passkey (Laptop) once so your machines learn to trust Mixtape Desktop."
+            ),
+            "{opts}"
+        );
+
+        // K2 is still refused for Update 3.
+        let id = opts["pending"].as_str().unwrap().to_owned();
+        let (status, body) = hub.sign_with(&id, 9, K2_CRED).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // Signing Update 3 with K1 succeeds and verifies against paired machines' pinned [K1].
+        let opts = hub.start("").await;
+        let id = opts["pending"].as_str().unwrap().to_owned();
+        let (status, body) = hub.sign_with(&id, 7, CRED_ID).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3]);
+        let r3 = hub.writer().releases.get(3).unwrap();
+        mixtape_verify::verify_release(r3, &machine_keys_v1, &verify_hub)
+            .expect("paired machines trusting [K1] recover on Update 3 signed by K1");
+
+        // Now clicking Send again with no changes reports nothing new.
+        let nothing = hub.start("").await;
+        assert_eq!(nothing["nothing"], true, "{nothing}");
+
+        // And Update 4 now allows both K1 and K2.
+        commit(&hub.knowledge, "recovered.md");
+        let opts = hub.start("").await;
+        let allowed = allow_ids(&opts);
+        assert!(
+            allowed.contains(&k1_id) && allowed.contains(&k2_id),
+            "{opts}"
+        );
+        let id = opts["pending"].as_str().unwrap().to_owned();
+        let (status, body) = hub.sign_with(&id, 9, K2_CRED).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// Fallback: if every previously trusted passkey has been removed, leaving only a
+    /// newly enrolled key K2, Send must fall back to K2 so the owner is never deadlocked.
+    #[tokio::test]
+    async fn fallback_allows_new_key_when_all_previously_trusted_keys_were_removed() {
+        const K2_CRED: &[u8] = &[5, 6, 7, 8];
+        let k2_id = mixtape_signer::b64url(K2_CRED);
+
+        let hub = SendHub::new();
+        hub.send_all().await;
+
+        // Replace K1 with only K2 (e.g. lost device recovery).
+        write_keys(&hub.home.join("state"), &[("Backup", 9, K2_CRED)]);
+        let hub = hub.reopen();
+
+        let opts = hub.start("").await;
+        let (id, _page) = review_page(&hub, &opts).await;
+        let opts = hub.start(&id).await;
+        assert_eq!(
+            allow_ids(&opts),
+            vec![k2_id],
+            "fallback must allow K2 when no previously trusted key remains: {opts}"
+        );
+        assert!(opts.get("passkeyNote").is_none(), "{opts}");
+
+        let (status, body) = hub.sign_with(&id, 9, K2_CRED).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
+
+        // With no further changes after the fallback send, Send reports nothing new.
+        let nothing = hub.start("").await;
+        assert_eq!(nothing["nothing"], true, "{nothing}");
+    }
+
+    /// Delegated updates between owner-signed updates do not reset the trusted key set,
+    /// and renaming a trusted passkey still matches by cryptographic identity.
+    #[tokio::test]
+    async fn trusted_signing_keys_survives_delegated_updates_and_key_rename() {
+        const K2_CRED: &[u8] = &[5, 6, 7, 8];
+        let k1_id = mixtape_signer::b64url(CRED_ID);
+
+        let hub = SendHub::new();
+        hub.send_all().await;
+
+        // Turn on background sync and create a delegated Update 2.
+        let (status, body) = call(&hub.app, hub.post("/delegation/start", "{}", true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let challenge = super::decode_b64(start["challenge"].as_str().unwrap()).unwrap();
+        let pending = start["pending"].as_str().unwrap();
+        let (status, body) = call(
+            &hub.app,
+            hub.post("/delegation/finish", &assertion(&challenge, pending), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        commit(&hub.knowledge, "routine.md");
+        assert!(matches!(
+            super::try_auto_release(&hub.state).await,
+            super::AutoReleaseOutcome::Released(2)
+        ));
+
+        // Rename K1 and add K2.
+        write_keys(
+            &hub.home.join("state"),
+            &[("Work MacBook", 7, CRED_ID), ("Phone", 9, K2_CRED)],
+        );
+        let hub = hub.reopen();
+
+        let opts = hub.start("").await;
+        let (id, _page) = review_page(&hub, &opts).await;
+        let opts = hub.start(&id).await;
+        assert_eq!(
+            allow_ids(&opts),
+            vec![k1_id],
+            "renamed K1 must still match trusted identity and exclude K2: {opts}"
+        );
+        assert_eq!(
+            opts["passkeyNote"].as_str(),
+            Some(
+                "Use an existing passkey (Work MacBook) once so your machines learn to trust Phone."
+            ),
+            "{opts}"
         );
     }
 }
