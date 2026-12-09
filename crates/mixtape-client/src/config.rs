@@ -394,19 +394,29 @@ impl T3Config {
     }
 }
 
-/// Parses a TOML table header name if `line` starts a `[table]` (not `[[array]]`).
-fn toml_table_header(line: &str) -> Option<&str> {
+enum TomlHeader<'a> {
+    Table(&'a str),
+    Array,
+}
+
+/// Parses a TOML `[table]` or `[[array]]` section header line.
+fn toml_section_header(line: &str) -> Option<TomlHeader<'_>> {
     let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix('[')?;
-    if rest.starts_with('[') {
-        return None;
+    if let Some(rest) = trimmed.strip_prefix("[[") {
+        let end = rest.find("]]")?;
+        let after = rest[end + 2..].trim();
+        if !after.is_empty() && !after.starts_with('#') {
+            return None;
+        }
+        return Some(TomlHeader::Array);
     }
+    let rest = trimmed.strip_prefix('[')?;
     let end = rest.find(']')?;
     let after = rest[end + 1..].trim();
     if !after.is_empty() && !after.starts_with('#') {
         return None;
     }
-    Some(rest[..end].trim())
+    Some(TomlHeader::Table(rest[..end].trim()))
 }
 
 fn is_t3_header(header: &str) -> bool {
@@ -424,18 +434,18 @@ fn toml_assignment_key(line: &str) -> Option<&str> {
 }
 
 /// Tracks whether we are inside a multi-line TOML string (`"""` or `'''`) across lines.
-fn advance_toml_multiline(line: &str, state: &mut Option<&'static str>) {
+fn advance_toml_multiline(line: &str, state: &mut Option<&'static [u8]>) {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
     while i < bytes.len() {
         if let Some(delim) = *state {
-            if delim == "\"\"\"" && bytes[i] == b'\\' {
+            if delim == b"\"\"\"" && bytes[i] == b'\\' {
                 i += 2;
                 continue;
             }
-            if line[i..].starts_with(delim) {
+            if bytes[i..].starts_with(delim) {
                 *state = None;
                 i += 3;
                 continue;
@@ -464,11 +474,11 @@ fn advance_toml_multiline(line: &str, state: &mut Option<&'static str>) {
         if bytes[i] == b'#' {
             break;
         }
-        if line[i..].starts_with("\"\"\"") {
-            *state = Some("\"\"\"");
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *state = Some(b"\"\"\"");
             i += 3;
-        } else if line[i..].starts_with("'''") {
-            *state = Some("'''");
+        } else if bytes[i..].starts_with(b"'''") {
+            *state = Some(b"'''");
             i += 3;
         } else if bytes[i] == b'"' {
             in_double_quote = true;
@@ -484,7 +494,7 @@ fn advance_toml_multiline(line: &str, state: &mut Option<&'static str>) {
 
 /// Finds the `[t3]` table line range `(start, end)` and any root-level `t3.overlay*` dotted lines.
 fn scan_t3_locations(raw_lines: &[&str]) -> (Option<(usize, usize)>, Vec<usize>) {
-    let mut ml_state: Option<&'static str> = None;
+    let mut ml_state: Option<&'static [u8]> = None;
     let mut t3_range: Option<(usize, usize)> = None;
     let mut in_root = true;
     let mut root_dotted_lines: Vec<usize> = Vec::new();
@@ -492,14 +502,17 @@ fn scan_t3_locations(raw_lines: &[&str]) -> (Option<(usize, usize)>, Vec<usize>)
     for (idx, line) in raw_lines.iter().enumerate() {
         let was_multiline = ml_state.is_some();
         if !was_multiline {
-            if let Some(header) = toml_table_header(line) {
+            if let Some(header) = toml_section_header(line) {
                 in_root = false;
                 if let Some((start, end)) = t3_range
                     && end == usize::MAX
                 {
                     t3_range = Some((start, idx));
                 }
-                if is_t3_header(header) && t3_range.is_none() {
+                if let TomlHeader::Table(name) = header
+                    && is_t3_header(name)
+                    && t3_range.is_none()
+                {
                     t3_range = Some((idx, usize::MAX));
                 }
             } else if in_root
@@ -1031,6 +1044,12 @@ mirror = false
         .unwrap();
         assert!(enabled.overlay);
         assert_eq!(enabled.overlay_port, DEFAULT_T3_OVERLAY_PORT);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let after_enable = std::fs::read_to_string(&path).unwrap();
         assert!(after_enable.contains("# Pairing details — keep this comment"));
         assert!(after_enable.contains("# Cookie sync settings"));
@@ -1100,9 +1119,15 @@ mirror = false
         T3Config::update(&missing, |c| c.overlay = false).unwrap();
         assert!(!missing.exists());
 
-        // Enabling when missing creates a valid private file.
+        // Enabling when missing creates a valid private (0600) file.
         T3Config::update(&missing, |c| c.overlay = true).unwrap();
         assert!(T3Config::load(&missing).unwrap().overlay);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&missing).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         // Symlink is refused.
         let target = tmp.path().join("real.toml");
@@ -1111,5 +1136,108 @@ mirror = false
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = T3Config::update(&link, |c| c.overlay = true).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn t3_config_update_handles_multibyte_utf8_in_multiline_strings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client.toml");
+        let raw = "\
+hub = \"https://hub.example.ts.net:7443\"
+client_id = \"client-1\"
+token = \"tok-1\"
+machine = \"café—box\"
+note_double = \"\"\"
+Mixtape — café 🎛️
+[t3]
+overlay = false
+\"\"\"
+note_single = '''
+Literal — résumé 🚀
+[t3]
+overlay = false
+'''
+";
+        std::fs::write(&path, raw).unwrap();
+
+        let enabled = T3Config::update(&path, |c| {
+            c.overlay = true;
+            c.overlay_port = 48111;
+        })
+        .unwrap();
+        assert!(enabled.overlay);
+        assert_eq!(enabled.overlay_port, 48111);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Mixtape — café 🎛️"), "{text}");
+        assert!(text.contains("Literal — résumé 🚀"), "{text}");
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert!(
+            table["note_double"]
+                .as_str()
+                .unwrap()
+                .contains("[t3]\noverlay = false")
+        );
+        assert!(
+            table["note_single"]
+                .as_str()
+                .unwrap()
+                .contains("[t3]\noverlay = false")
+        );
+        assert_eq!(T3Config::load(&path).unwrap(), enabled);
+    }
+
+    #[test]
+    fn t3_config_update_respects_array_of_tables_boundaries_after_t3() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client.toml");
+        let raw = "\
+hub = \"https://hub.example.ts.net:7443\"
+client_id = \"client-1\"
+token = \"tok-1\"
+machine = \"box\"
+
+[t3]
+overlay = true
+
+[[custom]]
+overlay = \"keep-me\"
+overlay_port = 9999
+";
+        std::fs::write(&path, raw).unwrap();
+
+        // Updating `[t3]` must not touch `[[custom]]`.
+        let updated = T3Config::update(&path, |c| {
+            c.overlay = true;
+            c.overlay_port = 48222;
+        })
+        .unwrap();
+        assert_eq!(updated.overlay_port, 48222);
+        let after_update = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = toml::from_str(&after_update).unwrap();
+        assert_eq!(table["custom"][0]["overlay"].as_str(), Some("keep-me"));
+        assert_eq!(table["custom"][0]["overlay_port"].as_integer(), Some(9999));
+
+        // Disabling `[t3]` (back to default) removes `[t3]` while preserving `[[custom]]` verbatim.
+        let disabled = T3Config::update(&path, |c| {
+            c.overlay = false;
+            c.overlay_port = DEFAULT_T3_OVERLAY_PORT;
+        })
+        .unwrap();
+        assert!(!disabled.overlay);
+        let after_disable = std::fs::read_to_string(&path).unwrap();
+        assert!(!after_disable.contains("[t3]"), "{after_disable}");
+        assert!(after_disable.contains("[[custom]]"), "{after_disable}");
+        assert!(
+            after_disable.contains("overlay = \"keep-me\""),
+            "{after_disable}"
+        );
+        assert!(
+            after_disable.contains("overlay_port = 9999"),
+            "{after_disable}"
+        );
+        let table2: toml::Table = toml::from_str(&after_disable).unwrap();
+        assert_eq!(table2["custom"][0]["overlay"].as_str(), Some("keep-me"));
+        assert_eq!(table2["custom"][0]["overlay_port"].as_integer(), Some(9999));
     }
 }

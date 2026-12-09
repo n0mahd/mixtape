@@ -154,6 +154,19 @@ fn run_enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
         }
     }
 
+    match std::fs::symlink_metadata(&paths.config) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(
+                "Pair this machine with Mixtape first (mxtp pair) before turning on the T3 Code overlay."
+                    .to_owned(),
+            );
+        }
+        Err(e) => {
+            return Err(format!("can't inspect {}: {e}", paths.config.display()));
+        }
+    }
+
     let t3_cfg = T3Config::update(&paths.config, |c| {
         c.overlay = true;
         if let Some(p) = explicit_port {
@@ -593,8 +606,8 @@ Description=Mixtape T3 Code overlay proxy
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/mxtp t3-overlay
-Restart=always
+ExecStart=\"%h/.local/bin/mxtp\" t3-overlay
+Restart=on-failure
 RestartSec=3
 UMask=0077
 NoNewPrivileges=yes
@@ -681,14 +694,20 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Path to the Linux systemd user unit file for `home`.
+///
+/// Only consults `XDG_CONFIG_HOME` when `home` matches the process's `$HOME` so isolated
+/// test homes (`Paths::new(tmp)`) never leak into the user's real config directory.
 #[must_use]
 pub fn systemd_unit_path(home: &Path) -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join(".config"))
-        .join("systemd/user")
-        .join(SYSTEMD_UNIT_NAME)
+    let config_root = if std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home) {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+    } else {
+        home.join(".config")
+    };
+    config_root.join("systemd/user").join(SYSTEMD_UNIT_NAME)
 }
 
 /// Path to the macOS launchd plist file for `home`.
@@ -720,6 +739,14 @@ fn current_uid() -> Result<String, String> {
     Ok(uid)
 }
 
+const FOREGROUND_FALLBACK_HINT: &str = "If no user service manager is available in this session, run `mxtp t3-overlay` directly in the foreground.";
+
+fn with_foreground_hint(mut err: String) -> String {
+    err.push_str(". ");
+    err.push_str(FOREGROUND_FALLBACK_HINT);
+    err
+}
+
 fn install_and_start_service(home: &Path) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         let plist_path = launchd_plist_path(home);
@@ -734,7 +761,7 @@ fn install_and_start_service(home: &Path) -> Result<(), String> {
         fsx::write_atomic(&plist_path, plist.as_bytes(), Some(0o644))
             .map_err(|e| format!("couldn't write {}: {e}", plist_path.display()))?;
 
-        let uid = current_uid()?;
+        let uid = current_uid().map_err(with_foreground_hint)?;
         let plist_str = plist_path
             .to_str()
             .ok_or_else(|| format!("{} isn't valid UTF-8", plist_path.display()))?;
@@ -747,7 +774,7 @@ fn install_and_start_service(home: &Path) -> Result<(), String> {
         let bootstrapped_domain = if run_cmd("launchctl", &["bootstrap", &gui, plist_str]).is_ok() {
             gui
         } else {
-            run_cmd("launchctl", &["bootstrap", &user, plist_str])?;
+            run_cmd("launchctl", &["bootstrap", &user, plist_str]).map_err(with_foreground_hint)?;
             user
         };
         let target = format!("{bootstrapped_domain}/{LAUNCHD_LABEL}");
@@ -766,13 +793,15 @@ fn install_and_start_service(home: &Path) -> Result<(), String> {
         fsx::write_atomic(&unit_path, render_systemd_unit().as_bytes(), Some(0o644))
             .map_err(|e| format!("couldn't write {}: {e}", unit_path.display()))?;
 
-        run_cmd("systemctl", &["--user", "daemon-reload"])?;
+        run_cmd("systemctl", &["--user", "daemon-reload"]).map_err(with_foreground_hint)?;
         run_cmd(
             "systemctl",
             &["--user", "enable", "--now", SYSTEMD_UNIT_NAME],
-        )?;
+        )
+        .map_err(with_foreground_hint)?;
         if was_active {
-            run_cmd("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME])?;
+            run_cmd("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME])
+                .map_err(with_foreground_hint)?;
         }
         Ok(())
     }
@@ -1029,7 +1058,9 @@ mod tests {
     #[test]
     fn systemd_unit_and_launchd_plist_render_with_mxtp_naming() {
         let unit = render_systemd_unit();
-        assert!(unit.contains("ExecStart=%h/.local/bin/mxtp t3-overlay"));
+        assert!(unit.contains("ExecStart=\"%h/.local/bin/mxtp\" t3-overlay"));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(!unit.contains("Restart=always"));
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("WantedBy=default.target"));
@@ -1045,6 +1076,30 @@ mod tests {
         // XML special characters in home path are safely escaped.
         let escaped = render_launchd_plist(Path::new("/Users/a&b<c>")).unwrap();
         assert!(escaped.contains("/Users/a&amp;b&lt;c&gt;/.local/bin/mxtp"));
+    }
+
+    #[test]
+    fn enable_refuses_unpaired_machine_without_creating_client_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let err = run_cli(&paths, &["enable"]).unwrap_err();
+        assert_eq!(
+            err,
+            "Pair this machine with Mixtape first (mxtp pair) before turning on the T3 Code overlay."
+        );
+        assert!(!paths.config.exists());
+    }
+
+    #[test]
+    fn systemd_unit_path_stays_isolated_for_non_process_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = systemd_unit_path(tmp.path());
+        assert_eq!(
+            unit,
+            tmp.path()
+                .join(".config/systemd/user")
+                .join(SYSTEMD_UNIT_NAME)
+        );
     }
 
     #[test]
