@@ -1,29 +1,47 @@
-// One-time dismissible Home callout ("Ask an agent to import & clean up").
+// One-time dismissible callouts (Home agent tip and Machines T3 Code discovery tip).
 // Progressive enhancement: zero inline JS, .textContent only, safe in private mode.
 (function () {
   "use strict";
 
-  var STORAGE_KEY = "mixtape.homeAgentTipDismissed";
-  var tip = document.querySelector("[data-home-tip]");
-  if (!tip) return;
-
-  function isDismissed() {
+  function isDismissed(key) {
     try {
-      return window.localStorage.getItem(STORAGE_KEY) === "1";
+      return window.localStorage.getItem(key) === "1";
     } catch (e) {
       return false;
     }
   }
 
-  function markDismissed() {
+  function markDismissed(key) {
     try {
-      window.localStorage.setItem(STORAGE_KEY, "1");
+      window.localStorage.setItem(key, "1");
     } catch (e) {
       // Private mode or restricted storage: hide for this page load without throwing.
     }
   }
 
-  if (isDismissed()) {
+  // Generic one-time dismissible tips (`data-dismiss-tip="<storage-key>"`).
+  document.querySelectorAll("[data-dismiss-tip]").forEach(function (el) {
+    var key = el.getAttribute("data-dismiss-tip");
+    if (!key) return;
+    if (isDismissed(key)) {
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    var btn = el.querySelector("[data-tip-dismiss]");
+    if (btn) {
+      btn.addEventListener("click", function () {
+        markDismissed(key);
+        el.hidden = true;
+      });
+    }
+  });
+
+  var STORAGE_KEY = "mixtape.homeAgentTipDismissed";
+  var tip = document.querySelector("[data-home-tip]");
+  if (!tip) return;
+
+  if (isDismissed(STORAGE_KEY)) {
     tip.hidden = true;
     return;
   }
@@ -33,7 +51,7 @@
   var dismissBtn = tip.querySelector("[data-home-tip-dismiss]");
   if (dismissBtn) {
     dismissBtn.addEventListener("click", function () {
-      markDismissed();
+      markDismissed(STORAGE_KEY);
       tip.hidden = true;
     });
   }

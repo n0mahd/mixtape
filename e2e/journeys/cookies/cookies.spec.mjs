@@ -310,14 +310,19 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       const snk = machineRow(owner, "cookie-sink");
       const sourceId = (await src.getAttribute("id")).replace(/^signin-machine-/, "");
       const sinkId = (await snk.getAttribute("id")).replace(/^signin-machine-/, "");
-      await expect(src.locator(".signin-hint")).toContainText("Open Mixtape on cookie-source or run");
+      await expect(src.locator(".signin-hint")).toContainText("Open Mixtape Desktop on cookie-source → This machine → Share this browser");
+      await expect(src.locator(".signin-hint details.cli-disclosure")).not.toHaveAttribute("open", "");
+      await src.locator(".signin-hint details.cli-disclosure summary").click();
       await expect(src.locator(".signin-hint")).toContainText("mxtp cookies enable --source");
       await expect(src.locator(".signin-hint button[data-copy]")).toBeVisible();
+      await expect(snk.locator(".signin-hint")).toContainText("Open Mixtape Desktop on cookie-sink → This machine → Open synced browser");
+      await expect(snk.locator(".signin-hint details.cli-disclosure")).not.toHaveAttribute("open", "");
+      await snk.locator(".signin-hint details.cli-disclosure summary").click();
       await expect(snk.locator(".signin-hint")).toContainText("mxtp cookies launch");
       await expect(snk.locator(".signin-hint")).not.toContainText("mxtp cookies enable --sink");
       await expect(snk.locator(".signin-hint button[data-copy]")).toBeVisible();
       await expect(snk.locator(".consent-mark")).toHaveText(["Receiving sign-ins"]);
-      // Regular browser hides desktop-only "This machine" links and never renders "Enable on this machine".
+      // Regular browser hides desktop-only "This machine" links and never renders desktop quick actions.
       await expect(owner.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeHidden();
       await expect(owner.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
       await shot(owner, "readiness hints before local consent");
@@ -343,8 +348,8 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         await v1Ctx.close();
       }
 
-      // Inside MixtapeDesktop/2 with MixtapeClient/<sourceId>, "Enable on this machine" appears ONLY
-      // on cookie-source's row (the matching local source needing consent) and never on cookie-sink.
+      // Inside MixtapeDesktop/2 with MixtapeClient/<sourceId>, "Share sign-ins from this machine"
+      // appears ONLY on cookie-source's row (the matching local source needing consent) and never on cookie-sink.
       const desktopSrcCtx = await browser.newContext({
         baseURL: world.url,
         viewport: { width: 1366, height: 900 },
@@ -355,7 +360,9 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         const dpage = await desktopSrcCtx.newPage();
         await dpage.goto("/cookies");
         await expect(dpage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
-        await expect(machineRow(dpage, "cookie-source").locator("a[href='/_desktop/this-machine#browser-signins']")).toBeVisible();
+        const srcBtn = machineRow(dpage, "cookie-source").locator("a[href='/_desktop/this-machine#browser-signins']");
+        await expect(srcBtn).toBeVisible();
+        await expect(srcBtn).toHaveText("Share sign-ins from this machine");
         await expect(machineRow(dpage, "cookie-sink").locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
         await expect(dpage.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(1);
         const overflow = await dpage.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
@@ -372,27 +379,42 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         await desktopSrcCtx.close();
       }
 
-      // Inside MixtapeDesktop/2 with MixtapeClient/<sinkId> (or without MixtapeClient),
-      // "Enable on this machine" is NEVER rendered on remote source rows or sink rows.
-      for (const ua of [
-        `Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2 MixtapeClient/${sinkId}`,
-        "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
-      ]) {
-        const otherCtx = await browser.newContext({
-          baseURL: world.url,
-          viewport: { width: 1366, height: 900 },
-          userAgent: ua,
-        });
-        try {
-          await otherCtx.addCookies(await owner.context().cookies());
-          const opage = await otherCtx.newPage();
-          await opage.goto("/cookies");
-          await expect(opage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
-          await expect(opage.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
-          await expect(machineRow(opage, "cookie-source").locator(".signin-hint")).toContainText("Open Mixtape on cookie-source or run");
-        } finally {
-          await otherCtx.close();
-        }
+      // Inside MixtapeDesktop/2 with MixtapeClient/<sinkId>, "Open synced browser" appears ONLY on
+      // cookie-sink's row, while cookie-source stays remote.
+      const desktopSinkCtx = await browser.newContext({
+        baseURL: world.url,
+        viewport: { width: 1366, height: 900 },
+        userAgent: `Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2 MixtapeClient/${sinkId}`,
+      });
+      try {
+        await desktopSinkCtx.addCookies(await owner.context().cookies());
+        const spage = await desktopSinkCtx.newPage();
+        await spage.goto("/cookies");
+        await expect(spage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
+        const sinkBtn = machineRow(spage, "cookie-sink").locator("a[href='/_desktop/this-machine#browser-signins']");
+        await expect(sinkBtn).toBeVisible();
+        await expect(sinkBtn).toHaveText("Open synced browser");
+        await expect(machineRow(spage, "cookie-source").locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
+        await expect(machineRow(spage, "cookie-source").locator(".signin-hint")).toContainText("Open Mixtape Desktop on cookie-source → This machine → Share this browser");
+      } finally {
+        await desktopSinkCtx.close();
+      }
+
+      // Inside MixtapeDesktop/2 without MixtapeClient/<id>, no machine row gets a local action button.
+      const noClientCtx = await browser.newContext({
+        baseURL: world.url,
+        viewport: { width: 1366, height: 900 },
+        userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
+      });
+      try {
+        await noClientCtx.addCookies(await owner.context().cookies());
+        const opage = await noClientCtx.newPage();
+        await opage.goto("/cookies");
+        await expect(opage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
+        await expect(opage.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
+        await expect(machineRow(opage, "cookie-source").locator(".signin-hint")).toContainText("Open Mixtape Desktop on cookie-source → This machine → Share this browser");
+      } finally {
+        await noClientCtx.close();
       }
       // Phone width readiness hints: check no horizontal overflow and capture screenshot.
       const phoneHintsCtx = await browser.newContext({

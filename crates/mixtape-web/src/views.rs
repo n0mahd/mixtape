@@ -2861,6 +2861,58 @@ pub struct Machine {
     pub clients: Vec<PairedClient>,
 }
 
+/// One-time discovery tip on `/machines` when at least one paired machine has T3 Code
+/// installed without the Mixtape T3 overlay enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct T3OverlayTip {
+    /// Human-readable machine list, e.g. `"laptop"` or `"desk and laptop"`.
+    pub machines: String,
+}
+
+/// Returns a discovery tip when any paired machine reports T3 Code present without
+/// `t3_overlay_enabled`. Returns `None` when no paired machine has T3 Code or every T3
+/// machine already has the overlay enabled.
+#[must_use]
+pub fn t3_overlay_tip(clients: &[crate::clients::Client]) -> Option<T3OverlayTip> {
+    let mut by_machine: std::collections::BTreeMap<String, (String, bool, bool)> =
+        std::collections::BTreeMap::new();
+    for c in clients {
+        let Some(r) = c.report.as_ref() else {
+            continue;
+        };
+        let has_t3 = r
+            .harnesses
+            .iter()
+            .any(|h| h.kind == HarnessKind::T3 && h.present);
+        if !has_t3 {
+            continue;
+        }
+        let key = c.machine.to_ascii_lowercase();
+        let entry = by_machine
+            .entry(key)
+            .or_insert_with(|| (c.machine.clone(), false, false));
+        entry.1 = true;
+        entry.2 |= r.t3_overlay_enabled;
+    }
+    let names: Vec<String> = by_machine
+        .into_values()
+        .filter_map(|(name, has_t3, enabled)| (has_t3 && !enabled).then_some(name))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let machines = match names.as_slice() {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        many => format!(
+            "{}, and {}",
+            many[..many.len() - 1].join(", "),
+            many[many.len() - 1]
+        ),
+    };
+    Some(T3OverlayTip { machines })
+}
+
 /// Where one line a paired machine reports belongs (decision 0089). The Machines page's
 /// problem list, in problem red, means "this machine needs your attention": only what the
 /// owner has to fix on that machine goes there. Every other line is either something to
@@ -4898,5 +4950,101 @@ mod tests {
             hooks.mixtape[0].script_preview
         );
         assert!(!hooks.mixtape[0].script_preview.contains("secret123456"));
+    }
+
+    #[test]
+    fn t3_overlay_tip_lists_only_t3_machines_without_overlay_enabled() {
+        use mixtape_core::distribution::{HarnessReport, Report};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::clients::Clients::open(tmp.path());
+        let a = store.pair("alpha", "me", None).unwrap();
+        let b = store.pair("beta", "me", None).unwrap();
+        let c = store.pair("gamma", "me", None).unwrap();
+        let d = store.pair("delta", "me", None).unwrap();
+
+        let report = |t3_present: bool, overlay_enabled: bool| Report {
+            release: Some(1),
+            at: 100,
+            harnesses: vec![HarnessReport {
+                kind: HarnessKind::T3,
+                present: t3_present,
+                skills_from_mixtape: 0,
+                skills_outside: 0,
+                broken: 0,
+                instructions: "none".to_owned(),
+                hooks_managed: 0,
+                agents_from_mixtape: 0,
+                mcp_from_mixtape: 0,
+                mcp_servers: Vec::new(),
+                mcp_by_hand: Vec::new(),
+            }],
+            t3_overlay_enabled: overlay_enabled,
+            ..Report::default()
+        };
+
+        assert!(super::t3_overlay_tip(&store.list()).is_none());
+
+        store
+            .record(
+                &a.id,
+                Some(report(false, false)),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        assert!(super::t3_overlay_tip(&store.list()).is_none());
+
+        store
+            .record(
+                &b.id,
+                Some(report(true, false)),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            super::t3_overlay_tip(&store.list()),
+            Some(super::T3OverlayTip {
+                machines: "beta".to_owned(),
+            })
+        );
+
+        store
+            .record(
+                &c.id,
+                Some(report(true, false)),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            super::t3_overlay_tip(&store.list()),
+            Some(super::T3OverlayTip {
+                machines: "beta and gamma".to_owned(),
+            })
+        );
+
+        store
+            .record(
+                &d.id,
+                Some(report(true, false)),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            super::t3_overlay_tip(&store.list()),
+            Some(super::T3OverlayTip {
+                machines: "beta, delta, and gamma".to_owned(),
+            })
+        );
+
+        // Once all T3 machines enable the overlay, the tip disappears.
+        for id in [&b.id, &c.id, &d.id] {
+            store
+                .record(
+                    id,
+                    Some(report(true, true)),
+                    &crate::clients::Build::default(),
+                )
+                .unwrap();
+        }
+        assert!(super::t3_overlay_tip(&store.list()).is_none());
     }
 }

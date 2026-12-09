@@ -1,6 +1,6 @@
 Machines
 2 machines · 1 reporting
-Add a machineGives you one command to paste on it. It installs mxtp and pairs it.
+Add a machineConnect another Mac, Linux computer, or iPhone to your Hub.
 Add a machine
 Status refreshes automatically every 10 s.
 Refresh status

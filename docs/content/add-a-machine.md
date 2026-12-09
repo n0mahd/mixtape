@@ -15,19 +15,28 @@ Every machine and user account whose agents Mixtape should manage runs `mxtp` â€
 - **`git`** installed. Machines fetch pinned file trees directly from the hub, so they do not need git credentials for your knowledge repo unless you share memory via git directly.
 - **Matching build on the hub:** `<state_dir>/dist/mxtp-<os>-<cpu>` present on the hub (done automatically by `deploy/get.sh`).
 
-## Three ways to pair a machine
+## Ways to pair a machine
 
-### 1. Directly on the machine (hub UI)
+### 1. Mixtape Desktop or iPhone (recommended)
 
-Sign in to the hub, open **Machines**, press **Add a machine**, and run the command it prints on the target machine:
+Sign in to the hub, open **Machines**, and press **Add a machine**:
+
+1. **Mac or Linux desktop:** install **Mixtape Desktop** from [mxtp.dev/download](https://mxtp.dev/download/), then paste the **Hub address** and **Pairing code** shown on the page (or click **Open in Mixtape Desktop** to launch the `mixtape://pair?...` deep link directly).
+2. **iPhone or iPad:** scan the **Pair an iPhone** QR code shown alongside the desktop steps with your iPhone's Camera or the Mixtape iOS app.
+
+Codes work once and expire after 15 minutes (letter case and dashes do not matter).
+
+### 2. Terminal or headless server
+
+Open **Terminal or headless server** inside the **Add a machine** card and run the command on the target machine:
 
 ```sh
 curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 ```
 
-Codes work once and expire after 15 minutes (letter case and dashes do not matter).
+### 3. Over SSH from another computer
 
-### 2. Over SSH from another computer
+Open **Other ways** beneath the **Add a machine** card to copy the SSH command:
 
 ```sh
 ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D'
@@ -35,7 +44,7 @@ ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7
 
 Keep the single quotes so the pipeline executes on the remote machine.
 
-### 3. One-command remote install with `mxtp machines add`
+### 4. One-command remote install with `mxtp machines add`
 
 On a workstation where you have saved a CLI token (`mxtp login <hub-url>`), run:
 

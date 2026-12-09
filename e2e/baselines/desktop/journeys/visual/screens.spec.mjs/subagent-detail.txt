@@ -6,6 +6,6 @@ AgentsClaude Code
 Fileagents/reviewer.md
 Links~/.claude/agents/reviewer.md
 Delete subagent
-Delete reviewer? Git keeps the history, and mxtp removes its link from your machines.
+Delete reviewer? Git keeps the history, and Mixtape removes it from your machines.
 Delete
 All subagents

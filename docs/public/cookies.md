@@ -21,11 +21,15 @@ Cookie values never go in git, a signed update, a hub page, the CLI's output or 
 
 1. On the hub, open **Settings → Cookies** and turn it on. This needs a fresh passkey tap.
 2. Open the **Cookies** page (`/cookies`). Under **Machines**, give each machine a role: **Off**, **Shares sign-ins**, **Receives sign-ins** or **Both**. For a sharing machine, pick which browser to read.
-3. On each **sharing** machine, give that machine's own local consent (below).
+3. On each **sharing** machine, approve sharing in **Mixtape Desktop → This machine → Share this browser's sign-ins** (or via the terminal command below).
 
-Reading a sharing browser needs **both keys**: the role you gave it on the hub, and its own local consent in `client.toml`. Receiving sign-ins is controlled directly from the hub — once a machine's role is **Receives sign-ins** or **Both**, open a synced Chromium browser there with `mxtp cookies launch` (no local `--sink` consent step is required). The **Machines** list on `/cookies` shows local sharing consent, receiving status, and an inline next-step hint whenever a machine still needs sharing consent, keyring access, or an open synced Chromium browser.
+Reading a sharing browser needs **both keys**: the role you gave it on the hub, and its own local consent in `client.toml`. Receiving sign-ins is controlled directly from the hub — once a machine's role is **Receives sign-ins** or **Both**, open a synced browser from **Mixtape Desktop → This machine → Open synced browser** (or `mxtp cookies launch` in a terminal; no local `--sink` consent step is required). When viewing `/cookies` inside Mixtape Desktop, the matching machine's row offers a direct **Share sign-ins from this machine** or **Open synced browser** button, with a collapsed **CLI** fallback alongside it.
 
 ### On a source machine
+
+In **Mixtape Desktop**, click **Share sign-ins from this machine** on `/cookies` (or open **This machine** from the tray/menu bar and turn on **Share this browser's sign-ins**).
+
+From a terminal on a headless machine:
 
 ```sh
 mxtp cookies enable --source
@@ -40,7 +44,7 @@ mxtp cookies enable --source --browser chrome:Default
 
 ### On a sink machine
 
-Once the machine's role on the hub is **Receives sign-ins** or **Both**, open a dedicated Chromium browser with its local DevTools port on:
+Once the machine's role on the hub is **Receives sign-ins** or **Both**, click **Open synced browser** in **Mixtape Desktop** (from `/cookies` or **This machine**), or start a dedicated Chromium browser with its local DevTools port on from a terminal:
 
 ```sh
 mxtp cookies launch                         # opens Chrome/Chromium/Brave/Edge on port 9223 with its own profile

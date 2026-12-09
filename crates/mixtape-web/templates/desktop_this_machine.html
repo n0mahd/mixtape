@@ -4,10 +4,28 @@
   <div class="section-head"><h2 id="this-machine-fallback">Open This machine</h2></div>
   <div class="setting-row">
     <span class="row-main">
-      <span class="row-name plain">Local consent lives on each machine</span>
-      <span class="row-desc">Click the <strong>Mixtape</strong> icon in your system tray and choose <strong>This machine</strong> (or update Mixtape desktop to open it straight from this button). To let this machine share browser sign-ins from a terminal, run <code class="mono">mxtp cookies enable --source</code>. Machines that receive sign-ins are controlled from the hub (open a synced browser with <code class="mono">mxtp cookies launch</code>).</span>
+      <span class="row-name plain">Browser sign-in controls live in Mixtape Desktop</span>
+      <span class="row-desc">Click the <strong>Mixtape</strong> icon in your system tray or menu bar and choose <strong>This machine</strong> to approve sharing browser sign-ins or open a synced browser. (Update Mixtape Desktop if this button didn't open it directly.)</span>
     </span>
     <a class="button-plain" href="/cookies">Back to Cookies</a>
   </div>
+  <details class="row">
+    <summary>
+      <span class="row-main"><span class="row-name">Use the terminal instead</span><span class="row-desc">Commands for headless machines or setups without Mixtape Desktop.</span></span>
+      <span class="chev" aria-hidden="true"></span>
+    </summary>
+    <div class="drawer">
+      <p class="editor-note">Approve sharing browser sign-ins from this machine:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp cookies enable --source</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies enable --source">Copy</button>
+      </div>
+      <p class="editor-note">Open a synced browser on a machine that receives sign-ins:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp cookies launch</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies launch">Copy</button>
+      </div>
+    </div>
+  </details>
 </section>
 {% endblock %}

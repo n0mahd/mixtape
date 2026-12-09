@@ -2013,7 +2013,8 @@ async fn hub_toml_locked_public_settings_cannot_be_overwritten_from_ui() {
     assert_eq!(on.status, StatusCode::SEE_OTHER);
 
     let settings = send(&hub.app, mget(&hub, "/settings")).await.text();
-    assert!(settings.contains("Set in hub.toml"), "{settings}");
+    assert!(settings.contains("Set in server config"), "{settings}");
+    assert!(settings.contains("Configured in hub.toml"), "{settings}");
     assert!(
         !settings.contains("action=\"/settings/artifacts/public\""),
         "fully file-locked config shows read-only rows"

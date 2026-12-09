@@ -1668,12 +1668,16 @@ pub(crate) async fn pair_code(
         return crate::machines_page(&s, &headers, crate::MachinesView::default()).await;
     }
     let code = issue_pairing_code(&w)?;
-    let pair_qr_svg = crate::qr::svg(&crate::qr::pair_uri(w.origin(), &code));
+    let pair_deep_link = crate::qr::pair_uri(w.origin(), &code);
+    let pair_qr_svg = crate::qr::svg(&pair_deep_link);
     crate::machines_page(
         &s,
         &headers,
         crate::MachinesView {
             pair_command: Some(install_command(w.origin(), &code)),
+            pair_code: Some(code),
+            pair_hub_url: Some(w.origin().to_owned()),
+            pair_deep_link: Some(pair_deep_link),
             pair_qr_svg,
             ..Default::default()
         },
@@ -2856,8 +2860,11 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(hub.home.join("state/dist")).unwrap();
         let (status, page) = call(&hub.app, hub.get("/machines")).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("No mxtp builds yet"), "{page}");
-        assert!(page.contains("Give the hub mxtp builds to hand out"));
+        assert!(
+            page.contains("No client updates built on this hub yet."),
+            "{page}"
+        );
+        assert!(page.contains("install-hub/#providing-mxtp-builds-to-hand-out"));
         for absent in [
             "action=\"/machines/pair\"",
             "action=\"/machines/pair/ssh\"",
@@ -2872,7 +2879,7 @@ pub(crate) mod tests {
         let (status, page) = call(&hub.app, post_form(&hub, "/machines/pair", body)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!page.contains("/install | sh"), "no code issued");
-        assert!(page.contains("No mxtp builds yet"));
+        assert!(page.contains("No client updates built on this hub yet."));
 
         let req = admin_req(Request::post("/api/admin/pair-code"), &cli_token)
             .body(Body::empty())
@@ -4087,6 +4094,10 @@ pub(crate) mod tests {
             "one Add a machine button"
         );
         assert!(page.contains(">Add a machine</button>"), "{page}");
+        assert!(
+            page.contains("Connect another Mac, Linux computer, or iPhone to your Hub."),
+            "{page}"
+        );
         for absent in [
             "action=\"/machines/add\"",
             "Track a machine",
@@ -4100,13 +4111,26 @@ pub(crate) mod tests {
             );
         }
 
-        // Pressing Add a machine issues the single command with Copy and closed Other ways.
+        // Pressing Add a machine opens app-first Mixtape Desktop instructions with structured
+        // hub URL, pairing code, deep link, QR code, and collapsed Terminal + Other ways.
         let (status, page) = call(
             &hub.app,
             post_form(&hub, "/machines/pair", format!("csrf={}", hub.csrf)),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Mixtape Desktop"), "{page}");
+        assert!(page.contains("https://mxtp.dev/download/"), "{page}");
+        assert!(
+            page.contains(&format!("data-pair-hub>{ORIGIN}</code>")),
+            "{page}"
+        );
+        assert!(page.contains("data-pair-code>"), "{page}");
+        assert!(page.contains("href=\"mixtape://pair?hub="), "{page}");
+        assert!(
+            page.contains(r#"<details class="row pair-terminal">"#),
+            "Terminal section starts collapsed: {page}"
+        );
         assert!(
             page.contains(&format!("curl -fsSL {ORIGIN}/install | sh -s -- ")),
             "{page}"
@@ -4127,6 +4151,76 @@ pub(crate) mod tests {
         hub.writer().machines.add("laptop").unwrap();
         let (_, page) = call(&hub.app, hub.get("/machines")).await;
         assert!(page.contains("2 machines · 1 reporting"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn machines_page_shows_t3_discovery_tip_only_until_overlay_enabled() {
+        let hub = SendHub::new();
+        let client = hub.writer().clients.pair("studio", "dev", None).unwrap();
+        let t3_report = |overlay_enabled: bool| mixtape_core::distribution::Report {
+            release: Some(1),
+            at: crate::clients::now(),
+            harnesses: vec![mixtape_core::distribution::HarnessReport {
+                kind: mixtape_core::kernel::HarnessKind::T3,
+                present: true,
+                skills_from_mixtape: 0,
+                skills_outside: 0,
+                broken: 0,
+                instructions: "none".to_owned(),
+                hooks_managed: 0,
+                agents_from_mixtape: 0,
+                mcp_from_mixtape: 0,
+                mcp_servers: Vec::new(),
+                mcp_by_hand: Vec::new(),
+            }],
+            t3_overlay_enabled: overlay_enabled,
+            ..Default::default()
+        };
+
+        // Without T3 report: no discovery tip.
+        let (_, page) = call(&hub.app, hub.get("/machines")).await;
+        assert!(
+            !page.contains("mixtape.t3DiscoveryTipDismissed"),
+            "no tip before T3 report: {page}"
+        );
+
+        // T3 detected without overlay enabled: shows dismissible tip + CLI disclosure.
+        hub.writer()
+            .clients
+            .record(
+                &client.id,
+                Some(t3_report(false)),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        let (_, page) = call(&hub.app, hub.get("/machines")).await;
+        assert!(page.contains("mixtape.t3DiscoveryTipDismissed"), "{page}");
+        assert!(page.contains("T3 Code detected on studio"), "{page}");
+        assert!(page.contains("mxtp t3-overlay enable"), "{page}");
+        assert!(page.contains("/home-tip.js"), "{page}");
+
+        // Signed-out visitor never sees the tip.
+        let req = Request::get("/machines")
+            .header("tailscale-user-login", LOGIN)
+            .body(Body::empty())
+            .unwrap();
+        let (_, anon) = call(&hub.app, req).await;
+        assert!(!anon.contains("mixtape.t3DiscoveryTipDismissed"), "{anon}");
+
+        // Once studio enables the overlay, the tip disappears.
+        hub.writer()
+            .clients
+            .record(
+                &client.id,
+                Some(t3_report(true)),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        let (_, page) = call(&hub.app, hub.get("/machines")).await;
+        assert!(
+            !page.contains("mixtape.t3DiscoveryTipDismissed"),
+            "tip clears once overlay is enabled: {page}"
+        );
     }
 
     #[tokio::test]

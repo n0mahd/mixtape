@@ -618,6 +618,10 @@ fn make_report(
             .map(shown)
             .collect(),
         overrides: crate::overrides::load(&paths.overrides).unwrap_or_default(),
+        t3_overlay_enabled: report::t3_overlay_enabled(
+            &paths.home,
+            &crate::config::T3Config::load(&paths.config).unwrap_or_default(),
+        ),
     }
 }
 
