@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "passkey-prompt",
+  "description": "Local native passkey unlock modal: fetches prompt context and submits or cancels the unlock PIN. Zero hub or dashboard permissions.",
+  "windows": ["passkey-prompt"],
+  "permissions": [
+    "allow-passkey-prompt-info",
+    "allow-passkey-prompt-submit",
+    "allow-passkey-prompt-cancel"
+  ]
+}

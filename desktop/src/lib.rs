@@ -1,15 +1,20 @@
 //! Mixtape for the desktop: a tray icon, the hub itself in the main window once this
-//! machine is paired (decision "The desktop app shows the hub itself and signs in through the browser"), and a small "This machine" window that pairs it and
-//! shows how it syncs. It holds no Mixtape logic of its own: it runs the real `mixtaped` for
-//! everything that changes something here, and reads mixtaped's files (never its token) for
-//! what it shows. Passkeys run in the system browser, never in a window of this app
-//! (`documents/local-mixtape.md`).
+//! machine is paired, a native pure-Rust WebAuthn passkey authenticator exposed solely to
+//! the paired hub window over scoped Tauri v2 IPC (`desktop/capabilities/hub-passkey.json`),
+//! and a small "This machine" window that pairs it and shows how it syncs.
+//!
+//! For machine sync it holds no Mixtape logic of its own: it runs the real `mxtp` binary
+//! for everything that changes this machine, and reads mixtaped's files (never its token)
+//! for what it shows.
 
 pub mod agents;
 pub mod app;
 pub mod browser;
 pub mod hub_window;
+pub mod linux_helper;
 pub mod pairing;
+pub mod passkey;
+pub mod passkey_prompt;
 pub mod process;
 pub mod services;
 pub mod setup;

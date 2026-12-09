@@ -9,6 +9,8 @@
       "ui/app.css",
       "ui/app.js",
       "ui/theme.js",
+      "ui/passkey-prompt.html",
+      "ui/passkey-prompt.js",
       "../crates/mixtape-web/static/mark.svg",
       "../crates/mixtape-web/static/fonts/inter.woff2",
       "../crates/mixtape-web/static/fonts/alfa-slab-one.woff2",

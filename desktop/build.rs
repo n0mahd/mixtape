@@ -16,6 +16,12 @@ fn main() {
             "launch_cookie_browser",
             "hub_setup_checks",
             "open_hub_first_run",
+            "passkey_status",
+            "passkey_create",
+            "passkey_get",
+            "passkey_prompt_info",
+            "passkey_prompt_submit",
+            "passkey_prompt_cancel",
         ]),
     ))
     .expect("tauri build step");

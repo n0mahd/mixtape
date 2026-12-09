@@ -514,15 +514,59 @@ project_roots = ["~/Projects"]
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let app_rs = std::fs::read_to_string(root.join("src/app.rs")).unwrap();
         let build_rs = std::fs::read_to_string(root.join("build.rs")).unwrap();
-        let cap_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(root.join("capabilities/default.json")).unwrap(),
-        )
-        .unwrap();
-        let perms: Vec<&str> = cap_json["permissions"]
-            .as_array()
-            .unwrap()
+        let load_cap = |name: &str| -> (Vec<String>, Vec<String>) {
+            let cap_json: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(root.join("capabilities").join(name)).unwrap(),
+            )
+            .unwrap();
+            let windows = cap_json["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            let perms = cap_json["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            (windows, perms)
+        };
+
+        let (main_wins, main_perms) = load_cap("default.json");
+        let (hub_wins, hub_perms) = load_cap("hub-passkey.json");
+        let (prompt_wins, prompt_perms) = load_cap("passkey-prompt.json");
+
+        assert_eq!(main_wins, vec!["main"]);
+        assert_eq!(hub_wins, vec!["hub"]);
+        assert_eq!(prompt_wins, vec!["passkey-prompt"]);
+
+        // Strict cross-window isolation: hub receives ONLY the 3 passkey IPC commands.
+        assert_eq!(
+            hub_perms,
+            vec![
+                "allow-passkey-status",
+                "allow-passkey-create",
+                "allow-passkey-get",
+            ]
+        );
+        assert!(
+            main_perms.iter().all(|p| !p.starts_with("allow-passkey-")),
+            "dashboard capability must not hold passkey commands"
+        );
+        assert!(
+            prompt_perms
+                .iter()
+                .all(|p| p.starts_with("allow-passkey-prompt-")),
+            "prompt capability must hold only passkey-prompt commands"
+        );
+
+        let all_perms: Vec<&str> = main_perms
             .iter()
-            .filter_map(|v| v.as_str())
+            .chain(&hub_perms)
+            .chain(&prompt_perms)
+            .map(String::as_str)
             .collect();
 
         let start =
@@ -541,8 +585,8 @@ project_roots = ["~/Projects"]
             );
             let perm = format!("allow-{}", cmd.replace('_', "-"));
             assert!(
-                perms.contains(&perm.as_str()),
-                "permission `{perm}` missing from desktop/capabilities/default.json"
+                all_perms.contains(&perm.as_str()),
+                "permission `{perm}` missing from desktop/capabilities/*.json"
             );
         }
     }
