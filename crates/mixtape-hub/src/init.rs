@@ -311,8 +311,9 @@ pub fn run_init(home: &Path, args: &[String]) -> Result<InitReport, String> {
         toml::from_str(&toml_text).map_err(|e| format!("generated config isn't valid: {e}"))?;
     validate_config(&parsed)?;
 
-    // If a tunnel token_file already exists on disk, verify its 0600 permissions now; if
-    // it doesn't exist yet, remind the operator to create it mode 0600 before starting.
+    // If a tunnel token_file already exists on disk (including a dangling symlink), verify
+    // it now; if it doesn't exist yet, remind the operator to create it mode 0600 before
+    // starting.
     let mut token_file_reminder = None;
     if let Some(
         InitTunnel::CloudflareFile(raw_path)
@@ -323,10 +324,19 @@ pub fn run_init(home: &Path, args: &[String]) -> Result<InitReport, String> {
     ) = &opts.tunnel
     {
         let resolved = expand(home, raw_path);
-        if resolved.exists() {
-            let _ = read_token_file(&resolved)?;
-        } else {
-            token_file_reminder = Some(resolved);
+        match resolved.symlink_metadata() {
+            Ok(_) => {
+                let _ = read_token_file(&resolved)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                token_file_reminder = Some(resolved);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "can't inspect tunnel token file {}: {e}",
+                    resolved.display()
+                ));
+            }
         }
     }
 

@@ -931,3 +931,187 @@ async fn relay_connects_over_bracketed_ipv6_loopback() {
     let _ = relay_stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
 }
+
+#[test]
+fn hub_init_rejects_dangling_symlink_token_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("hub.toml");
+    let dangling = tmp.path().join("dangling.token");
+    std::os::unix::fs::symlink(tmp.path().join("does-not-exist.token"), &dangling).unwrap();
+    assert!(!dangling.exists());
+    assert!(dangling.symlink_metadata().is_ok());
+
+    // Dangling symlink at Cloudflare token_file is caught cleanly.
+    let cf_err = run_init(
+        tmp.path(),
+        &vec_args(&[
+            "--public-url",
+            "https://hub.example.com",
+            "--tunnel-cloudflare-token-file",
+            dangling.to_str().unwrap(),
+            "--config",
+            cfg.to_str().unwrap(),
+        ]),
+    )
+    .unwrap_err();
+    assert!(cf_err.contains("symlink"), "{cf_err}");
+    assert!(!cfg.exists(), "dangling symlink must not write hub.toml");
+
+    // Dangling symlink at Relay token_file is also caught cleanly.
+    let relay_err = run_init(
+        tmp.path(),
+        &vec_args(&[
+            "--public-url",
+            "https://alice.hub.example.com",
+            "--relay-url",
+            "https://relay.example.com",
+            "--relay-subdomain",
+            "alice",
+            "--relay-token-file",
+            dangling.to_str().unwrap(),
+            "--config",
+            cfg.to_str().unwrap(),
+        ]),
+    )
+    .unwrap_err();
+    assert!(relay_err.contains("symlink"), "{relay_err}");
+    assert!(!cfg.exists(), "dangling symlink must not write hub.toml");
+
+    // A genuinely missing token_file still succeeds and emits a reminder.
+    let missing = tmp.path().join("future.token");
+    let report = run_init(
+        tmp.path(),
+        &vec_args(&[
+            "--public-url",
+            "https://alice.hub.example.com",
+            "--relay-url",
+            "https://relay.example.com",
+            "--relay-subdomain",
+            "alice",
+            "--relay-token-file",
+            missing.to_str().unwrap(),
+            "--config",
+            cfg.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        report.token_file_reminder.as_deref(),
+        Some(missing.as_path())
+    );
+}
+
+#[tokio::test]
+async fn relay_tunnel_shuts_down_promptly_under_active_flood_and_short_pings() {
+    use axum::body::Body;
+    use axum::response::Response;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "shutdown-ping-token-012345";
+    let tokens = TokenStore::from_digests([("alice", hash_token_hex(token))]).unwrap();
+    let mut relay_cfg = RelayConfig::new("hub.example.test", tokens).unwrap();
+    relay_cfg.ping_interval = Duration::from_millis(60);
+    relay_cfg.pong_timeout = Duration::from_secs(2);
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let (relay_stop_tx, relay_stop_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(async move {
+        serve_relay(relay_listener, relay_cfg, relay_stop_rx)
+            .await
+            .unwrap();
+    });
+
+    // Upstream continuously emits chunks so the hub tunnel outbox stays busy during shutdown.
+    let upstream_app = axum::Router::new()
+        .route("/ok", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/stream",
+            axum::routing::get(|| async {
+                let (tx, rx) =
+                    tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+                tokio::spawn(async move {
+                    let chunk = bytes::Bytes::from(vec![b'X'; 16 * 1024]);
+                    while tx.send(Ok(chunk.clone())).await.is_ok() {}
+                });
+                let stream = futures_util::stream::unfold(rx, |mut r| async move {
+                    r.recv().await.map(|item| (item, r))
+                });
+                Response::builder().body(Body::from_stream(stream)).unwrap()
+            }),
+        );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let (up_stop_tx, mut up_stop_rx) = watch::channel(false);
+    let up_task = tokio::spawn(async move {
+        axum::serve(up_listener, upstream_app)
+            .with_graceful_shutdown(async move {
+                let _ = up_stop_rx.wait_for(|v| *v).await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let tok_file = tmp.path().join("alice.token");
+    write_mode(&tok_file, token, 0o600);
+    let relay_base = format!("http://{relay_addr}");
+    let prepared = PreparedTunnel::prepare(
+        tmp.path(),
+        &TunnelConfig::Relay {
+            relay_url: relay_base.clone(),
+            subdomain: "alice".to_owned(),
+            token_file: tok_file.to_str().unwrap().to_owned(),
+        },
+    )
+    .unwrap();
+    let (tun_stop_tx, tun_stop_rx) = watch::channel(false);
+    let tun_task = prepared.spawn(up_addr, tun_stop_rx);
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut online = false;
+    for _ in 0..40 {
+        let r = http
+            .get(format!("{relay_base}/ok"))
+            .header("host", "alice.hub.example.test")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == reqwest::StatusCode::OK {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(online, "tunnel failed to connect");
+
+    // Let several ping/pong heartbeats elapse and confirm tunnel stays healthy.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let alive = http
+        .get(format!("{relay_base}/ok"))
+        .header("host", "alice.hub.example.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alive.status(), reqwest::StatusCode::OK);
+
+    // Start a streaming download without draining its body to saturate the tunnel outbox,
+    // then trigger shutdown and confirm `tun_task` exits promptly without hanging.
+    let _stalled_resp = http
+        .get(format!("{relay_base}/stream"))
+        .header("host", "alice.hub.example.test")
+        .send()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let _ = tun_stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), tun_task)
+        .await
+        .expect("tunnel shutdown must not hang under full outbox")
+        .unwrap();
+
+    let _ = up_stop_tx.send(true);
+    let _ = relay_stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), up_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
