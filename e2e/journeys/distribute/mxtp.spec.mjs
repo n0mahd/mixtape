@@ -5,7 +5,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
+import { test, expect, shot, manualReview, allowConsole } from "../../lib/owner.mjs";
 import { machine, startHub, stopHub } from "../../lib/world.mjs";
 import {
   mxtp,
@@ -257,6 +257,7 @@ test("hub down: harness files stay, mxtp says why, and recovers when the hub is 
   const files = harnessFiles(m);
   const state = m.read(".local/state/mixtape-client/state.json");
 
+  allowConsole(owner, /status of 502/);
   await stopHub(world);
   try {
     const down = await mxtp(m, ["run"]);

@@ -92,6 +92,7 @@ crate::change::csrf_field!(SwitchForm);
 
 /// POST /settings/subagents: turns the Subagents section on or off.
 pub(crate) async fn settings_save(
+    State(s): State<AppState>,
     headers: HeaderMap,
     Owner {
         w, body: Form(f), ..
@@ -113,6 +114,7 @@ pub(crate) async fn settings_save(
     }) {
         return Ok(crate::change::form_error(&headers, AppError::Bad(e)));
     }
+    s.ui_events.bump();
     let next = if f.next.is_empty() {
         "/settings#subagents".to_owned()
     } else {

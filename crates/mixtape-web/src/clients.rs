@@ -301,6 +301,17 @@ impl Clients {
     /// # Errors
     /// If the list can't be saved.
     pub fn record(&self, id: &str, report: Option<Report>, build: &Build) -> Result<(), String> {
+        self.record_at(id, report, build, now()).map(|_| ())
+    }
+
+    /// Like [`Self::record`], also returning whether the report or client build actually
+    /// changed (so callers can notify live UIs without firing on idle heartbeats).
+    pub(crate) fn record_news(
+        &self,
+        id: &str,
+        report: Option<Report>,
+        build: &Build,
+    ) -> Result<bool, String> {
         self.record_at(id, report, build, now())
     }
 
@@ -310,7 +321,7 @@ impl Clients {
         report: Option<Report>,
         build: &Build,
         now: u64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut list = self.lock();
         let Some(client) = list.iter_mut().find(|c| c.id == id) else {
             return Err("unknown client".to_owned());
@@ -347,9 +358,9 @@ impl Clients {
             .saved_seen
             .is_some_and(|t| now.saturating_sub(t) < SEEN_EVERY);
         if !news && recent {
-            return Ok(());
+            return Ok(false);
         }
-        self.save(&mut list)
+        self.save(&mut list).map(|()| news)
     }
 
     /// Forgets a machine; its token stops working.

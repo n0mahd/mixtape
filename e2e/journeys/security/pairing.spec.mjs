@@ -3,7 +3,7 @@
 // and twenty wrong codes void every outstanding code.
 
 import crypto from "node:crypto";
-import { test, expect, shot } from "../../lib/owner.mjs";
+import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import { advanceClock, mxtp, pairCodeFromUi, pairedMachine, request, restartHubWithClock } from "../../lib/security.mjs";
 
@@ -29,6 +29,7 @@ async function expectPairRefused(world, name, code) {
 }
 
 test("five wrong codes in a minute refuse even a valid code; twenty void every code", async ({ owner, world }) => {
+  allowConsole(owner, /status of 502/);
   await restartHubWithClock(world);
   const code = await pairCodeFromUi(owner);
   expect(code).toMatch(/^[0-9A-Z]{4}-[0-9A-Z]{6}$/);
@@ -78,6 +79,7 @@ test("a pairing code works once, wrong codes get nothing, wrong hub address does
   await pairedMachine(world, "desk", fresh);
 
   // 15-minute expiry (decision 0034: session survives a restart too).
+  allowConsole(owner, /status of 502/);
   await restartHubWithClock(world, { keepClock: true });
   const late = await pairCodeFromUi(owner);
   const inTime = await pairCodeFromUi(owner);

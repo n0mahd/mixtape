@@ -61,6 +61,9 @@ type Done<T> = Result<(T, bool), StoreError>;
 pub(crate) struct Pushed {
     pub accepted: usize,
     pub dropped: usize,
+    /// True when machine metadata, observed domains/counts, or sealed cookie entries
+    /// actually changed (false when only `last_push` timestamp updated).
+    pub changed: bool,
 }
 
 /// Normalizes a domain or pasted website URL (`https://github.com/settings` → `github.com`).
@@ -181,7 +184,8 @@ pub(crate) fn prune_seen_for_policy(idx: &mut Index, hard: &[&str]) -> bool {
 
 /// Records which domains `client` has cookies for (counts only), and forgets it for the
 /// ones it no longer lists. In Allowlist mode, non-allowlisted domains are dropped without
-/// ever being stored. Answers the domains it listed and kept.
+/// ever being stored. Answers `(domains, changed)` where `changed` is true only if the
+/// observed domain set or per-client cookie counts changed (not just the timestamp).
 fn record_seen(
     idx: &mut Index,
     cx: &Ctx<'_>,
@@ -189,9 +193,10 @@ fn record_seen(
     seen: &[mixtape_core::cookies::SeenDomain],
     partial: bool,
     allow_empty_snapshot: bool,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, bool) {
     // What the source has, counts only.
     let mut seen_now = BTreeSet::new();
+    let mut changed = false;
     for s in seen {
         let Ok(d) = core::normalize_domain(&s.domain) else {
             continue;
@@ -199,23 +204,28 @@ fn record_seen(
         if !idx.policy.may_observe(&d, &cx.hard) {
             continue;
         }
-        let e = idx.seen.entry(d.clone()).or_insert_with(|| Seen {
-            first: cx.now,
-            ..Seen::default()
+        let e = idx.seen.entry(d.clone()).or_insert_with(|| {
+            changed = true;
+            Seen {
+                first: cx.now,
+                ..Seen::default()
+            }
         });
-        e.by.insert(client.to_owned(), s.cookies);
+        if e.by.insert(client.to_owned(), s.cookies) != Some(s.cookies) {
+            changed = true;
+        }
         e.last = cx.now;
         seen_now.insert(d);
     }
     if !partial && (!seen_now.is_empty() || allow_empty_snapshot) {
         for (d, s) in &mut idx.seen {
-            if !seen_now.contains(d) {
-                s.by.remove(client);
+            if !seen_now.contains(d) && s.by.remove(client).is_some() {
+                changed = true;
             }
         }
     }
 
-    seen_now
+    (seen_now, changed)
 }
 
 /// A domain's sealed bundle, or None when there is none or its file can't be read or
@@ -307,14 +317,22 @@ pub(crate) fn push(
     let mut persist = prune_seen_for_policy(idx, &cx.hard);
     let (changed_machine, capture) = update_machine(idx, client, req);
     persist |= changed_machine;
+    let mut state_changed = persist;
     let Some(cookies) = req.cookies.take() else {
-        return Ok((Pushed::default(), persist));
+        return Ok((
+            Pushed {
+                changed: state_changed,
+                ..Pushed::default()
+            },
+            persist,
+        ));
     };
     if !capture {
         return Ok((
             Pushed {
                 accepted: 0,
                 dropped: cookies.len(),
+                changed: state_changed,
             },
             persist,
         ));
@@ -331,7 +349,7 @@ pub(crate) fn push(
     }
     persist = true;
 
-    let seen_now = record_seen(
+    let (seen_now, seen_changed) = record_seen(
         idx,
         cx,
         client,
@@ -339,6 +357,7 @@ pub(crate) fn push(
         req.partial,
         idx.policy.mode == Mode::Allowlist && cookies.is_empty(),
     );
+    state_changed |= seen_changed;
     let empty_allowlist_snapshot =
         idx.policy.mode == Mode::Allowlist && cookies.is_empty() && seen_now.is_empty();
 
@@ -382,24 +401,41 @@ pub(crate) fn push(
     }
     // A domain this source sent before that its browser no longer has (full snapshots only).
     if !req.partial && (!seen_now.is_empty() || empty_allowlist_snapshot) {
-        let gone: Vec<String> = idx
-            .domains
-            .iter()
-            .filter(|(d, e)| e.source == client && !pushed.contains(*d) && !seen_now.contains(*d))
-            .map(|(d, _)| d.clone())
-            .collect();
-        if !gone.is_empty() {
-            if !changed {
-                bump(idx);
-            }
-            for d in &gone {
-                purge(idx, cx, d)?;
-            }
-        }
+        changed |= purge_gone_domains(idx, cx, client, &pushed, &seen_now, changed)?;
     }
+    let seen_before_tidy = idx.seen.len();
     tidy_seen(idx, &cx.hard);
+    state_changed |= idx.seen.len() != seen_before_tidy;
     prune(idx, cx.now);
+    out.changed = state_changed || changed;
     Ok((out, persist))
+}
+
+/// Drops domains `client` used to own that are absent from its latest full snapshot.
+fn purge_gone_domains(
+    idx: &mut Index,
+    cx: &Ctx<'_>,
+    client: &str,
+    pushed: &BTreeSet<String>,
+    seen_now: &BTreeSet<String>,
+    already_bumped: bool,
+) -> Result<bool, StoreError> {
+    let gone: Vec<String> = idx
+        .domains
+        .iter()
+        .filter(|(d, e)| e.source == client && !pushed.contains(*d) && !seen_now.contains(*d))
+        .map(|(d, _)| d.clone())
+        .collect();
+    if gone.is_empty() {
+        return Ok(false);
+    }
+    if !already_bumped {
+        bump(idx);
+    }
+    for d in &gone {
+        purge(idx, cx, d)?;
+    }
+    Ok(true)
 }
 
 /// Forgets seen domains no source has any more and Mixtape holds nothing of (plus anything

@@ -338,11 +338,14 @@ pub(crate) async fn api_token(State(s): State<AppState>, headers: HeaderMap) -> 
         return (StatusCode::UNAUTHORIZED, "Unknown client token.\n").into_response();
     };
     match gw.tokens.issue(&client.id, &client.machine, &client.user) {
-        Ok(token) => Json(Issued {
-            token,
-            url: format!("{}/gateway/", w.origin()),
-        })
-        .into_response(),
+        Ok(token) => {
+            s.ui_events.bump();
+            Json(Issued {
+                token,
+                url: format!("{}/gateway/", w.origin()),
+            })
+            .into_response()
+        }
         Err(mixtape_gateway::tokens::IssueError::Revoked) => (
             StatusCode::FORBIDDEN,
             "This machine's gateway token was revoked. Pair it again to get a new one.\n",
@@ -385,6 +388,7 @@ pub(crate) async fn revoke(
         return Err(crate::AppError::NotFound);
     };
     gw.tokens.revoke(&id).map_err(crate::AppError::Bad)?;
+    s.ui_events.bump();
     tracing::warn!("gateway token revoked for client {id}");
     Ok(Redirect::to("/machines?flash=revoked").into_response())
 }

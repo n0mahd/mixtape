@@ -1081,6 +1081,7 @@ pub(crate) async fn finish(
     if let Some(session_key) = w.auth.session_key(&headers) {
         w.auth.mark_verified(&session_key);
     }
+    s.ui_events.bump();
     let released = match crate::distribute::try_auto_release(&s).await {
         AutoReleaseOutcome::Released(n) => Some(n),
         _ => None,
@@ -1099,6 +1100,7 @@ pub(crate) async fn finish(
 /// revocation epoch and remembers the pause. Accepts CSRF via `X-Mixtape-CSRF` header or
 /// form `csrf` field; a form post returns to its local `next` (Settings by default).
 pub(crate) async fn revoke(
+    State(s): State<AppState>,
     headers: HeaderMap,
     Owner { w, body, .. }: Owner<Bytes>,
 ) -> Result<Response, AppError> {
@@ -1115,6 +1117,7 @@ pub(crate) async fn revoke(
             (StatusCode::INTERNAL_SERVER_ERROR, format!("{NOT_SAVED}\n")).into_response()
         });
     }
+    s.ui_events.bump();
     tracing::warn!("background sync paused");
     if wants_json(&headers) {
         Ok(Json(w.delegation.status(crate::clients::now())).into_response())

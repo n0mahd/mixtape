@@ -64,6 +64,7 @@ mod test_repo;
 mod tidy;
 pub mod tokens;
 pub mod trees;
+pub mod ui_events;
 mod updates;
 pub mod views;
 
@@ -179,6 +180,8 @@ pub struct AppState {
     artifact_rt: Arc<artifacts::Runtime>,
     /// True when serving in standalone [`Access::PasskeyOnly`] mode (set by [`router`]).
     passkey_only: bool,
+    /// Monotonic generation counter and broadcast channel for owner `/ui/events` SSE streams.
+    pub(crate) ui_events: ui_events::UiEvents,
 }
 
 impl AppState {
@@ -202,11 +205,12 @@ impl AppState {
                     Arc::new(gw)
                 })
         });
+        let ui_events = ui_events::UiEvents::new();
         let cookies = writer.as_ref().and_then(|w| {
             cookies::CookieHub::open(&w.state_dir, &w.origin)
                 .map_err(|e| tracing::warn!("cookie sync is off: {e}"))
                 .ok()
-                .map(Arc::new)
+                .map(|c| Arc::new(c.with_ui_events(ui_events.clone())))
         });
         Self {
             cookies,
@@ -221,6 +225,7 @@ impl AppState {
             artifacts: None,
             artifact_rt: Arc::new(artifacts::Runtime::new(ArtifactConfig::default())),
             passkey_only: false,
+            ui_events,
         }
     }
 
@@ -248,7 +253,10 @@ impl AppState {
                 config.public_url = persisted.public_url;
             }
         }
-        self.artifacts = Some(store);
+        self.artifacts = Some(ui_events::NotifyingArtifactStore::wrap(
+            store,
+            self.ui_events.clone(),
+        ));
         self.artifact_rt = Arc::new(artifacts::Runtime::new(config));
         self
     }
@@ -547,21 +555,23 @@ impl AppState {
         distribute::worker::watch(self)
     }
 
-    /// Ends every machine's wake stream (`GET /api/events`) and opens no more, so the
-    /// hub's graceful shutdown isn't held open by them. The hub calls this when it is
-    /// asked to stop.
+    /// Ends every machine's wake stream (`GET /api/events`) and every owner UI stream
+    /// (`GET /ui/events`) and opens no more, so the hub's graceful shutdown isn't held
+    /// open by them. The hub calls this when it is asked to stop.
     pub fn stop_events(&self) {
         if let Some(w) = &self.writer {
             w.wake.stop();
         }
+        self.ui_events.stop();
     }
 
     /// Marks every read of the store out of date, so the next page shows a change just
-    /// made. It waits for nothing (`snapshot::Slices::invalidate`); it stays `async` so
-    /// its callers needn't change.
+    /// made, and notifies open owner UI streams. It waits for nothing
+    /// (`snapshot::Slices::invalidate`); it stays `async` so its callers needn't change.
     #[allow(clippy::unused_async)]
     async fn invalidate(&self) {
         self.slices.invalidate();
+        self.ui_events.bump();
     }
 
     fn page(
@@ -945,6 +955,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
     assets::warm();
     Router::new()
         .route("/", get(overview))
+        .route("/ui/events", get(ui_events::ui_events))
         .merge(catalog_routes())
         .route("/memory", get(memory))
         .route("/memory/dream", post(dream::save))
@@ -1060,7 +1071,14 @@ fn passkey_only_exempt(method: &axum::http::Method, path: &str) -> bool {
     false
 }
 
-async fn require_login(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+async fn require_login(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) -> Response {
+    // Strip any client-supplied internal marker before deciding whether this safe GET
+    // page may opt into live refresh (`edit::decorate`).
+    req.headers_mut().remove(ui_events::ALLOW_LIVE_REFRESH);
+    if *req.method() == axum::http::Method::GET && ui_events::allow_live_refresh(req.uri().path()) {
+        req.headers_mut()
+            .insert(ui_events::ALLOW_LIVE_REFRESH, HeaderValue::from_static("1"));
+    }
     match &gate.access {
         Access::Tailscale { .. } => match gate.access.allows_tailscale(&req) {
             Ok(true) => next.run(req).await,
@@ -1097,7 +1115,8 @@ async fn require_login(State(gate): State<Arc<Gate>>, req: Request, next: Next) 
             if matches!(
                 *req.method(),
                 axum::http::Method::GET | axum::http::Method::HEAD
-            ) {
+            ) && req.uri().path() != "/ui/events"
+            {
                 let target = req
                     .uri()
                     .path_and_query()

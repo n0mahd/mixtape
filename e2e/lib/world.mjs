@@ -244,6 +244,9 @@ function startProxy(world) {
           r.pipe(res);
         },
       );
+      res.on("close", () => {
+        if (!res.writableEnded) up.destroy();
+      });
       up.on("error", () => {
         if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
         res.end("hub unreachable");

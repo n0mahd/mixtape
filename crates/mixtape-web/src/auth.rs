@@ -516,6 +516,17 @@ impl Auth {
         cookie(headers).map(|id| stored_key(&id))
     }
 
+    /// Whether a previously resolved session key is still live and unexpired.
+    #[must_use]
+    pub(crate) fn has_session_key(&self, key: &str) -> bool {
+        self.store.lock().is_ok_and(|store| {
+            store
+                .sessions
+                .get(key)
+                .is_some_and(|s| s.expires > crate::clients::now())
+        })
+    }
+
     /// The session's one-time notice, which is then gone.
     pub fn take_notice(&self, headers: &HeaderMap) -> Option<String> {
         let id = cookie(headers)?;

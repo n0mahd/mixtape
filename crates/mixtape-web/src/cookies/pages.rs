@@ -1070,6 +1070,7 @@ pub(crate) async fn toggle(
         }
         tracing::warn!("cookie sync turned off; the vault was emptied");
     }
+    s.ui_events.bump();
     Ok(done(&s, &headers, &next).await)
 }
 

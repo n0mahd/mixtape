@@ -283,6 +283,11 @@ pub(crate) fn decorate(page: &mut Page, state: &AppState, headers: &HeaderMap) {
         page.can_sign_in = true;
         if let Some(s) = w.auth.session(headers) {
             page.signed_in = true;
+            if headers.get(crate::ui_events::ALLOW_LIVE_REFRESH).is_some()
+                && headers.get(crate::fragments::INTERNAL).is_none()
+            {
+                page.ui_gen = Some(state.ui_events.current());
+            }
             // Masked afresh for this answer (`auth::mask_csrf`).
             page.csrf = auth::mask_csrf(&s.csrf);
             // The hub drawing a page for a save's fragments leaves the notice for the
@@ -760,6 +765,7 @@ pub(crate) async fn enrol_finish(
         Err(e) => return Err(AppError::Bad(e.to_string())),
     };
     tracing::warn!("passkey \"{}\" enrolled ({added_by})", key.name);
+    s.ui_events.bump();
     // A new owner (first run, or a setup link) checks the passkey once more right away:
     // that tap signs in and turns on background sync for good (decision 0108).
     let verify = !matches!(authority, Authority::Session(_))
@@ -920,6 +926,7 @@ fn sign_in_with_sync(
         .finish_ceremony(pending, bind, signature, w.origin(), &w.signer, now, false)
     {
         Ok(crate::delegation::Activated::On { .. }) => {
+            s.ui_events.bump();
             let state = s.clone();
             tokio::spawn(async move {
                 crate::distribute::try_auto_release(&state).await;
@@ -967,9 +974,11 @@ pub(crate) async fn signout(
 
 /// Ends every session, this one included: each browser signs in again with a passkey.
 pub(crate) async fn signout_everywhere(
+    State(s): State<AppState>,
     Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
     let ended = w.auth.end_all();
+    s.ui_events.bump();
     tracing::warn!("signed out everywhere ({ended} sessions)");
     let mut res = Redirect::to("/signin?next=/settings").into_response();
     res.headers_mut()
@@ -1314,6 +1323,7 @@ pub struct TokenForm {
 }
 
 pub(crate) async fn create_token(
+    State(s): State<AppState>,
     headers: HeaderMap,
     Owner {
         w, body: Form(f), ..
@@ -1330,6 +1340,7 @@ pub(crate) async fn create_token(
     }
     let flash = match w.tokens.create(&f.name) {
         Ok((record, raw)) => {
+            s.ui_events.bump();
             tracing::warn!("CLI token \"{}\" created", record.name);
             let new = NewToken {
                 name: record.name,
@@ -1352,10 +1363,12 @@ pub(crate) async fn create_token(
 }
 
 pub(crate) async fn remove_token(
+    State(s): State<AppState>,
     Path(id): Path<String>,
     Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
     w.tokens.remove(&id).map_err(AppError::Bad)?;
+    s.ui_events.bump();
     Ok(Redirect::to("/settings?flash=token_removed#cli-tokens").into_response())
 }
 
@@ -1368,6 +1381,7 @@ pub struct SettingsForm {
 }
 
 pub(crate) async fn settings_save(
+    State(s): State<AppState>,
     headers: HeaderMap,
     Owner {
         w, body: Form(f), ..
@@ -1379,6 +1393,7 @@ pub(crate) async fn settings_save(
     }) {
         return Ok(crate::change::form_error(&headers, AppError::Bad(e)));
     }
+    s.ui_events.bump();
     Ok(settings_saved(&headers, "/settings?flash=saved"))
 }
 
@@ -1409,6 +1424,7 @@ crate::change::csrf_field!(PasskeyWindowForm);
 /// clamps any active verification window. Lengthening requires a passkey confirmation grant
 /// (`settings:passkey-window`).
 pub(crate) async fn save_passkey_window(
+    State(s): State<AppState>,
     headers: HeaderMap,
     Owner {
         w, body: Form(f), ..
@@ -1443,6 +1459,7 @@ pub(crate) async fn save_passkey_window(
         }
         Err(auth::WindowUpdateError::Unavailable) => return Err(AppError::Internal),
     }
+    s.ui_events.bump();
     tracing::warn!(secs, "sensitive-action passkey verification window updated");
     Ok(settings_saved(
         &headers,
@@ -1453,10 +1470,12 @@ pub(crate) async fn save_passkey_window(
 /// `POST /settings/passkey-lock`: immediately clears the shared sensitive-action
 /// verification window across all active sessions.
 pub(crate) async fn lock_passkey_verification(
+    State(s): State<AppState>,
     headers: HeaderMap,
     Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
     w.auth.lock_verification();
+    s.ui_events.bump();
     tracing::warn!("sensitive-action passkey verification locked");
     Ok(settings_saved(&headers, "/settings?flash=locked#passkeys"))
 }
@@ -1472,6 +1491,7 @@ pub struct RemoveKeyForm {
 
 /// Removes a passkey after a fresh tap, and ends every session it opened.
 pub(crate) async fn remove_key(
+    State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Owner {
@@ -1494,6 +1514,7 @@ pub(crate) async fn remove_key(
             if let Err(e) = w.delegation.revoke() {
                 tracing::error!("{e}");
             }
+            s.ui_events.bump();
             tracing::warn!("passkey removed; {ended} of its sessions ended");
             "removed"
         }

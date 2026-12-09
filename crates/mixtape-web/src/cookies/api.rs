@@ -95,15 +95,16 @@ pub(crate) async fn sync(State(s): State<AppState>, headers: HeaderMap, body: By
     let id = client.id.clone();
     let hub2 = Arc::clone(&hub);
     let result = hub
-        .run(move |idx, cx| {
+        .run_with_notify(move |idx, cx| {
             let (pushed, persist) = if enabled {
                 super::store::push(idx, cx, &id, &mut req)?
             } else {
                 (super::store::Pushed::default(), false)
             };
+            let notify = pushed.changed;
             let policy = hub2.policy_answer(idx, &id, enabled);
             let answer = super::store::answer(idx, cx, &id, &req, policy, pushed);
-            Ok((answer.to_json(), persist))
+            Ok((answer.to_json(), persist, notify))
         })
         .await;
     let json = match result {
