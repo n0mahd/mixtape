@@ -19,6 +19,9 @@
     document.querySelectorAll("[data-theme-pick]").forEach(function (b) {
       b.setAttribute("aria-pressed", b.getAttribute("data-theme-pick") === mode ? "true" : "false");
     });
+    if (typeof window.__MIXTAPE_DESKTOP_THEME__ === "function") {
+      try { window.__MIXTAPE_DESKTOP_THEME__(mode); } catch (e) { /* desktop bridge optional */ }
+    }
   }
 
   // Apply the remembered theme state and desktop-app marker before first paint.

@@ -2011,16 +2011,39 @@ async fn machines_data(
 #[template(path = "desktop_this_machine.html")]
 struct DesktopThisMachinePage {
     page: Page,
+    in_desktop_app: bool,
 }
 
-/// Fallback page if `/_desktop/this-machine` is opened outside `MixtapeDesktop/2+`.
+fn is_desktop_v2(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| {
+            ua.split_ascii_whitespace().any(|tok| {
+                tok.strip_prefix("MixtapeDesktop/")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .is_some_and(|v| v >= 2)
+            })
+        })
+}
+
+/// Active-rail empty canvas for `MixtapeDesktop/2+` (where the local `"main"` webview docks
+/// over the content pane), or plain-English fallback instructions for regular browsers.
 async fn desktop_this_machine(
     State(s): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let frame = s.frame().await?;
-    let page = s.page_frame(&headers, "/machines", "This machine", &frame);
-    Ok(Html(DesktopThisMachinePage { page }.render()?).into_response())
+    let in_desktop_app = is_desktop_v2(&headers);
+    let page = s.page_frame(&headers, "/_desktop/this-machine", "This machine", &frame);
+    Ok(Html(
+        DesktopThisMachinePage {
+            page,
+            in_desktop_app,
+        }
+        .render()?,
+    )
+    .into_response())
 }
 
 /// The Machines page; `view` carries any one-time pairing command or machine awaiting

@@ -651,7 +651,7 @@ project_roots = ["~/Projects"]
         assert_eq!(prompt_wins, vec!["passkey-prompt"]);
         assert_eq!(prompt_wvs, Vec::<String>::new());
 
-        // Strict cross-window isolation: hub receives ONLY the passkey IPC commands.
+        // Strict cross-window isolation: hub receives ONLY passkey IPC + zero-privilege theme sync.
         assert_eq!(
             hub_perms,
             vec![
@@ -659,6 +659,7 @@ project_roots = ["~/Projects"]
                 "allow-passkey-create",
                 "allow-passkey-get",
                 "allow-install-linux-passkey-helper",
+                "allow-sync-hub-theme",
             ]
         );
         assert!(

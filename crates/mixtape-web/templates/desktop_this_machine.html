@@ -1,5 +1,10 @@
 {% extends "base.html" %}
-{% block content %}
+{% block masthead %}{% if !in_desktop_app %}
+<header class="masthead">
+  <div class="title-row"><h1>{{ page.title }}</h1></div>
+</header>
+{% endif %}{% endblock %}
+{% block content %}{% if !in_desktop_app %}
 <section class="section" aria-labelledby="this-machine-fallback">
   <div class="section-head"><h2 id="this-machine-fallback">Open This machine</h2></div>
   <div class="setting-row">
@@ -28,4 +33,4 @@
     </div>
   </details>
 </section>
-{% endblock %}
+{% endif %}{% endblock %}

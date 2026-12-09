@@ -348,8 +348,8 @@ section { display: flex; flex-direction: column; gap: 14px; }
 .slot:empty { display: none; }
 
 /* Masthead (matches Hub base.html) */
-.masthead { display: flex; flex-direction: column; gap: 4px; margin-bottom: 2px; }
-.title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.masthead { display: flex; flex-direction: column; gap: 6px; margin-bottom: 2px; }
+.title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 h1 { margin: 4px 0 4px; font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
 h1.display-title {
   margin: 0; font-family: var(--display); font-weight: 400; font-size: 24px;
@@ -734,6 +734,43 @@ em { font-style: normal; font-weight: 400; }
   .rail .label { display: none; }
   .nav { gap: 0; }
   .nav-btn, .rail .foot-link { min-width: 32px; height: 44px; padding: 0 4px; }
+}
+
+/* ------------------------------------------------------------ docked content pane beside live Hub sidebar */
+body[data-docked="true"] {
+  padding-top: 0;
+  background-position: 0 -3px, 0 -3px, 0 0;
+}
+body[data-docked="true"][data-dock-layout="compact"] {
+  background-position: 0 -52px, 0 -52px, 0 0;
+}
+body[data-docked="true"] .trim,
+body[data-docked="true"] #app-rail,
+body[data-docked="true"] #onboarding-top,
+body[data-docked="true"] .narrow-only {
+  display: none !important;
+}
+body[data-docked="true"] .frame {
+  display: block;
+  min-height: 100vh;
+}
+body[data-docked="true"] .stage {
+  min-height: 100vh;
+}
+body[data-docked="true"] .page-inner {
+  max-width: 1040px;
+}
+body[data-docked="true"].is-onboarding .page-inner {
+  max-width: 640px;
+}
+body[data-docked="true"][data-dock-layout="wide"] main {
+  padding: 24px 28px 48px;
+}
+body[data-docked="true"][data-dock-layout="medium"] main {
+  padding: 20px 20px 44px;
+}
+body[data-docked="true"][data-dock-layout="compact"] main {
+  padding: 14px 16px 40px;
 }
 
 @media (prefers-reduced-motion: reduce) {
