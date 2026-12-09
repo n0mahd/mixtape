@@ -106,7 +106,7 @@ export async function createWorld(name, opts = {}) {
     overrides: new Map(),
     login: opts.login === undefined ? OWNER : opts.login,
   };
-  seed(world);
+  seed(world, RUN_DIR);
   if (opts.seedWith) opts.seedWith(world);
   // Decision 0041: no pairing codes without a build to hand out, so a world has one, as an
   // owner who followed the hub guide would. `noBuild` starts without.

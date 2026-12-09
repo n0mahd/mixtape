@@ -504,7 +504,7 @@ Enrol at least two authenticators.
 Built: a committed `Cargo.lock`, a pinned toolchain (`rust-toolchain.toml`), CI
 (`.github/workflows/ci.yml`) that runs fmt, clippy and the tests on every push on x86_64
 and arm64 Linux, the Mac crates' tests on Apple Silicon macOS, and the desktop journeys in
-three shards (`.github/workflows/nightly.yml` adds phone width, perf and real VMs), and a
+two shards (`.github/workflows/nightly.yml` adds phone width, perf and real VMs), and a
 release workflow (`.github/workflows/release.yml`) that builds static Linux musl and macOS
 binaries with `SHA256SUMS` and, on `v*` tags, GitHub build-provenance attestations; every
 workflow action is pinned by commit. CI also runs cargo-deny (`deny.toml`): it fails on a

@@ -108,10 +108,14 @@ test.describe("signed-out fresh hub screens", () => {
   let firstRun;
   let closed;
   test.beforeAll(async ({}, info) => {
-    [firstRun, closed] = await Promise.all([
+    const [r1, r2] = await Promise.allSettled([
       createWorld(`${info.project.name}-front-first-run`, { firstRunMinutes: 30 }),
       createWorld(`${info.project.name}-signin-closed`, { firstRunMinutes: 0 }),
     ]);
+    if (r1.status === "fulfilled") firstRun = r1.value;
+    if (r2.status === "fulfilled") closed = r2.value;
+    if (r1.status === "rejected") throw r1.reason;
+    if (r2.status === "rejected") throw r2.reason;
   });
   test.afterAll(async () => {
     await Promise.all([destroyWorld(firstRun), destroyWorld(closed)]);

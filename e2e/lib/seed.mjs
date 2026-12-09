@@ -98,8 +98,7 @@ export function prepareSeedTemplate(runDir) {
   return dir;
 }
 
-export function seed(world) {
-  const runDir = path.dirname(path.dirname(world.root));
+export function seed(world, runDir = path.dirname(world.root)) {
   const tpl = prepareSeedTemplate(runDir);
   fs.cpSync(path.join(tpl, "home/Knowledge"), world.knowledge, { recursive: true });
   fs.cpSync(path.join(tpl, "home/Skills"), world.publicSkills, { recursive: true });
