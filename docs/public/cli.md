@@ -25,7 +25,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp t3-overlay status [--json]` | Report T3 Code detection (`~/.t3/userdata`), `client.toml` state, background service status, listening URL, ML-DSA-44 fingerprint, and whether T3 Code Desktop points to Mixtape's overlay. |
 | `mxtp t3-overlay [serve] [--port 47391]` | Run the loopback zero-fork Mixtape overlay proxy in the foreground (`View → Use Custom Frontend…`), printing its URL and ML-DSA-44 fingerprint. |
 | `mxtp dream status` | Show Memory Dreaming policy, assigned machine and agent, local sessions since the last dream, due state, and latest run summary. |
-| `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one Memory Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub. |
+| `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one Memory Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub. |
 | `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mxtp.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
 | `mxtp --version` | Print the installed `mxtp` version. |
 

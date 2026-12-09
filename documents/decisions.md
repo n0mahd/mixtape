@@ -4118,7 +4118,7 @@ machine fault at all: a global skill whose only project has its own skill of tha
     disable). Policy chooses a cadence (`both` weekly-or-N-sessions default, `daily`,
     `weekly`, `sessions`, `manual`), Light vs. periodic Deep audit interval (default 30
     days), one assigned paired machine, and one allowlisted `DreamAgent` (`claude-code`,
-    `codex`, `opencode`, `gemini`, `pi`). Recent run reports live outside git in
+    `codex`, `opencode`, `antigravity`, `gemini`, `pi`). Recent run reports live outside git in
     `<state_dir>/dream-runs.json` (`0600`, capped at 10, secret-masked).
   - **Generalized built-in `dream` skill (`crates/mixtape-client/src/builtin_dream.rs`).**
     While `mixtape/dream.toml` has `enabled = true`, `mxtp` materializes a generalized
@@ -4130,9 +4130,9 @@ machine fault at all: a global skill whose only project has its own skill of tha
     owner's skill always wins.
   - **Cross-harness session counter, strict allowlisted headless runner, and detached
     scheduler (`crates/mixtape-client/src/dream.rs`).** Count recent sessions via pure
-    `symlink_metadata` mtime checks across Claude Code, Codex, Pi, and Antigravity/T3
-    transcript locations (never reading contents, never following symlinks, depth `<= 5`,
-    entries `<= 10_000`). Map each `DreamAgent` directly to a fixed binary and argument
+    `symlink_metadata` mtime checks across Claude Code, Codex, Pi, Antigravity CLI, and
+    Antigravity/T3 transcript locations (never reading contents, never following symlinks,
+    depth `<= 5`, entries `<= 2_500` per root / `<= 12_500` total). Map each `DreamAgent` directly to a fixed binary and argument
     vector (`Command::new(bin).args(...)`, never `/bin/sh -c`), enforce non-overlapping
     execution with `dream.lock` (`0600`, symlink-refused) and 60-minute failure backoff
     with `dream-last-attempt` (`0600`, atomic), bound capture (`<= 64 KiB` per stream) and
