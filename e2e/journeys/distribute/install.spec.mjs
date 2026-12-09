@@ -70,7 +70,7 @@ test("running the script installs, pairs and sets up the timer on a fresh machin
   expect(r.out.indexOf("Paired fresh")).toBeLessThan(r.out.indexOf("Done."));
   expect(m.link(".claude/skills/deploy"), "the first pass ran before Done").toBe(path.join(m.home, ".local/share/mixtape/sources/knowledge/skills/deploy"));
 
-  const installed = path.join(m.home, ".local/bin/mixtaped");
+  const installed = path.join(m.home, ".local/bin/mxtp");
   expect(fs.statSync(installed).mode & 0o777).toBe(0o755);
   expect(sha256(fs.readFileSync(installed))).toBe(sha256(fs.readFileSync(path.join(REPO, "target/debug/mixtaped"))));
   const config = m.read(".config/mixtape/client.toml");
@@ -97,7 +97,7 @@ test("running the script installs, pairs and sets up the timer on a fresh machin
   expect(r.out).not.toContain("Couldn't turn on lingering");
 
   // The shimmed service never ran, so run what it would run.
-  const run = await runAsMachine(fake, m, "$HOME/.local/bin/mixtaped run");
+  const run = await runAsMachine(fake, m, "$HOME/.local/bin/mxtp run");
   expect(run.code, run.out).toBe(0);
   expect(m.link(".claude/skills/deploy")).toBe(path.join(m.home, ".local/share/mixtape/sources/knowledge/skills/deploy"));
   await owner.goto("/machines");

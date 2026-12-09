@@ -23,6 +23,8 @@ import { test, expect, shot, allowConsole, watchConsole } from "../../lib/owner.
 import { machine } from "../../lib/world.mjs";
 import { mixtaped, pairCode } from "../../lib/distribute.mjs";
 
+test.use({ worldOptions: { tag: "cookies" } });
+
 const HUB_HOST = "localhost";
 const SITE = "example-canary.test";
 const UNKEPT = "unkept.test";

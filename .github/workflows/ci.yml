@@ -7,14 +7,15 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   check:
@@ -30,8 +31,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.os == 'ubuntu-24.04'
+        with:
+          node-version: 24
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: check-${{ matrix.os }}
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: nextest
       # Hub-run MCP servers run in a bubblewrap sandbox, and their tests start real ones.
       # Ubuntu's AppArmor stops unprivileged user namespaces unless this is turned off.
       - name: Bubblewrap
@@ -41,38 +52,70 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --version
       - name: Format
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo fmt --all --check
       - name: Lint
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         if: runner.os == 'Linux'
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked
+      - name: Doc tests
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo test --doc --workspace --locked
       - name: Hub installer
         if: runner.os == 'Linux'
         run: deploy/test-install.sh
       # A Mac runs mixtaped only: its crates, on APFS (case-insensitive), under bash 3.2.
       - name: Test (macOS crates)
         if: runner.os == 'macOS'
-        run: cargo test --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client
+        run: cargo nextest run --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client
       - name: macOS checks
         if: runner.os == 'macOS'
         run: bash e2e/vm/macos-apfs.sh
+
+  build-e2e:
+    # Builds the debug binaries once for all E2E shards so shards skip installing and
+    # compiling Rust completely.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: build-e2e
+      - name: Build E2E binaries
+        run: cargo build --locked -p mixtape-cli -p mixtape-hub -p mixtape-client
+      - name: Upload E2E binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-binaries
+          path: |
+            target/debug/mxtp
+            target/debug/mixtape-hub
+            target/debug/mixtaped
+          retention-days: 1
 
   e2e:
     # The journeys at desktop width, split three ways. Pixel baselines are recorded on the
     # owner's machine and fonts differ here, so screenshot and text baselines are left to
     # the full local run (--ignore-snapshots); every other assertion runs.
+    needs: build-e2e
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3]
     env:
-      CARGO_TERM_COLOR: always
-      MIXTAPE_VERIFY_WORKERS: 2
+      MIXTAPE_SKIP_BUILD: "1"
+      MIXTAPE_VERIFY_WORKERS: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,19 +123,35 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - name: Download E2E binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-binaries
+          path: target/debug
+      - name: Mark E2E binaries executable
+        run: |
+          chmod +x target/debug/mxtp target/debug/mixtape-hub target/debug/mixtaped
+          ls -lh target/debug/mxtp target/debug/mixtape-hub target/debug/mixtaped
       - name: Bubblewrap
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Build
-        run: cargo build --locked -p mixtape-cli -p mixtape-hub -p mixtape-client
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('e2e/package-lock.json') }}
       - name: Playwright
         working-directory: e2e
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          npx playwright install-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install chromium
+          fi
       - name: Journeys (shard ${{ matrix.shard }}/3)
         working-directory: e2e
         run: npx playwright test --project desktop --ignore-snapshots --shard=${{ matrix.shard }}/3

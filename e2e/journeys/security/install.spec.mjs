@@ -21,6 +21,7 @@ const OTHER = ARCH === "x86_64" ? "aarch64" : "x86_64";
 /** Nothing of an install is on the machine: no binary, no pairing, no units, no service changes. */
 function expectNothingInstalled(m) {
   for (const rel of [
+    ".local/bin/mxtp",
     ".local/bin/mixtaped",
     ".config/mixtape/client.toml",
     ".config/systemd/user/mixtaped.service",
@@ -109,7 +110,7 @@ test("the script refuses a tampered mixtaped download and leaves the machine and
   test.info().attach("install output (genuine)", { body: ok.out });
   expect(ok.code, ok.out).toBe(0);
   expect(ok.out).toContain("Paired tampered");
-  expect(fs.readFileSync(path.join(m.home, ".local/bin/mixtaped")).equals(fs.readFileSync(file))).toBe(true);
+  expect(fs.readFileSync(path.join(m.home, ".local/bin/mxtp")).equals(fs.readFileSync(file))).toBe(true);
   expect(m.read(".config/mixtape/client.toml")).toContain('machine = "tampered"');
   await owner.goto("/machines");
   await expect(owner.getByRole("heading", { name: "tampered", exact: true })).toBeVisible();

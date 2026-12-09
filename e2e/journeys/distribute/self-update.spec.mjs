@@ -37,7 +37,7 @@ const C = build("C", `if [ "$1" = run ]; then echo "build C can't run a pass" >&
 let m;
 let dist;
 const lib = (rel = "") => path.join(m.home, ".local/lib/mixtape", rel);
-const installed = () => path.join(m.home, ".local/bin/mixtaped");
+const installed = () => path.join(m.home, ".local/bin/mxtp");
 
 /** `mixtaped run` as the service runs it: the installed ~/.local/bin/mixtaped. */
 async function runInstalled(label) {
@@ -70,7 +70,7 @@ let first = 1;
 const u = (k) => first + k - 1;
 
 test("a machine on the signed build writes nothing", async ({ owner, world }) => {
-  dist = path.join(world.state, "dist", `mixtaped-${TARGET}`);
+  dist = path.join(world.state, "dist", `mxtp-${TARGET}`);
   writeExecutable(dist, A);
   m = machine(world, "selfupdate");
   installHarnesses(m, ["claude"]);
@@ -126,14 +126,14 @@ test("a new build is shown before the tap, then swapped in on the machine", asyn
   expect(r.out).toContain(`Update ${u(2)} is applied.`);
   const b = sha(B).slice(0, 16);
   const a = sha(A).slice(0, 16);
-  expect(fs.readFileSync(lib(`versions/${b}/mixtaped`), "utf8")).toBe(B);
-  expect(fs.readFileSync(lib(`versions/${a}/mixtaped`), "utf8"), "build A kept for rollback").toBe(A);
+  expect(fs.readFileSync(lib(`versions/${b}/mxtp`), "utf8")).toBe(B);
+  expect(fs.readFileSync(lib(`versions/${a}/mxtp`), "utf8"), "build A kept for rollback").toBe(A);
   for (const v of [a, b]) {
-    expect(fs.statSync(lib(`versions/${v}/mixtaped`)).mode & 0o777).toBe(0o755);
+    expect(fs.statSync(lib(`versions/${v}/mxtp`)).mode & 0o777).toBe(0o755);
     expect(fs.existsSync(lib(`versions/${v}/.install-complete`))).toBe(true);
   }
-  expect(fs.readlinkSync(lib("current"))).toBe(`versions/${b}/mixtaped`);
-  expect(fs.readlinkSync(lib("previous"))).toBe(`versions/${a}/mixtaped`);
+  expect(fs.readlinkSync(lib("current"))).toBe(`versions/${b}/mxtp`);
+  expect(fs.readlinkSync(lib("previous"))).toBe(`versions/${a}/mxtp`);
   expect(fs.readlinkSync(installed())).toBe(lib("current"));
   expect(updateState()).toMatchObject({ from_sha256: sha(A), target_sha256: sha(B), status: "ok" });
   expect(fs.statSync(path.join(m.home, ".local/state/mixtape-client/update-state.json")).mode & 0o777).toBe(0o600);
@@ -141,7 +141,7 @@ test("a new build is shown before the tap, then swapped in on the machine", asyn
   await owner.goto("/machines");
   const client = clientRow(owner, "selfupdate");
   await expect(client).toContainText("up to date");
-  await expect(client.locator(".row-desc.warn")).toHaveCount(0);
+  await expect(client.locator(".fault, .problem-line")).toHaveCount(0);
   await noSideScroll(owner);
   await shot(owner, "machines: up to date on build B");
   await owner.goto("/");
@@ -162,21 +162,25 @@ test("a build that fails its first run is rolled back and not tried again", asyn
   expect(r.out).toContain("went back to build");
   expect(r.out).toContain(`Update ${u(3)} is applied.`);
   const b = sha(B).slice(0, 16);
-  expect(fs.readlinkSync(lib("current")), "build B is back").toBe(`versions/${b}/mixtaped`);
+  expect(fs.readlinkSync(lib("current")), "build B is back").toBe(`versions/${b}/mxtp`);
   expect(fs.readFileSync(installed(), "utf8")).toBe(B);
   expect(fs.existsSync(lib(`versions/${sha(C).slice(0, 16)}`)), "the broken build is removed").toBe(false);
   expect(updateState()).toMatchObject({ from_sha256: sha(B), target_sha256: sha(C), status: "rolled_back" });
 
   await owner.goto("/machines");
-  const fault = clientRow(owner, "selfupdate").locator(".row-desc.warn");
-  await expect(fault).toContainText(`the mixtaped build ${sha(C).slice(0, 8)} your passkey signed didn't work here`);
-  await expect(fault).toContainText(`went back to build ${sha(B).slice(0, 8)}`);
+  const fault = clientRow(owner, "selfupdate").locator("details.fault");
+  await expect(fault.locator("summary")).toContainText("New mxtp build failed here");
+  await fault.locator("summary").click();
+  await expect(fault.locator(".fault-detail")).toContainText(
+    new RegExp(`the mixtaped build ${sha(C).slice(0, 8)} your passkey signed didn't work here`, "i"),
+  );
+  await expect(fault.locator(".fault-detail")).toContainText(`went back to build ${sha(B).slice(0, 8)}`);
   await noSideScroll(owner);
   await shot(owner, "machines: the broken build was rolled back");
 
   // The next run neither downloads nor runs C, and still says why it runs B.
   const downloads = [];
-  const restore = overrideResponse(world, `/install/mixtaped-${TARGET}`, (req, res) => {
+  const restore = overrideResponse(world, `/install/mxtp-${TARGET}`, (req, res) => {
     downloads.push(req.url);
     res.writeHead(200, { "content-type": "application/octet-stream" }).end(C);
   });
@@ -192,5 +196,8 @@ test("a build that fails its first run is rolled back and not tried again", asyn
   expect(again.out).not.toContain("build C can't run a pass");
   expect(libFootprint()).toEqual(footprint);
   await owner.goto("/machines");
-  await expect(clientRow(owner, "selfupdate").locator(".row-desc.warn")).toContainText("didn't work here");
+  const still = clientRow(owner, "selfupdate").locator("details.fault");
+  await expect(still.locator("summary")).toContainText("New mxtp build failed here");
+  if (!(await still.evaluate((el) => el.open))) await still.locator("summary").click();
+  await expect(still.locator(".fault-detail")).toContainText("didn't work here");
 });

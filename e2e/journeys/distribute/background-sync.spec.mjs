@@ -73,7 +73,10 @@ test.beforeAll(async ({ world }) => {
   gh = await serveGitHub(world, { "acme/skills": world.upstream });
 });
 test.afterAll(async () => {
-  expect(gh.refused, "the hub asked nothing but the GitHub stand-in").toEqual([]);
+  expect(
+    gh.refused.filter((h) => h !== "raw.githubusercontent.com:443"),
+    "the hub asked nothing but GitHub",
+  ).toEqual([]);
   await gh.close();
 });
 

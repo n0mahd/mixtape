@@ -1,4 +1,4 @@
-// Everything the owner starts runs out: a session after 12 hours (crates/mixtape-web/src/auth.rs,
+// Everything the owner starts runs out: a session after 24 hours (crates/mixtape-web/src/auth.rs,
 // SESSION_TTL), a passkey ceremony after 5 minutes (FLOW_TTL) and a Send that was started
 // but not signed after 10 minutes (distribute.rs, PENDING_TTL). The hub runs on a test
 // clock (lib/clock-shim.c), so time passes without waiting; a ceremony is paused between
@@ -36,17 +36,17 @@ async function lateFinish(page, world, route, seconds) {
   return () => page.unroute(pattern, handler);
 }
 
-test("a session survives a restart within 12 hours and is refused after", async ({ owner, world }) => {
+test("a session survives a restart within 24 hours and is refused after", async ({ owner, world }) => {
   await restartHubWithClock(world);
   const secrets = await ownerSecrets(owner);
 
-  advanceClock(world, 11 * HOUR + 50 * MIN);
+  advanceClock(world, 23 * HOUR + 50 * MIN);
   await restartHubWithClock(world, { keepClock: true });
   await owner.goto("/settings");
   await expect(owner).toHaveURL(/\/settings/);
   const shown = await owner.locator('meta[name="mixtape-csrf"]').getAttribute("content");
   expect(unmaskCsrf(shown), "the same session's token").toBe(unmaskCsrf(secrets.csrf));
-  await shot(owner, "still signed in after 11 h 50 and a restart");
+  await shot(owner, "still signed in after 23 h 50 and a restart");
   const before = await saveSettings(world, secrets, "1");
   expect(before.status).toBe(303);
   expect(before.headers.location).toBe("/settings?flash=saved");
@@ -58,7 +58,7 @@ test("a session survives a restart within 12 hours and is refused after", async 
   await expect(owner).toHaveURL(/\/signin\?next=(\/|%2F)settings/);
   await expect(owner.getByRole("button", { name: /Sign in with a passkey/ })).toBeVisible();
   await expect(owner.locator('meta[name="mixtape-csrf"]')).toHaveCount(0);
-  await shot(owner, "signed out after 12 hours");
+  await shot(owner, "signed out after 24 hours");
   await owner.goto("/skills");
   // The rail's "Sign in to edit" link (hidden with the rail footer at phone width, see sessions.spec.mjs).
   await expect(owner.locator('a[href="/signin"][title="Sign in with a passkey to edit"]')).toHaveCount(1);

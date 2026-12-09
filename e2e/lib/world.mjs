@@ -15,9 +15,16 @@ export const RUN_DIR = process.env.MIXTAPE_VERIFY_RUN ?? path.join(REPO, "target
 export const BIN = path.join(REPO, "target/debug");
 export const OWNER = "owner@github";
 
-/** Builds the two binaries once per run (globalSetup). */
+/** Builds the binaries once per run (globalSetup), unless CI already prebuilt them. */
 export function buildBinaries() {
-  execFileSync("cargo", ["build", "-q", "-p", "mixtape-hub", "-p", "mixtape-client"], {
+  if (process.env.MIXTAPE_SKIP_BUILD === "1") {
+    for (const name of ["mixtape-hub", "mixtaped", "mxtp"]) {
+      const p = path.join(BIN, name);
+      if (!fs.existsSync(p)) throw new Error(`MIXTAPE_SKIP_BUILD=1 but ${p} is missing`);
+    }
+    return;
+  }
+  execFileSync("cargo", ["build", "-q", "-p", "mixtape-cli", "-p", "mixtape-hub", "-p", "mixtape-client"], {
     cwd: REPO,
     stdio: "inherit",
   });

@@ -16,8 +16,9 @@ test("a read-only hub shows everything and offers no way to change it", async ({
     await expect(owner.locator(".edit-button")).toHaveCount(0);
     await shot(owner, `read-only ${label}`);
   }
-  // No sign-in control in the rail either.
-  await expect(owner.locator(".rail-foot .foot-link")).toHaveCount(0);
+  // No sign-in or settings control in the rail either (only the hidden desktop-app link).
+  await expect(owner.locator(".rail-foot .foot-link:not(.desktop-only)")).toHaveCount(0);
+  await expect(owner.locator(".rail-foot .foot-link.desktop-only")).toBeHidden();
   await expect(owner.locator(".rail-foot form")).toHaveCount(0);
 
   for (const p of ["/signin", "/settings", "/skills/private/deploy/edit", "/memory/user-tz/edit", "/instructions/global/AGENTS.md/edit"]) {
