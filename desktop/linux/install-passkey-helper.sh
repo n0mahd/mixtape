@@ -10,8 +10,10 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 POLICY_SRC="$SCRIPT_DIR/dev.mxtp.passkey.policy"
-BIN_DST="/usr/local/libexec/mixtape-passkey-helper"
-POLICY_DST="/usr/share/polkit-1/actions/dev.mxtp.passkey.policy"
+BIN_DIR="/usr/local/libexec"
+POLICY_DIR="/usr/share/polkit-1/actions"
+BIN_DST="$BIN_DIR/mixtape-passkey-helper"
+POLICY_DST="$POLICY_DIR/dev.mxtp.passkey.policy"
 VAULT_ROOT="/var/lib/mixtape-passkey"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -38,15 +40,53 @@ if [ ! -f "$BIN_SRC" ] || [ -L "$BIN_SRC" ]; then
 fi
 
 if [ ! -f "$POLICY_SRC" ] || [ -L "$POLICY_SRC" ]; then
-  echo "error: policy file not found: $POLICY_SRC" >&2
+  echo "error: policy file not found or is a symlink: $POLICY_SRC" >&2
   exit 1
 fi
 
-install -d -o root -g root -m 0755 /usr/local/libexec
-install -d -o root -g root -m 0755 /usr/share/polkit-1/actions
+# Refuse symlinks on every destination directory and target path.
+for p in "$BIN_DIR" "$POLICY_DIR" "$VAULT_ROOT" "$BIN_DST" "$POLICY_DST"; do
+  if [ -L "$p" ]; then
+    echo "error: refusing symlink destination path: $p" >&2
+    exit 1
+  fi
+done
+
+install -d -o root -g root -m 0755 "$BIN_DIR"
+install -d -o root -g root -m 0755 "$POLICY_DIR"
+
+if [ -e "$VAULT_ROOT" ] && [ ! -d "$VAULT_ROOT" ]; then
+  echo "error: vault root exists and is not a directory: $VAULT_ROOT" >&2
+  exit 1
+fi
 install -d -o root -g root -m 0700 "$VAULT_ROOT"
-install -o root -g root -m 0755 "$BIN_SRC" "$BIN_DST"
-install -o root -g root -m 0644 "$POLICY_SRC" "$POLICY_DST"
+# Enforce strict ownership and mode even when VAULT_ROOT already existed.
+chown root:root "$VAULT_ROOT"
+chmod 0700 "$VAULT_ROOT"
+
+BIN_TMP=""
+POLICY_TMP=""
+cleanup() {
+  if [ -n "$BIN_TMP" ] && [ -e "$BIN_TMP" ]; then rm -f "$BIN_TMP"; fi
+  if [ -n "$POLICY_TMP" ] && [ -e "$POLICY_TMP" ]; then rm -f "$POLICY_TMP"; fi
+}
+trap cleanup EXIT INT TERM
+
+# Stage both files in their destination directories and atomically rename into place.
+BIN_TMP="$(mktemp "$BIN_DIR/.mixtape-passkey-helper.tmp.XXXXXX")"
+cp -- "$BIN_SRC" "$BIN_TMP"
+chown root:root "$BIN_TMP"
+chmod 0755 "$BIN_TMP"
+
+POLICY_TMP="$(mktemp "$POLICY_DIR/.dev.mxtp.passkey.policy.tmp.XXXXXX")"
+cp -- "$POLICY_SRC" "$POLICY_TMP"
+chown root:root "$POLICY_TMP"
+chmod 0644 "$POLICY_TMP"
+
+mv -f "$BIN_TMP" "$BIN_DST"
+BIN_TMP=""
+mv -f "$POLICY_TMP" "$POLICY_DST"
+POLICY_TMP=""
 
 echo "Installed Mixtape Linux passkey helper:"
 echo "  Binary: $BIN_DST (root:root 0755)"

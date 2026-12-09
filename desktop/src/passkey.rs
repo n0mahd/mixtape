@@ -871,6 +871,12 @@ impl PasskeyStore {
                 "A desktop passkey for this hub is already enrolled.".to_owned(),
             ));
         }
+        // Prevent first-PIN split-brain if another concurrent create initialized the vault.
+        if existing_pin_check.is_none() && guard.pin_check.is_some() {
+            return Err(PasskeyError::NotAllowed(
+                "Passkey vault was initialized concurrently; please retry.".to_owned(),
+            ));
+        }
         let mut next = guard.clone();
         if next.pin_check.is_none() {
             next.pin_check = new_pin_check;
@@ -1034,40 +1040,40 @@ impl PasskeyStore {
         let priv_key = SecKey::new(&opts).map_err(|_| SeCreateErr::Unavailable)?;
 
         let pub_key = priv_key.public_key().ok_or_else(|| {
-            let _ = priv_key.delete();
+            delete_dpk_private_key(&key_label);
             SeCreateErr::Fatal(PasskeyError::Store(
                 "Secure Enclave key missing public key".to_owned(),
             ))
         })?;
         let raw_pub = pub_key.external_representation().ok_or_else(|| {
-            let _ = priv_key.delete();
+            delete_dpk_private_key(&key_label);
             SeCreateErr::Fatal(PasskeyError::Store(
                 "Secure Enclave public key export failed".to_owned(),
             ))
         })?;
         let pub_bytes = raw_pub.bytes();
         if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
-            let _ = priv_key.delete();
+            delete_dpk_private_key(&key_label);
             return Err(SeCreateErr::Fatal(PasskeyError::Store(
                 "unexpected Secure Enclave P-256 public key format".to_owned(),
             )));
         }
         let cose_key =
             encode_es256_cose_key(&pub_bytes[1..33], &pub_bytes[33..65]).map_err(|e| {
-                let _ = priv_key.delete();
+                delete_dpk_private_key(&key_label);
                 SeCreateErr::Fatal(e)
             })?;
 
         let response =
             build_create_response(canonical_origin, rp_id, challenge_b64, &cred_id, &cose_key)
                 .map_err(|e| {
-                    let _ = priv_key.delete();
+                    delete_dpk_private_key(&key_label);
                     SeCreateErr::Fatal(e)
                 })?;
 
         let mut guard = self.lock();
         if !excluded.is_empty() && has_excluded(&guard.credentials, rp_id, excluded) {
-            let _ = priv_key.delete();
+            delete_dpk_private_key(&key_label);
             return Err(SeCreateErr::Fatal(PasskeyError::InvalidState(
                 "A desktop passkey for this hub is already enrolled.".to_owned(),
             )));
@@ -1080,10 +1086,12 @@ impl PasskeyStore {
             public_key_cose: b64url_encode(&cose_key),
             sign_count: 0,
             created_at: now_unix(),
-            key: StoredKeyMaterial::SecureEnclave { label: key_label },
+            key: StoredKeyMaterial::SecureEnclave {
+                label: key_label.clone(),
+            },
         });
         if let Err(e) = save_store_file(&self.path, &next) {
-            let _ = priv_key.delete();
+            delete_dpk_private_key(&key_label);
             return Err(SeCreateErr::Fatal(e));
         }
         let old = std::mem::replace(&mut *guard, next);
@@ -1204,11 +1212,47 @@ fn credential_aad(rp_id: &str, credential_id: &str) -> Vec<u8> {
     aad
 }
 
+#[cfg(target_os = "macos")]
+fn delete_dpk_private_key(label: &str) {
+    use security_framework::item::{ItemSearchOptions, KeyClass};
+    let _ = ItemSearchOptions::new()
+        .key_class(KeyClass::private())
+        .label(label)
+        .ignore_legacy_keychains()
+        .delete();
+}
+
+/// Validates Argon2id parameters against strict `DoS` bounds (`1 MiB..=256 MiB`, `1..=16`
+/// iterations, `1..=8` lanes) before allocating memory or running the KDF.
+///
+/// # Errors
+/// Returns [`PasskeyError::Store`] if any parameter is outside the permitted range.
+pub fn validate_kdf_params(kdf: KdfParams) -> Result<(), PasskeyError> {
+    const MIN_MEM_KIB: u32 = 1_024;
+    const MAX_MEM_KIB: u32 = 256 * 1_024;
+    const MIN_ITERS: u32 = 1;
+    const MAX_ITERS: u32 = 16;
+    const MIN_LANES: u32 = 1;
+    const MAX_LANES: u32 = 8;
+
+    if !(MIN_MEM_KIB..=MAX_MEM_KIB).contains(&kdf.m_cost_kib)
+        || !(MIN_ITERS..=MAX_ITERS).contains(&kdf.t_cost)
+        || !(MIN_LANES..=MAX_LANES).contains(&kdf.p_cost)
+    {
+        return Err(PasskeyError::Store(format!(
+            "Argon2id parameters out of safe bounds (m={} KiB, t={}, p={})",
+            kdf.m_cost_kib, kdf.t_cost, kdf.p_cost
+        )));
+    }
+    Ok(())
+}
+
 fn derive_vault_key(
     pin: &str,
     salt: &[u8],
     kdf: KdfParams,
 ) -> Result<Zeroizing<[u8; 32]>, PasskeyError> {
+    validate_kdf_params(kdf)?;
     let params = ArgonParams::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
         .map_err(|e| PasskeyError::Store(format!("invalid Argon2id parameters: {e}")))?;
     let argon2 = Argon2::new(ArgonAlg::Argon2id, ArgonVersion::V0x13, params);
@@ -1618,10 +1662,23 @@ pub(crate) fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), Passkey
     }
 }
 
+/// Maximum size of a passkey vault JSON file read from disk (4 MiB).
+const MAX_VAULT_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Opens an existing private file with `O_NOFOLLOW` on Unix (eliminating symlink TOCTOU)
-/// and verifies it is a regular file with no group/other permission bits (`mode & 0o077 == 0`).
+/// and verifies it is a regular file with no group/other permission bits (`mode & 0o077 == 0`)
+/// and size `<= 4 MiB`.
 pub(crate) fn open_private_file_read(
     path: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>, PasskeyError> {
+    open_private_file_read_checked(path, None)
+}
+
+/// Like [`open_private_file_read`], additionally verifying `uid == expected_uid && gid == expected_gid`
+/// on Unix when `expected_owner` is `Some((uid, gid))`.
+pub(crate) fn open_private_file_read_checked(
+    path: &Path,
+    expected_owner: Option<(u32, u32)>,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, PasskeyError> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -1630,7 +1687,7 @@ pub(crate) fn open_private_file_read(
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = match opts.open(path) {
+    let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
@@ -1656,17 +1713,36 @@ pub(crate) fn open_private_file_read(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(PasskeyError::Store(format!(
                 "refusing passkey store with overly permissive mode {mode:04o} (expected 0600)"
             )));
         }
+        if let Some((uid, gid)) = expected_owner
+            && (meta.uid() != uid || meta.gid() != gid)
+        {
+            return Err(PasskeyError::Store(format!(
+                "refusing passkey store with unexpected owner {}:{} (expected {uid}:{gid})",
+                meta.uid(),
+                meta.gid()
+            )));
+        }
     }
+    #[cfg(not(unix))]
+    let _ = expected_owner;
+
     let mut buf = Zeroizing::new(Vec::new());
-    file.read_to_end(&mut buf)
+    let limit = (MAX_VAULT_FILE_BYTES + 1) as u64;
+    file.take(limit)
+        .read_to_end(&mut buf)
         .map_err(|e| PasskeyError::Store(format!("couldn't read passkey store: {e}")))?;
+    if buf.len() > MAX_VAULT_FILE_BYTES {
+        return Err(PasskeyError::Store(
+            "passkey store exceeds 4 MiB safety limit".to_owned(),
+        ));
+    }
     Ok(Some(buf))
 }
 
@@ -1944,5 +2020,48 @@ mod tests {
             matches!(&err, PasskeyError::Store(m) if m.contains("0644")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn argon2_kdf_param_bounds_reject_excessive_or_weak_values() {
+        assert!(validate_kdf_params(KdfParams::PRODUCTION).is_ok());
+        assert!(validate_kdf_params(KdfParams::TESTING).is_ok());
+        for bad in [
+            KdfParams {
+                m_cost_kib: 512,
+                t_cost: 3,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 512 * 1024,
+                t_cost: 3,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 4096,
+                t_cost: 0,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 4096,
+                t_cost: 17,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 4096,
+                t_cost: 3,
+                p_cost: 0,
+            },
+            KdfParams {
+                m_cost_kib: 4096,
+                t_cost: 3,
+                p_cost: 9,
+            },
+        ] {
+            assert!(
+                matches!(validate_kdf_params(bad), Err(PasskeyError::Store(_))),
+                "accepted {bad:?}"
+            );
+        }
     }
 }

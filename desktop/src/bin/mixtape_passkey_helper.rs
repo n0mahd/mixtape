@@ -2,16 +2,15 @@
 //!
 //! Invoked via `pkexec /usr/local/libexec/mixtape-passkey-helper` under the dedicated
 //! Polkit action `dev.mxtp.passkey.sign` (`auth_self`). Reads one bounded JSON request
-//! from stdin, scopes storage strictly to `/var/lib/mixtape-passkey/<PKEXEC_UID>/passkeys.json`
-//! (`root:root 0600`), and writes only non-secret WebAuthn public key / signature JSON to stdout.
+//! from stdin, verifies `/var/lib/mixtape-passkey` (`root:root 0700`) and
+//! `/var/lib/mixtape-passkey/<PKEXEC_UID>/passkeys.json` (`root:root 0600`), and writes
+//! only non-secret WebAuthn public key / signature JSON to stdout.
 
 use std::io::{Read as _, Write as _};
-use std::path::Path;
 use std::process::ExitCode;
 
 use mixtape_desktop::linux_helper::{
-    HELPER_VAULT_ROOT, HelperRequest, HelperResponse, MAX_HELPER_REQUEST_BYTES, helper_vault_path,
-    parse_pkexec_uid, process_request,
+    HelperRequest, HelperResponse, MAX_HELPER_REQUEST_BYTES, parse_pkexec_uid,
 };
 
 fn main() -> ExitCode {
@@ -42,7 +41,6 @@ fn run() -> Result<HelperResponse, String> {
     let raw_uid = std::env::var("PKEXEC_UID")
         .map_err(|_| "mixtape-passkey-helper must be invoked via pkexec.".to_owned())?;
     let uid = parse_pkexec_uid(&raw_uid)?;
-    let vault_path = helper_vault_path(Path::new(HELPER_VAULT_ROOT), uid)?;
 
     let mut input = Vec::new();
     let limit = (MAX_HELPER_REQUEST_BYTES + 1) as u64;
@@ -56,5 +54,21 @@ fn run() -> Result<HelperResponse, String> {
 
     let req: HelperRequest =
         serde_json::from_slice(&input).map_err(|_| "Malformed helper JSON request.".to_owned())?;
-    Ok(process_request(&vault_path, &req))
+
+    #[cfg(unix)]
+    {
+        use mixtape_desktop::linux_helper::{HELPER_VAULT_ROOT, process_request_owned};
+        use std::path::Path;
+        Ok(process_request_owned(
+            Path::new(HELPER_VAULT_ROOT),
+            uid,
+            (0, 0),
+            &req,
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (uid, req);
+        Err("mixtape-passkey-helper is only supported on Linux/Unix.".to_owned())
+    }
 }

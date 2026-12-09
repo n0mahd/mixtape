@@ -221,16 +221,21 @@ fn show_url(
     client_id: Option<&str>,
     target: Option<Url>,
 ) -> tauri::Result<()> {
-    if let Some(w) = app.get_webview_window(LABEL) {
-        if let Some(url) = target {
-            w.navigate(url)?;
-        }
-        let _ = w.unminimize();
-        w.show()?;
-        return w.set_focus();
-    }
     let parsed_origin = Url::parse(origin).map_err(tauri::Error::InvalidUrl)?;
     let canonical_origin = parsed_origin.origin().ascii_serialization();
+    if let Some(w) = app.get_webview_window(LABEL) {
+        if active_origin().as_deref() == Some(canonical_origin.as_str()) {
+            if let Some(url) = target {
+                w.navigate(url)?;
+            }
+            let _ = w.unminimize();
+            w.show()?;
+            return w.set_focus();
+        }
+        // Origin changed externally (for example, re-pairing from CLI): reset so the
+        // window and its init script bind cleanly to the new hub origin.
+        reset(app);
+    }
     let url = target.unwrap_or(parsed_origin);
     let stay = canonical_origin.clone();
     let stay_new = stay.clone();
@@ -332,7 +337,7 @@ const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
   }
 
   function sanitizeTimeout(raw) {
-    return typeof raw === "number" && NumberIsFinite(raw) && raw >= 0
+    return typeof raw === "number" && NumberIsFinite(raw) && raw >= 0 && raw <= 9007199254740991
       ? MathFloor(raw)
       : undefined;
   }

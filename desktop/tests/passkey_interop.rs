@@ -13,8 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mixtape_core::release::{FORMAT, Manifest, Signature, SignedRelease};
 use mixtape_desktop::hub_window;
+#[cfg(not(unix))]
+use mixtape_desktop::linux_helper::process_request;
+#[cfg(unix)]
+use mixtape_desktop::linux_helper::process_request_owned;
 use mixtape_desktop::linux_helper::{
-    HelperRequest, HelperResponse, helper_vault_path, parse_pkexec_uid, process_request,
+    HelperRequest, HelperResponse, helper_vault_path, parse_pkexec_uid,
 };
 use mixtape_desktop::passkey::{
     CreateOptions, CredentialDescriptor, GetOptions, KdfParams, PasskeyError, PasskeyStore,
@@ -390,9 +394,30 @@ fn rejects_non_es256_create_params_without_prompting() {
 #[test]
 fn linux_helper_protocol_roundtrip_uid_validation_and_zero_secret_leakage() {
     let tmp = tempfile::tempdir().unwrap();
+    let vault_root = tmp.path().join("vault-root");
+    std::fs::create_dir(&vault_root).unwrap();
+    #[cfg(unix)]
+    let owner = {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        std::fs::set_permissions(&vault_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let meta = std::fs::metadata(&vault_root).unwrap();
+        (meta.uid(), meta.gid())
+    };
     let uid = parse_pkexec_uid("1000").unwrap();
-    let vault_path = helper_vault_path(tmp.path(), uid).unwrap();
+    let vault_path = helper_vault_path(&vault_root, uid).unwrap();
     assert!(vault_path.ends_with("1000/passkeys.json"));
+
+    let run_helper = |req: &HelperRequest| -> HelperResponse {
+        #[cfg(unix)]
+        {
+            process_request_owned(&vault_root, uid, owner, req)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(vault_path.parent().unwrap()).unwrap();
+            process_request(&vault_path, req)
+        }
+    };
 
     let signer = Signer::open(&Url::parse(HUB_ORIGIN).unwrap(), &tmp.path().join("hub")).unwrap();
     let (creation, reg_state) = signer.start_enrol().unwrap();
@@ -402,26 +427,20 @@ fn linux_helper_protocol_roundtrip_uid_validation_and_zero_secret_leakage() {
     // 1. RP-ID mismatch rejected inside helper boundary.
     let mut bad_opts = create_opts.clone();
     bad_opts.rp.id = Some("phishing.example".to_owned());
-    let resp = process_request(
-        &vault_path,
-        &HelperRequest::Create {
-            origin: HUB_ORIGIN.to_owned(),
-            options: bad_opts,
-        },
-    );
+    let resp = run_helper(&HelperRequest::Create {
+        origin: HUB_ORIGIN.to_owned(),
+        options: bad_opts,
+    });
     assert!(matches!(
         resp,
         HelperResponse::Error { ref code, .. } if code == "security_error"
     ));
 
     // 2. Valid create via helper verifies with real `mixtape-signer` and leaks zero secrets.
-    let resp = process_request(
-        &vault_path,
-        &HelperRequest::Create {
-            origin: HUB_ORIGIN.to_owned(),
-            options: create_opts,
-        },
-    );
+    let resp = run_helper(&HelperRequest::Create {
+        origin: HUB_ORIGIN.to_owned(),
+        options: create_opts,
+    });
     let resp_json = serde_json::to_string(&resp).unwrap();
     assert!(!resp_json.contains("pkcs8"));
     let HelperResponse::Created { credential } = resp else {
@@ -437,13 +456,10 @@ fn linux_helper_protocol_roundtrip_uid_validation_and_zero_secret_leakage() {
     let (signin, auth_state) = signer.start_sign_in().unwrap().unwrap();
     let get_opts: GetOptions =
         serde_json::from_value(serde_json::to_value(&signin.public_key).unwrap()).unwrap();
-    let resp = process_request(
-        &vault_path,
-        &HelperRequest::Get {
-            origin: HUB_ORIGIN.to_owned(),
-            options: get_opts,
-        },
-    );
+    let resp = run_helper(&HelperRequest::Get {
+        origin: HUB_ORIGIN.to_owned(),
+        options: get_opts,
+    });
     let resp_json = serde_json::to_string(&resp).unwrap();
     assert!(!resp_json.contains("pkcs8"));
     let HelperResponse::Assertion { credential } = resp else {

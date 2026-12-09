@@ -8,6 +8,7 @@
 //! (`pam_fprintd`) with password fallback.
 
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use p256::ecdsa::signature::Signer as _;
@@ -19,8 +20,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::passkey::{
     AssertionResponse, COSE_ALG_ES256, CreateOptions, CreateResponse, GetOptions, GetResponse,
     PasskeyError, b64url_decode, b64url_encode, build_assertion_payload, build_create_response,
-    cose_key_from_signing_key, ensure_not_symlink, ensure_private_dir, generate_p256_signing_key,
-    now_unix, open_private_file_read, random_credential_id, validate_challenge,
+    cose_key_from_signing_key, ensure_not_symlink, generate_p256_signing_key, now_unix,
+    open_private_file_read_checked, random_credential_id, validate_challenge,
     validate_origin_and_rp, write_private_atomic,
 };
 
@@ -32,6 +33,9 @@ pub const HELPER_POLICY_PATH: &str = "/usr/share/polkit-1/actions/dev.mxtp.passk
 pub const HELPER_VAULT_ROOT: &str = "/var/lib/mixtape-passkey";
 /// Maximum JSON request bytes read from stdin by the helper.
 pub const MAX_HELPER_REQUEST_BYTES: usize = 64 * 1024;
+/// Fixed absolute-path allowlist for `pkexec` (never searched via `$PATH`).
+#[cfg(target_os = "linux")]
+const PKEXEC_ALLOWLIST: &[&str] = &["/usr/bin/pkexec", "/bin/pkexec", "/run/wrappers/bin/pkexec"];
 
 /// JSON request written to `mixtape-passkey-helper`'s stdin (never in argv).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,6 +97,219 @@ pub fn helper_vault_path(vault_root: &Path, uid: u32) -> Result<PathBuf, String>
     Ok(vault_root.join(uid.to_string()).join("passkeys.json"))
 }
 
+/// Serializes `req` to JSON and enforces `<= MAX_HELPER_REQUEST_BYTES` BEFORE spawning
+/// `pkexec` so oversized requests fail closed without popping a Polkit dialog.
+///
+/// # Errors
+/// Returns [`PasskeyError::InvalidInput`] if the encoded request exceeds 64 KiB.
+pub fn encode_helper_request(req: &HelperRequest) -> Result<Vec<u8>, PasskeyError> {
+    let payload = serde_json::to_vec(req)
+        .map_err(|e| PasskeyError::Store(format!("couldn't encode helper request: {e}")))?;
+    if payload.len() > MAX_HELPER_REQUEST_BYTES {
+        return Err(PasskeyError::InvalidInput(
+            "Passkey request exceeds 64 KiB limit.".to_owned(),
+        ));
+    }
+    Ok(payload)
+}
+
+/// Validates the pre-existing `vault_root` directory and prepares `<vault_root>/<uid>`
+/// without ever calling recursive directory creation on `vault_root`:
+///
+/// - `vault_root` must already exist, not be a symlink, be a directory, have owner
+///   `(expected_uid, expected_gid)`, and have exact mode `0700`.
+/// - `<vault_root>/<uid>`, if present, must not be a symlink, be a directory, have owner
+///   `(expected_uid, expected_gid)`, and have `(mode & 0o077) == 0`; if absent, ONLY that
+///   single directory is created with mode `0700` (non-recursive).
+///
+/// # Errors
+/// Returns [`PasskeyError::Store`] if any ownership, mode, or symlink invariant fails.
+#[cfg(unix)]
+pub fn validate_and_prepare_helper_vault(
+    vault_root: &Path,
+    uid: u32,
+    expected_owner: (u32, u32),
+) -> Result<PathBuf, PasskeyError> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    if uid == 0 {
+        return Err(PasskeyError::Store(
+            "Refusing to prepare helper vault for UID 0.".to_owned(),
+        ));
+    }
+    let (owner_user, owner_group) = expected_owner;
+
+    // 1. vault_root must ALREADY exist with exact mode 0700 and expected owner (never mkdir -p).
+    let root_meta = fs::symlink_metadata(vault_root).map_err(|e| {
+        PasskeyError::Store(format!(
+            "helper vault root {} is missing or unreadable: {e}",
+            vault_root.display()
+        ))
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(PasskeyError::Store(format!(
+            "refusing non-directory or symlink helper vault root: {}",
+            vault_root.display()
+        )));
+    }
+    if root_meta.uid() != owner_user || root_meta.gid() != owner_group {
+        return Err(PasskeyError::Store(format!(
+            "refusing helper vault root with unexpected owner {}:{} (expected {owner_user}:{owner_group})",
+            root_meta.uid(),
+            root_meta.gid()
+        )));
+    }
+    let root_mode = root_meta.permissions().mode() & 0o777;
+    if root_mode != 0o700 {
+        return Err(PasskeyError::Store(format!(
+            "refusing helper vault root with mode {root_mode:04o} (expected 0700)"
+        )));
+    }
+
+    // 2. <vault_root>/<uid>: verify if present, or create ONLY this single directory (non-recursive).
+    let user_dir = vault_root.join(uid.to_string());
+    match fs::symlink_metadata(&user_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(PasskeyError::Store(format!(
+                    "refusing non-directory or symlink helper user dir: {}",
+                    user_dir.display()
+                )));
+            }
+            if meta.uid() != owner_user || meta.gid() != owner_group {
+                return Err(PasskeyError::Store(format!(
+                    "refusing helper user dir with unexpected owner {}:{} (expected {owner_user}:{owner_group})",
+                    meta.uid(),
+                    meta.gid()
+                )));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(PasskeyError::Store(format!(
+                    "refusing helper user dir with overly permissive mode {mode:04o}"
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&user_dir)
+                .map_err(|err| {
+                    PasskeyError::Store(format!("couldn't create helper user dir: {err}"))
+                })?;
+            let meta = fs::symlink_metadata(&user_dir).map_err(|err| {
+                PasskeyError::Store(format!("couldn't verify created helper user dir: {err}"))
+            })?;
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || meta.uid() != owner_user
+                || meta.gid() != owner_group
+            {
+                return Err(PasskeyError::Store(
+                    "created helper user dir failed ownership verification".to_owned(),
+                ));
+            }
+            fs::set_permissions(&user_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                PasskeyError::Store(format!("couldn't chmod helper user dir: {err}"))
+            })?;
+        }
+        Err(e) => {
+            return Err(PasskeyError::Store(format!(
+                "couldn't inspect helper user dir: {e}"
+            )));
+        }
+    }
+
+    Ok(user_dir.join("passkeys.json"))
+}
+
+/// Verifies `path` and EVERY ancestor directory up to `/` are owned by `expected_uid`,
+/// not group- or world-writable (`mode & 0o022 == 0`), with no non-`expected_uid` symlinks.
+///
+/// When `allow_owned_symlink_leaf` is `false`, `path` itself must be a regular file (never
+/// a symlink). When `true` (e.g. `/bin/pkexec`), a symlink owned by `expected_uid` is
+/// allowed only if its canonical target and all of that target's ancestors also pass.
+#[cfg(unix)]
+#[must_use]
+pub fn verify_owned_path_and_ancestors(
+    path: &Path,
+    expected_uid: u32,
+    require_exec: bool,
+    allow_owned_symlink_leaf: bool,
+) -> bool {
+    verify_owned_path_depth(
+        path,
+        expected_uid,
+        require_exec,
+        allow_owned_symlink_leaf,
+        0,
+    )
+}
+
+#[cfg(unix)]
+fn verify_owned_path_depth(
+    path: &Path,
+    expected_uid: u32,
+    require_exec: bool,
+    allow_owned_symlink_leaf: bool,
+    depth: u8,
+) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if depth > 4 || !path.is_absolute() {
+        return false;
+    }
+
+    // Check every ancestor directory up to `/`.
+    for ancestor in path.ancestors().skip(1) {
+        let Ok(sym_meta) = fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        if sym_meta.uid() != expected_uid {
+            return false;
+        }
+        if sym_meta.file_type().is_symlink() {
+            // Only allow a symlink owned by `expected_uid` (e.g. root-owned `/bin -> usr/bin`)
+            // and verify its resolved target is a safe directory owned by `expected_uid`.
+            let Ok(target_meta) = fs::metadata(ancestor) else {
+                return false;
+            };
+            if !target_meta.is_dir()
+                || target_meta.uid() != expected_uid
+                || (target_meta.permissions().mode() & 0o022 != 0)
+            {
+                return false;
+            }
+        } else if !sym_meta.is_dir() || (sym_meta.permissions().mode() & 0o022 != 0) {
+            return false;
+        }
+    }
+
+    let Ok(leaf_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if leaf_meta.uid() != expected_uid {
+        return false;
+    }
+    if leaf_meta.file_type().is_symlink() {
+        if !allow_owned_symlink_leaf {
+            return false;
+        }
+        let Ok(canonical) = fs::canonicalize(path) else {
+            return false;
+        };
+        return verify_owned_path_depth(&canonical, expected_uid, require_exec, false, depth + 1);
+    }
+    if !leaf_meta.is_file() {
+        return false;
+    }
+    let mode = leaf_meta.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return false;
+    }
+    !require_exec || (mode & 0o111 != 0)
+}
+
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct HelperSecretPkcs8 {
     der_b64: String,
@@ -138,11 +355,35 @@ const fn helper_vault_version() -> u32 {
     1
 }
 
-/// Executes one helper request against `vault_path` (`0600` file in `0700` dir, `O_NOFOLLOW`),
-/// re-validating origin & RP-ID inside the helper boundary.
+/// Privileged helper entry point: validates `vault_root` ownership/mode (`0700`), prepares
+/// `<vault_root>/<uid>` non-recursively, validates `passkeys.json` ownership/mode/size,
+/// and executes `req`.
+#[cfg(unix)]
+#[must_use]
+pub fn process_request_owned(
+    vault_root: &Path,
+    uid: u32,
+    expected_owner: (u32, u32),
+    req: &HelperRequest,
+) -> HelperResponse {
+    match (|| {
+        let vault_path = validate_and_prepare_helper_vault(vault_root, uid, expected_owner)?;
+        process_request_inner(&vault_path, Some(expected_owner), req)
+    })() {
+        Ok(resp) => resp,
+        Err(err) => HelperResponse::Error {
+            error: err.to_string(),
+            code: err.code().to_owned(),
+            dom_name: err.dom_name().to_owned(),
+        },
+    }
+}
+
+/// Executes one helper request against an explicit `vault_path` (`0600` file in existing
+/// `0700` dir, `O_NOFOLLOW`), re-validating origin & RP-ID inside the helper boundary.
 #[must_use]
 pub fn process_request(vault_path: &Path, req: &HelperRequest) -> HelperResponse {
-    match process_request_inner(vault_path, req) {
+    match process_request_inner(vault_path, None, req) {
         Ok(resp) => resp,
         Err(err) => HelperResponse::Error {
             error: err.to_string(),
@@ -154,6 +395,7 @@ pub fn process_request(vault_path: &Path, req: &HelperRequest) -> HelperResponse
 
 fn process_request_inner(
     vault_path: &Path,
+    expected_owner: Option<(u32, u32)>,
     req: &HelperRequest,
 ) -> Result<HelperResponse, PasskeyError> {
     let dir = vault_path
@@ -161,7 +403,7 @@ fn process_request_inner(
         .ok_or_else(|| PasskeyError::Store("helper vault path has no parent".to_owned()))?;
     ensure_not_symlink(dir, "helper vault dir")?;
 
-    let mut vault = match open_private_file_read(vault_path)? {
+    let mut vault = match open_private_file_read_checked(vault_path, expected_owner)? {
         Some(bytes) => serde_json::from_slice::<HelperVaultFile>(&bytes)
             .map_err(|e| PasskeyError::Store(format!("corrupt helper vault: {e}")))?,
         None => HelperVaultFile {
@@ -324,7 +566,13 @@ fn save_helper_vault(path: &Path, vault: &HelperVaultFile) -> Result<(), Passkey
     let dir = path
         .parent()
         .ok_or_else(|| PasskeyError::Store("helper vault path has no parent".to_owned()))?;
-    ensure_private_dir(dir)?;
+    ensure_not_symlink(dir, "helper vault dir")?;
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Err(PasskeyError::Store(format!(
+            "helper vault dir does not exist: {}",
+            dir.display()
+        )));
+    }
     ensure_not_symlink(path, "helper vault file")?;
     let bytes = Zeroizing::new(
         serde_json::to_vec_pretty(vault)
@@ -334,42 +582,24 @@ fn save_helper_vault(path: &Path, vault: &HelperVaultFile) -> Result<(), Passkey
         .map_err(|e| PasskeyError::Store(format!("couldn't write helper vault: {e}")))
 }
 
-/// Checks whether the root-owned Linux Polkit passkey helper and its dedicated policy
-/// are safely installed (root-owned, not symlinks, not group/world writable).
+/// Checks whether the root-owned Linux Polkit passkey helper, its dedicated policy, and
+/// an allowlisted `pkexec` binary are safely installed (root-owned, safe ancestors up to
+/// `/`, not group/world writable).
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn is_helper_installed() -> bool {
-    is_root_owned_file(Path::new(HELPER_BIN_PATH), true)
-        && is_root_owned_file(Path::new(HELPER_POLICY_PATH), false)
+    verify_owned_path_and_ancestors(Path::new(HELPER_BIN_PATH), 0, true, false)
+        && verify_owned_path_and_ancestors(Path::new(HELPER_POLICY_PATH), 0, false, false)
         && find_pkexec().is_some()
 }
 
-#[cfg(target_os = "linux")]
-fn is_root_owned_file(path: &Path, require_exec: bool) -> bool {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    if meta.uid() != 0 {
-        return false;
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o022 != 0 {
-        return false;
-    }
-    !require_exec || (mode & 0o111 != 0)
-}
-
+/// Resolves `pkexec` strictly from the fixed absolute allowlist (never `$PATH`).
 #[cfg(target_os = "linux")]
 fn find_pkexec() -> Option<PathBuf> {
-    let usr = PathBuf::from("/usr/bin/pkexec");
-    if usr.is_file() {
-        return Some(usr);
-    }
-    crate::process::find_on_path("pkexec")
+    PKEXEC_ALLOWLIST
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| verify_owned_path_and_ancestors(p, 0, true, true))
 }
 
 /// Invokes `pkexec /usr/local/libexec/mixtape-passkey-helper` for `create`.
@@ -420,6 +650,9 @@ fn invoke_pkexec(req: &HelperRequest) -> Result<HelperResponse, PasskeyError> {
     const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
     const MAX_OUT: u64 = 128 * 1024;
 
+    // Validate request size BEFORE spawning pkexec so oversized payloads never pop Polkit UI.
+    let payload = encode_helper_request(req)?;
+
     if !is_helper_installed() {
         return Err(PasskeyError::NotAllowed(
             "Linux Polkit passkey helper is not safely installed.".to_owned(),
@@ -428,8 +661,6 @@ fn invoke_pkexec(req: &HelperRequest) -> Result<HelperResponse, PasskeyError> {
     let pkexec = find_pkexec().ok_or_else(|| {
         PasskeyError::NotAllowed("pkexec is not available on this system.".to_owned())
     })?;
-    let payload = serde_json::to_vec(req)
-        .map_err(|e| PasskeyError::Store(format!("couldn't encode helper request: {e}")))?;
 
     let mut child = Command::new(&pkexec)
         .arg(HELPER_BIN_PATH)
@@ -439,9 +670,16 @@ fn invoke_pkexec(req: &HelperRequest) -> Result<HelperResponse, PasskeyError> {
         .spawn()
         .map_err(|e| PasskeyError::NotAllowed(format!("Couldn't start pkexec: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload);
-    }
+    // Write stdin on a background thread and drop immediately so we always enter the
+    // 60s timeout/kill/reap loop regardless of pipe buffer size or Polkit dialog pause.
+    let mut stdin_pipe = child.stdin.take();
+    let in_handle = std::thread::spawn(move || {
+        if let Some(ref mut pipe) = stdin_pipe {
+            let _ = pipe.write_all(&payload);
+            let _ = pipe.flush();
+        }
+        drop(stdin_pipe);
+    });
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
@@ -478,6 +716,7 @@ fn invoke_pkexec(req: &HelperRequest) -> Result<HelperResponse, PasskeyError> {
         }
     };
 
+    let _ = in_handle.join();
     let out_bytes = out_handle.join().unwrap_or_default();
     let _err_bytes = err_handle.join().unwrap_or_default();
 
@@ -520,5 +759,106 @@ mod tests {
         for bad in ["", "0", "-1", "1000/..", " 1000", "root", "99999999999999"] {
             assert!(parse_pkexec_uid(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn encode_helper_request_rejects_oversized_payload_before_pkexec() {
+        let oversized = HelperRequest::Get {
+            origin: "https://hub.example.ts.net:7443".to_owned(),
+            options: GetOptions {
+                challenge: "a".repeat(MAX_HELPER_REQUEST_BYTES + 128),
+                rp_id: Some("hub.example.ts.net".to_owned()),
+                allow_credentials: Vec::new(),
+                user_verification: Some("required".to_owned()),
+                timeout: None,
+            },
+        };
+        let err = encode_helper_request(&oversized).unwrap_err();
+        assert!(matches!(err, PasskeyError::InvalidInput(_)), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_and_prepare_helper_vault_enforces_root_dir_mode_owner_and_no_symlink() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = fs::metadata(tmp.path()).unwrap();
+        let owner = (meta.uid(), meta.gid());
+
+        // Missing vault_root is refused (never created recursively at runtime).
+        let missing = tmp.path().join("does-not-exist");
+        assert!(validate_and_prepare_helper_vault(&missing, 1000, owner).is_err());
+        assert!(!missing.exists());
+
+        // Existing vault_root with mode 0755 is refused (must be exact 0700).
+        let root = tmp.path().join("vault-root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_and_prepare_helper_vault(&root, 1000, owner).is_err());
+
+        // Symlink vault_root is refused.
+        let link_root = tmp.path().join("vault-root-link");
+        symlink(&root, &link_root).unwrap();
+        assert!(validate_and_prepare_helper_vault(&link_root, 1000, owner).is_err());
+
+        // Exact 0700 + matching owner creates ONLY `<root>/1000` with mode 0700.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let vault_path = validate_and_prepare_helper_vault(&root, 1000, owner).unwrap();
+        assert_eq!(vault_path, root.join("1000/passkeys.json"));
+        assert_eq!(
+            fs::metadata(root.join("1000"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Wrong expected owner is refused.
+        let wrong_owner = (owner.0.wrapping_add(1), owner.1);
+        assert!(validate_and_prepare_helper_vault(&root, 1000, wrong_owner).is_err());
+
+        // Overly permissive `<root>/1000` (0755) is refused.
+        fs::set_permissions(root.join("1000"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_and_prepare_helper_vault(&root, 1000, owner).is_err());
+
+        // Symlink `<root>/1001` is refused.
+        symlink(root.join("1000"), root.join("1001")).unwrap();
+        assert!(validate_and_prepare_helper_vault(&root, 1001, owner).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_owned_path_and_ancestors_rejects_writable_ancestor_and_untrusted_symlinks() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        // Real root-owned system binary `/bin/sh` or `/usr/bin/env` should pass when present,
+        // while a file inside a temp dir (not owned by root) MUST fail uid=0 check.
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let file = sub.join("helper");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let my_uid = fs::metadata(&file).unwrap().uid();
+        if my_uid != 0 {
+            assert!(!verify_owned_path_and_ancestors(&file, 0, true, false));
+        }
+
+        // Group-writable leaf is always rejected even for its own owner.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!verify_owned_path_and_ancestors(&file, my_uid, true, false));
+
+        // Symlink leaf refused when allow_owned_symlink_leaf=false.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = sub.join("helper-link");
+        symlink(&file, &link).unwrap();
+        assert!(!verify_owned_path_and_ancestors(&link, my_uid, true, false));
+
+        // World-writable ancestor directory rejected.
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!verify_owned_path_and_ancestors(&file, my_uid, true, false));
     }
 }

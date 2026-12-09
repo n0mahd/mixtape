@@ -70,7 +70,10 @@
     }
     submitBtn.disabled = true;
     cancelBtn.disabled = true;
-    invoke("passkey_prompt_submit", { pin: pin }).catch(function (err) {
+    invoke("passkey_prompt_submit", { pin: pin }).then(function () {
+      pinInput.value = "";
+      confirmInput.value = "";
+    }).catch(function (err) {
       submitBtn.disabled = false;
       cancelBtn.disabled = false;
       showError(String(err));
