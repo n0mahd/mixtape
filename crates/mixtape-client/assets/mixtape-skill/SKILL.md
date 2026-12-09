@@ -47,8 +47,8 @@ outside Mixtape: call `list_review_items`, act on each item's `fix`, report, lis
 - `bring_in`: call `bring_in` with `ids` (or `all: true`). The hub copies what it found
   itself, byte for byte, never what you send; `left` says why anything stayed.
 - Refused skill or note (secret or scanner flag in `bring_in` / `upsert_skill`):
-  1. Inspect the local file; propose stripping the hardcoded secret/token (replace with an
-     env var or `{secret:<name>}`) or trimming the benign flagged snippet.
+  1. Inspect locally without echoing the secret in chat; propose stripping the secret
+     (use an env var, or `{secret:<name>}` in `mcp.toml`) or trimming a benign flagged snippet.
   2. Offer `request_secret_link` (or `mxtp mcp secrets set <name>`) so the owner moves the
      real secret into **MCP → Secrets** without ever pasting it into chat.
   3. Save or re-import the cleaned skill/note via `upsert_skill` / `upsert_memory` (or

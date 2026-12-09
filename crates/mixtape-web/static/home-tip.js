@@ -49,16 +49,23 @@
       copyBtn.addEventListener("click", function () {
         var text = (promptEl.textContent || "").trim();
         if (!text) return;
-        navigator.clipboard.writeText(text).then(function () {
+        function flash(label) {
           if (timer) window.clearTimeout(timer);
-          copyBtn.textContent = "Copied";
+          copyBtn.textContent = label;
           timer = window.setTimeout(function () {
             timer = 0;
             copyBtn.textContent = origLabel;
           }, 1500);
-        }).catch(function () {
-          // Clipboard permission denied: keep original label without throwing.
-        });
+        }
+        try {
+          navigator.clipboard.writeText(text).then(function () {
+            flash("Copied");
+          }).catch(function () {
+            flash("Couldn't copy");
+          });
+        } catch (e) {
+          flash("Couldn't copy");
+        }
       });
     }
   }
