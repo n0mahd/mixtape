@@ -1,0 +1,40 @@
+mod adopt;
+mod artifacts_here;
+mod bring;
+mod builtin_skill;
+mod claude_md;
+mod commands;
+mod cookies_chromium;
+mod cookies_sqlite;
+mod cookies_ws;
+mod copies;
+mod delegation;
+mod dream;
+mod full_delegation;
+mod hooks_here;
+mod installable;
+mod instructions;
+mod keep;
+mod kept_before_update;
+mod kept_through_failures;
+mod memory;
+mod memory_return;
+mod model;
+mod nothing_lost;
+mod overrides;
+mod placements;
+mod plan_golden;
+mod problems_said;
+mod project_edit;
+mod projects;
+mod report;
+mod run;
+// `self_update` stays its own top-level binary (`tests/self_update.rs`) so its
+// `ONE_AT_A_TIME` mutex prevents Linux ETXTBSY / flock-inheritance races from
+// concurrent `Command::new` forks in the other integration test modules.
+mod t3;
+mod t3_overlay;
+mod ui;
+mod undo_exactly;
+mod updates_undone;
+mod warm;

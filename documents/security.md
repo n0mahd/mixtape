@@ -12,7 +12,7 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
   a 0700 folder). In the hub's memory a key is a `Secret<T>`: it can't be printed, logged,
   serialised or copied by accident, and its memory is zeroed when it is dropped. Only
   eleven files may read a secret's value, 23 calls in all, and a test
-  (`crates/mixtape-gateway/tests/expose_sites.rs`) fails when a call or a file is added:
+  (`crates/mixtape-gateway/tests/suite/expose_sites.rs`) fails when a call or a file is added:
 
   | File | Calls | What for |
   |---|---|---|

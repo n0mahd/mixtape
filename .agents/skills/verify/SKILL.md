@@ -9,7 +9,7 @@ Proof that Mixtape works is what the owner sees in the browser and what lands on
 
 - **Control CLI:** `.agents/skills/verify/bin/control-mixtape` (interactive launch/doctor/drive/cleanup for cold mid-task verification)
 - **Automated suite:** `e2e/` (Playwright journeys at desktop `1366×900` and phone `Pixel 7` widths)
-- **Feature map:** `.agents/skills/verify/features/README.md` (every hub route is enforced by `cargo test -p mixtape-web --test feature_map`)
+- **Feature map:** `.agents/skills/verify/features/README.md` (every hub route is enforced by `cargo test -p mixtape-web --test main feature_map`)
 - **Evidence:** `target/verify/<run-id>/evidence/` (interactive runs) and `target/verify/<timestamp>/` (`target/verify/latest` for Playwright runs)
 
 ## Surfaces & isolation
@@ -102,8 +102,8 @@ Prefer ARIA roles, accessible names, labels, and `data-*` attributes over CSS se
 |---|---|---|
 | Doctor | Before anything else; after editing `e2e/lib` | `cd e2e && npx playwright test journeys/doctor.spec.mjs` |
 | Touched | After any change (check `features/README.md` for its spec) | `cd e2e && npx playwright test journeys/<area>` |
-| Route map | Every commit touching hub routes or `features/` | `cargo test -p mixtape-web --test feature_map` |
-| Security model | Changes to `mixtape-client` update acceptance or signing | `cargo test -p mixtape-client --test model` |
+| Route map | Every commit touching hub routes or `features/` | `cargo test -p mixtape-web --test main feature_map` |
+| Security model | Changes to `mixtape-client` update acceptance or signing | `cargo test -p mixtape-client --test main model` |
 | Full | Before merging to `main` or deploying | `cd e2e && npm run verify && npm run perf`, plus `feature_map` and `model` |
 | Live (read-only) | After deploy (GET-only, never signs in) | `MIXTAPE_VERIFY_LIVE=<hub-url> cd e2e && npx playwright test journeys/live` |
 | VM | Changes to install script, systemd units, lingering, SSH pairing | `cd e2e && npm run vm:bake` (once), then `npm run verify:vm` |
@@ -162,9 +162,9 @@ All helper scripts ship executable inside `.agents/skills/verify/bin/`:
 
 Keep the feature map honest in the same commit as every behavior change:
 
-- **New or changed route, screen, CLI command, or behavior:** update its feature file in `.agents/skills/verify/features/` (`Routes`, `Sub-features`, `How to get to it (user POV)`, `Driving it with control-mixtape`, `Journeys`, `Evidence`, `Gaps`, `Gotchas`) and add/update its journey. `cargo test -p mixtape-web --test feature_map` enforces route parity on every push.
+- **New or changed route, screen, CLI command, or behavior:** update its feature file in `.agents/skills/verify/features/` (`Routes`, `Sub-features`, `How to get to it (user POV)`, `Driving it with control-mixtape`, `Journeys`, `Evidence`, `Gaps`, `Gotchas`) and add/update its journey. `cargo test -p mixtape-web --test main feature_map` enforces route parity on every push.
 - **Removed feature:** remove its journeys and feature-map entries (`feature_map` fails on dead routes too).
 - **Traps & flaky waits:** record anything that tripped you up in that feature's `Gotchas`.
 - **Closed gaps:** remove closed items from `Gaps`; promote persistent gaps to `documents/strategy.md`'s debt register.
-- **Update/signing logic changed:** extend the bounded model test in `crates/mixtape-client/tests/model.rs`.
+- **Update/signing logic changed:** extend the bounded model test in `crates/mixtape-client/tests/suite/model.rs`.
 - **Regular maintenance:** run `/maintain-verification-skill` periodically to audit routes, driving recipes, baselines, and open gaps across all feature files.

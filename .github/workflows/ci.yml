@@ -72,6 +72,8 @@ jobs:
         run: cargo nextest run --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client
       - name: macOS checks
         if: runner.os == 'macOS'
+        env:
+          MIXTAPE_SKIP_CRATE_TESTS: "1"
         run: bash e2e/vm/macos-apfs.sh
 
   build-e2e:

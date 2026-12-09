@@ -104,7 +104,13 @@ pub fn listen(path: &Path) -> Result<UnixListener, String> {
 /// Nothing listens there (no daemon runs), or the socket can't be reached.
 pub fn poke(path: &Path) -> io::Result<()> {
     let stream = UnixStream::connect(path)?;
-    stream.shutdown(std::net::Shutdown::Both)
+    match stream.shutdown(std::net::Shutdown::Both) {
+        Ok(()) => Ok(()),
+        // On macOS/BSD, calling shutdown() after the daemon already accepted and dropped
+        // the connection returns ENOTCONN; the connect already delivered the poke.
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Why a pass runs.
@@ -251,9 +257,14 @@ mod tests {
         let mut got = Vec::new();
         std::io::Read::read_to_end(&mut conn, &mut got).unwrap();
         assert!(got.is_empty(), "nothing crosses the socket: {got:?}");
-        // Once that daemon is gone its socket is replaced.
+        // Once that daemon is gone its socket is replaced. A parallel test's child between
+        // fork() and execve() can hold the O_CLOEXEC listener fd for a few milliseconds.
         drop(listener);
-        assert!(poke(&path).is_err(), "nothing listens");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while poke(&path).is_ok() {
+            assert!(Instant::now() < deadline, "nothing listens");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _listener = listen(&path).unwrap();
         poke(&path).unwrap();
         // Anything else at the path is left alone.
@@ -312,6 +323,24 @@ mod tests {
         let gap = |a: usize, b: usize| passes[b].1.saturating_sub(passes[a].1);
         assert!(gap(1, 2) >= timing.cooldown, "{passes:?}");
         assert!(gap(2, 3) >= timing.tick, "{passes:?}");
+    }
+
+    #[test]
+    fn rapid_pokes_succeed_even_when_the_listener_closes_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("run").join(SOCKET);
+        let listener = listen(&path).unwrap();
+        let accept = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Ok((conn, _)) = listener.accept() {
+                    drop(conn);
+                }
+            }
+        });
+        for _ in 0..100 {
+            poke(&path).unwrap();
+        }
+        accept.join().unwrap();
     }
 
     #[test]
