@@ -1,4 +1,6 @@
 {% extends "base.html" %}
+{% block scripts %}{% if page.signed_in && self.review_count() > 0 %}<script src="{{ crate::assets::url("home-tip.js")|safe }}" defer></script>
+{% endif %}{% endblock %}
 {% block content %}
 <h1 class="sr">Mixtape</h1>
 
@@ -34,6 +36,21 @@
 {% let grouped = self.show_review_groups() %}
 <section class="section"{% if let Some(n) = sync_notice %}{% if n.sends() %} data-passkey data-next="/?sent=1" data-back="/"{% endif %}{% endif %}>
   <div class="section-head"><span class="num" aria-hidden="true">§</span><h2>To review</h2><span class="count">{{ self.review_count() }}</span></div>
+  {% if page.signed_in %}
+  <div class="agent-tip" data-home-tip hidden>
+    <div class="agent-tip-head">
+      <div class="agent-tip-copy">
+        <p class="agent-tip-title">Let your coding agent clean this up</p>
+        <p class="agent-tip-desc">Ask any connected agent (Claude Code, Codex, T3 Code, Cursor, etc.) to import outside skills, notes, hooks, and MCPs and fix flagged issues for you.</p>
+      </div>
+      <button type="button" class="button-plain button-small agent-tip-dismiss" data-home-tip-dismiss aria-label="Dismiss tip">Dismiss</button>
+    </div>
+    <div class="agent-tip-bar">
+      <code class="agent-tip-prompt" data-home-tip-prompt>Use $mixtape to import my outside skills, notes, hooks, and MCPs and clean up anything flagged on my hub.</code>
+      <button type="button" class="button-plain button-small agent-tip-copy-btn" data-home-tip-copy>Copy prompt</button>
+    </div>
+  </div>
+  {% endif %}
   {% if self.has_sync() %}
   <div class="review-group" data-review-group="sync">
     {% if grouped %}<h3 class="review-group-head">Sync</h3>{% endif %}

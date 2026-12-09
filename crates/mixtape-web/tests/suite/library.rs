@@ -1471,3 +1471,100 @@ async fn wave_c_all_scope_grammar_to_review_groups_and_controls() {
     assert!(settings.body.contains("Confirm revoke"));
     assert!(settings.body.contains("data-close-details>Cancel</button>"));
 }
+
+#[tokio::test]
+async fn home_agent_cleanup_tip_renders_only_when_signed_in_with_review_items() {
+    // 1. Signed in with review items (pdf/references/notes.md is flagged by the scanner).
+    let hub = hub();
+    let signed_in = get(&hub, "/").await;
+    assert_eq!(signed_in.status, StatusCode::OK);
+    assert!(signed_in.body.contains("To review"), "{}", signed_in.body);
+    assert!(
+        signed_in
+            .body
+            .contains(r#"class="agent-tip" data-home-tip hidden"#),
+        "signed-in Home with review items should render the agent cleanup callout: {}",
+        signed_in.body
+    );
+    assert!(
+        signed_in
+            .body
+            .contains("Let your coding agent clean this up")
+            && signed_in.body.contains(
+                "Use $mixtape to import my outside skills, notes, hooks, and MCPs and clean up anything flagged on my hub."
+            )
+            && signed_in.body.contains("data-home-tip-copy")
+            && signed_in.body.contains("data-home-tip-dismiss"),
+        "callout must contain plain-English copy, prompt snippet, copy and dismiss controls"
+    );
+    assert!(
+        signed_in.body.contains("/home-tip.js"),
+        "signed-in Home with review items must load home-tip.js"
+    );
+
+    // 2. Signed out with review items: never renders the callout or loads home-tip.js.
+    let signed_out_req = Request::get("/")
+        .header("tailscale-user-login", LOGIN)
+        .body(Body::empty())
+        .unwrap();
+    let signed_out = send(&hub, signed_out_req).await;
+    assert_eq!(signed_out.status, StatusCode::OK);
+    assert!(signed_out.body.contains("To review"));
+    assert!(
+        !signed_out.body.contains("data-home-tip") && !signed_out.body.contains("home-tip.js"),
+        "signed-out Home must omit the agent cleanup callout and script"
+    );
+
+    // 3. Clean signed-in hub (0 review items): renders nothing at all.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().to_path_buf();
+    let knowledge = home.join("Knowledge");
+    repo(
+        &knowledge,
+        &[
+            ("AGENTS.md", "# Rules\n"),
+            (
+                "skills/clean/SKILL.md",
+                "---\nname: clean\ndescription: Clean skill\n---\n# Clean\n",
+            ),
+        ],
+    );
+    let sources = Sources {
+        home: home.clone(),
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(
+        ORIGIN,
+        &home.join("state"),
+        std::time::Duration::from_mins(30),
+    )
+    .unwrap();
+    let cookie = writer.auth.sign_in("test-key", None);
+    let app = serve::hub(
+        AppState::new(sources, "clean-hub", Vec::new(), Some(writer)),
+        LOGIN,
+    );
+    let res = app
+        .oneshot(
+            Request::get("/")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::COOKIE, format!("{COOKIE}={cookie}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let clean_body =
+        String::from_utf8_lossy(&to_bytes(res.into_body(), 1 << 22).await.unwrap()).into_owned();
+    assert!(
+        !clean_body.contains("To review"),
+        "expected clean Home with 0 review items: {clean_body}"
+    );
+    assert!(
+        !clean_body.contains("data-home-tip") && !clean_body.contains("home-tip.js"),
+        "clean Home must omit the agent cleanup callout and script: {clean_body}"
+    );
+}

@@ -97,7 +97,13 @@ fn js_drops_comment_lines_and_indentation_only() {
 
 #[test]
 fn the_real_scripts_keep_every_code_line_in_order() {
-    for name in ["mixtape.js", "passkey.js", "optimistic.js", "sw.js"] {
+    for name in [
+        "mixtape.js",
+        "passkey.js",
+        "home-tip.js",
+        "optimistic.js",
+        "sw.js",
+    ] {
         let src = read(name);
         let small = minify::js(&src);
         let code: Vec<&str> = src

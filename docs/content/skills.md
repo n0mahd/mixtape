@@ -84,7 +84,8 @@ mxtp skills scope deploy --global
 
 ## Importing skills and Tidy up
 
-- **Outside Mixtape:** the Skills page lists unmanaged skills found in your agents' home folders on the hub machine (and Local Mixtape lets you propose unmanaged skills from any other machine). Press **Import** (or `mxtp skills import`) to copy them into Mixtape.
+- **Outside Mixtape:** the Skills page lists unmanaged skills found in your agents' home folders on the hub machine (and Local Mixtape lets you propose unmanaged skills from any other machine). Press **Import** (or `mxtp skills import`) to copy them into Mixtape, or ask a connected agent to use `$mixtape` to import and clean up everything in **Home → To review**.
+- **Secrets in skills:** Mixtape refuses skills or notes containing hardcoded keys or tokens. When `$mixtape` hits a refusal, it guides your agent to strip the secret out (replacing it with an environment variable or `{secret:<name>}`), offer `request_secret_link` (or `mxtp mcp secrets set <name>`) so you move the real value into **MCP → Secrets** without pasting it into chat, and save the cleaned skill.
 - **Tidy up:** detects duplicate skills that exist in both Global and a project repo and lets you choose which copy to keep.
 
 ## Adding skills from GitHub and auto-updates
