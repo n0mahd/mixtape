@@ -37,6 +37,9 @@ async function lateFinish(page, world, route, seconds) {
 }
 
 test("a session survives a restart within 24 hours and is refused after", async ({ owner, world }) => {
+  // The signed-in tab stays open across intentional hub restarts, so its background
+  // /ui/events stream may observe a transient 502 from the test proxy while the hub is down.
+  allowConsole(owner, /status of 502/);
   await restartHubWithClock(world);
   const secrets = await ownerSecrets(owner);
 
