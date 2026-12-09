@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The dashboard window: its own status and pairing commands and listening for status changes. Nothing else: no shell, no file system, no opener (URLs are opened by the Rust side after it checks them).",
-  "windows": ["main"],
+  "description": "The local 'This machine' child webview: its own status and pairing commands and listening for status changes. Scoped strictly to webview 'main' (never window 'shell' or webview 'hub'). Nothing else: no shell, no file system, no opener (URLs are opened by the Rust side after it checks them).",
+  "webviews": ["main"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",

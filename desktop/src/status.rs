@@ -613,33 +613,43 @@ project_roots = ["~/Projects"]
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let app_rs = std::fs::read_to_string(root.join("src/app.rs")).unwrap();
         let build_rs = std::fs::read_to_string(root.join("build.rs")).unwrap();
-        let load_cap = |name: &str| -> (Vec<String>, Vec<String>) {
+        let load_cap = |name: &str| -> (Vec<String>, Vec<String>, Vec<String>) {
             let cap_json: serde_json::Value = serde_json::from_str(
                 &std::fs::read_to_string(root.join("capabilities").join(name)).unwrap(),
             )
             .unwrap();
-            let windows = cap_json["windows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            let perms = cap_json["permissions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            (windows, perms)
+            let list = |key: &str| -> Vec<String> {
+                cap_json
+                    .get(key)
+                    .and_then(serde_json::Value::as_array)
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+            };
+            (list("windows"), list("webviews"), list("permissions"))
         };
 
-        let (main_wins, main_perms) = load_cap("default.json");
-        let (hub_wins, hub_perms) = load_cap("hub-passkey.json");
-        let (prompt_wins, prompt_perms) = load_cap("passkey-prompt.json");
+        let (main_wins, main_wvs, main_perms) = load_cap("default.json");
+        let (hub_wins, hub_wvs, hub_perms) = load_cap("hub-passkey.json");
+        let (prompt_wins, prompt_wvs, prompt_perms) = load_cap("passkey-prompt.json");
 
-        assert_eq!(main_wins, vec!["main"]);
-        assert_eq!(hub_wins, vec!["hub"]);
+        // Multi-webview single OS window (`"shell"`): capabilities MUST target exact child
+        // webview labels via `"webviews"` and omit `"windows"` so `"hub"` can NEVER inherit
+        // `"main"` permissions (nor vice versa).
+        assert!(
+            main_wins.is_empty(),
+            "default.json must omit windows on multi-webview shell"
+        );
+        assert_eq!(main_wvs, vec!["main"]);
+        assert!(
+            hub_wins.is_empty(),
+            "hub-passkey.json must omit windows on multi-webview shell"
+        );
+        assert_eq!(hub_wvs, vec!["hub"]);
         assert_eq!(prompt_wins, vec!["passkey-prompt"]);
+        assert_eq!(prompt_wvs, Vec::<String>::new());
 
         // Strict cross-window isolation: hub receives ONLY the passkey IPC commands.
         assert_eq!(

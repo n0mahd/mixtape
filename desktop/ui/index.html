@@ -11,306 +11,418 @@
 <body>
   <div class="trim" aria-hidden="true"></div>
 
-  <header class="top">
-    <div class="top-bar">
-      <img class="mark" src="mark.svg" alt="" width="30" height="30">
-      <div class="who">
-        <span class="wordmark">MIXTAPE</span>
-        <span class="sub" id="who-sub">This machine</span>
+  <div class="frame" id="app-frame">
+    <!-- Persistent Tactile Studio navigation rail (shown whenever paired, matching the Hub). -->
+    <nav class="rail" id="app-rail" aria-label="Mixtape sections" hidden>
+      <div class="rail-inner">
+        <div class="rail-head">
+          <button type="button" class="brand" data-hub-path="/" aria-label="Mixtape home" title="Mixtape home">
+            <img class="brand-mark" src="mark.svg" alt="" width="26" height="26">
+            <span class="brand-word">MIXTAPE</span>
+          </button>
+        </div>
+
+        <ul class="nav">
+          <li>
+            <button type="button" class="nav-btn" data-hub-path="/" title="Home" aria-label="Home">
+              <span class="stripe" aria-hidden="true"></span>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              <span class="label">Home</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" data-hub-path="/skills" title="Skills" aria-label="Skills">
+              <span class="stripe stripe-skills" aria-hidden="true"></span>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg>
+              <span class="label">Skills</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" data-hub-path="/instructions" title="Instructions" aria-label="Instructions">
+              <span class="stripe stripe-instructions" aria-hidden="true"></span>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/></svg>
+              <span class="label">Instructions</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" data-hub-path="/memory" title="Memory" aria-label="Memory">
+              <span class="stripe stripe-memory" aria-hidden="true"></span>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/></svg>
+              <span class="label">Memory</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" data-hub-path="/hooks" title="Hooks" aria-label="Hooks">
+              <span class="stripe stripe-hooks" aria-hidden="true"></span>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22V8"/><path d="M5 12H2a10 10 0 0 0 20 0h-3"/><circle cx="12" cy="5" r="3"/></svg>
+              <span class="label">Hooks</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" data-hub-path="/mcp" title="MCP" aria-label="MCP">
+              <span class="stripe stripe-mcp" aria-hidden="true"></span>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
+              <span class="label">MCP</span>
+            </button>
+          </li>
+          <li class="nav-sep">
+            <button type="button" class="nav-btn" data-hub-path="/machines" title="Machines" aria-label="Machines">
+              <span class="stripe" aria-hidden="true"></span>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
+              <span class="label">Machines</span>
+            </button>
+          </li>
+        </ul>
+
+        <div class="rail-foot">
+          <button type="button" class="live-pill" id="rail-led" data-led="not-paired" title="Sync status">
+            <span class="led-dot" aria-hidden="true"></span>
+            <span class="label" id="rail-led-word">Not paired</span>
+          </button>
+          <button type="button" class="foot-link active" id="nav-this-machine" aria-current="page" title="This machine's local sync and integrations" aria-label="This machine">
+            <svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <span class="label">This machine</span>
+          </button>
+          <button type="button" class="foot-link" data-hub-path="/settings" title="Settings and passkeys" aria-label="Settings">
+            <svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>
+            <span class="label">Settings</span>
+          </button>
+          <div class="theme-switch" role="group" aria-label="Appearance">
+            <button type="button" data-theme-choice="system" title="System theme" aria-label="System theme" aria-pressed="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="1"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            </button>
+            <button type="button" data-theme-choice="light" title="Light theme" aria-label="Light theme" aria-pressed="false">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            </button>
+            <button type="button" data-theme-choice="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+            </button>
+          </div>
+        </div>
       </div>
-      <span class="led" id="led" data-led="not-paired"><span class="dot" aria-hidden="true"></span><span id="led-word">Not paired</span></span>
-      <div class="seg" role="group" aria-label="Theme">
-        <button type="button" data-theme-choice="system" aria-label="System theme" title="System">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.5"/><path d="M6 13.5h4"/></svg>
-        </button>
-        <button type="button" data-theme-choice="light" aria-label="Light theme" title="Light">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
-        </button>
-        <button type="button" data-theme-choice="dark" aria-label="Dark theme" title="Dark">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z"/></svg>
-        </button>
-      </div>
-    </div>
-    <nav class="top-nav" id="top-nav" hidden aria-label="Window navigation">
-      <button type="button" class="key small back-hub" id="back-hub">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3.5 5 8l4.5 4.5"/><path d="M5.5 8h6.5"/></svg>
-        <span>Back to Hub</span>
-      </button>
-      <span class="view-context" id="view-context">This machine</span>
     </nav>
-  </header>
 
-  <main>
-    <p class="notice problem" id="toast" role="alert" hidden></p>
-
-    <!-- First run: pair with a hub, or set one up here. -->
-    <section id="onboarding" hidden>
-      <div class="intro">
-        <h1>Set up this machine</h1>
-        <p class="muted">Mixtape keeps your agents' skills, instructions, memory, hooks and MCP servers the same on every machine.</p>
-        <button type="button" class="link small" id="to-dashboard" hidden>Back to this machine's dashboard</button>
-      </div>
-
-      <div class="choices" id="choices">
-        <button type="button" class="choice" data-path="pair">
-          <span class="choice-title">Connect to my hub</span>
-          <span class="muted">Pair this machine with the hub you already run.</span>
-        </button>
-        <button type="button" class="choice" data-path="hub">
-          <span class="choice-title">Set up a new hub here</span>
-          <span class="muted">Make this Linux machine the hub for all the others.</span>
-        </button>
-      </div>
-
-      <div class="sheet" id="path-pair" hidden>
-        <div class="sheet-head">
-          <button type="button" class="back" data-back aria-label="Back">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
-          </button>
-          <h2>Pair this machine</h2>
-        </div>
-        <div class="sheet-body">
-          <ol class="steps">
-            <li>On your hub, open <b>Machines → Add a machine</b>.</li>
-            <li>Copy the command it shows and paste it here.</li>
-          </ol>
-
-          <label class="field" for="pair-command">
-            <span>Command from the hub</span>
-            <textarea id="pair-command" rows="3" spellcheck="false" autocomplete="off" placeholder="curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D"></textarea>
-          </label>
-          <p class="parse" id="pair-parse" aria-live="polite"></p>
-
-          <details class="manual" id="pair-manual">
-            <summary>Type the address and code instead</summary>
-            <label class="field" for="pair-hub">
-              <span>Hub address</span>
-              <input id="pair-hub" type="url" spellcheck="false" autocomplete="off" placeholder="https://hub.example.ts.net:7443">
-            </label>
-            <label class="field" for="pair-code">
-              <span>One-time code</span>
-              <input id="pair-code" type="text" spellcheck="false" autocomplete="off" placeholder="K7QF-9XMR2D">
-            </label>
-          </details>
-
-          <label class="field" for="pair-machine">
-            <span>Machine name <em class="muted">optional</em></span>
-            <input id="pair-machine" type="text" spellcheck="false" autocomplete="off" placeholder="This computer's name">
-          </label>
-
-          <div class="notice" id="no-mxtp" hidden>
-            <b>mxtp isn't installed here yet.</b>
-            Run the hub's command in a terminal: it installs mxtp, pairs, and starts background sync in one go. This window picks it up when it's done.
-            <button type="button" class="key small" id="copy-pair-command">Copy command</button>
+    <div class="stage">
+      <!-- Compact header shown ONLY during unpaired first-run setup / onboarding. -->
+      <header class="top" id="onboarding-top" hidden>
+        <div class="top-bar">
+          <img class="mark" src="mark.svg" alt="" width="30" height="30">
+          <div class="who">
+            <span class="wordmark">MIXTAPE</span>
+            <span class="sub" id="who-sub">This machine</span>
           </div>
-
-          <div class="row-end">
-            <button type="button" class="key primary" id="pair-go" disabled>Pair this machine</button>
-          </div>
-
-          <ol class="progress" id="pair-progress" hidden>
-            <li data-step="pair">Pairing with the hub</li>
-            <li data-step="run">First sync</li>
-          </ol>
-          <details class="drawer" id="pair-output-wrap" hidden>
-            <summary>Output</summary>
-            <pre id="pair-output"></pre>
-          </details>
-        </div>
-      </div>
-
-      <div class="sheet" id="path-hub" hidden>
-        <div class="sheet-head">
-          <button type="button" class="back" data-back aria-label="Back">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
-          </button>
-          <h2>Set up a new hub</h2>
-          <button type="button" class="key small ghost" id="hub-recheck">Check again</button>
-        </div>
-        <div class="sheet-body">
-          <ul class="checks" id="hub-checks" aria-live="polite"></ul>
-
-          <div id="hub-install" hidden>
-            <p class="label">Run this in a terminal on this machine</p>
-            <div class="code-line">
-              <code id="hub-install-command"></code>
-              <button type="button" class="key small" id="copy-hub-command">Copy</button>
-            </div>
-            <p class="muted small">It downloads the hub and mxtp, checks them against the release's checksums, and starts the hub on your tailnet.</p>
-          </div>
-
-          <div id="hub-firstrun" hidden>
-            <p class="muted small">Your passkey is made in your browser. The link works once, for 15 minutes.</p>
-            <div class="row-end">
-              <button type="button" class="key primary" id="hub-open-first-run">Create your passkey in the browser</button>
-            </div>
-          </div>
-
-          <p class="muted small">When your passkey is set up, pair this machine too so its agents get your setup.</p>
-          <div class="row-end">
-            <button type="button" class="key" data-path="pair">Pair this machine</button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Paired: how this machine syncs. -->
-    <section id="dashboard" hidden>
-      <div class="sheet" id="sync-card">
-        <div class="sheet-head">
-          <h2>Sync</h2>
-          <span class="pill mono" id="dash-update">—</span>
-        </div>
-        <div class="sheet-body">
-          <dl class="facts">
-            <div><dt>Hub</dt><dd class="mono" id="dash-hub">—</dd></div>
-            <div><dt>Last reached the hub</dt><dd id="dash-last-ok">—</dd></div>
-            <div><dt>Last change here</dt><dd id="dash-last-change">—</dd></div>
-            <div><dt>Background sync</dt><dd id="dash-timer">—</dd></div>
-            <div><dt>Instant updates</dt><dd id="dash-wake">—</dd></div>
-            <div><dt>mxtp</dt><dd class="mono" id="dash-version">—</dd></div>
-          </dl>
-          <div class="row-end">
-            <button type="button" class="key primary" id="sync-go">
-              <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync now</span>
+          <span class="led" id="led" data-led="not-paired"><span class="dot" aria-hidden="true"></span><span id="led-word">Not paired</span></span>
+          <div class="seg" role="group" aria-label="Theme">
+            <button type="button" data-theme-choice="system" aria-label="System theme" title="System">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.5"/><path d="M6 13.5h4"/></svg>
+            </button>
+            <button type="button" data-theme-choice="light" aria-label="Light theme" title="Light">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
+            </button>
+            <button type="button" data-theme-choice="dark" aria-label="Dark theme" title="Dark">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z"/></svg>
             </button>
           </div>
-          <details class="drawer" id="sync-output-wrap" hidden>
-            <summary id="sync-output-summary">Last sync</summary>
-            <pre id="sync-output"></pre>
-          </details>
         </div>
-      </div>
+      </header>
 
-      <div class="sheet attention" id="attention" hidden>
-        <div class="sheet-head">
-          <h2>Attention</h2>
-          <span class="pill mono" id="attention-count">0</span>
-        </div>
-        <ul class="sheet-body problems" id="problems"></ul>
-      </div>
+      <main id="main">
+        <div class="page-inner">
+          <p class="notice problem" id="toast" role="alert" hidden></p>
 
-      <div class="actions" id="dashboard-actions">
-        <button type="button" class="key primary" id="act-hub">
-          Open Mixtape
-        </button>
-        <button type="button" class="key" id="act-cli">CLI status</button>
-      </div>
-      <details class="drawer" id="cli-output-wrap" hidden>
-        <summary>mxtp status</summary>
-        <pre id="cli-output"></pre>
-      </details>
+          <!-- First run: pair with a hub, or set one up here (clean, no hub rail yet). -->
+          <section id="onboarding" hidden>
+            <div class="intro">
+              <h1>Set up this machine</h1>
+              <p class="muted">Mixtape keeps your agents' skills, instructions, memory, hooks and MCP servers the same on every machine.</p>
+              <button type="button" class="link small" id="to-dashboard" hidden>Back to this machine's dashboard</button>
+            </div>
 
-      <div class="sheet" id="browser-signins-card">
-        <div class="sheet-head">
-          <h2 id="cookies-heading">Browser sign-ins</h2>
-          <span class="pill" id="cookies-pill">Off</span>
-        </div>
-        <div class="sheet-body">
-          <p class="muted small" id="cookies-intro">Control whether this computer can send or receive kept browser sign-ins. Sites and roles are managed in your Hub.</p>
-          <div class="consent-rows">
-            <div class="consent-row">
-              <div class="consent-text">
-                <span class="consent-title">Send sign-ins from this computer <span class="role-tag">Source</span></span>
-                <span class="muted small">Reads kept sites from this computer's browser.</span>
-              </div>
-              <button type="button" class="toggle" id="cookie-source-toggle" role="switch" aria-checked="false" aria-label="Send browser sign-ins from this computer (Source)">
-                <span class="switch-track" aria-hidden="true"></span>
-                <span class="toggle-state" id="cookie-source-state">Off</span>
+            <div class="choices" id="choices">
+              <button type="button" class="choice" data-path="pair">
+                <span class="choice-title">Connect to my hub</span>
+                <span class="muted">Pair this machine with the hub you already run.</span>
+              </button>
+              <button type="button" class="choice" data-path="hub">
+                <span class="choice-title">Set up a new hub here</span>
+                <span class="muted">Make this Linux machine the hub for all the others.</span>
               </button>
             </div>
-            <div class="consent-row">
-              <div class="consent-text">
-                <span class="consent-title">Receive sign-ins on this computer <span class="role-tag">Sink</span></span>
-                <span class="muted small" id="cookie-sink-desc">Injects kept sites into local Chromium (port 9223).</span>
+
+            <div class="sheet" id="path-pair" hidden>
+              <div class="sheet-head">
+                <button type="button" class="back" data-back aria-label="Back">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
+                </button>
+                <h2>Pair this machine</h2>
               </div>
-              <button type="button" class="toggle" id="cookie-sink-toggle" role="switch" aria-checked="false" aria-label="Receive browser sign-ins on this computer (Sink)">
-                <span class="switch-track" aria-hidden="true"></span>
-                <span class="toggle-state" id="cookie-sink-state">Off</span>
-              </button>
+              <div class="sheet-body">
+                <ol class="steps">
+                  <li>On your hub, open <b>Machines → Add a machine</b>.</li>
+                  <li>Copy the command it shows and paste it here.</li>
+                </ol>
+
+                <label class="field" for="pair-command">
+                  <span>Command from the hub</span>
+                  <textarea id="pair-command" rows="3" spellcheck="false" autocomplete="off" placeholder="curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D"></textarea>
+                </label>
+                <p class="parse" id="pair-parse" aria-live="polite"></p>
+
+                <details class="manual" id="pair-manual">
+                  <summary>Type the address and code instead</summary>
+                  <label class="field" for="pair-hub">
+                    <span>Hub address</span>
+                    <input id="pair-hub" type="url" spellcheck="false" autocomplete="off" placeholder="https://hub.example.ts.net:7443">
+                  </label>
+                  <label class="field" for="pair-code">
+                    <span>One-time code</span>
+                    <input id="pair-code" type="text" spellcheck="false" autocomplete="off" placeholder="K7QF-9XMR2D">
+                  </label>
+                </details>
+
+                <label class="field" for="pair-machine">
+                  <span>Machine name <em class="muted">optional</em></span>
+                  <input id="pair-machine" type="text" spellcheck="false" autocomplete="off" placeholder="This computer's name">
+                </label>
+
+                <div class="notice" id="no-mxtp" hidden>
+                  <b>mxtp isn't installed here yet.</b>
+                  Run the hub's command in a terminal: it installs mxtp, pairs, and starts background sync in one go. This window picks it up when it's done.
+                  <button type="button" class="key small" id="copy-pair-command">Copy command</button>
+                </div>
+
+                <div class="row-end">
+                  <button type="button" class="key primary" id="pair-go" disabled>Pair this machine</button>
+                </div>
+
+                <ol class="progress" id="pair-progress" hidden>
+                  <li data-step="pair">Pairing with the hub</li>
+                  <li data-step="run">First sync</li>
+                </ol>
+                <details class="drawer" id="pair-output-wrap" hidden>
+                  <summary>Output</summary>
+                  <pre id="pair-output"></pre>
+                </details>
+              </div>
             </div>
-          </div>
-          <div class="row-end">
-            <button type="button" class="key small" id="cookies-launch" title="Open a dedicated Chromium browser for synced sign-ins" disabled>
-              <span class="spinner" aria-hidden="true"></span><span class="label-text">Open browser</span>
-            </button>
-            <button type="button" class="key small" id="cookies-sync" disabled>
-              <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync sign-ins</span>
-            </button>
-            <button type="button" class="key small" id="cookies-hub" title="Open Browser sign-ins in Hub">
-              <span>Manage sites</span>
-              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-            </button>
-          </div>
-          <details class="drawer" id="cookies-output-wrap" hidden>
-            <summary id="cookies-output-summary">Browser sign-ins</summary>
-            <pre id="cookies-output"></pre>
-          </details>
-        </div>
-      </div>
 
-      <div class="focus-footer" id="cookies-focus-footer" hidden>
-        <button type="button" class="key primary full-width" id="cookies-done">Done · Back to Hub</button>
-        <p class="foot">
-          <button type="button" class="link" id="show-all-details">Show all machine details</button>
-        </p>
-      </div>
+            <div class="sheet" id="path-hub" hidden>
+              <div class="sheet-head">
+                <button type="button" class="back" data-back aria-label="Back">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
+                </button>
+                <h2>Set up a new hub</h2>
+                <button type="button" class="key small ghost" id="hub-recheck">Check again</button>
+              </div>
+              <div class="sheet-body">
+                <ul class="checks" id="hub-checks" aria-live="polite"></ul>
 
-      <div class="sheet" id="t3-overlay-card" hidden>
-        <div class="sheet-head">
-          <h2>T3 Code overlay</h2>
-          <span class="pill" id="t3-overlay-pill">Off</span>
-        </div>
-        <div class="sheet-body">
-          <p class="muted small">Show a Mixtape pill and drawer right inside T3 Code.</p>
-          <dl class="facts" id="t3-overlay-facts" hidden>
-            <div><dt>Service</dt><dd id="t3-overlay-service">—</dd></div>
-            <div><dt>Fingerprint</dt><dd class="mono" id="t3-overlay-fingerprint">—</dd></div>
-          </dl>
-          <p class="notice" id="t3-overlay-hint" hidden>Reload T3 Code to see the Mixtape pill.</p>
-          <div class="row-end">
-            <button type="button" class="key primary" id="t3-overlay-toggle">
-              <span class="spinner" aria-hidden="true"></span><span class="label-text">Turn on</span>
-            </button>
-          </div>
-          <details class="drawer" id="t3-overlay-output-wrap" hidden>
-            <summary id="t3-overlay-output-summary">T3 Code overlay</summary>
-            <pre id="t3-overlay-output"></pre>
-          </details>
-        </div>
-      </div>
+                <div id="hub-install" hidden>
+                  <p class="label-head">Run this in a terminal on this machine</p>
+                  <div class="code-line">
+                    <code id="hub-install-command"></code>
+                    <button type="button" class="key small" id="copy-hub-command">Copy</button>
+                  </div>
+                  <p class="muted small">It downloads the hub and mxtp, checks them against the release's checksums, and starts the hub on your tailnet.</p>
+                </div>
 
-      <div class="sheet" id="linux-helper-card" hidden>
-        <div class="sheet-head">
-          <h2>Fingerprint unlock</h2>
-          <span class="pill" id="linux-helper-pill">Off</span>
-        </div>
-        <div class="sheet-body">
-          <p class="muted small" id="linux-helper-desc">Use Fingerprint / Touch ID or your Linux desktop prompt for Mixtape Desktop passkeys instead of a PIN.</p>
-          <p class="notice problem" id="linux-helper-error" role="alert" hidden></p>
-          <div class="row-end" id="linux-helper-actions" hidden>
-            <button type="button" class="key primary" id="linux-helper-enable">
-              <span class="spinner" aria-hidden="true"></span><span class="label-text">Enable Fingerprint / Touch ID</span>
-            </button>
-          </div>
-        </div>
-      </div>
+                <div id="hub-firstrun" hidden>
+                  <p class="muted small">Your passkey is made in your browser. The link works once, for 15 minutes.</p>
+                  <div class="row-end">
+                    <button type="button" class="key primary" id="hub-open-first-run">Create your passkey in the browser</button>
+                  </div>
+                </div>
 
-      <div class="sheet" id="agents-card">
-        <div class="sheet-head">
-          <h2>Agents on this machine</h2>
-          <span class="pill mono" id="agents-count">0</span>
-        </div>
-        <div class="sheet-body">
-          <ul class="agents" id="agents"></ul>
-          <p class="muted small" id="agents-empty" hidden>No agents found in this login's home folder yet.</p>
-        </div>
-      </div>
+                <p class="muted small">When your passkey is set up, pair this machine too so its agents get your setup.</p>
+                <div class="row-end">
+                  <button type="button" class="key" data-path="pair">Pair this machine</button>
+                </div>
+              </div>
+            </div>
+          </section>
 
-      <p class="foot" id="dashboard-foot">
-        <button type="button" class="link" id="reconfigure">Pair again or switch hubs</button>
-      </p>
-    </section>
-  </main>
+          <!-- Paired: how this machine syncs and integrates. -->
+          <section id="dashboard" hidden>
+            <header class="masthead" id="dash-masthead">
+              <div class="title-row">
+                <h1 class="display-title" id="dash-title">This machine</h1>
+                <span class="title-sub" id="dash-sub"></span>
+                <div class="masthead-end">
+                  <span class="led" id="dash-led" data-led="not-paired"><span class="dot" aria-hidden="true"></span><span id="dash-led-word">Not paired</span></span>
+                  <div class="seg narrow-only" role="group" aria-label="Theme">
+                    <button type="button" data-theme-choice="system" aria-label="System theme" title="System">
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.5"/><path d="M6 13.5h4"/></svg>
+                    </button>
+                    <button type="button" data-theme-choice="light" aria-label="Light theme" title="Light">
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
+                    </button>
+                    <button type="button" data-theme-choice="dark" aria-label="Dark theme" title="Dark">
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </header>
+
+            <!-- Promoted slot: when T3 Code is installed and the overlay is not yet enabled,
+                 #t3-overlay-card moves right here near the top of "This machine". -->
+            <div class="slot" id="t3-promo-slot" hidden></div>
+
+            <div class="sheet attention" id="attention" hidden>
+              <div class="sheet-head">
+                <h2>Attention</h2>
+                <span class="pill mono" id="attention-count">0</span>
+              </div>
+              <ul class="sheet-body problems" id="problems"></ul>
+            </div>
+
+            <div class="sheet" id="sync-card">
+              <div class="sheet-head">
+                <h2>Sync</h2>
+                <span class="pill mono" id="dash-update">—</span>
+              </div>
+              <div class="sheet-body">
+                <dl class="facts">
+                  <div><dt>Hub</dt><dd class="mono" id="dash-hub">—</dd></div>
+                  <div><dt>Last reached the hub</dt><dd id="dash-last-ok">—</dd></div>
+                  <div><dt>Last change here</dt><dd id="dash-last-change">—</dd></div>
+                  <div><dt>Background sync</dt><dd id="dash-timer">—</dd></div>
+                  <div><dt>Instant updates</dt><dd id="dash-wake">—</dd></div>
+                  <div><dt>mxtp</dt><dd class="mono" id="dash-version">—</dd></div>
+                </dl>
+                <div class="row-end">
+                  <button type="button" class="key" id="act-cli">CLI status</button>
+                  <button type="button" class="key primary" id="sync-go">
+                    <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync now</span>
+                  </button>
+                </div>
+                <details class="drawer" id="sync-output-wrap" hidden>
+                  <summary id="sync-output-summary">Last sync</summary>
+                  <pre id="sync-output"></pre>
+                </details>
+                <details class="drawer" id="cli-output-wrap" hidden>
+                  <summary>mxtp status</summary>
+                  <pre id="cli-output"></pre>
+                </details>
+              </div>
+            </div>
+
+            <div class="sheet" id="browser-signins-card">
+              <div class="sheet-head">
+                <h2 id="cookies-heading">Browser sign-ins</h2>
+                <span class="pill" id="cookies-pill">Off</span>
+              </div>
+              <div class="sheet-body">
+                <p class="muted small" id="cookies-intro">Control whether this computer can send or receive kept browser sign-ins. Sites and roles are managed in your Hub.</p>
+                <div class="consent-rows">
+                  <div class="consent-row">
+                    <div class="consent-text">
+                      <span class="consent-title">Send sign-ins from this computer <span class="role-tag">Source</span></span>
+                      <span class="muted small">Reads kept sites from this computer's browser.</span>
+                    </div>
+                    <button type="button" class="toggle" id="cookie-source-toggle" role="switch" aria-checked="false" aria-label="Send browser sign-ins from this computer (Source)">
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="toggle-state" id="cookie-source-state">Off</span>
+                    </button>
+                  </div>
+                  <div class="consent-row">
+                    <div class="consent-text">
+                      <span class="consent-title">Receive sign-ins on this computer <span class="role-tag">Sink</span></span>
+                      <span class="muted small" id="cookie-sink-desc">Injects kept sites into local Chromium (port 9223).</span>
+                    </div>
+                    <button type="button" class="toggle" id="cookie-sink-toggle" role="switch" aria-checked="false" aria-label="Receive browser sign-ins on this computer (Sink)">
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="toggle-state" id="cookie-sink-state">Off</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="row-end">
+                  <button type="button" class="key small" id="cookies-launch" title="Open a dedicated Chromium browser for synced sign-ins" disabled>
+                    <span class="spinner" aria-hidden="true"></span><span class="label-text">Open browser</span>
+                  </button>
+                  <button type="button" class="key small" id="cookies-sync" disabled>
+                    <span class="spinner" aria-hidden="true"></span><span class="label-text">Sync sign-ins</span>
+                  </button>
+                  <button type="button" class="key small" id="cookies-hub" title="Open Browser sign-ins in Hub">
+                    <span>Manage sites</span>
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+                  </button>
+                </div>
+                <details class="drawer" id="cookies-output-wrap" hidden>
+                  <summary id="cookies-output-summary">Browser sign-ins</summary>
+                  <pre id="cookies-output"></pre>
+                </details>
+              </div>
+            </div>
+
+            <div class="focus-footer" id="cookies-focus-footer" hidden>
+              <button type="button" class="key primary full-width" id="cookies-done">Done · Back to Hub</button>
+              <p class="foot">
+                <button type="button" class="link" id="show-all-details">Show all machine details</button>
+              </p>
+            </div>
+
+            <!-- Calm integrations slot: holds #t3-overlay-card once enabled. -->
+            <div class="slot" id="t3-integrations-slot">
+              <div class="sheet" id="t3-overlay-card" hidden>
+                <div class="sheet-head">
+                  <h2 id="t3-overlay-title">T3 Code overlay</h2>
+                  <span class="pill" id="t3-overlay-pill">Off</span>
+                </div>
+                <div class="sheet-body">
+                  <p class="muted small" id="t3-overlay-desc">Show a Mixtape pill and drawer right inside T3 Code.</p>
+                  <dl class="facts" id="t3-overlay-facts" hidden>
+                    <div><dt>Service</dt><dd id="t3-overlay-service">—</dd></div>
+                    <div><dt>Fingerprint</dt><dd class="mono" id="t3-overlay-fingerprint">—</dd></div>
+                  </dl>
+                  <p class="notice" id="t3-overlay-hint" hidden>Reload T3 Code to see the Mixtape pill.</p>
+                  <div class="row-end">
+                    <button type="button" class="key primary" id="t3-overlay-toggle">
+                      <span class="spinner" aria-hidden="true"></span><span class="label-text">Add Mixtape to T3 Code</span>
+                    </button>
+                  </div>
+                  <details class="drawer" id="t3-overlay-output-wrap" hidden>
+                    <summary id="t3-overlay-output-summary">T3 Code overlay</summary>
+                    <pre id="t3-overlay-output"></pre>
+                  </details>
+                </div>
+              </div>
+            </div>
+
+            <div class="sheet" id="linux-helper-card" hidden>
+              <div class="sheet-head">
+                <h2>Fingerprint unlock</h2>
+                <span class="pill" id="linux-helper-pill">Off</span>
+              </div>
+              <div class="sheet-body">
+                <p class="muted small" id="linux-helper-desc">Use Fingerprint / Touch ID or your Linux desktop prompt for Mixtape Desktop passkeys instead of a PIN.</p>
+                <p class="notice problem" id="linux-helper-error" role="alert" hidden></p>
+                <div class="row-end" id="linux-helper-actions" hidden>
+                  <button type="button" class="key primary" id="linux-helper-enable">
+                    <span class="spinner" aria-hidden="true"></span><span class="label-text">Enable Fingerprint / Touch ID</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="sheet" id="agents-card">
+              <div class="sheet-head">
+                <h2>Agents on this machine</h2>
+                <span class="pill mono" id="agents-count">0</span>
+              </div>
+              <div class="sheet-body">
+                <ul class="agents" id="agents"></ul>
+                <p class="muted small" id="agents-empty" hidden>No agents found in this login's home folder yet.</p>
+              </div>
+            </div>
+
+            <p class="foot" id="dashboard-foot">
+              <button type="button" class="link" id="reconfigure">Pair again or switch hubs</button>
+            </p>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
 </body>
 </html>

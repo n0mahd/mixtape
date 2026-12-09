@@ -1,9 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "hub-passkey",
-  "description": "Scoped native WebAuthn passkey IPC for the remote hub window only. Zero core, shell, fs, opener, or dashboard permissions.",
+  "description": "Scoped native WebAuthn passkey IPC for the remote hub child webview only. Scoped strictly to webview 'hub' (never window 'shell' or webview 'main'). Zero core, shell, fs, opener, or dashboard permissions.",
   "local": false,
-  "windows": ["hub"],
+  "webviews": ["hub"],
   "remote": {
     "urls": ["https://*", "https://*:*", "http://localhost", "http://localhost:*"]
   },

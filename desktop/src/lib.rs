@@ -10,6 +10,7 @@
 pub mod agents;
 pub mod app;
 pub mod browser;
+pub mod control_socket;
 pub mod hub_window;
 pub mod linux_helper;
 pub mod pairing;
