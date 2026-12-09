@@ -9,7 +9,7 @@
 //!         "type": "stdio",
 //!         "command": "/path/to/bin",
 //!         "args": ["..."],
-//!         "env": [{ "key": "NAME", "value": "val" }]
+//!         "env": [{ "name": "NAME", "value": "val", "sensitive": false }]
 //!       }
 //!     }
 //!   }
@@ -51,8 +51,9 @@ fn t3_object(s: &McpEntry) -> Value {
         .iter()
         .map(|(k, v)| {
             let mut pair = Map::new();
-            pair.insert("key".into(), Value::String(k.clone()));
+            pair.insert("name".into(), Value::String(k.clone()));
             pair.insert("value".into(), Value::String(v.clone()));
+            pair.insert("sensitive".into(), Value::Bool(false));
             Value::Object(pair)
         })
         .collect();
@@ -69,6 +70,35 @@ fn t3_object(s: &McpEntry) -> Value {
     entry.insert("enabled".into(), Value::Bool(true));
     entry.insert("transport".into(), Value::Object(transport));
     Value::Object(entry)
+}
+
+/// Parses one T3 Code `transport.env` item if it carries only fields Mixtape owns.
+///
+/// Accepts T3 Code's 2-key `{"name", "value"}` and canonical 3-key
+/// `{"name", "value", "sensitive": false}` shapes. Rejects `"sensitive": true`,
+/// `valueRedacted`, `storedAs`, or any unknown key so owner-customized secret variables
+/// stay hand-made. Also accepts legacy 2-key `{"key", "value"}` items (when `"name"` is
+/// absent and no extra keys are present) so earlier Mixtape entries tracked in
+/// `t3-mcp.json` still match their fingerprint and self-heal in place to `"name"`.
+fn parse_env_pair(item: &Value) -> Option<(String, String)> {
+    let pair = item.as_object()?;
+    if let Some(raw_name) = pair.get("name") {
+        let name = raw_name.as_str()?;
+        let value = pair.get("value")?.as_str()?;
+        match pair.len() {
+            2 => Some((name.to_owned(), value.to_owned())),
+            3 if pair.get("sensitive").and_then(Value::as_bool) == Some(false) => {
+                Some((name.to_owned(), value.to_owned()))
+            }
+            _ => None,
+        }
+    } else if pair.len() == 2 {
+        let key = pair.get("key")?.as_str()?;
+        let value = pair.get("value")?.as_str()?;
+        Some((key.to_owned(), value.to_owned()))
+    } else {
+        None
+    }
 }
 
 /// Fingerprint of a T3 Code `mcpServers.<name>` entry, matching [`fingerprint`].
@@ -107,12 +137,7 @@ pub(super) fn fingerprint_of(name: &str, value: &Value) -> Option<String> {
         Some(Value::Array(arr)) => {
             let mut map = BTreeMap::new();
             for item in arr {
-                let pair = item.as_object()?;
-                if pair.len() != 2 {
-                    return None;
-                }
-                let k = pair.get("key")?.as_str()?.to_owned();
-                let v = pair.get("value")?.as_str()?.to_owned();
+                let (k, v) = parse_env_pair(item)?;
                 if map.insert(k, v).is_some() {
                     return None;
                 }

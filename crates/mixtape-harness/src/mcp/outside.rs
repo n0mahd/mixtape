@@ -218,7 +218,7 @@ pub fn outside_servers_known(
 }
 
 /// T3 Code's `mcpServers` in `~/.t3/userdata/settings.json`:
-/// `{ enabled, transport: { type: "stdio", command, args, env: [{ key, value }] } }`.
+/// `{ enabled, transport: { type: "stdio", command, args, env: [{ name, value, sensitive? }] } }`.
 /// Disabled entries, non-stdio entries, and entries matching `known` are skipped.
 fn t3_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
     let Some(doc) = parse_json(bytes) else {
@@ -244,6 +244,7 @@ fn t3_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
                 return None;
             }
             let args = strings(transport.get("args"));
+            let mut needs_token = false;
             let env =
                 transport
                     .get("env")
@@ -252,11 +253,20 @@ fn t3_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
                         arr.iter()
                             .filter_map(|item| {
                                 let pair = item.as_object()?;
-                                let k = pair.get("key")?.as_str()?.to_owned();
-                                let raw_v = pair.get("value")?;
-                                let v = raw_v
-                                    .as_str()
-                                    .map_or_else(|| raw_v.to_string(), str::to_owned);
+                                if pair.get("sensitive").and_then(Value::as_bool) == Some(true)
+                                    || pair.get("valueRedacted").and_then(Value::as_bool)
+                                        == Some(true)
+                                    || pair.contains_key("storedAs")
+                                {
+                                    needs_token = true;
+                                }
+                                let k = pair.get("name")?.as_str()?.to_owned();
+                                let v = match pair.get("value") {
+                                    None => String::new(),
+                                    Some(raw_v) => raw_v
+                                        .as_str()
+                                        .map_or_else(|| raw_v.to_string(), str::to_owned),
+                                };
                                 Some((k, v))
                             })
                             .collect()
@@ -268,7 +278,7 @@ fn t3_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
                 env,
                 None,
                 &BTreeMap::new(),
-                false,
+                needs_token,
             ))
         })
         .collect()
@@ -445,7 +455,7 @@ mod tests {
         "type": "stdio",
         "command": "/usr/bin/node",
         "args": ["server.js"],
-        "env": [{{"key": "NODE_ENV", "value": "production"}}]
+        "env": [{{"name": "NODE_ENV", "value": "production", "sensitive": false}}]
       }}
     }},
     "secret-srv": {{
@@ -454,7 +464,22 @@ mod tests {
         "type": "stdio",
         "command": "gh-mcp",
         "args": [],
-        "env": [{{"key": "GITHUB_TOKEN", "value": "{FAKE}"}}]
+        "env": [{{"name": "GITHUB_TOKEN", "value": "{FAKE}"}}]
+      }}
+    }},
+    "keychain-srv": {{
+      "enabled": true,
+      "transport": {{
+        "type": "stdio",
+        "command": "custom-mcp",
+        "args": [],
+        "env": [{{
+          "name": "CUSTOM_SETTING",
+          "value": "",
+          "sensitive": true,
+          "valueRedacted": true,
+          "storedAs": {{"server": "keychain-srv", "variable": "CUSTOM_SETTING"}}
+        }}]
       }}
     }},
     "disabled-srv": {{
@@ -471,7 +496,7 @@ mod tests {
         "type": "stdio",
         "command": "/home/u/.local/bin/mxtp",
         "args": ["mcp-proxy", "mixtape"],
-        "env": []
+        "env": [{{"name": "MIXTAPE_ENV", "value": "1", "sensitive": false}}]
       }}
     }}
   }}
@@ -481,7 +506,7 @@ mod tests {
             name: mixtape_core::kernel::Slug::new("managed").unwrap(),
             command: "/home/u/.local/bin/mxtp".into(),
             args: vec!["mcp-proxy".into(), "mixtape".into()],
-            env: BTreeMap::new(),
+            env: BTreeMap::from([("MIXTAPE_ENV".to_owned(), "1".to_owned())]),
             gateway: None,
         };
         let known: super::super::Known = [(
@@ -497,12 +522,13 @@ mod tests {
             &known,
         );
         let names: Vec<&str> = got.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["local", "secret-srv"]);
+        assert_eq!(names, ["local", "secret-srv", "keychain-srv"]);
         assert!(!got[0].key_held);
         assert_eq!(got[0].command, "/usr/bin/node");
         assert_eq!(got[0].args, ["server.js"]);
         assert_eq!(got[0].env["NODE_ENV"], "production");
         assert!(got[1].key_held && got[1].env["GITHUB_TOKEN"].is_empty());
+        assert!(got[2].key_held && got[2].env["CUSTOM_SETTING"].is_empty());
         assert!(!format!("{got:?}").contains(FAKE));
     }
 }

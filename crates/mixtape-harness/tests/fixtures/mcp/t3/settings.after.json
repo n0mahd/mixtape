@@ -32,8 +32,9 @@
         ],
         "env": [
           {
-            "key": "CUA_TELEMETRY_ENABLED",
-            "value": "0"
+            "name": "CUA_TELEMETRY_ENABLED",
+            "value": "0",
+            "sensitive": false
           }
         ]
       }

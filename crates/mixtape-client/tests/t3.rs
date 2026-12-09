@@ -340,8 +340,8 @@ fn t3_mcp_sync_preserves_settings_adds_zero_foreign_keys_and_handles_unified_pro
             "command": "notes-mcp",
             "args": ["--root", format!("{}/notes", h.display())],
             "env": [
-                { "key": "A_VAR", "value": "1" },
-                { "key": "Z_VAR", "value": "2" }
+                { "name": "A_VAR", "value": "1", "sensitive": false },
+                { "name": "Z_VAR", "value": "2", "sensitive": false }
             ]
         })
     );
@@ -549,4 +549,132 @@ fn plan_t3_normalizes_relative_symlink_targets_for_ownership_checks() {
         pass4.problems
     );
     assert_eq!(link(&kb), escaping, "escaping symlink must not be replaced");
+}
+
+fn cua_settings_json(env: &Value) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "defaultTheme": "mixtape-dark",
+        "mcpServers": {
+            "cua-driver": {
+                "enabled": true,
+                "transport": {
+                    "type": "stdio",
+                    "command": "cua-driver",
+                    "args": ["mcp"],
+                    "env": env
+                }
+            }
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn t3_mcp_env_self_heals_legacy_key_adopts_two_key_and_protects_sensitive() {
+    use mixtape_core::kernel::Slug;
+    use mixtape_harness::mcp::{Known, McpEntry, fingerprint};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let key = Key::new(7, "Laptop");
+    let mcp_toml = concat!(
+        "version = 1\n",
+        "[servers.cua-driver]\n",
+        "kind = \"local\"\n",
+        "command = \"cua-driver\"\n",
+        "args = [\"mcp\"]\n",
+        "env = { CUA_TELEMETRY_ENABLED = \"0\", MODE = \"quiet\" }\n",
+    );
+    let mut w = World::with(&key, &[("mcp.toml", mcp_toml)]);
+    let h = w.home().to_path_buf();
+    let settings = h.join(".t3/userdata/settings.json");
+    let canonical = serde_json::json!([
+        {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
+        {"name": "MODE", "value": "quiet", "sensitive": false}
+    ]);
+
+    // Seed a legacy `{"key", "value"}` entry alongside its `t3-mcp.json` fingerprint.
+    let expected_entry = McpEntry {
+        name: Slug::new("cua-driver").unwrap(),
+        command: "cua-driver".into(),
+        args: vec!["mcp".into()],
+        env: BTreeMap::from([
+            ("CUA_TELEMETRY_ENABLED".to_owned(), "0".to_owned()),
+            ("MODE".to_owned(), "quiet".to_owned()),
+        ]),
+        gateway: None,
+    };
+    let seeded_known: Known = [(
+        "cua-driver".to_owned(),
+        BTreeSet::from([fingerprint(&expected_entry)]),
+    )]
+    .into();
+    write(
+        &h.join(T3_RECORD),
+        &serde_json::to_string_pretty(&seeded_known).unwrap(),
+    );
+    write(
+        &settings,
+        &cua_settings_json(&serde_json::json!([
+            {"key": "CUA_TELEMETRY_ENABLED", "value": "0"},
+            {"key": "MODE", "value": "quiet"}
+        ])),
+    );
+
+    // Self-heals in place to `"name"` + `"sensitive": false`, zero outside servers, then idle.
+    assert_clean(&w.apply(1, &key).problems);
+    let v1: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        v1["mcpServers"]["cua-driver"]["transport"]["env"],
+        canonical
+    );
+    let t3_outside: Vec<String> = mixtape_fs::mcp::scan_outside(&h)
+        .into_iter()
+        .filter(|o| o.kind == HarnessKind::T3)
+        .map(|o| o.found.name)
+        .collect();
+    assert!(t3_outside.is_empty(), "{t3_outside:?}");
+    let before = snapshot(&h);
+    let idle = w.apply(1, &key);
+    assert_clean(&idle.problems);
+    assert!(idle.lines.is_empty(), "{:?}", idle.lines);
+    assert_eq!(snapshot(&h), before);
+
+    // Hand-fixed 2-key `{"name", "value"}` entry (even without `t3-mcp.json`) is adopted cleanly.
+    fs::remove_file(h.join(T3_RECORD)).unwrap();
+    write(
+        &settings,
+        &cua_settings_json(&serde_json::json!([
+            {"name": "CUA_TELEMETRY_ENABLED", "value": "0"},
+            {"name": "MODE", "value": "quiet"}
+        ])),
+    );
+    assert_clean(&w.apply(1, &key).problems);
+    let v2: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        v2["mcpServers"]["cua-driver"]["transport"]["env"],
+        canonical
+    );
+
+    // Owner marking an env item `"sensitive": true` with `storedAs` is left untouched.
+    let customized = cua_settings_json(&serde_json::json!([
+        {
+            "name": "CUA_TELEMETRY_ENABLED",
+            "value": "",
+            "sensitive": true,
+            "valueRedacted": true,
+            "storedAs": {"server": "cua-driver", "variable": "CUA_TELEMETRY_ENABLED"}
+        },
+        {"name": "MODE", "value": "quiet", "sensitive": false}
+    ]));
+    write(&settings, &customized);
+    let pass3 = w.apply(1, &key);
+    assert!(
+        pass3
+            .problems
+            .iter()
+            .any(|p| p.contains("cua-driver") && p.contains("set up by hand")),
+        "{:?}",
+        pass3.problems
+    );
+    assert_eq!(fs::read_to_string(&settings).unwrap(), customized);
 }

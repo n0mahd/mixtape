@@ -522,9 +522,9 @@ fn t3_golden_lifecycle_known_adoption_leave_and_sorted_env() {
     assert_eq!(
         upd_json["mcpServers"]["cua-driver"]["transport"]["env"],
         serde_json::json!([
-            {"key": "AAA_FIRST", "value": "1"},
-            {"key": "CUA_TELEMETRY_ENABLED", "value": "0"},
-            {"key": "ZZZ_LAST", "value": "2"},
+            {"name": "AAA_FIRST", "value": "1", "sensitive": false},
+            {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
+            {"name": "ZZZ_LAST", "value": "2", "sensitive": false},
         ])
     );
 
@@ -655,4 +655,238 @@ fn t3_adopts_identical_entries_protects_divergent_and_handles_missing_and_invali
         )
         .is_err()
     );
+}
+
+fn t3_cua_entry() -> McpEntry {
+    entry(
+        "cua-driver",
+        "/home/u/.local/bin/cua-driver",
+        &["mcp"],
+        &[("CUA_TELEMETRY_ENABLED", "0"), ("LOG_LEVEL", "warn")],
+    )
+}
+
+fn t3_cua_settings(env: &serde_json::Value) -> String {
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "defaultTheme": "mixtape-dark",
+            "mcpServers": {
+                "cua-driver": {
+                    "enabled": true,
+                    "transport": {
+                        "type": "stdio",
+                        "command": "/home/u/.local/bin/cua-driver",
+                        "args": ["mcp"],
+                        "env": env
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    )
+}
+
+#[test]
+fn t3_reserialized_sensitive_false_stays_owned_and_idempotent() {
+    use mixtape_core::kernel::HarnessKind::T3;
+    use mixtape_harness::mcp::{
+        Known, fingerprint, managed_servers_known, outside_servers_known, render_mcp_known,
+    };
+
+    let srv = t3_cua_entry();
+    let known: Known = [("cua-driver".to_owned(), BTreeSet::from([fingerprint(&srv)]))].into();
+    let reserialized = t3_cua_settings(&serde_json::json!([
+        {"sensitive": false, "value": "0", "name": "CUA_TELEMETRY_ENABLED"},
+        {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+    ]));
+    assert_eq!(
+        managed_servers_known(T3, reserialized.as_bytes(), &known),
+        ["cua-driver"]
+    );
+    let outside = outside_servers_known(
+        T3,
+        ".t3/userdata/settings.json",
+        reserialized.as_bytes(),
+        &known,
+    );
+    assert!(outside.is_empty(), "{outside:?}");
+    let out = render_mcp_known(
+        T3,
+        Some(reserialized.as_bytes()),
+        std::slice::from_ref(&srv),
+        &none(),
+        &known,
+    )
+    .unwrap();
+    assert!(out.hand_made.is_empty(), "{:?}", out.hand_made);
+    assert_eq!(out.change, Change::Unchanged);
+}
+
+#[test]
+fn t3_adopts_hand_fixed_two_key_env_without_conflict() {
+    use mixtape_core::kernel::HarnessKind::T3;
+    use mixtape_harness::mcp::{Known, fingerprint, render_mcp_known};
+
+    let srv = t3_cua_entry();
+    let known: Known = [("cua-driver".to_owned(), BTreeSet::from([fingerprint(&srv)]))].into();
+    let canonical_env = serde_json::json!([
+        {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
+        {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+    ]);
+    let hand_fixed = t3_cua_settings(&serde_json::json!([
+        {"name": "CUA_TELEMETRY_ENABLED", "value": "0"},
+        {"name": "LOG_LEVEL", "value": "warn"},
+    ]));
+    for rec in [Known::new(), known.clone()] {
+        let adopted = render_mcp_known(
+            T3,
+            Some(hand_fixed.as_bytes()),
+            std::slice::from_ref(&srv),
+            &none(),
+            &rec,
+        )
+        .unwrap();
+        assert!(adopted.hand_made.is_empty(), "{:?}", adopted.hand_made);
+        let bytes = written(adopted.change);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["cua-driver"]["transport"]["env"],
+            canonical_env
+        );
+        let idle = render_mcp_known(
+            T3,
+            Some(&bytes),
+            std::slice::from_ref(&srv),
+            &none(),
+            &known,
+        )
+        .unwrap();
+        assert!(idle.hand_made.is_empty(), "{:?}", idle.hand_made);
+        assert_eq!(idle.change, Change::Unchanged);
+    }
+}
+
+#[test]
+fn t3_protects_owner_customized_sensitive_and_stored_env_vars() {
+    use mixtape_core::kernel::HarnessKind::T3;
+    use mixtape_harness::mcp::{Known, fingerprint, managed_servers_known, render_mcp_known};
+
+    let srv = t3_cua_entry();
+    let known: Known = [("cua-driver".to_owned(), BTreeSet::from([fingerprint(&srv)]))].into();
+    let customized_cases = [
+        serde_json::json!([
+            {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": true},
+            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+        ]),
+        serde_json::json!([
+            {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "valueRedacted": true},
+            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+        ]),
+        serde_json::json!([
+            {
+                "name": "CUA_TELEMETRY_ENABLED",
+                "value": "",
+                "sensitive": true,
+                "valueRedacted": true,
+                "storedAs": {"server": "cua-driver", "variable": "CUA_TELEMETRY_ENABLED"}
+            },
+            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+        ]),
+        serde_json::json!([
+            {
+                "name": "CUA_TELEMETRY_ENABLED",
+                "value": "0",
+                "storedAs": {"server": "cua-driver", "variable": "CUA_TELEMETRY_ENABLED"}
+            },
+            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+        ]),
+        serde_json::json!([
+            {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "extra": "custom"},
+            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+        ]),
+    ];
+    for env_val in customized_cases {
+        let custom = t3_cua_settings(&env_val);
+        assert!(
+            managed_servers_known(T3, custom.as_bytes(), &known).is_empty(),
+            "customized entry must not count as managed: {custom}"
+        );
+        let kept = render_mcp_known(
+            T3,
+            Some(custom.as_bytes()),
+            std::slice::from_ref(&srv),
+            &none(),
+            &known,
+        )
+        .unwrap();
+        assert_eq!(kept.hand_made, ["cua-driver"], "{custom}");
+        assert_eq!(kept.change, Change::Unchanged, "{custom}");
+        let removed = render_mcp_known(T3, Some(custom.as_bytes()), &[], &none(), &known).unwrap();
+        assert_eq!(removed.change, Change::Unchanged, "{custom}");
+    }
+}
+
+#[test]
+fn t3_self_heals_legacy_key_env_tracked_in_known() {
+    use mixtape_core::kernel::HarnessKind::T3;
+    use mixtape_harness::mcp::{Known, fingerprint, managed_servers_known, render_mcp_known};
+
+    let srv = t3_cua_entry();
+    let known: Known = [("cua-driver".to_owned(), BTreeSet::from([fingerprint(&srv)]))].into();
+    let canonical_env = serde_json::json!([
+        {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
+        {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+    ]);
+    let legacy = t3_cua_settings(&serde_json::json!([
+        {"key": "CUA_TELEMETRY_ENABLED", "value": "0"},
+        {"key": "LOG_LEVEL", "value": "warn"},
+    ]));
+    assert_eq!(
+        managed_servers_known(T3, legacy.as_bytes(), &known),
+        ["cua-driver"]
+    );
+    let healed = render_mcp_known(
+        T3,
+        Some(legacy.as_bytes()),
+        std::slice::from_ref(&srv),
+        &none(),
+        &known,
+    )
+    .unwrap();
+    assert!(healed.hand_made.is_empty(), "{:?}", healed.hand_made);
+    let healed_bytes = written(healed.change);
+    let healed_json: serde_json::Value = serde_json::from_slice(&healed_bytes).unwrap();
+    assert_eq!(
+        healed_json["mcpServers"]["cua-driver"]["transport"]["env"],
+        canonical_env
+    );
+    assert_eq!(
+        render_mcp_known(
+            T3,
+            Some(&healed_bytes),
+            std::slice::from_ref(&srv),
+            &none(),
+            &known,
+        )
+        .unwrap()
+        .change,
+        Change::Unchanged
+    );
+
+    // Legacy `{"key", "value"}` with extra keys is NOT matched (treated as hand-made).
+    let legacy_extra = t3_cua_settings(&serde_json::json!([
+        {"key": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
+        {"key": "LOG_LEVEL", "value": "warn"},
+    ]));
+    let rejected = render_mcp_known(
+        T3,
+        Some(legacy_extra.as_bytes()),
+        std::slice::from_ref(&srv),
+        &none(),
+        &known,
+    )
+    .unwrap();
+    assert_eq!(rejected.hand_made, ["cua-driver"]);
+    assert_eq!(rejected.change, Change::Unchanged);
 }

@@ -4034,7 +4034,8 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Decision.**
   - **T3 Code `mcpServers` without foreign keys.** Add `crates/mixtape-harness/src/mcp/t3.rs`
     rendering `mcpServers.<name>` in T3 Code's `{ enabled: true, transport: { type: "stdio",
-    command, args, env: [{ key, value }] } }` schema into `~/.t3/userdata/settings.json` while
+    command, args, env: [{ name, value, sensitive: false }] } }` schema into
+    `~/.t3/userdata/settings.json` while
     preserving every unrelated top-level key untouched. Because T3 Code validates and rewrites
     `settings.json` against its own schema, Mixtape writes zero foreign top-level keys (no
     `"mixtape:mcpServers"`), and instead tracks managed entry fingerprints in
