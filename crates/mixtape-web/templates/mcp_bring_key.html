@@ -3,8 +3,12 @@
 <div class="confirm">
   <ol class="confirm-list steps">
     <li><strong>Store the key</strong> from {{ key_field }} in {{ file }} in the hub's keystore, as <span class="mono">{{ name }}</span>.</li>
-    <li><strong>Add to mcp.toml</strong> as a {{ kind }} server that names the key:
-      <pre class="ink-block" role="region" tabindex="0" aria-label="The new entry">{{ entry }}</pre></li>
+    <li><strong>Save in Mixtape</strong> as a {{ kind }} server that uses this secret.
+      <details class="panel-toggle">
+        <summary class="button-plain button-small">Preview config entry</summary>
+        <pre class="ink-block" role="region" tabindex="0" aria-label="The new entry">{{ entry }}</pre>
+      </details>
+    </li>
     <li class="warn"><strong>Remove</strong> the <span class="mono">{{ name }}</span> entry from {{ agent_name }}'s {{ file }}.</li>
     <li><strong>Keep a copy</strong> of {{ file }} as it is now, with the key taken out, at <span class="mono">{{ copy_at }}</span>.</li>
   </ol>

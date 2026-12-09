@@ -20,6 +20,12 @@ merge, so two branches never claim the same one.
 - Major or net-new UI flows: prototype first, matching the approved design direction (a quiet working
   interface, with the cassette emblem and slab wordmark kept for the brand and Home; see
   `documents/design.md`). Straightforward UX polish and bug fixes ship directly.
+- **CLI-first foundation, zero-terminal UI parity:** Keep capabilities scriptable and CLI-first
+  under the hood (`mxtp ...`), and always assume the end user is not comfortable opening a
+  terminal or editing config files by hand. Every user-facing feature, setup step, recovery flow,
+  or error remediation must ship a button or guided UI flow in Mixtape Hub and/or Mixtape Desktop
+  alongside any CLI command (tuck CLI commands and `.toml` details into collapsible Advanced / CLI
+  disclosures rather than making them the primary path).
 - User & agent documentation (`docs/`, published at `https://docs.mxtp.dev/`) and the
   built-in `mixtape` agent skill (`crates/mixtape-client/assets/mixtape-skill/SKILL.md`):
   always keep both maintained and up to date in the same commit as any change that affects

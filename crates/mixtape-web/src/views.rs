@@ -4430,6 +4430,7 @@ mod tests {
             env: std::collections::BTreeMap::new(),
             harnesses: None,
             requires: Vec::new(),
+            machines: None,
         });
         cat2.mcp_gateway.push(mixtape_core::catalog::GatewayServer {
             name: Slug::new("gh").unwrap(),

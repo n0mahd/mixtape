@@ -173,6 +173,11 @@ pub(super) fn plan(
         .servers
         .iter()
         .filter(|s| {
+            // A local server scoped to other machines is skipped silently: not installed,
+            // and never emits missing-requires conflicts for machines it doesn't target.
+            if !s.allows_machine(&desired.machine) {
+                return false;
+            }
             // A server whose `requires` path is missing here isn't set up on this machine.
             let missing = s
                 .requires
@@ -711,6 +716,85 @@ mod unified_tests {
         assert_eq!(
             t3_json["mcpServers"]["mixtape-gateway"]["transport"]["args"],
             serde_json::json!(["mcp-proxy", "all"])
+        );
+    }
+
+    #[test]
+    fn local_server_scoped_to_another_machine_is_skipped_without_requires_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let refs: Vec<&Layout> = mixtape_harness::layouts()
+            .iter()
+            .filter(|l| matches!(l.kind, HarnessKind::Codex | HarnessKind::ClaudeCode))
+            .collect();
+        let toml = concat!(
+            "version = 1\n",
+            "[servers.cua-driver]\n",
+            "kind = \"local\"\n",
+            "command = \"~/.local/bin/cua-driver\"\n",
+            "requires = [\"~/.local/bin/cua-driver\"]\n",
+            "machines = [\"macbook\"]\n",
+        );
+        let parsed = mixtape_fs::mcp::parse_mcp(toml).unwrap();
+        assert_eq!(parsed.servers.len(), 1);
+
+        // On another machine where ~/.local/bin/cua-driver does NOT exist:
+        // silently skipped (not installed, zero conflicts, not in mcp.skipped).
+        let other_desired = McpDesired {
+            gateway_mode: GatewayMode::PerServer,
+            servers: parsed.servers.clone(),
+            gateway: Vec::new(),
+            skipped: BTreeSet::new(),
+            access: None,
+            machine: "linux-box".to_owned(),
+        };
+        let mut p_other = Plan::default();
+        let (steps_other, _) = super::plan(
+            &mut p_other,
+            home,
+            &refs,
+            &other_desired,
+            &mixtape_fs::mcp::Unpinned::default(),
+        );
+        assert!(p_other.conflicts.is_empty(), "{:?}", p_other.conflicts);
+        assert!(p_other.mcp.skipped.is_empty(), "{:?}", p_other.mcp.skipped);
+        assert!(p_other.actions.is_empty(), "{:?}", p_other.actions);
+        let codex_step = steps_other.get(&home.join(".codex/config.toml")).unwrap();
+        assert!(!codex_step.wanted);
+
+        // On the matching machine (case-insensitive) when the required binary IS missing:
+        // emits the normal missing-requires conflict.
+        let matching_missing = McpDesired {
+            machine: "MacBook".to_owned(),
+            ..other_desired.clone()
+        };
+        let mut p_missing = Plan::default();
+        let _ = super::plan(
+            &mut p_missing,
+            home,
+            &refs,
+            &matching_missing,
+            &mixtape_fs::mcp::Unpinned::default(),
+        );
+        assert_eq!(p_missing.conflicts.len(), 1, "{:?}", p_missing.conflicts);
+        assert!(p_missing.mcp.skipped.contains("cua-driver"));
+
+        // On the matching machine once the required binary exists: installed cleanly.
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::write(home.join(".local/bin/cua-driver"), b"#!/bin/sh\n").unwrap();
+        let mut p_ok = Plan::default();
+        let (steps_ok, _) = super::plan(
+            &mut p_ok,
+            home,
+            &refs,
+            &matching_missing,
+            &mixtape_fs::mcp::Unpinned::default(),
+        );
+        assert!(p_ok.conflicts.is_empty(), "{:?}", p_ok.conflicts);
+        let codex_bytes = render_text(&steps_ok, &home.join(".codex/config.toml"));
+        assert!(
+            codex_bytes.contains("[mcp_servers.cua-driver]"),
+            "{codex_bytes}"
         );
     }
 }

@@ -19,11 +19,13 @@ use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Response};
 use mixtape_core::catalog::MCP_FILE;
 use mixtape_core::catalog::edit::RepoKind;
-use mixtape_core::catalog::mcp::{GatewayMode, HarnessFilter, LocalServer, UNIFIED_GATEWAY_ENTRY};
-use mixtape_core::catalog::mcp_gateway::{EnvValue, GatewayKind, GatewayServer};
+use mixtape_core::catalog::mcp::{
+    GatewayMode, HarnessFilter, LocalServer, UNIFIED_GATEWAY_ENTRY, paths_in,
+};
+use mixtape_core::catalog::mcp_gateway::{EnvValue, GatewayKind, GatewayServer, KeyHeader};
 use mixtape_core::catalog::secret::{HIDDEN, mask_command, secret_env};
 use mixtape_core::kernel::{HarnessKind, Scope};
-use mixtape_fs::mcp::{OutsideServer, ServerInput};
+use mixtape_fs::mcp::{McpEdit, McpEditKind, OutsideServer, RemoteAuth, ServerInput};
 
 use crate::change::{ChangeError, Owner, RepoChange, respond};
 use crate::review::{escaped, quoted};
@@ -62,7 +64,7 @@ const K_REMOTE: &str = r#"<svg class="kind-icon" viewBox="0 0 24 24" fill="none"
 
 /// Shown for a remote server outside Mixtape that holds no key.
 pub(crate) const REMOTE_BY_HAND: &str =
-    "Stays here: add it to mcp.toml as kind = \"remote\" with its url.";
+    "Stays here: add it with Add a server (Remote) using its URL.";
 
 /// One agent column or mark.
 #[derive(Clone, Debug)]
@@ -104,6 +106,7 @@ pub(crate) struct ServerRow {
     /// Name and value, the value hidden when it looks like a key.
     pub env: Vec<(String, String)>,
     pub needs: String,
+    pub machines: String,
     /// `all`, `only` or `except`.
     pub mode: &'static str,
     pub marks: Vec<Agent>,
@@ -226,17 +229,57 @@ pub(crate) struct AgentChoice {
     pub checked: bool,
 }
 
+/// One checkbox of the form's machine list.
+pub(crate) struct MachineChoice {
+    pub name: String,
+    pub checked: bool,
+    pub paired: bool,
+}
+
+/// One stored or referenced secret for the Remote dropdown and Hub helper chips.
+pub(crate) struct SecretChoice {
+    pub name: String,
+    pub set: bool,
+}
+
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct FormView {
     /// The server's name before this edit; empty for a new one.
     pub old: String,
+    /// `"local"`, `"remote"`, or `"hub"`.
+    pub kind: String,
     pub name: String,
     pub description: String,
     pub command: String,
     pub args: String,
     pub env: String,
     pub requires: String,
+    pub url: String,
+    /// `"none"`, `"key"`, or `"oauth2"`.
+    pub auth_mode: String,
+    pub key_select: String,
+    pub key_custom: String,
+    /// `"bearer"` or `"custom"`.
+    pub header_mode: String,
+    pub header_name: String,
+    pub oauth_token_key: String,
+    pub oauth_scopes: String,
+    pub oauth_client_id: String,
+    pub oauth_client_secret: String,
+    pub oauth_authorize_url: String,
+    pub oauth_token_url: String,
+    pub has_oauth_overrides: bool,
+    pub network: bool,
+    pub tools: String,
+    pub approve_tools: String,
+    pub approve_destructive: bool,
+    pub has_gateway_policy: bool,
+    pub secrets: Vec<SecretChoice>,
     pub mode: String,
     pub agents: Vec<AgentChoice>,
+    pub machines_mode: String,
+    pub machines: Vec<MachineChoice>,
+    pub machines_extra: String,
     pub base: String,
     pub error: String,
 }
@@ -429,7 +472,7 @@ pub(crate) fn view(
             let grid = grid(
                 sv.name.as_str(),
                 false,
-                &|_| true,
+                &|m| sv.allows_machine(m),
                 &|k| sv.wants(k),
                 &clients,
                 hub,
@@ -437,9 +480,10 @@ pub(crate) fn view(
             let skipped_on: Vec<&str> = clients
                 .iter()
                 .filter(|c| {
-                    c.report
-                        .as_ref()
-                        .is_some_and(|r| r.mcp_skipped.iter().any(|n| n == sv.name.as_str()))
+                    sv.allows_machine(&c.machine)
+                        && c.report
+                            .as_ref()
+                            .is_some_and(|r| r.mcp_skipped.iter().any(|n| n == sv.name.as_str()))
                 })
                 .map(|c| c.machine.as_str())
                 .collect();
@@ -467,6 +511,10 @@ pub(crate) fn view(
                     .map(|r| quoted(r))
                     .collect::<Vec<_>>()
                     .join(", "),
+                machines: sv.machines.as_ref().map_or_else(
+                    || "All paired".to_owned(),
+                    |l| l.iter().cloned().collect::<Vec<_>>().join(", "),
+                ),
                 mode,
                 marks,
                 meta: if skipped_on.is_empty() {
@@ -753,15 +801,102 @@ pub(crate) async fn page(
 
 // ---------------------------------------------------------------- the form
 
-fn blank_form(base: String) -> FormView {
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct NewQuery {
+    #[serde(default)]
+    kind: String,
+}
+
+fn secret_choices(s: &AppState, snap: &crate::views::Snapshot) -> Vec<SecretChoice> {
+    let stored: std::collections::BTreeSet<String> = s
+        .gateway
+        .as_ref()
+        .and_then(|gw| gw.keystore().names().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut all = stored.clone();
+    for sv in &snap.catalog.mcp_gateway {
+        for k in sv.key_names() {
+            all.insert(k);
+        }
+    }
+    all.into_iter()
+        .map(|name| {
+            let set = stored.contains(&name);
+            SecretChoice { name, set }
+        })
+        .collect()
+}
+
+fn machine_choices(
+    s: &AppState,
+    selected: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<MachineChoice> {
+    let mut paired_by_lower: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(w) = &s.writer {
+        for c in w.clients.list() {
+            paired_by_lower
+                .entry(c.machine.to_ascii_lowercase())
+                .or_insert(c.machine);
+        }
+    }
+    let mut out: Vec<MachineChoice> = paired_by_lower
+        .iter()
+        .map(|(lower, display)| MachineChoice {
+            name: display.clone(),
+            checked: selected.is_some_and(|sel| sel.contains(lower)),
+            paired: true,
+        })
+        .collect();
+    // Preserve any machine names already listed in mcp.toml that aren't currently paired.
+    if let Some(sel) = selected {
+        for m in sel {
+            if !paired_by_lower.contains_key(m) {
+                out.push(MachineChoice {
+                    name: m.clone(),
+                    checked: true,
+                    paired: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn blank_form(s: &AppState, snap: &crate::views::Snapshot, kind: &str, base: String) -> FormView {
+    let kind = match kind {
+        "remote" | "hub" => kind,
+        _ => "local",
+    };
     FormView {
         old: String::new(),
+        kind: kind.to_owned(),
         name: String::new(),
         description: String::new(),
         command: String::new(),
         args: String::new(),
         env: String::new(),
         requires: String::new(),
+        url: String::new(),
+        auth_mode: "none".to_owned(),
+        key_select: String::new(),
+        key_custom: String::new(),
+        header_mode: "bearer".to_owned(),
+        header_name: String::new(),
+        oauth_token_key: String::new(),
+        oauth_scopes: String::new(),
+        oauth_client_id: String::new(),
+        oauth_client_secret: String::new(),
+        oauth_authorize_url: String::new(),
+        oauth_token_url: String::new(),
+        has_oauth_overrides: false,
+        network: true,
+        tools: String::new(),
+        approve_tools: String::new(),
+        approve_destructive: false,
+        has_gateway_policy: false,
+        secrets: secret_choices(s, snap),
         mode: "all".to_owned(),
         agents: MCP_AGENTS
             .iter()
@@ -770,9 +905,33 @@ fn blank_form(base: String) -> FormView {
                 checked: false,
             })
             .collect(),
+        machines_mode: "all".to_owned(),
+        machines: machine_choices(s, None),
+        machines_extra: String::new(),
         base,
         error: String::new(),
     }
+}
+
+fn apply_harnesses(f: &mut FormView, harnesses: Option<&HarnessFilter>) {
+    let (mode, marks): (&'static str, Vec<Agent>) = match harnesses {
+        None => ("all", Vec::new()),
+        Some(HarnessFilter::Only(l)) => ("only", l.iter().copied().map(agent).collect()),
+        Some(HarnessFilter::Except(l)) => ("except", l.iter().copied().map(agent).collect()),
+    };
+    mode.clone_into(&mut f.mode);
+    for c in &mut f.agents {
+        c.checked = marks.iter().any(|m| m.id == c.agent.id);
+    }
+}
+
+fn apply_machines(
+    f: &mut FormView,
+    s: &AppState,
+    machines: Option<&std::collections::BTreeSet<String>>,
+) {
+    if machines.is_some() { "only" } else { "all" }.clone_into(&mut f.machines_mode);
+    f.machines = machine_choices(s, machines);
 }
 
 async fn show_form(
@@ -783,7 +942,7 @@ async fn show_form(
 ) -> Result<Response, AppError> {
     let snap = s.snapshot().await?;
     let mut page = s.page(headers, "/mcp", title, &snap, &Scope::Global, false);
-    "mcp.toml".clone_into(&mut page.totals);
+    "MCP server".clone_into(&mut page.totals);
     let send_on_save = s.writer.is_some();
     Ok(Html(
         McpFormPage {
@@ -799,41 +958,135 @@ async fn show_form(
 pub(crate) async fn new_form(
     State(s): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<NewQuery>,
 ) -> Result<Response, AppError> {
-    let f = blank_form(current(&s).1);
+    let snap = s.snapshot().await?;
+    let f = blank_form(&s, &snap, &q.kind, current(&s).1);
     show_form(&s, &headers, f, "Add an MCP server").await
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn edit_form(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Response, AppError> {
     let snap = s.snapshot().await?;
-    let server = snap
+    if let Some(server) = snap
         .catalog
         .mcp_servers
         .iter()
         .find(|sv| sv.name.as_str() == name)
-        .ok_or(AppError::NotFound)?;
-    let mut f = blank_form(current(&s).1);
-    f.old = name.clone();
-    f.name = name;
-    f.description = server.description.clone().unwrap_or_default();
-    f.command = server.command.clone();
-    f.args = server.args.join("\n");
-    f.env = server
-        .env
+    {
+        let mut f = blank_form(&s, &snap, "local", current(&s).1);
+        f.old = name.clone();
+        f.name = name;
+        f.description = server.description.clone().unwrap_or_default();
+        f.command = server.command.clone();
+        f.args = server.args.join("\n");
+        f.env = server
+            .env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        f.requires = server.requires.join("\n");
+        apply_harnesses(&mut f, server.harnesses.as_ref());
+        apply_machines(&mut f, &s, server.machines.as_ref());
+        return show_form(&s, &headers, f, "Edit an MCP server").await;
+    }
+    let server = snap
+        .catalog
+        .mcp_gateway
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
+        .find(|sv| sv.name.as_str() == name)
+        .ok_or(AppError::NotFound)?;
+    let kind = match &server.kind {
+        GatewayKind::Remote { .. } => "remote",
+        GatewayKind::Hub { .. } => "hub",
+    };
+    let mut f = blank_form(&s, &snap, kind, current(&s).1);
+    f.old = name.clone();
+    f.name = name.clone();
+    f.description = server.description.clone().unwrap_or_default();
+    f.tools = server
+        .tools
+        .as_ref()
+        .map_or_default(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"));
+    f.approve_tools = server
+        .approve_tools
+        .iter()
+        .cloned()
         .collect::<Vec<_>>()
         .join("\n");
-    f.requires = server.requires.join("\n");
-    let (mode, marks) = mode_and_marks(server);
-    mode.clone_into(&mut f.mode);
-    for c in &mut f.agents {
-        c.checked = marks.iter().any(|m| m.id == c.agent.id);
+    f.approve_destructive = server.approve_destructive;
+    f.has_gateway_policy =
+        !f.tools.is_empty() || !f.approve_tools.is_empty() || f.approve_destructive;
+    match &server.kind {
+        GatewayKind::Remote {
+            url,
+            key,
+            header,
+            oauth,
+        } => {
+            f.url.clone_from(url);
+            if let Some(spec) = oauth {
+                "oauth2".clone_into(&mut f.auth_mode);
+                let default_key = format!("oauth.{name}");
+                if spec.token_key != default_key {
+                    f.oauth_token_key.clone_from(&spec.token_key);
+                }
+                f.oauth_scopes = spec.scopes.join(" ");
+                f.oauth_client_id = spec.client_id.clone().unwrap_or_default();
+                f.oauth_client_secret = spec.client_secret_key.clone().unwrap_or_default();
+                f.oauth_authorize_url = spec.authorize_url.clone().unwrap_or_default();
+                f.oauth_token_url = spec.token_url.clone().unwrap_or_default();
+                f.has_oauth_overrides = !f.oauth_token_key.is_empty()
+                    || !f.oauth_scopes.is_empty()
+                    || !f.oauth_client_id.is_empty()
+                    || !f.oauth_client_secret.is_empty()
+                    || !f.oauth_authorize_url.is_empty()
+                    || !f.oauth_token_url.is_empty();
+            } else if let Some(k) = key {
+                "key".clone_into(&mut f.auth_mode);
+                if f.secrets.iter().any(|sec| sec.name == *k) {
+                    f.key_select.clone_from(k);
+                } else {
+                    "__custom__".clone_into(&mut f.key_select);
+                    f.key_custom.clone_from(k);
+                }
+                match header {
+                    KeyHeader::Bearer => "bearer".clone_into(&mut f.header_mode),
+                    KeyHeader::Named(h) => {
+                        "custom".clone_into(&mut f.header_mode);
+                        f.header_name.clone_from(h);
+                    }
+                }
+            } else {
+                "none".clone_into(&mut f.auth_mode);
+            }
+        }
+        GatewayKind::Hub {
+            command,
+            args,
+            env,
+            network,
+        } => {
+            f.command.clone_from(command);
+            f.args = args.join("\n");
+            f.env = env
+                .iter()
+                .map(|(k, v)| match v {
+                    EnvValue::Plain(p) => format!("{k}={p}"),
+                    EnvValue::Secret(n) => format!("{k}={{secret:{n}}}"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            f.network = *network;
+        }
     }
+    apply_harnesses(&mut f, server.harnesses.as_ref());
+    apply_machines(&mut f, &s, server.machines.as_ref());
     show_form(&s, &headers, f, "Edit an MCP server").await
 }
 
@@ -851,10 +1104,9 @@ fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The form as a server, or why it can't be one (never quoting a value).
-fn input_of(form: &[(String, String)]) -> Result<ServerInput, String> {
+fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut env = BTreeMap::new();
-    for line in lines(field(form, "env")) {
+    for line in lines(text) {
         let Some((k, v)) = line.split_once('=') else {
             return Err("Write each env line as NAME=value.".to_owned());
         };
@@ -872,6 +1124,10 @@ fn input_of(form: &[(String, String)]) -> Result<ServerInput, String> {
         }
         env.insert(k.to_owned(), v.trim().to_owned());
     }
+    Ok(env)
+}
+
+fn parse_harnesses(form: &[(String, String)]) -> Result<Option<HarnessFilter>, String> {
     let chosen: std::collections::BTreeSet<HarnessKind> = MCP_AGENTS
         .iter()
         .copied()
@@ -880,25 +1136,158 @@ fn input_of(form: &[(String, String)]) -> Result<ServerInput, String> {
                 .any(|(key, _)| key == &format!("agent-{}", k.id()))
         })
         .collect();
-    let harnesses = match field(form, "mode") {
+    match field(form, "mode") {
         "only" | "except" if chosen.is_empty() => {
-            return Err("Pick at least one agent, or choose Every agent.".to_owned());
+            Err("Pick at least one agent, or choose Every agent.".to_owned())
         }
-        "only" => Some(HarnessFilter::Only(chosen)),
-        "except" => Some(HarnessFilter::Except(chosen)),
-        _ => None,
-    };
-    let command = field(form, "command").trim().to_owned();
-    if command.is_empty() {
-        return Err("Give the command that starts the server.".to_owned());
+        "only" => Ok(Some(HarnessFilter::Only(chosen))),
+        "except" => Ok(Some(HarnessFilter::Except(chosen))),
+        _ => Ok(None),
     }
-    Ok(ServerInput {
-        description: field(form, "description").trim().to_owned(),
-        command,
-        args: lines(field(form, "args")),
-        env,
-        requires: lines(field(form, "requires")),
+}
+
+fn parse_machines(form: &[(String, String)]) -> Result<Option<Vec<String>>, String> {
+    if field(form, "machines_mode") != "only" {
+        return Ok(None);
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for (k, v) in form {
+        if k == "machine" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    for part in field(form, "machines_extra")
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set.insert(part.to_ascii_lowercase());
+    }
+    if set.is_empty() {
+        return Err("Pick at least one machine, or choose All machines.".to_owned());
+    }
+    Ok(Some(set.into_iter().collect()))
+}
+
+fn opt_lines(text: &str) -> Option<Vec<String>> {
+    let v = lines(text);
+    (!v.is_empty()).then_some(v)
+}
+
+fn opt_field(form: &[(String, String)], key: &str) -> Option<String> {
+    let v = field(form, key).trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+/// The form as a local, remote, or hub server edit, or why it can't be one (never quoting a value).
+#[allow(clippy::too_many_lines)]
+fn edit_of(form: &[(String, String)]) -> Result<McpEdit, String> {
+    let harnesses = parse_harnesses(form)?;
+    let machines = parse_machines(form)?;
+    let description = field(form, "description").trim().to_owned();
+    let kind_str = field(form, "kind").trim();
+    let kind = match kind_str {
+        "" | "local" => {
+            let command = field(form, "command").trim().to_owned();
+            if command.is_empty() {
+                return Err("Give the command that starts the server.".to_owned());
+            }
+            McpEditKind::Local {
+                command,
+                args: lines(field(form, "args")),
+                env: parse_env(field(form, "env"))?,
+                requires: lines(field(form, "requires")),
+            }
+        }
+        "remote" => {
+            let url = field(form, "url").trim().to_owned();
+            if url.is_empty() {
+                return Err("Give the HTTPS URL for this remote server.".to_owned());
+            }
+            let auth = match field(form, "auth_mode").trim() {
+                "key" => {
+                    let selected = field(form, "key_select").trim();
+                    let custom = field(form, "key_custom").trim();
+                    let key = if !selected.is_empty() && selected != "__custom__" {
+                        selected.to_owned()
+                    } else if !custom.is_empty() {
+                        custom.to_owned()
+                    } else {
+                        return Err(
+                            "Pick a stored secret name or enter a new secret name, or choose None."
+                                .to_owned(),
+                        );
+                    };
+                    let header = if field(form, "header_mode").trim() == "custom" {
+                        let h = field(form, "header_name").trim();
+                        if h.is_empty() {
+                            return Err(
+                                "Give the custom header name (for example X-Api-Key), or choose Authorization: Bearer."
+                                    .to_owned(),
+                            );
+                        }
+                        Some(h.to_owned())
+                    } else {
+                        None
+                    };
+                    RemoteAuth::Key { key, header }
+                }
+                "oauth2" => {
+                    let scopes: Vec<String> = field(form, "oauth_scopes")
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    RemoteAuth::OAuth2 {
+                        token_key: opt_field(form, "oauth_token_key"),
+                        scopes,
+                        client_id: opt_field(form, "oauth_client_id"),
+                        client_secret_key: opt_field(form, "oauth_client_secret"),
+                        authorize_url: opt_field(form, "oauth_authorize_url"),
+                        token_url: opt_field(form, "oauth_token_url"),
+                    }
+                }
+                _ => RemoteAuth::None,
+            };
+            McpEditKind::Remote {
+                url,
+                auth,
+                tools: opt_lines(field(form, "tools")),
+                approve_tools: opt_lines(field(form, "approve_tools")),
+                approve_destructive: !field(form, "approve_destructive").is_empty(),
+            }
+        }
+        "hub" => {
+            let command = field(form, "command").trim().to_owned();
+            if command.is_empty() {
+                return Err("Give the command that starts the server on the hub.".to_owned());
+            }
+            let network = if field(form, "network_present").is_empty() {
+                true
+            } else {
+                !field(form, "network").is_empty()
+            };
+            McpEditKind::Hub {
+                command,
+                args: lines(field(form, "args")),
+                env: parse_env(field(form, "env"))?,
+                network,
+                tools: opt_lines(field(form, "tools")),
+                approve_tools: opt_lines(field(form, "approve_tools")),
+                approve_destructive: !field(form, "approve_destructive").is_empty(),
+            }
+        }
+        _ => return Err("Choose Local, Remote, or Hub for the server type.".to_owned()),
+    };
+    Ok(McpEdit {
+        description,
         harnesses,
+        machines,
+        kind,
     })
 }
 
@@ -914,6 +1303,7 @@ fn runs_from_repo(s: &AppState, name: &str, input: &ServerInput) -> bool {
         args: input.args.clone(),
         env: input.env.clone(),
         requires: Vec::new(),
+        machines: None,
         harnesses: None,
         description: None,
     };
@@ -923,6 +1313,35 @@ fn runs_from_repo(s: &AppState, name: &str, input: &ServerInput) -> bool {
     let home = s.sources.home.to_string_lossy();
     mixtape_fs::mcp::Unpinned::for_hub(&s.sources)
         .holds(&mixtape_core::catalog::mcp::paths_named(&server, &home))
+}
+
+/// Whether a local or hub edit names a file in the knowledge or public skills repo.
+fn runs_from_repo_edit(s: &AppState, edit: &McpEdit) -> bool {
+    let home = s.sources.home.to_string_lossy();
+    let paths = match &edit.kind {
+        McpEditKind::Local {
+            command, args, env, ..
+        } => paths_in(
+            std::iter::once(command.as_str())
+                .chain(args.iter().map(String::as_str))
+                .chain(env.values().map(String::as_str)),
+            &home,
+        ),
+        McpEditKind::Hub {
+            command, args, env, ..
+        } => paths_in(
+            std::iter::once(command.as_str())
+                .chain(args.iter().map(String::as_str))
+                .chain(
+                    env.values()
+                        .map(String::as_str)
+                        .filter(|v| mixtape_core::catalog::mcp_gateway::secret_ref(v).is_none()),
+                ),
+            &home,
+        ),
+        McpEditKind::Remote { .. } => return false,
+    };
+    mixtape_fs::mcp::Unpinned::for_hub(&s.sources).holds(&paths)
 }
 
 /// Turns the file's text into its new text, or says why not.
@@ -1027,15 +1446,15 @@ pub(crate) async fn save(
     let name = field(&form, "name").trim().to_owned();
     let old = field(&form, "old").trim().to_owned();
     let refuse = |msg: String| ChangeError::Refused(msg).into_response(&headers);
-    let input = match input_of(&form) {
+    let edit = match edit_of(&form) {
         Ok(i) => i,
         Err(msg) => return Ok(refuse(msg)),
     };
     // Checked here first, so the refusal never waits on git.
-    if let Err(e) = mixtape_fs::mcp::check_server(&name, &input) {
+    if let Err(e) = mixtape_fs::mcp::check_edit(&name, &edit) {
         return Ok(refuse(e.0));
     }
-    if runs_from_repo(&s, &name, &input) {
+    if runs_from_repo_edit(&s, &edit) {
         return Ok(refuse(FROM_REPO.to_owned()));
     }
     let old_name = (!old.is_empty()).then(|| old.clone());
@@ -1050,7 +1469,7 @@ pub(crate) async fn save(
         field(&form, "base"),
         format!("{verb} the MCP server {name} in Mixtape"),
         Box::new(move |text| {
-            mixtape_fs::mcp::set_server(text, old_name.as_deref(), &edit_name, &input)
+            mixtape_fs::mcp::upsert_server(text, old_name.as_deref(), &edit_name, &edit)
                 .map_err(|e| e.0)
         }),
     )
@@ -1759,6 +2178,350 @@ mod tests {
         assert!(
             body.contains("stroke-dasharray="),
             "pending sync icon must visually differ from solid off circle"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn add_and_edit_remote_server_with_key_header_oauth_and_policies() {
+        let hub = SendHub::new();
+        // Store a secret in the hub keystore so it populates the Remote dropdown.
+        hub.state
+            .gateway
+            .as_ref()
+            .unwrap()
+            .keystore()
+            .set(
+                "search-key",
+                &mixtape_keystore::Secret::new("dummy-val".into()),
+            )
+            .unwrap();
+        let clients = &hub.writer().clients;
+        clients.pair("laptop", "me", None).unwrap();
+        clients.pair("desktop", "me", None).unwrap();
+
+        // /mcp/new?kind=remote lists the stored secret in the dropdown and both paired machines.
+        let (status, new_page) = call(&hub.app, hub.get("/mcp/new?kind=remote")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(new_page.contains("value=\"search-key\""), "{new_page}");
+        assert!(new_page.contains("value=\"laptop\""), "{new_page}");
+        assert!(new_page.contains("value=\"desktop\""), "{new_page}");
+
+        // Add Remote server with stored key, custom header, tool policy, approval, and machine scope.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/save",
+                &form(
+                    &hub,
+                    &[
+                        ("kind", "remote"),
+                        ("name", "search"),
+                        ("description", "Web search"),
+                        ("url", "https://mcp.example.com/mcp"),
+                        ("auth_mode", "key"),
+                        ("key_select", "search-key"),
+                        ("header_mode", "custom"),
+                        ("header_name", "X-Api-Key"),
+                        ("tools", "search\nfetch"),
+                        ("approve_tools", "fetch"),
+                        ("approve_destructive", "on"),
+                        ("mode", "only"),
+                        ("agent-claude-code", "on"),
+                        ("machines_mode", "only"),
+                        ("machine", "laptop"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let toml = mcp_toml(&hub);
+        assert!(toml.contains("kind = \"remote\""), "{toml}");
+        assert!(
+            toml.contains("url = \"https://mcp.example.com/mcp\""),
+            "{toml}"
+        );
+        assert!(toml.contains("key = \"search-key\""), "{toml}");
+        assert!(toml.contains("header = \"X-Api-Key\""), "{toml}");
+        assert!(toml.contains("tools = [\"search\", \"fetch\"]"), "{toml}");
+        assert!(toml.contains("approve_tools = [\"fetch\"]"), "{toml}");
+        assert!(toml.contains("approve_destructive = true"), "{toml}");
+        assert!(toml.contains("machines = [\"laptop\"]"), "{toml}");
+
+        // /mcp shows a real Edit button for the gateway server, never "Edit in mcp.toml.".
+        let list_html = page(&hub).await;
+        assert!(
+            list_html.contains("href=\"/mcp/search/edit\""),
+            "{list_html}"
+        );
+        assert!(!list_html.contains("Edit in mcp.toml."), "{list_html}");
+        assert!(!list_html.contains("from mcp.toml?"), "{list_html}");
+        assert!(list_html.contains("Advanced / CLI"), "{list_html}");
+        assert!(list_html.contains("Config file"), "{list_html}");
+
+        // GET /mcp/search/edit pre-populates every field accurately.
+        let (status, edit_html) = call(&hub.app, hub.get("/mcp/search/edit")).await;
+        assert_eq!(status, StatusCode::OK);
+        for want in [
+            "value=\"remote\" checked",
+            "value=\"https://mcp.example.com/mcp\"",
+            "value=\"key\" checked",
+            "value=\"search-key\" selected",
+            "value=\"custom\" checked",
+            "value=\"X-Api-Key\"",
+            "fetch\nsearch",
+            "name=\"approve_destructive\" value=\"on\" checked",
+            "value=\"only\" checked",
+            "value=\"laptop\" checked",
+        ] {
+            assert!(edit_html.contains(want), "missing {want} in {edit_html}");
+        }
+
+        // Switch the Remote server to OAuth 2.0 with overrides and verify round-trip.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/save",
+                &form(
+                    &hub,
+                    &[
+                        ("old", "search"),
+                        ("kind", "remote"),
+                        ("name", "search"),
+                        ("description", "Web search OAuth"),
+                        ("url", "https://mcp.example.com/mcp"),
+                        ("auth_mode", "oauth2"),
+                        ("oauth_scopes", "read write"),
+                        ("oauth_client_id", "mixtape-client"),
+                        ("oauth_client_secret", "search-key"),
+                        ("oauth_authorize_url", "https://auth.example.com/authorize"),
+                        ("oauth_token_url", "https://auth.example.com/token"),
+                        ("tools", "search"),
+                        ("approve_destructive", "on"),
+                        ("mode", "all"),
+                        ("machines_mode", "all"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let toml = mcp_toml(&hub);
+        assert!(toml.contains("auth = \"oauth2\""), "{toml}");
+        assert!(
+            toml.contains("oauth_scopes = [\"read\", \"write\"]"),
+            "{toml}"
+        );
+        assert!(
+            toml.contains("oauth_client_id = \"mixtape-client\""),
+            "{toml}"
+        );
+        assert!(
+            toml.contains("oauth_client_secret = \"search-key\""),
+            "{toml}"
+        );
+        assert!(
+            !toml.contains("machines ="),
+            "all machines omits field: {toml}"
+        );
+
+        let (status, oauth_edit) = call(&hub.app, hub.get("/mcp/search/edit")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            oauth_edit.contains("value=\"oauth2\" checked"),
+            "{oauth_edit}"
+        );
+        assert!(oauth_edit.contains("value=\"read write\""), "{oauth_edit}");
+        assert!(
+            oauth_edit.contains("value=\"mixtape-client\""),
+            "{oauth_edit}"
+        );
+        assert!(
+            oauth_edit.contains("value=\"https://auth.example.com/token\""),
+            "{oauth_edit}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_and_edit_hub_server_with_secret_refs_and_network_toggle() {
+        let hub = SendHub::new();
+        hub.state
+            .gateway
+            .as_ref()
+            .unwrap()
+            .keystore()
+            .set("github", &mixtape_keystore::Secret::new("dummy-val".into()))
+            .unwrap();
+
+        // /mcp/new?kind=hub shows helper chip for the stored secret.
+        let (status, new_page) = call(&hub.app, hub.get("/mcp/new?kind=hub")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            new_page.contains("data-insert-secret=\"{secret:github}\""),
+            "{new_page}"
+        );
+
+        // Literal key in Hub env is refused without echoing it.
+        let (status, bad_body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/save",
+                &form(
+                    &hub,
+                    &[
+                        ("kind", "hub"),
+                        ("name", "github"),
+                        ("command", "github-mcp-server"),
+                        ("env", &format!("GITHUB_TOKEN={FAKE}")),
+                        ("network_present", "1"),
+                        ("mode", "all"),
+                        ("machines_mode", "all"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{bad_body}");
+        assert!(!bad_body.contains(FAKE), "{bad_body}");
+
+        // Valid Hub server with {secret:github}, network disabled, and extra machine name.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/save",
+                &form(
+                    &hub,
+                    &[
+                        ("kind", "hub"),
+                        ("name", "github"),
+                        ("description", "GitHub MCP"),
+                        ("command", "github-mcp-server"),
+                        ("args", "stdio"),
+                        ("env", "GITHUB_TOKEN={secret:github}\nREAD_ONLY=1"),
+                        ("network_present", "1"),
+                        ("tools", "list_issues"),
+                        ("mode", "all"),
+                        ("machines_mode", "only"),
+                        ("machines_extra", "work-box"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let toml = mcp_toml(&hub);
+        assert!(toml.contains("kind = \"hub\""), "{toml}");
+        assert!(
+            toml.contains("GITHUB_TOKEN = \"{secret:github}\""),
+            "{toml}"
+        );
+        assert!(toml.contains("network = false"), "{toml}");
+        assert!(toml.contains("machines = [\"work-box\"]"), "{toml}");
+
+        // GET /mcp/github/edit preserves {secret:github}, network=false, tools, and unpaired machine.
+        let (status, edit_html) = call(&hub.app, hub.get("/mcp/github/edit")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(edit_html.contains("value=\"hub\" checked"), "{edit_html}");
+        assert!(
+            edit_html.contains("GITHUB_TOKEN={secret:github}"),
+            "{edit_html}"
+        );
+        assert!(
+            !edit_html.contains("name=\"network\" value=\"on\" checked"),
+            "{edit_html}"
+        );
+        assert!(
+            edit_html.contains("value=\"work-box\" checked"),
+            "{edit_html}"
+        );
+        assert!(edit_html.contains("not paired"), "{edit_html}");
+    }
+
+    #[tokio::test]
+    async fn local_server_machine_scoping_updates_drawer_and_grid() {
+        let hub = SendHub::new();
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id: mac_id, .. } =
+            clients.pair("macbook", "me", None).unwrap();
+        let crate::clients::Paired { id: lin_id, .. } =
+            clients.pair("linux-box", "me", None).unwrap();
+
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/save",
+                &form(
+                    &hub,
+                    &[
+                        ("kind", "local"),
+                        ("name", "cua-driver"),
+                        ("command", "~/.local/bin/cua-driver"),
+                        ("requires", "~/.local/bin/cua-driver"),
+                        ("mode", "all"),
+                        ("machines_mode", "only"),
+                        ("machine", "macbook"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let toml = mcp_toml(&hub);
+        assert!(toml.contains("machines = [\"macbook\"]"), "{toml}");
+
+        let harness = |kind: &str, servers: &[&str]| {
+            serde_json::json!({
+                "kind": kind, "present": true, "skills_from_mixtape": 0, "skills_outside": 0,
+                "broken": 0, "instructions": "missing", "hooks_managed": 0,
+                "mcp_from_mixtape": servers.len(), "mcp_servers": servers, "mcp_by_hand": [],
+            })
+        };
+        let mac_report = serde_json::from_value(serde_json::json!({
+            "release": 1, "at": 0, "problems": [],
+            "harnesses": [harness("claude-code", &["cua-driver"])],
+        }))
+        .unwrap();
+        let lin_report = serde_json::from_value(serde_json::json!({
+            "release": 1, "at": 0, "problems": [],
+            "harnesses": [harness("claude-code", &[])],
+        }))
+        .unwrap();
+        clients
+            .record(&mac_id, Some(mac_report), &crate::clients::Build::default())
+            .unwrap();
+        clients
+            .record(&lin_id, Some(lin_report), &crate::clients::Build::default())
+            .unwrap();
+
+        let html = page(&hub).await;
+        assert!(html.contains("<dt>Machines</dt><dd>macbook</dd>"), "{html}");
+        assert!(
+            html.contains("<td class=\"st ok\" title=\"Claude Code on macbook: on\""),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<td class=\"st off\" title=\"Claude Code on linux-box: not for this machine\""
+            ),
+            "{html}"
+        );
+
+        // Editing preserves machine selection.
+        let (status, edit_html) = call(&hub.app, hub.get("/mcp/cua-driver/edit")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            edit_html.contains("value=\"macbook\" checked"),
+            "{edit_html}"
+        );
+        assert!(
+            !edit_html.contains("value=\"linux-box\" checked"),
+            "{edit_html}"
         );
     }
 }

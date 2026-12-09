@@ -89,6 +89,9 @@ pub struct McpServerDef {
     /// Paths that must exist on a machine for the server to be set up there.
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Only these machines (case-insensitive), when set.
+    #[serde(default)]
+    pub machines: Option<Vec<String>>,
     pub harnesses: Option<HarnessFilter>,
     pub description: Option<String>,
 }
@@ -102,6 +105,8 @@ pub struct LocalServer {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub requires: Vec<String>,
+    /// Only these machines (lowercase), when set.
+    pub machines: Option<BTreeSet<String>>,
     pub harnesses: Option<HarnessFilter>,
     pub description: Option<String>,
 }
@@ -305,15 +310,47 @@ impl LocalServer {
                 "a requires path must be absolute or start with ~/ or $HOME/".to_owned(),
             ));
         }
+        let machines = match def.machines {
+            None => None,
+            Some(list) => {
+                let mut out = BTreeSet::new();
+                for m in list {
+                    let ok = !m.is_empty()
+                        && m.len() <= 128
+                        && m.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c));
+                    if !ok {
+                        return Err(McpError::Invalid(
+                            "`machines` holds a name that isn't letters, digits, `.`, `_`, `-` or `/`"
+                                .to_owned(),
+                        ));
+                    }
+                    if looks_secret(&m) {
+                        return Err(McpError::Secret("`machines`".to_owned()));
+                    }
+                    out.insert(m.to_ascii_lowercase());
+                }
+                Some(out)
+            }
+        };
         Ok(Self {
             name,
             command: def.command,
             args: def.args,
             env: def.env,
             requires: def.requires,
+            machines,
             harnesses: def.harnesses,
             description: def.description,
         })
+    }
+
+    /// Whether `machine` should get this server (case-insensitive; all machines when unset).
+    #[must_use]
+    pub fn allows_machine(&self, machine: &str) -> bool {
+        self.machines
+            .as_ref()
+            .is_none_or(|m| m.contains(&machine.to_ascii_lowercase()))
     }
 
     /// Whether `kind` should get this server.
@@ -439,6 +476,7 @@ mod tests {
             args: Vec::new(),
             env: BTreeMap::new(),
             requires: Vec::new(),
+            machines: None,
             harnesses: None,
             description: None,
         }
@@ -639,5 +677,33 @@ mod tests {
     fn builtin_mixtape_name_is_reserved() {
         let err = LocalServer::new(BUILTIN_SERVER, def("x")).unwrap_err();
         assert!(err.to_string().contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn local_server_machine_scoping_is_case_insensitive_and_validated() {
+        let mut d = def("cua-driver");
+        d.machines = Some(vec!["MacBook".into(), "work-box".into()]);
+        let s = LocalServer::new("cua-driver", d).unwrap();
+        assert!(s.allows_machine("macbook"));
+        assert!(s.allows_machine("MACBOOK"));
+        assert!(s.allows_machine("work-box"));
+        assert!(!s.allows_machine("linux-desktop"));
+
+        let all = LocalServer::new("all-box", def("x")).unwrap();
+        assert!(all.allows_machine("anything"));
+
+        let mut bad = def("x");
+        bad.machines = Some(vec!["bad name!".into()]);
+        assert!(matches!(
+            LocalServer::new("x", bad),
+            Err(McpError::Invalid(_))
+        ));
+
+        let mut secret = def("x");
+        secret.machines = Some(vec!["ghp_000000000000000000000000000000000000".into()]);
+        assert!(matches!(
+            LocalServer::new("x", secret),
+            Err(McpError::Secret(_))
+        ));
     }
 }
