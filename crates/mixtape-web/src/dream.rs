@@ -11,7 +11,6 @@ use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use mixtape_core::catalog::edit::RepoKind;
-use mixtape_core::catalog::secret::{mask_secrets, secret_line};
 use mixtape_core::dream::{
     DREAM_FILE, DreamAgent, DreamCadence, DreamConfig, DreamMode, DreamRunReport, DreamStatus,
     MAX_SUMMARY_BYTES,
@@ -116,39 +115,11 @@ impl DreamRuns {
     }
 }
 
-/// Truncates `s` to at most `max_bytes` on a valid UTF-8 char boundary.
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-/// Masks secret-shaped tokens line by line and strips control characters before saving.
+/// Masks secret-shaped tokens, redacts multi-line private key blocks, strips ANSI/control
+/// sequences, and bounds length before saving.
 #[must_use]
 pub(crate) fn sanitize_summary(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.lines() {
-        let clean: String = line
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\t')
-            .collect();
-        let masked = mask_secrets(&clean);
-        // Check for residual secrets that `mask_secrets` didn't rewrite (e.g., PEM blocks,
-        // webhook URLs, or spaced `api_key: "…"`), ignoring already-masked `[hidden]` slots.
-        let residual = masked.replace(mixtape_core::catalog::secret::HIDDEN, "");
-        if secret_line(&residual).is_some() {
-            lines.push("[redacted secret]".to_owned());
-        } else {
-            lines.push(masked);
-        }
-    }
-    let joined = lines.join("\n");
-    truncate_utf8(joined.trim(), MAX_SUMMARY_BYTES).to_owned()
+    mixtape_core::dream::sanitize_summary(raw, MAX_SUMMARY_BYTES)
 }
 
 /// Reads `mixtape/dream.toml` from Knowledge, defaulting to [`DreamConfig::default`] when
@@ -451,6 +422,17 @@ mod tests {
         let long = "é".repeat(3000);
         let bounded = sanitize_summary(&long);
         assert!(bounded.len() <= MAX_SUMMARY_BYTES);
+
+        let pem = "Intro\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw/ggSjAgEAAoIBAQC\nsecond/line+with/slashes==\n-----END PRIVATE KEY-----\nOutro";
+        let pem_clean = sanitize_summary(pem);
+        assert!(pem_clean.contains("Intro"), "{pem_clean}");
+        assert!(pem_clean.contains("Outro"), "{pem_clean}");
+        assert!(pem_clean.contains("[redacted secret]"), "{pem_clean}");
+        assert!(!pem_clean.contains("MIIEvQIBADAN"), "{pem_clean}");
+        assert!(
+            !pem_clean.contains("second/line+with/slashes"),
+            "{pem_clean}"
+        );
     }
 
     #[test]

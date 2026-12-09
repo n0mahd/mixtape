@@ -27,6 +27,8 @@
   <integer>63</integer>
   <key>ProcessType</key>
   <string>Background</string>
+  <key>AbandonProcessGroup</key>
+  <true/>
   <key>StandardOutPath</key>
   <string>__HOME__/Library/Logs/mixtaped.log</string>
   <key>StandardErrorPath</key>

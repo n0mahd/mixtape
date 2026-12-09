@@ -171,6 +171,13 @@ pub fn preview(paths: &Paths, config: &Config, manifest: &Manifest) -> Result<Pr
         false,
         &mut problems,
     );
+    crate::builtin_dream::add(
+        paths,
+        dir(&SourceId::Knowledge),
+        &mut desired,
+        false,
+        &mut problems,
+    );
     match crate::overrides::load(&paths.overrides) {
         Ok(off) => crate::overrides::apply(&off, &mut desired),
         Err(e) => problems.push(format!("{e}; nothing is turned off on this machine")),

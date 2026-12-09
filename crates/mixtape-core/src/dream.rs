@@ -430,6 +430,188 @@ pub struct DreamStatus {
     pub last_deep_at: Option<u64>,
 }
 
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 char boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Strips ANSI CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL/ST`) escape sequences and
+/// remaining non-tab control characters from a single line.
+fn strip_ansi_and_controls(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    // CSI: ESC [ <param 0x30..=0x3F>* <inter 0x20..=0x2F>* <final 0x40..=0x7E>
+                    i += 2;
+                    while i < bytes.len() && (0x20..=0x3F).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL | ESC \)
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // Only consume a second byte when it is ASCII so `i` always lands on a
+                    // UTF-8 char boundary (e.g. `"\x1b—"` or `"\x1bé"` must never slice mid-char).
+                    i += if bytes[i + 1].is_ascii() { 2 } else { 1 };
+                }
+            }
+            continue;
+        }
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_control() || ch == '\t' {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Whether `line` opens a PEM, OpenSSH, or PGP private key block (`-----BEGIN … PRIVATE KEY…-----`).
+fn is_private_key_begin(line: &str) -> bool {
+    line.match_indices("-----BEGIN ").any(|(i, w)| {
+        let rest = &line[i + w.len()..];
+        let kind_len = rest
+            .find(|c: char| !(c.is_ascii_uppercase() || c == ' '))
+            .unwrap_or(rest.len());
+        let kind = &rest[..kind_len];
+        let after = &rest[kind_len..];
+        (kind.ends_with("PRIVATE KEY") || kind.ends_with("PRIVATE KEY BLOCK"))
+            && after.starts_with("-----")
+    })
+}
+
+/// Whether `line` closes a PEM / OpenSSH / PGP armor block (`-----END …-----`).
+fn is_armor_end(line: &str) -> bool {
+    line.match_indices("-----END ").any(|(i, w)| {
+        let rest = &line[i + w.len()..];
+        let kind_len = rest
+            .find(|c: char| !(c.is_ascii_uppercase() || c == ' '))
+            .unwrap_or(rest.len());
+        !rest[..kind_len].is_empty() && rest[kind_len..].starts_with("-----")
+    })
+}
+
+/// Whether `line` looks like a PEM/PGP base64 key body line (no whitespace, `>= 16` base64 chars).
+fn is_base64_body_line(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 16
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyBlock {
+    None,
+    /// A matching `-----END …-----` footer exists later; redact every line (including mandatory
+    /// blank lines in RFC 4880 PGP and RFC 1421 encrypted PEM) until that footer is consumed.
+    UntilEnd,
+    /// Truncated block with no `-----END …-----` footer; redact until a blank line that is not
+    /// immediately followed by a base64-shaped key body line.
+    Truncated,
+}
+
+/// Sanitizes a dream run summary before sending or persisting:
+/// - Strips ANSI CSI/OSC escape sequences and control characters (preserving tabs/newlines).
+/// - Redacts entire multi-line PEM, OpenSSH, encrypted PEM, and PGP private key blocks
+///   (`-----BEGIN … PRIVATE KEY…-----` through `-----END …-----`, including mandatory header
+///   blank lines; or until a non-body blank line when truncated).
+/// - Masks inline secret-shaped tokens via [`crate::catalog::secret::mask_secrets`] and checks
+///   residuals with 2-line lookahead via [`crate::catalog::secret::secret_line`].
+/// - Truncates to at most `max_bytes` on a UTF-8 char boundary.
+#[must_use]
+pub fn sanitize_summary(raw: &str, max_bytes: usize) -> String {
+    use crate::catalog::secret::{HIDDEN, mask_secrets, secret_line};
+
+    let cleaned: Vec<String> = raw.lines().map(strip_ansi_and_controls).collect();
+    let mut lines = Vec::with_capacity(cleaned.len());
+    let mut key_block = KeyBlock::None;
+
+    for i in 0..cleaned.len() {
+        let clean = &cleaned[i];
+        match key_block {
+            KeyBlock::UntilEnd => {
+                if is_armor_end(clean) {
+                    key_block = KeyBlock::None;
+                }
+                continue;
+            }
+            KeyBlock::Truncated => {
+                if clean.trim().is_empty() {
+                    let body_follows = cleaned
+                        .get(i + 1)
+                        .is_some_and(|next| is_base64_body_line(next));
+                    if !body_follows {
+                        key_block = KeyBlock::None;
+                        lines.push(String::new());
+                    }
+                } else if is_armor_end(clean) {
+                    key_block = KeyBlock::None;
+                }
+                continue;
+            }
+            KeyBlock::None => {}
+        }
+        if is_private_key_begin(clean) {
+            lines.push("[redacted secret]".to_owned());
+            if !is_armor_end(clean) {
+                key_block = if cleaned[i + 1..].iter().any(|l| is_armor_end(l)) {
+                    KeyBlock::UntilEnd
+                } else {
+                    KeyBlock::Truncated
+                };
+            }
+            continue;
+        }
+
+        let masked = mask_secrets(clean);
+        let residual = masked.replace(HIDDEN, "");
+        let flagged = match cleaned.get(i + 1) {
+            Some(next) => secret_line(&format!("{residual}\n{next}")) == Some(1),
+            None => secret_line(&residual).is_some(),
+        };
+        if flagged {
+            lines.push("[redacted secret]".to_owned());
+        } else {
+            lines.push(masked);
+        }
+    }
+
+    let joined = lines.join("\n");
+    truncate_utf8(joined.trim(), max_bytes).to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,5 +820,96 @@ mod tests {
         r.summary = "ok".to_owned();
         r.machine = String::new();
         assert!(r.validate().is_err());
+    }
+
+    #[test]
+    fn sanitize_summary_redacts_multiline_pem_and_strips_ansi() {
+        let raw = "\x1b[32mBefore key\x1b[0m\n\
+            \x1b]0;Window Title\x07\
+            -----BEGIN OPENSSH PRIVATE KEY-----\n\
+            b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+            QyNTUxOQAAACB/aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789+/==\n\
+            -----END OPENSSH PRIVATE KEY-----\n\
+            After key cleanly preserved.";
+        let cleaned = sanitize_summary(raw, MAX_SUMMARY_BYTES);
+        assert!(cleaned.contains("Before key"), "{cleaned}");
+        assert!(
+            cleaned.contains("After key cleanly preserved."),
+            "{cleaned}"
+        );
+        assert!(cleaned.contains("[redacted secret]"), "{cleaned}");
+        assert!(!cleaned.contains("[32m"), "ANSI CSI leaked: {cleaned}");
+        assert!(
+            !cleaned.contains("Window Title"),
+            "ANSI OSC leaked: {cleaned}"
+        );
+        assert!(!cleaned.contains("BEGIN OPENSSH"), "{cleaned}");
+        assert!(!cleaned.contains("b3BlbnNzaC1rZXktdjE"), "{cleaned}");
+        assert!(!cleaned.contains("aBcDeFgHiJkLmNoPqRsTuVwXyZ"), "{cleaned}");
+        assert!(!cleaned.contains("END OPENSSH"), "{cleaned}");
+
+        // PEM block without an END footer still redacts until blank line.
+        let truncated_pem =
+            "Head\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA/abc+def==\n\nTail";
+        let cleaned2 = sanitize_summary(truncated_pem, MAX_SUMMARY_BYTES);
+        assert!(cleaned2.contains("Head"), "{cleaned2}");
+        assert!(cleaned2.contains("Tail"), "{cleaned2}");
+        assert!(!cleaned2.contains("MIIEowIBAAKCAQEA"), "{cleaned2}");
+
+        // ESC followed by multi-byte UTF-8 characters must never panic or corrupt UTF-8.
+        let esc_utf8 = "ok \x1b—emdash and \x1béaccent and trailing\x1b";
+        let cleaned_utf8 = sanitize_summary(esc_utf8, MAX_SUMMARY_BYTES);
+        assert_eq!(cleaned_utf8, "ok —emdash and éaccent and trailing");
+
+        // RFC 4880 PGP private key block with headers and mandatory blank line before base64 body.
+        let pgp = "Start\n\
+            -----BEGIN PGP PRIVATE KEY BLOCK-----\n\
+            Version: GnuPG v2\n\
+            \n\
+            lQOYBGX1234BCAD/aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789+/==\n\
+            =aB3c\n\
+            -----END PGP PRIVATE KEY BLOCK-----\n\
+            Done";
+        let cleaned_pgp = sanitize_summary(pgp, MAX_SUMMARY_BYTES);
+        assert!(cleaned_pgp.contains("Start"), "{cleaned_pgp}");
+        assert!(cleaned_pgp.contains("Done"), "{cleaned_pgp}");
+        assert!(cleaned_pgp.contains("[redacted secret]"), "{cleaned_pgp}");
+        assert!(!cleaned_pgp.contains("GnuPG"), "{cleaned_pgp}");
+        assert!(!cleaned_pgp.contains("lQOYBGX1234BCAD"), "{cleaned_pgp}");
+        assert!(!cleaned_pgp.contains("=aB3c"), "{cleaned_pgp}");
+
+        // RFC 1421 encrypted RSA PEM with headers and mandatory blank line before base64 body.
+        let enc_pem = "Before\n\
+            -----BEGIN RSA PRIVATE KEY-----\n\
+            Proc-Type: 4,ENCRYPTED\n\
+            DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\
+            \n\
+            MIIEowIBAAKCAQEA/encrypted+body/line+1234567890==\n\
+            -----END RSA PRIVATE KEY-----\n\
+            After";
+        let cleaned_enc = sanitize_summary(enc_pem, MAX_SUMMARY_BYTES);
+        assert!(cleaned_enc.contains("Before"), "{cleaned_enc}");
+        assert!(cleaned_enc.contains("After"), "{cleaned_enc}");
+        assert!(cleaned_enc.contains("[redacted secret]"), "{cleaned_enc}");
+        assert!(!cleaned_enc.contains("Proc-Type"), "{cleaned_enc}");
+        assert!(!cleaned_enc.contains("DEK-Info"), "{cleaned_enc}");
+        assert!(!cleaned_enc.contains("encrypted+body"), "{cleaned_enc}");
+
+        // Truncated encrypted PEM (no END footer): still redacts past header blank line into base64 body,
+        // then resumes after the post-body blank line.
+        let trunc_enc = "Pre\n\
+            -----BEGIN RSA PRIVATE KEY-----\n\
+            Proc-Type: 4,ENCRYPTED\n\
+            \n\
+            MIIEowIBAAKCAQEA/truncated+body/line+1234567890==\n\
+            \n\
+            Post";
+        let cleaned_trunc_enc = sanitize_summary(trunc_enc, MAX_SUMMARY_BYTES);
+        assert!(cleaned_trunc_enc.contains("Pre"), "{cleaned_trunc_enc}");
+        assert!(cleaned_trunc_enc.contains("Post"), "{cleaned_trunc_enc}");
+        assert!(
+            !cleaned_trunc_enc.contains("truncated+body"),
+            "{cleaned_trunc_enc}"
+        );
     }
 }
