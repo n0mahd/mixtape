@@ -2390,6 +2390,12 @@ async fn human_upload_ui_on_artifacts_list_page() {
         list_html.contains(r#"data-art-target-opt="preview" aria-pressed="false""#),
         "{list_html}"
     );
+    assert!(
+        list_html.contains(
+            "Upload new version on a public or shared artifact's page defaults to Preview."
+        ),
+        "{list_html}"
+    );
     let _ = &hub.tmp;
 }
 
