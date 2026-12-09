@@ -157,6 +157,13 @@ pub fn preview(paths: &Paths, config: &Config, manifest: &Manifest) -> Result<Pr
     let mut desired = desired::read(dir(&SourceId::Knowledge), dir(&SourceId::PublicSkills));
     let mut problems = desired.problems.clone();
     crate::builtin::add(&paths.builtin_skills, &mut desired, false, &mut problems);
+    crate::builtin_t3::add(
+        &paths.home,
+        &paths.builtin_t3_themes,
+        &mut desired,
+        false,
+        &mut problems,
+    );
     crate::builtin_artifacts::add(
         paths,
         dir(&SourceId::Knowledge),
@@ -186,6 +193,7 @@ pub fn preview(paths: &Paths, config: &Config, manifest: &Manifest) -> Result<Pr
         paths.sources.clone(),
         paths.sources.join(key(&SourceId::Knowledge)),
         paths.builtin_skills.clone(),
+        paths.builtin_t3_themes.clone(),
     ];
     roots.extend(config.adopt_roots(&paths.home));
     let mut notes = Vec::new();

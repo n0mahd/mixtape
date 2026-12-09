@@ -31,7 +31,7 @@ use crate::{display, project, tree};
 
 mod mcp;
 
-pub use mcp::CODEX_RECORD;
+pub use mcp::{CODEX_RECORD, T3_RECORD, record_path as mcp_record_path};
 
 const MAX_FILE: u64 = 1024 * 1024;
 
@@ -397,6 +397,17 @@ pub fn present(home: &Path) -> Vec<&'static Layout> {
         .collect()
 }
 
+/// Present harnesses that have an MCP config Mixtape manages (including hosts such as T3
+/// Code that maintain their own `mcpServers` config).
+fn present_mcp(home: &Path) -> Vec<&'static Layout> {
+    layouts()
+        .iter()
+        .filter(|l| {
+            mixtape_harness::mcp::mcp_config(l.kind).is_some() && home.join(l.marker).exists()
+        })
+        .collect()
+}
+
 /// Plans every present harness: skill, command and subagent links, skill switches,
 /// instruction files and hook configs. Links into `managed_roots` are Mixtape's; the first
 /// is its own local copies, which only mixtaped links into.
@@ -473,8 +484,11 @@ pub fn plan_machine(
             );
         }
     }
+    // T3 Code themes and optional keybindings (only when ~/.t3 exists).
+    plan_t3(&mut plan, home, desired, managed, &mut digests);
     // MCP servers: Claude Code's plugin now; a step for each other agent's file, which
     // joins the skill switches when they share it (Codex's config.toml, OpenCode's .jsonc).
+    let mcp_harnesses = present_mcp(home);
     let (mut mcp_steps, pending) = match &desired.mcp {
         Some(servers) => {
             // The knowledge folder by its usual name too, wherever mixtaped was told it is.
@@ -484,7 +498,7 @@ pub fn plan_machine(
                 repos.push(knowledge.clone());
             }
             let unpinned = mixtape_fs::mcp::Unpinned::new(repos, machine.store_remotes.clone());
-            mcp::plan(&mut plan, home, &harnesses, servers, &unpinned)
+            mcp::plan(&mut plan, home, &mcp_harnesses, servers, &unpinned)
         }
         None => Default::default(),
     };
@@ -510,6 +524,95 @@ pub fn plan_machine(
     mcp::finish(&mut plan, home, pending);
     plan.report_leftovers(home);
     plan
+}
+
+/// T3 Code user themes (`~/.t3/userdata/themes/<slug>.json`) and optional keybindings
+/// (`~/.t3/userdata/keybindings.json`), planned only when `~/.t3` exists on this machine.
+fn plan_t3(
+    plan: &mut Plan,
+    home: &Path,
+    desired: &Desired,
+    managed: &[PathBuf],
+    digests: &mut Digests,
+) {
+    if !home.join(".t3").exists() {
+        return;
+    }
+    let wanted_themes: BTreeMap<String, PathBuf> = desired
+        .t3_themes
+        .iter()
+        .map(|(slug, path)| (format!("{slug}.json"), path.clone()))
+        .collect();
+    link_dir(
+        plan,
+        home,
+        &home.join(mixtape_harness::t3::THEMES_DIR),
+        &wanted_themes,
+        managed,
+        digests,
+        "T3 Code theme",
+    );
+
+    let dest = home.join(mixtape_harness::t3::KEYBINDINGS_FILE);
+    let shown = display(home, &dest);
+    match &desired.t3_keybindings {
+        None => {
+            if !desired.t3_keybindings_invalid
+                && let Ok(meta) = fs::symlink_metadata(&dest)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = fs::read_link(&dest)
+                && managed.iter().any(|r| target.starts_with(r))
+            {
+                plan.actions.push(Action::RemoveLink { path: dest, target });
+            }
+        }
+        Some(source) => {
+            let parent = dest.parent().unwrap_or(home);
+            plan.look_for_leftovers(parent);
+            match fs::symlink_metadata(&dest) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    plan.ensure_dir(parent);
+                    plan.actions.push(Action::CreateLink {
+                        path: dest,
+                        target: source.clone(),
+                    });
+                }
+                Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
+                Ok(m) if m.file_type().is_symlink() => match fs::read_link(&dest) {
+                    Ok(cur) if cur == *source => {}
+                    Ok(cur) if managed.iter().any(|r| cur.starts_with(r)) => {
+                        plan.actions.push(Action::ReplaceLink {
+                            path: dest,
+                            from: cur,
+                            to: source.clone(),
+                        });
+                    }
+                    Ok(cur) => plan.conflicts.push(format!(
+                        "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",
+                        display(home, &cur)
+                    )),
+                    Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
+                },
+                Ok(m) if m.is_file() => {
+                    if let Some(was) = same_file(&dest, source) {
+                        plan.actions.push(Action::FileToLink {
+                            path: dest,
+                            was,
+                            target: source.clone(),
+                            keep: false,
+                        });
+                    } else {
+                        plan.conflicts.push(format!(
+                            "{shown} is your own file, so Mixtape left it alone; move your bindings into t3/keybindings.json or remove it there to let Mixtape manage it"
+                        ));
+                    }
+                }
+                Ok(_) => plan.conflicts.push(format!(
+                    "{shown} isn't a regular file, so it was left alone"
+                )),
+            }
+        }
+    }
 }
 
 /// The home's skill links, and the removal of Mixtape's links from folders no skill goes

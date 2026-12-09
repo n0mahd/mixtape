@@ -26,10 +26,10 @@ All paths below are relative to `$HOME`.
 | **Gemini CLI** | `.gemini/skills`, `.agents/skills` | `.gemini/GEMINI.md` | `.gemini/settings.json` (`hooks`) | *(planned)* | `.gemini/settings.json` (`skills.disabled`) |
 | **Copilot CLI** | `.copilot/skills`, `.agents/skills` | `.copilot/copilot-instructions.md` | `.copilot/hooks/mixtape.json` | *(planned)* | `.copilot/settings.json` (`disabledSkills`) |
 | **Kiro** | `.kiro/skills` | `.kiro/steering/AGENTS.md` | *(not written yet)* | *(planned)* | *(none)* |
-| **T3 Code** | *(host — runs the agents above)* | — | — | — | — |
+| **T3 Code** | *(host — runs the agents above)* | — | — | Local + Unified proxy (`.t3/userdata/settings.json`) | *(none)* |
 | **Herdr** | *(host — runs the agents above)* | — | — | — | — |
 
-T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the Machines page, and they automatically pick up the files Mixtape writes for the underlying agents they launch.
+T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the Machines page, and they automatically pick up the files Mixtape writes for the underlying agents they launch. For **T3 Code**, Mixtape also syncs `mcpServers` in `.t3/userdata/settings.json`, installs the built-in **Mixtape Light** and **Mixtape Dark** themes into `.t3/userdata/themes/`, and optionally syncs `<knowledge>/t3/themes/<slug>.json` and `<knowledge>/t3/keybindings.json` without ever touching machine-local T3 state (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `providers/`, `worktrees/`, or `deviceHosts`).
 
 ## Hook formats
 
@@ -64,6 +64,14 @@ When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each har
 - **OpenCode:** `.config/opencode/opencode.jsonc` entries marked `// mixtape:<name>`. Gateway servers reference `{file:<gateway>/token}`.
 - **Pi:** `.pi/agent/mcp.json` with managed names listed under `"mixtape:mcpServers"`. Gateway servers reference `!cat '<gateway>/auth'`.
 - **Antigravity:** `.gemini/config/mcp_config.json` with managed names listed under `"mixtape:mcpServers"`.
+- **T3 Code:** `mcpServers` in `.t3/userdata/settings.json` using T3 Code's `{ enabled, transport }` schema with zero foreign top-level keys, tracked via `~/.local/state/mixtape-client/t3-mcp.json`. Preserves all unrelated T3 settings untouched.
+
+## T3 Code themes and keybindings
+
+When `~/.t3` exists on a paired machine, `mxtp` automatically installs the built-in **Mixtape Light** (`mixtape-light.json`) and **Mixtape Dark** (`mixtape-dark.json`) themes into `~/.t3/userdata/themes/` (derived from Mixtape's Tactile Studio palette). You can also add optional shared files to your knowledge repo:
+
+- **`t3/themes/<slug>.json`** — synced into `~/.t3/userdata/themes/<slug>.json` (lowercase slug filenames; defining `t3/themes/mixtape-light.json` or `t3/themes/mixtape-dark.json` overrides the built-in theme).
+- **`t3/keybindings.json`** — synced into `~/.t3/userdata/keybindings.json` when present as a valid JSON array of binding objects. When absent from your knowledge repo, Mixtape never touches your machine's local `keybindings.json`.
 
 ## Agent-specific notes
 

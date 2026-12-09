@@ -4019,3 +4019,45 @@ machine fault at all: a global skill whose only project has its own skill of tha
   zero new `deny.toml` exceptions, and 100% backward compatibility for legacy X25519
   keystores and legacy Ed25519 delegations. `mixtape-client` gains pure-Rust ML-DSA-87
   verification via `mixtape-verify` while remaining completely free of `age` and `ml-kem`.
+
+## 00XX · 2026-12-08 · Zero-fork T3 Code MCP, themes, and keybindings sync
+
+- **Context.** T3 Code is an agent host (`HarnessKind::T3`) that launches underlying agents
+  and also maintains its own user-level configuration under `~/.t3/userdata/`: `settings.json`
+  (holding `mcpServers` alongside machine-local `providerInstances`, `favorites`,
+  `defaultTheme`, etc.), `themes/*.json`, and `keybindings.json`. Keeping Mixtape zero-fork
+  means never patching T3 Code and never syncing sensitive or machine-local T3 state
+  (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `providers/`,
+  `worktrees/`, `deviceHosts`), while still letting paired machines with T3 Code receive
+  consistent MCP servers, Tactile Studio `Mixtape Light` / `Mixtape Dark` themes, and
+  optional shared themes and keybindings.
+- **Decision.**
+  - **T3 Code `mcpServers` without foreign keys.** Add `crates/mixtape-harness/src/mcp/t3.rs`
+    rendering `mcpServers.<name>` in T3 Code's `{ enabled: true, transport: { type: "stdio",
+    command, args, env: [{ key, value }] } }` schema into `~/.t3/userdata/settings.json` while
+    preserving every unrelated top-level key untouched. Because T3 Code validates and rewrites
+    `settings.json` against its own schema, Mixtape writes zero foreign top-level keys (no
+    `"mixtape:mcpServers"`), and instead tracks managed entry fingerprints in
+    `~/.local/state/mixtape-client/t3-mcp.json` using the same `Known` mechanism as Codex.
+    Already-configured entries semantically identical to Mixtape's desired entry (such as
+    `mxtp mcp-proxy mixtape` / `mxtp mcp-proxy all`) are adopted without false conflicts;
+    divergent entries are left alone and reported as `hand_made`. `HarnessKind::T3` stays
+    `is_host() == true` for skill/instruction/hook placement, joins `MCP_AGENTS` on the hub
+    MCP page, and joins `OUTSIDE_FILES` so hand-made T3 stdio servers are discovered cleanly.
+  - **Built-in `Mixtape Light` & `Mixtape Dark` themes.** Embed static T3 Code theme assets
+    in `crates/mixtape-client/assets/t3-themes/` derived from Mixtape's Tactile Studio
+    palette (`crates/mixtape-web/static/mixtape.css`) with verified WCAG AA contrast on every
+    foreground/background pair. On machines where `~/.t3` exists, `mixtape-client::builtin_t3`
+    materializes them read-only (`0444`) in `~/.local/share/mixtape/builtin-t3-themes/` and
+    links them into `~/.t3/userdata/themes/` unless overridden by `<knowledge>/t3/themes/`.
+  - **Optional store-backed `t3/themes/<slug>.json` & `t3/keybindings.json`.** Validate both
+    with pure helpers in `crates/mixtape-harness/src/t3.rs` (rejecting symlinks, invalid
+    slugs, unpinned files, and malformed JSON as clear problems). When `t3/keybindings.json`
+    is absent from Knowledge, local `~/.t3/userdata/keybindings.json` is never touched; when
+    present, divergent local files are never clobbered. Machines without `~/.t3` receive zero
+    `.t3` files or folders.
+- **Consequences.** Paired machines with T3 Code get first-class MCP server sync (including
+  unified `mxtp mcp-proxy` gateway access), built-in Mixtape Light/Dark themes, and optional
+  shared themes/keybindings without patching T3 Code, without foreign keys in `settings.json`,
+  and without ever touching machine-local T3 state.
+

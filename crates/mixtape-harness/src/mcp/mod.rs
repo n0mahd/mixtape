@@ -14,6 +14,8 @@
 //!   the comment `// mixtape:<name>`.
 //! - Pi (`~/.pi/agent/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json`):
 //!   `mcpServers.<name>` in strict JSON; Mixtape lists its names under `mixtape:mcpServers`.
+//! - T3 Code (`~/.t3/userdata/settings.json`): `mcpServers.<name>` in T3 Code's
+//!   `{enabled, transport}` JSON shape with zero foreign keys, tracked via [`Known`].
 //!
 //! Every format takes `leave`: names Mixtape may have written before whose definition is
 //! broken now. Their entries stay as they are instead of being removed.
@@ -23,6 +25,7 @@ mod codex;
 mod json;
 mod opencode;
 mod outside;
+mod t3;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,7 +37,7 @@ pub use claude::{
     CLAUDE_PLUGIN, CLAUDE_PLUGIN_DIR, ClaudePlugin, PLUGIN_FILES, claude_plugin,
     claude_user_servers, is_mixtape_plugin,
 };
-pub use outside::{Found, OUTSIDE_FILES, outside_servers};
+pub use outside::{Found, OUTSIDE_FILES, outside_servers, outside_servers_known};
 
 /// One server, resolved for this login: `~` is already expanded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +138,7 @@ pub const fn mcp_config(kind: HarnessKind) -> Option<&'static str> {
         HarnessKind::OpenCode => Some(".config/opencode/opencode.jsonc"),
         HarnessKind::Pi => Some(".pi/agent/mcp.json"),
         HarnessKind::Antigravity => Some(".gemini/config/mcp_config.json"),
+        HarnessKind::T3 => Some(".t3/userdata/settings.json"),
         _ => None,
     }
 }
@@ -169,6 +173,7 @@ pub fn render_mcp_known(
         HarnessKind::Codex => codex::render(current, servers, leave, known),
         HarnessKind::OpenCode => opencode::render(current, servers, leave),
         HarnessKind::Pi | HarnessKind::Antigravity => json::render(current, servers, leave),
+        HarnessKind::T3 => t3::render(current, servers, leave, known),
         _ => Ok(McpRender {
             change: Change::Unchanged,
             hand_made: Vec::new(),
@@ -180,11 +185,19 @@ pub fn render_mcp_known(
 /// plugin's `.mcp.json`), for the report. Unreadable files count as none.
 #[must_use]
 pub fn managed_servers(kind: HarnessKind, bytes: &[u8]) -> Vec<String> {
+    managed_servers_known(kind, bytes, &Known::new())
+}
+
+/// [`managed_servers`], using `known` for harnesses whose config carries no inline marker
+/// (T3 Code, and Codex when Codex has dropped comment marks).
+#[must_use]
+pub fn managed_servers_known(kind: HarnessKind, bytes: &[u8], known: &Known) -> Vec<String> {
     match kind {
         HarnessKind::ClaudeCode => claude::servers(bytes),
-        HarnessKind::Codex => codex::managed(bytes),
+        HarnessKind::Codex => codex::managed_known(bytes, known),
         HarnessKind::OpenCode => opencode::managed(bytes),
         HarnessKind::Pi | HarnessKind::Antigravity => json::managed(bytes),
+        HarnessKind::T3 => t3::managed(bytes, known),
         _ => Vec::new(),
     }
 }

@@ -477,3 +477,182 @@ fn builtin_mixtape_entry_renders_for_claude_opencode_and_pi() {
         "{pi_text}"
     );
 }
+
+#[test]
+fn t3_golden_lifecycle_known_adoption_leave_and_sorted_env() {
+    use mixtape_core::kernel::HarnessKind::T3;
+    use mixtape_harness::mcp::{Known, fingerprint, managed_servers_known, render_mcp_known};
+
+    let before = read("t3/settings.before.json");
+    let servers = wanted();
+    let out = render_mcp_known(T3, Some(&before), &servers, &none(), &Known::new()).unwrap();
+    assert_eq!(out.hand_made, ["github"]);
+    let got = written(out.change);
+    if std::env::var_os("BLESS").is_some() {
+        fs::write(fixture("t3/settings.after.json"), &got).unwrap();
+    }
+    assert_eq!(text(&got), text(&read("t3/settings.after.json")));
+    assert!(
+        !text(&got).contains("mixtape:mcpServers"),
+        "zero foreign keys in settings.json"
+    );
+
+    let known: Known = servers
+        .iter()
+        .filter(|s| s.name.as_str() != "github")
+        .map(|s| (s.name.to_string(), BTreeSet::from([fingerprint(s)])))
+        .collect();
+    assert_eq!(
+        managed_servers_known(T3, &got, &known),
+        ["cua-driver", "notes"]
+    );
+
+    // Idempotent on its own output.
+    let again = render_mcp_known(T3, Some(&got), &servers, &none(), &known).unwrap();
+    assert_eq!(again.change, Change::Unchanged);
+    assert_eq!(again.hand_made, ["github"]);
+
+    // Updating a known server replaces it in place with deterministically sorted env array.
+    let mut updated = servers.clone();
+    updated[0].env.insert("AAA_FIRST".into(), "1".into());
+    updated[0].env.insert("ZZZ_LAST".into(), "2".into());
+    let out = render_mcp_known(T3, Some(&got), &updated, &none(), &known).unwrap();
+    let upd_bytes = written(out.change);
+    let upd_json: serde_json::Value = serde_json::from_slice(&upd_bytes).unwrap();
+    assert_eq!(
+        upd_json["mcpServers"]["cua-driver"]["transport"]["env"],
+        serde_json::json!([
+            {"key": "AAA_FIRST", "value": "1"},
+            {"key": "CUA_TELEMETRY_ENABLED", "value": "0"},
+            {"key": "ZZZ_LAST", "value": "2"},
+        ])
+    );
+
+    // Broken definition in `leave` is retained instead of removed.
+    let leave = BTreeSet::from(["notes".to_owned()]);
+    let without_notes: Vec<McpEntry> = servers
+        .iter()
+        .filter(|s| s.name.as_str() != "notes")
+        .cloned()
+        .collect();
+    let kept = render_mcp_known(T3, Some(&got), &without_notes, &leave, &known).unwrap();
+    assert_eq!(kept.change, Change::Unchanged);
+
+    // Removing all desired servers removes only Mixtape's entries and restores `before`.
+    let back = written(
+        render_mcp_known(T3, Some(&got), &[], &none(), &known)
+            .unwrap()
+            .change,
+    );
+    assert_eq!(text(&back), text(&before));
+}
+
+#[test]
+fn t3_adopts_identical_entries_protects_divergent_and_handles_missing_and_invalid() {
+    use mixtape_core::kernel::HarnessKind::T3;
+    use mixtape_harness::mcp::{Known, fingerprint, render_mcp_known};
+
+    // Adopting an already-configured identical entry (e.g. `mxtp mcp-proxy mixtape`) reports
+    // zero hand_made conflicts and stays Unchanged when already canonical.
+    let proxy = entry(
+        "mixtape",
+        "/home/u/.local/bin/mxtp",
+        &["mcp-proxy", "mixtape"],
+        &[],
+    );
+    let existing = serde_json::json!({
+        "defaultTheme": "mixtape-dark",
+        "mcpServers": {
+            "mixtape": {
+                "enabled": true,
+                "transport": {
+                    "type": "stdio",
+                    "command": "/home/u/.local/bin/mxtp",
+                    "args": ["mcp-proxy", "mixtape"],
+                    "env": []
+                }
+            }
+        }
+    });
+    let existing_bytes = format!("{}\n", serde_json::to_string_pretty(&existing).unwrap());
+    let adopted = render_mcp_known(
+        T3,
+        Some(existing_bytes.as_bytes()),
+        std::slice::from_ref(&proxy),
+        &none(),
+        &Known::new(),
+    )
+    .unwrap();
+    assert!(adopted.hand_made.is_empty(), "{:?}", adopted.hand_made);
+    assert_eq!(adopted.change, Change::Unchanged);
+
+    // A user-disabled entry or one with extra fields counts as hand_made even if in `known`.
+    let disabled = existing_bytes.replace("\"enabled\": true", "\"enabled\": false");
+    let proxy_known: Known = [("mixtape".to_owned(), BTreeSet::from([fingerprint(&proxy)]))].into();
+    let out = render_mcp_known(
+        T3,
+        Some(disabled.as_bytes()),
+        std::slice::from_ref(&proxy),
+        &none(),
+        &proxy_known,
+    )
+    .unwrap();
+    assert_eq!(out.hand_made, ["mixtape"]);
+    assert_eq!(out.change, Change::Unchanged);
+
+    // Missing/empty files.
+    assert_eq!(
+        render_mcp_known(T3, None, &[], &none(), &Known::new())
+            .unwrap()
+            .change,
+        Change::Unchanged
+    );
+    assert_eq!(
+        render_mcp_known(T3, Some(b""), &[], &none(), &Known::new())
+            .unwrap()
+            .change,
+        Change::Unchanged
+    );
+    let created = written(
+        render_mcp_known(
+            T3,
+            None,
+            std::slice::from_ref(&proxy),
+            &none(),
+            &Known::new(),
+        )
+        .unwrap()
+        .change,
+    );
+    assert_eq!(
+        render_mcp_known(
+            T3,
+            Some(&created),
+            std::slice::from_ref(&proxy),
+            &none(),
+            &proxy_known
+        )
+        .unwrap()
+        .change,
+        Change::Unchanged
+    );
+    let emptied = written(
+        render_mcp_known(T3, Some(&created), &[], &none(), &proxy_known)
+            .unwrap()
+            .change,
+    );
+    assert_eq!(text(&emptied), "{}\n");
+
+    // Invalid shapes refused.
+    assert!(render_mcp_known(T3, Some(b"[]"), &[], &none(), &Known::new()).is_err());
+    assert!(
+        render_mcp_known(
+            T3,
+            Some(br#"{"mcpServers": []}"#),
+            &[],
+            &none(),
+            &Known::new()
+        )
+        .is_err()
+    );
+}

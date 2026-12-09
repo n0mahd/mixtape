@@ -13,8 +13,8 @@ use mixtape_core::catalog::mcp_gateway::GatewayServer;
 use mixtape_core::kernel::{HarnessKind, Slug};
 use mixtape_harness::mcp::{
     CLAUDE_PLUGIN_DIR, ClaudePlugin, Known, McpEntry, PLUGIN_FILES, claude_plugin,
-    claude_user_servers, fingerprint, is_mixtape_plugin, managed_servers, mcp_config,
-    opencode_servers, reads_token_file, render_mcp_known,
+    claude_user_servers, fingerprint, is_mixtape_plugin, managed_servers, managed_servers_known,
+    mcp_config, opencode_servers, reads_token_file, render_mcp_known,
 };
 use mixtape_harness::{Change, Layout};
 
@@ -42,9 +42,24 @@ fn read_config(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
 /// comment marks when it rewrites its config, so the record says which tables are Mixtape's.
 pub const CODEX_RECORD: &str = ".local/state/mixtape-client/codex-mcp.json";
 
+/// mixtaped's record of the T3 Code servers it wrote, under the home: T3 Code validates and
+/// rewrites `~/.t3/userdata/settings.json` with its own schema, so Mixtape adds no foreign
+/// keys there and tracks ownership via fingerprints here.
+pub const T3_RECORD: &str = ".local/state/mixtape-client/t3-mcp.json";
+
+/// The state file holding Mixtape's fingerprint record for `kind`, when it uses one.
+#[must_use]
+pub const fn record_path(kind: HarnessKind) -> Option<&'static str> {
+    match kind {
+        HarnessKind::Codex => Some(CODEX_RECORD),
+        HarnessKind::T3 => Some(T3_RECORD),
+        _ => None,
+    }
+}
+
 /// The record as read; a missing or unreadable one is empty.
-fn read_known(home: &Path) -> (Option<Vec<u8>>, Known) {
-    let bytes = read_config(&home.join(CODEX_RECORD)).ok().flatten();
+fn read_known(home: &Path, rel: &str) -> (Option<Vec<u8>>, Known) {
+    let bytes = read_config(&home.join(rel)).ok().flatten();
     let known = bytes
         .as_deref()
         .and_then(|b| serde_json::from_slice(b).ok())
@@ -256,11 +271,8 @@ fn harness_step(
             });
         }
     }
-    let (record_bytes, known) = if kind == HarnessKind::Codex {
-        read_known(home)
-    } else {
-        (None, Known::new())
-    };
+    let (record_bytes, known) =
+        record_path(kind).map_or_else(|| (None, Known::new()), |rel| read_known(home, rel));
     let found = Rc::new(RefCell::new(Found::default()));
     let said = Rc::new(RefCell::new(Said::default()));
     let render = {
@@ -268,9 +280,10 @@ fn harness_step(
         let (found, said) = (Rc::clone(&found), Rc::clone(&said));
         Box::new(move |current: Option<&[u8]>| {
             let out = render_mcp_known(kind, current, &entries, &leave, &known)?;
-            let had = current.map_or_else(Vec::new, |b| managed_servers(kind, b));
+            let next = next_known(&known, &entries, &out.hand_made, &leave);
+            let had = current.map_or_else(Vec::new, |b| managed_servers_known(kind, b, &known));
             let now = match &out.change {
-                Change::Write(b) => managed_servers(kind, b),
+                Change::Write(b) => managed_servers_known(kind, b, &next),
                 Change::Remove => Vec::new(),
                 Change::Unchanged => had.clone(),
             };
@@ -289,7 +302,10 @@ fn harness_step(
     let step = Step {
         what: "MCP servers",
         wanted: !entries.is_empty(),
-        rerenders: matches!(kind, HarnessKind::Pi | HarnessKind::Antigravity),
+        rerenders: matches!(
+            kind,
+            HarnessKind::Pi | HarnessKind::Antigravity | HarnessKind::T3
+        ),
         render,
         replaces: None,
         said: Some(said),
@@ -321,20 +337,24 @@ pub(super) fn finish(plan: &mut Plan, home: &Path, pending: Vec<Pending>) {
                 .or_default()
                 .insert(name.clone());
         }
-        if p.kind != HarnessKind::Codex {
+        let Some(record_rel) = record_path(p.kind) else {
             continue;
-        }
+        };
         let next = next_known(&p.known, &p.entries, &found.hand_made, &p.leave);
         if next != p.known {
-            let path = home.join(CODEX_RECORD);
+            let path = home.join(record_rel);
             plan.ensure_dir(path.parent().unwrap_or(home));
             let mut bytes = serde_json::to_vec_pretty(&next).unwrap_or_default();
             bytes.push(b'\n');
+            let why = match p.kind {
+                HarnessKind::T3 => "remember which T3 Code MCP servers are Mixtape's",
+                _ => "remember which Codex MCP servers are Mixtape's",
+            };
             plan.actions.push(Action::WriteFile {
                 path,
                 was: p.record_bytes.clone(),
                 bytes,
-                why: "remember which Codex MCP servers are Mixtape's",
+                why,
                 keep: false,
                 reformats: false,
                 replaces: Vec::new(),
@@ -615,6 +635,7 @@ mod unified_tests {
                         | HarnessKind::Pi
                         | HarnessKind::Codex
                         | HarnessKind::Antigravity
+                        | HarnessKind::T3
                 )
             })
             .collect();
@@ -678,5 +699,18 @@ mod unified_tests {
         assert!(ag_bytes.contains("\"mixtape-gateway\""), "{ag_bytes}");
         assert!(ag_bytes.contains("\"mcp-proxy\""), "{ag_bytes}");
         assert!(ag_bytes.contains("\"all\""), "{ag_bytes}");
+
+        // T3 Code gets stdio mxtp mcp-proxy mixtape + mxtp mcp-proxy all in T3's transport shape.
+        let t3_bytes = render_text(&steps, &home.join(".t3/userdata/settings.json"));
+        let t3_json: serde_json::Value = serde_json::from_str(&t3_bytes).unwrap();
+        assert!(t3_json.get("mixtape:mcpServers").is_none(), "{t3_bytes}");
+        assert_eq!(
+            t3_json["mcpServers"]["mixtape"]["transport"]["args"],
+            serde_json::json!(["mcp-proxy", "mixtape"])
+        );
+        assert_eq!(
+            t3_json["mcpServers"]["mixtape-gateway"]["transport"]["args"],
+            serde_json::json!(["mcp-proxy", "all"])
+        );
     }
 }

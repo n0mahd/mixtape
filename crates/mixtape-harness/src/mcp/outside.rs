@@ -19,7 +19,7 @@ use crate::jsonc;
 
 /// Where each agent keeps its own MCP servers, relative to the home. Claude Code's user
 /// servers are in `~/.claude.json`, which Mixtape only ever reads.
-pub const OUTSIDE_FILES: [(HarnessKind, &str); 9] = [
+pub const OUTSIDE_FILES: [(HarnessKind, &str); 10] = [
     (HarnessKind::ClaudeCode, ".claude.json"),
     (HarnessKind::Codex, ".codex/config.toml"),
     (HarnessKind::OpenCode, ".config/opencode/opencode.jsonc"),
@@ -29,6 +29,7 @@ pub const OUTSIDE_FILES: [(HarnessKind, &str); 9] = [
     (HarnessKind::Amp, ".config/amp/settings.json"),
     (HarnessKind::Muse, ".config/muse/settings.json"),
     (HarnessKind::Grok, ".grok/config.toml"),
+    (HarnessKind::T3, ".t3/userdata/settings.json"),
 ];
 
 /// One server found in an agent's own config.
@@ -182,9 +183,21 @@ fn names_listed(doc: &Map<String, Value>, key: &str) -> Vec<String> {
 /// leaving out the ones Mixtape wrote. A file that can't be read gives none.
 #[must_use]
 pub fn outside_servers(kind: HarnessKind, file: &str, bytes: &[u8]) -> Vec<Found> {
+    outside_servers_known(kind, file, bytes, &super::Known::new())
+}
+
+/// [`outside_servers`], skipping entries matched by `known` (for T3 Code and Codex).
+#[must_use]
+pub fn outside_servers_known(
+    kind: HarnessKind,
+    file: &str,
+    bytes: &[u8],
+    known: &super::Known,
+) -> Vec<Found> {
     match kind {
-        HarnessKind::Codex | HarnessKind::Grok => toml_servers(bytes),
+        HarnessKind::Codex | HarnessKind::Grok => toml_servers(bytes, known),
         HarnessKind::OpenCode => opencode_servers(bytes),
+        HarnessKind::T3 => t3_servers(bytes, known),
         HarnessKind::Amp => parse_json(bytes)
             .and_then(|d| d.get("amp.mcpServers").and_then(Value::as_object).cloned())
             .map_or_else(Vec::new, |m| from_json_map(&m, &[])),
@@ -204,15 +217,72 @@ pub fn outside_servers(kind: HarnessKind, file: &str, bytes: &[u8]) -> Vec<Found
     }
 }
 
+/// T3 Code's `mcpServers` in `~/.t3/userdata/settings.json`:
+/// `{ enabled, transport: { type: "stdio", command, args, env: [{ key, value }] } }`.
+/// Disabled entries, non-stdio entries, and entries matching `known` are skipped.
+fn t3_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
+    let Some(doc) = parse_json(bytes) else {
+        return Vec::new();
+    };
+    let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter(|(name, v)| !super::t3::matches_known(name, v, known))
+        .filter_map(|(name, v)| {
+            let obj = v.as_object()?;
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let transport = obj.get("transport")?.as_object()?;
+            if transport.get("type").and_then(Value::as_str) != Some("stdio") {
+                return None;
+            }
+            let command = transport.get("command")?.as_str()?.to_owned();
+            if command.is_empty() {
+                return None;
+            }
+            let args = strings(transport.get("args"));
+            let env =
+                transport
+                    .get("env")
+                    .and_then(Value::as_array)
+                    .map_or_else(BTreeMap::new, |arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let pair = item.as_object()?;
+                                let k = pair.get("key")?.as_str()?.to_owned();
+                                let raw_v = pair.get("value")?;
+                                let v = raw_v
+                                    .as_str()
+                                    .map_or_else(|| raw_v.to_string(), str::to_owned);
+                                Some((k, v))
+                            })
+                            .collect()
+                    });
+            Some(found(
+                name,
+                command,
+                args,
+                env,
+                None,
+                &BTreeMap::new(),
+                false,
+            ))
+        })
+        .collect()
+}
+
 /// `[mcp_servers.<name>]` tables (Codex, Grok Build), without Mixtape's marked ones.
-fn toml_servers(bytes: &[u8]) -> Vec<Found> {
+fn toml_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
     let Some(doc) = std::str::from_utf8(bytes)
         .ok()
         .and_then(|t| t.parse::<DocumentMut>().ok())
     else {
         return Vec::new();
     };
-    let ours = super::codex::managed(bytes);
+    let ours = super::codex::managed_known(bytes, known);
     let Some(table) = doc.get("mcp_servers").and_then(Item::as_table_like) else {
         return Vec::new();
     };
@@ -361,5 +431,78 @@ mod tests {
         let got = outside_servers(HarnessKind::Amp, "settings.json", amp);
         assert!(got[0].key_held);
         assert_eq!(outside_servers(HarnessKind::Pi, "x", b"not json").len(), 0);
+    }
+
+    #[test]
+    fn t3_settings_reads_enabled_stdio_and_skips_known_disabled_and_non_stdio() {
+        let text = format!(
+            r#"{{
+  "defaultTheme": "mixtape-dark",
+  "mcpServers": {{
+    "local": {{
+      "enabled": true,
+      "transport": {{
+        "type": "stdio",
+        "command": "/usr/bin/node",
+        "args": ["server.js"],
+        "env": [{{"key": "NODE_ENV", "value": "production"}}]
+      }}
+    }},
+    "secret-srv": {{
+      "enabled": true,
+      "transport": {{
+        "type": "stdio",
+        "command": "gh-mcp",
+        "args": [],
+        "env": [{{"key": "GITHUB_TOKEN", "value": "{FAKE}"}}]
+      }}
+    }},
+    "disabled-srv": {{
+      "enabled": false,
+      "transport": {{ "type": "stdio", "command": "x", "args": [], "env": [] }}
+    }},
+    "http-srv": {{
+      "enabled": true,
+      "transport": {{ "type": "http", "url": "https://example.invalid/mcp" }}
+    }},
+    "managed": {{
+      "enabled": true,
+      "transport": {{
+        "type": "stdio",
+        "command": "/home/u/.local/bin/mxtp",
+        "args": ["mcp-proxy", "mixtape"],
+        "env": []
+      }}
+    }}
+  }}
+}}"#
+        );
+        let managed_entry = super::super::McpEntry {
+            name: mixtape_core::kernel::Slug::new("managed").unwrap(),
+            command: "/home/u/.local/bin/mxtp".into(),
+            args: vec!["mcp-proxy".into(), "mixtape".into()],
+            env: BTreeMap::new(),
+            gateway: None,
+        };
+        let known: super::super::Known = [(
+            "managed".to_owned(),
+            std::collections::BTreeSet::from([super::super::fingerprint(&managed_entry)]),
+        )]
+        .into();
+
+        let got = outside_servers_known(
+            HarnessKind::T3,
+            ".t3/userdata/settings.json",
+            text.as_bytes(),
+            &known,
+        );
+        let names: Vec<&str> = got.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["local", "secret-srv"]);
+        assert!(!got[0].key_held);
+        assert_eq!(got[0].command, "/usr/bin/node");
+        assert_eq!(got[0].args, ["server.js"]);
+        assert_eq!(got[0].env["NODE_ENV"], "production");
+        assert!(got[1].key_held && got[1].env["GITHUB_TOKEN"].is_empty());
+        assert!(!format!("{got:?}").contains(FAKE));
     }
 }

@@ -107,6 +107,13 @@ pub struct Desired {
     /// None when `mcp.toml` as a whole can't be read: Mixtape's MCP entries then stay as
     /// they are. No file is an empty list.
     pub mcp: Option<McpDesired>,
+    /// T3 Code themes (slug → file in the knowledge copy or built-in folder).
+    pub t3_themes: BTreeMap<String, PathBuf>,
+    /// Optional T3 Code `keybindings.json` in the knowledge copy.
+    pub t3_keybindings: Option<PathBuf>,
+    /// `t3/keybindings.json` exists in the knowledge copy but was invalid or skipped, so an
+    /// existing Mixtape link is left alone rather than removed.
+    pub t3_keybindings_invalid: bool,
     pub problems: Vec<String>,
     /// The kinds of those of `problems` whose kind is known (a skill skipped).
     pub typed: Vec<ReportedProblem>,
@@ -766,6 +773,7 @@ pub fn read(knowledge: Option<&Path>, public_skills: Option<&Path>) -> Desired {
         &mut d.problems,
     );
     d.mcp = mcp(knowledge, &committed, &mut d.problems);
+    read_t3(knowledge, &committed, &mut d);
     let hooks_dir = knowledge.join("hooks");
     if case_variant(knowledge, "hooks").is_some() {
         d.problems.push(
@@ -803,6 +811,144 @@ pub fn read(knowledge: Option<&Path>, public_skills: Option<&Path>) -> Desired {
         }
     }
     d
+}
+
+/// Reads optional `t3/themes/<slug>.json` and `t3/keybindings.json` from the pinned
+/// knowledge copy, validating each file before it can be linked into `~/.t3/userdata/`.
+fn read_t3(knowledge: &Path, committed: &Committed, d: &mut Desired) {
+    if case_variant(knowledge, "t3").is_some() {
+        d.problems.push(
+            "the update holds a folder named like t3 in another case, so machines will skip T3 Code themes and keybindings"
+                .to_owned(),
+        );
+        return;
+    }
+    let t3_dir = knowledge.join("t3");
+    let Ok(t3_meta) = fs::symlink_metadata(&t3_dir) else {
+        return;
+    };
+    if t3_meta.file_type().is_symlink() {
+        d.problems.push(
+            "the t3 folder is a link, so machines will skip T3 Code themes and keybindings"
+                .to_owned(),
+        );
+        return;
+    }
+    if !t3_meta.is_dir() {
+        return;
+    }
+    read_t3_themes(&t3_dir, committed, d);
+    read_t3_keybindings(&t3_dir, committed, d);
+}
+
+fn read_t3_themes(t3_dir: &Path, committed: &Committed, d: &mut Desired) {
+    let themes_dir = t3_dir.join("themes");
+    match fs::symlink_metadata(&themes_dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            d.problems.push(
+                "the t3/themes folder is a link, so machines will skip T3 Code themes".to_owned(),
+            );
+        }
+        Ok(m) if m.is_dir() => {
+            let mut names: Vec<String> = fs::read_dir(&themes_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| !n.starts_with('.'))
+                .collect();
+            names.sort();
+            for name in names {
+                let Some(stem) = name.strip_suffix(".json") else {
+                    continue;
+                };
+                if Slug::new(stem).is_err() {
+                    d.problems.push(format!(
+                        "T3 Code theme {name} skipped: its name isn't lowercase-with-hyphens"
+                    ));
+                    continue;
+                }
+                let path = themes_dir.join(&name);
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    d.problems.push(format!(
+                        "T3 Code theme {name} skipped: symlinks aren't allowed in t3/themes"
+                    ));
+                    continue;
+                }
+                let text = match mixtape_fs::library::installable_text(&path, &themes_dir) {
+                    Ok(t) => t,
+                    Err(why) => {
+                        d.problems
+                            .push(format!("T3 Code theme {name} skipped: {why}"));
+                        continue;
+                    }
+                };
+                if let Err(why) = committed.check(
+                    &format!("{}/{name}", mixtape_harness::t3::STORE_THEMES_DIR),
+                    text.as_bytes(),
+                    mixtape_fs::library::MAX_DEFINITION,
+                ) {
+                    d.problems
+                        .push(format!("T3 Code theme {name} skipped: {why}"));
+                    continue;
+                }
+                if let Err(why) = mixtape_harness::t3::validate_theme_json(&text) {
+                    d.problems
+                        .push(format!("T3 Code theme {name} skipped: {why}"));
+                    continue;
+                }
+                d.t3_themes.insert(stem.to_owned(), path);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_t3_keybindings(t3_dir: &Path, committed: &Committed, d: &mut Desired) {
+    let kb_path = t3_dir.join("keybindings.json");
+    match fs::symlink_metadata(&kb_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            d.t3_keybindings_invalid = true;
+            d.problems
+                .push(format!("T3 Code keybindings.json skipped: {e}"));
+        }
+        Ok(m) if m.file_type().is_symlink() => {
+            d.t3_keybindings_invalid = true;
+            d.problems.push(
+                "T3 Code keybindings.json skipped: symlinks aren't allowed for t3/keybindings.json"
+                    .to_owned(),
+            );
+        }
+        Ok(_) => {
+            let text = match mixtape_fs::library::installable_text(&kb_path, t3_dir) {
+                Ok(t) => t,
+                Err(why) => {
+                    d.t3_keybindings_invalid = true;
+                    d.problems
+                        .push(format!("T3 Code keybindings.json skipped: {why}"));
+                    return;
+                }
+            };
+            if let Err(why) = committed.check(
+                mixtape_harness::t3::STORE_KEYBINDINGS_FILE,
+                text.as_bytes(),
+                mixtape_fs::library::MAX_DEFINITION,
+            ) {
+                d.t3_keybindings_invalid = true;
+                d.problems
+                    .push(format!("T3 Code keybindings.json skipped: {why}"));
+                return;
+            }
+            if let Err(why) = mixtape_harness::t3::validate_keybindings_json(&text) {
+                d.t3_keybindings_invalid = true;
+                d.problems
+                    .push(format!("T3 Code keybindings.json skipped: {why}"));
+                return;
+            }
+            d.t3_keybindings = Some(kb_path);
+        }
+    }
 }
 
 #[cfg(test)]

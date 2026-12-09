@@ -591,7 +591,11 @@ fn make_report(
             text: text.clone(),
         })
         .collect();
-    let mut managed = vec![paths.sources.clone(), paths.builtin_skills.clone()];
+    let mut managed = vec![
+        paths.sources.clone(),
+        paths.builtin_skills.clone(),
+        paths.builtin_t3_themes.clone(),
+    ];
     managed.extend(config.adopt_roots(&paths.home));
     let shown = |(original, copy): &(PathBuf, PathBuf)| KeptCopy {
         original: display(&paths.home, original),
@@ -730,6 +734,26 @@ fn mirror_artifacts(
     }
 }
 
+/// Adds mixtaped's built-in skills, T3 Code themes, and optional Artifacts helper to `desired`.
+fn add_builtins(
+    paths: &Paths,
+    knowledge: Option<&Path>,
+    desired: &mut desired::Desired,
+    write: bool,
+    out: &mut Outcome,
+) {
+    crate::builtin::add(&paths.builtin_skills, desired, write, &mut out.problems);
+    crate::builtin_t3::add(
+        &paths.home,
+        &paths.builtin_t3_themes,
+        desired,
+        write,
+        &mut out.problems,
+    );
+    out.artifacts_on = crate::builtin_artifacts::enabled(knowledge);
+    crate::builtin_artifacts::add(paths, knowledge, desired, write, &mut out.problems);
+}
+
 /// Plans from the copies and, unless a dry run, applies. False when a change failed.
 fn apply_release(
     paths: &Paths,
@@ -759,19 +783,12 @@ fn apply_release(
     );
     out.problems.extend(desired.problems.iter().cloned());
     out.typed(desired.typed.iter().cloned());
-    crate::builtin::add(
-        &paths.builtin_skills,
-        &mut desired,
-        !dry_run,
-        &mut out.problems,
-    );
-    out.artifacts_on = crate::builtin_artifacts::enabled(knowledge.map(PathBuf::as_path));
-    crate::builtin_artifacts::add(
+    add_builtins(
         paths,
         knowledge.map(PathBuf::as_path),
         &mut desired,
         !dry_run,
-        &mut out.problems,
+        out,
     );
     match crate::overrides::load(&paths.overrides) {
         Ok(off) => crate::overrides::apply(&off, &mut desired),
@@ -785,7 +802,11 @@ fn apply_release(
         gateway_access(paths, config, dry_run, mcp, out);
     }
 
-    let mut roots = vec![paths.sources.clone(), paths.builtin_skills.clone()];
+    let mut roots = vec![
+        paths.sources.clone(),
+        paths.builtin_skills.clone(),
+        paths.builtin_t3_themes.clone(),
+    ];
     roots.extend(config.adopt_roots(&paths.home));
     let machine = machine(paths, config, manifest, &mut out.lines);
     out.checkouts = Some((manifest.projects.clone(), machine.checkouts.clone()));
@@ -1131,7 +1152,17 @@ fn summarise(
         .into_iter()
         .filter(|l| !l.kind.is_host())
         .collect();
-    if agents.is_empty() {
+    let t3_touched = home.join(".t3").exists()
+        && done.iter().any(|a| match a {
+            Action::CreateLink { path, .. }
+            | Action::ReplaceLink { path, .. }
+            | Action::RemoveLink { path, .. }
+            | Action::WriteFile { path, .. }
+            | Action::RemoveFile { path, .. }
+            | Action::FileToLink { path, .. } => path.starts_with(home.join(".t3")),
+            _ => false,
+        });
+    if agents.is_empty() && !t3_touched {
         return vec![format!(
             "Update {number} has nothing to link here: no agents are set up for this login yet. mixtaped links them on its next run after you install one."
         )];
@@ -1145,7 +1176,10 @@ fn summarise(
         t.note(&folders, sources, action);
     }
 
-    let names: Vec<String> = agents.iter().map(|l| l.kind.to_string()).collect();
+    let mut names: Vec<String> = agents.iter().map(|l| l.kind.to_string()).collect();
+    if t3_touched {
+        names.push(mixtape_core::kernel::HarnessKind::T3.to_string());
+    }
     let count = |k| t.linked.get(&k).map_or(0, BTreeSet::len);
     let what = what_was_done(
         [

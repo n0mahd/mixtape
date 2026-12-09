@@ -113,6 +113,7 @@ Every `kind = "hub"` server runs inside a `bubblewrap` (`bwrap`) sandbox:
 | **Pi** | Yes (`~/.pi/agent/mcp.json`) | Yes (`!cat` token file reference) |
 | **Codex** | Yes (`~/.codex/config.toml`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
 | **Antigravity** | Yes (`~/.gemini/config/mcp_config.json`) | Via `mixtaped mcp-proxy <server\|all>` stdio bridge |
+| **T3 Code** | Yes (`~/.t3/userdata/settings.json`) | Via `mxtp mcp-proxy <mixtape\|all>` stdio bridge |
 
 ## Shared hub endpoint (`/gateway/all`) and `mixtaped mcp-proxy`
 
@@ -126,7 +127,7 @@ gateway_mode = "unified"
 When enabled, `mixtaped` replaces per-server gateway entries with a single **`mixtape-gateway`** entry pointing at **`<hub>/gateway/all`** (alongside the built-in `mixtape` server):
 
 - **Claude Code, OpenCode, Pi:** native HTTP endpoint with private token-file auth.
-- **Codex, Antigravity:** automatic stdio bridge via `~/.local/bin/mixtaped mcp-proxy all` (and `mixtaped mcp-proxy mixtape`) reading the 0600 gateway token directly from disk, so zero secrets ever touch agent configs.
+- **Codex, Antigravity, T3 Code:** automatic stdio bridge via `~/.local/bin/mxtp mcp-proxy all` (and `mxtp mcp-proxy mixtape`) reading the 0600 gateway token directly from disk, so zero secrets ever touch agent configs.
 
 `/gateway/all` exposes four compact tools:
 

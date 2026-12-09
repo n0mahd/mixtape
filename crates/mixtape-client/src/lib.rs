@@ -16,6 +16,7 @@ pub mod artifacts;
 pub mod bring;
 pub mod builtin;
 pub mod builtin_artifacts;
+pub mod builtin_t3;
 pub mod checkout;
 pub mod cli;
 pub mod clock;

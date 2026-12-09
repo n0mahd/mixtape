@@ -43,6 +43,9 @@ pub struct Paths {
     /// `~/.local/share/mixtape/builtin-skills`: skills mixtaped carries itself, such as the
     /// `mixtape` skill that tells agents how to use Mixtape ([`crate::builtin`]).
     pub builtin_skills: PathBuf,
+    /// `~/.local/share/mixtape/builtin-t3-themes`: built-in Mixtape Light and Mixtape Dark
+    /// themes for T3 Code ([`crate::builtin_t3`]).
+    pub builtin_t3_themes: PathBuf,
     /// `~/.local/state/mixtape-client/replaced`: copies of what mixtaped replaced or removed
     /// when what took its place doesn't hold the same bytes, by UTC date ([`crate::keep`]).
     pub replaced: PathBuf,
@@ -78,6 +81,7 @@ impl Paths {
             state: home.join(".local/state/mixtape-client/state.json"),
             sources: home.join(".local/share/mixtape/sources"),
             builtin_skills: home.join(".local/share/mixtape/builtin-skills"),
+            builtin_t3_themes: home.join(".local/share/mixtape/builtin-t3-themes"),
             replaced: home.join(".local/state/mixtape-client/replaced"),
             last_update: home.join(".local/state/mixtape-client/last-update.json"),
             ui: home.join(".local/state/mixtape-client/ui"),

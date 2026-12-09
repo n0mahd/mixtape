@@ -1,0 +1,54 @@
+{
+  "defaultTheme": "mixtape-dark",
+  "favorites": [
+    "/home/u/Projects/app"
+  ],
+  "linkedEnvironmentsEnabled": true,
+  "providerInstances": [
+    {
+      "id": "codex-default",
+      "provider": "codex"
+    }
+  ],
+  "mcpServers": {
+    "github": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "github-mcp",
+        "args": [
+          "stdio"
+        ],
+        "env": []
+      }
+    },
+    "cua-driver": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "/home/u/.local/bin/cua-driver",
+        "args": [
+          "mcp"
+        ],
+        "env": [
+          {
+            "key": "CUA_TELEMETRY_ENABLED",
+            "value": "0"
+          }
+        ]
+      }
+    },
+    "notes": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "notes-mcp",
+        "args": [
+          "--root",
+          "/home/u/notes"
+        ],
+        "env": []
+      }
+    }
+  }
+}
