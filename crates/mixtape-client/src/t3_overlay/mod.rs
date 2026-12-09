@@ -116,6 +116,7 @@ pub fn app(state: Arc<OverlayState>) -> Router {
     Router::new()
         .route(proxy::DESKTOP_FRONTEND_WATCH_PATH, get(proxy::handle_watch))
         .route(proxy::OVERLAY_SCRIPT_PATH, get(proxy::handle_overlay_js))
+        .route(proxy::OVERLAY_FONT_PATH, get(proxy::handle_overlay_font))
         .fallback(proxy::handle_proxy)
         .with_state(Arc::clone(&state))
         .nest("/__mixtape__/api", api::router(state))
