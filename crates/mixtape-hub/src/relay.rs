@@ -594,7 +594,7 @@ async fn run_tunnel_connection(
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate first tick.
     ping_tick.tick().await;
-    let mut awaiting_pong_since: Option<Instant> = None;
+    let mut awaiting_pong: Option<PingState> = None;
 
     loop {
         tokio::select! {
@@ -604,11 +604,11 @@ async fn run_tunnel_connection(
                         let _ = out_tx.try_send(RelayOutbound::Pong(p));
                     }
                     Ok(Some(WsEvent::Pong(_))) => {
-                        awaiting_pong_since = None;
+                        awaiting_pong = None;
                     }
                     Ok(Some(WsEvent::Close) | None) => break,
                     Ok(Some(WsEvent::Binary(raw))) => {
-                        awaiting_pong_since = None;
+                        awaiting_pong = None;
                         let Ok(frame) = TunnelFrame::decode(&raw) else {
                             tracing::warn!("hub {subdomain:?} sent invalid tunnel frame; closing");
                             break;
@@ -622,17 +622,18 @@ async fn run_tunnel_connection(
                 }
             }
             _ = ping_tick.tick() => {
-                if let Some(since) = awaiting_pong_since
-                    && since.elapsed() >= state.config.pong_timeout
-                {
-                    tracing::warn!("hub tunnel {subdomain:?} timed out waiting for pong");
-                    break;
-                }
-                if awaiting_pong_since.is_none() {
-                    awaiting_pong_since = Some(Instant::now());
-                    if out_tx.try_send(RelayOutbound::Ping(b"mx".to_vec())).is_err() {
+                match handle_ping_tick(
+                    &out_tx,
+                    &mut awaiting_pong,
+                    state.config.pong_timeout,
+                    Instant::now(),
+                ) {
+                    PingTickOutcome::Continue => {}
+                    PingTickOutcome::TimedOut => {
+                        tracing::warn!("hub tunnel {subdomain:?} timed out waiting for pong");
                         break;
                     }
+                    PingTickOutcome::Closed => break,
                 }
             }
             res = close_rx.changed() => {
@@ -645,10 +646,74 @@ async fn run_tunnel_connection(
 
     state.unregister_if_same(&subdomain, conn_id);
     tunnel.fail_all("hub tunnel disconnected");
+    drop(tunnel);
+    close_and_shutdown_writer(out_tx, writer_task, Duration::from_secs(2)).await;
+    tracing::info!("hub tunnel offline: {subdomain} (conn #{conn_id})");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PingState {
+    awaiting_since: Instant,
+    sent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PingTickOutcome {
+    Continue,
+    TimedOut,
+    Closed,
+}
+
+/// Evaluates one periodic heartbeat tick. Only disconnects immediately if the outbound
+/// writer channel is closed; a temporarily full outbox (e.g. a sustained slow-uplink
+/// upload) keeps the tunnel open and lets `pong_timeout` decide whether the peer is dead.
+fn handle_ping_tick(
+    out_tx: &mpsc::Sender<RelayOutbound>,
+    awaiting_pong: &mut Option<PingState>,
+    pong_timeout: Duration,
+    now: Instant,
+) -> PingTickOutcome {
+    if let Some(state) = *awaiting_pong
+        && now.saturating_duration_since(state.awaiting_since) >= pong_timeout
+    {
+        return PingTickOutcome::TimedOut;
+    }
+    if awaiting_pong.is_none_or(|state| !state.sent) {
+        let awaiting_since = awaiting_pong.map_or(now, |state| state.awaiting_since);
+        match out_tx.try_send(RelayOutbound::Ping(b"mx".to_vec())) {
+            Ok(()) => {
+                *awaiting_pong = Some(PingState {
+                    awaiting_since,
+                    sent: true,
+                });
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                *awaiting_pong = Some(PingState {
+                    awaiting_since,
+                    sent: false,
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return PingTickOutcome::Closed;
+            }
+        }
+    }
+    PingTickOutcome::Continue
+}
+
+/// Best-effort close frame and bounded graceful writer drain, aborting the writer task if
+/// the underlying TCP socket is stalled/half-open.
+async fn close_and_shutdown_writer(
+    out_tx: mpsc::Sender<RelayOutbound>,
+    mut writer_task: tokio::task::JoinHandle<()>,
+    grace: Duration,
+) {
     let _ = out_tx.try_send(RelayOutbound::Close);
     drop(out_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
-    tracing::info!("hub tunnel offline: {subdomain} (conn #{conn_id})");
+    if tokio::time::timeout(grace, &mut writer_task).await.is_err() {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
 }
 
 fn send_rst_only(out_tx: &mpsc::Sender<RelayOutbound>, id: u32, reason: &str) {
@@ -1300,5 +1365,117 @@ mod tests {
             TunnelFrame::decode(&raw).unwrap(),
             TunnelFrame::Rst { id: 99, .. }
         ));
+    }
+
+    #[test]
+    fn ping_tick_full_outbox_does_not_disconnect_and_only_breaks_on_closed_or_timeout() {
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        // Fill the outbox to simulate a sustained slow-uplink request upload.
+        out_tx.try_send(RelayOutbound::Binary(vec![1])).unwrap();
+
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let mut awaiting_pong = None;
+
+        // Full outbox must not disconnect while the channel remains open.
+        assert_eq!(
+            handle_ping_tick(&out_tx, &mut awaiting_pong, timeout, t0),
+            PingTickOutcome::Continue
+        );
+        assert_eq!(
+            awaiting_pong,
+            Some(PingState {
+                awaiting_since: t0,
+                sent: false,
+            })
+        );
+
+        // Still full before pong_timeout: stays alive.
+        assert_eq!(
+            handle_ping_tick(
+                &out_tx,
+                &mut awaiting_pong,
+                timeout,
+                t0 + Duration::from_secs(4)
+            ),
+            PingTickOutcome::Continue
+        );
+
+        // Once the outbox drains, the next tick retries and queues the Ping.
+        assert!(matches!(
+            out_rx.try_recv().unwrap(),
+            RelayOutbound::Binary(_)
+        ));
+        assert_eq!(
+            handle_ping_tick(
+                &out_tx,
+                &mut awaiting_pong,
+                timeout,
+                t0 + Duration::from_secs(5)
+            ),
+            PingTickOutcome::Continue
+        );
+        assert_eq!(
+            awaiting_pong,
+            Some(PingState {
+                awaiting_since: t0,
+                sent: true,
+            })
+        );
+        assert!(matches!(
+            out_rx.try_recv().unwrap(),
+            RelayOutbound::Ping(p) if p == b"mx"
+        ));
+
+        // If no pong/binary frame arrives by pong_timeout, disconnect via TimedOut.
+        assert_eq!(
+            handle_ping_tick(
+                &out_tx,
+                &mut awaiting_pong,
+                timeout,
+                t0 + Duration::from_secs(10)
+            ),
+            PingTickOutcome::TimedOut
+        );
+
+        // When the writer channel is closed, ping tick immediately reports Closed.
+        drop(out_rx);
+        awaiting_pong = None;
+        assert_eq!(
+            handle_ping_tick(&out_tx, &mut awaiting_pong, timeout, t0),
+            PingTickOutcome::Closed
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_shutdown_aborts_stalled_writer_task_after_timeout() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (out_tx, _out_rx) = mpsc::channel::<RelayOutbound>(1);
+        out_tx.try_send(RelayOutbound::Binary(vec![0])).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = Arc::clone(&dropped);
+        let stalled_writer = tokio::spawn(async move {
+            let _guard = DropFlag(dropped_clone);
+            std::future::pending::<()>().await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            close_and_shutdown_writer(out_tx, stalled_writer, Duration::from_millis(40)),
+        )
+        .await
+        .expect("shutdown must not hang on full outbox or stalled writer");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "stalled writer task must be aborted rather than detached"
+        );
     }
 }

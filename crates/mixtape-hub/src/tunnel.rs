@@ -470,6 +470,7 @@ pub async fn run_relay_once(
     let base_local = Arc::new(format!("http://{local_addr}"));
     let mut active: HashMap<u32, ActiveStream> = HashMap::new();
 
+    let mut send_close = false;
     let disconnect_reason: Result<(), ConnectError> = loop {
         tokio::select! {
             ev = ws_rx.next_event() => {
@@ -503,7 +504,7 @@ pub async fn run_relay_once(
             }
             res = stop_rx.changed() => {
                 if res.is_err() || *stop_rx.borrow() {
-                    let _ = out_tx.send(WsOutbound::Close).await;
+                    send_close = true;
                     break Ok(());
                 }
             }
@@ -513,9 +514,26 @@ pub async fn run_relay_once(
     for (_, stream) in active.drain() {
         stream.task.abort();
     }
-    drop(out_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    close_and_shutdown_writer(out_tx, writer_task, Duration::from_secs(2), send_close).await;
     disconnect_reason
+}
+
+/// Best-effort close frame via `try_send` (so a full outbox never hangs shutdown) and
+/// bounded graceful writer drain, aborting the writer task if the TCP socket is stalled.
+async fn close_and_shutdown_writer(
+    out_tx: mpsc::Sender<WsOutbound>,
+    mut writer_task: tokio::task::JoinHandle<()>,
+    grace: Duration,
+    send_close: bool,
+) {
+    if send_close {
+        let _ = out_tx.try_send(WsOutbound::Close);
+    }
+    drop(out_tx);
+    if tokio::time::timeout(grace, &mut writer_task).await.is_err() {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
 }
 
 enum WsOutbound {
@@ -933,5 +951,62 @@ mod tests {
             })
             .collect();
         assert!(envs.contains(&("TUNNEL_TOKEN".to_owned(), token.to_owned())));
+    }
+
+    #[tokio::test]
+    async fn tunnel_shutdown_uses_try_send_close_and_aborts_stalled_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Case 1: Full outbox + stalled writer must NOT hang on `Close` and must abort writer.
+        let (out_tx, _out_rx) = mpsc::channel::<WsOutbound>(1);
+        out_tx.try_send(WsOutbound::Binary(vec![0])).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = Arc::clone(&dropped);
+        let stalled_writer = tokio::spawn(async move {
+            let _guard = DropFlag(dropped_clone);
+            std::future::pending::<()>().await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            close_and_shutdown_writer(out_tx, stalled_writer, Duration::from_millis(40), true),
+        )
+        .await
+        .expect("shutdown must not hang on full outbox or stalled writer");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "stalled writer task must be aborted rather than detached"
+        );
+
+        // Case 2: Outbox with room delivers `WsOutbound::Close` and drains cleanly.
+        let (healthy_tx, mut healthy_rx) = mpsc::channel::<WsOutbound>(4);
+        let saw_close = Arc::new(AtomicBool::new(false));
+        let saw_close_clone = Arc::clone(&saw_close);
+        let healthy_writer = tokio::spawn(async move {
+            while let Some(msg) = healthy_rx.recv().await {
+                if matches!(msg, WsOutbound::Close) {
+                    saw_close_clone.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            close_and_shutdown_writer(healthy_tx, healthy_writer, Duration::from_secs(2), true),
+        )
+        .await
+        .expect("healthy writer should drain promptly");
+        assert!(
+            saw_close.load(Ordering::SeqCst),
+            "shutdown should queue WsOutbound::Close when outbox has room"
+        );
     }
 }
