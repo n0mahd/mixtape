@@ -176,9 +176,35 @@
     return Object.keys(queues).some(function (k) { return queues[k].busy || queues[k].items.length; });
   }
 
-  function enqueue(form, data, undo) {
-    var key = form.getAttribute("action") || location.pathname;
-    var q = queues[key] || (queues[key] = { busy: false, items: [] });
+  function sameOriginAction(href) {
+    if (!href) return null;
+    try {
+      var u = new URL(href, location.href);
+      return u.origin === location.origin ? u.pathname + u.search : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function actionOf(form, submitter) {
+    var sub = submitter && submitter.getAttribute("formaction");
+    if (sub) {
+      var safeSub = sameOriginAction(sub);
+      if (safeSub) return safeSub;
+    }
+    return sameOriginAction(form.getAttribute("action")) || location.pathname;
+  }
+
+  function formBusy(form) {
+    return Object.keys(queues).some(function (k) {
+      var q = queues[k];
+      return (q.current && q.current.form === form) || q.items.some(function (i) { return i.form === form; });
+    });
+  }
+
+  function enqueue(form, data, undo, action) {
+    var key = sameOriginAction(action) || sameOriginAction(form.getAttribute("action")) || location.pathname;
+    var q = queues[key] || (queues[key] = { busy: false, current: null, items: [] });
     (form.getAttribute("data-refresh") || "").split(/\s+/).forEach(function (id) {
       if (!id) return;
       touched[id] = true;
@@ -206,10 +232,12 @@
     var item = q.items.shift();
     if (!item) return idle();
     q.busy = true;
+    q.current = item;
     if (alone(q)) ask(item);
     post(item).then(function (done) {
       q.busy = false;
-      if (!q.items.some(function (i) { return i.form === item.form; })) item.form.removeAttribute("aria-busy");
+      q.current = null;
+      if (!formBusy(item.form)) item.form.removeAttribute("aria-busy");
       if (done.go) {
         // The hub wants a page first (a confirmation): nothing changed yet.
         drop(q, item);
@@ -273,7 +301,7 @@
     var rest = q.items.splice(0);
     for (var i = rest.length - 1; i >= 0; i--) {
       undoAll(rest[i].undo);
-      rest[i].form.removeAttribute("aria-busy");
+      if (!formBusy(rest[i].form)) rest[i].form.removeAttribute("aria-busy");
     }
     undoAll(item.undo);
   }
@@ -451,7 +479,7 @@
     if (use) use.open = false;
     if (form.hasAttribute("data-follow") || form.querySelector("[data-follow]:checked")) form.setAttribute("data-follow-now", "");
     else form.removeAttribute("data-follow-now");
-    enqueue(form, data, undo);
+    enqueue(form, data, undo, actionOf(form, submitter));
   }, true);
 
   // Settings save as each switch or picker changes; their Save buttons still work.

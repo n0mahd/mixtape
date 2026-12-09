@@ -147,7 +147,7 @@ Start with `mxtp cookies doctor` on the machine. It prints counts only, never co
 
 ### Nothing syncs
 
-Check `mxtp cookies doctor` first. On a sharing (**source**) machine, both keys must agree: local sharing consent (`mxtp cookies enable --source`) and a **Shares sign-ins** or **Both** role on the hub's **Cookies** page. On a receiving (**sink**) machine, only the hub's **Receives sign-ins** or **Both** role and an open synced Chromium browser (`mxtp cookies launch`) are needed. In **Only allowed sites** mode, nothing is read from browsers or synced until you add at least one site with **Add website** on `/cookies`.
+Check `mxtp cookies doctor` first. On a sharing (**source**) machine, both keys must agree: local sharing consent (`mxtp cookies enable --source`) and a **Shares sign-ins** or **Both** role on the hub's **Cookies** page. On a receiving (**sink**) machine, only the hub's **Receives sign-ins** or **Both** role and an open synced Chromium browser (`mxtp cookies launch`) are needed. In **Only allowed sites** mode, nothing is read from browsers or synced until you add at least one site with **Allow website** on `/cookies`.
 
 ### "CDP on 127.0.0.1:9223: … Run `mxtp cookies launch` …"
 

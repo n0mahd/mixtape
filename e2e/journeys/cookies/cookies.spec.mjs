@@ -500,7 +500,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await owner.goto("/cookies");
       const addForm = owner.locator("#signin-domains form.signin-add");
       await addForm.locator("input[name='domain']").fill(SITE);
-      await addForm.getByRole("button", { name: "Add website" }).click();
+      await addForm.getByRole("button", { name: "Allow website" }).click();
       await expect(domainRow(owner, SITE).locator(".chip.status")).toHaveText("Synced");
       await expect(domainRow(owner, UNKEPT)).toHaveCount(0);
       await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Synced (1)" })).toBeVisible();
@@ -764,11 +764,11 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       expect(await sinkCookies(), "Revoke all removed it from the real browser").toEqual([]);
     });
 
-    await test.step("add a website by URL directly on /cookies (stripping www.), then remove it cleanly", async () => {
+    await test.step("allow a website by URL directly on /cookies (stripping www.), then remove it cleanly", async () => {
       await owner.goto("/cookies");
       const addForm = owner.locator("#signin-domains form.signin-add");
       await addForm.locator("input[name='domain']").fill("https://www.Linear.App/team/inbox");
-      await addForm.getByRole("button", { name: "Add website" }).click();
+      await addForm.getByRole("button", { name: "Allow website" }).click();
       await expect(domainRow(owner, "linear.app").locator(".chip.status")).toHaveText("Synced");
       await expect(owner.locator("#page-totals")).toHaveText("1 domain · 0 cookies");
       await expect(domainRow(owner, "linear.app")).toContainText("Waiting for sharing browser to sync");
@@ -777,6 +777,46 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await row.getByRole("button", { name: "Remove linear.app" }).click();
       await expect(domainRow(owner, "linear.app")).toHaveCount(0);
       await expect(owner.locator("#page-totals")).toHaveText("0 domains · 0 cookies");
+    });
+
+    await test.step("blocking a website works via secondary Block button, Blocked tab, and All except blocked mode", async () => {
+      // Secondary Block button in Only allowed sites mode uses formaction via optimistic.js.
+      await owner.goto("/cookies");
+      const addForm = owner.locator("#signin-domains form.signin-add");
+      await addForm.locator("input[name='domain']").fill("https://www.bank-allowlist.example/login");
+      await addForm.getByRole("button", { name: "Block", exact: true }).click();
+      await expect(domainRow(owner, "bank-allowlist.example").locator(".chip.status")).toHaveText("Blocked");
+      await expect(owner.locator("#page-totals")).toHaveText("0 domains · 0 cookies");
+
+      // Switching to the Blocked tab updates the form to Block website (Enter submits block).
+      await owner.locator("fieldset.tabs label.tab", { hasText: "Blocked" }).click();
+      await expect(owner).toHaveURL(/show=revoked/);
+      await expect(addForm.getByRole("button", { name: "Block website" })).toBeVisible();
+      await addForm.locator("input[name='domain']").fill("https://www.bank-tab.example/auth");
+      await addForm.locator("input[name='domain']").press("Enter");
+      await expect(domainRow(owner, "bank-tab.example").locator(".chip.status")).toHaveText("Blocked");
+
+      // Switching to All except blocked mode defaults the form to Block website on all tabs.
+      await owner.locator("#policy").getByRole("button", { name: "All except blocked", exact: true }).click();
+      await expect(owner.locator("#policy button[aria-pressed='true']")).toHaveText("All except blocked");
+      await expect(addForm.getByRole("button", { name: "Block website" })).toBeVisible();
+      await addForm.locator("input[name='domain']").fill("https://www.bank-mode.example/dashboard");
+      await addForm.getByRole("button", { name: "Block website" }).click();
+      await expect(domainRow(owner, "bank-mode.example").locator(".chip.status")).toHaveText("Blocked");
+
+      // Switching back to Only allowed sites restores Allow website + Block.
+      await owner.locator("#policy").getByRole("button", { name: "Only allowed sites", exact: true }).click();
+      await expect(owner.locator("#policy button[aria-pressed='true']")).toHaveText("Only allowed sites");
+      await expect(addForm.getByRole("button", { name: "Allow website" })).toBeVisible();
+      await expect(addForm.getByRole("button", { name: "Block", exact: true })).toBeVisible();
+
+      // Clean up the test block rules.
+      await owner.goto("/cookies?show=revoked");
+      for (const d of ["bank-allowlist.example", "bank-tab.example", "bank-mode.example"]) {
+        const row = await openDomain(owner, d);
+        await row.getByRole("button", { name: `Remove ${d}` }).click();
+        await expect(domainRow(owner, d)).toHaveCount(0);
+      }
     });
 
     await test.step("turning off needs no tap, empties the vault and the sink's browser", async () => {

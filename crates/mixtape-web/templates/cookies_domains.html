@@ -1,12 +1,24 @@
 <section class="section" id="signin-domains" aria-labelledby="signin-domains-head">
   <div class="section-head"><h2 id="signin-domains-head">Domains</h2><span class="count">{{ v.rows.len() }}</span></div>
   {% if page.signed_in %}
-  <form class="setting-row signin-add" method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains">
+  {% if v.blocklist || show == "revoked" %}
+  <form class="setting-row signin-add" method="post" action="/browser-signins/revoke" data-optimistic data-refresh="page-totals signin-tabs signin-domains">
     <input type="hidden" name="csrf" value="{{ page.csrf }}">
-    <label class="field grow"><span class="sr">Add a website</span><input class="search" name="domain" placeholder="Add a website (e.g. github.com or https://linear.app)" autocomplete="off" spellcheck="false" required></label>
-    <button class="button-ink" type="submit">Add website</button>
+    <input type="hidden" name="next" value="/cookies?show={{ show }}">
+    <label class="field grow"><span class="sr">Block a website</span><input class="search" name="domain" placeholder="Block a website (e.g. bank.com or https://mail.example.com)" autocomplete="off" spellcheck="false" required></label>
+    <button class="button-ink" type="submit">Block website</button>
     <p class="marginalia warn-note" data-error hidden role="alert"></p>
   </form>
+  {% else %}
+  <form class="setting-row signin-add" method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains">
+    <input type="hidden" name="csrf" value="{{ page.csrf }}">
+    <input type="hidden" name="next" value="/cookies?show={{ show }}">
+    <label class="field grow"><span class="sr">Allow or block a website</span><input class="search" name="domain" placeholder="Allow or block a website (e.g. github.com or https://linear.app)" autocomplete="off" spellcheck="false" required></label>
+    <button class="button-ink" type="submit">Allow website</button>
+    <button class="button-plain" type="submit" formaction="/browser-signins/revoke">Block</button>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  {% endif %}
   {% endif %}
   {% if v.rows.is_empty() %}
   <p class="empty">{% if v.q.is_empty() && show == "all" %}{% if v.blocklist %}{% if v.sources_waiting %}No domains synced yet. Finish the sharing setup step shown under Machines above so signed-in sites sync here.{% else %}No domains synced yet. Once a sharing machine syncs, its signed-in sites appear here.{% endif %}{% else if v.sources_waiting %}No domains added yet. Add a website above and finish the sharing setup step shown under Machines above so its cookies can sync.{% else %}No domains added yet. In Only allowed sites mode, nothing is read from your browsers until you add a website above.{% endif %}{% else %}No domains match.{% endif %}</p>
