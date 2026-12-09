@@ -2062,14 +2062,17 @@ async fn power_up_review_merges_hub_items_and_local_problems_and_brings_in() {
 
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::new(tmp.path());
-    // Seed a local machine notice in last-update.json.
+    // Seed a real pinned-machine notice alongside benign requires-skips in last-update.json.
     LastUpdate {
         number: 12,
         at: 1_700_000_000,
         summary: vec![],
         lines: vec![],
         problems: vec![
-            "MCP server cua-driver isn't set up on this machine: a path it requires is missing"
+            "MCP server optional-tool isn't set up on this machine: a path it requires is missing"
+                .to_owned(),
+            "skill apple-release skipped here: requires xcodebuild (not installed)".to_owned(),
+            "MCP server cua-driver is pinned to this machine, but a path it requires is missing"
                 .to_owned(),
         ],
     }

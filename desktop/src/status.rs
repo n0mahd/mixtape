@@ -381,7 +381,10 @@ impl Snapshot {
     }
 
     /// The Attention card's lines: the contact error first, then the last update's
-    /// problems, faults before notes.
+    /// problems, faults before notes. Benign `requires`-skipped items (optional skills
+    /// whose CLI isn't installed here, and unscoped MCP servers whose `requires` path is
+    /// missing here) are omitted so the Attention card stays hidden when nothing needs
+    /// action on this machine.
     #[must_use]
     pub fn problems(&self) -> Vec<Problem> {
         let mut out = Vec::new();
@@ -395,6 +398,7 @@ impl Snapshot {
             .last
             .problems
             .iter()
+            .filter(|t| !mixtape_core::distribution::is_benign_requires_skip(t))
             .map(|t| Problem {
                 text: t.clone(),
                 fault: is_fault(t),
@@ -520,6 +524,7 @@ pub fn is_fault(text: &str) -> bool {
         || text.starts_with("command ")
         || text.starts_with("subagent "))
         && (text.contains(" skipped: ")
+            || text.contains(" skipped here: ")
             || text.contains(" is in both the knowledge repo and the public skills repo"));
     let shadowed = text.contains(" has its own skill ")
         && text.ends_with("the global skill of that name isn't linked there");
@@ -832,6 +837,52 @@ project_roots = ["~/Projects"]
             r#"{"number":5,"at":1,"summary":[],"lines":[],"problems":["1 note in ~/x isn't in Mixtape yet, so the folder stays; bring it in from the hub's Memory page"]}"#,
         );
         assert_eq!(Snapshot::read(&f).led(false), Led::Synced);
+    }
+
+    #[test]
+    fn benign_requires_skips_are_omitted_from_attention_card() {
+        let home = tempfile::tempdir().unwrap();
+        let f = files(home.path());
+        write(&f.config, CLIENT);
+        write(&f.state, r#"{"owner_keys":[],"last_applied":8}"#);
+        write(
+            &f.last_update,
+            r#"{"number":8,"at":1764900200,"summary":[],"lines":[],"problems":[
+              "MCP server cua-driver isn't set up on this machine: a path it requires is missing",
+              "skill apple-release skipped here: requires xcodebuild (not installed)"
+            ]}"#,
+        );
+        let s = Snapshot::read(&f);
+        assert_eq!(s.problems(), Vec::<Problem>::new());
+        assert_eq!(s.led(false), Led::Synced);
+        let st = s.status(false, Vec::new(), None, true, Services::default(), None);
+        assert_eq!(st.problems, Vec::<Problem>::new());
+        assert_eq!(st.led, Led::Synced);
+    }
+
+    #[test]
+    fn pinned_mcp_missing_requires_and_real_faults_remain_in_attention_card() {
+        let home = tempfile::tempdir().unwrap();
+        let f = files(home.path());
+        write(&f.config, CLIENT);
+        write(&f.state, r#"{"owner_keys":[],"last_applied":9}"#);
+        write(
+            &f.last_update,
+            r#"{"number":9,"at":1764900300,"summary":[],"lines":[],"problems":[
+              "MCP server optional-tool isn't set up on this machine: a path it requires is missing",
+              "skill apple-release skipped here: requires xcodebuild (not installed)",
+              "MCP server cua-driver is pinned to this machine, but a path it requires is missing",
+              "cua-driver is also set up by hand in Claude Code; remove it there to avoid duplicates",
+              "can't write ~/.codex/config.toml: permission denied"
+            ]}"#,
+        );
+        let s = Snapshot::read(&f);
+        let p = s.problems();
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p[0].fault && p[0].text.contains("is pinned to this machine"));
+        assert!(p[1].fault && p[1].text.starts_with("can't write"));
+        assert!(!p[2].fault && p[2].text.contains("also set up by hand"));
+        assert_eq!(s.led(false), Led::Attention);
     }
 
     #[test]

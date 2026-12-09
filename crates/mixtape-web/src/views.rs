@@ -3011,6 +3011,7 @@ pub fn classify_client_message(text: &str) -> ClientMessage {
         || text.starts_with("command ")
         || text.starts_with("subagent "))
         && (text.contains(" skipped: ")
+            || text.contains(" skipped here: ")
             || text.contains(" is in both the knowledge repo and the public skills repo"));
     let shadowed = text.contains(" has its own skill ")
         && text.ends_with("the global skill of that name isn't linked there");
@@ -3845,6 +3846,7 @@ mod tests {
         "MCP server browser isn't set up on this machine: a path it requires is missing",
         "MCP server docs skipped: `url` is only for servers reached by URL",
         "MCP server local refused: it runs files from a repo, which machines don't run MCP servers from yet; install them on the machine and point to them there",
+        "skill apple-release skipped here: requires xcodebuild (not installed)",
     ];
 
     /// Machine-level sync, trust, or I/O faults to fix on that machine, in the words
@@ -3855,6 +3857,7 @@ mod tests {
         "this machine's gateway token was revoked on the hub, so its agents can't reach hub and remote MCP servers until it is paired again",
         "can't write /home/u/.config/mixtape/client.toml: Read-only file system (os error 30)",
         "couldn't fetch knowledge: the hub didn't answer",
+        "MCP server cua-driver is pinned to this machine, but a path it requires is missing",
     ];
 
     /// The owner's rule (decision 0089): a Machines card's problem list, in problem red,

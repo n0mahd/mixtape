@@ -302,6 +302,37 @@ impl ProblemKind {
     }
 }
 
+/// Whether a problem line reported by `mxtp` (or persisted in `last-update.json`) is an
+/// expected, benign `requires`-skip on this machine rather than something needing action:
+///
+/// - `skill <name> skipped here: requires ...` (an optional skill whose CLI/path isn't
+///   installed on this machine)
+/// - `MCP server <name> isn't set up on this machine: a path it requires is missing`
+///   (an unscoped local MCP server meant to run wherever its binary exists, as well as
+///   existing `last-update.json` files written before pinned-machine phrasing)
+///
+/// Explicitly pinned MCP servers (`"MCP server <name> is pinned to this machine, but a
+/// path it requires is missing"`), broken links, refused updates, duplicates, and write
+/// errors return `false` so they remain visible and actionable.
+#[must_use]
+pub fn is_benign_requires_skip(problem: &str) -> bool {
+    let trimmed = problem.trim();
+    if let Some(rest) = trimmed.strip_prefix("skill ")
+        && let Some((name, _)) = rest.split_once(" skipped here: requires ")
+        && !name.trim().is_empty()
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("MCP server ")
+        && let Some((name, _)) =
+            rest.split_once(" isn't set up on this machine: a path it requires is missing")
+        && !name.trim().is_empty()
+    {
+        return true;
+    }
+    false
+}
+
 /// One problem a pass reports: its kind, and the sentence mxtp printed.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReportedProblem {
@@ -621,6 +652,34 @@ mod tests {
             ProblemKind::Other,
         ] {
             assert!(fault.is_fault(), "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn benign_requires_skip_matches_only_expected_skips() {
+        assert!(is_benign_requires_skip(
+            "skill apple-release skipped here: requires xcodebuild (not installed)"
+        ));
+        assert!(is_benign_requires_skip(
+            "skill apple-release skipped here: requires xcodebuild"
+        ));
+        assert!(is_benign_requires_skip(
+            "MCP server cua-driver isn't set up on this machine: a path it requires is missing"
+        ));
+
+        for real in [
+            "MCP server cua-driver is pinned to this machine, but a path it requires is missing",
+            "MCP server cua-driver is set up by hand in ~/.gemini/config/mcp_config.json, so Mixtape left it alone; remove it there to let Mixtape manage it",
+            "MCP server local refused: machines can't run MCP servers from a repo yet; install its files on the machine and point to them there",
+            "cua-driver is also set up by hand in Claude Code; remove it there to avoid duplicates",
+            "skill scratch skipped: SKILL.md (external symlink)",
+            "hook fmt skipped here: cargo isn't installed",
+            "can't write ~/.codex/config.toml: permission denied",
+            "refused update 9: its signature was refused: the delegation has expired",
+            "skill  skipped here: requires foo",
+            "MCP server  isn't set up on this machine: a path it requires is missing",
+        ] {
+            assert!(!is_benign_requires_skip(real), "must not hide: {real}");
         }
     }
 }
