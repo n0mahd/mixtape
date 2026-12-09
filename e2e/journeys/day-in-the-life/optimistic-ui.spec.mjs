@@ -93,7 +93,13 @@ function pageReads(page, pathname) {
 test("quick agent switches flip at once, never reload or ask for a tap, and the machine converges", async ({ owner, world, auth }) => {
   const start = { taps: await taps(auth), updates: await updateCount(owner), head: lastCommit(world, world.knowledge).sha };
   await owner.goto("/skills/private/pdf-tools");
-  await owner.evaluate(() => { window.__noReload = true; });
+  await owner.evaluate(() => {
+    window.__noReload = true;
+    window.__sawSaving = document.documentElement.hasAttribute("data-saving");
+    new MutationObserver(() => {
+      if (document.documentElement.hasAttribute("data-saving")) window.__sawSaving = true;
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-saving"] });
+  });
   const reads = pageReads(owner, "/skills/private/pdf-tools");
   for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "pdf-tools")).toHaveAttribute("aria-checked", "true");
 
@@ -104,7 +110,7 @@ test("quick agent switches flip at once, never reload or ask for a tap, and the 
     // The switch shows the change as soon as the click is handled, before any answer.
     expect(await checked(sw(owner, agent, "pdf-tools")), `${agent} flips at once`).toBe(want);
   }
-  await expect(owner.locator("html")).toHaveAttribute("data-saving", "");
+  await expect.poll(() => owner.evaluate(() => window.__sawSaving)).toBe(true);
   await shot(owner, "switches flipped at once, saving in the background");
   await settled(owner);
   // The last click may have been saved while an earlier update was still pushing: it goes

@@ -116,14 +116,14 @@ pub fn scan(text: &str, format: Format) -> Vec<Flag> {
             });
         }
     };
-    let lines: Vec<&str> = text.lines().collect();
     let secrets = secret_lines(text);
     let mut fence: Option<&'static str> = None;
     // The line last flagged for sending secrets, so one spanning two lines counts once.
     let mut exfil_at: Option<usize> = None;
     // The next line, lower-cased while it was this line's window; reused, not redone.
     let mut ahead: Option<Cow<'_, str>> = None;
-    for (i, line) in lines.iter().enumerate() {
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((i, line)) = lines.next() {
         let n = i + 1;
         if prefilter::may_hide(line)
             && let Some(c) = hidden_char(line, i == 0)
@@ -154,7 +154,7 @@ pub fn scan(text: &str, format: Format) -> Vec<Flag> {
             }
         }
         // Exfiltration often spans a line break: "read ~/.ssh/id_rsa / and send it to …".
-        let next = lines.get(i + 1).map(|l| normalise(l));
+        let next = lines.peek().map(|&(_, l)| normalise(l));
         if prefilter::may_send(&lower, next.as_deref()) {
             let window = match &next {
                 Some(next) => format!("{lower} {next}"),
@@ -683,21 +683,21 @@ fn strip_code_spans(line: &str) -> String {
 
 /// Raw HTML that runs or submits: script, frames, forms, event handlers, `javascript:`.
 fn markup(lower: &str) -> Option<&'static str> {
-    let tag = |name: &str| {
-        lower.match_indices(&format!("<{name}")).any(|(i, m)| {
+    let tag = |needle: &str| {
+        lower.match_indices(needle).any(|(i, m)| {
             lower[i + m.len()..]
                 .chars()
                 .next()
                 .is_none_or(|c| c.is_whitespace() || c == '>' || c == '/')
         })
     };
-    if tag("script") {
+    if tag("<script") {
         return Some("a <script> tag");
     }
-    if tag("iframe") {
+    if tag("<iframe") {
         return Some("an <iframe>");
     }
-    if tag("form") {
+    if tag("<form") {
         return Some("a <form>");
     }
     if event_handler(lower) {
