@@ -33,10 +33,7 @@ use mixtape_core::release::{
     FORMAT, HYBRID_ML_DSA_87_PUBLIC_KEY_LEN, HYBRID_ML_DSA_87_SIGNATURE_LEN, KeyAlg,
     MAX_DELEGATION_TTL, ML_DSA_RELEASE_CONTEXT, Signature, SignedDelegation,
 };
-use ml_dsa::{
-    ExpandedSigningKey as MlDsaExpandedSigningKey, Keypair as _, MlDsa87, Seed as MlDsaSeed,
-    SigningKey as MlDsaSigningKey,
-};
+use ml_dsa::{Keypair as _, MlDsa87, Seed as MlDsaSeed, SigningKey as MlDsaSigningKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -191,7 +188,8 @@ impl fmt::Debug for DelegationStore {
     }
 }
 
-/// Generates 32 bytes directly from the OS CSPRNG for an ephemeral Ed25519 signing key.
+/// Generates 32 bytes directly from the OS CSPRNG for an ephemeral signing key seed
+/// (used for both the Ed25519 and ML-DSA-87 halves of a hybrid delegation keypair).
 fn fresh_secret_seed() -> Result<Zeroizing<[u8; 32]>, String> {
     let mut seed = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *seed).map_err(|e| format!("OS randomness unavailable: {e}"))?;
@@ -331,12 +329,13 @@ impl DelegationStore {
         Ok(())
     }
 
-    /// Starts a delegation ceremony: generates a fresh ephemeral Ed25519 keypair (32 bytes
-    /// from the OS CSPRNG), builds the full-scope [`Delegation`] bytes (`issued_at`,
-    /// `expires_at = issued_at + ttl`, or no expiry when `ttl_secs` is `None`, as
-    /// background sync asks), stores the pending ceremony bound to `session`, and returns
-    /// `(pending_id, challenge_digest, expires_at)`. The challenge, SHA-256 over the domain
-    /// and those bytes, carries the fresh key's 256 bits, so it is never reused.
+    /// Starts a delegation ceremony: generates a fresh ephemeral hybrid
+    /// `Ed25519 + ML-DSA-87` keypair (two independent 32-byte OS CSPRNG seeds), builds the
+    /// full-scope [`Delegation`] bytes (`issued_at`, `expires_at = issued_at + ttl`, or no
+    /// expiry when `ttl_secs` is `None`, as background sync asks), stores the pending
+    /// ceremony bound to `session`, and returns `(pending_id, challenge_digest, expires_at)`.
+    /// The challenge, SHA-256 over the domain and those bytes, carries the fresh hybrid
+    /// public key, so it is never reused.
     ///
     /// # Errors
     /// If OS randomness fails or the delegation JSON cannot be serialised.
@@ -588,8 +587,9 @@ impl DelegationStore {
         let ed_sig = signing.sign(manifest_digest);
         let signature = if let Some(pq_seed_bytes) = &active.pq_secret_key {
             let pq_seed = Zeroizing::new(MlDsaSeed::from(**pq_seed_bytes));
-            let pq_signing = MlDsaExpandedSigningKey::<MlDsa87>::from_seed(&pq_seed);
+            let pq_signing = MlDsaSigningKey::<MlDsa87>::from_seed(&pq_seed);
             let pq_sig = pq_signing
+                .expanded_key()
                 .sign_deterministic(manifest_digest, ML_DSA_RELEASE_CONTEXT)
                 .ok()?;
             let mut hybrid_sig = Vec::with_capacity(HYBRID_ML_DSA_87_SIGNATURE_LEN);
@@ -965,9 +965,9 @@ pub(crate) fn allowed(keys: Vec<mixtape_core::release::OwnerKey>) -> Vec<Allowed
 }
 
 /// `POST /delegation/start` (Resume sync, or Turn on background sync): creates a fresh
-/// ephemeral Ed25519 keypair, builds the full-scope `Delegation` bytes (no expiry unless a
-/// script asks for one), stores the 5-minute pending ceremony, and returns WebAuthn
-/// `PublicKeyCredentialRequestOptions` with challenge
+/// ephemeral hybrid `Ed25519 + ML-DSA-87` keypair, builds the full-scope `Delegation`
+/// bytes (no expiry unless a script asks for one), stores the 5-minute pending ceremony,
+/// and returns WebAuthn `PublicKeyCredentialRequestOptions` with challenge
 /// `SHA-256(DELEGATION_CHALLENGE_DOMAIN || delegation.bytes)`.
 pub(crate) async fn start(Owner { w, session, body }: Owner<Bytes>) -> Result<Response, AppError> {
     let req: StartRequest = if body.is_empty() {
@@ -1124,7 +1124,8 @@ pub(crate) async fn revoke(
 }
 
 /// `GET /delegation/status`: requires an authenticated passkey session and returns
-/// `{ active, expires_at, never_expires, paused }` (never secret key material).
+/// `{ active, expires_at, never_expires, paused, post_quantum }` (never secret key
+/// material).
 pub(crate) async fn status(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -2495,5 +2496,28 @@ mod tests {
                 "case {case}: corrupt hybrid delegation file must be removed"
             );
         }
+    }
+
+    /// `SigningKey<MlDsa87>` keeps the ~105 KiB expanded key heap-boxed (via `ml-dsa`'s
+    /// `alloc` feature) and produces byte-identical deterministic signatures to
+    /// `ExpandedSigningKey::from_seed`.
+    #[test]
+    fn heap_boxed_mldsa87_signing_key_is_small_and_byte_identical() {
+        assert!(
+            std::mem::size_of::<MlDsaSigningKey<MlDsa87>>() < 1024,
+            "SigningKey<MlDsa87> must keep its expanded key heap-boxed"
+        );
+        let seed = MlDsaSeed::from([0x42u8; 32]);
+        let digest = [0x99u8; 32];
+        let boxed_sig = MlDsaSigningKey::<MlDsa87>::from_seed(&seed)
+            .expanded_key()
+            .sign_deterministic(&digest, ML_DSA_RELEASE_CONTEXT)
+            .unwrap()
+            .encode();
+        let expanded_sig = ml_dsa::ExpandedSigningKey::<MlDsa87>::from_seed(&seed)
+            .sign_deterministic(&digest, ML_DSA_RELEASE_CONTEXT)
+            .unwrap()
+            .encode();
+        assert_eq!(boxed_sig.as_slice(), expanded_sig.as_slice());
     }
 }

@@ -1080,7 +1080,9 @@ async fn share_links_work_until_revoked_and_expire() {
         .status,
         StatusCode::NOT_FOUND
     );
-    let wrong = format!("{}A", &token[..42]);
+    let flipped = if token.ends_with('A') { 'B' } else { 'A' };
+    let wrong = format!("{}{flipped}", &token[..42]);
+    assert_ne!(wrong, token);
     assert_eq!(
         send(
             &hub.public,
