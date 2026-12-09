@@ -105,7 +105,19 @@ impl DreamCadence {
         matches!(self, Self::Both | Self::Sessions)
     }
 
-    /// Plain-English label for the hub UI.
+    /// Concise `<select>` label paired with the editable `Every N sessions` input on the hub.
+    #[must_use]
+    pub const fn choice_label(self) -> &'static str {
+        match self {
+            Self::Both => "Weekly or by session count",
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Sessions => "By session count",
+            Self::Manual => "Manual only",
+        }
+    }
+
+    /// Standalone plain-English summary including the concrete `session_threshold` (for CLI/read-only output).
     #[must_use]
     pub fn label(self, session_threshold: u32) -> String {
         match self {
@@ -615,6 +627,33 @@ pub fn sanitize_summary(raw: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadence_choice_labels_omit_numbers_while_summary_labels_include_threshold() {
+        assert_eq!(
+            DreamCadence::Both.choice_label(),
+            "Weekly or by session count"
+        );
+        assert_eq!(DreamCadence::Daily.choice_label(), "Daily");
+        assert_eq!(DreamCadence::Weekly.choice_label(), "Weekly");
+        assert_eq!(DreamCadence::Sessions.choice_label(), "By session count");
+        assert_eq!(DreamCadence::Manual.choice_label(), "Manual only");
+        for cadence in DreamCadence::ALL {
+            assert!(
+                !cadence.choice_label().chars().any(|c| c.is_ascii_digit()),
+                "select option label must not embed a stale number: {}",
+                cadence.choice_label()
+            );
+        }
+
+        assert_eq!(DreamCadence::Both.label(1), "Weekly or every session");
+        assert_eq!(DreamCadence::Both.label(15), "Weekly or every 15 sessions");
+        assert_eq!(DreamCadence::Sessions.label(1), "Every session");
+        assert_eq!(DreamCadence::Sessions.label(13), "Every 13 sessions");
+        assert_eq!(DreamCadence::Daily.label(15), "Daily");
+        assert_eq!(DreamCadence::Weekly.label(15), "Weekly");
+        assert_eq!(DreamCadence::Manual.label(15), "Manual only");
+    }
 
     #[test]
     fn defaults_are_safe_and_valid() {

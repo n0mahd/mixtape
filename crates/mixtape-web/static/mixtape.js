@@ -872,11 +872,21 @@
   }, true);
 })();
 
-// Show the numeric session threshold only when a session-based Dreaming cadence is chosen.
+// Dreaming controls: toggle the session threshold input by cadence, and keep Agent
+// availability labels and the uninstalled-agent warning in sync with the chosen machine.
 (function () {
-  document.addEventListener("change", function (event) {
-    var sel = event.target;
-    if (!sel || !sel.matches || !sel.matches("[data-dream-cadence]")) return;
+  function splitIds(raw) {
+    var set = Object.create(null);
+    if (!raw) return set;
+    var parts = raw.split(",");
+    for (var i = 0; i < parts.length; i++) {
+      var id = parts[i].trim();
+      if (id) set[id] = true;
+    }
+    return set;
+  }
+
+  function syncDreamCadence(sel) {
     var form = sel.closest("form");
     var field = form && form.querySelector("[data-dream-sessions]");
     if (!field) return;
@@ -884,7 +894,72 @@
     field.hidden = hide;
     var input = field.querySelector('input[name="session_threshold"]');
     if (input) input.disabled = hide;
+  }
+
+  function syncDreamAgents(form) {
+    var machineSel = form.querySelector("[data-dream-machine]");
+    var agentSel = form.querySelector("[data-dream-agent]");
+    if (!machineSel || !agentSel) return;
+
+    var chosenMachine = machineSel.options[machineSel.selectedIndex];
+    var machineName = chosenMachine ? chosenMachine.value : "";
+    var installed = splitIds(chosenMachine && chosenMachine.getAttribute("data-installed-agents"));
+    var missing = splitIds(chosenMachine && chosenMachine.getAttribute("data-missing-agents"));
+
+    for (var i = 0; i < agentSel.options.length; i++) {
+      var opt = agentSel.options[i];
+      var baseName = opt.getAttribute("data-agent-name");
+      if (!baseName) continue;
+      if (installed[opt.value]) {
+        opt.textContent = baseName + " (installed)";
+      } else if (missing[opt.value]) {
+        opt.textContent = baseName + " (not installed)";
+      } else {
+        opt.textContent = baseName;
+      }
+    }
+
+    var warn = form.querySelector("[data-dream-agent-warn]");
+    if (!warn) return;
+    var chosenAgent = agentSel.options[agentSel.selectedIndex];
+    var agentId = chosenAgent ? chosenAgent.value : "";
+    var agentName = chosenAgent ? chosenAgent.getAttribute("data-agent-name") : "";
+    if (machineName && agentId && agentName && missing[agentId]) {
+      warn.textContent = agentName + " isn't installed on " + machineName + " — pick an installed agent or install it there.";
+      warn.hidden = false;
+    } else {
+      warn.textContent = "";
+      warn.hidden = true;
+    }
+  }
+
+  function syncAllDreamForms() {
+    document.querySelectorAll("#dreaming form.dream-form").forEach(function (form) {
+      var cadenceSel = form.querySelector("[data-dream-cadence]");
+      if (cadenceSel) syncDreamCadence(cadenceSel);
+      syncDreamAgents(form);
+    });
+  }
+
+  document.addEventListener("change", function (event) {
+    var sel = event.target;
+    if (!sel || !sel.matches) return;
+    if (sel.matches("[data-dream-cadence]")) {
+      syncDreamCadence(sel);
+      return;
+    }
+    if (sel.matches("[data-dream-machine], [data-dream-agent]")) {
+      var dreamForm = sel.closest("form");
+      if (dreamForm) syncDreamAgents(dreamForm);
+    }
   });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", syncAllDreamForms);
+  } else {
+    syncAllDreamForms();
+  }
+  window.addEventListener("pageshow", syncAllDreamForms);
 })();
 
 // Owner live refresh: zero-polling push via GET /ui/events (generation tick only).

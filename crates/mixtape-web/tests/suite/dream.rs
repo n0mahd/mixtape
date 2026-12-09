@@ -402,6 +402,7 @@ async fn report_and_status_enforce_client_auth_and_validation() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
     let (hub, grant) = setup_hub();
     let ts = recent_ts();
@@ -475,12 +476,20 @@ async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
     let (status, _, _) = send(&hub.app, owner_get("/api/dream/status", &hub.writer_cookie)).await;
     assert_eq!(status, StatusCode::OK);
 
-    // /memory renders On state, installed agent status, helper note, and latest run strip.
+    // /memory renders On state, non-redundant cadence labels, per-machine availability data,
+    // installed agent status, helper note, and latest run strip.
     let (status, _, html) = send(&hub.app, owner_get("/memory", &hub.writer_cookie)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("Weekly or every 15 sessions"));
+    assert!(html.contains("Weekly or by session count"));
+    assert!(html.contains("By session count"));
+    assert!(!html.contains("Weekly or every 15 sessions"));
+    assert!(html.contains(
+        r#"value="laptop" data-installed-agents="claude-code" data-missing-agents="codex""#
+    ));
+    assert!(html.contains(r#"data-agent-name="Claude Code""#));
     assert!(html.contains("Claude Code (installed)"));
     assert!(html.contains("Codex (not installed)"));
+    assert!(html.contains("data-dream-agent-warn hidden"));
     assert!(
         html.contains("Automatic passes run Light consolidation and a Deep audit every 30 days.")
     );
@@ -623,4 +632,130 @@ async fn passkey_only_mode_rejects_unauthenticated_dream_routes_with_401() {
         let (status, _, _) = send(&app, req).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+}
+
+fn record_harnesses(writer: &Writer, client_id: &str, entries: &[(HarnessKind, bool)]) {
+    writer
+        .clients
+        .record(
+            client_id,
+            Some(Report {
+                release: Some(1),
+                at: 1_700_000_000,
+                harnesses: entries.iter().map(|&(k, p)| harness_report(k, p)).collect(),
+                ..Default::default()
+            }),
+            &Build::default(),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
+    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
+    let sources = Sources {
+        home,
+        knowledge,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
+    let (cookie, csrf) = writer.test_session();
+    writer.test_verify_session(&cookie);
+
+    let laptop = writer.clients.pair("laptop", "me", None).unwrap();
+    let workstation = writer.clients.pair("workstation", "me", None).unwrap();
+    let _freshbox = writer.clients.pair("freshbox", "me", None).unwrap();
+    record_harnesses(
+        &writer,
+        &laptop.id,
+        &[
+            (HarnessKind::ClaudeCode, true),
+            (HarnessKind::Codex, false),
+            (HarnessKind::Gemini, false),
+        ],
+    );
+    record_harnesses(
+        &writer,
+        &workstation.id,
+        &[
+            (HarnessKind::ClaudeCode, false),
+            (HarnessKind::Codex, true),
+            (HarnessKind::OpenCode, true),
+        ],
+    );
+
+    let app = serve::hub(
+        AppState::new(sources, "hub", Vec::new(), Some(writer)),
+        LOGIN,
+    );
+
+    // 1. Turning Dreaming on from scratch keeps "Choose agent…" unselected (never auto-picks
+    //    an uninstalled agent) and embeds per-machine agent availability on every machine option.
+    let (status, _, _) = send(
+        &app,
+        owner_post("/memory/dream", &cookie, &format!("csrf={csrf}&enabled=1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"<option value="">Choose agent…</option>"#));
+    assert!(!html.contains(r#"data-agent-name="Gemini CLI" selected"#));
+    assert!(html.contains("data-dream-agent-warn hidden"));
+    assert!(html.contains(
+        r#"value="laptop" data-installed-agents="claude-code" data-missing-agents="codex,gemini""#
+    ));
+    assert!(html.contains(
+        r#"value="workstation" data-installed-agents="codex,opencode" data-missing-agents="claude-code""#
+    ));
+    assert!(html.contains(r#"<option value="freshbox">freshbox</option>"#));
+
+    // 2. Saving an uninstalled agent on the chosen machine renders the inline warning visibly.
+    let (status, _, _) = send(
+        &app,
+        owner_post(
+            "/memory/dream",
+            &cookie,
+            &format!(
+                "csrf={csrf}&enabled=1&update=1&cadence=both&session_threshold=13&machine=laptop&agent=gemini"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Weekly or by session count"));
+    assert!(!html.contains("Weekly or every 13 sessions"));
+    assert!(html.contains("Gemini CLI (not installed)"));
+    assert!(!html.contains("data-dream-agent-warn hidden"));
+    assert!(
+        html.contains(r#"data-dream-agent-warn role="status">Gemini CLI isn&#39;t installed on laptop — pick an installed agent or install it there.</p>"#),
+        "expected visible uninstalled-agent warning in HTML"
+    );
+
+    // 3. Switching to a machine where the chosen agent IS installed clears the warning and
+    //    updates server-rendered agent labels for that machine.
+    let (status, _, _) = send(
+        &app,
+        owner_post(
+            "/memory/dream",
+            &cookie,
+            &format!(
+                "csrf={csrf}&enabled=1&update=1&cadence=sessions&session_threshold=13&machine=workstation&agent=codex"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Codex (installed)"));
+    assert!(html.contains("OpenCode (installed)"));
+    assert!(html.contains("Claude Code (not installed)"));
+    assert!(html.contains("data-dream-agent-warn hidden"));
 }

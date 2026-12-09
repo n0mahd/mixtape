@@ -57,7 +57,7 @@
     {% endif %}
     {% if dream.enabled %}
     {% if page.signed_in %}
-    <form method="post" action="/memory/dream" class="setting-row" data-confirm="dream_config">
+    <form method="post" action="/memory/dream" class="setting-row dream-form" data-confirm="dream_config">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="grant" value="">
       <input type="hidden" name="enabled" value="1">
@@ -70,23 +70,24 @@
       </label>
       <label class="inline-form" data-dream-sessions{% if !dream.uses_sessions %} hidden{% endif %}>
         <span class="field-inline">Every</span>
-        <input class="input-small" type="number" name="session_threshold" min="1" max="500" value="{{ dream.session_threshold }}" aria-label="Sessions between runs"{% if !dream.uses_sessions %} disabled{% endif %}>
+        <input class="input-small dream-sessions-input" type="number" name="session_threshold" min="1" max="500" value="{{ dream.session_threshold }}" aria-label="Sessions between runs"{% if !dream.uses_sessions %} disabled{% endif %}>
         <span class="field-inline">sessions</span>
       </label>
       <label class="inline-form">
         <span class="field-inline">Run on</span>
-        <select class="select" name="machine">
-          {% for m in dream.machines %}<option value="{{ m.value }}"{% if m.checked %} selected{% endif %}>{{ m.label }}</option>{% endfor %}
+        <select class="select" name="machine" data-dream-machine>
+          {% for m in dream.machines %}<option value="{{ m.value }}"{% if !m.installed_agents.is_empty() %} data-installed-agents="{{ m.installed_agents }}"{% endif %}{% if !m.missing_agents.is_empty() %} data-missing-agents="{{ m.missing_agents }}"{% endif %}{% if m.checked %} selected{% endif %}>{{ m.label }}</option>{% endfor %}
         </select>
       </label>
       <label class="inline-form">
         <span class="field-inline">Agent</span>
-        <select class="select" name="agent">
+        <select class="select" name="agent" data-dream-agent>
           <option value="">Choose agent…</option>
-          {% for a in dream.agents %}<option value="{{ a.value }}"{% if a.checked %} selected{% endif %}>{{ a.label }}</option>{% endfor %}
+          {% for a in dream.agents %}<option value="{{ a.value }}" data-agent-name="{{ a.name }}"{% if a.checked %} selected{% endif %}>{{ a.label }}</option>{% endfor %}
         </select>
       </label>
       <button class="button-plain" type="submit">Save</button>
+      <p class="marginalia warn-note" data-dream-agent-warn{% if dream.agent_warning.is_none() %} hidden{% endif %} role="status">{% if let Some(w) = dream.agent_warning %}{{ w }}{% endif %}</p>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
     {% endif %}
