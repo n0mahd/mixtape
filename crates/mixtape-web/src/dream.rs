@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -26,6 +27,9 @@ pub(crate) const CONFIRM_DREAM: &str = "dream_config";
 
 /// Maximum recent dream run reports kept in `<state_dir>/dream-runs.json`.
 pub(crate) const MAX_RUNS: usize = 10;
+
+/// Maximum future clock skew (seconds) tolerated on a client-reported dream timestamp.
+const MAX_FUTURE_SKEW_SECS: u64 = 300;
 
 /// File name under `<state_dir>` holding recent dream run reports.
 const RUNS_FILE: &str = "dream-runs.json";
@@ -59,20 +63,34 @@ impl DreamRuns {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Validates, secret-masks, and records a run report, keeping at most [`MAX_RUNS`]
-    /// newest entries and writing atomically with mode `0600`.
+    /// Validates, bounds timestamp, secret-masks, and records a run report, keeping at
+    /// most [`MAX_RUNS`] newest entries and writing atomically with mode `0600` before
+    /// updating in-memory state.
     ///
     /// # Errors
-    /// Returns an error if validation fails or the state file cannot be written.
-    pub fn record(&self, mut report: DreamRunReport) -> Result<(), String> {
+    /// Returns an error if validation fails, `report.at` is zero or too far in the future,
+    /// or the state file cannot be written.
+    pub fn record(&self, report: DreamRunReport) -> Result<(), String> {
+        self.record_at(report, crate::clients::now())
+    }
+
+    pub(crate) fn record_at(&self, mut report: DreamRunReport, now: u64) -> Result<(), String> {
         report.validate()?;
+        if report.at == 0 {
+            return Err("Run timestamp is required.".to_owned());
+        }
+        if report.at > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+            return Err("Run timestamp is too far in the future.".to_owned());
+        }
         report.summary = sanitize_summary(&report.summary);
         let mut runs = self.lock();
-        runs.insert(0, report);
-        runs.sort_by_key(|a| std::cmp::Reverse(a.at));
-        runs.truncate(MAX_RUNS);
-        let bytes = serde_json::to_vec_pretty(&*runs).map_err(|e| e.to_string())?;
+        let mut candidate = runs.clone();
+        candidate.insert(0, report);
+        candidate.sort_by_key(|a| std::cmp::Reverse(a.at));
+        candidate.truncate(MAX_RUNS);
+        let bytes = serde_json::to_vec_pretty(&candidate).map_err(|e| e.to_string())?;
         mixtape_fs::atomic::write_private(&self.path, &bytes).map_err(|e| e.to_string())?;
+        *runs = candidate;
         Ok(())
     }
 
@@ -224,7 +242,11 @@ fn unverified_response(headers: &HeaderMap) -> Response {
     }
 }
 
-fn parse_enabled_config(f: &DreamForm, current: &DreamConfig) -> Result<DreamConfig, String> {
+fn parse_enabled_config(
+    f: &DreamForm,
+    current: &DreamConfig,
+    paired: &[crate::clients::Client],
+) -> Result<DreamConfig, String> {
     let cadence = if f.cadence.trim().is_empty() {
         current.cadence
     } else {
@@ -250,15 +272,25 @@ fn parse_enabled_config(f: &DreamForm, current: &DreamConfig) -> Result<DreamCon
             .map_err(|_| "Deep audit interval must be a whole number of days.".to_owned())?
     };
 
+    let find_paired = |name: &str| {
+        paired
+            .iter()
+            .find(|c| c.machine.eq_ignore_ascii_case(name))
+            .map(|c| c.machine.clone())
+    };
     let is_full_update = f.update == "1";
     let machine = {
         let trimmed = f.machine.trim();
         if trimmed == "__none__" || (is_full_update && trimmed.is_empty()) {
             None
         } else if trimmed.is_empty() {
-            current.machine.clone()
+            // Quick toggle-on: preserve previously saved machine only if still paired.
+            current.machine.as_deref().and_then(find_paired)
         } else {
-            Some(trimmed.to_owned())
+            Some(
+                find_paired(trimmed)
+                    .ok_or_else(|| "Pick a paired machine for Dreaming.".to_owned())?,
+            )
         }
     };
 
@@ -314,7 +346,8 @@ pub(crate) async fn save(
         if !verified {
             return Ok(unverified_response(&headers));
         }
-        match parse_enabled_config(&f, &current) {
+        let paired = w.clients.list();
+        match parse_enabled_config(&f, &current, &paired) {
             Ok(cfg) => cfg,
             Err(msg) => return Ok(change::form_error(&headers, AppError::Bad(msg))),
         }
@@ -347,15 +380,20 @@ pub(crate) async fn save(
 }
 
 /// `POST /api/dream/report`: records a finished dreaming pass reported by a paired machine.
+///
+/// Authenticates the paired machine bearer token *before* parsing the JSON body so
+/// unauthenticated callers always receive `401 Unauthorized` without schema leakage.
 pub(crate) async fn api_report(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(mut report): Json<DreamRunReport>,
+    body: Bytes,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
     let Some(client) = w.clients.authenticate(&headers) else {
         return Ok((StatusCode::UNAUTHORIZED, "Unknown client token.\n").into_response());
     };
+    let mut report: DreamRunReport = serde_json::from_slice(&body)
+        .map_err(|_| AppError::Bad("Invalid dream report JSON.".to_owned()))?;
     if !report.machine.eq_ignore_ascii_case(&client.machine) {
         return Ok((
             StatusCode::FORBIDDEN,
@@ -419,6 +457,7 @@ mod tests {
     fn dream_runs_caps_history_and_tracks_last_deep() {
         let tmp = tempfile::tempdir().unwrap();
         let store = DreamRuns::open(tmp.path());
+        let now = 1_700_010_000u64;
         for i in 1..=12u64 {
             let report = DreamRunReport {
                 at: 1_700_000_000 + i * 100,
@@ -435,25 +474,56 @@ mod tests {
                 notes_before: Some(10),
                 notes_after: Some(9),
             };
-            store.record(report).unwrap();
+            store.record_at(report, now).unwrap();
         }
         assert_eq!(store.list().len(), MAX_RUNS);
         assert_eq!(store.last_run().unwrap().summary, "Pass 12");
         assert_eq!(store.last_deep_at(), Some(1_700_000_500));
 
+        // Zero and far-future timestamps are refused without mutating history.
+        let bad_zero = DreamRunReport {
+            at: 0,
+            machine: "laptop".to_owned(),
+            agent: DreamAgent::ClaudeCode,
+            mode: DreamMode::Deep,
+            ok: true,
+            summary: "Bad zero".to_owned(),
+            sessions_scanned: 1,
+            notes_before: None,
+            notes_after: None,
+        };
+        assert!(store.record_at(bad_zero, now).is_err());
+
+        let bad_future = DreamRunReport {
+            at: u64::MAX,
+            machine: "laptop".to_owned(),
+            agent: DreamAgent::ClaudeCode,
+            mode: DreamMode::Deep,
+            ok: true,
+            summary: "Bad future".to_owned(),
+            sessions_scanned: 1,
+            notes_before: None,
+            notes_after: None,
+        };
+        assert!(store.record_at(bad_future, now).is_err());
+        assert_eq!(store.last_run().unwrap().summary, "Pass 12");
+
         // Failed Deep run does not overwrite last_deep_at.
         store
-            .record(DreamRunReport {
-                at: 1_700_002_000,
-                machine: "laptop".to_owned(),
-                agent: DreamAgent::ClaudeCode,
-                mode: DreamMode::Deep,
-                ok: false,
-                summary: "Timed out".to_owned(),
-                sessions_scanned: 0,
-                notes_before: None,
-                notes_after: None,
-            })
+            .record_at(
+                DreamRunReport {
+                    at: 1_700_002_000,
+                    machine: "laptop".to_owned(),
+                    agent: DreamAgent::ClaudeCode,
+                    mode: DreamMode::Deep,
+                    ok: false,
+                    summary: "Timed out".to_owned(),
+                    sessions_scanned: 0,
+                    notes_before: None,
+                    notes_after: None,
+                },
+                now,
+            )
             .unwrap();
         assert_eq!(store.last_deep_at(), Some(1_700_000_500));
 
@@ -462,5 +532,28 @@ mod tests {
         assert_eq!(reloaded.list().len(), MAX_RUNS);
         assert_eq!(reloaded.last_run().unwrap().summary, "Timed out");
         assert_eq!(reloaded.last_deep_at(), Some(1_700_000_500));
+    }
+
+    #[test]
+    fn dream_runs_write_failure_leaves_memory_unchanged() {
+        // Putting a regular file where state_dir should be forces atomic write to fail.
+        let tmp = tempfile::tempdir().unwrap();
+        let blocker = tmp.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let store = DreamRuns::open(&blocker);
+        let report = DreamRunReport {
+            at: 1_700_000_000,
+            machine: "laptop".to_owned(),
+            agent: DreamAgent::ClaudeCode,
+            mode: DreamMode::Light,
+            ok: true,
+            summary: "Should not stick".to_owned(),
+            sessions_scanned: 1,
+            notes_before: None,
+            notes_after: None,
+        };
+        assert!(store.record_at(report, 1_700_000_100).is_err());
+        assert_eq!(store.list().len(), 0);
+        assert!(store.last_run().is_none());
     }
 }

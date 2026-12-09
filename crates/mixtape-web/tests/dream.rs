@@ -14,11 +14,19 @@ use mixtape_core::dream::{DREAM_FILE, DreamAgent, DreamCadence, DreamConfig, Dre
 use mixtape_core::kernel::HarnessKind;
 use mixtape_fs::Sources;
 use mixtape_web::clients::Build;
-use mixtape_web::{AppState, Writer};
+use mixtape_web::{Access, AppState, Writer, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 mod serve;
+
+fn recent_ts() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(60)
+}
 
 const ORIGIN: &str = "https://hub.example.ts.net";
 const LOGIN: &str = "owner@github";
@@ -316,8 +324,9 @@ async fn report_and_status_enforce_client_auth_and_validation() {
     let (status, _, _) = send(&hub.app, client_get("/api/dream/status", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
+    let now = recent_ts();
     let payload = json!({
-        "at": 1_796_700_000u64,
+        "at": now,
         "machine": "laptop",
         "agent": "claude-code",
         "mode": "deep",
@@ -332,12 +341,31 @@ async fn report_and_status_enforce_client_auth_and_validation() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
+    // Unauthenticated callers with missing Content-Type or malformed JSON must still get 401
+    // (never 415/400/422 with schema details).
+    let raw_malformed = Request::post("/api/dream/report")
+        .header("tailscale-user-login", LOGIN)
+        .body(Body::from("{not valid json"))
+        .unwrap();
+    let (status, _, _) = send(&hub.app, raw_malformed).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
     let (status, _, _) = send(
         &hub.app,
         client_post_json("/api/dream/report", Some("0".repeat(64).as_str()), &payload),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Authenticated caller with malformed JSON gets plain 400.
+    let bad_json = Request::post("/api/dream/report")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", hub.laptop.1))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let (status, _, _) = send(&hub.app, bad_json).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Mismatched machine (workstation token reporting as laptop) -> 403.
     let (status, _, _) = send(
@@ -347,9 +375,26 @@ async fn report_and_status_enforce_client_auth_and_validation() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // Zero or far-future timestamps -> 400.
+    let future = json!({
+        "at": u64::MAX,
+        "machine": "laptop",
+        "agent": "claude-code",
+        "mode": "deep",
+        "ok": true,
+        "summary": "Pin attempt",
+        "sessions_scanned": 1
+    });
+    let (status, _, _) = send(
+        &hub.app,
+        client_post_json("/api/dream/report", Some(&hub.laptop.1), &future),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     // Oversized summary -> 400.
     let big = json!({
-        "at": 1_796_700_000u64,
+        "at": now,
         "machine": "laptop",
         "agent": "claude-code",
         "mode": "light",
@@ -368,6 +413,7 @@ async fn report_and_status_enforce_client_auth_and_validation() {
 #[tokio::test]
 async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
     let (hub, grant) = setup_hub();
+    let ts = recent_ts();
 
     let (status, _, _) = send(
         &hub.app,
@@ -384,7 +430,7 @@ async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
     assert_eq!(status, StatusCode::SEE_OTHER);
 
     let payload = json!({
-        "at": 1_796_700_000u64,
+        "at": ts,
         "machine": "laptop",
         "agent": "claude-code",
         "mode": "deep",
@@ -426,7 +472,7 @@ async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
     assert_eq!(parsed["deep_interval_days"], 30);
     assert_eq!(parsed["machine"], "laptop");
     assert_eq!(parsed["agent"], "claude-code");
-    assert_eq!(parsed["last_deep_at"], 1_796_700_000u64);
+    assert_eq!(parsed["last_deep_at"], ts);
     assert_eq!(parsed["last_run"]["mode"], "deep");
     assert!(
         !parsed["last_run"]["summary"]
@@ -469,6 +515,121 @@ async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
         send(&app2, client_get("/api/dream/status", Some(&hub.laptop.1))).await;
     assert_eq!(status, StatusCode::OK);
     let parsed2: Value = serde_json::from_str(&body2).unwrap();
-    assert_eq!(parsed2["last_deep_at"], 1_796_700_000u64);
+    assert_eq!(parsed2["last_deep_at"], ts);
     assert_eq!(parsed2["last_run"]["mode"], DreamMode::Deep.id());
+}
+
+#[tokio::test]
+async fn dream_rejects_unpaired_machines_canonicalizes_paired_and_hides_non_session_input() {
+    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
+    let sources = Sources {
+        home,
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
+    let (cookie, csrf) = writer.test_session();
+    writer.test_verify_session(&cookie);
+    let _laptop = writer.clients.pair("laptop", "me", None).unwrap();
+    let app = serve::hub(
+        AppState::new(sources, "hub", Vec::new(), Some(writer)),
+        LOGIN,
+    );
+
+    // Unknown/unpaired machine is refused with 400 Bad Request.
+    let (status, _, _) = send(
+        &app,
+        owner_post(
+            "/memory/dream",
+            &cookie,
+            &format!("csrf={csrf}&enabled=1&update=1&cadence=weekly&machine=ghost-box"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!knowledge.join(DREAM_FILE).exists());
+
+    // Case-insensitive paired machine is canonicalized to client.machine (`laptop`).
+    let (status, _, _) = send(
+        &app,
+        owner_post(
+            "/memory/dream",
+            &cookie,
+            &format!("csrf={csrf}&enabled=1&update=1&cadence=weekly&machine=LAPTOP"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let saved: DreamConfig =
+        toml::from_str(&fs::read_to_string(knowledge.join(DREAM_FILE)).unwrap()).unwrap();
+    assert_eq!(saved.machine.as_deref(), Some("laptop"));
+    assert_eq!(saved.cadence, DreamCadence::Weekly);
+
+    // Non-session cadence renders the session threshold label hidden and input disabled.
+    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("data-dream-sessions hidden"));
+    assert!(html.contains(r#"name="session_threshold""#));
+    assert!(html.contains(" disabled>"));
+
+    // If a previously saved machine was later unpaired, quick toggle-on clears it to None.
+    fs::write(
+        knowledge.join(DREAM_FILE),
+        "enabled = false\ncadence = \"weekly\"\nmachine = \"retired-box\"\n",
+    )
+    .unwrap();
+    git(&knowledge, &["add", DREAM_FILE]);
+    git(&knowledge, &["commit", "-q", "-m", "retired machine"]);
+    let (status, _, _) = send(
+        &app,
+        owner_post("/memory/dream", &cookie, &format!("csrf={csrf}&enabled=1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let reenabled: DreamConfig =
+        toml::from_str(&fs::read_to_string(knowledge.join(DREAM_FILE)).unwrap()).unwrap();
+    assert!(reenabled.enabled);
+    assert_eq!(reenabled.machine, None);
+}
+
+#[tokio::test]
+async fn passkey_only_mode_rejects_unauthenticated_dream_routes_with_401() {
+    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
+    let sources = Sources {
+        home,
+        knowledge,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
+    let app = router(
+        AppState::new(sources, "hub", Vec::new(), Some(writer)),
+        Access::PasskeyOnly,
+    );
+
+    // Unauthenticated POST /memory/dream -> 401.
+    let req = Request::post("/memory/dream")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("csrf=bad&enabled=1"))
+        .unwrap();
+    let (status, _, _) = send(&app, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Unauthenticated GET /api/dream/status -> 401.
+    let req = Request::get("/api/dream/status")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = send(&app, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Unauthenticated POST /api/dream/report with empty or malformed JSON -> 401.
+    for body in ["", "{not json"] {
+        let req = Request::post("/api/dream/report")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, _, _) = send(&app, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 }

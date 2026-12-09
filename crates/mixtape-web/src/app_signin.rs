@@ -488,6 +488,7 @@ fn describe_action(w: &crate::edit::Writer, action: &str) -> String {
             "Revoke all synced browser cookies and empty the hub vault.".to_owned()
         }
         crate::cookies::pages::CONFIRM_COOKIES_ON => "Turn on browser sign-in sync.".to_owned(),
+        crate::dream::CONFIRM_DREAM => "Change Memory Dreaming settings in Mixtape.".to_owned(),
         "create_token" => "Create a new CLI token.".to_owned(),
         "enrol" => "Add a new passkey to this hub.".to_owned(),
         "set_key" => "Save an MCP secret key in the hub keystore.".to_owned(),

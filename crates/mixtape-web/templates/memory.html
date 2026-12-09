@@ -70,7 +70,7 @@
       </label>
       <label class="inline-form" data-dream-sessions{% if !dream.uses_sessions %} hidden{% endif %}>
         <span class="field-inline">Every</span>
-        <input class="input-small" type="number" name="session_threshold" min="1" max="500" value="{{ dream.session_threshold }}" aria-label="Sessions between runs">
+        <input class="input-small" type="number" name="session_threshold" min="1" max="500" value="{{ dream.session_threshold }}" aria-label="Sessions between runs"{% if !dream.uses_sessions %} disabled{% endif %}>
         <span class="field-inline">sessions</span>
       </label>
       <label class="inline-form">
