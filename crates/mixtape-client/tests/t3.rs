@@ -391,3 +391,162 @@ fn t3_mcp_sync_preserves_settings_adds_zero_foreign_keys_and_handles_unified_pro
     assert!(v2["mcpServers"].get("mixtape").is_some());
     assert!(v2["mcpServers"].get("mixtape-gateway").is_some());
 }
+
+#[test]
+fn t3_only_machine_summary_counts_themes_keybindings_and_file_to_link() {
+    let key = Key::new(5, "Laptop");
+    let mut w = World::with(&key, &[("t3/themes/custom.json", CUSTOM_THEME)]);
+    let h = w.home().to_path_buf();
+    for marker in [".claude", ".codex"] {
+        fs::remove_dir_all(h.join(marker)).unwrap();
+    }
+    fs::create_dir_all(h.join(".t3")).unwrap();
+
+    // T3-only pass creating theme symlinks (no MCP) must report linked T3 Code themes,
+    // never "everything was already in place".
+    let pass1 = w.apply(1, &key);
+    assert_clean(&pass1.problems);
+    assert_eq!(
+        pass1.summary[0], "Applied update 1 for T3 Code: linked 3 T3 Code themes.",
+        "{:?}",
+        pass1.summary
+    );
+
+    // Byte-identical local keybindings.json and custom.json become links via FileToLink
+    // and must report as T3 Code files — never "global instructions" or "(all of it is in Global)".
+    let themes_dir = h.join(".t3/userdata/themes");
+    let local_custom = themes_dir.join("custom.json");
+    fs::remove_file(&local_custom).unwrap();
+    write(&local_custom, CUSTOM_THEME);
+    let local_kb = h.join(".t3/userdata/keybindings.json");
+    write(&local_kb, KEYBINDINGS);
+    w.change_knowledge(&[("t3/keybindings.json", Some(KEYBINDINGS))]);
+
+    let pass2 = w.apply(2, &key);
+    assert_clean(&pass2.problems);
+    assert_eq!(
+        link(&local_custom),
+        w.copy("knowledge/t3/themes/custom.json")
+    );
+    assert_eq!(link(&local_kb), w.copy("knowledge/t3/keybindings.json"));
+    assert_eq!(
+        pass2.summary[0],
+        "Applied update 2 for T3 Code: linked 1 T3 Code theme and T3 Code keybindings.",
+        "{:?}",
+        pass2.summary
+    );
+    let full_summary = pass2.summary.join("\n");
+    assert!(
+        !full_summary.contains("global instructions"),
+        "{full_summary}"
+    );
+    assert!(
+        !full_summary.contains("all of it is in Global"),
+        "{full_summary}"
+    );
+    assert!(
+        full_summary.contains("~/.t3/userdata/themes/custom.json (a copy of Mixtape's)"),
+        "{full_summary}"
+    );
+    assert!(
+        full_summary.contains("~/.t3/userdata/keybindings.json (a copy of Mixtape's)"),
+        "{full_summary}"
+    );
+
+    // Replacing a built-in theme with an owner override on a T3-only machine also reports
+    // the updated theme rather than "everything was already in place".
+    w.change_knowledge(&[("t3/themes/mixtape-dark.json", Some(OVERRIDE_DARK))]);
+    let pass3 = w.apply(3, &key);
+    assert_clean(&pass3.problems);
+    assert_eq!(
+        pass3.summary[0], "Applied update 3 for T3 Code: linked 1 T3 Code theme.",
+        "{:?}",
+        pass3.summary
+    );
+}
+
+#[test]
+fn plan_t3_normalizes_relative_symlink_targets_for_ownership_checks() {
+    use std::os::unix::fs::symlink;
+
+    let key = Key::new(6, "Laptop");
+    let mut w = World::with(
+        &key,
+        &[
+            ("t3/themes/custom.json", CUSTOM_THEME),
+            ("t3/keybindings.json", KEYBINDINGS),
+        ],
+    );
+    let h = w.home().to_path_buf();
+    let userdata = h.join(".t3/userdata");
+    let themes_dir = userdata.join("themes");
+    fs::create_dir_all(&themes_dir).unwrap();
+
+    // Relative symlink to an older managed path inside sources is replaced cleanly.
+    let kb = userdata.join("keybindings.json");
+    symlink(
+        "../../.local/share/mixtape/sources/knowledge/t3/old-keybindings.json",
+        &kb,
+    )
+    .unwrap();
+    let custom_theme = themes_dir.join("custom.json");
+    symlink(
+        "../../../.local/share/mixtape/sources/knowledge/t3/themes/old-custom.json",
+        &custom_theme,
+    )
+    .unwrap();
+
+    let pass1 = w.apply(1, &key);
+    assert_clean(&pass1.problems);
+    assert_eq!(link(&kb), w.copy("knowledge/t3/keybindings.json"));
+    assert_eq!(
+        link(&custom_theme),
+        w.copy("knowledge/t3/themes/custom.json")
+    );
+
+    // Relative symlink pointing to the exact managed target is already in place (idle).
+    fs::remove_file(&kb).unwrap();
+    symlink(
+        "../../.local/share/mixtape/sources/knowledge/t3/keybindings.json",
+        &kb,
+    )
+    .unwrap();
+    let idle = w.apply(1, &key);
+    assert_clean(&idle.problems);
+    assert!(idle.lines.is_empty(), "{:?}", idle.lines);
+
+    // Removing t3/keybindings.json from Knowledge removes a relative managed symlink.
+    w.change_knowledge(&[("t3/keybindings.json", None)]);
+    let pass2 = w.apply(2, &key);
+    assert_clean(&pass2.problems);
+    assert!(
+        !exists(&kb),
+        "relative managed keybindings symlink should be removed"
+    );
+
+    // A symlink whose path starts with sources/ textually but escapes via `..` is unmanaged
+    // and must NEVER be removed or replaced.
+    let outside = h.join("my-keybindings.json");
+    write(&outside, KEYBINDINGS);
+    let escaping = w.paths.sources.join("../../../../my-keybindings.json");
+    symlink(&escaping, &kb).unwrap();
+
+    let pass3 = w.apply(2, &key);
+    assert_clean(&pass3.problems);
+    assert!(
+        fs::symlink_metadata(&kb).is_ok(),
+        "escaping symlink must not be removed when keybindings are absent from Knowledge"
+    );
+
+    w.change_knowledge(&[("t3/keybindings.json", Some(KEYBINDINGS))]);
+    let pass4 = w.apply(3, &key);
+    assert!(
+        pass4
+            .problems
+            .iter()
+            .any(|p| p.contains(".t3/userdata/keybindings.json") && p.contains("doesn't manage")),
+        "{:?}",
+        pass4.problems
+    );
+    assert_eq!(link(&kb), escaping, "escaping symlink must not be replaced");
+}

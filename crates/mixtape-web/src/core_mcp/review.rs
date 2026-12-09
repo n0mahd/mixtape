@@ -81,14 +81,16 @@ fn mixtape_servers(snap: &views::Snapshot) -> Vec<String> {
 
 /// How to take a hand-made copy of `name` out of `agent`'s own config, by hand.
 fn remove_by_hand(agent: mixtape_core::kernel::HarnessKind, file: &str, name: &str) -> String {
-    if agent == mixtape_core::kernel::HarnessKind::ClaudeCode {
-        format!(
+    match agent {
+        mixtape_core::kernel::HarnessKind::ClaudeCode => format!(
             "Run `claude mcp remove {name} -s user` (or remove `{name}` under `mcpServers` in {file}). Mixtape adds its own copy through its plugin, so Claude Code keeps the server."
-        )
-    } else {
-        format!(
+        ),
+        mixtape_core::kernel::HarnessKind::T3 => format!(
+            "Remove `{name}` under `mcpServers` in {file}, keeping a backup of the file. Mixtape tracks its T3 Code entries in `~/.local/state/mixtape-client/t3-mcp.json` instead of adding inline markers to {file}, and will write its managed `{name}` entry on the next sync."
+        ),
+        _ => format!(
             "Remove the `{name}` entry you added by hand in {file}, keeping a backup of the file. Leave entries Mixtape wrote (marked `mixtape`) alone; Mixtape keeps its own copy there."
-        )
+        ),
     }
 }
 
@@ -903,4 +905,41 @@ pub(crate) async fn bring_in(s: &AppState, machine: &str, args: Value) -> ToolOu
         t.record(vec![id], outcome);
     }
     answer(s, &t)
+}
+
+#[cfg(test)]
+mod tests {
+    use mixtape_core::kernel::HarnessKind;
+
+    use super::remove_by_hand;
+
+    #[test]
+    fn t3_duplicate_mcp_guidance_mentions_t3_record_and_not_inline_markers() {
+        let how = remove_by_hand(HarnessKind::T3, "~/.t3/userdata/settings.json", "notes");
+        assert!(how.contains("`notes`"), "{how}");
+        assert!(how.contains("`mcpServers`"), "{how}");
+        assert!(how.contains("~/.t3/userdata/settings.json"), "{how}");
+        assert!(how.contains("t3-mcp.json"), "{how}");
+        assert!(!how.contains("marked `mixtape`"), "{how}");
+        assert!(!how.contains("Leave entries Mixtape wrote"), "{how}");
+    }
+
+    #[test]
+    fn non_t3_duplicate_mcp_guidance_is_unchanged() {
+        let claude = remove_by_hand(HarnessKind::ClaudeCode, "~/.claude.json", "notes");
+        assert!(
+            claude.contains("claude mcp remove notes -s user"),
+            "{claude}"
+        );
+
+        let opencode = remove_by_hand(
+            HarnessKind::OpenCode,
+            "~/.config/opencode/opencode.json",
+            "notes",
+        );
+        assert!(
+            opencode.contains("Leave entries Mixtape wrote (marked `mixtape`) alone"),
+            "{opencode}"
+        );
+    }
 }
