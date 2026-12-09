@@ -8,14 +8,20 @@
 <meta name="theme-color" content="#F5F2EB">
 <script>
 (function(){
-  try {
-    var s = localStorage.getItem("mxtp-theme");
-    var m = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-    var t = (s === "dark" || s === "light") ? s : (m ? "dark" : "light");
-    document.documentElement.dataset.theme = t;
-    var mc = document.querySelector('meta[name="theme-color"]');
-    if (mc) mc.setAttribute("content", t === "dark" ? "#0D0C10" : "#F5F2EB");
-  } catch (e) {}
+  var s = null;
+  try { s = localStorage.getItem("mxtp-theme"); } catch (e) {}
+  if (s !== "dark" && s !== "light") {
+    try {
+      var q = new URLSearchParams(location.search).get("theme");
+      if (q === "dark" || q === "light") s = q;
+    } catch (e) {}
+  }
+  var m = false;
+  try { m = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) {}
+  var t = (s === "dark" || s === "light") ? s : (m ? "dark" : "light");
+  document.documentElement.dataset.theme = t;
+  var mc = document.querySelector('meta[name="theme-color"]');
+  if (mc) mc.setAttribute("content", t === "dark" ? "#0D0C10" : "#F5F2EB");
 })();
 </script>
 <link rel="icon" type="image/png" href="/favicon.png">
@@ -1093,22 +1099,42 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
 </footer>
 
 <script>
-/* shared light/dark theme toggle (persists in localStorage as mxtp-theme, tracks OS when unset) */
+/* shared light/dark theme toggle (localStorage on normal origins, ?theme= link fallback when storage is blocked) */
 (function () {
   "use strict";
   var KEY = "mxtp-theme";
+  var INTERNAL = /^(\/|\.\/|\.\.\/|\/download\/|\.\/download\/)(?:\?theme=(?:dark|light))?(#.*)?$/;
   var root = document.documentElement;
   var btn = document.getElementById("theme-toggle");
   var meta = document.querySelector('meta[name="theme-color"]');
   var mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+  var canStore = (function () {
+    try { var k = "__mxtp_t__"; localStorage.setItem(k, "1"); localStorage.removeItem(k); return true; }
+    catch (e) { return false; }
+  })();
 
   function stored() {
+    if (!canStore) return null;
     try { var v = localStorage.getItem(KEY); return (v === "dark" || v === "light") ? v : null; }
     catch (e) { return null; }
   }
-  function current() {
-    return root.dataset.theme === "dark" ? "dark" : "light";
+  function fromQuery() {
+    try { var q = new URLSearchParams(location.search).get("theme"); return (q === "dark" || q === "light") ? q : null; }
+    catch (e) { return null; }
   }
+  function saved() { return stored() || fromQuery(); }
+  function current() { return root.dataset.theme === "dark" ? "dark" : "light"; }
+  function syncLinks(theme) {
+    if (canStore) return;
+    var links = document.querySelectorAll("a[href]");
+    for (var i = 0; i < links.length; i++) {
+      var a = links[i], raw = a.getAttribute("href");
+      var m = raw && INTERNAL.exec(raw);
+      if (m) a.setAttribute("href", m[1] + "?theme=" + theme + (m[2] || ""));
+    }
+  }
+  var explicit = !!saved();
+
   function apply(theme, persist) {
     root.dataset.theme = theme;
     if (meta) meta.setAttribute("content", theme === "dark" ? "#0D0C10" : "#F5F2EB");
@@ -1119,11 +1145,15 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
       btn.setAttribute("aria-label", lbl);
       btn.setAttribute("title", lbl);
     }
-    if (persist) { try { localStorage.setItem(KEY, theme); } catch (e) {} }
+    if (persist) {
+      explicit = true;
+      if (canStore) { try { localStorage.setItem(KEY, theme); } catch (e) {} }
+    }
+    if (!canStore && explicit) syncLinks(theme);
     try { window.dispatchEvent(new CustomEvent("mxtp-theme-change", { detail: theme })); } catch (e) {}
   }
 
-  apply(stored() || (mq && mq.matches ? "dark" : "light"), false);
+  apply(saved() || (mq && mq.matches ? "dark" : "light"), false);
 
   if (btn) {
     btn.addEventListener("click", function () {
@@ -1131,13 +1161,15 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
     });
   }
   if (mq) {
-    var onMq = function (e) { if (!stored()) apply(e.matches ? "dark" : "light", false); };
+    var onMq = function (e) { if (!saved() && !explicit) apply(e.matches ? "dark" : "light", false); };
     if (mq.addEventListener) mq.addEventListener("change", onMq);
     else if (mq.addListener) mq.addListener(onMq);
   }
-  window.addEventListener("storage", function (e) {
-    if (e.key === KEY) apply(stored() || (mq && mq.matches ? "dark" : "light"), false);
-  });
+  if (canStore) {
+    window.addEventListener("storage", function (e) {
+      if (e.key === KEY) apply(stored() || (mq && mq.matches ? "dark" : "light"), false);
+    });
+  }
 })();
 </script>
 
