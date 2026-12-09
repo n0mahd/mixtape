@@ -7,9 +7,12 @@
 
 pub mod agents;
 pub mod app;
+pub mod biometric;
 pub mod browser;
 pub mod hub_window;
 pub mod pairing;
+pub mod passkey;
+pub mod passkey_bridge;
 pub mod process;
 pub mod services;
 pub mod setup;

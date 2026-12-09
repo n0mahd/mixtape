@@ -5,10 +5,18 @@
 //! Passkeys don't work in this webview, so the hub signs it in through the browser and
 //! sends pages that need a tap there; it knows this window by [`USER_AGENT`].
 
+use std::sync::{Arc, Mutex};
+
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
+use crate::biometric::OsUserVerifier;
 use crate::browser;
+use crate::passkey::PasskeyStore;
+use crate::passkey_bridge::PasskeyBridge;
+
+/// Active loopback passkey bridge bound to the current `hub` window's origin.
+static ACTIVE_BRIDGE: Mutex<Option<PasskeyBridge>> = Mutex::new(None);
 
 pub const LABEL: &str = "hub";
 
@@ -107,6 +115,9 @@ pub fn reset(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(LABEL) {
         let _ = w.destroy();
     }
+    *ACTIVE_BRIDGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Shows the hub window, opening it at `origin` the first time.
@@ -156,7 +167,8 @@ fn show_url(
     let app_nav = app.clone();
     let app_new = app.clone();
     let ua = user_agent(client_id);
-    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
+    let bridge = start_passkey_bridge(origin);
+    let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
         .title("Mixtape")
         .inner_size(1240.0, 820.0)
         .min_inner_size(400.0, 560.0)
@@ -180,9 +192,32 @@ fn show_url(
             }
             elsewhere(&url);
             NewWindowResponse::Deny
-        })
-        .build()?
-        .set_focus()
+        });
+    if let Some(ref b) = bridge {
+        builder = builder.initialization_script(b.initialization_script());
+    }
+    let window = builder.build()?;
+    *ACTIVE_BRIDGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = bridge;
+    window.set_focus()
+}
+
+fn start_passkey_bridge(origin: &str) -> Option<PasskeyBridge> {
+    let store = match PasskeyStore::open_default() {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("mixtape: native passkey store unavailable: {e}");
+            return None;
+        }
+    };
+    match PasskeyBridge::start(origin, store, Arc::new(OsUserVerifier)) {
+        Ok(bridge) => Some(bridge),
+        Err(e) => {
+            eprintln!("mixtape: native passkey bridge unavailable: {e}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

@@ -27,15 +27,23 @@ tauri-build = { version = "2.6", features = [] }
 # which agents exist. Both are pure (no I/O).
 mixtape-core = { path = "../crates/mixtape-core" }
 mixtape-harness = { path = "../crates/mixtape-harness" }
+base64 = "0.23"
+ciborium = { version = "0.2", default-features = false, features = ["std"] }
+getrandom = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 # Only what the window and tray use: no runtime ACL changes and no opener plugin
 # (src/browser.rs opens checked addresses with the system's own command). `dbus` stays:
 # without it the window can't read the desktop's dark or light setting on Linux.
 tauri = { version = "2.13", default-features = false, features = ["wry", "compression", "dbus", "tray-icon", "image-png", "x11", "common-controls-v6"] }
 toml = "1"
+zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+mixtape-signer = { path = "../crates/mixtape-signer" }
+mixtape-verify = { path = "../crates/mixtape-verify" }
 tempfile = "3"
 
 [lints.rust]
