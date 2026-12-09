@@ -16,12 +16,22 @@
     for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
     return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
-  // The desktop app's webview can't use passkeys (decision "The desktop app shows the hub itself and signs in through the browser"):
-  // sign-in and form[data-confirm] actions hand off with a code to a dedicated approval page
-  // in the browser, and any other passkey action explains why and offers an explicit link
-  // rather than jumping out of the app unannounced.
+  // In Mixtape Desktop, newer builds inject a top-frame native passkey bridge
+  // (window.__MIXTAPE_NATIVE_PASSKEY__) over scoped Tauri IPC so passkey taps work
+  // directly in-app. When no local Desktop passkey is enrolled yet, the bridge rejects
+  // without prompting (err.mixtapeNoLocalPasskey === true) and sign-in/confirmations fall
+  // back seamlessly to the browser hand-off. Older Desktop builds without the bridge stay
+  // on the browser hand-off flow (decision "The desktop app shows the hub itself and signs
+  // in through the browser").
   var inApp = /\bMixtapeDesktop\//.test(navigator.userAgent);
-  function canTap() { return !!window.PublicKeyCredential && !inApp; }
+  function hasNativePasskey() {
+    return !!(window.__MIXTAPE_NATIVE_PASSKEY__ && window.__MIXTAPE_NATIVE_PASSKEY__.available);
+  }
+  function canTap() { return !!window.PublicKeyCredential && (!inApp || hasNativePasskey()); }
+  function isNoLocalPasskey(err) { return !!(err && err.mixtapeNoLocalPasskey === true); }
+  function isCancelled(err) {
+    return !!(err && !isNoLocalPasskey(err) && (err.name === "NotAllowedError" || err.name === "AbortError"));
+  }
   function showNoTap(el) {
     if (!el) return;
     el.hidden = false;
@@ -37,6 +47,22 @@
     link.className = "link-cap";
     link.textContent = "Open this page in your browser";
     el.append(link, " to finish.");
+  }
+  function showNoLocalPasskey(el) {
+    if (!el) return;
+    el.hidden = false;
+    el.textContent = "No passkey is saved in this app yet. ";
+    var add = document.createElement("a");
+    add.href = location.pathname === "/settings" ? "#passkeys" : "/settings#passkeys";
+    add.className = "link-cap";
+    add.textContent = "Add this app as a passkey";
+    var open = document.createElement("a");
+    open.href = location.href;
+    open.target = "_blank";
+    open.rel = "noopener";
+    open.className = "link-cap";
+    open.textContent = "open in your browser";
+    el.append(add, " or ", open, " to finish.");
   }
   function csrf() {
     var m = document.querySelector('meta[name="mixtape-csrf"]');
@@ -86,10 +112,30 @@
     return done.grant;
   }
 
-  async function enrol(box) {
+  // Confirms a sensitive action with a passkey; inside Mixtape Desktop with native
+  // passkeys, tries the local passkey first and falls back seamlessly to the browser
+  // hand-off when no local Desktop passkey is enrolled yet.
+  async function confirmWithFallback(container, button, action) {
+    try {
+      return await confirmAction(action);
+    } catch (e) {
+      if (hasNativePasskey() && isNoLocalPasskey(e)) {
+        return confirmHandOff(container, button, action);
+      }
+      throw e;
+    }
+  }
+
+  async function enrol(box, button) {
+    var oldHandoff = box.querySelector("[data-handoff]");
+    if (oldHandoff) oldHandoff.remove();
     var token = box.querySelector('[name="token"]');
     var name = box.querySelector('[name="name"]');
-    var grant = box.dataset.confirm ? await confirmAction(box.dataset.confirm) : "";
+    var grant = "";
+    if (box.dataset.confirm) {
+      grant = await confirmWithFallback(box, button, box.dataset.confirm);
+      if (!grant) return;
+    }
     var start = await post("/auth/enrol/start", { token: token ? token.value : "", name: name ? name.value : "", grant: grant });
     var pk = start.options.publicKey;
     pk.challenge = toBuf(pk.challenge);
@@ -173,6 +219,7 @@
     line.setAttribute("role", "status");
     line.setAttribute("data-handoff", "");
     var cancelled = false;
+    var wake = null;
     var code = document.createElement("code");
     code.className = "mono";
     code.textContent = start.code;
@@ -190,6 +237,7 @@
       cancelled = true;
       line.remove();
       if (button) button.disabled = false;
+      if (wake) wake();
     });
     var note = document.createElement("span");
     note.textContent = "Needs a passkey tap in your browser (code ";
@@ -199,7 +247,10 @@
     else form.appendChild(line);
     var until = Date.now() + 5 * 60 * 1000;
     while (!cancelled && Date.now() < until) {
-      await new Promise(function (r) { setTimeout(r, 1500); });
+      await new Promise(function (r) {
+        var t = setTimeout(function () { wake = null; r(); }, 1500);
+        wake = function () { clearTimeout(t); wake = null; r(); };
+      });
       if (cancelled) return null;
       var polled = await post("/auth/app/confirm/poll", { poll: start.poll });
       if (polled.grant) {
@@ -213,9 +264,14 @@
   }
 
   async function signIn(box) {
-    if (inApp) return handOff(box);
-    var done = await signInTo(box.dataset.next || "/");
-    location.assign(done.next);
+    if (inApp && !hasNativePasskey()) return handOff(box);
+    try {
+      var done = await signInTo(box.dataset.next || "/");
+      location.assign(done.next);
+    } catch (e) {
+      if (hasNativePasskey() && isNoLocalPasskey(e)) return handOff(box);
+      throw e;
+    }
   }
 
   // Shows what the passkey is about to sign, next to the prompt.
@@ -245,13 +301,22 @@
     if (opts.nothing) return { nothing: true, next: opts.next, note: opts.note, message: opts.message };
     if (opts.review) return { review: opts.review };
     say(where, opts.summary);
-    var cred = await navigator.credentials.get({ publicKey: {
-      challenge: toBuf(opts.challenge),
-      rpId: opts.rpId,
-      allowCredentials: opts.allowCredentials.map(function (c) { return { id: toBuf(c.id), type: c.type }; }),
-      userVerification: opts.userVerification,
-      timeout: opts.timeout
-    } });
+    var cred;
+    try {
+      cred = await navigator.credentials.get({ publicKey: {
+        challenge: toBuf(opts.challenge),
+        rpId: opts.rpId,
+        allowCredentials: opts.allowCredentials.map(function (c) { return { id: toBuf(c.id), type: c.type }; }),
+        userVerification: opts.userVerification,
+        timeout: opts.timeout
+      } });
+    } catch (e) {
+      if (where) {
+        var sending = where.querySelector("[data-sending]");
+        if (sending) sending.remove();
+      }
+      throw e;
+    }
     return post("/send/finish", {
       next: next,
       pending: opts.pending,
@@ -309,7 +374,11 @@
     // The page then shows sync on, and anything waiting already on its way.
     unlockSync().then(function () { location.reload(); }).catch(function (e) {
       button.disabled = false;
-      fail(e && e.name === "NotAllowedError" ? "The passkey prompt was closed, so sync stays paused." : (e.message || String(e)));
+      if (hasNativePasskey() && isNoLocalPasskey(e)) {
+        showNoLocalPasskey(error);
+        return;
+      }
+      fail(isCancelled(e) ? "The passkey prompt was closed, so sync stays paused." : (e.message || String(e)));
     });
   });
 
@@ -429,18 +498,26 @@
       return;
     }
     if (button) button.disabled = true;
-    confirmAction(form.dataset.confirm).then(function (grant) {
+    confirmWithFallback(form, button, form.dataset.confirm).then(function (grant) {
+      if (!grant) return;
       form.querySelector('[name="grant"]').value = grant;
       form.dataset.confirmed = "1";
       form.submit();
     }).catch(function (e) {
-      refused(form, button, e && e.name === "NotAllowedError" ? "The passkey prompt was closed. Try again." : (e.message || String(e)));
+      refused(form, button, isCancelled(e) ? "The passkey prompt was closed. Try again." : (e.message || String(e)));
     });
   });
 
-  // In the app, the sign-in button says where the tap happens.
+  function backendLabel(backend) {
+    if (backend === "secure-enclave") return "Touch ID";
+    if (backend === "linux-polkit-helper" || backend === "linux-polkit") return "Touch ID via Polkit";
+    if (backend === "encrypted-vault") return "encrypted unlock PIN";
+    return "";
+  }
+
+  // On older Desktop builds without native passkeys, the sign-in button says where the tap happens.
   function nameSignIn() {
-    if (!inApp) return;
+    if (!inApp || hasNativePasskey()) return;
     document.querySelectorAll('[data-passkey] [data-action="signin"]').forEach(function (b) {
       var icon = b.querySelector("svg");
       b.textContent = "";
@@ -448,8 +525,68 @@
       b.append("Sign in through your browser");
     });
   }
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", nameSignIn);
-  else nameSignIn();
+
+  // Inside Mixtape Desktop with native passkeys, Settings -> Passkeys shows a calm prompt
+  // to enrol this app (or a quiet status line once enrolled). Regular browsers see nothing.
+  function initDesktopPasskeys() {
+    if (!inApp || !hasNativePasskey()) return;
+    var box = document.getElementById("passkeys");
+    if (!box || box.querySelector("[data-desktop-passkey]")) return;
+    var api = window.__MIXTAPE_NATIVE_PASSKEY__;
+    if (!api || typeof api.status !== "function") return;
+    Promise.resolve().then(function () { return api.status(); }).then(function (st) {
+      if (!st || st.available === false) return;
+      if (box.querySelector("[data-desktop-passkey]")) return;
+      var hasCred = !!(st.hasCredential === true || (st.hasCredential === undefined && st.credentialCount > 0));
+      var label = backendLabel(st.backend || api.backend || "");
+      var row = document.createElement("div");
+      row.className = "setting-row";
+      var main = document.createElement("span");
+      main.className = "row-main";
+      var title = document.createElement("span");
+      if (hasCred) {
+        row.setAttribute("data-desktop-passkey", "ready");
+        title.className = "row-name plain";
+        title.textContent = label ? "This app has a passkey ready (" + label + ")" : "This app has a passkey ready";
+        main.appendChild(title);
+        row.appendChild(main);
+      } else {
+        row.setAttribute("data-desktop-passkey", "prompt");
+        title.className = "row-name";
+        title.textContent = "Mixtape Desktop passkey";
+        var desc = document.createElement("span");
+        desc.className = "row-desc";
+        desc.textContent = "Sign updates and changes right inside Mixtape Desktop without opening your browser.";
+        main.append(title, desc);
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "button-ink button-small";
+        btn.setAttribute("data-desktop-enrol", "");
+        btn.textContent = "Add this app as a passkey";
+        btn.addEventListener("click", function () {
+          var nameInput = box.querySelector('[name="name"]');
+          if (nameInput) {
+            if (!nameInput.value.trim()) nameInput.value = "Mixtape Desktop";
+            nameInput.focus();
+          }
+          var enrolBtn = box.querySelector('[data-action="enrol"]');
+          if (enrolBtn && !enrolBtn.disabled) enrolBtn.click();
+        });
+        row.append(main, btn);
+      }
+      var enrolBtn = box.querySelector('[data-action="enrol"]');
+      var addRow = enrolBtn ? enrolBtn.closest(".setting-row") : null;
+      if (addRow && addRow.parentNode === box) box.insertBefore(row, addRow);
+      else box.appendChild(row);
+    }).catch(function () {});
+  }
+
+  function initPage() {
+    nameSignIn();
+    initDesktopPasskeys();
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initPage);
+  else initPage();
 
   document.addEventListener("click", function (event) {
     var button = event.target.closest("[data-passkey] [data-action]");
@@ -462,12 +599,23 @@
       showNoTap(error);
       return;
     }
-    error.hidden = true;
+    if (error) error.hidden = true;
     button.disabled = true;
+    var desktopBtn = action === "enrol" ? box.querySelector("[data-desktop-enrol]") : null;
+    if (desktopBtn) desktopBtn.disabled = true;
     var run = action === "enrol" ? enrol : action === "send" ? sendButton : signIn;
-    run(box).catch(function (e) {
-      error.textContent = e && e.name === "NotAllowedError" ? "The passkey prompt was closed. Try again." : (e.message || String(e));
-      error.hidden = false;
-    }).finally(function () { button.disabled = false; });
+    run(box, button).catch(function (e) {
+      if (hasNativePasskey() && isNoLocalPasskey(e)) {
+        showNoLocalPasskey(error);
+        return;
+      }
+      if (error) {
+        error.textContent = isCancelled(e) ? "The passkey prompt was closed. Try again." : (e.message || String(e));
+        error.hidden = false;
+      }
+    }).finally(function () {
+      button.disabled = false;
+      if (desktopBtn) desktopBtn.disabled = false;
+    });
   });
 })();
