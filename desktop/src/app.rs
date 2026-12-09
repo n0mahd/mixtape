@@ -10,7 +10,11 @@ use serde::Serialize;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, State, Webview, WindowEvent, Wry};
+use tauri::webview::WebviewBuilder;
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, Webview,
+    WebviewUrl, Window, WindowBuilder, WindowEvent, Wry,
+};
 use zeroize::Zeroizing;
 
 use crate::pairing::{self, PairInput};
@@ -22,8 +26,18 @@ use crate::passkey_prompt::{self, TauriPinProvider};
 use crate::process::{self, RunOutput};
 use crate::setup::{self, HubSetup};
 use crate::status::{self, Files, LinuxPasskeyHelperStatus, Snapshot, Status, T3OverlayStatus};
-use crate::{agents, services};
+use crate::{agents, control_socket, services};
 use crate::{browser, hub_window};
+
+/// Single OS window hosting both isolated child webviews (`"main"` and `"hub"`).
+pub const SHELL_LABEL: &str = "shell";
+/// Local `"This machine"` / onboarding child webview inside [`SHELL_LABEL`].
+pub const MAIN_LABEL: &str = "main";
+/// Default logical window dimensions for the unified Mixtape Desktop app.
+const DEFAULT_WIDTH: f64 = 1100.0;
+const DEFAULT_HEIGHT: f64 = 760.0;
+const MIN_WIDTH: f64 = 640.0;
+const MIN_HEIGHT: f64 = 520.0;
 
 /// How long each mxtp command may take.
 const PAIR_LIMIT: Duration = Duration::from_secs(60);
@@ -224,7 +238,7 @@ fn run_sync(app: &AppHandle) -> RunOutput {
     let out = shared.run_mxtp(&["run", "--summary"], RUN_LIMIT);
     shared.syncing.store(false, Ordering::SeqCst);
     changed(app);
-    let _ = app.emit("sync-finished", &out);
+    let _ = app.emit_to(MAIN_LABEL, "sync-finished", &out);
     out
 }
 
@@ -234,34 +248,31 @@ async fn cli_status(shared: State<'_, Handles>) -> Result<RunOutput, String> {
     blocking(move || s.run_mxtp(&["status"], STATUS_LIMIT)).await
 }
 
-/// Shows the hub in its own window of this app and hides "This machine" so returning
-/// works cleanly on Wayland/tiling window managers where cross-window focus is ignored.
+/// Reveals the `hub` child webview inside the single OS window and hides the `main`
+/// child webview with zero OS window hide/show flash.
 #[tauri::command]
 async fn open_hub(app: AppHandle) -> Result<(), String> {
     if show_hub(&app) {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.hide();
-        }
         Ok(())
     } else {
         Err("This machine isn't paired with a hub yet.".to_owned())
     }
 }
 
-/// Navigates the desktop hub window to a validated same-origin `path` (such as `/cookies`)
-/// and swaps focus back from "This machine", keeping in-app hub links inside the desktop app.
+/// Navigates the `hub` child webview to a validated same-origin `path` (such as `/skills`
+/// or `/cookies`) inside the single OS window, keeping in-app hub navigation flash-free.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
-fn open_hub_path(app: AppHandle, shared: State<'_, Handles>, path: String) -> Result<(), String> {
+async fn open_hub_path(
+    app: AppHandle,
+    shared: State<'_, Handles>,
+    path: String,
+) -> Result<(), String> {
     let snap = shared.snapshot();
-    let url = snap
-        .hub_url()
-        .ok_or("This machine isn't paired with a hub yet.")?;
-    hub_window::show_path(&app, &url, snap.client_id(), &path)?;
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
-    Ok(())
+    let Some(url) = snap.hub_url() else {
+        reset_hub_if_unpaired(&app, None);
+        return Err("This machine isn't paired with a hub yet.".to_owned());
+    };
+    hub_window::show_path(&app, &url, snap.client_id(), &path)
 }
 
 fn friendly_cookie_output(out: RunOutput) -> RunOutput {
@@ -486,56 +497,186 @@ fn passkey_prompt_cancel(webview: Webview) -> Result<(), String> {
     Ok(())
 }
 
-/// Tells the window and the tray that something changed.
+/// Tells the `"main"` dashboard webview and the tray that something changed.
 fn changed(app: &AppHandle) {
     refresh_tray(app);
-    let _ = app.emit(STATUS_CHANGED, ());
+    let _ = app.emit_to(MAIN_LABEL, STATUS_CHANGED, ());
 }
 
-/// Shows the hub window; false when there's no hub to show.
+/// Ensures the single OS window (`"shell"`) is visible, unminimized, and focused without
+/// hiding or recreating it when it is already on screen.
+pub(crate) fn present_shell(app: &AppHandle) -> Option<Window> {
+    let shell = app.get_window(SHELL_LABEL)?;
+    if shell.is_minimized().unwrap_or(false) {
+        let _ = shell.unminimize();
+    }
+    if !shell.is_visible().unwrap_or(false) {
+        let _ = shell.show();
+    }
+    let _ = shell.set_focus();
+    Some(shell)
+}
+
+/// Current logical inner bounds of `"shell"` rooted at `(0, 0)` for child webviews.
+///
+/// Uses logical coordinates so `wry` never divides physical pixels by a stale `scale_factor`
+/// on hidden or unrealized `HiDPI` child webviews.
+#[cfg(not(target_os = "linux"))]
+fn shell_inner_bounds(shell: &Window) -> Option<tauri::Rect> {
+    let size = shell.inner_size().ok()?;
+    let sf = shell.scale_factor().ok()?;
+    if size.width == 0 || size.height == 0 || sf <= 0.0 {
+        return None;
+    }
+    let logical = size.to_logical::<f64>(sf);
+    Some(tauri::Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(logical.width, logical.height).into(),
+    })
+}
+
+/// Current logical inner size of `"shell"`, falling back to the default dimensions.
+pub(crate) fn shell_logical_size(shell: &Window) -> (f64, f64) {
+    shell
+        .inner_size()
+        .ok()
+        .zip(shell.scale_factor().ok())
+        .filter(|(s, sf)| s.width > 0 && s.height > 0 && *sf > 0.0)
+        .map_or((DEFAULT_WIDTH, DEFAULT_HEIGHT), |(s, sf)| {
+            let logical = s.to_logical::<f64>(sf);
+            (logical.width, logical.height)
+        })
+}
+
+/// Preferred logical size when attaching a sibling child webview (`"hub"`) inside `"shell"`.
+///
+/// Prefers the existing `"main"` child's logical bounds when available so `"hub"` matches
+/// GTK's `WebviewContainer` dimensions 1:1 even under Wayland CSD, falling back to
+/// [`shell_logical_size`].
+pub(crate) fn child_logical_size(app: &AppHandle, shell: &Window) -> (f64, f64) {
+    if let (Some(main_wv), Ok(sf)) = (app.get_webview(MAIN_LABEL), shell.scale_factor())
+        && sf > 0.0
+        && let Ok(bounds) = main_wv.bounds()
+    {
+        let logical = bounds.size.to_logical::<f64>(sf);
+        if logical.width > 0.0 && logical.height > 0.0 {
+            return (logical.width, logical.height);
+        }
+    }
+    shell_logical_size(shell)
+}
+
+/// Syncs one child webview's logical bounds to `"shell"` on non-Linux platforms.
+///
+/// On Linux/Wayland, GTK's `WebviewContainer` + `.auto_resize()` owns child bounds so
+/// calling `set_bounds(shell.inner_size())` must be avoided to preserve CSD ratios and
+/// avoid stale `scale_factor` clipping on hidden `HiDPI` webviews.
+pub(crate) fn sync_webview_to_shell(shell: &Window, wv: &Webview) {
+    #[cfg(not(target_os = "linux"))]
+    if let Some(bounds) = shell_inner_bounds(shell) {
+        let _ = wv.set_bounds(bounds);
+    }
+    #[cfg(target_os = "linux")]
+    let _ = (shell, wv);
+}
+
+/// Keeps every child webview inside `"shell"` synced to its logical inner size on non-Linux.
+#[cfg(not(target_os = "linux"))]
+fn sync_child_bounds(window: &Window) {
+    let Some(bounds) = shell_inner_bounds(window) else {
+        return;
+    };
+    for webview in window.webviews() {
+        let _ = webview.set_bounds(bounds);
+    }
+}
+
+/// Hides the local `"main"` child webview after `"hub"` has been revealed.
+pub(crate) fn hide_main_webview(app: &AppHandle) {
+    if let Some(wv) = app.get_webview(MAIN_LABEL) {
+        let _ = wv.hide();
+    }
+}
+
+/// Closes any lingering `"hub"` child webview and clears its bound `ACTIVE_HUB_ORIGIN` when
+/// this machine is no longer paired (for example after an external `mxtp unpair`).
+fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
+    if hub_url.is_none() && hub_window::active_origin().is_some() {
+        hub_window::reset(app);
+    }
+}
+
+/// Shows the `hub` child webview; returns `false` when there's no paired hub to show.
 fn show_hub(app: &AppHandle) -> bool {
     let snap = app.state::<Handles>().snapshot();
     let Some(url) = snap.hub_url() else {
+        reset_hub_if_unpaired(app, None);
         return false;
     };
     if let Err(e) = hub_window::show(app, &url, snap.client_id()) {
-        eprintln!("mixtape: couldn't open the hub window: {e}");
+        eprintln!("mixtape: couldn't open the hub view: {e}");
         return false;
     }
     true
 }
 
-/// The hub once paired, else the window that pairs this machine.
+/// Shows the hub once paired, else the local onboarding/dashboard webview.
 fn show_mixtape(app: &AppHandle) {
-    if show_hub(app) {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.hide();
-        }
-    } else {
+    if !show_hub(app) {
         show_window(app);
     }
 }
 
-pub(crate) fn show_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+/// Opens a validated relative hub path (or default hub view for `"/"`) in the running
+/// desktop app, falling back to `"This machine"` if this machine isn't paired yet.
+fn open_hub_path_or_default(app: &AppHandle, path: &str) {
+    if path == hub_window::THIS_MACHINE_PATH {
+        show_window(app);
+        let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
+        return;
     }
-    if let Some(h) = app.get_webview_window(hub_window::LABEL) {
-        let _ = h.hide();
+    if path == "/" {
+        show_mixtape(app);
+        return;
+    }
+    let snap = app.state::<Handles>().snapshot();
+    let Some(url) = snap.hub_url() else {
+        reset_hub_if_unpaired(app, None);
+        show_window(app);
+        return;
+    };
+    if let Err(e) = hub_window::show_path(app, &url, snap.client_id(), path) {
+        eprintln!("mixtape: couldn't open hub path {path:?}: {e}");
+        show_mixtape(app);
+    }
+}
+
+/// Reveals the local `"main"` (`"This machine"`) child webview inside the single OS window
+/// and hides the `"hub"` child webview with zero OS window flash.
+pub(crate) fn show_window(app: &AppHandle) {
+    let Some(shell) = present_shell(app) else {
+        return;
+    };
+    if let Some(main_wv) = app.get_webview(MAIN_LABEL) {
+        sync_webview_to_shell(&shell, &main_wv);
+        let _ = main_wv.show();
+        if let Some(hub_wv) = app.get_webview(hub_window::LABEL) {
+            let _ = hub_wv.hide();
+        }
+        let _ = main_wv.set_focus();
     }
 }
 
 fn refresh_tray(app: &AppHandle) {
+    let shared = app.state::<Handles>();
+    let snap = shared.snapshot();
+    let hub = snap.hub_url();
+    reset_hub_if_unpaired(app, hub.as_deref());
     let (Some(items), Some(tray)) = (app.try_state::<TrayItems>(), app.tray_by_id("main")) else {
         return;
     };
-    let shared = app.state::<Handles>();
-    let snap = shared.snapshot();
     let syncing = shared.syncing.load(Ordering::SeqCst);
     let headline = snap.headline(syncing);
-    let hub = snap.hub_url();
     let host = hub.as_deref().map(status::display_host);
     let machine = snap.pairing.as_ref().map(|p| p.machine.clone());
     let key = format!("{headline}|{host:?}|{machine:?}|{syncing}");
@@ -590,7 +731,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "open" => show_mixtape(app),
             "machine" => {
                 show_window(app);
-                let _ = app.emit("show-dashboard", ());
+                let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
             }
             "hub" => {
                 let url = app.state::<Handles>().snapshot().hub_url();
@@ -618,6 +759,76 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Builds the single OS window (`"shell"`) and attaches the local `"main"` child webview.
+fn build_shell_window(app: &tauri::App) -> tauri::Result<()> {
+    let shell = WindowBuilder::new(app, SHELL_LABEL)
+        .title("Mixtape")
+        .inner_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
+        .resizable(true)
+        .center()
+        .visible(false)
+        .build()?;
+
+    let main_wv = shell.add_child(
+        WebviewBuilder::new(MAIN_LABEL, WebviewUrl::App("index.html".into())).auto_resize(),
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT),
+    )?;
+    let _ = main_wv.hide();
+    Ok(())
+}
+
+/// Handles single-instance activation or binds the control socket on Unix.
+///
+/// Returns `None` when an already-running instance handled the activation and this process
+/// should exit `0` cleanly.
+#[cfg(unix)]
+fn acquire_control_socket(
+    home: &std::path::Path,
+    initial_path: &str,
+) -> Option<(
+    Option<std::os::unix::net::UnixListener>,
+    control_socket::ControlSocketGuard,
+)> {
+    let socket_path = control_socket::default_socket_path(home);
+    if control_socket::try_activate_existing(&socket_path, initial_path) {
+        return None;
+    }
+    match control_socket::bind_listener(&socket_path) {
+        Ok((listener, guard)) => Some((Some(listener), guard)),
+        Err(err) => {
+            // Another instance may have won the bind race between probe and bind.
+            if control_socket::try_activate_existing(&socket_path, initial_path) {
+                return None;
+            }
+            eprintln!("mixtape: control socket unavailable: {err}");
+            Some((None, control_socket::ControlSocketGuard::empty()))
+        }
+    }
+}
+
+fn handle_window_event(window: &Window, event: &WindowEvent) {
+    match event {
+        // On non-Linux (macOS/Windows), keep both isolated child webviews synced in logical
+        // coordinates on resize and display scale changes. On Linux/Wayland, GTK's
+        // WebviewContainer + `.auto_resize()` owns child bounds so CSD ratios stay intact.
+        #[cfg(not(target_os = "linux"))]
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+            if window.label() == SHELL_LABEL =>
+        {
+            sync_child_bounds(window);
+        }
+        // Closing the unified window keeps Mixtape in the tray; Quit is in the tray's
+        // menu. The transient local passkey PIN modal closes normally and fails closed.
+        WindowEvent::CloseRequested { api, .. } if window.label() != passkey_prompt::LABEL => {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+        _ => {}
+    }
+}
+
 /// Starts the app.
 ///
 /// # Panics
@@ -627,13 +838,37 @@ pub fn run() {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .expect("HOME is set");
+
+    let args: Vec<String> = std::env::args().collect();
+    let requested_path = match control_socket::parse_open_path_arg(&args) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("mixtape: {e}");
+            None
+        }
+    };
+    let initial_path = requested_path.as_deref().unwrap_or("/");
+
+    #[cfg(unix)]
+    let Some((control_listener, control_guard)) = acquire_control_socket(&home, initial_path)
+    else {
+        return;
+    };
+    #[cfg(not(unix))]
+    let control_guard = control_socket::ControlSocketGuard::empty();
+
     let shared: Handles = Arc::new(Shared {
         files: Files::new(&home),
         home,
         syncing: AtomicBool::new(false),
         passkeys: Mutex::new(None),
     });
-    tauri::Builder::default()
+    let startup_path = requested_path;
+
+    #[cfg(unix)]
+    let listener_slot = Mutex::new(control_listener);
+
+    let app = tauri::Builder::default()
         .manage(shared)
         .invoke_handler(tauri::generate_handler![
             get_status,
@@ -657,9 +892,27 @@ pub fn run() {
             passkey_prompt_submit,
             passkey_prompt_cancel,
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            build_shell_window(app)?;
             build_tray(app.handle())?;
-            show_mixtape(app.handle());
+            if let Some(ref path) = startup_path {
+                open_hub_path_or_default(app.handle(), path);
+            } else {
+                show_mixtape(app.handle());
+            }
+
+            #[cfg(unix)]
+            if let Some(listener) = listener_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let control_handle = app.handle().clone();
+                control_socket::spawn_listener(listener, move |path| {
+                    open_hub_path_or_default(&control_handle, &path);
+                });
+            }
+
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 loop {
@@ -669,16 +922,19 @@ pub fn run() {
             });
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // Closing the dashboard or hub keeps Mixtape in the tray; Quit is in the tray's
-            // menu. The transient local passkey PIN modal closes normally and fails closed.
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && window.label() != passkey_prompt::LABEL
-            {
-                api.prevent_close();
-                let _ = window.hide();
-            }
-        })
-        .run(tauri::generate_context!())
+        .on_window_event(handle_window_event)
+        .build(tauri::generate_context!())
         .expect("Mixtape's window to start");
+
+    app.run(move |app_handle, event| match event {
+        RunEvent::Exit => control_guard.cleanup(),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => show_mixtape(app_handle),
+        _ => {
+            let _ = app_handle;
+        }
+    });
 }

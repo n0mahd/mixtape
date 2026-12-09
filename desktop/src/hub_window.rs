@@ -1,23 +1,24 @@
-//! The hub itself in the app's main window: the same pages as in a browser, loaded from
-//! the paired hub's own address.
+//! The hub itself inside the app's single OS window (`"shell"`): the same pages as in a
+//! browser, loaded from the paired hub's own address in an isolated child webview (`"hub"`).
 //!
 //! Security boundary:
-//! - The `hub` window receives ONLY the scoped `hub-passkey` Tauri v2 capability
-//!   (`desktop/capabilities/hub-passkey.json`: `passkey_status`, `passkey_create`,
-//!   `passkey_get`, `install_linux_passkey_helper` — zero `core:*`, shell, fs, opener, or
-//!   dashboard permissions).
+//! - The `hub` child webview receives ONLY the scoped `hub-passkey` Tauri v2 capability
+//!   (`desktop/capabilities/hub-passkey.json`, targeted strictly via `"webviews": ["hub"]`
+//!   with NO `"windows"` entry: `passkey_status`, `passkey_create`, `passkey_get`,
+//!   `install_linux_passkey_helper` — zero `core:*`, shell, fs, opener, or dashboard
+//!   permissions).
 //! - Every passkey IPC call fails closed in Rust unless `webview.label() == "hub"` AND
 //!   `webview.url()` matches the exact paired hub origin (`scheme + host + port`).
-//! - The window stays on the paired hub's origin: any link elsewhere, or one opening a
+//! - The webview stays on the paired hub's origin: any link elsewhere, or one opening a
 //!   new window, goes to the system browser instead.
 //! - Native WebAuthn passkeys run through the scoped Tauri IPC shim injected into the
-//!   `hub` window's top frame; when no local passkey matches, `NoLocalCredential` allows
+//!   `hub` webview's top frame; when no local passkey matches, `NoLocalCredential` allows
 //!   `passkey.js` to fall back cleanly to the system browser hand-off.
 
 use std::sync::Mutex;
 
-use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Emitter, Manager, Url, Webview, WebviewUrl, WebviewWindowBuilder};
+use tauri::webview::{NewWindowResponse, WebviewBuilder};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
 
 use crate::browser;
 use crate::passkey::{BackendKind, PasskeyError, PasskeyStore};
@@ -72,7 +73,7 @@ pub fn user_agent(client_id: Option<&str>) -> String {
 /// When `path` is not a plain relative path or `origin` is invalid.
 pub fn hub_path_url(origin: &str, path: &str) -> Result<Url, String> {
     if !path.starts_with('/')
-        || path.starts_with("//")
+        || path.contains("//")
         || !path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
@@ -177,34 +178,35 @@ fn elsewhere(url: &Url) {
 fn open_this_machine(app: &AppHandle, url: &Url) {
     crate::app::show_window(app);
     if url.fragment() == Some("browser-signins") {
-        let _ = app.emit("focus-cookies", ());
+        let _ = app.emit_to(crate::app::MAIN_LABEL, "focus-cookies", ());
     } else {
-        let _ = app.emit("show-dashboard", ());
+        let _ = app.emit_to(crate::app::MAIN_LABEL, "show-dashboard", ());
     }
 }
 
-/// Destroys an existing hub window (for example after re-pairing or switching hubs) and
-/// clears the bound hub origin so the next [`show`] opens fresh.
+/// Closes an existing `hub` child webview (for example after re-pairing or switching hubs)
+/// and clears the bound hub origin so the next [`show`] opens fresh inside `"shell"`.
 pub fn reset(app: &AppHandle) {
     set_active_origin(None);
-    if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.destroy();
+    if let Some(wv) = app.get_webview(LABEL) {
+        let _ = wv.close();
     }
 }
 
-/// Shows the hub window, opening it at `origin` the first time.
+/// Shows the `hub` child webview inside the single OS window, creating it at `origin` the
+/// first time.
 ///
 /// # Errors
-/// When the window can't be made.
+/// When the child webview can't be created or shown.
 pub fn show(app: &AppHandle, origin: &str, client_id: Option<&str>) -> tauri::Result<()> {
     show_url(app, origin, client_id, None)
 }
 
-/// Navigates the desktop hub window to a validated same-origin `path` (such as `/cookies`)
-/// and focuses it, creating the window if needed.
+/// Navigates the `hub` child webview to a validated same-origin `path` (such as `/cookies`)
+/// and reveals it inside the single OS window, creating the child webview if needed.
 ///
 /// # Errors
-/// When `path` is invalid or the hub window can't be opened/navigated.
+/// When `path` is invalid or the hub webview can't be opened/navigated.
 pub fn show_path(
     app: &AppHandle,
     origin: &str,
@@ -213,7 +215,7 @@ pub fn show_path(
 ) -> Result<(), String> {
     let url = hub_path_url(origin, path)?;
     show_url(app, origin, client_id, Some(url))
-        .map_err(|e| format!("Couldn't open the hub window: {e}"))
+        .map_err(|e| format!("Couldn't open the hub view: {e}"))
 }
 
 fn show_url(
@@ -227,17 +229,20 @@ fn show_url(
     let rp_id = parsed_origin
         .host_str()
         .map_or_default(str::to_ascii_lowercase);
-    if let Some(w) = app.get_webview_window(LABEL) {
+    let shell = crate::app::present_shell(app).ok_or(tauri::Error::WebviewNotFound)?;
+
+    if let Some(wv) = app.get_webview(LABEL) {
         if active_origin().as_deref() == Some(canonical_origin.as_str()) {
             if let Some(url) = target {
-                w.navigate(url)?;
+                wv.navigate(url)?;
             }
-            let _ = w.unminimize();
-            w.show()?;
-            return w.set_focus();
+            crate::app::sync_webview_to_shell(&shell, &wv);
+            wv.show()?;
+            crate::app::hide_main_webview(app);
+            return wv.set_focus();
         }
         // Origin changed externally (for example, re-pairing from CLI): reset so the
-        // window and its init script bind cleanly to the new hub origin.
+        // child webview and its init script bind cleanly to the new hub origin.
         reset(app);
     }
     let url = target.unwrap_or(parsed_origin);
@@ -252,13 +257,11 @@ fn show_url(
             (s.active_backend(), s.credential_backend_for(&rp_id, &[]))
         });
     let init_script = build_passkey_init_script(&canonical_origin, backend, credential_backend);
+    let (width, height) = crate::app::child_logical_size(app, &shell);
 
     set_active_origin(Some(canonical_origin));
-    let built = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
-        .title("Mixtape")
-        .inner_size(1240.0, 820.0)
-        .min_inner_size(400.0, 560.0)
-        .center()
+    let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
+        .auto_resize()
         .user_agent(&ua)
         .initialization_script(init_script)
         .on_navigation(move |url| {
@@ -279,17 +282,24 @@ fn show_url(
             }
             elsewhere(&url);
             NewWindowResponse::Deny
-        })
-        .build();
+        });
 
-    let window = match built {
+    let built = shell.add_child(
+        builder,
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(width, height),
+    );
+
+    let webview = match built {
         Ok(w) => w,
         Err(e) => {
             set_active_origin(None);
             return Err(e);
         }
     };
-    window.set_focus()
+    let _ = webview.show();
+    crate::app::hide_main_webview(app);
+    webview.set_focus()
 }
 
 const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
@@ -715,6 +725,7 @@ mod tests {
             "",
             "cookies",
             "//evil.example/cookies",
+            "/skills//extra",
             "/cookies?a=1",
             "/cookies#frag",
             "/cookies/..",

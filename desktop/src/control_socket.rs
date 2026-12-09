@@ -1,0 +1,644 @@
+//! Single-instance Unix control socket for Mixtape Desktop.
+//!
+//! When `mixtape-desktop` starts, it first tries to connect to an already-running instance's
+//! control socket and send `open <path>\n`. If a live instance responds `ok\n`, the second
+//! process exits `0` cleanly instead of creating a duplicate tray icon and window.
+//!
+//! External callers (such as `mxtp t3-overlay`'s `Open Hub` button) use the exact same
+//! socket path (`$XDG_RUNTIME_DIR/mixtape-desktop.sock`, falling back to
+//! `$XDG_STATE_HOME/mixtape-desktop/control.sock` or
+//! `~/.local/state/mixtape-desktop/control.sock`) to focus and navigate the running desktop
+//! app without spawning duplicates.
+//!
+//! Security boundary (pure safe Rust, `#![forbid(unsafe_code)]`):
+//! - Socket file is created with mode `0600` inside a user-owned, non-group/world-writable
+//!   directory (`0700` when created by us), enforcing same-UID access at the kernel VFS layer.
+//! - Stale socket recovery refuses to unlink symlinks, regular files, directories, or sockets
+//!   owned by another UID.
+//! - Wire commands are capped at 512 bytes with a 2-second read timeout and accept ONLY
+//!   `open\n` or `open /<safe-rel-path>\n` (ASCII alphanumeric, `/`, `-`, `_`; no `..`, `//`,
+//!   `\`, NUL, or control characters).
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::time::Duration;
+
+/// Maximum accepted wire command length in bytes (including trailing newline).
+pub const MAX_COMMAND_BYTES: usize = 512;
+
+/// Maximum accepted open path length in bytes.
+const MAX_PATH_BYTES: usize = 256;
+
+/// Read and write timeout for each control socket client connection.
+#[cfg(unix)]
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Resolves the control socket path from `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`, and `$HOME`.
+///
+/// Order:
+/// 1. `$XDG_RUNTIME_DIR/mixtape-desktop.sock` when `$XDG_RUNTIME_DIR` is set and absolute.
+/// 2. `$XDG_STATE_HOME/mixtape-desktop/control.sock` when `$XDG_STATE_HOME` is set and absolute.
+/// 3. `<home>/.local/state/mixtape-desktop/control.sock`.
+#[must_use]
+pub fn resolve_socket_path(
+    home: &Path,
+    xdg_runtime_dir: Option<&OsStr>,
+    xdg_state_home: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(dir) = xdg_runtime_dir.map(Path::new).filter(|p| p.is_absolute()) {
+        return dir.join("mixtape-desktop.sock");
+    }
+    if let Some(dir) = xdg_state_home.map(Path::new).filter(|p| p.is_absolute()) {
+        return dir.join("mixtape-desktop").join("control.sock");
+    }
+    home.join(".local/state/mixtape-desktop/control.sock")
+}
+
+/// Resolves the default control socket path using the process environment.
+#[must_use]
+pub fn default_socket_path(home: &Path) -> PathBuf {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    let state_home = std::env::var_os("XDG_STATE_HOME");
+    resolve_socket_path(home, runtime_dir.as_deref(), state_home.as_deref())
+}
+
+/// Validates a relative hub path (such as `/` or `/skills`).
+///
+/// Strictly rejects empty strings, non-`/` prefixes, `..`, `//`, `\`, query/fragment
+/// delimiters, spaces, control characters, and anything outside `[A-Za-z0-9/_-]`.
+///
+/// # Errors
+/// Returns a static error reason if the path is invalid.
+pub fn validate_open_path(path: &str) -> Result<&str, &'static str> {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
+        return Err("invalid path length");
+    }
+    if !path.starts_with('/') {
+        return Err("path must start with /");
+    }
+    if path.contains("//") || path.contains("..") || path.contains('\\') {
+        return Err("path contains disallowed sequence");
+    }
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
+    {
+        return Err("path contains disallowed character");
+    }
+    Ok(path)
+}
+
+/// Parses a single wire command received on the control socket.
+///
+/// Accepts ONLY `open\n` (normalized to `"/"`) or `open /<safe-rel-path>\n` (optional `\r\n`).
+///
+/// # Errors
+/// Returns a static error reason if the command is malformed or unsafe.
+pub fn parse_command(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > MAX_COMMAND_BYTES {
+        return Err("command too long");
+    }
+    let line = raw
+        .strip_suffix('\n')
+        .map_or(raw, |s| s.strip_suffix('\r').unwrap_or(s));
+    if line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("command contains control characters");
+    }
+    if line == "open" {
+        return Ok("/".to_owned());
+    }
+    let Some(rest) = line.strip_prefix("open ") else {
+        return Err("unsupported command");
+    };
+    let valid = validate_open_path(rest)?;
+    Ok(valid.to_owned())
+}
+
+/// Parses an optional `--open-path <path>` or `--open-path=<path>` CLI flag.
+///
+/// # Errors
+/// Returns an error string when `--open-path` is provided without a valid relative hub path.
+pub fn parse_open_path_arg<S: AsRef<str>>(args: &[S]) -> Result<Option<String>, String> {
+    let mut iter = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = iter.next() {
+        if arg == "--open-path" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "Missing value for --open-path.".to_owned())?;
+            let valid = validate_open_path(value)
+                .map_err(|_| format!("Invalid --open-path value: {value:?}"))?;
+            return Ok(Some(valid.to_owned()));
+        }
+        if let Some(value) = arg.strip_prefix("--open-path=") {
+            let valid = validate_open_path(value)
+                .map_err(|_| format!("Invalid --open-path value: {value:?}"))?;
+            return Ok(Some(valid.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Guard that removes the bound Unix control socket file on clean exit.
+#[derive(Debug, Default)]
+pub struct ControlSocketGuard {
+    path: Mutex<Option<PathBuf>>,
+}
+
+impl ControlSocketGuard {
+    /// Creates an empty no-op guard (used when socket binding was skipped or failed).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            path: Mutex::new(None),
+        }
+    }
+
+    #[cfg(unix)]
+    const fn new(path: PathBuf) -> Self {
+        Self {
+            path: Mutex::new(Some(path)),
+        }
+    }
+
+    /// Removes the bound socket file if still present and owned as a socket.
+    pub fn cleanup(&self) {
+        let path = self
+            .path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        #[cfg(unix)]
+        if let Some(path) = path {
+            use std::os::unix::fs::FileTypeExt as _;
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_socket()
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+}
+
+impl Drop for ControlSocketGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::os::unix::fs::{
+        DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
+        PermissionsExt as _,
+    };
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+
+    use super::{
+        ControlSocketGuard, MAX_COMMAND_BYTES, SOCKET_IO_TIMEOUT, parse_command, validate_open_path,
+    };
+
+    /// Discovers our effective UID without `unsafe` FFI calls.
+    fn current_uid(probe_dir: &Path) -> std::io::Result<u32> {
+        #[cfg(target_os = "linux")]
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return Ok(meta.uid());
+        }
+        let mut rnd = [0_u8; 8];
+        let _ = getrandom::fill(&mut rnd);
+        let suffix = u64::from_ne_bytes(rnd);
+        let probe = probe_dir.join(format!(
+            ".mixtape-uid-probe-{}-{suffix:016x}",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&probe)?;
+        let uid = file.metadata().map(|m| m.uid());
+        drop(file);
+        let _ = fs::remove_file(&probe);
+        uid
+    }
+
+    /// Ensures the socket's parent directory exists, is a real directory owned by the current
+    /// user, and is not group- or world-writable.
+    fn prepare_parent_dir(socket_path: &Path) -> Result<(u32, ()), String> {
+        let parent = socket_path
+            .parent()
+            .ok_or_else(|| "Control socket path has no parent directory.".to_owned())?;
+        let created = if parent.exists() {
+            false
+        } else {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
+            true
+        };
+        let meta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("Couldn't inspect {}: {e}", parent.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing control socket in non-directory {}",
+                parent.display()
+            ));
+        }
+        let my_uid = current_uid(parent)
+            .map_err(|e| format!("Couldn't verify current UID in {}: {e}", parent.display()))?;
+        if meta.uid() != my_uid {
+            return Err(format!(
+                "Refusing control socket in directory {} owned by UID {} (expected {my_uid})",
+                parent.display(),
+                meta.uid()
+            ));
+        }
+        if created || parent.file_name().is_some_and(|n| n == "mixtape-desktop") {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let refreshed = fs::symlink_metadata(parent)
+            .map_err(|e| format!("Couldn't re-check {}: {e}", parent.display()))?;
+        if refreshed.permissions().mode() & 0o022 != 0 {
+            return Err(format!(
+                "Refusing control socket in group/world-writable directory {}",
+                parent.display()
+            ));
+        }
+        Ok((my_uid, ()))
+    }
+
+    /// Attempts to notify an already-running instance on `socket_path` to open `open_path`.
+    ///
+    /// Returns `true` when an existing instance accepted the command and replied `ok\n`.
+    #[must_use]
+    pub fn try_activate_existing(socket_path: &Path, open_path: &str) -> bool {
+        let Ok(valid_path) = validate_open_path(open_path) else {
+            return false;
+        };
+        let Ok(mut stream) = UnixStream::connect(socket_path) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+        let cmd = format!("open {valid_path}\n");
+        if stream.write_all(cmd.as_bytes()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let mut resp = [0_u8; 32];
+        match stream.read(&mut resp) {
+            Ok(n) if n > 0 => resp[..n].starts_with(b"ok\n") || resp[..n] == *b"ok",
+            _ => false,
+        }
+    }
+
+    /// Binds a `0600` Unix control socket at `socket_path`, safely recovering a stale socket
+    /// owned by the current UID if `connect` returns `ConnectionRefused`.
+    ///
+    /// # Errors
+    /// Returns an error if another live instance is listening, the path is occupied by a
+    /// non-socket/symlink/other-user file, or the listener cannot be bound.
+    pub fn bind_listener(socket_path: &Path) -> Result<(UnixListener, ControlSocketGuard), String> {
+        let (my_uid, ()) = prepare_parent_dir(socket_path)?;
+
+        match fs::symlink_metadata(socket_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                    return Err(format!(
+                        "Refusing to replace non-socket at {}",
+                        socket_path.display()
+                    ));
+                }
+                if meta.uid() != my_uid {
+                    return Err(format!(
+                        "Refusing to replace socket owned by UID {} at {}",
+                        meta.uid(),
+                        socket_path.display()
+                    ));
+                }
+                match UnixStream::connect(socket_path) {
+                    Ok(_) => {
+                        return Err(format!(
+                            "Another Mixtape Desktop instance is already listening on {}",
+                            socket_path.display()
+                        ));
+                    }
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                        fs::remove_file(socket_path).map_err(|rem| {
+                            format!(
+                                "Couldn't remove stale socket {}: {rem}",
+                                socket_path.display()
+                            )
+                        })?;
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "Couldn't probe existing socket {}: {e}",
+                            socket_path.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Couldn't inspect socket path {}: {e}",
+                    socket_path.display()
+                ));
+            }
+        }
+
+        let listener = UnixListener::bind(socket_path)
+            .map_err(|e| format!("Couldn't bind {}: {e}", socket_path.display()))?;
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            let _ = fs::remove_file(socket_path);
+            format!("Couldn't chmod 0600 {}: {e}", socket_path.display())
+        })?;
+        Ok((listener, ControlSocketGuard::new(socket_path.to_path_buf())))
+    }
+
+    /// Handles a single accepted client connection: enforces the 2s timeout and 512-byte cap,
+    /// validates the command, invokes `on_open`, and replies `ok\n` or `err\n`.
+    pub fn handle_connection<F>(mut stream: UnixStream, on_open: &F)
+    where
+        F: Fn(String),
+    {
+        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+
+        let mut buf = Vec::with_capacity(64);
+        let mut byte = [0_u8; 1];
+        let mut overflow = false;
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if buf.len() >= MAX_COMMAND_BYTES {
+                        overflow = true;
+                        break;
+                    }
+                    buf.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        if overflow {
+            let _ = stream.write_all(b"err\n");
+            let _ = stream.flush();
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            let _ = stream.write_all(b"err\n");
+            let _ = stream.flush();
+            return;
+        };
+        if let Ok(path) = parse_command(text) {
+            on_open(path);
+            let _ = stream.write_all(b"ok\n");
+            let _ = stream.flush();
+        } else {
+            let _ = stream.write_all(b"err\n");
+            let _ = stream.flush();
+        }
+    }
+
+    /// Spawns a background listener thread that serves control commands until the process exits.
+    pub fn spawn_listener<F>(listener: UnixListener, on_open: F)
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(stream) = incoming else {
+                    continue;
+                };
+                handle_connection(stream, &on_open);
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+pub use unix_impl::{bind_listener, handle_connection, spawn_listener, try_activate_existing};
+
+#[cfg(not(unix))]
+#[must_use]
+pub fn try_activate_existing(_socket_path: &Path, _open_path: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_path_resolution_prefers_runtime_dir_then_state_home_then_home() {
+        let home = Path::new("/home/alice");
+
+        assert_eq!(
+            resolve_socket_path(
+                home,
+                Some(OsStr::new("/run/user/1000")),
+                Some(OsStr::new("/home/alice/.state")),
+            ),
+            PathBuf::from("/run/user/1000/mixtape-desktop.sock")
+        );
+        assert_eq!(
+            resolve_socket_path(home, None, Some(OsStr::new("/var/tmp/alice-state"))),
+            PathBuf::from("/var/tmp/alice-state/mixtape-desktop/control.sock")
+        );
+        assert_eq!(
+            resolve_socket_path(home, None, None),
+            PathBuf::from("/home/alice/.local/state/mixtape-desktop/control.sock")
+        );
+        // Empty or relative XDG vars are ignored cleanly.
+        assert_eq!(
+            resolve_socket_path(home, Some(OsStr::new("relative/run")), Some(OsStr::new(""))),
+            PathBuf::from("/home/alice/.local/state/mixtape-desktop/control.sock")
+        );
+    }
+
+    #[test]
+    fn parse_open_path_arg_supports_separate_and_equals_forms() {
+        assert_eq!(parse_open_path_arg(&["mixtape-desktop"]).unwrap(), None);
+        assert_eq!(
+            parse_open_path_arg(&["mixtape-desktop", "--open-path", "/skills"]).unwrap(),
+            Some("/skills".to_owned())
+        );
+        assert_eq!(
+            parse_open_path_arg(&["mixtape-desktop", "--open-path=/settings"]).unwrap(),
+            Some("/settings".to_owned())
+        );
+        assert!(parse_open_path_arg(&["mixtape-desktop", "--open-path"]).is_err());
+        assert!(parse_open_path_arg(&["mixtape-desktop", "--open-path", "/../etc"]).is_err());
+        assert!(parse_open_path_arg(&["mixtape-desktop", "--open-path=//evil.test"]).is_err());
+    }
+
+    #[test]
+    fn parse_command_accepts_only_safe_open_commands() {
+        assert_eq!(parse_command("open\n"), Ok("/".to_owned()));
+        assert_eq!(parse_command("open\r\n"), Ok("/".to_owned()));
+        assert_eq!(parse_command("open /\n"), Ok("/".to_owned()));
+        assert_eq!(parse_command("open /skills\n"), Ok("/skills".to_owned()));
+        assert_eq!(
+            parse_command("open /browser-signins\n"),
+            Ok("/browser-signins".to_owned())
+        );
+        assert_eq!(
+            parse_command("open /mcp/server_1\n"),
+            Ok("/mcp/server_1".to_owned())
+        );
+        assert_eq!(
+            parse_command("open /_desktop/this-machine\n"),
+            Ok("/_desktop/this-machine".to_owned())
+        );
+
+        for bad in [
+            "",
+            "\n",
+            "quit\n",
+            "open \n",
+            "open skills\n",
+            "open //evil.example/skills\n",
+            "open /skills//extra\n",
+            "open /../etc/passwd\n",
+            "open /skills/..\n",
+            "open /skills\\bad\n",
+            "open /skills?x=1\n",
+            "open /skills#frag\n",
+            "open /skills extra\n",
+            " open /\n",
+            "open /skills\0\n",
+            "open /skills\x1b\n",
+            "open /\t\n",
+        ] {
+            assert!(parse_command(bad).is_err(), "accepted {bad:?}");
+        }
+        let too_long = format!("open /{}\n", "a".repeat(MAX_COMMAND_BYTES));
+        assert!(parse_command(&too_long).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_instance_round_trip_and_rejected_commands() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, mpsc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("mixtape-desktop").join("control.sock");
+        let (listener, guard) = bind_listener(&sock).unwrap();
+
+        // Permissions enforced: 0700 parent dir and 0600 socket file.
+        assert_eq!(
+            std::fs::metadata(sock.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(Mutex::new(tx));
+        spawn_listener(listener, move |path| {
+            let _ = tx.lock().unwrap().send(path);
+        });
+
+        // 1. Valid activation via try_activate_existing returns true and delivers path.
+        assert!(try_activate_existing(&sock, "/skills"));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "/skills".to_owned()
+        );
+
+        // 2. Plain `open\n` normalizes to "/".
+        let mut s = UnixStream::connect(&sock).unwrap();
+        s.write_all(b"open\n").unwrap();
+        let mut out = [0_u8; 16];
+        let n = s.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"ok\n");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "/".to_owned()
+        );
+
+        // 3. Invalid / oversized commands reply `err\n` and never invoke the callback.
+        for bad in [
+            b"open /../secret\n".as_slice(),
+            b"open //evil.test\n".as_slice(),
+            b"quit\n".as_slice(),
+        ] {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.write_all(bad).unwrap();
+            let n = s.read(&mut out).unwrap();
+            assert_eq!(&out[..n], b"err\n");
+        }
+        let oversized = format!("open /{}\n", "a".repeat(MAX_COMMAND_BYTES + 32));
+        let mut s = UnixStream::connect(&sock).unwrap();
+        s.write_all(oversized.as_bytes()).unwrap();
+        let n = s.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"err\n");
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+        // 4. Binding a second listener while one is live fails cleanly.
+        assert!(bind_listener(&sock).is_err());
+
+        // 5. Cleanup removes the socket file.
+        guard.cleanup();
+        assert!(!sock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_socket_is_recovered_but_regular_file_and_symlink_are_refused() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("mixtape-desktop");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Stale Unix socket (bound then dropped without unlink) is safely recovered.
+        let stale = dir.join("stale.sock");
+        {
+            let _dead = UnixListener::bind(&stale).unwrap();
+        }
+        assert!(stale.exists());
+        assert!(!try_activate_existing(&stale, "/"));
+        let (_listener, guard) = bind_listener(&stale).unwrap();
+        assert!(stale.exists());
+        drop(guard);
+        assert!(!stale.exists());
+
+        // 2. Regular file at socket path is refused and NEVER deleted.
+        let regular = dir.join("regular.sock");
+        std::fs::write(&regular, "keep-me").unwrap();
+        assert!(bind_listener(&regular).is_err());
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "keep-me");
+
+        // 3. Symlink at socket path is refused and NEVER deleted.
+        let link = dir.join("link.sock");
+        symlink(&regular, &link).unwrap();
+        assert!(bind_listener(&link).is_err());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "keep-me");
+    }
+}

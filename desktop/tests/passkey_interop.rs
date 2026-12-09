@@ -501,13 +501,15 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
         &std::fs::read_to_string(root.join("capabilities/default.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(default_cap["windows"], serde_json::json!(["main"]));
+    assert!(default_cap.get("windows").is_none());
+    assert_eq!(default_cap["webviews"], serde_json::json!(["main"]));
 
     let hub_cap: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("capabilities/hub-passkey.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(hub_cap["windows"], serde_json::json!(["hub"]));
+    assert!(hub_cap.get("windows").is_none());
+    assert_eq!(hub_cap["webviews"], serde_json::json!(["hub"]));
     assert_eq!(hub_cap["local"], serde_json::json!(false));
     assert_eq!(
         hub_cap["permissions"],

@@ -44,7 +44,7 @@ sha2 = "0.11"
 # Only what the window and tray use: no runtime ACL changes and no opener plugin
 # (src/browser.rs opens checked addresses with the system's own command). `dbus` stays:
 # without it the window can't read the desktop's dark or light setting on Linux.
-tauri = { version = "2.13", default-features = false, features = ["wry", "compression", "dbus", "tray-icon", "image-png", "x11", "common-controls-v6"] }
+tauri = { version = "2.13", default-features = false, features = ["wry", "compression", "dbus", "tray-icon", "image-png", "x11", "common-controls-v6", "unstable"] }
 toml = "1"
 zeroize = { version = "1", features = ["derive"] }
 

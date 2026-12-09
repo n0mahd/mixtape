@@ -15,8 +15,8 @@
   var parsed = null;
 
   function $(id) { return document.getElementById(id); }
-  function show(el, on) { el.hidden = !on; }
-  function text(el, value) { el.textContent = value == null ? "" : String(value); }
+  function show(el, on) { if (el) el.hidden = !on; }
+  function text(el, value) { if (el) el.textContent = value == null ? "" : String(value); }
 
   // ---------------------------------------------------------------- theme
   function applyTheme(choice) {
@@ -91,18 +91,30 @@
   }
 
   // ---------------------------------------------------------------- status
+  function setLedBadge(el, wordEl, s) {
+    if (!el) return;
+    el.setAttribute("data-led", s.led);
+    text(wordEl, ledWord(s.led));
+    el.title = s.headline;
+  }
+
   function render(s) {
     status = s;
-    var led = $("led");
-    led.setAttribute("data-led", s.led);
-    text($("led-word"), ledWord(s.led));
-    led.title = s.headline;
-    text($("who-sub"), s.paired && s.machine_name
+    var subText = s.paired && s.machine_name
       ? s.machine_name + (s.hub_host ? " · " + s.hub_host : "")
-      : "This machine");
+      : "This machine";
+
+    setLedBadge($("led"), $("led-word"), s);
+    setLedBadge($("dash-led"), $("dash-led-word"), s);
+    setLedBadge($("rail-led"), $("rail-led-word"), s);
+    text($("who-sub"), subText);
+    text($("dash-sub"), s.paired && s.machine_name ? subText : "");
 
     var onboarding = !s.paired || onboardingForced;
-    show($("top-nav"), !onboarding && !!s.hub_url);
+    var showRail = !onboarding && !!s.hub_url;
+    document.body.classList.toggle("is-onboarding", !showRail);
+    show($("app-rail"), showRail);
+    show($("onboarding-top"), !showRail);
     show($("onboarding"), onboarding);
     show($("dashboard"), !onboarding);
     show($("no-mxtp"), !s.mxtp_found);
@@ -116,7 +128,7 @@
     var focused = !!(cookiesFocused && s && s.paired && !onboardingForced);
     dash.classList.toggle("cookies-focus", focused);
     show($("cookies-focus-footer"), focused);
-    text($("view-context"), focused ? "Browser sign-ins" : "This machine");
+    text($("dash-title"), focused ? "Browser sign-ins" : "This machine");
     text($("cookies-heading"), focused
       ? (s.machine_name ? "Browser sign-ins on " + s.machine_name : "Browser sign-ins on this machine")
       : "Browser sign-ins");
@@ -151,7 +163,6 @@
 
     var syncing = s.led === "syncing";
     busy($("sync-go"), syncing || !s.mxtp_found, syncing ? "Syncing…" : "Sync now");
-    $("act-hub").disabled = !s.hub_url;
     $("act-cli").disabled = !s.mxtp_found;
 
     var c = s.cookies || { source: false, sink: false, cdp_port: 9223 };
@@ -382,15 +393,40 @@
 
   function renderT3Overlay(s) {
     var o = s && s.t3_overlay;
-    var detected = !!(o && o.t3_detected);
-    show($("t3-overlay-card"), detected);
-    if (!detected) return;
+    var detected = !!(o && (o.t3_detected || o.t3_installed));
+    var card = $("t3-overlay-card");
+    var promoSlot = $("t3-promo-slot");
+    var calmSlot = $("t3-integrations-slot");
+
+    show(card, detected);
+    if (!detected) {
+      show(promoSlot, false);
+      show(calmSlot, false);
+      return;
+    }
 
     var on = isT3OverlayOn(o);
     if (!on) t3OverlayJustEnabled = false;
 
+    // Promote right near the top of "This machine" when T3 Code is installed and overlay
+    // is not yet enabled; keep calm/compact in the integrations section once enabled.
+    var promote = !on;
+    var targetSlot = promote ? promoSlot : calmSlot;
+    if (card.parentNode !== targetSlot) targetSlot.appendChild(card);
+    show(promoSlot, promote);
+    show(calmSlot, !promote);
+    card.classList.toggle("t3-promo", promote);
+
+    text($("t3-overlay-title"), promote ? "Add Mixtape to T3 Code" : "T3 Code overlay");
+    var desc = $("t3-overlay-desc");
+    text(desc, promote
+      ? "T3 Code is installed — add Mixtape's sidebar directly inside T3 Code in one click."
+      : "Mixtape's sidebar is active inside T3 Code on this machine.");
+    desc.classList.toggle("t3-promo-copy", promote);
+    desc.classList.toggle("muted", !promote);
+
     var pill = $("t3-overlay-pill");
-    text(pill, on ? "On" : "Off");
+    text(pill, on ? "On" : "1-click setup");
     pill.classList.toggle("pill-on", on);
 
     var showFacts = on && !!o.fingerprint;
@@ -405,7 +441,7 @@
     var btn = $("t3-overlay-toggle");
     btn.classList.toggle("primary", !on);
     if (!t3OverlayBusy) {
-      busy(btn, false, on ? "Turn off" : "Turn on");
+      busy(btn, false, on ? "Turn off" : "Add Mixtape to T3 Code");
       btn.disabled = !s.mxtp_found;
     }
   }
@@ -414,13 +450,13 @@
     if (t3OverlayBusy || !status || !status.t3_overlay) return;
     var targetOn = !isT3OverlayOn(status.t3_overlay);
     t3OverlayBusy = true;
-    busy($("t3-overlay-toggle"), true, targetOn ? "Turning on…" : "Turning off…");
+    busy($("t3-overlay-toggle"), true, targetOn ? "Adding to T3 Code…" : "Turning off…");
     invoke("set_t3_overlay", { enabled: targetOn }).then(function (r) {
       if (r.ok) {
         t3OverlayJustEnabled = targetOn;
         show($("t3-overlay-output-wrap"), false);
       } else {
-        output($("t3-overlay-output-wrap"), $("t3-overlay-output"), targetOn ? "Couldn't turn on" : "Couldn't turn off", r);
+        output($("t3-overlay-output-wrap"), $("t3-overlay-output"), targetOn ? "Couldn't add to T3 Code" : "Couldn't turn off", r);
         $("t3-overlay-output-wrap").open = true;
       }
     }, function (e) { toast(errorText(e)); }).then(function () {
@@ -560,7 +596,8 @@
     $("hub-open-first-run").addEventListener("click", function () {
       invoke("open_hub_first_run").catch(function (e) { toast(errorText(e)); });
     });
-    function returnToHub(path) {
+
+    function openHubPath(path) {
       var call = path
         ? invoke("open_hub_path", { path: path })
         : invoke("open_hub");
@@ -569,17 +606,31 @@
       }, function (e) { toast(errorText(e)); });
     }
 
+    // Persistent navigation rail: every Hub item navigates directly inside the single OS window.
+    document.querySelectorAll("[data-hub-path]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        openHubPath(b.getAttribute("data-hub-path"));
+      });
+    });
+    $("nav-this-machine").addEventListener("click", function () {
+      if (cookiesFocused) setCookiesFocus(false);
+      else window.scrollTo(0, 0);
+    });
+    $("rail-led").addEventListener("click", function () {
+      if (cookiesFocused) setCookiesFocus(false);
+      var syncCard = $("sync-card");
+      if (syncCard && syncCard.scrollIntoView) syncCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
     $("sync-go").addEventListener("click", syncNow);
-    $("back-hub").addEventListener("click", function () { returnToHub(null); });
-    $("act-hub").addEventListener("click", function () { returnToHub(null); });
-    $("cookies-done").addEventListener("click", function () { returnToHub(null); });
+    $("cookies-done").addEventListener("click", function () { openHubPath(null); });
     $("show-all-details").addEventListener("click", function () { setCookiesFocus(false); });
     $("act-cli").addEventListener("click", cliStatus);
     $("cookie-source-toggle").addEventListener("click", function () { toggleCookieRole("source"); });
     $("cookie-sink-toggle").addEventListener("click", function () { toggleCookieRole("sink"); });
     $("cookies-launch").addEventListener("click", launchCookieBrowser);
     $("cookies-sync").addEventListener("click", syncCookiesNow);
-    $("cookies-hub").addEventListener("click", function () { returnToHub("/cookies"); });
+    $("cookies-hub").addEventListener("click", function () { openHubPath("/cookies"); });
     $("t3-overlay-toggle").addEventListener("click", toggleT3Overlay);
     $("linux-helper-enable").addEventListener("click", enableLinuxPasskeyHelper);
     $("to-dashboard").addEventListener("click", function () {

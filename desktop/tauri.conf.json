@@ -20,19 +20,7 @@
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "label": "main",
-        "title": "Mixtape \u00b7 This machine",
-        "width": 480,
-        "height": 680,
-        "minWidth": 420,
-        "minHeight": 560,
-        "resizable": true,
-        "center": true,
-        "visible": false
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": {
         "default-src": "'none'",
