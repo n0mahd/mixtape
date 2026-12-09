@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use tokio::sync::mpsc;
 
 use super::OverlayState;
-use super::api::host_allowed;
+use super::api::{host_allowed, is_same_origin_fetch};
 use super::crypto;
 
 /// Request/response header carrying the per-request challenge (request) and instance UUID (response).
@@ -34,6 +34,8 @@ pub const DESKTOP_FRONTEND_PROOF: &str = "x-t3code-frontend-proof";
 pub const DESKTOP_FRONTEND_WATCH_PATH: &str = "/@t3code/desktop-frontend";
 /// Default SSE heartbeat interval (`DESKTOP_FRONTEND_HEARTBEAT_MS = 15_000` in T3 Code).
 pub const DESKTOP_FRONTEND_HEARTBEAT: Duration = Duration::from_secs(15);
+/// Default cold-startup retry budget while T3 Code's backend binds its listener.
+pub const DEFAULT_STARTUP_RETRY_BUDGET: Duration = Duration::from_secs(4);
 /// Maximum buffered response size (`DESKTOP_FRONTEND_MAX_BYTES = 64 MiB` in T3 Code).
 pub const DESKTOP_FRONTEND_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Overlay script path injected into T3's `index.html`.
@@ -150,13 +152,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
 fn extract_challenge(headers: &HeaderMap) -> Option<String> {
     let val = headers.get(DESKTOP_FRONTEND_HEADER)?.to_str().ok()?;
     crypto::valid_challenge(val).then(|| val.to_owned())
-}
-
-fn is_same_origin_fetch(headers: &HeaderMap) -> bool {
-    headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"))
 }
 
 fn apply_security_headers(headers: &mut HeaderMap) {
@@ -355,47 +350,79 @@ enum FetchError {
     Rejected(String),
 }
 
-impl FetchError {
-    fn message(self) -> String {
-        match self {
-            Self::Connect(m) | Self::Rejected(m) => m,
-        }
-    }
-}
-
 async fn fetch_upstream(
     state: &OverlayState,
     path_and_query: &str,
     accept: &str,
 ) -> Result<(StatusCode, String, Vec<u8>), String> {
-    let origin = state.upstream.get()?;
-    match fetch_once(
-        &state.http,
-        &origin,
-        path_and_query,
-        accept,
-        state.max_bytes,
-    )
-    .await
-    {
-        Ok(res) => Ok(res),
-        Err(FetchError::Rejected(msg)) => Err(msg),
-        Err(FetchError::Connect(first_err)) => {
-            // T3 Code may have restarted on a new port; re-read server-runtime.json once.
-            if let Ok(fresh_origin) = state.upstream.reload()
-                && fresh_origin != origin
-            {
-                return fetch_once(
+    let deadline = tokio::time::Instant::now() + state.startup_retry_budget;
+    let mut shutdown = state.shutdown_tx.subscribe();
+    let mut backoff = Duration::from_millis(100);
+    let mut attempt = 0usize;
+
+    loop {
+        let origin_res = if attempt == 0 {
+            state.upstream.get()
+        } else {
+            state.upstream.reload()
+        };
+        attempt += 1;
+
+        let retry_err = match origin_res {
+            Ok(origin) => {
+                match fetch_once(
                     &state.http,
-                    &fresh_origin,
+                    &origin,
                     path_and_query,
                     accept,
                     state.max_bytes,
                 )
                 .await
-                .map_err(FetchError::message);
+                {
+                    Ok(res) => return Ok(res),
+                    Err(FetchError::Rejected(msg)) => return Err(msg),
+                    Err(FetchError::Connect(err)) => {
+                        // T3 Code may have restarted on a new port; try a changed origin once
+                        // immediately before entering the cold-start retry backoff.
+                        if attempt == 1
+                            && let Ok(fresh_origin) = state.upstream.reload()
+                            && fresh_origin != origin
+                        {
+                            match fetch_once(
+                                &state.http,
+                                &fresh_origin,
+                                path_and_query,
+                                accept,
+                                state.max_bytes,
+                            )
+                            .await
+                            {
+                                Ok(res) => return Ok(res),
+                                Err(FetchError::Rejected(msg)) => return Err(msg),
+                                Err(FetchError::Connect(err2)) => err2,
+                            }
+                        } else {
+                            err
+                        }
+                    }
+                }
             }
-            Err(first_err)
+            Err(err) => err,
+        };
+
+        let now = tokio::time::Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return Err(retry_err);
+        };
+        if remaining.is_zero() {
+            return Err(retry_err);
+        }
+        let sleep_for = backoff.min(remaining);
+        backoff = (backoff + Duration::from_millis(50)).min(Duration::from_millis(250));
+
+        tokio::select! {
+            _ = shutdown.recv() => return Err(retry_err),
+            () = tokio::time::sleep(sleep_for) => {}
         }
     }
 }
@@ -416,10 +443,13 @@ async fn fetch_once(
         .send()
         .await
         .map_err(|e| {
-            FetchError::Connect(format!(
-                "Couldn't reach stock T3 Code UI: {}",
-                e.without_url()
-            ))
+            let is_connect = e.is_connect();
+            let msg = format!("Couldn't reach stock T3 Code UI: {}", e.without_url());
+            if is_connect {
+                FetchError::Connect(msg)
+            } else {
+                FetchError::Rejected(msg)
+            }
         })?;
 
     // Fail closed if upstream ignored `Accept-Encoding: identity` so we never sign and serve

@@ -40,6 +40,8 @@ pub struct OverlayState {
     port: AtomicU16,
     /// Heartbeat cadence for `/@t3code/desktop-frontend` (15s in production; shorter in tests).
     pub heartbeat: Duration,
+    /// Retry budget for cold-start upstream connects / `server-runtime.json` readiness (4s default).
+    pub startup_retry_budget: Duration,
     /// Maximum upstream response bytes buffered before aborting with `502` (64 MiB default).
     pub max_bytes: usize,
     /// Optional test override `(hub_origin, gateway_token)` bypassing disk lookup.
@@ -74,6 +76,7 @@ impl OverlayState {
         port: u16,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .build()
@@ -86,6 +89,7 @@ impl OverlayState {
             http,
             port: AtomicU16::new(port),
             heartbeat: proxy::DESKTOP_FRONTEND_HEARTBEAT,
+            startup_retry_budget: proxy::DEFAULT_STARTUP_RETRY_BUDGET,
             max_bytes: proxy::DESKTOP_FRONTEND_MAX_BYTES,
             gateway_override: None,
             syncing: AtomicBool::new(false),

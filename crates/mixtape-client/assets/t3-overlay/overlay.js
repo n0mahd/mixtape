@@ -16,8 +16,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     { id: "mcp", label: "MCP", color: "#3EC6E0" },
   ];
 
-  const POS_KEY = "mixtape.t3overlay.pos.v1";
-
   const CSS = `
     :host {
       all: initial;
@@ -127,17 +125,19 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       box-sizing: border-box;
     }
 
-    /* Floating Tactile Studio Pill (bottom-left default avoids T3's bottom-right send button & top-right window controls) */
+    /* Pinned Top-Right Header Pill (sits cleanly beside T3 Code's right-hand toolbar icons) */
     .mx-pill {
       pointer-events: auto;
+      -webkit-app-region: no-drag;
+      app-region: no-drag;
       position: fixed;
-      left: 16px;
-      bottom: 14px;
+      top: 6px;
+      right: 112px;
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      height: 32px;
-      padding: 0 11px 0 9px;
+      gap: 7px;
+      height: 28px;
+      padding: 0 10px 0 8px;
       border-radius: 999px;
       border: 1px solid var(--pill-border);
       background: var(--pill-bg);
@@ -149,7 +149,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       letter-spacing: -0.01em;
       cursor: pointer;
       user-select: none;
-      touch-action: none;
       transition: transform 120ms cubic-bezier(.2,.8,.2,1), border-color 140ms ease, box-shadow 140ms ease;
     }
     .mx-pill:hover {
@@ -230,6 +229,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     /* Backdrop & Slide-Over Drawer */
     .mx-backdrop {
       pointer-events: auto;
+      -webkit-app-region: no-drag;
+      app-region: no-drag;
       position: fixed;
       inset: 0;
       background: var(--backdrop);
@@ -242,6 +243,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     .mx-drawer {
       pointer-events: auto;
+      -webkit-app-region: no-drag;
+      app-region: no-drag;
       position: fixed;
       top: 0;
       right: 0;
@@ -1023,7 +1026,15 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         open: false,
         tab: "skills",
         search: "",
-        status: { state: "offline", release: null, hub_url: "", review_count: 0, problems: [] },
+        status: {
+          state: "offline",
+          hub_reachable: false,
+          release: null,
+          hub_url: "",
+          review_count: 0,
+          problems: [],
+        },
+        lastError: null,
         loading: false,
         saving: false,
         syncing: false,
@@ -1046,26 +1057,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.shadow.appendChild(this.root);
 
       this.buildShell();
-      this.restorePillPos();
       this.attachHost();
       this.bindGlobalEvents();
       this.refreshStatus();
       this.pollTimer = window.setInterval(() => this.refreshStatus(), 30000);
-    }
-
-    clampPillPos() {
-      const rect = this.pill.getBoundingClientRect();
-      const width = rect.width || 130;
-      const height = rect.height || 32;
-      const curLeft = parseInt(this.pill.style.left, 10);
-      const curBottom = parseInt(this.pill.style.bottom, 10);
-      if (Number.isNaN(curLeft) && Number.isNaN(curBottom)) return;
-      const maxLeft = Math.max(8, window.innerWidth - width - 8);
-      const maxBottom = Math.max(8, window.innerHeight - height - 8);
-      const left = Math.min(maxLeft, Math.max(8, Number.isNaN(curLeft) ? 16 : curLeft));
-      const bottom = Math.min(maxBottom, Math.max(8, Number.isNaN(curBottom) ? 14 : curBottom));
-      this.pill.style.left = `${Math.round(left)}px`;
-      this.pill.style.bottom = `${Math.round(bottom)}px`;
     }
 
     attachHost() {
@@ -1079,7 +1074,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     buildShell() {
-      // Floating pill
+      // Pinned top-right header pill
       const stripes = el(
         "span",
         { class: "mx-stripes", "aria-hidden": "true" },
@@ -1095,14 +1090,22 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           class: "mx-pill",
           "aria-label": "Open Mixtape",
           "aria-expanded": "false",
-          title: "Mixtape (Alt+M · drag to move)",
+          title: "Mixtape (Alt+M)",
         },
         stripes,
         this.pillLed,
         this.pillText,
         this.pillBadge,
       );
-      this.enablePillDrag();
+      this.pill.addEventListener("click", () => {
+        this.setOpen(!this.state.open);
+      });
+      this.pill.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          this.setOpen(!this.state.open);
+        }
+      });
 
       // Backdrop & Drawer
       this.backdrop = el("div", {
@@ -1223,97 +1226,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.root.appendChild(this.pill);
     }
 
-    enablePillDrag() {
-      let dragging = false;
-      let moved = false;
-      let startX = 0;
-      let startY = 0;
-      let origLeft = 16;
-      let origBottom = 14;
-
-      const cancelDrag = (e) => {
-        if (!dragging) return;
-        dragging = false;
-        try {
-          this.pill.releasePointerCapture(e.pointerId);
-        } catch {
-          // ignore
-        }
-      };
-
-      this.pill.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          this.setOpen(!this.state.open);
-        }
-      });
-
-      this.pill.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0) return;
-        dragging = true;
-        moved = false;
-        startX = e.clientX;
-        startY = e.clientY;
-        const rect = this.pill.getBoundingClientRect();
-        origLeft = Math.max(8, rect.left);
-        origBottom = Math.max(8, window.innerHeight - rect.bottom);
-        this.pill.setPointerCapture(e.pointerId);
-      });
-
-      this.pill.addEventListener("pointermove", (e) => {
-        if (!dragging) return;
-        const dx = e.clientX - startX;
-        const dy = e.clientY - startY;
-        if (!moved && Math.hypot(dx, dy) < 5) return;
-        moved = true;
-        const rect = this.pill.getBoundingClientRect();
-        const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
-        const maxBottom = Math.max(8, window.innerHeight - rect.height - 8);
-        const left = Math.min(maxLeft, Math.max(8, origLeft + dx));
-        const bottom = Math.min(maxBottom, Math.max(8, origBottom - dy));
-        this.pill.style.left = `${Math.round(left)}px`;
-        this.pill.style.bottom = `${Math.round(bottom)}px`;
-      });
-
-      this.pill.addEventListener("pointercancel", cancelDrag);
-
-      this.pill.addEventListener("pointerup", (e) => {
-        if (!dragging) return;
-        cancelDrag(e);
-        if (moved) {
-          try {
-            localStorage.setItem(
-              POS_KEY,
-              JSON.stringify({
-                left: parseInt(this.pill.style.left, 10) || 16,
-                bottom: parseInt(this.pill.style.bottom, 10) || 14,
-              }),
-            );
-          } catch {
-            // ignore storage errors
-          }
-        } else {
-          this.setOpen(!this.state.open);
-        }
-      });
-    }
-
-    restorePillPos() {
-      try {
-        const raw = localStorage.getItem(POS_KEY);
-        if (!raw) return;
-        const parsed = JSON.parse(raw);
-        if (typeof parsed.left === "number" && typeof parsed.bottom === "number") {
-          const left = Math.min(Math.max(8, parsed.left), Math.max(8, window.innerWidth - 140));
-          const bottom = Math.min(Math.max(8, parsed.bottom), Math.max(8, window.innerHeight - 44));
-          this.pill.style.left = `${left}px`;
-          this.pill.style.bottom = `${bottom}px`;
-        }
-      } catch {
-        // ignore
-      }
-    }
-
     bindGlobalEvents() {
       this._onKeydown = (e) => {
         if (e.key === "Escape" && this.state.open) {
@@ -1335,9 +1247,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         }
       };
       window.addEventListener("keydown", this._onKeydown);
-
-      this._onResize = () => this.clampPillPos();
-      window.addEventListener("resize", this._onResize);
 
       this._syncTheme = () => {
         this.root.setAttribute("data-theme", detectTheme());
@@ -1381,7 +1290,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this._reattachTimer = null;
       }
       if (this._onKeydown) window.removeEventListener("keydown", this._onKeydown);
-      if (this._onResize) window.removeEventListener("resize", this._onResize);
       if (this._mql && this._syncTheme) this._mql.removeEventListener("change", this._syncTheme);
       if (this._themeObserver) this._themeObserver.disconnect();
       if (this._bodyObserver) this._bodyObserver.disconnect();
@@ -1418,7 +1326,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     updateStatusUi() {
       const st = this.state.status;
-      const stateKey = this.state.syncing ? "syncing" : st.state || "offline";
+      const stateKey =
+        this.state.syncing || st.state === "syncing"
+          ? "syncing"
+          : st.hub_reachable
+            ? "synced"
+            : "offline";
       const label = statusLabel(stateKey);
 
       this.pillLed.setAttribute("data-state", stateKey);
@@ -1448,11 +1361,21 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     async refreshStatus() {
+      const prevError = this.state.lastError;
       try {
         const data = await api("/status");
         this.state.status = data;
-      } catch {
-        this.state.status = { ...this.state.status, state: "offline" };
+        this.state.lastError = null;
+        if (prevError && this.state.banner && this.state.banner.text === prevError) {
+          this.setBanner(null, null);
+        }
+      } catch (err) {
+        const msg = (err && err.message) || "Couldn't reach Mixtape overlay API.";
+        this.state.lastError = msg;
+        this.state.status = { ...this.state.status, state: "offline", hub_reachable: false };
+        if (this.state.open && !this.state.banner) {
+          this.setBanner("error", msg);
+        }
       }
       this.updateStatusUi();
     }
@@ -1486,6 +1409,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.backdrop.classList.add("open");
           this.drawer.classList.add("open");
         });
+        if (this.state.lastError && !this.state.banner) {
+          this.setBanner("error", this.state.lastError);
+        }
         this.refreshStatus();
         this.loadTab(this.state.tab, false);
       } else {
