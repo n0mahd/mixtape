@@ -216,9 +216,6 @@ fn curl_args_for(url: &Url, timeout: Duration) -> Vec<String> {
         "--silent".to_owned(),
         "--show-error".to_owned(),
         "--fail".to_owned(),
-        "--location".to_owned(),
-        "--max-redirs".to_owned(),
-        "5".to_owned(),
         "--connect-timeout".to_owned(),
         "15".to_owned(),
         "--max-time".to_owned(),
@@ -226,6 +223,9 @@ fn curl_args_for(url: &Url, timeout: Duration) -> Vec<String> {
     ];
     if url.scheme() == "https" {
         args.extend([
+            "--location".to_owned(),
+            "--max-redirs".to_owned(),
+            "5".to_owned(),
             "--proto".to_owned(),
             "=https".to_owned(),
             "--proto-redir".to_owned(),
@@ -233,12 +233,9 @@ fn curl_args_for(url: &Url, timeout: Duration) -> Vec<String> {
             "--tlsv1.2".to_owned(),
         ]);
     } else {
-        args.extend([
-            "--proto".to_owned(),
-            "=http".to_owned(),
-            "--proto-redir".to_owned(),
-            "=http".to_owned(),
-        ]);
+        // Never follow redirects on cleartext http:// (loopback / .ts.net only), so a 30x
+        // response cannot redirect the download to an arbitrary unencrypted remote host.
+        args.extend(["--proto".to_owned(), "=http".to_owned()]);
     }
     args.push("--".to_owned());
     args.push(url.as_str().to_owned());
@@ -394,7 +391,7 @@ fn download_binary_to_file(
     let curl = curl_path()?;
     let args = curl_args_for(&url, timeout);
 
-    let mut file = open_new_executable(tmp_path)?;
+    let mut file = open_new_private_temp(tmp_path)?;
     let mut child = match Command::new(&curl)
         .args(&args)
         .stdin(Stdio::null())
@@ -455,16 +452,7 @@ fn download_binary_to_file(
     } else if let Err(e) = file.sync_all() {
         Some(format!("Couldn't sync downloaded binary to disk: {e}"))
     } else {
-        #[cfg(unix)]
-        {
-            file.set_permissions(fs::Permissions::from_mode(0o755))
-                .err()
-                .map(|e| format!("Couldn't mark downloaded binary executable: {e}"))
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
+        None
     };
 
     drop(file);
@@ -475,13 +463,29 @@ fn download_binary_to_file(
     Ok((streamed.total, streamed.digest))
 }
 
-fn open_new_executable(path: &Path) -> Result<File, String> {
+fn open_new_private_temp(path: &Path) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
-    opts.mode(0o755);
+    opts.mode(0o600);
     opts.open(path)
         .map_err(|e| format!("Couldn't create temporary file {}: {e}", path.display()))
+}
+
+/// Lexically normalizes `.` and `..` components without following symlinks on disk.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn ensure_real_dir(path: &Path, mode: u32) -> Result<(), String> {
@@ -541,8 +545,9 @@ pub fn prepare_install_destination(home: &Path) -> Result<PathBuf, String> {
             }
             if meta.file_type().is_symlink() {
                 // Allow replacing mxtp's own self-update symlink inside ~/.local/lib/mixtape/,
-                // but refuse symlinks pointing anywhere else.
-                let allowed_prefix = local.join("lib").join("mixtape");
+                // normalizing `..` lexically so relative `../lib/mixtape/current` works while
+                // traversal escapes like `../lib/mixtape/../../../outside` are refused.
+                let allowed_prefix = normalize_lexical(&local.join("lib").join("mixtape"));
                 let target = fs::read_link(&dest)
                     .map_err(|e| format!("Couldn't inspect symlink {}: {e}", dest.display()))?;
                 let resolved = if target.is_absolute() {
@@ -550,7 +555,8 @@ pub fn prepare_install_destination(home: &Path) -> Result<PathBuf, String> {
                 } else {
                     bin_dir.join(target)
                 };
-                if !resolved.starts_with(&allowed_prefix) {
+                let normalized = normalize_lexical(&resolved);
+                if !normalized.starts_with(&allowed_prefix) {
                     return Err(format!(
                         "Refusing to overwrite symlink at {} pointing outside ~/.local/lib/mixtape.",
                         dest.display()
@@ -606,29 +612,37 @@ pub fn install_mxtp_from_hub_for_target(
     let sha_url = format!("{base}/install/{filename}.sha256");
     let script_url = format!("{base}/install");
 
-    // 1. Prefer `<hub>/install/mxtp-<os>-<arch>.sha256` if served; otherwise extract the
-    //    exact build digest from `<hub>/install` (which every Mixtape hub serves today).
-    let expected_sha = if let Ok(sha_text) = download_text(&sha_url, 4096, META_TIMEOUT) {
-        parse_sha256_text(&sha_text, Some(&filename))
-    } else if let Ok(script_text) = download_text(&script_url, MAX_TEXT_BYTES, META_TIMEOUT) {
+    // 1. Prefer `<hub>/install/mxtp-<os>-<arch>.sha256` if served and valid; otherwise
+    //    always fall back to extracting the build digest from `<hub>/install`. Fail closed
+    //    if neither provides a valid 64-hex SHA-256 digest.
+    let from_sha_file = download_text(&sha_url, 4096, META_TIMEOUT)
+        .ok()
+        .and_then(|sha_text| parse_sha256_text(&sha_text, Some(&filename)));
+
+    let expected_sha = if let Some(digest) = from_sha_file {
+        digest
+    } else {
+        let script_text = download_text(&script_url, MAX_TEXT_BYTES, META_TIMEOUT).map_err(
+            |_| {
+                format!(
+                    "Couldn't fetch a SHA-256 checksum for {filename} from this hub. Nothing was installed."
+                )
+            },
+        )?;
         if script_text.contains("No mxtp builds on this hub yet") {
             return Err(
                 "This hub has no mxtp builds to hand out yet. Add client builds to your hub first."
                     .to_owned(),
             );
         }
-        parse_install_script_sha256(&script_text, target)
-    } else {
-        None
+        parse_install_script_sha256(&script_text, target).ok_or_else(|| {
+            format!(
+                "This hub didn't provide a valid SHA-256 checksum for {filename}. Nothing was installed."
+            )
+        })?
     };
 
-    install_verified_binary(
-        home,
-        &binary_url,
-        target,
-        expected_sha.as_deref(),
-        max_bytes,
-    )
+    install_verified_binary(home, &binary_url, target, &expected_sha, max_bytes)
 }
 
 /// Resolves the latest Mixtape GitHub release tag (or `MIXTAPE_RELEASE_URL`), downloads
@@ -667,7 +681,7 @@ pub fn install_mxtp_from_release_base(
         )
     })?;
     let binary_url = format!("{base}/{filename}");
-    install_verified_binary(home, &binary_url, target, Some(&expected), max_bytes)
+    install_verified_binary(home, &binary_url, target, &expected, max_bytes)
 }
 
 fn resolve_github_release_base() -> Result<String, String> {
@@ -690,6 +704,8 @@ fn resolve_github_release_base() -> Result<String, String> {
             "--proto-redir",
             "=https",
             "--tlsv1.2",
+            "--max-redirs",
+            "5",
             "-fsSLI",
             "--connect-timeout",
             "15",
@@ -734,9 +750,14 @@ fn install_verified_binary(
     home: &Path,
     binary_url: &str,
     target: &str,
-    expected_sha: Option<&str>,
+    expected_sha: &str,
     max_bytes: u64,
 ) -> Result<InstallOutcome, String> {
+    if !is_sha256_hex(expected_sha) {
+        return Err(format!(
+            "Invalid SHA-256 checksum for mxtp-{target}. Nothing was installed."
+        ));
+    }
     let dest = prepare_install_destination(home)?;
     let bin_dir = dest
         .parent()
@@ -744,17 +765,18 @@ fn install_verified_binary(
     let tmp = random_tmp_path(bin_dir);
 
     let (bytes, actual_sha) = download_binary_to_file(binary_url, &tmp, max_bytes, BINARY_TIMEOUT)?;
-    let checksum_verified = if let Some(want) = expected_sha {
-        if !actual_sha.eq_ignore_ascii_case(want) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "SHA-256 verification failed for mxtp-{target}: expected {want}, got {actual_sha}. Nothing was installed."
-            ));
-        }
-        true
-    } else {
-        false
-    };
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "SHA-256 verification failed for mxtp-{target}: expected {expected_sha}, got {actual_sha}. Nothing was installed."
+        ));
+    }
+
+    #[cfg(unix)]
+    if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Couldn't mark downloaded binary executable: {e}"));
+    }
 
     if let Err(e) = fs::rename(&tmp, &dest) {
         let _ = fs::remove_file(&tmp);
@@ -766,7 +788,7 @@ fn install_verified_binary(
         target: target.to_owned(),
         bytes,
         sha256: actual_sha,
-        checksum_verified,
+        checksum_verified: true,
     })
 }
 
@@ -788,6 +810,14 @@ fn write_unit_file(path: &Path, content: &str) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "Invalid service file path.".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|e| format!("Couldn't inspect {}: {e}", parent.display()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(format!(
+            "Refusing to write service file into symlink or non-directory {}.",
+            parent.display()
+        ));
+    }
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || meta.is_dir())
     {
@@ -1307,7 +1337,8 @@ mod tests {
         assert!(err2.contains("symlink"), "{err2}");
         assert_eq!(fs::read(&victim).unwrap(), b"precious");
 
-        // Self-update symlink inside ~/.local/lib/mixtape/ IS allowed to be atomically replaced.
+        // Self-update symlink inside ~/.local/lib/mixtape/ IS allowed to be atomically replaced
+        // (both absolute and relative `../lib/mixtape/current`).
         let home3 = tempfile::tempdir().unwrap();
         let bin3 = home3.path().join(".local/bin");
         let lib3 = home3.path().join(".local/lib/mixtape");
@@ -1315,6 +1346,118 @@ mod tests {
         fs::create_dir_all(&lib3).unwrap();
         symlink(lib3.join("current"), bin3.join("mxtp")).unwrap();
         assert!(prepare_install_destination(home3.path()).is_ok());
+
+        fs::remove_file(bin3.join("mxtp")).unwrap();
+        symlink("../lib/mixtape/current", bin3.join("mxtp")).unwrap();
+        assert!(prepare_install_destination(home3.path()).is_ok());
+
+        // Traversal escape out of ~/.local/lib/mixtape via `..` MUST be refused.
+        fs::remove_file(bin3.join("mxtp")).unwrap();
+        symlink(lib3.join("../../../outside/victim"), bin3.join("mxtp")).unwrap();
+        let err_escape = prepare_install_destination(home3.path()).unwrap_err();
+        assert!(err_escape.contains("symlink"), "{err_escape}");
+
+        fs::remove_file(bin3.join("mxtp")).unwrap();
+        symlink("../lib/mixtape/../../../outside/victim", bin3.join("mxtp")).unwrap();
+        let err_rel_escape = prepare_install_destination(home3.path()).unwrap_err();
+        assert!(err_rel_escape.contains("symlink"), "{err_rel_escape}");
+    }
+
+    #[test]
+    fn http_downloads_never_pass_curl_location_flag() {
+        let http_local = Url::parse("http://127.0.0.1:7443/install/mxtp-linux-x86_64").unwrap();
+        let http_args = curl_args_for(&http_local, Duration::from_secs(30));
+        assert!(!http_args.iter().any(|a| a == "--location" || a == "-L"));
+        assert!(!http_args.iter().any(|a| a == "--proto-redir"));
+        assert!(http_args.windows(2).any(|w| w == ["--proto", "=http"]));
+
+        let http_ts =
+            Url::parse("http://box.tailnet.ts.net:7443/install/mxtp-linux-x86_64").unwrap();
+        let ts_args = curl_args_for(&http_ts, Duration::from_secs(30));
+        assert!(!ts_args.iter().any(|a| a == "--location" || a == "-L"));
+
+        let https_url = Url::parse("https://hub.example.com/install/mxtp-linux-x86_64").unwrap();
+        let https_args = curl_args_for(&https_url, Duration::from_secs(30));
+        assert!(https_args.iter().any(|a| a == "--location"));
+        assert!(https_args.windows(2).any(|w| w == ["--max-redirs", "5"]));
+        assert!(https_args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(
+            https_args
+                .windows(2)
+                .any(|w| w == ["--proto-redir", "=https"])
+        );
+        assert!(https_args.iter().any(|a| a == "--tlsv1.2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fails_closed_when_hub_serves_missing_or_corrupt_checksum() {
+        let payload = b"#!/bin/sh\necho unverified\n".to_vec();
+        let sum = sha256_of(&payload);
+
+        // 1. Neither `.sha256` nor `/install` served -> fails closed, nothing installed.
+        let hub_missing = spawn_mock_http(vec![(
+            "/install/mxtp-linux-x86_64".into(),
+            200,
+            payload.clone(),
+        )]);
+        let home1 = tempfile::tempdir().unwrap();
+        let err1 = install_mxtp_from_hub_for_target(
+            home1.path(),
+            &hub_missing,
+            "linux-x86_64",
+            MAX_BINARY_BYTES,
+        )
+        .unwrap_err();
+        assert!(err1.contains("SHA-256 checksum"), "{err1}");
+        assert!(!home1.path().join(".local/bin/mxtp").exists());
+
+        // 2. Corrupt HTTP 200 `.sha256` falls back to `/install` and succeeds when valid.
+        let script = format!("#!/bin/sh\n  linux-x86_64) sum={sum} ;;\n");
+        let hub_fallback = spawn_mock_http(vec![
+            (
+                "/install/mxtp-linux-x86_64.sha256".into(),
+                200,
+                b"<html>not a checksum</html>".to_vec(),
+            ),
+            ("/install".into(), 200, script.into_bytes()),
+            ("/install/mxtp-linux-x86_64".into(), 200, payload.clone()),
+        ]);
+        let home2 = tempfile::tempdir().unwrap();
+        let outcome = install_mxtp_from_hub_for_target(
+            home2.path(),
+            &hub_fallback,
+            "linux-x86_64",
+            MAX_BINARY_BYTES,
+        )
+        .unwrap();
+        assert!(outcome.checksum_verified);
+        assert_eq!(fs::read(&outcome.path).unwrap(), payload);
+
+        // 3. Corrupt HTTP 200 `.sha256` with unparseable `/install` fails closed.
+        let hub_corrupt = spawn_mock_http(vec![
+            (
+                "/install/mxtp-linux-x86_64.sha256".into(),
+                200,
+                b"not-hex".to_vec(),
+            ),
+            (
+                "/install".into(),
+                200,
+                b"#!/bin/sh\necho no sums\n".to_vec(),
+            ),
+            ("/install/mxtp-linux-x86_64".into(), 200, payload),
+        ]);
+        let home3 = tempfile::tempdir().unwrap();
+        let err3 = install_mxtp_from_hub_for_target(
+            home3.path(),
+            &hub_corrupt,
+            "linux-x86_64",
+            MAX_BINARY_BYTES,
+        )
+        .unwrap_err();
+        assert!(err3.contains("valid SHA-256 checksum"), "{err3}");
+        assert!(!home3.path().join(".local/bin/mxtp").exists());
     }
 
     #[cfg(unix)]

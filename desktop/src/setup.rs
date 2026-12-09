@@ -4,6 +4,7 @@
 //! one-time setup link directly inside Mixtape Desktop (the `"main"` webview never sees
 //! the one-time setup token).
 
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 #[cfg(unix)]
@@ -15,7 +16,8 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use zeroize::Zeroizing;
 
 use crate::pairing::hub_origin;
 use crate::process;
@@ -39,8 +41,15 @@ pub enum HubReachMode {
     Local,
 }
 
+fn deserialize_zeroizing<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
 /// Request sent from the `"main"` webview to initialize and start a local Linux Hub.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct HubInitRequest {
     pub mode: HubReachMode,
     /// Required for `Cloudflare`; optional override for `Tailscale`; ignored for `Local`.
@@ -48,11 +57,29 @@ pub struct HubInitRequest {
     pub public_url: String,
     /// Optional Cloudflare Tunnel token (written mode `0600` to `~/.config/mixtape/cloudflare-tunnel.token`,
     /// never passed on the command line or echoed back).
-    #[serde(default)]
-    pub cloudflare_token: String,
+    #[serde(default, deserialize_with = "deserialize_zeroizing")]
+    pub cloudflare_token: Zeroizing<String>,
     /// Overwrite an existing `~/.config/mixtape/hub.toml` when requested.
     #[serde(default)]
     pub force: bool,
+}
+
+impl fmt::Debug for HubInitRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubInitRequest")
+            .field("mode", &self.mode)
+            .field("public_url", &self.public_url)
+            .field(
+                "cloudflare_token",
+                &if self.cloudflare_token.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("force", &self.force)
+            .finish()
+    }
 }
 
 /// Result returned to the `"main"` webview after initializing and starting the Hub.
@@ -298,6 +325,14 @@ pub fn write_private_token_file(path: &Path, token: &str) -> Result<(), String> 
     builder
         .create(parent)
         .map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|e| format!("Couldn't inspect {}: {e}", parent.display()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(format!(
+            "Refusing to write token inside symlink or non-directory {}.",
+            parent.display()
+        ));
+    }
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || meta.is_dir())
     {
@@ -330,7 +365,11 @@ pub fn write_private_token_file(path: &Path, token: &str) -> Result<(), String> 
         return Err(format!("Couldn't write tunnel token: {e}"));
     }
     #[cfg(unix)]
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Couldn't secure tunnel token permissions: {e}"));
+    }
     drop(file);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -508,7 +547,7 @@ mod tests {
             &HubInitRequest {
                 mode: HubReachMode::Local,
                 public_url: String::new(),
-                cloudflare_token: String::new(),
+                cloudflare_token: Zeroizing::new(String::new()),
                 force: false,
             },
             None,
@@ -523,7 +562,7 @@ mod tests {
             &HubInitRequest {
                 mode: HubReachMode::Tailscale,
                 public_url: String::new(),
-                cloudflare_token: String::new(),
+                cloudflare_token: Zeroizing::new(String::new()),
                 force: true,
             },
             Some("box.tailnet.ts.net"),
@@ -547,7 +586,7 @@ mod tests {
             &HubInitRequest {
                 mode: HubReachMode::Cloudflare,
                 public_url: "https://hub.example.com/".to_owned(),
-                cloudflare_token: "cf-tok-123".to_owned(),
+                cloudflare_token: Zeroizing::new("cf-tok-123".to_owned()),
                 force: false,
             },
             None,
@@ -575,7 +614,7 @@ mod tests {
                 &HubInitRequest {
                     mode: HubReachMode::Cloudflare,
                     public_url: "https://random-words.trycloudflare.com".to_owned(),
-                    cloudflare_token: String::new(),
+                    cloudflare_token: Zeroizing::new(String::new()),
                     force: false,
                 },
                 None,
@@ -613,5 +652,39 @@ mod tests {
                 .ends_with("get.sh | sh -s -- https://box.tailnet.ts.net:7443")
         );
         assert!(install_command(None).contains("<this machine's Tailscale name>"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_init_request_redacts_token_and_token_file_enforces_0600_and_no_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let req = HubInitRequest {
+            mode: HubReachMode::Cloudflare,
+            public_url: "https://hub.example.com".to_owned(),
+            cloudflare_token: Zeroizing::new("super-secret-cf-token-xyz".to_owned()),
+            force: false,
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("super-secret-cf-token-xyz"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tok_path = tmp.path().join("mixtape/cloudflare-tunnel.token");
+        write_private_token_file(&tok_path, "secret-token-value").unwrap();
+        assert_eq!(
+            fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_to_string(&tok_path).unwrap(),
+            "secret-token-value\n"
+        );
+
+        let outside = tempfile::tempdir().unwrap();
+        let sym_parent = tmp.path().join("sym-dir");
+        symlink(outside.path(), &sym_parent).unwrap();
+        let err = write_private_token_file(&sym_parent.join("tok"), "secret").unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
     }
 }

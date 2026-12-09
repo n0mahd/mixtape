@@ -207,6 +207,12 @@ pub fn hub_origin(text: &str) -> Result<String, String> {
 /// Empty, too long, or holding anything else.
 pub fn pairing_code(text: &str) -> Result<String, String> {
     let code = text.trim();
+    if code.starts_with('-') {
+        return Err("The pairing code cannot start with a dash.".to_owned());
+    }
+    if code.len() > 64 {
+        return Err("The pairing code is too long.".to_owned());
+    }
     let chars = code.chars().filter(char::is_ascii_alphanumeric).count();
     if !(4..=32).contains(&chars) {
         return Err("The pairing code looks like K7QF-9XMR2D.".to_owned());
@@ -386,7 +392,17 @@ mod tests {
     fn checks_the_code() {
         assert_eq!(pairing_code(" k7qf 9xmr2d ").unwrap(), "K7QF 9XMR2D");
         assert_eq!(pairing_code("ab12cd").unwrap(), "AB12CD");
-        for bad in ["", "abc", "K7QF_9XMR2D", "K7QF-9XMR2D;", &"A".repeat(33)] {
+        let padded_too_long = format!("K7QF{}", "-".repeat(62));
+        for bad in [
+            "",
+            "abc",
+            "-K7QF-9XMR2D",
+            "--machine",
+            "K7QF_9XMR2D",
+            "K7QF-9XMR2D;",
+            &"A".repeat(33),
+            &padded_too_long,
+        ] {
             assert!(pairing_code(bad).is_err(), "accepted {bad:?}");
         }
     }

@@ -56,9 +56,30 @@ pub struct Shared {
     syncing: AtomicBool,
     passkeys: Mutex<Option<Arc<PasskeyStore>>>,
     pending_pair: Mutex<Option<PairInput>>,
+    /// Origin opened for local Hub passkey setup before this machine is paired.
+    local_setup_origin: Mutex<Option<String>>,
 }
 
 impl Shared {
+    fn local_hub_url(&self) -> Option<String> {
+        std::fs::read_to_string(self.home.join(".config/mixtape/hub.toml"))
+            .ok()
+            .and_then(|t| setup::read_public_url(&t))
+    }
+
+    fn local_setup_origin(&self) -> Option<String> {
+        self.local_setup_origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_local_setup_origin(&self, origin: Option<String>) {
+        *self
+            .local_setup_origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = origin;
+    }
     fn passkey_store(&self) -> Result<Arc<PasskeyStore>, PasskeyError> {
         let mut slot = self
             .passkeys
@@ -225,16 +246,11 @@ fn run_pair_flow(
         match install::install_mxtp_from_hub(&s.home, &input.hub) {
             Ok(outcome) => {
                 emit_step(app_steps, "pair-step", "install", "done");
-                let verified = if outcome.checksum_verified {
-                    "SHA-256 verified"
-                } else {
-                    "downloaded over TLS"
-                };
                 Some(RunOutput {
                     ok: true,
                     code: Some(0),
                     text: format!(
-                        "Installed mxtp ({}, {} bytes, {verified}) to {}.",
+                        "Installed mxtp ({}, {} bytes, SHA-256 verified) to {}.",
                         outcome.target,
                         outcome.bytes,
                         outcome.path.display()
@@ -327,6 +343,7 @@ async fn pair_machine(
     shared.syncing.store(false, Ordering::SeqCst);
     changed(&app);
     if result.as_ref().is_ok_and(|r| r.pair.ok) {
+        shared.set_local_setup_origin(None);
         hub_window::reset(&app);
         show_mixtape(&app);
     }
@@ -493,9 +510,11 @@ async fn hub_setup_checks(shared: State<'_, Handles>) -> Result<HubSetup, String
 async fn open_hub_first_run(app: AppHandle, shared: State<'_, Handles>) -> Result<(), String> {
     let s = Arc::clone(&shared);
     let (origin, setup_path) = blocking(move || setup::first_run_setup_path(&s.home)).await??;
+    shared.set_local_setup_origin(Some(origin.clone()));
     if hub_window::show_path(&app, &origin, None, &setup_path).is_ok() {
         Ok(())
     } else {
+        shared.set_local_setup_origin(None);
         browser::open(&format!("{origin}{setup_path}"))
     }
 }
@@ -538,7 +557,13 @@ fn run_setup_local_hub(
         setup::write_private_token_file(token_path, &request.cloudflare_token)?;
     }
     let arg_refs: Vec<&str> = plan.args.iter().map(String::as_str).collect();
-    let init_out = process::run(&mxtp, &arg_refs, PAIR_LIMIT, &[]);
+    let trimmed_token = request.cloudflare_token.trim();
+    let secrets: Vec<&str> = if trimmed_token.is_empty() {
+        Vec::new()
+    } else {
+        vec![trimmed_token]
+    };
+    let init_out = process::run(&mxtp, &arg_refs, PAIR_LIMIT, &secrets);
     if !init_out.text.trim().is_empty() {
         log_parts.push(init_out.text.trim().to_owned());
     }
@@ -605,8 +630,13 @@ async fn setup_local_hub(
         let (mut res, setup_target) =
             blocking(move || run_setup_local_hub(&app_steps, &s, &request)).await??;
         if let Some((origin, path)) = setup_target {
-            let opened = hub_window::show_path(&app, &origin, None, &path).is_ok()
-                || browser::open(&format!("{origin}{path}")).is_ok();
+            shared.set_local_setup_origin(Some(origin.clone()));
+            let opened = if hub_window::show_path(&app, &origin, None, &path).is_ok() {
+                true
+            } else {
+                shared.set_local_setup_origin(None);
+                browser::open(&format!("{origin}{path}")).is_ok()
+            };
             emit_step(
                 &app,
                 "hub-setup-step",
@@ -845,11 +875,64 @@ pub(crate) fn hide_main_webview(app: &AppHandle) {
     }
 }
 
+fn canonical_origin(raw: &str) -> Option<String> {
+    tauri::Url::parse(raw)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+}
+
+/// Decides whether an unpaired machine should tear down the active `"hub"` webview.
+///
+/// Preserves the `"hub"` webview when it is actively hosting local Hub first-run passkey
+/// setup (`hub.toml`'s `public_url` or an active local-setup origin), while still resetting
+/// a stale remote hub after an external `mxtp unpair`.
+#[must_use]
+pub(crate) fn should_reset_hub(
+    paired_hub_url: Option<&str>,
+    active_origin: Option<&str>,
+    local_hub_url: Option<&str>,
+    local_setup_origin: Option<&str>,
+) -> bool {
+    if paired_hub_url.is_some() {
+        return false;
+    }
+    let Some(active) = active_origin.and_then(canonical_origin) else {
+        return active_origin.is_some();
+    };
+    let matches_local = local_hub_url
+        .and_then(canonical_origin)
+        .is_some_and(|local| local == active);
+    let matches_setup = local_setup_origin
+        .and_then(canonical_origin)
+        .is_some_and(|setup| setup == active);
+    !(matches_local || matches_setup)
+}
+
 /// Closes any lingering `"hub"` child webview and clears its bound `ACTIVE_HUB_ORIGIN` when
-/// this machine is no longer paired (for example after an external `mxtp unpair`).
+/// this machine is no longer paired (for example after an external `mxtp unpair`), except
+/// while the user is actively completing local Hub first-run passkey setup.
+///
+/// Whenever `"hub"` is closed while `"shell"` is visible, reveals `"main"` so the user is
+/// never left staring at a blank window.
 fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
-    if hub_url.is_none() && hub_window::active_origin().is_some() {
+    let active = hub_window::active_origin();
+    let shared = app.state::<Handles>();
+    let local_hub = shared.local_hub_url();
+    let setup_origin = shared.local_setup_origin();
+    if should_reset_hub(
+        hub_url,
+        active.as_deref(),
+        local_hub.as_deref(),
+        setup_origin.as_deref(),
+    ) {
+        shared.set_local_setup_origin(None);
         hub_window::reset(app);
+        if app
+            .get_window(SHELL_LABEL)
+            .is_some_and(|shell| shell.is_visible().unwrap_or(false))
+        {
+            show_window(app);
+        }
     }
 }
 
@@ -1141,6 +1224,7 @@ pub fn run() {
         syncing: AtomicBool::new(false),
         passkeys: Mutex::new(None),
         pending_pair: Mutex::new(initial_pending_pair),
+        local_setup_origin: Mutex::new(None),
     });
     let startup_cmd = requested_cmd;
 
@@ -1212,4 +1296,49 @@ pub fn run() {
             let _ = app_handle;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_reset_hub;
+
+    #[test]
+    fn should_reset_hub_preserves_local_hub_setup_and_resets_stale_remote_hub() {
+        // Paired machine never resets.
+        assert!(!should_reset_hub(
+            Some("https://hub.example.ts.net:7443"),
+            Some("https://hub.example.ts.net:7443"),
+            None,
+            None,
+        ));
+        // Unpaired with no active hub webview never resets.
+        assert!(!should_reset_hub(None, None, None, None));
+        // Unpaired, actively viewing local hub.toml origin (first-run passkey setup) -> preserve!
+        assert!(!should_reset_hub(
+            None,
+            Some("http://localhost:7443"),
+            Some("http://localhost:7443/"),
+            None,
+        ));
+        // Unpaired, actively viewing explicit local_setup_origin -> preserve!
+        assert!(!should_reset_hub(
+            None,
+            Some("https://box.tailnet.ts.net:7443"),
+            None,
+            Some("https://box.tailnet.ts.net:7443"),
+        ));
+        // Unpaired externally while an old remote hub origin is still bound -> reset!
+        assert!(should_reset_hub(
+            None,
+            Some("https://old.example.ts.net:7443"),
+            Some("http://localhost:7443"),
+            None,
+        ));
+        assert!(should_reset_hub(
+            None,
+            Some("https://old.example.ts.net:7443"),
+            None,
+            None,
+        ));
+    }
 }
