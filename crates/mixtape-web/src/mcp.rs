@@ -30,13 +30,14 @@ use crate::review::{escaped, quoted};
 use crate::views::Page;
 use crate::{AppError, AppState, ListQuery};
 
-/// The agents Mixtape writes MCP servers for (decision 0055).
-pub(crate) const MCP_AGENTS: [HarnessKind; 5] = [
+/// The agents Mixtape writes MCP servers for (decision 0055 + T3 Code).
+pub(crate) const MCP_AGENTS: [HarnessKind; 6] = [
     HarnessKind::ClaudeCode,
     HarnessKind::Codex,
     HarnessKind::OpenCode,
     HarnessKind::Pi,
     HarnessKind::Antigravity,
+    HarnessKind::T3,
 ];
 
 const ST_OK: &str = r#"<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="6"/><path d="M3.3 6.2 5.1 8l3.6-4" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;

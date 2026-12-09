@@ -1,0 +1,26 @@
+{
+  "defaultTheme": "mixtape-dark",
+  "favorites": [
+    "/home/u/Projects/app"
+  ],
+  "linkedEnvironmentsEnabled": true,
+  "providerInstances": [
+    {
+      "id": "codex-default",
+      "provider": "codex"
+    }
+  ],
+  "mcpServers": {
+    "github": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "github-mcp",
+        "args": [
+          "stdio"
+        ],
+        "env": []
+      }
+    }
+  }
+}

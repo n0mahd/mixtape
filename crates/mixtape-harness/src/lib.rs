@@ -16,6 +16,7 @@ pub mod placement;
 pub mod readers;
 pub mod skills;
 pub mod switches;
+pub mod t3;
 
 use std::path::{Path, PathBuf};
 

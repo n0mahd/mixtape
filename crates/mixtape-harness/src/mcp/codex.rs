@@ -246,7 +246,7 @@ pub(super) fn render(
     Ok(McpRender { change, hand_made })
 }
 
-pub(super) fn managed(bytes: &[u8]) -> Vec<String> {
+pub(super) fn managed_known(bytes: &[u8], known: &Known) -> Vec<String> {
     let Some(doc) = std::str::from_utf8(bytes)
         .ok()
         .and_then(|t| t.parse::<DocumentMut>().ok())
@@ -257,7 +257,7 @@ pub(super) fn managed(bytes: &[u8]) -> Vec<String> {
         .and_then(Item::as_table)
         .map_or_else(Vec::new, |t| {
             t.iter()
-                .filter(|(k, item)| is_ours(k, item))
+                .filter(|(k, item)| ours_in(k, item, known))
                 .map(|(k, _)| k.to_owned())
                 .collect()
         })

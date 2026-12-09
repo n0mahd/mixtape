@@ -30,7 +30,7 @@ arrives only after a sign-in, so its rows are `docs` (kiro.dev), with the few fa
 | Gemini CLI | `.gemini/skills`, `.agents/skills` · verified | `.gemini/GEMINI.md` (the name `context.fileName` sets; `GEMINI.md` by default) · verified | `.gemini/settings.json` key `hooks` · verified |
 | Copilot CLI | `.copilot/skills`, `.agents/skills` · verified | `.copilot/copilot-instructions.md` (also `.copilot/instructions/*.instructions.md`) · verified (its help) | `.copilot/hooks`, a folder of `*.json` files; also `hooks` in `.copilot/settings.json` · verified (its help) |
 | Kiro | `.kiro/skills` · docs; no other folder's name is in the 3.7.0 binary · verified | `.kiro/steering/AGENTS.md`, beside every `*.md` steering file there · docs | `.kiro/hooks/*.json` · docs; not written by Mixtape (below) |
-| T3 Code | none: runs the harnesses above and reads their files | none | none |
+| T3 Code | none: runs the harnesses above and reads their files (Mixtape syncs `.t3/userdata/settings.json` `mcpServers`, `.t3/userdata/themes/*.json`, and optional `.t3/userdata/keybindings.json`) | none | none |
 | Herdr | none: a terminal workspace that runs other harnesses | none | none of its own; `herdr integration install` adds status hooks to other harnesses · verified |
 
 Notes behind the table:
@@ -134,6 +134,7 @@ is set up for the login.
 | OpenCode | `.config/opencode/opencode.jsonc` (never `opencode.json`, which OpenCode rewrites) | `"mcp": {"<name>": {"type": "local", "command": [cmd, ...args], "environment", "enabled": true}}` | one line each, ending `// mixtape:<name>` | docs (opencode.ai/docs/mcp-servers); not run |
 | Pi | `.pi/agent/mcp.json` | `{"mcpServers": {"<name>": {"command", "args", "env"}}}` | names listed under top-level `"mixtape:mcpServers"` | verified (`e2e/lib/mcp-probe.mjs`, Pi 1.7.0): `pi mcp list` lists the server with the extra key present, and `pi mcp add` keeps the key |
 | Antigravity | `.gemini/config/mcp_config.json` (may exist as an empty file, read as `{}`) | `{"mcpServers": {"<name>": {"command", "args", "env"}}}` | names listed under top-level `"mixtape:mcpServers"` | verified (`e2e/lib/mcp-probe.mjs`, Antigravity CLI 1.5.19): `agy mcp list` lists the server with the extra key present, and `agy mcp add` keeps the key (reordering keys) |
+| T3 Code | `.t3/userdata/settings.json` | `{"mcpServers": {"<name>": {"enabled": true, "transport": {"type": "stdio", "command", "args", "env": [{"key", "value"}]}}}}` | zero foreign keys in `settings.json`; tracked via `~/.local/state/mixtape-client/t3-mcp.json` (name → fingerprint) | verified: T3 Code validates and rewrites `settings.json` with its own schema; Mixtape preserves all unrelated top-level settings untouched |
 | Amp | later: `amp.mcpServers` in `.config/amp/settings.json` | `{"<name>": {"command", "args", "env"}}` | not written yet | docs |
 | Muse | later: `mcpServers` in `.config/muse/settings.json` | Claude Code's `mcpServers` shape | not written yet | verified (file) |
 | Grok Build | later: `[mcp_servers.<name>]` in `.grok/config.toml` | Codex's shape | not written yet | verified (file) |
@@ -148,7 +149,7 @@ upstream key. Only agents that read a token from a file get them.
 | Claude Code | `{"type": "http", "url", "headersHelper": "cat '<…>/headers.json'"}` | `headers.json`, `{"Authorization": "Bearer <token>"}` | verified (`claude mcp list`, Claude Code in a throwaway HOME against a local server that logs headers): connected, `Authorization: Bearer <token>` sent |
 | OpenCode | `{"type": "remote", "url", "headers": {"Authorization": "Bearer {file:<…>/token}"}, "enabled": true}` | `token` | verified the same way: the server saw `Authorization: Bearer <token>` |
 | Pi | `{"url", "headers": {"Authorization": "!cat '<…>/auth'"}}` | `auth`, `Bearer <token>` | verified the same way (`pi mcp list`: connected, one tool) |
-| Codex, Antigravity | none | they take a bearer token only from their environment or written inline | checked with `codex mcp add --help` and `agy mcp add --help` |
+| Codex, Antigravity, T3 Code | stdio proxy in unified mode (`mxtp mcp-proxy <mixtape\|all>`) | they take a bearer token only from their environment or written inline; `mxtp mcp-proxy` reads the 0600 gateway token file itself | checked with `codex mcp add --help`, `agy mcp add --help`, and T3 Code's `settings.json` schema |
 
 Notes behind the table:
 
@@ -167,6 +168,15 @@ Notes behind the table:
   also read for such names, since OpenCode merges it with the `.jsonc`.
 - `~/` and `$HOME/` at the start of a command, an argument, an env value or a `requires`
   path become the login's home when mixtaped writes the entry; nothing else is expanded.
+- T3 Code user themes and keybindings (zero-fork): when `~/.t3` exists, mixtaped links
+  the built-in `Mixtape Light` and `Mixtape Dark` themes (`~/.local/share/mixtape/builtin-t3-themes/`)
+  plus any valid `<knowledge>/t3/themes/<slug>.json` files into `.t3/userdata/themes/`
+  (owner themes override built-ins of the same slug). When `<knowledge>/t3/keybindings.json`
+  exists and is a valid JSON array of objects, mixtaped links it into
+  `.t3/userdata/keybindings.json` without clobbering a divergent local file; when absent,
+  any local `keybindings.json` is never touched. Machine-local T3 state
+  (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `providers/`,
+  `worktrees/`, `deviceHosts`) is never synced.
 
 ## Hook formats
 

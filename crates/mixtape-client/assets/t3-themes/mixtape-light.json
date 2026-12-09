@@ -1,0 +1,31 @@
+{
+  "name": "Mixtape Light",
+  "appearance": "light",
+  "canvas": "#F5F2EB",
+  "accent": "#1A6F82",
+  "colors": {
+    "chrome": "#FAF7F0",
+    "toolbar": "#FAF7F0",
+    "toolbarForeground": "#17171A",
+    "toolbarBorder": "#E4E0D7",
+    "text": "#17171A",
+    "border": "#E4E0D7",
+    "focus": "#1A6F82",
+    "sidebar": "#E8E6E0",
+    "sidebarForeground": "#17171A",
+    "sidebarBorder": "#CFCAC0",
+    "sidebarRowHover": "#DFDDD6",
+    "sidebarRowActive": "#D6D3CB",
+    "sidebarRowSelected": "#D1CEC5",
+    "error": "#BA2A20",
+    "warning": "#8A5A00",
+    "codeBackground": "#17171A",
+    "codeForeground": "#EDEAE4",
+    "terminalBackground": "#17171A",
+    "terminalForeground": "#EDEAE4",
+    "terminalCursor": "#3EC6E0",
+    "terminalSelection": "#1E4D5A",
+    "terminalScrollbar": "#4A4752",
+    "terminalScrollbarHover": "#7A7685"
+  }
+}

@@ -11,11 +11,11 @@ use mixtape_core::kernel::HarnessKind;
 use mixtape_fs::Sources;
 use mixtape_harness::hooks::managed_name;
 use mixtape_harness::mcp::{
-    CLAUDE_PLUGIN_DIR, PLUGIN_FILES, is_mixtape_plugin, managed_servers, mcp_config,
+    CLAUDE_PLUGIN_DIR, Known, PLUGIN_FILES, is_mixtape_plugin, managed_servers_known, mcp_config,
 };
 use serde_json::Value;
 
-use crate::plan::{McpNotes, hook_file};
+use crate::plan::{McpNotes, hook_file, mcp_record_path};
 use crate::sources::key;
 
 const MAX_FILE: u64 = 1024 * 1024;
@@ -78,7 +78,12 @@ fn managed_mcp(kind: HarnessKind, home: &Path) -> Vec<String> {
     } else {
         home.join(file)
     };
-    let mut names = small_file(&path).map_or_else(Vec::new, |b| managed_servers(kind, &b));
+    let known: Known = mcp_record_path(kind)
+        .and_then(|rel| small_file(&home.join(rel)))
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut names =
+        small_file(&path).map_or_else(Vec::new, |b| managed_servers_known(kind, &b, &known));
     names.sort();
     names
 }

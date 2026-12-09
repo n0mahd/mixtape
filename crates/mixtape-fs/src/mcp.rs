@@ -654,6 +654,28 @@ pub struct OutsideServer {
 /// Bigger agent config files are skipped (Claude Code's `~/.claude.json` grows with use).
 const MAX_AGENT_FILE: u64 = 16 * 1024 * 1024;
 
+/// Reads a client-side MCP fingerprint record if present, for harnesses whose config
+/// carries no inline Mixtape marker (T3 Code, and Codex when comments were dropped).
+fn read_known_record(
+    home: &std::path::Path,
+    kind: mixtape_core::kernel::HarnessKind,
+) -> mixtape_harness::mcp::Known {
+    use mixtape_core::kernel::HarnessKind;
+    let rel = match kind {
+        HarnessKind::Codex => ".local/state/mixtape-client/codex-mcp.json",
+        HarnessKind::T3 => ".local/state/mixtape-client/t3-mcp.json",
+        _ => return mixtape_harness::mcp::Known::new(),
+    };
+    let path = home.join(rel);
+    let small =
+        std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_AGENT_FILE);
+    small
+        .then(|| std::fs::read(&path).ok())
+        .flatten()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
 /// Every MCP server the agents of the login at `home` have in their own configs, leaving
 /// out the ones Mixtape wrote. Read only; a missing or unreadable file gives none.
 #[must_use]
@@ -666,7 +688,8 @@ pub fn scan_outside(home: &std::path::Path) -> Vec<OutsideServer> {
         let Some(bytes) = small.then(|| std::fs::read(&path).ok()).flatten() else {
             continue;
         };
-        for found in mixtape_harness::mcp::outside_servers(kind, rel, &bytes) {
+        let known = read_known_record(home, kind);
+        for found in mixtape_harness::mcp::outside_servers_known(kind, rel, &bytes, &known) {
             out.push(OutsideServer {
                 kind,
                 file: format!("~/{rel}"),
