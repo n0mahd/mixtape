@@ -1370,7 +1370,14 @@ Public artifacts and share links need the **public listener**, below.
 
 ## The public listener
 
-The hub itself stays private on your tailnet. Public artifacts and share links are served by a second, separate listener that has none of the hub's pages or APIs and never reads or sets a cookie. Turn it on in `~/.config/mixtape/hub.toml` and restart the hub:
+The hub itself stays private behind your login. Public artifacts and share links are served by a second, separate listener that has none of the hub's pages or APIs and never reads or sets a cookie.
+
+You can turn it on live in the web UI — no hub restart needed:
+
+- Open **Settings → Artifacts** (or **Artifacts → Domains**), keep the default `127.0.0.1:8787` (or pick another loopback port `1024` or higher), optionally enter a **Share-link address** such as `https://share.example.org` (custom domains work even without one), and click **Turn on public listener**.
+- UI changes take effect immediately and are saved in `<state_dir>/artifacts/public.json` (`0600`) so they survive hub restarts. From the web UI, the listener only accepts loopback addresses (`127.0.0.1` or `[::1]`) on unprivileged ports (`>= 1024`) and requires an interactive owner passkey session (never callable by agents or CLI tokens).
+
+Or set it in `~/.config/mixtape/hub.toml` and restart the hub (values set in `hub.toml` take precedence and appear as config-file-managed in the UI):
 
 ```toml
 artifact_bind = "127.0.0.1:8787"                    # where the public listener listens
@@ -1383,16 +1390,17 @@ Keep `artifact_bind` on `127.0.0.1` and put a proxy in front of it: Caddy, Cloud
 
 ## Custom domains
 
-Under **Artifacts → Domains**, add a domain for public artifacts:
+Open **Artifacts → Domains** (or **Settings → Artifacts → Manage domains →**, or an artifact's **Sharing** tab) to add or attach a domain for public artifacts:
 
-- An **exact domain** (`report.example.org`) serves one artifact.
+- If the public listener isn't on yet, **Artifacts → Domains** starts with **Step 1 · Turn on the public listener** so you can enable it in one click before adding a domain.
+- An **exact domain** (`report.example.org`) serves one artifact. You can also add or attach an exact domain straight from an artifact's **Sharing** tab.
 - A **wildcard** (`*.sites.example.org`) serves every public artifact at its own name, such as `q3-report.sites.example.org`, and `q3-report--v3.sites.example.org` for one version. Only versions that were live while the artifact was public are served this way; unpromoted previews never are.
 
-For each domain the page shows:
+For each domain the page walks you through:
 
-1. The DNS records to add, including a TXT record at `_mixtape-challenge.<domain>` that proves you own it.
-2. A ready-to-copy proxy setup for Caddy (with on-demand TLS, which asks the hub before issuing a certificate), `cloudflared`, Nginx or Tailscale Funnel. Funnel serves only the machine's own `*.ts.net` name, so use it as the share address rather than for custom domains.
-3. **Check now**, which looks up the TXT record and fetches a small file over HTTPS through your proxy.
+1. **Add the domain** (and pick which artifact — or every public artifact — it serves).
+2. **Add the DNS records** (`TXT` at `_mixtape-challenge.<domain>` to prove ownership, plus an `A`, `AAAA`, or `CNAME` pointing at your proxy or tunnel) and copy the ready-made proxy snippet for Caddy (with on-demand TLS, which asks the hub before issuing a certificate), `cloudflared`, Nginx or Tailscale Funnel. Funnel serves only the machine's own `*.ts.net` name, so use it as the share address rather than for custom domains.
+3. **Check now**, which looks up the TXT record and fetches a small file over HTTPS through your proxy. Once live, adjust listener or share-link settings anytime from the collapsible **Public listener settings** panel at the bottom of the page.
 
 From a terminal:
 

@@ -76,6 +76,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), only_on))
         .route("/artifacts", get(list))
         .route("/settings/artifacts", post(settings_save))
+        .route("/settings/artifacts/public", post(public_settings_save))
 }
 
 pub(crate) async fn only_on(
@@ -297,7 +298,7 @@ struct ListPage {
     deleted: Vec<DeletedRow>,
     usage: String,
     quota: String,
-    listener: bool,
+    domains_count: usize,
     flash: &'static str,
     empty_line: &'static str,
 }
@@ -320,7 +321,7 @@ async fn list(
         return Ok(Html(OffPage { page }.render()?).into_response());
     };
     let st2 = Arc::clone(&st);
-    let (all, counts) = blocking(move || {
+    let (all, counts, domains_count) = blocking(move || {
         let all = st2.list(true)?;
         let t = now();
         let mut counts = Vec::with_capacity(all.len());
@@ -332,7 +333,8 @@ async fn list(
             };
             counts.push(n);
         }
-        Ok((all, counts))
+        let domains_count = st2.domains()?.len();
+        Ok((all, counts, domains_count))
     })
     .await?;
     let filter = match q.filter.as_str() {
@@ -403,7 +405,7 @@ async fn list(
         deleted,
         usage: bytes(st.usage_bytes()),
         quota: bytes(st.quota_bytes()),
-        listener: s.artifact_rt.config.listener(),
+        domains_count,
         flash: list_flash(&q.flash),
         empty_line,
     }
@@ -498,6 +500,8 @@ struct DetailPage {
     /// A share link just made: its URL, shown this once.
     new_link: Option<String>,
     attached: Vec<AttachedDomain>,
+    /// Existing exact domains that can be pointed at this artifact.
+    attachable_domains: Vec<String>,
     public_urls: Vec<String>,
     listener: bool,
     shares_ready: bool,
@@ -514,6 +518,7 @@ fn detail_flash(key: &str) -> &'static str {
         "resolved" => "Comment resolved.",
         "reopened" => "Comment reopened.",
         "published" => "Published.",
+        "attached" => "Domain attached.",
         _ => "",
     }
 }
@@ -703,7 +708,16 @@ async fn render_detail(
             status: status_word(&d.status).to_owned(),
         })
         .collect();
-    let listener = s.artifact_rt.config.listener();
+    let attachable_domains: Vec<String> = all_domains
+        .iter()
+        .filter(|d| {
+            matches!(d.name, DomainName::Exact(_))
+                && !matches!(&d.target, DomainTarget::Artifact(x) if *x == slug)
+        })
+        .map(|d| d.name.display())
+        .collect();
+    let cfg = s.artifact_rt.config();
+    let listener = cfg.listener();
     let mut page = frame(s, headers, a.title.clone()).await?;
     page.is_detail = true;
     page.back_href = Some("/artifacts".to_owned());
@@ -734,9 +748,10 @@ async fn render_detail(
         shares,
         new_link,
         attached,
+        attachable_domains,
         public_urls,
         listener,
-        shares_ready: listener && s.artifact_rt.config.public_origin().is_some(),
+        shares_ready: listener && cfg.public_origin().is_some(),
         flash,
     }
     .render()?;
@@ -857,11 +872,11 @@ async fn visibility(
     let slug = slug_of(&raw)?;
     let vis = match f.visibility.as_str() {
         "public" => {
-            if !s.artifact_rt.config.listener() {
+            if !s.artifact_rt.listener() {
                 return Ok(change::form_error(
                     &headers,
                     AppError::Bad(
-                        "Public needs the public listener: set artifact_bind in hub.toml.".into(),
+                        "Public artifacts need the public listener. Turn it on in Settings → Artifacts or Custom domains (or set artifact_bind in hub.toml).".into(),
                     ),
                 ));
             }
@@ -1281,10 +1296,12 @@ async fn preview(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Res
 
 // ---------------------------------------------------------------- domains
 
+#[allow(clippy::struct_excessive_bools)] // independent template display flags
 struct DomainView {
     name: String,
     status: &'static str,
     ok: bool,
+    verified_pending_proxy: bool,
     problem: String,
     checked: String,
     target: String,
@@ -1304,9 +1321,17 @@ struct TargetChoice {
 
 #[derive(Template)]
 #[template(path = "artifacts_domains.html")]
+#[allow(clippy::struct_excessive_bools)] // independent template toggle flags
 struct DomainsPage {
     page: Page,
     listener: bool,
+    bind: String,
+    bind_input: String,
+    bind_from_file: bool,
+    share_url: String,
+    public_url_from_file: bool,
+    selected_target: String,
+    listener_next: String,
     rows: Vec<DomainView>,
     targets: Vec<TargetChoice>,
     flash: String,
@@ -1316,7 +1341,7 @@ fn status_word(st: &DomainStatus) -> &'static str {
     match st {
         DomainStatus::PendingDns => "Waiting for DNS",
         DomainStatus::Verified => "Verified, not reaching this hub yet",
-        DomainStatus::Active => "Active",
+        DomainStatus::Active => "Live",
         DomainStatus::Failing(_) => "Check failed",
     }
 }
@@ -1326,7 +1351,27 @@ pub(crate) struct DomainsQuery {
     #[serde(default)]
     d: String,
     #[serde(default)]
+    target: String,
+    #[serde(default)]
     flash: String,
+}
+
+fn domains_flash(flash: &str, name: &str, all: &[Domain]) -> String {
+    match flash {
+        "added" => "Added. Add the DNS records below, then check.".to_owned(),
+        "removed" => "Domain removed.".to_owned(),
+        "attached" => "Saved.".to_owned(),
+        "listener_on" => "Public listener enabled. Add a custom domain below.".to_owned(),
+        "listener_saved" => "Public listener settings saved.".to_owned(),
+        "listener_off" => "Public listener turned off.".to_owned(),
+        "checked" => format!(
+            "Checked: {}.",
+            all.iter()
+                .find(|d| d.name.display() == name)
+                .map_or("done", |d| status_word(&d.status))
+        ),
+        _ => String::new(),
+    }
 }
 
 async fn domains_page(
@@ -1336,10 +1381,17 @@ async fn domains_page(
 ) -> Result<Response, AppError> {
     let st = store(&s)?;
     let (all, arts) = blocking(move || Ok((st.domains()?, st.list(false)?))).await?;
-    let bind = s.artifact_rt.config.bind.clone().unwrap_or_default();
+    let live = s.artifact_rt.live_config();
+    let bind = live.config.bind.clone().unwrap_or_default();
+    let bind_input = if bind.is_empty() {
+        super::DEFAULT_PUBLIC_BIND.to_owned()
+    } else {
+        bind.clone()
+    };
+    let share_url = live.config.public_origin().unwrap_or_default();
     // Only the domain just checked is looked up: each lookup may wait seconds.
     let points = match all.iter().find(|d| d.name.display() == q.d) {
-        Some(d) => domains::addresses(s.artifact_rt.config.dns_resolver, &d.name).await,
+        Some(d) => domains::addresses(live.config.dns_resolver, &d.name).await,
         None => Vec::new(),
     };
     let rows = all
@@ -1349,6 +1401,7 @@ async fn domains_page(
             DomainView {
                 status: status_word(&d.status),
                 ok: matches!(d.status, DomainStatus::Active),
+                verified_pending_proxy: matches!(d.status, DomainStatus::Verified),
                 problem: match &d.status {
                     DomainStatus::Failing(m) => m.clone(),
                     _ => String::new(),
@@ -1383,24 +1436,30 @@ async fn domains_page(
         value: a.slug.to_string(),
         label: format!("{} ({})", a.title, a.slug),
     }));
+    let selected_target = if !q.target.is_empty() && targets.iter().any(|t| t.value == q.target) {
+        q.target.clone()
+    } else {
+        "all".to_owned()
+    };
+    let listener_next = if selected_target == "all" {
+        "/artifacts/domains".to_owned()
+    } else {
+        format!("/artifacts/domains?target={}", href_seg(&selected_target))
+    };
     let mut page = frame(&s, &headers, "Domains").await?;
     page.back_href = Some("/artifacts".to_owned());
-    let flash = match q.flash.as_str() {
-        "added" => "Added. Add the DNS records below, then check.".to_owned(),
-        "removed" => "Domain removed.".to_owned(),
-        "attached" => "Saved.".to_owned(),
-        "checked" => format!(
-            "Checked: {}.",
-            all.iter()
-                .find(|d| d.name.display() == q.d)
-                .map_or("done", |d| status_word(&d.status))
-        ),
-        _ => String::new(),
-    };
+    let flash = domains_flash(q.flash.as_str(), &q.d, &all);
     Ok(Html(
         DomainsPage {
             page,
-            listener: s.artifact_rt.config.listener(),
+            listener: live.config.listener(),
+            bind,
+            bind_input,
+            bind_from_file: live.bind_from_file,
+            share_url,
+            public_url_from_file: live.public_url_from_file,
+            selected_target,
+            listener_next,
             rows,
             targets,
             flash,
@@ -1418,6 +1477,8 @@ pub(crate) struct DomainForm {
     name: String,
     #[serde(default)]
     target: String,
+    #[serde(default)]
+    next: String,
 }
 
 csrf_field!(DomainForm);
@@ -1427,11 +1488,11 @@ fn target_of(raw: &str) -> Result<DomainTarget, AppError> {
 }
 
 fn needs_listener(s: &AppState, headers: &HeaderMap) -> Option<Response> {
-    (!s.artifact_rt.config.listener()).then(|| {
+    (!s.artifact_rt.listener()).then(|| {
         change::form_error(
             headers,
             AppError::Bad(
-                "Domains need the public listener: set artifact_bind in hub.toml.".into(),
+                "Domains need the public listener. Turn it on in Settings → Artifacts or Custom domains (or set artifact_bind in hub.toml).".into(),
             ),
         )
     })
@@ -1467,14 +1528,7 @@ async fn domain_check(
         return Ok(r);
     }
     let name = f.name.trim().to_owned();
-    match domains::recheck(
-        s.artifact_rt.config.dns_resolver,
-        st,
-        Publisher::Owner,
-        &name,
-    )
-    .await?
-    {
+    match domains::recheck(s.artifact_rt.dns_resolver(), st, Publisher::Owner, &name).await? {
         Ok(_) => Ok(done(
             &headers,
             &format!("/artifacts/domains?d={name}&flash=checked"),
@@ -1495,11 +1549,13 @@ async fn domain_attach(
     let target = target_of(&f.target)?;
     let name = f.name.trim().to_owned();
     let n2 = name.clone();
+    let next = if f.next.trim().is_empty() {
+        format!("/artifacts/domains?d={name}&flash=attached")
+    } else {
+        crate::auth::safe_next(&f.next)
+    };
     match blocking(move || st.attach_domain(&Publisher::Owner, &n2, target)).await {
-        Ok(()) => Ok(done(
-            &headers,
-            &format!("/artifacts/domains?d={name}&flash=attached"),
-        )),
+        Ok(()) => Ok(done(&headers, &next)),
         Err(e) => Ok(form_error(&headers, e)),
     }
 }
@@ -1520,11 +1576,17 @@ async fn domain_remove(
 // ---------------------------------------------------------------- Settings
 
 /// Settings' Artifacts section, on a hub with a store.
+#[allow(clippy::struct_excessive_bools)] // independent settings state flags
 pub(crate) struct SettingsView {
     pub enabled: bool,
     pub listener: bool,
     pub bind: String,
+    pub bind_input: String,
+    pub bind_from_file: bool,
     pub share_url: String,
+    pub public_url_from_file: bool,
+    pub domains_active: usize,
+    pub domains_total: usize,
     pub usage: String,
     pub quota: String,
     pub percent: u64,
@@ -1532,13 +1594,31 @@ pub(crate) struct SettingsView {
 
 pub(crate) fn settings_view(s: &AppState) -> Option<SettingsView> {
     let st = s.artifacts.as_ref()?;
-    let c = &s.artifact_rt.config;
+    let live = s.artifact_rt.live_config();
+    let c = &live.config;
     let (used, quota) = (st.usage_bytes(), st.quota_bytes());
+    let domains = st.domains().unwrap_or_default();
+    let domains_total = domains.len();
+    let domains_active = domains
+        .iter()
+        .filter(|d| matches!(d.status, DomainStatus::Active))
+        .count();
+    let bind = c.bind.clone().unwrap_or_default();
+    let bind_input = if bind.is_empty() {
+        super::DEFAULT_PUBLIC_BIND.to_owned()
+    } else {
+        bind.clone()
+    };
     Some(SettingsView {
         enabled: settings::enabled(s),
         listener: c.listener(),
-        bind: c.bind.clone().unwrap_or_default(),
+        bind,
+        bind_input,
+        bind_from_file: live.bind_from_file,
         share_url: c.public_origin().unwrap_or_default(),
+        public_url_from_file: live.public_url_from_file,
+        domains_active,
+        domains_total,
         usage: bytes(used),
         quota: bytes(quota),
         percent: (used.saturating_mul(100))
@@ -1556,7 +1636,77 @@ pub(crate) struct SwitchForm {
     mode: String,
 }
 
-csrf_field!(SwitchForm);
+#[derive(Deserialize)]
+pub(crate) struct PublicSettingsForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    bind: String,
+    #[serde(default)]
+    public_url: String,
+    #[serde(default)]
+    next: String,
+}
+
+csrf_field!(SwitchForm, PublicSettingsForm);
+
+fn append_flash(base: &str, flash: &str) -> String {
+    let (path, frag) = match base.split_once('#') {
+        Some((p, f)) => (p, format!("#{f}")),
+        None => (base, String::new()),
+    };
+    if path.contains("flash=") {
+        return format!("{path}{frag}");
+    }
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}flash={flash}{frag}")
+}
+
+async fn public_settings_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner { body: Form(f), .. }: Owner<Form<PublicSettingsForm>>,
+) -> Result<Response, AppError> {
+    if s.artifacts.is_none() {
+        return Err(AppError::NotFound);
+    }
+    let action = match f.action.trim() {
+        "disable" | "off" => settings::PublicAction::Disable,
+        "" | "enable" | "save" => settings::PublicAction::EnableOrSave {
+            bind: f.bind,
+            public_url: f.public_url,
+        },
+        _ => {
+            return Ok(change::form_error(
+                &headers,
+                AppError::Bad("Unknown public listener action.".into()),
+            ));
+        }
+    };
+    match settings::apply_public_settings(&s, action).await {
+        Ok(kind) => {
+            let base = if f.next.trim().is_empty() {
+                "/settings#artifacts".to_owned()
+            } else {
+                crate::auth::safe_next(&f.next)
+            };
+            let next = if base.starts_with("/artifacts/domains") {
+                let flash = match kind {
+                    settings::PublicUpdateKind::Enabled => "listener_on",
+                    settings::PublicUpdateKind::Saved => "listener_saved",
+                    settings::PublicUpdateKind::Disabled => "listener_off",
+                };
+                append_flash(&base, flash)
+            } else {
+                append_flash(&base, "saved")
+            };
+            Ok(done(&headers, &next))
+        }
+        Err(msg) => Ok(change::form_error(&headers, AppError::Bad(msg))),
+    }
+}
 
 async fn settings_save(
     State(s): State<AppState>,

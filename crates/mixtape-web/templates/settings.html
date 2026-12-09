@@ -1,4 +1,6 @@
 {% extends "base.html" %}
+{% block scripts %}{% if artifacts.is_some() %}<script src="{{ crate::assets::url("artifacts.js")|safe }}" defer></script>
+{% endif %}{% endblock %}
 {% block content %}
 {% if !flash.is_empty() %}<div class="marginalia flash" role="status">{{ flash }}{% if let Some(o) = page.flash_more %}<details class="others"><summary>{{ o.line }}</summary><ul class="list-plain mono">{% for n in o.names %}<li>{{ n }}</li>{% endfor %}</ul></details>{% endif %}</div>{% endif %}
 <div class="sections">
@@ -204,14 +206,60 @@
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="mode" value="{% if ar.enabled %}off{% else %}on{% endif %}">
       <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ ar.enabled }}" aria-describedby="info-artifacts"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Artifacts</span><span class="toggle-state">{% if ar.enabled %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Artifacts" aria-expanded="false" aria-controls="info-artifacts">i</button><span class="info-pop" role="tooltip" id="info-artifacts">Publish HTML and Markdown pages from the hub, keep their versions, and share them. Off hides every artifact page and stops serving them; nothing is deleted.</span></span></span>
+      {% if ar.enabled %}<a class="button-plain button-small" href="/artifacts">Open Artifacts →</a>{% endif %}
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
+    {% if ar.enabled %}
+    <div class="setting-row" id="artifacts-domains-row">
+      <span class="row-main"><span class="row-name">Custom domains</span><span class="row-desc">{% if ar.domains_total == 0 %}{% if ar.listener %}None yet{% else %}None yet · turn on public serving below to add one{% endif %}{% else %}{{ ar.domains_active }} live of {{ ar.domains_total }}{% endif %}</span></span>
+      <a class="button-plain button-small" href="/artifacts/domains">Manage domains →</a>
+    </div>
+    {% endif %}
+    {% if ar.bind_from_file && ar.public_url_from_file %}
     <div class="setting-row">
-      <span class="row-main"><span class="row-name">Public listener</span><span class="row-desc mono">{% if ar.listener %}{{ ar.bind }}{% else %}Not set up: artifact_bind in hub.toml{% endif %}</span></span>
+      <span class="row-main"><span class="row-name">Public listener</span><span class="row-desc mono">{{ ar.bind }} · Set in hub.toml</span></span>
     </div>
     <div class="setting-row">
-      <span class="row-main"><span class="row-name">Share links</span><span class="row-desc mono">{% if !ar.share_url.is_empty() %}{{ ar.share_url }}{% else %}Not set up: artifact_public_url in hub.toml{% endif %}</span></span>
+      <span class="row-main"><span class="row-name">Share links</span><span class="row-desc mono">{{ ar.share_url }} · Set in hub.toml</span></span>
     </div>
+    {% else if page.signed_in %}
+    <form method="post" action="/settings/artifacts/public" class="art-sheet art-public-form" data-art-ajax>
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="next" value="/settings#artifacts">
+      <div class="art-public-head">
+        <span class="row-name">Public serving<span class="info-wrap"><button type="button" class="info-btn" aria-label="About public serving" aria-expanded="false" aria-controls="info-public-serving">i</button><span class="info-pop" role="tooltip" id="info-public-serving">Runs a separate local listener on loopback (127.0.0.1) behind your reverse proxy or tunnel. It serves only public artifacts and share links — never the hub, its pages, or cookies.</span></span></span>
+        <span class="row-desc mono">{% if ar.listener %}On · {{ ar.bind }}{% else %}Off{% endif %}</span>
+      </div>
+      <div class="art-row">
+        {% if ar.bind_from_file %}
+        <span class="field"><span class="row-name">Listener address</span><span class="row-desc mono">{{ ar.bind }} · Set in hub.toml</span></span>
+        {% else %}
+        <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{ ar.bind_input }}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        {% endif %}
+        {% if ar.public_url_from_file %}
+        <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc mono">{{ ar.share_url }} · Set in hub.toml</span></span>
+        {% else %}
+        <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{ ar.share_url }}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        {% endif %}
+      </div>
+      <p class="row-desc wrap">Stays on loopback (127.0.0.1) behind your reverse proxy or tunnel and never serves the hub or cookies. Custom domains work without a share-link address.</p>
+      <div class="art-actions">
+        {% if !ar.listener %}
+        <button class="button-ink button-small" type="submit" name="action" value="enable">Turn on public listener</button>
+        {% else %}
+        <button class="button-plain button-small" type="submit" name="action" value="save">Save</button>
+        {% if !ar.bind_from_file %}
+        <button class="button-plain button-small warn-btn" type="submit" name="action" value="disable">Turn off</button>
+        {% endif %}
+        {% endif %}
+      </div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% else %}
+    <div class="setting-row">
+      <span class="row-main"><span class="row-name">Public listener</span><span class="row-desc mono">{% if ar.listener %}{{ ar.bind }}{% else %}Off{% endif %}</span></span>
+    </div>
+    {% endif %}
     <div class="setting-row">
       <span class="row-main"><span class="row-name">Storage</span><span class="row-desc">{{ ar.usage }} of {{ ar.quota }} ({{ ar.percent }}%)</span></span>
     </div>

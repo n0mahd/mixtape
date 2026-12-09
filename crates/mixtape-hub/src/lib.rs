@@ -690,14 +690,21 @@ async fn run_async(home: &Path) {
         .hidden
         .extend(sources.projects.iter().map(|p| p.root.clone()));
     let artifacts = artifacts(home, &config, writer.is_some());
+    let bind_from_file = config.artifact_bind.is_some();
+    let public_url_from_file = config.artifact_public_url.is_some();
+    let public_listener = std::sync::Arc::new(PublicListenerManager::default());
     let mut state = AppState::new(sources, &hub_name, config.machines.clone(), writer)
         .with_skills_lock(skills_lock)
         .with_hub_walls(walls);
     if let Some((store, artifact_config)) = artifacts {
-        state = state.with_artifacts(store, artifact_config);
+        state = state
+            .with_artifacts(store, artifact_config)
+            .with_artifact_file_locks(bind_from_file, public_url_from_file)
+            .with_public_listener_control(std::sync::Arc::clone(&public_listener)
+                as std::sync::Arc<dyn mixtape_web::PublicListenerControl>);
     }
     let _artifact_upkeep = state.spawn_artifact_upkeep();
-    spawn_public_artifacts(&config, &state).await;
+    spawn_public_artifacts(&state, &public_listener, bind_from_file).await;
 
     state.load_gateway().await;
     let _auto_update = state.spawn_auto_update_loop(mixtape_web::DEFAULT_AUTO_UPDATE_INTERVAL);
@@ -720,29 +727,128 @@ async fn run_async(home: &Path) {
     }
 }
 
-/// The public artifact listener: its own router, none of the hub's routes, no cookies.
-async fn spawn_public_artifacts(config: &Config, state: &AppState) {
-    let Some(bind) = config.artifact_bind.as_deref() else {
+/// Manages the live isolated public artifact TCP listener (`public_router`), supporting
+/// zero-restart start, bind-before-stop rebind, and graceful stop.
+#[derive(Debug, Default)]
+struct PublicListenerManager {
+    running: tokio::sync::Mutex<Option<RunningPublicListener>>,
+}
+
+struct RunningPublicListener {
+    addr: SocketAddr,
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for RunningPublicListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningPublicListener")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PublicListenerManager {
+    async fn apply_bind(&self, state: AppState, bind: Option<SocketAddr>) -> Result<(), String> {
+        let mut guard = self.running.lock().await;
+        let Some(addr) = bind else {
+            if let Some(prev) = guard.take() {
+                Self::stop_running(prev).await;
+            }
+            return Ok(());
+        };
+        if guard
+            .as_ref()
+            .is_some_and(|r| r.addr == addr && !r.task.is_finished())
+        {
+            return Ok(());
+        }
+        if !addr.ip().is_loopback() {
+            tracing::warn!(
+                "the public artifact listener is on {addr}, not loopback: anything that reaches it sees public artifacts and share links. Prefer 127.0.0.1 behind a proxy."
+            );
+        }
+        // Bind the new listener FIRST before shutting down any existing one, so a bind error
+        // (such as port already in use) leaves the currently working listener running.
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("Could not bind the public artifact listener on {addr}: {e}"))?;
+        let bound = listener.local_addr().unwrap_or(addr);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let public = mixtape_web::public_router(state);
+        tracing::info!("public artifact listener on {bound}");
+        let task = tokio::spawn(async move {
+            let srv = axum::serve(listener, public).with_graceful_shutdown(async move {
+                let _ = stop_rx.wait_for(|v| *v).await;
+            });
+            if let Err(e) = srv.await {
+                tracing::error!("the public artifact listener stopped: {e}");
+            }
+        });
+        let prev = guard.replace(RunningPublicListener {
+            addr: bound,
+            stop: stop_tx,
+            task,
+        });
+        if let Some(prev) = prev {
+            Self::stop_running(prev).await;
+        }
+        Ok(())
+    }
+
+    async fn stop_running(prev: RunningPublicListener) {
+        let _ = prev.stop.send(true);
+        let abort_handle = prev.task.abort_handle();
+        if tokio::time::timeout(std::time::Duration::from_secs(2), prev.task)
+            .await
+            .is_err()
+        {
+            abort_handle.abort();
+        }
+        tracing::info!("public artifact listener stopped ({})", prev.addr);
+    }
+}
+
+impl mixtape_web::PublicListenerControl for PublicListenerManager {
+    fn apply(
+        &self,
+        state: AppState,
+        bind: Option<SocketAddr>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(self.apply_bind(state, bind))
+    }
+}
+
+/// Starts the initial public artifact listener if configured in `hub.toml` or persisted
+/// UI settings (`public.json`).
+async fn spawn_public_artifacts(
+    state: &AppState,
+    manager: &PublicListenerManager,
+    bind_from_file: bool,
+) {
+    let Some(bind) = state.artifact_bind() else {
         return;
     };
-    let addr: SocketAddr = bind
-        .parse()
-        .unwrap_or_else(|_| fail(format!("artifact_bind {bind:?} isn't an address")));
-    if !addr.ip().is_loopback() {
-        tracing::warn!(
-            "the public artifact listener is on {addr}, not loopback: anything that reaches it sees public artifacts and share links. Prefer 127.0.0.1 behind a proxy."
-        );
-    }
-    let listener = TcpListener::bind(addr)
-        .await
-        .unwrap_or_else(|e| fail(format!("can't listen on {addr}: {e}")));
-    let public = mixtape_web::public_router(state.clone());
-    tracing::info!("public artifact listener on {addr}");
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, public).await {
-            tracing::error!("the public artifact listener stopped: {e}");
+    let addr: SocketAddr = match bind.parse() {
+        Ok(a) => a,
+        Err(_) if bind_from_file => fail(format!("artifact_bind {bind:?} isn't an address")),
+        Err(_) => {
+            tracing::warn!(
+                "ignoring invalid persisted artifact bind {bind:?}; reconfigure it in Settings → Artifacts"
+            );
+            state.clear_artifact_bind();
+            return;
         }
-    });
+    };
+    if let Err(e) = manager.apply_bind(state.clone(), Some(addr)).await {
+        if bind_from_file {
+            fail(e);
+        }
+        tracing::warn!(
+            "{e}; public artifact listener left off (change its port in Settings → Artifacts)"
+        );
+        state.clear_artifact_bind();
+    }
 }
 
 async fn shutdown_signal(events: AppState) {
@@ -756,6 +862,7 @@ async fn shutdown_signal(events: AppState) {
     // Machines' wake streams never finish on their own; end them so the shutdown
     // doesn't wait on them.
     events.stop_events();
+    events.stop_public_listener().await;
 }
 
 fn bind_passkey_socket(home: &Path, configured: &str) -> UnixListener {
@@ -1097,5 +1204,63 @@ mod tests {
         )
         .unwrap();
         assert!(validate_config(&bad_bind).is_err());
+    }
+
+    #[tokio::test]
+    async fn public_listener_manager_binds_before_stop_and_stops_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let knowledge = tmp.path().join("Knowledge");
+        std::fs::create_dir_all(&knowledge).unwrap();
+        let sources = Sources {
+            home: tmp.path().to_path_buf(),
+            knowledge,
+            public_skills: None,
+            projects: Vec::new(),
+        };
+        let state = AppState::new(sources, "hub", Vec::new(), None);
+        let mgr = PublicListenerManager::default();
+
+        // Pick two free ephemeral loopback ports, then release them so the manager can bind.
+        let p1 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let p2 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        // Hold a third port occupied to force a bind failure on rebind.
+        let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_addr = blocker.local_addr().unwrap();
+
+        mgr.apply_bind(state.clone(), Some(p1)).await.unwrap();
+        assert!(tokio::net::TcpStream::connect(p1).await.is_ok());
+
+        // Rebind to the occupied port must fail AND keep p1 alive.
+        let err = mgr
+            .apply_bind(state.clone(), Some(blocked_addr))
+            .await
+            .unwrap_err();
+        assert!(err.contains(&blocked_addr.to_string()), "{err}");
+        assert!(
+            tokio::net::TcpStream::connect(p1).await.is_ok(),
+            "previous listener must remain running after a failed rebind"
+        );
+
+        // Rebind to p2 succeeds and stops p1.
+        mgr.apply_bind(state.clone(), Some(p2)).await.unwrap();
+        assert!(tokio::net::TcpStream::connect(p2).await.is_ok());
+        assert!(
+            tokio::net::TcpStream::connect(p1).await.is_err(),
+            "old listener port should be closed after rebind"
+        );
+
+        // Stopping frees p2.
+        mgr.apply_bind(state, None).await.unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(p2).await.is_err(),
+            "listener port should be closed after stop"
+        );
+        drop(blocker);
     }
 }

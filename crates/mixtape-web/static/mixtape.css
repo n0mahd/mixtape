@@ -1845,3 +1845,7 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .art-domain > .section-head { flex-wrap: wrap; gap: 6px 8px; }
 .art-domain > .section-head > h2 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .art-domain > .section-head .count { white-space: normal; text-align: left; }
+.art-pad { margin: 8px 14px 12px; }
+.art-public-form { padding-top: 12px; border-top: 1px solid var(--hair); }
+.art-public-head { display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; align-items: baseline; }
+.art-sheet-flush { margin: 12px 0 4px; }

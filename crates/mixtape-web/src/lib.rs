@@ -82,7 +82,9 @@ use serde::Deserialize;
 
 use mixtape_core::kernel::Scope;
 
-pub use crate::artifacts::{ArtifactConfig, public_router};
+pub use crate::artifacts::{
+    ArtifactConfig, DEFAULT_PUBLIC_BIND, PublicListenerControl, public_router,
+};
 pub use crate::edit::Writer;
 pub use crate::updates::batch::{
     AutoReviewItem, AutoUpdateTickReport, DEFAULT_AUTO_UPDATE_INTERVAL, run_auto_update_tick,
@@ -222,17 +224,81 @@ impl AppState {
         }
     }
 
-    /// The artifact store and how its public side is set up (`hub.toml`). Without it the
-    /// Artifacts switch, pages and public listener stay off.
+    /// The artifact store and how its public side is set up (`hub.toml`, merged with any
+    /// UI-configured settings persisted in `<state_dir>/artifacts/public.json`). Without it
+    /// the Artifacts switch, pages and public listener stay off.
     #[must_use]
     pub fn with_artifacts(
         mut self,
         store: Arc<dyn mixtape_core::artifacts::port::ArtifactStore>,
-        config: ArtifactConfig,
+        mut config: ArtifactConfig,
     ) -> Self {
+        if let Some(w) = self.writer.as_ref() {
+            let hub_host = artifacts::settings::host_from_origin(w.origin());
+            let domains = store.domains().unwrap_or_default();
+            let persisted = artifacts::settings::load_public_settings(
+                &w.state_dir,
+                hub_host.as_deref(),
+                &domains,
+            );
+            if config.bind.is_none() {
+                config.bind = persisted.bind;
+            }
+            if config.public_url.is_none() {
+                config.public_url = persisted.public_url;
+            }
+        }
         self.artifacts = Some(store);
         self.artifact_rt = Arc::new(artifacts::Runtime::new(config));
         self
+    }
+
+    /// Marks whether `artifact_bind` and/or `artifact_public_url` were explicitly configured
+    /// in `hub.toml` (so the web UI displays them as config-file-managed and refuses to
+    /// overwrite them).
+    #[must_use]
+    pub fn with_artifact_file_locks(
+        self,
+        bind_from_file: bool,
+        public_url_from_file: bool,
+    ) -> Self {
+        self.artifact_rt
+            .set_file_locks(bind_from_file, public_url_from_file);
+        self
+    }
+
+    /// Wires live start/rebind/stop control for the isolated public artifact listener.
+    #[must_use]
+    pub fn with_public_listener_control(self, control: Arc<dyn PublicListenerControl>) -> Self {
+        self.artifact_rt.set_listener_control(control);
+        self
+    }
+
+    /// Returns the currently active public artifact listener bind address, if any.
+    #[must_use]
+    pub fn artifact_bind(&self) -> Option<String> {
+        self.artifact_rt.bind()
+    }
+
+    /// Returns a snapshot of the current live artifact serving config.
+    #[must_use]
+    pub fn artifact_config(&self) -> ArtifactConfig {
+        self.artifact_rt.config()
+    }
+
+    /// Clears the live in-memory `bind` address (used at startup if a UI-saved port cannot
+    /// be bound so the hub still boots cleanly and the owner can pick another port).
+    pub fn clear_artifact_bind(&self) {
+        let mut cfg = self.artifact_rt.config();
+        cfg.bind = None;
+        self.artifact_rt.set_config(cfg);
+    }
+
+    /// Stops the live public artifact listener if one is running.
+    pub async fn stop_public_listener(&self) {
+        if let Some(ctrl) = self.artifact_rt.listener_control() {
+            let _ = ctrl.apply(self.clone(), None).await;
+        }
     }
 
     /// Starts the artifact store's daily upkeep (Recently deleted past 30 days, orphan

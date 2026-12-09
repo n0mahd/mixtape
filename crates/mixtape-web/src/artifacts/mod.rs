@@ -13,8 +13,10 @@ pub(crate) mod settings;
 pub(crate) mod share;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::header;
@@ -28,8 +30,25 @@ use crate::{AppError, AppState};
 
 pub use public::public_router;
 
-/// How the hub serves artifacts beyond its own pages, from `hub.toml`.
-#[derive(Debug, Clone, Default)]
+/// Default loopback address offered when enabling the public artifact listener from the UI.
+pub const DEFAULT_PUBLIC_BIND: &str = "127.0.0.1:8787";
+
+/// Live control over the isolated public artifact TCP listener ([`public_router`]),
+/// implemented by `mixtape-hub` so UI configuration changes apply without restarting the hub.
+pub trait PublicListenerControl: Send + Sync + std::fmt::Debug {
+    /// Starts, rebinds (`Some(addr)`), or stops (`None`) the public artifact listener.
+    ///
+    /// Implementations must bind any new `TcpListener` before shutting down an existing
+    /// listener so a bind failure leaves the currently working listener running.
+    fn apply(
+        &self,
+        state: AppState,
+        bind: Option<SocketAddr>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+}
+
+/// How the hub serves artifacts beyond its own pages, from `hub.toml` or UI settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtifactConfig {
     /// The share host's address, such as `https://share.example.org` (`artifact_public_url`).
     pub public_url: Option<String>,
@@ -37,6 +56,16 @@ pub struct ArtifactConfig {
     pub bind: Option<String>,
     /// The DNS server domain checks ask (`artifact_dns_resolver`).
     pub dns_resolver: Option<SocketAddr>,
+}
+
+/// Live artifact serving config together with whether each field is locked by `hub.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LiveArtifactConfig {
+    pub config: ArtifactConfig,
+    /// `artifact_bind` was explicitly set in `hub.toml` (not editable from the UI).
+    pub bind_from_file: bool,
+    /// `artifact_public_url` was explicitly set in `hub.toml` (not editable from the UI).
+    pub public_url_from_file: bool,
 }
 
 impl ArtifactConfig {
@@ -79,7 +108,10 @@ pub(crate) type BlobSizes = Arc<HashMap<BlobId, u64>>;
 /// What artifact serving keeps between requests.
 #[derive(Debug)]
 pub(crate) struct Runtime {
-    pub config: ArtifactConfig,
+    config: RwLock<LiveArtifactConfig>,
+    listener_control: RwLock<Option<Arc<dyn PublicListenerControl>>>,
+    /// Serializes live public-listener updates so bind, disk persist, and rollback never race.
+    pub public_change: tokio::sync::Mutex<()>,
     pub manifests: serve::ManifestCache,
     /// The switch, by snapshot generation (`settings::enabled`).
     pub settings: Mutex<Option<(u64, bool)>>,
@@ -94,13 +126,93 @@ pub(crate) struct Runtime {
 impl Runtime {
     pub(crate) fn new(config: ArtifactConfig) -> Self {
         Self {
-            config,
+            config: RwLock::new(LiveArtifactConfig {
+                config,
+                bind_from_file: false,
+                public_url_from_file: false,
+            }),
+            listener_control: RwLock::new(None),
+            public_change: tokio::sync::Mutex::new(()),
             manifests: serve::ManifestCache::default(),
             settings: Mutex::new(None),
             unlock: tokio::sync::Semaphore::new(2),
             attempts: share::Attempts::default(),
             blobs: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn live_config(&self) -> LiveArtifactConfig {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn config(&self) -> ArtifactConfig {
+        self.live_config().config
+    }
+
+    pub(crate) fn listener(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .listener()
+    }
+
+    pub(crate) fn bind(&self) -> Option<String> {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .bind
+            .clone()
+    }
+
+    pub(crate) fn public_host(&self) -> Option<String> {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .public_host()
+    }
+
+    pub(crate) fn dns_resolver(&self) -> Option<SocketAddr> {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .dns_resolver
+    }
+
+    pub(crate) fn set_config(&self, next: ArtifactConfig) {
+        self.config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config = next;
+    }
+
+    pub(crate) fn set_file_locks(&self, bind_from_file: bool, public_url_from_file: bool) {
+        let mut guard = self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.bind_from_file = bind_from_file;
+        guard.public_url_from_file = public_url_from_file;
+    }
+
+    pub(crate) fn set_listener_control(&self, control: Arc<dyn PublicListenerControl>) {
+        *self
+            .listener_control
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(control);
+    }
+
+    pub(crate) fn listener_control(&self) -> Option<Arc<dyn PublicListenerControl>> {
+        self.listener_control
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

@@ -89,18 +89,21 @@
     {% if page.signed_in %}
     <form method="post" action="/artifacts/{{ slug }}/visibility" class="setting-row">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <span class="row-main"><span class="row-name">Visibility<span class="info-wrap"><button type="button" class="info-btn" aria-label="About visibility" aria-expanded="false" aria-controls="info-vis">i</button><span class="info-pop" role="tooltip" id="info-vis">{% if listener %}Private: only you, here in the hub. Public: anyone, at the domains attached below. Share links work either way.{% else %}Public and share links need the public listener. Set artifact_bind (and artifact_public_url for share links) in hub.toml and restart the hub.{% endif %}</span></span></span></span>
+      <span class="row-main"><span class="row-name">Visibility<span class="info-wrap"><button type="button" class="info-btn" aria-label="About visibility" aria-expanded="false" aria-controls="info-vis">i</button><span class="info-pop" role="tooltip" id="info-vis">{% if listener %}Private: only you, here in the hub. Public: anyone, at the domains attached below. Share links work either way.{% else %}Public artifacts and share links need the public listener. Turn it on in Settings → Artifacts or Custom domains (or set artifact_bind in hub.toml).{% endif %}</span></span></span></span>
       <div class="segmented" role="group" aria-label="Visibility">
         <button type="submit" name="visibility" value="private" aria-pressed="{{ !public }}">Private</button>
         <button type="submit" name="visibility" value="public" aria-pressed="{{ public }}"{% if !listener %} disabled{% endif %}>Public</button>
       </div>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
+    {% if !listener %}
+    <p class="row-desc art-pad"><a class="link-cap" href="/settings#artifacts">Turn on public listener in Settings →</a></p>
+    {% endif %}
     {% endif %}
     {% if !public_urls.is_empty() %}
-    <ul class="list-plain mono">{% for u in public_urls %}<li><a href="{{ u }}" target="_blank" rel="noopener noreferrer">{{ u }}</a></li>{% endfor %}</ul>
+    <ul class="list-plain mono art-pad">{% for u in public_urls %}<li><a href="{{ u }}" target="_blank" rel="noopener noreferrer">{{ u }}</a></li>{% endfor %}</ul>
     {% else if public %}
-    <p class="row-desc">Public, but no active domain serves it yet. <a class="link-cap" href="/artifacts/domains">Set up a domain</a></p>
+    <p class="row-desc art-pad">Public, but no active domain serves it yet. <a class="link-cap" href="/artifacts/domains?target={{ slug }}">Set up a domain</a></p>
     {% endif %}
   </section>
   <section class="section" id="links">
@@ -136,7 +139,7 @@
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
     {% else %}
-    <p class="row-desc">Share links need the public listener and a share address. <span class="info-wrap"><button type="button" class="info-btn" aria-label="About share links" aria-expanded="false" aria-controls="info-share">i</button><span class="info-pop" role="tooltip" id="info-share">Set artifact_bind and artifact_public_url in hub.toml, point a proxy (Caddy, cloudflared, Nginx or Tailscale Funnel) at the listener, and restart the hub.</span></span></p>
+    <p class="row-desc wrap art-pad">Share links need the public listener and a share-link address. <a class="link-cap" href="/settings#artifacts">Configure in Settings →</a> <span class="info-wrap"><button type="button" class="info-btn" aria-label="About share links" aria-expanded="false" aria-controls="info-share">i</button><span class="info-pop" role="tooltip" id="info-share">Turn on the public listener and set a share-link address in Settings → Artifacts (or set artifact_bind and artifact_public_url in hub.toml), then point a reverse proxy or tunnel at it.</span></span></p>
     {% endif %}
     {% endif %}
   </section>
@@ -145,7 +148,29 @@
     {% if attached.is_empty() %}<p class="empty">No domain serves this artifact.</p>{% else %}
     <ul class="rows">{% for d in attached %}<li><div class="row static"><span class="row-main"><span class="row-name mono">{{ d.name }}</span><span class="row-desc">{{ d.status }}</span></span></div></li>{% endfor %}</ul>
     {% endif %}
-    {% if listener %}<p><a class="link-cap" href="/artifacts/domains">Manage domains</a></p>{% endif %}
+    {% if page.signed_in && listener %}
+    <form method="post" action="/artifacts/domains" class="art-sheet" id="add-artifact-domain" data-art-ajax>
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="target" value="{{ slug }}">
+      <div class="art-row">
+        <label class="field grow"><span class="row-name">Add a custom domain for this artifact</span><input class="search mono" name="name" required maxlength="253" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="docs.example.org"></label>
+        <button class="button-plain button-sm" type="submit">Add domain</button>
+      </div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% if !attachable_domains.is_empty() %}
+    <form method="post" action="/artifacts/domains/attach" class="art-sheet" id="attach-artifact-domain">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="target" value="{{ slug }}">
+      <input type="hidden" name="next" value="/artifacts/{{ slug }}?tab=sharing&amp;flash=attached">
+      <div class="art-row">
+        <label class="field grow"><span class="row-name">Attach an existing domain</span><select class="select mono" name="name">{% for d in attachable_domains %}<option value="{{ d }}">{{ d }}</option>{% endfor %}</select></label>
+        <button class="button-plain button-sm" type="submit">Attach</button>
+      </div>
+    </form>
+    {% endif %}
+    {% endif %}
+    <p class="art-pad"><a class="link-cap" href="/artifacts/domains?target={{ slug }}">{% if listener %}Manage domains →{% else %}Set up custom domains →{% endif %}</a></p>
   </section>
 {% endif %}
 </div>
