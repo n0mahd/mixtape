@@ -2864,7 +2864,7 @@ pub(crate) mod tests {
             page.contains("No client updates built on this hub yet."),
             "{page}"
         );
-        assert!(page.contains("install-hub/#give-the-hub-mxtp-builds-to-hand-out"));
+        assert!(page.contains("install-hub/#providing-mxtp-builds-to-hand-out"));
         for absent in [
             "action=\"/machines/pair\"",
             "action=\"/machines/pair/ssh\"",
