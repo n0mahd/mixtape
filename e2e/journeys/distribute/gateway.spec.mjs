@@ -236,7 +236,7 @@ test("Keys are set on the MCP page behind a tap, and a keyed server is brought i
   await outside.locator("details.row > summary").click();
   await outside.getByRole("link", { name: "Import github with its key" }).click();
   await owner.waitForURL(/\/mcp\/bring-in\/key/);
-  for (const step of ["Store the key", "Add to mcp.toml", "Remove", "Keep a copy"]) await expect(owner.getByText(step)).toBeVisible();
+  for (const step of ["Store the key", "Save in Mixtape", "Remove", "Keep a copy"]) await expect(owner.getByText(step)).toBeVisible();
   expect(await owner.content()).not.toContain(FAKE);
   await shots(owner, "bring in with its key");
   await owner.getByRole("button", { name: "Move the key" }).click();

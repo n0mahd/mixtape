@@ -450,7 +450,7 @@ pub(crate) async fn oauth_start(
             .map_err(AppError::Bad)?
     } else {
         return Err(AppError::Bad(
-            "Server does not advertise dynamic client registration; set `oauth_client_id` in mcp.toml.".to_owned(),
+            "Server does not advertise dynamic client registration; open Edit on this server to set its OAuth Client ID.".to_owned(),
         ));
     };
     let (verifier, challenge) = OAuthManager::pkce_pair();

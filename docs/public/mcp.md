@@ -16,9 +16,11 @@ Mixtape manages your MCP servers in one file (`<knowledge>/mcp.toml`) and keeps 
 
 Every paired machine also receives the built-in **`mixtape`** MCP server at `<hub>/gateway/mixtape`, which lets agents inspect and update your hub setup directly (see [Built-in MCP Server Reference](/mcp-tools/)), and can connect to **`<hub>/gateway/all`** for unified lazy tool discovery across every server authorized for that machine.
 
-## Defining servers in `mcp.toml`
+## Adding and editing servers
 
-Manage servers from the **MCP** page in the hub UI, or edit `<knowledge>/mcp.toml` directly:
+You can add, edit, and remove **Local**, **Remote**, and **Hub** servers directly from the **MCP** page in the hub UI (**Add a server** or **Edit** on any server's row) — including authentication (none, keystore API key/Bearer token, or OAuth 2.0), tool allowlists and approval rules, agent filters, and machine scoping (**All machines** or **Only selected machines**).
+
+If you prefer editing `<knowledge>/mcp.toml` directly:
 
 ```toml
 version = 1
@@ -30,6 +32,7 @@ command = "~/.local/bin/cua-driver"
 args = ["mcp"]
 env = { CUA_TELEMETRY_ENABLED = "0" }
 requires = ["~/.local/bin/cua-driver"]          # optional: skip machines lacking this path
+machines = ["laptop"]                           # optional: restrict to named machines (no missing-path warning elsewhere)
 harnesses = { only = ["claude-code", "codex"] } # optional; or { except = [...] }
 description = "Desktop automation"              # optional
 
@@ -62,6 +65,7 @@ env = { GITHUB_TOKEN = "{secret:github}" }
 ### Rules and path expansion
 
 - Server names use lowercase letters, digits, and single hyphens.
+- `machines = ["..."]` works on **all three kinds** (`local`, `remote`, and `hub`). On machines not listed, Mixtape skips the server silently without emitting missing-`requires` warnings.
 - `~/` or `$HOME/` at the start of `command`, `args`, `env` values, or `requires` expands to that machine's home directory.
 - Any value that looks like a raw API key or token in `mcp.toml` is refused. Store it in the keystore and reference `{secret:<name>}` (for `hub`) or `key = "<name>"` (for `remote`).
 - The hub only serves and starts MCP servers from the **latest verified signed update**, never from uncommitted files in your working tree.

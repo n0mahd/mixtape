@@ -1,33 +1,192 @@
 {% extends "base.html" %}
 {% block content %}
-<form class="mcp-form" method="post" action="/mcp/save"{% if send_on_save %} data-send-on-save{% endif %}>
+<form class="mcp-form" method="post" action="/mcp/save" data-mcp-form{% if send_on_save %} data-send-on-save{% endif %}>
   <input type="hidden" name="csrf" value="{{ page.csrf }}">
   <input type="hidden" name="base" value="{{ f.base }}">
   <input type="hidden" name="old" value="{{ f.old }}">
+  <input type="hidden" name="network_present" value="1">
   <p class="marginalia warn-note" data-error role="alert"{% if f.error.is_empty() %} hidden{% endif %}>{{ f.error }}</p>
+
+  <fieldset class="field plain-set">
+    <legend>Server type</legend>
+    <span class="tabs">
+      <label class="tab"><input type="radio" name="kind" value="local"{% if f.kind == "local" %} checked{% endif %}><span>Local</span></label>
+      <label class="tab"><input type="radio" name="kind" value="remote"{% if f.kind == "remote" %} checked{% endif %}><span>Remote</span></label>
+      <label class="tab"><input type="radio" name="kind" value="hub"{% if f.kind == "hub" %} checked{% endif %}><span>Hub</span></label>
+    </span>
+    <span class="field-hint" data-mcp-kinds="local"{% if f.kind != "local" %} hidden{% endif %}>Runs directly on each paired machine. No secrets.</span>
+    <span class="field-hint" data-mcp-kinds="remote"{% if f.kind != "remote" %} hidden{% endif %}>External HTTPS server reached through the hub. Secrets stay encrypted on the hub.</span>
+    <span class="field-hint" data-mcp-kinds="hub"{% if f.kind != "hub" %} hidden{% endif %}>Command run walled off on the hub; agents reach it through the hub gateway.</span>
+    {% if f.old.is_empty() %}
+    <noscript>
+      <span class="field-hint">Switch type without JavaScript: <a href="/mcp/new?kind=local">Local</a> · <a href="/mcp/new?kind=remote">Remote</a> · <a href="/mcp/new?kind=hub">Hub</a></span>
+    </noscript>
+    {% endif %}
+  </fieldset>
+
   <label class="field" for="mcp-name">Name
     <input id="mcp-name" class="search" name="name" value="{{ f.name }}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="browser" aria-describedby="mcp-name-hint">
   </label>
   <span id="mcp-name-hint" class="field-hint">Lowercase letters, digits and hyphens</span>
+
   <label class="field" for="mcp-description">Description
     <input id="mcp-description" class="search" name="description" value="{{ f.description }}" maxlength="200" placeholder="What it lets agents do" autocomplete="off">
   </label>
-  <label class="field" for="mcp-command">Command
-    <input id="mcp-command" class="search mono" name="command" value="{{ f.command }}" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="npx" aria-describedby="mcp-command-hint">
-  </label>
-  <span id="mcp-command-hint" class="field-hint">A name on the PATH, or a full path such as ~/.local/bin/cua-driver</span>
-  <label class="field" for="mcp-args">Arguments
-    <textarea id="mcp-args" class="search mono" name="args" rows="3" spellcheck="false" autocapitalize="off" aria-describedby="mcp-args-hint">{{ f.args }}</textarea>
-  </label>
-  <span id="mcp-args-hint" class="field-hint">One per line</span>
-  <label class="field" for="mcp-env">Env
-    <textarea id="mcp-env" class="search mono" name="env" rows="3" spellcheck="false" autocapitalize="off" aria-describedby="mcp-env-hint">{{ f.env }}</textarea>
-  </label>
-  <span id="mcp-env-hint" class="field-hint">One NAME=value per line. No keys or tokens: add them under Secrets, then name one as <code>{secret:name}</code> in a hub server.</span>
-  <label class="field" for="mcp-requires">Needs
-    <textarea id="mcp-requires" class="search mono" name="requires" rows="2" spellcheck="false" autocapitalize="off" placeholder="~/.local/bin/cua-driver" aria-describedby="mcp-requires-hint">{{ f.requires }}</textarea>
-  </label>
-  <span id="mcp-requires-hint" class="field-hint">Paths, one per line. A machine without one skips the server and says so.</span>
+
+  <div data-mcp-kinds="remote"{% if f.kind != "remote" %} hidden{% endif %}>
+    <div class="mcp-form">
+      <label class="field" for="mcp-url">URL
+        <input id="mcp-url" class="search mono" name="url" type="url" value="{{ f.url }}" data-mcp-req="remote"{% if f.kind == "remote" %} required{% endif %} autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://mcp.example.com/mcp" aria-describedby="mcp-url-hint">
+      </label>
+      <span id="mcp-url-hint" class="field-hint">HTTPS address (or http://127.0.0.1 for a service on the hub machine itself)</span>
+
+      <fieldset class="field plain-set">
+        <legend>Authentication</legend>
+        <span class="tabs">
+          <label class="tab"><input type="radio" name="auth_mode" value="none"{% if f.auth_mode == "none" %} checked{% endif %}><span>None</span></label>
+          <label class="tab"><input type="radio" name="auth_mode" value="key"{% if f.auth_mode == "key" %} checked{% endif %}><span>API key or Bearer token</span></label>
+          <label class="tab"><input type="radio" name="auth_mode" value="oauth2"{% if f.auth_mode == "oauth2" %} checked{% endif %}><span>OAuth 2.0</span></label>
+        </span>
+      </fieldset>
+
+      <div data-mcp-auth="key">
+        <div class="mcp-form">
+          {% if !f.secrets.is_empty() %}
+          <label class="field" for="mcp-key-select">Secret
+            <select id="mcp-key-select" class="search" name="key_select" aria-describedby="mcp-key-hint">
+              <option value=""{% if f.key_select.is_empty() %} selected{% endif %}>Choose a stored secret…</option>
+              {% for sec in f.secrets %}
+              <option value="{{ sec.name }}"{% if f.key_select == sec.name %} selected{% endif %}>{{ sec.name }}{% if !sec.set %} (not set yet){% endif %}</option>
+              {% endfor %}
+              <option value="__custom__"{% if f.key_select == "__custom__" %} selected{% endif %}>Enter a new secret name…</option>
+            </select>
+          </label>
+          {% endif %}
+          <div data-mcp-key-custom>
+            <label class="field" for="mcp-key-custom">Secret name
+              <input id="mcp-key-custom" class="search mono" name="key_custom" value="{{ f.key_custom }}" maxlength="64" pattern="[a-z0-9][a-z0-9._\-]*" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="search">
+            </label>
+          </div>
+          <span id="mcp-key-hint" class="field-hint">Names a secret stored in the hub keystore — never paste the actual key here. <a href="/mcp#keys">Manage secrets</a></span>
+
+          <fieldset class="field plain-set">
+            <legend>Send secret as</legend>
+            <span class="tabs">
+              <label class="tab"><input type="radio" name="header_mode" value="bearer"{% if f.header_mode != "custom" %} checked{% endif %}><span>Authorization: Bearer</span></label>
+              <label class="tab"><input type="radio" name="header_mode" value="custom"{% if f.header_mode == "custom" %} checked{% endif %}><span>Custom header</span></label>
+            </span>
+          </fieldset>
+          <div data-mcp-header-custom>
+            <label class="field" for="mcp-header">Header name
+              <input id="mcp-header" class="search mono" name="header_name" value="{{ f.header_name }}" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="X-Api-Key">
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div data-mcp-auth="oauth2">
+        <div class="mcp-form">
+          <span class="field-hint">Mixtape discovers OAuth endpoints automatically and stores tokens encrypted on the hub. After saving, click <strong>Connect OAuth</strong> on the MCP page to sign in.</span>
+          <details class="row other-ways"{% if f.has_oauth_overrides %} open{% endif %}>
+            <summary><span class="row-main"><span class="row-name">OAuth overrides</span><span class="row-desc">Optional scopes, client ID, or custom endpoints</span></span><span class="chev" aria-hidden="true"></span></summary>
+            <div class="drawer form-body">
+              <label class="field" for="mcp-oauth-scopes">Scopes
+                <input id="mcp-oauth-scopes" class="search mono" name="oauth_scopes" value="{{ f.oauth_scopes }}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="read write">
+              </label>
+              <span class="field-hint">Space-separated OAuth scopes, if the server doesn't advertise defaults.</span>
+              <label class="field" for="mcp-oauth-client-id">Client ID
+                <input id="mcp-oauth-client-id" class="search mono" name="oauth_client_id" value="{{ f.oauth_client_id }}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Only needed if dynamic registration isn't supported">
+              </label>
+              <label class="field" for="mcp-oauth-client-secret">Client secret
+                <input id="mcp-oauth-client-secret" class="search mono" name="oauth_client_secret" value="{{ f.oauth_client_secret }}" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Keystore secret name (optional)">
+              </label>
+              <span class="field-hint">Name of a secret stored under Secrets, never the secret value itself.</span>
+              <label class="field" for="mcp-oauth-token-key">Token secret name
+                <input id="mcp-oauth-token-key" class="search mono" name="oauth_token_key" value="{{ f.oauth_token_key }}" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Defaults to oauth.<server>">
+              </label>
+              <label class="field" for="mcp-oauth-authorize-url">Authorize URL
+                <input id="mcp-oauth-authorize-url" class="search mono" name="oauth_authorize_url" value="{{ f.oauth_authorize_url }}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…">
+              </label>
+              <label class="field" for="mcp-oauth-token-url">Token URL
+                <input id="mcp-oauth-token-url" class="search mono" name="oauth_token_url" value="{{ f.oauth_token_url }}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…">
+              </label>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div data-mcp-kinds="local hub"{% if f.kind == "remote" %} hidden{% endif %}>
+    <div class="mcp-form">
+      <label class="field" for="mcp-command">Command
+        <input id="mcp-command" class="search mono" name="command" value="{{ f.command }}" data-mcp-req="local hub"{% if f.kind != "remote" %} required{% endif %} autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="npx" aria-describedby="mcp-command-hint">
+      </label>
+      <span id="mcp-command-hint" class="field-hint">A name on the PATH, or a full path such as ~/.local/bin/cua-driver</span>
+
+      <label class="field" for="mcp-args">Arguments
+        <textarea id="mcp-args" class="search mono" name="args" rows="3" spellcheck="false" autocapitalize="off" aria-describedby="mcp-args-hint">{{ f.args }}</textarea>
+      </label>
+      <span id="mcp-args-hint" class="field-hint">One per line</span>
+
+      <label class="field" for="mcp-env">Env
+        <textarea id="mcp-env" class="search mono" name="env" rows="3" spellcheck="false" autocapitalize="off" aria-describedby="mcp-env-hint">{{ f.env }}</textarea>
+      </label>
+      <span id="mcp-env-hint" class="field-hint" data-mcp-kinds="local"{% if f.kind != "local" %} hidden{% endif %}>One NAME=value per line. No keys or tokens: add them under Secrets and use a Hub or Remote server instead.</span>
+      <div data-mcp-kinds="hub"{% if f.kind != "hub" %} hidden{% endif %}>
+        <div class="mcp-form">
+          <span class="field-hint">One NAME=value per line. Reference stored secrets as <code>{secret:name}</code>. <a href="/mcp#keys">Manage secrets</a></span>
+          {% if !f.secrets.is_empty() %}
+          <ul class="chips" aria-label="Insert a stored secret reference">
+            {% for sec in f.secrets %}
+            <li><button type="button" class="button-plain button-sm" data-insert-secret="{secret:{{ sec.name }}}" title="Insert {secret:{{ sec.name }}} into Env">+ {secret:{{ sec.name }}}</button></li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div data-mcp-kinds="local"{% if f.kind != "local" %} hidden{% endif %}>
+    <div class="mcp-form">
+      <label class="field" for="mcp-requires">Needs
+        <textarea id="mcp-requires" class="search mono" name="requires" rows="2" spellcheck="false" autocapitalize="off" placeholder="~/.local/bin/cua-driver" aria-describedby="mcp-requires-hint">{{ f.requires }}</textarea>
+      </label>
+      <span id="mcp-requires-hint" class="field-hint">Paths, one per line. A machine without one skips the server and says so.</span>
+    </div>
+  </div>
+
+  <div data-mcp-kinds="hub"{% if f.kind != "hub" %} hidden{% endif %}>
+    <div class="mcp-form">
+      <label class="choice">
+        <input type="checkbox" name="network" value="on"{% if f.network %} checked{% endif %}>
+        Allow outbound network access in the hub sandbox
+      </label>
+      <span class="field-hint">Uncheck to run completely offline inside bubblewrap.</span>
+    </div>
+  </div>
+
+  <div data-mcp-kinds="remote hub"{% if f.kind == "local" %} hidden{% endif %}>
+    <details class="row other-ways"{% if f.has_gateway_policy %} open{% endif %}>
+      <summary><span class="row-main"><span class="row-name">Tools &amp; approvals</span><span class="row-desc">Optional tool allowlist and passkey approval rules</span></span><span class="chev" aria-hidden="true"></span></summary>
+      <div class="drawer form-body">
+        <label class="field" for="mcp-tools">Allowed tools
+          <textarea id="mcp-tools" class="search mono" name="tools" rows="2" spellcheck="false" autocapitalize="off" placeholder="Leave empty to allow all tools">{{ f.tools }}</textarea>
+        </label>
+        <span class="field-hint">One tool name per line. When set, agents can call only these tools.</span>
+        <label class="field" for="mcp-approve-tools">Tools requiring approval
+          <textarea id="mcp-approve-tools" class="search mono" name="approve_tools" rows="2" spellcheck="false" autocapitalize="off" placeholder="delete_issue">{{ f.approve_tools }}</textarea>
+        </label>
+        <span class="field-hint">One tool name per line. Calls pause until you approve them on the hub.</span>
+        <label class="choice">
+          <input type="checkbox" name="approve_destructive" value="on"{% if f.approve_destructive %} checked{% endif %}>
+          Require passkey approval for tools marked destructive
+        </label>
+      </div>
+    </details>
+  </div>
+
   <fieldset class="field agents-pick">
     <legend>Agents</legend>
     <span class="tabs">
@@ -35,10 +194,34 @@
       <label class="tab"><input type="radio" name="mode" value="only"{% if f.mode == "only" %} checked{% endif %}><span>Only</span></label>
       <label class="tab"><input type="radio" name="mode" value="except"{% if f.mode == "except" %} checked{% endif %}><span>All except</span></label>
     </span>
-    <span class="agent-picks">
-      {% for c in f.agents %}<label class="choice"><input type="checkbox" name="agent-{{ c.agent.id }}"{% if c.checked %} checked{% endif %}><span class="mark" aria-hidden="true">{{ c.agent.icon|safe }}</span>{{ c.agent.name }}</label>{% endfor %}
-    </span>
+    <div data-mcp-agent-picks>
+      <span class="agent-picks">
+        {% for c in f.agents %}<label class="choice"><input type="checkbox" name="agent-{{ c.agent.id }}"{% if c.checked %} checked{% endif %}><span class="mark" aria-hidden="true">{{ c.agent.icon|safe }}</span>{{ c.agent.name }}</label>{% endfor %}
+      </span>
+    </div>
   </fieldset>
+
+  <fieldset class="field agents-pick">
+    <legend>Machines</legend>
+    <span class="tabs">
+      <label class="tab"><input type="radio" name="machines_mode" value="all"{% if f.machines_mode != "only" %} checked{% endif %}><span>All machines</span></label>
+      <label class="tab"><input type="radio" name="machines_mode" value="only"{% if f.machines_mode == "only" %} checked{% endif %}><span>Only selected machines</span></label>
+    </span>
+    <div data-mcp-machine-picks>
+      <div class="mcp-form">
+        {% if !f.machines.is_empty() %}
+        <span class="agent-picks">
+          {% for m in f.machines %}<label class="choice"><input type="checkbox" name="machine" value="{{ m.name }}"{% if m.checked %} checked{% endif %}>{{ m.name }}{% if !m.paired %} <span class="badge">not paired</span>{% endif %}</label>{% endfor %}
+        </span>
+        {% endif %}
+        <label class="field" for="mcp-machines-extra">Additional machine names
+          <input id="mcp-machines-extra" class="search mono" name="machines_extra" value="{{ f.machines_extra }}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="macbook, work-laptop">
+        </label>
+        <span class="field-hint">Optional comma-separated machine names (useful before a machine is paired).</span>
+      </div>
+    </div>
+  </fieldset>
+
   <div class="editor-actions">
     <button class="button-ink" type="submit">Save</button>
     <a class="link-cap" href="/mcp">Cancel</a>

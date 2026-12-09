@@ -129,7 +129,7 @@ pub(crate) async fn review(
     let snap = s.snapshot().await?;
     let title = format!("Import {}", q.name);
     let mut page = s.page(&headers, "/mcp", title, &snap, &Scope::Global, false);
-    "mcp.toml".clone_into(&mut page.totals);
+    "MCP server".clone_into(&mut page.totals);
     let copy_at = copy_path(&s, rel).map_or_else(String::new, |p| s.sources.display(&p));
     let entry = format!("[servers.{}]\n{}", q.name, plan.entry);
     Ok(Html(
@@ -401,7 +401,8 @@ mod tests {
         for step in [
             "Store the key",
             "env GITHUB_TOKEN",
-            "Add to mcp.toml",
+            "Save in Mixtape",
+            "Preview config entry",
             "GITHUB_TOKEN = &#34;{secret:github}&#34;",
             "Remove",
             "entry from Pi's ~/.pi/agent/mcp.json",

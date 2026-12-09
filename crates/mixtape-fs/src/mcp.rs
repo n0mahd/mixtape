@@ -545,7 +545,8 @@ pub fn holds_key(text: &str) -> bool {
                 t.iter().any(|(k, v)| {
                     let named = remote
                         && match k.as_str() {
-                            "key" => v.as_str().is_some_and(|n| {
+                            "auth" => v.as_str() == Some("oauth2"),
+                            "key" | "oauth_client_secret" => v.as_str().is_some_and(|n| {
                                 mixtape_core::catalog::mcp_gateway::valid_key_name(n)
                                     && !looks_secret(n)
                             }),
@@ -553,6 +554,7 @@ pub fn holds_key(text: &str) -> bool {
                                 h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                                     && !looks_secret(h)
                             }),
+                            "oauth_token_url" => v.as_str().is_some_and(safe_oauth_token_url),
                             _ => false,
                         };
                     let next = match (at, k.as_str()) {
@@ -588,6 +590,31 @@ pub fn holds_key(text: &str) -> bool {
         Ok(t) => walk(&toml::Value::Table(t), None, At::File),
         Err(_) => text.lines().any(looks_secret) || secret_in_args(&quoted_strings(text)),
     }
+}
+
+/// A non-secret `oauth_token_url` value on a `kind = "remote"` server: `https://…`, or
+/// loopback `http://127.0.0.1` / `http://[::1]` at a proper host boundary, with no
+/// credentials, `{secret:…}`, whitespace, control characters, or backslashes.
+fn safe_oauth_token_url(u: &str) -> bool {
+    if u.contains('@')
+        || u.contains("{secret:")
+        || u.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        || looks_secret(u)
+    {
+        return false;
+    }
+    if let Some(rest) = u.strip_prefix("https://") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = u.strip_prefix("http://") {
+        return rest
+            .strip_prefix("127.0.0.1")
+            .or_else(|| rest.strip_prefix("[::1]"))
+            .is_some_and(|after| {
+                after.is_empty() || after.starts_with('/') || after.starts_with(':')
+            });
+    }
+    false
 }
 
 /// The text after `#` on each line, outside quoted strings.
@@ -770,6 +797,7 @@ pub fn check_server(name: &str, input: &ServerInput) -> Result<(), EditRefused> 
         args: input.args.clone(),
         env: input.env.clone(),
         requires: input.requires.clone(),
+        machines: None,
         harnesses: input.harnesses.clone(),
         description: (!input.description.is_empty()).then(|| input.description.clone()),
     };
@@ -779,6 +807,427 @@ pub fn check_server(name: &str, input: &ServerInput) -> Result<(), EditRefused> 
             McpError::Secret(_) => EditRefused(mixtape_core::catalog::secret::REFUSAL.to_owned()),
             other @ McpError::Invalid(_) => EditRefused(format!("{}: {other}", shown_name(name))),
         })
+}
+
+/// Authentication configuration for a remote MCP server edited through the UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RemoteAuth {
+    /// No upstream authentication.
+    #[default]
+    None,
+    /// Static keystore secret sent as `Authorization: Bearer <key>` or a custom header.
+    Key { key: String, header: Option<String> },
+    /// Hub-managed OAuth 2.0 (PKCE + automatic refresh).
+    OAuth2 {
+        token_key: Option<String>,
+        scopes: Vec<String>,
+        client_id: Option<String>,
+        client_secret_key: Option<String>,
+        authorize_url: Option<String>,
+        token_url: Option<String>,
+    },
+}
+
+/// Kind-specific fields for [`McpEdit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpEditKind {
+    Local {
+        command: String,
+        args: Vec<String>,
+        env: std::collections::BTreeMap<String, String>,
+        requires: Vec<String>,
+    },
+    Remote {
+        url: String,
+        auth: RemoteAuth,
+        tools: Option<Vec<String>>,
+        approve_tools: Option<Vec<String>>,
+        approve_destructive: bool,
+    },
+    Hub {
+        command: String,
+        args: Vec<String>,
+        env: std::collections::BTreeMap<String, String>,
+        network: bool,
+        tools: Option<Vec<String>>,
+        approve_tools: Option<Vec<String>>,
+        approve_destructive: bool,
+    },
+}
+
+/// A full MCP server edit supporting `local`, `remote`, and `hub` kinds plus machine scoping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpEdit {
+    pub description: String,
+    pub harnesses: Option<mixtape_core::catalog::mcp::HarnessFilter>,
+    pub machines: Option<Vec<String>>,
+    pub kind: McpEditKind,
+}
+
+fn clean_opt(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn gateway_def_of(edit: &McpEdit) -> Option<GatewayDef> {
+    let description = (!edit.description.is_empty()).then(|| edit.description.clone());
+    match &edit.kind {
+        McpEditKind::Local { .. } => None,
+        McpEditKind::Remote {
+            url,
+            auth,
+            tools,
+            approve_tools,
+            approve_destructive,
+        } => {
+            let mut def = GatewayDef {
+                kind: mixtape_core::catalog::mcp::McpKind::Remote,
+                command: None,
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: Some(url.clone()),
+                key: None,
+                header: None,
+                tools: tools.clone(),
+                approve_tools: approve_tools.clone(),
+                approve_destructive: *approve_destructive,
+                auth: None,
+                oauth_scopes: Vec::new(),
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_authorize_url: None,
+                oauth_token_url: None,
+                machines: edit.machines.clone(),
+                harnesses: edit.harnesses.clone(),
+                description,
+                network: None,
+            };
+            match auth {
+                RemoteAuth::None => {}
+                RemoteAuth::Key { key, header } => {
+                    def.key = clean_opt(Some(key.as_str()));
+                    def.header = clean_opt(header.as_deref());
+                }
+                RemoteAuth::OAuth2 {
+                    token_key,
+                    scopes,
+                    client_id,
+                    client_secret_key,
+                    authorize_url,
+                    token_url,
+                } => {
+                    def.auth = Some("oauth2".to_owned());
+                    def.key = clean_opt(token_key.as_deref());
+                    def.oauth_scopes.clone_from(scopes);
+                    def.oauth_client_id = clean_opt(client_id.as_deref());
+                    def.oauth_client_secret = clean_opt(client_secret_key.as_deref());
+                    def.oauth_authorize_url = clean_opt(authorize_url.as_deref());
+                    def.oauth_token_url = clean_opt(token_url.as_deref());
+                }
+            }
+            Some(def)
+        }
+        McpEditKind::Hub {
+            command,
+            args,
+            env,
+            network,
+            tools,
+            approve_tools,
+            approve_destructive,
+        } => Some(GatewayDef {
+            kind: mixtape_core::catalog::mcp::McpKind::Hub,
+            command: Some(command.clone()),
+            args: args.clone(),
+            env: env.clone(),
+            url: None,
+            key: None,
+            header: None,
+            tools: tools.clone(),
+            approve_tools: approve_tools.clone(),
+            approve_destructive: *approve_destructive,
+            auth: None,
+            oauth_scopes: Vec::new(),
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_authorize_url: None,
+            oauth_token_url: None,
+            machines: edit.machines.clone(),
+            harnesses: edit.harnesses.clone(),
+            description,
+            network: (!network).then_some(false),
+        }),
+    }
+}
+
+fn write_remote_auth(t: &mut toml_edit::Table, auth: &RemoteAuth) {
+    use toml_edit::{Array, value};
+    match auth {
+        RemoteAuth::None => {}
+        RemoteAuth::Key { key, header } => {
+            if let Some(k) = clean_opt(Some(key.as_str())) {
+                t.insert("key", value(k.as_str()));
+            }
+            if let Some(h) = clean_opt(header.as_deref())
+                && h != "bearer"
+            {
+                t.insert("header", value(h.as_str()));
+            }
+        }
+        RemoteAuth::OAuth2 {
+            token_key,
+            scopes,
+            client_id,
+            client_secret_key,
+            authorize_url,
+            token_url,
+        } => {
+            t.insert("auth", value("oauth2"));
+            if let Some(k) = clean_opt(token_key.as_deref()) {
+                t.insert("key", value(k.as_str()));
+            }
+            if !scopes.is_empty() {
+                let a: Array = scopes.iter().map(String::as_str).collect();
+                t.insert("oauth_scopes", value(a));
+            }
+            if let Some(cid) = clean_opt(client_id.as_deref()) {
+                t.insert("oauth_client_id", value(cid.as_str()));
+            }
+            if let Some(cs) = clean_opt(client_secret_key.as_deref()) {
+                t.insert("oauth_client_secret", value(cs.as_str()));
+            }
+            if let Some(au) = clean_opt(authorize_url.as_deref()) {
+                t.insert("oauth_authorize_url", value(au.as_str()));
+            }
+            if let Some(tu) = clean_opt(token_url.as_deref()) {
+                t.insert("oauth_token_url", value(tu.as_str()));
+            }
+        }
+    }
+}
+
+fn edit_table(edit: &McpEdit) -> toml_edit::Table {
+    use toml_edit::{Array, InlineTable, value};
+    let mut t = toml_edit::Table::new();
+    if !edit.description.is_empty() {
+        t.insert("description", value(edit.description.as_str()));
+    }
+    match &edit.kind {
+        McpEditKind::Local {
+            command,
+            args,
+            env,
+            requires,
+        } => {
+            t.insert("kind", value("local"));
+            t.insert("command", value(command.as_str()));
+            if !args.is_empty() {
+                let a: Array = args.iter().map(String::as_str).collect();
+                t.insert("args", value(a));
+            }
+            if !env.is_empty() {
+                let mut e = InlineTable::new();
+                for (k, v) in env {
+                    e.insert(k, v.as_str().into());
+                }
+                t.insert("env", value(e));
+            }
+            if !requires.is_empty() {
+                let a: Array = requires.iter().map(String::as_str).collect();
+                t.insert("requires", value(a));
+            }
+        }
+        McpEditKind::Remote {
+            url,
+            auth,
+            tools,
+            approve_tools,
+            approve_destructive,
+        } => {
+            t.insert("kind", value("remote"));
+            t.insert("url", value(url.as_str()));
+            write_remote_auth(&mut t, auth);
+            write_gateway_policies(
+                &mut t,
+                tools.as_deref(),
+                approve_tools.as_deref(),
+                *approve_destructive,
+            );
+        }
+        McpEditKind::Hub {
+            command,
+            args,
+            env,
+            network,
+            tools,
+            approve_tools,
+            approve_destructive,
+        } => {
+            t.insert("kind", value("hub"));
+            t.insert("command", value(command.as_str()));
+            if !args.is_empty() {
+                let a: Array = args.iter().map(String::as_str).collect();
+                t.insert("args", value(a));
+            }
+            if !env.is_empty() {
+                let mut e = InlineTable::new();
+                for (k, v) in env {
+                    e.insert(k, v.as_str().into());
+                }
+                t.insert("env", value(e));
+            }
+            if !network {
+                t.insert("network", value(false));
+            }
+            write_gateway_policies(
+                &mut t,
+                tools.as_deref(),
+                approve_tools.as_deref(),
+                *approve_destructive,
+            );
+        }
+    }
+    if let Some(machines) = &edit.machines {
+        let mut lower: Vec<String> = machines.iter().map(|m| m.to_ascii_lowercase()).collect();
+        lower.sort();
+        lower.dedup();
+        let a: Array = lower.iter().map(String::as_str).collect();
+        t.insert("machines", value(a));
+    }
+    if let Some(f) = &edit.harnesses {
+        t.insert("harnesses", filter_item(f));
+    }
+    t
+}
+
+fn write_gateway_policies(
+    t: &mut toml_edit::Table,
+    tools: Option<&[String]>,
+    approve_tools: Option<&[String]>,
+    approve_destructive: bool,
+) {
+    use toml_edit::{Array, value};
+    if let Some(list) = tools
+        && !list.is_empty()
+    {
+        let a: Array = list.iter().map(String::as_str).collect();
+        t.insert("tools", value(a));
+    }
+    if let Some(list) = approve_tools
+        && !list.is_empty()
+    {
+        let a: Array = list.iter().map(String::as_str).collect();
+        t.insert("approve_tools", value(a));
+    }
+    if approve_destructive {
+        t.insert("approve_destructive", value(true));
+    }
+}
+
+/// Checks one local, remote, or hub server edit before writing `mcp.toml`.
+///
+/// # Errors
+/// The name isn't a slug, a value looks like a key, or a field is invalid for its kind.
+pub fn check_edit(name: &str, edit: &McpEdit) -> Result<(), EditRefused> {
+    let map_err = |e: McpError| match e {
+        McpError::Secret(_) => EditRefused(mixtape_core::catalog::secret::REFUSAL.to_owned()),
+        other @ McpError::Invalid(_) => EditRefused(format!("{}: {other}", shown_name(name))),
+    };
+    if let Some(def) = gateway_def_of(edit) {
+        return GatewayServer::new(name, def).map(|_| ()).map_err(map_err);
+    }
+    let McpEditKind::Local {
+        command,
+        args,
+        env,
+        requires,
+    } = &edit.kind
+    else {
+        return Err(EditRefused("Unsupported server kind.".to_owned()));
+    };
+    let def = McpServerDef {
+        kind: mixtape_core::catalog::mcp::McpKind::Local,
+        command: command.clone(),
+        args: args.clone(),
+        env: env.clone(),
+        requires: requires.clone(),
+        machines: edit.machines.clone(),
+        harnesses: edit.harnesses.clone(),
+        description: (!edit.description.is_empty()).then(|| edit.description.clone()),
+    };
+    LocalServer::new(name, def).map(|_| ()).map_err(map_err)
+}
+
+/// `text` with server `name` (local, remote, or hub) added or replaced in place, removing
+/// `old` when renamed. Comments elsewhere and the existing server's header comment stay.
+///
+/// # Errors
+/// Refused by [`check_edit`], holds a literal key, or `text` isn't valid editable TOML.
+pub fn upsert_server(
+    text: &str,
+    old: Option<&str>,
+    name: &str,
+    edit: &McpEdit,
+) -> Result<String, EditRefused> {
+    check_edit(name, edit)?;
+    let mut doc = doc_of(text)?;
+    if doc.get("servers").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        doc.insert("servers", toml_edit::Item::Table(t));
+    }
+    let servers = doc
+        .get_mut("servers")
+        .and_then(toml_edit::Item::as_table_mut)
+        .ok_or_else(|| {
+            EditRefused(
+                "`servers` in mcp.toml isn't a table, so Mixtape won't change it.".to_owned(),
+            )
+        })?;
+    if old != Some(name) && servers.contains_key(name) {
+        return Err(EditRefused(format!(
+            "A server named {name} is already in Mixtape."
+        )));
+    }
+    let mut table = edit_table(edit);
+    let at = old
+        .and_then(|o| servers.get(o))
+        .and_then(toml_edit::Item::as_table)
+        .map(|t| (t.position(), t.decor().clone()));
+    if let Some(o) = old {
+        servers.remove(o);
+    }
+    if let Some((position, decor)) = at {
+        table.set_position(position);
+        *table.decor_mut() = decor;
+    }
+    servers.insert(name, toml_edit::Item::Table(table));
+    let out = doc.to_string();
+    if holds_key(&out) {
+        return Err(EditRefused(
+            mixtape_core::catalog::secret::REFUSAL.to_owned(),
+        ));
+    }
+    let list =
+        parse_mcp(&out).map_err(|e| EditRefused(format!("mcp.toml wouldn't be valid: {e}")))?;
+    if let Some((_, why)) = list.problems.iter().find(|(n, _)| n == name) {
+        return Err(EditRefused(format!(
+            "{name} wouldn't be valid in mcp.toml: {why}"
+        )));
+    }
+    let present = match &edit.kind {
+        McpEditKind::Local { .. } => list.servers.iter().any(|s| s.name.as_str() == name),
+        McpEditKind::Remote { .. } | McpEditKind::Hub { .. } => {
+            list.gateway.iter().any(|s| s.name.as_str() == name)
+        }
+    };
+    if !present {
+        return Err(EditRefused(format!(
+            "{name} wouldn't be valid in mcp.toml."
+        )));
+    }
+    Ok(out)
 }
 
 fn doc_of(text: &str) -> Result<toml_edit::DocumentMut, EditRefused> {
@@ -951,6 +1400,52 @@ mod key_tests {
         assert!(holds_key(
             "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { API_KEY = \"hunter2hunter2\" }\n"
         ));
+
+        // Remote OAuth2 metadata names are safe only with valid non-secret values.
+        let oauth_ok = concat!(
+            "version = 1\n[servers.linear]\nkind = \"remote\"\n",
+            "url = \"https://mcp.linear.app/mcp\"\nauth = \"oauth2\"\n",
+            "oauth_client_secret = \"linear-client\"\n",
+            "oauth_token_url = \"https://api.linear.app/oauth/token\"\n",
+        );
+        assert!(!holds_key(oauth_ok));
+        assert!(!holds_key(&oauth_ok.replace(
+            "https://api.linear.app/oauth/token",
+            "http://127.0.0.1:9000/token",
+        )));
+        assert!(!holds_key(&oauth_ok.replace(
+            "https://api.linear.app/oauth/token",
+            "http://[::1]/token",
+        )));
+
+        // Negative cases: secrets in auth, oauth_client_secret, non-remote/nested contexts,
+        // and credential-bearing or malformed oauth_token_url are all caught.
+        let sk_fake = "sk-test0000000000000000";
+        assert!(holds_key(
+            &oauth_ok.replace("auth = \"oauth2\"", &format!("auth = \"{sk_fake}\""))
+        ));
+        assert!(holds_key(&oauth_ok.replace(
+            "oauth_client_secret = \"linear-client\"",
+            &format!("oauth_client_secret = \"{fake}\""),
+        )));
+        assert!(holds_key(
+            "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\noauth_client_secret = \"plainword\"\n"
+        ));
+        assert!(holds_key(
+            "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { kind = \"remote\", oauth_client_secret = \"plainword\" }\n"
+        ));
+        for bad_url in [
+            format!("https://api.linear.app/oauth/token?api_key={fake}"),
+            "https://user:pass@api.linear.app/oauth/token".to_owned(),
+            "http://127.0.0.1.evil.example/oauth/token".to_owned(),
+            "https://api.linear.app/oauth/token extra".to_owned(),
+            "https://api.linear.app/oauth/token\\n".to_owned(),
+        ] {
+            assert!(
+                holds_key(&oauth_ok.replace("https://api.linear.app/oauth/token", &bad_url)),
+                "expected holds_key for {bad_url}"
+            );
+        }
     }
 }
 
@@ -1037,6 +1532,109 @@ mod edit_tests {
             parse_mcp(&edited).unwrap().gateway_mode,
             GatewayMode::Unified
         );
+    }
+
+    #[test]
+    fn upsert_handles_local_remote_and_hub_with_machines_and_oauth() {
+        let mut start = "version = 1\n".to_owned();
+        // 1. Local server scoped to one machine.
+        let local = McpEdit {
+            description: "Desktop driver".into(),
+            harnesses: None,
+            machines: Some(vec!["macbook".into()]),
+            kind: McpEditKind::Local {
+                command: "~/.local/bin/cua-driver".into(),
+                args: vec!["mcp".into()],
+                env: std::collections::BTreeMap::new(),
+                requires: vec!["~/.local/bin/cua-driver".into()],
+            },
+        };
+        start = upsert_server(&start, None, "cua-driver", &local).unwrap();
+
+        // 2. Remote server with custom API key header, tool policy, approvals, machines.
+        let remote_key = McpEdit {
+            description: "Search API".into(),
+            harnesses: None,
+            machines: Some(vec!["laptop".into(), "desk".into()]),
+            kind: McpEditKind::Remote {
+                url: "https://mcp.example.com/mcp".into(),
+                auth: RemoteAuth::Key {
+                    key: "search-api".into(),
+                    header: Some("X-Api-Key".into()),
+                },
+                tools: Some(vec!["search".into()]),
+                approve_tools: Some(vec!["delete_index".into()]),
+                approve_destructive: true,
+            },
+        };
+        start = upsert_server(&start, None, "search", &remote_key).unwrap();
+
+        // 3. Remote OAuth2 server with client secret keystore name and custom token URL.
+        let remote_oauth = McpEdit {
+            description: "Linear".into(),
+            harnesses: None,
+            machines: None,
+            kind: McpEditKind::Remote {
+                url: "https://mcp.linear.app/mcp".into(),
+                auth: RemoteAuth::OAuth2 {
+                    token_key: None,
+                    scopes: vec!["read".into(), "write".into()],
+                    client_id: Some("mixtape-app".into()),
+                    client_secret_key: Some("linear-client".into()),
+                    authorize_url: Some("https://linear.app/oauth/authorize".into()),
+                    token_url: Some("https://api.linear.app/oauth/token".into()),
+                },
+                tools: None,
+                approve_tools: None,
+                approve_destructive: true,
+            },
+        };
+        start = upsert_server(&start, None, "linear", &remote_oauth).unwrap();
+
+        // 4. Hub server with {secret:github}, network disabled, and machines.
+        let mut hub_env = std::collections::BTreeMap::new();
+        hub_env.insert("GITHUB_TOKEN".into(), "{secret:github}".into());
+        hub_env.insert("READ_ONLY".into(), "1".into());
+        let hub = McpEdit {
+            description: "GitHub tools".into(),
+            harnesses: None,
+            machines: Some(vec!["laptop".into()]),
+            kind: McpEditKind::Hub {
+                command: "github-mcp-server".into(),
+                args: vec!["stdio".into()],
+                env: hub_env,
+                network: false,
+                tools: Some(vec!["list_issues".into()]),
+                approve_tools: None,
+                approve_destructive: false,
+            },
+        };
+        start = upsert_server(&start, None, "github", &hub).unwrap();
+
+        let parsed = parse_mcp(&start).unwrap();
+        assert!(parsed.problems.is_empty(), "{:?}", parsed.problems);
+        assert_eq!(parsed.servers.len(), 1);
+        assert!(parsed.servers[0].allows_machine("macbook"));
+        assert!(!parsed.servers[0].allows_machine("linux"));
+        assert_eq!(parsed.gateway.len(), 3);
+
+        // Literal secret in remote URL or hub env is refused.
+        let fake = "ghp_000000000000000000000000000000000000";
+        let leaky_remote = McpEdit {
+            description: String::new(),
+            harnesses: None,
+            machines: None,
+            kind: McpEditKind::Remote {
+                url: format!("https://mcp.example.com/mcp?token={fake}"),
+                auth: RemoteAuth::None,
+                tools: None,
+                approve_tools: None,
+                approve_destructive: false,
+            },
+        };
+        let err = upsert_server(&start, None, "leaky", &leaky_remote).unwrap_err();
+        assert!(err.0.starts_with("This looks like a key"), "{}", err.0);
+        assert!(!err.0.contains(fake));
     }
 }
 

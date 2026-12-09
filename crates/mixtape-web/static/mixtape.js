@@ -962,6 +962,86 @@
   window.addEventListener("pageshow", syncAllDreamForms);
 })();
 
+// MCP server form: progressive enhancement showing Local / Remote / Hub sections,
+// auth options, machine scoping, and secret helper chip insertion into Env.
+(function () {
+  function syncMcpForm(form) {
+    var kindEl = form.querySelector('input[name="kind"]:checked');
+    var kind = kindEl ? kindEl.value : "local";
+    form.querySelectorAll("[data-mcp-kinds]").forEach(function (el) {
+      var list = (el.getAttribute("data-mcp-kinds") || "").split(/\s+/);
+      el.hidden = list.indexOf(kind) === -1;
+    });
+    form.querySelectorAll("[data-mcp-req]").forEach(function (el) {
+      var list = (el.getAttribute("data-mcp-req") || "").split(/\s+/);
+      el.required = list.indexOf(kind) !== -1;
+    });
+    var authEl = form.querySelector('input[name="auth_mode"]:checked');
+    var auth = authEl ? authEl.value : "none";
+    form.querySelectorAll("[data-mcp-auth]").forEach(function (el) {
+      el.hidden = el.getAttribute("data-mcp-auth") !== auth;
+    });
+    var keySel = form.querySelector('select[name="key_select"]');
+    var keyCustom = form.querySelector("[data-mcp-key-custom]");
+    if (keySel && keyCustom) {
+      keyCustom.hidden = keySel.value !== "__custom__";
+    }
+    var headerEl = form.querySelector('input[name="header_mode"]:checked');
+    var headerCustom = form.querySelector("[data-mcp-header-custom]");
+    if (headerCustom) {
+      headerCustom.hidden = !headerEl || headerEl.value !== "custom";
+    }
+    var agentMode = form.querySelector('input[name="mode"]:checked');
+    var agentPicks = form.querySelector("[data-mcp-agent-picks]");
+    if (agentPicks) {
+      agentPicks.hidden = !agentMode || agentMode.value === "all";
+    }
+    var machMode = form.querySelector('input[name="machines_mode"]:checked');
+    var machPicks = form.querySelector("[data-mcp-machine-picks]");
+    if (machPicks) {
+      machPicks.hidden = !machMode || machMode.value !== "only";
+    }
+    form.querySelectorAll("input, select, textarea").forEach(function (el) {
+      if (el.type === "hidden") return;
+      var hiddenAncestor = el.closest("[hidden]");
+      el.disabled = !!(hiddenAncestor && form.contains(hiddenAncestor));
+    });
+  }
+
+  function syncAllMcpForms() {
+    document.querySelectorAll("form[data-mcp-form]").forEach(syncMcpForm);
+  }
+
+  document.addEventListener("change", function (event) {
+    var el = event.target;
+    var form = el && el.closest ? el.closest("form[data-mcp-form]") : null;
+    if (form) syncMcpForm(form);
+  });
+
+  document.addEventListener("click", function (event) {
+    var btn = event.target && event.target.closest ? event.target.closest("[data-insert-secret]") : null;
+    if (!btn) return;
+    var form = btn.closest("form[data-mcp-form]");
+    var env = form && form.querySelector("#mcp-env");
+    if (!env) return;
+    var token = btn.getAttribute("data-insert-secret") || "";
+    var secretName = token.replace(/^\{secret:|\}$/g, "");
+    var envKey = secretName.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "API_KEY";
+    if (/^[0-9]/.test(envKey)) envKey = "SECRET_" + envKey;
+    var cur = env.value || "";
+    var sep = cur.length > 0 && !/\n$/.test(cur) ? "\n" : "";
+    env.value = cur + sep + envKey + "=" + token;
+    env.focus();
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", syncAllMcpForms);
+  } else {
+    syncAllMcpForms();
+  }
+  window.addEventListener("pageshow", syncAllMcpForms);
+})();
+
 // Owner live refresh: zero-polling push via GET /ui/events (generation tick only).
 // Active only on signed-in safe GET pages (<body data-ui-gen="...">), open only while
 // visible, closed when hidden/pagehide, and reconnected lazily on visibilitychange/focus.

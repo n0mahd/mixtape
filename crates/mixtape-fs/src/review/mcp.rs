@@ -229,6 +229,21 @@ fn facts(t: &toml::Table) -> Vec<(String, String)> {
     }
     if kind == "hub" {
         gateway_facts(&kind, t, &mut out);
+    } else {
+        let machines = strings(t.get("machines"));
+        if !machines.is_empty() {
+            let shown: Vec<String> = machines
+                .iter()
+                .map(|n| {
+                    if looks_secret(n) {
+                        HIDDEN.to_owned()
+                    } else {
+                        escaped(n, false)
+                    }
+                })
+                .collect();
+            out.push(("Machines".to_owned(), shown.join(", ")));
+        }
     }
     out.push(("Agents".to_owned(), agents(t.get("harnesses"))));
     for key in t.keys() {
@@ -539,6 +554,30 @@ headers = { Authorization = "Bearer made-up" }
         assert_eq!(
             agents(Some(&toml::Value::Table(table("except = [\"pi\"]")))),
             "All except pi"
+        );
+    }
+
+    #[test]
+    fn local_server_machines_appear_in_review_facts_and_hide_secrets() {
+        let t = table(
+            r#"kind = "local"
+command = "~/.local/bin/cua-driver"
+machines = ["macbook", "work-laptop"]"#,
+        );
+        let shown = as_lines(&facts(&t));
+        assert!(shown.contains("machines: macbook, work-laptop"), "{shown}");
+
+        let unscoped = table("kind = \"local\"\ncommand = \"notes-mcp\"\n");
+        assert!(!as_lines(&facts(&unscoped)).contains("machines:"));
+
+        // A secret-shaped machine entry is masked in the pre-send review too.
+        let leaky =
+            table("kind = \"local\"\ncommand = \"x\"\nmachines = [\"AKIAIOSFODNN7EXAMPLE\"]\n");
+        let shown = as_lines(&facts(&leaky));
+        assert!(
+            shown.contains(&format!("machines: {HIDDEN}"))
+                && !shown.contains("AKIAIOSFODNN7EXAMPLE"),
+            "{shown}"
         );
     }
 }

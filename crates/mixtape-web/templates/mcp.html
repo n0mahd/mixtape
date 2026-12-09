@@ -14,7 +14,10 @@
 <div class="marginalia mcp-endpoint">
   <span class="mcp-endpoint-note">Mixtape connects your agents to your MCP tools through one shared hub endpoint while keeping API keys on the hub.</span>
   <span>Shared hub endpoint: <code class="mono" data-endpoint-url>{{ v.meta_url }}</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ v.meta_url }}" aria-label="Copy shared hub MCP endpoint URL" hidden>Copy</button></span>
-  <span>Terminal command: <code class="mono">mxtp mcp-proxy all</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp mcp-proxy all" aria-label="Copy terminal MCP proxy command" hidden>Copy</button></span>
+  <details class="panel-toggle">
+    <summary class="button-plain button-small">Advanced / CLI</summary>
+    <p class="drawer-note">Terminal proxy command: <code class="mono">mxtp mcp-proxy all</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp mcp-proxy all" aria-label="Copy terminal MCP proxy command" hidden>Copy</button></p>
+  </details>
 </div>
 {% endif %}
 {% if !v.pending_approvals.is_empty() %}
@@ -100,8 +103,10 @@
     <details class="row help" open>
       <summary><span class="row-main"><span class="row-name">No MCP servers in Mixtape yet</span><span class="row-desc">How to add one</span></span><span class="chev" aria-hidden="true"></span></summary>
       <div class="drawer">
-        <p class="drawer-desc">Add one here, import one from below, or write it in <span class="mono">mcp.toml</span> in your knowledge repo:</p>
-        <pre class="ink-block" role="region" tabindex="0" aria-label="An example mcp.toml">mcp.toml
+        <p class="drawer-desc">Add a local, remote, or hub server with <strong>Add a server</strong> above, or import one from your agents below.</p>
+        <details class="panel-toggle">
+          <summary class="button-plain button-small">Config file example</summary>
+          <pre class="ink-block" role="region" tabindex="0" aria-label="An example mcp.toml">mcp.toml
 version = 1
 [servers.browser]
 description = "Playwright over CDP"
@@ -117,6 +122,7 @@ kind = "remote"                # reached through the hub
 url = "https://mcp.example.com/mcp"
 key = "search"                 # set it under Secrets
 tools = ["search"]</pre>
+        </details>
       </div>
     </details>
     {% else %}
@@ -139,8 +145,8 @@ tools = ["search"]</pre>
               <dt>Runs</dt><dd class="mono">{{ r.runs }}</dd>
               {% if !r.env.is_empty() %}<dt>Env</dt><dd><ul class="chips">{% for e in r.env %}<li class="chip"><span class="chip-name">{{ e.0 }} = {{ e.1 }}</span></li>{% endfor %}</ul></dd>{% endif %}
               {% if !r.needs.is_empty() %}<dt>Needs</dt><dd class="mono">{{ r.needs }}</dd>{% endif %}
+              <dt>Machines</dt><dd>{{ r.machines }}</dd>
               <dt>Agents</dt><dd>{% if r.mode == "all" %}Every agent{% else %}<span class="except">{% if r.mode == "only" %}Only{% else %}All except{% endif %} {% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.name }}" title="{{ m.name }}">{{ m.icon|safe }}</span>{% endfor %}</span>{% endif %}</dd>
-              <dt>File</dt><dd class="mono">mcp.toml · [servers.{{ r.name }}]</dd>
             </dl>
             {% if !r.grid.is_empty() %}
             <div class="grid-wrap">
@@ -155,11 +161,15 @@ tools = ["search"]</pre>
             {% if page.signed_in %}
             <div class="drawer-foot">
               <a class="button-plain button-small" href="/mcp/{{ r.name }}/edit">Edit</a>
+              <details class="panel-toggle">
+                <summary class="button-plain button-small">Config file</summary>
+                <p class="drawer-note mono">mcp.toml · [servers.{{ r.name }}]</p>
+              </details>
               <details class="confirm-remove">
                 <summary class="button-plain button-small warn-btn">Remove</summary>
                 <form method="post" action="/mcp/{{ r.name }}/remove" class="confirm-box" data-send-on-save>
                   <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="base" value="{{ v.base }}">
-                  <span class="confirm-text">Remove <strong>{{ r.name }}</strong> from mcp.toml? Git keeps the history, and mxtp removes it from your machines.</span>
+                  <span class="confirm-text">Remove <strong>{{ r.name }}</strong> from Mixtape? Git keeps the history, and Mixtape removes it from your machines.</span>
                   <button class="button-ink button-small danger" type="submit">Remove</button>
                   <p class="marginalia warn-note" data-error hidden role="alert"></p>
                 </form>
@@ -191,7 +201,6 @@ tools = ["search"]</pre>
               <dt>Health</dt><dd><span class="row-flag {{ r.health_class }}">{{ r.health_label }}</span></dd>
               <dt>Machines</dt><dd>{{ r.machines }}</dd>
               <dt>Agents</dt><dd>{% if r.mode == "all" %}{% if v.unified_gateway %}Every agent{% else %}Claude Code, OpenCode, Pi{% endif %}{% else %}<span class="except">{% if r.mode == "only" %}Only{% else %}All except{% endif %} {% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.name }}" title="{{ m.name }}">{{ m.icon|safe }}</span>{% endfor %}</span>{% endif %}</dd>
-              <dt>File</dt><dd class="mono">mcp.toml · [servers.{{ r.name }}]</dd>
             </dl>
             {% if !r.grid.is_empty() %}
             <div class="grid-wrap">
@@ -203,6 +212,7 @@ tools = ["search"]</pre>
             {% endif %}
             {% if page.signed_in %}
             <div class="drawer-foot">
+              <a class="button-plain button-small" href="/mcp/{{ r.name }}/edit">Edit</a>
               <a class="button-plain button-small" href="/mcp/{{ r.name }}/tools">Tools &amp; Try</a>
               <form method="post" action="/mcp/{{ r.name }}/probe" class="inline-form">
                 <input type="hidden" name="csrf" value="{{ page.csrf }}">
@@ -215,12 +225,15 @@ tools = ["search"]</pre>
                 <button class="button-ink button-small" type="submit">Connect OAuth</button>
               </form>
               {% endif %}
-              <span class="drawer-note">Edit in mcp.toml.</span>
+              <details class="panel-toggle">
+                <summary class="button-plain button-small">Config file</summary>
+                <p class="drawer-note mono">mcp.toml · [servers.{{ r.name }}]</p>
+              </details>
               <details class="confirm-remove">
                 <summary class="button-plain button-small warn-btn">Remove</summary>
                 <form method="post" action="/mcp/{{ r.name }}/remove" class="confirm-box" data-send-on-save>
                   <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="base" value="{{ v.base }}">
-                  <span class="confirm-text">Remove <strong>{{ r.name }}</strong> from mcp.toml? Its secret stays under Secrets.</span>
+                  <span class="confirm-text">Remove <strong>{{ r.name }}</strong> from Mixtape? Its secret stays under Secrets.</span>
                   <button class="button-ink button-small danger" type="submit">Remove</button>
                   <p class="marginalia warn-note" data-error hidden role="alert"></p>
                 </form>
