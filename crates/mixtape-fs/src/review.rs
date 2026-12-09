@@ -1679,6 +1679,9 @@ enum RoutineKind {
     /// `mixtape/artifacts.toml`: the hub's Artifacts switch. Machines read it to add the
     /// built-in Artifacts skill and hook (which run only the signed mixtaped) and the mirror.
     ArtifactsSettings,
+    /// `mixtape/dream.toml`: the hub's Dreaming policy. Machines read it to schedule memory
+    /// consolidation passes with an allowlisted agent CLI.
+    DreamSettings,
 }
 
 fn has_valid_components(parts: &[&str]) -> bool {
@@ -1756,6 +1759,7 @@ fn allowed_routine_kind(source: &SourceId, parts: &[&str]) -> Option<RoutineKind
         (SourceId::Knowledge, ["mixtape", "artifacts.toml"]) => {
             Some(RoutineKind::ArtifactsSettings)
         }
+        (SourceId::Knowledge, ["mixtape", "dream.toml"]) => Some(RoutineKind::DreamSettings),
         _ => None,
     }
 }
@@ -1766,6 +1770,12 @@ fn artifacts_settings_ok(text: &str) -> bool {
         t.iter()
             .all(|(k, v)| k == "enabled" && matches!(v, toml::Value::Boolean(_)))
     })
+}
+
+/// `mixtape/dream.toml` as the hub writes it: a valid [`mixtape_core::dream::DreamConfig`]
+/// with no unknown fields or out-of-range values.
+fn dream_settings_ok(text: &str) -> bool {
+    toml::from_str::<mixtape_core::dream::DreamConfig>(text).is_ok_and(|cfg| cfg.validate().is_ok())
 }
 
 fn check_routine_deletion(
@@ -2495,6 +2505,13 @@ fn check_routine_blob(
                 ));
             }
         }
+        RoutineKind::DreamSettings => {
+            if !dream_settings_ok(text) {
+                reasons.push(format!(
+                    "{path} is not a valid dreaming policy (requires a passkey tap)"
+                ));
+            }
+        }
         RoutineKind::Plain => {}
     }
 
@@ -2692,6 +2709,7 @@ mod tests {
         );
         assert_eq!(classify(&k, "mixtape/placements.toml"), Kind::Other);
         assert_eq!(classify(&k, "mixtape/artifacts.toml"), Kind::Other);
+        assert_eq!(classify(&k, "mixtape/dream.toml"), Kind::Other);
     }
 
     #[test]
@@ -2706,6 +2724,29 @@ mod tests {
         assert!(!artifacts_settings_ok("enabled = \"yes\"\n"));
         assert!(!artifacts_settings_ok("enabled = true\nother = 1\n"));
         assert!(!artifacts_settings_ok("[x]\n"));
+    }
+
+    #[test]
+    fn the_dream_policy_is_routine_only_when_strict_and_valid() {
+        assert_eq!(
+            allowed_routine_kind(&SourceId::Knowledge, &["mixtape", "dream.toml"]),
+            Some(RoutineKind::DreamSettings)
+        );
+        assert!(dream_settings_ok(""));
+        assert!(dream_settings_ok(
+            "enabled = true\ncadence = \"both\"\nsession_threshold = 15\ndeep_interval_days = 30\nmachine = \"laptop\"\nagent = \"claude-code\"\n"
+        ));
+        assert!(dream_settings_ok("enabled = false\n"));
+        assert!(!dream_settings_ok(
+            "enabled = true\ncommand = \"sh -c id\"\n"
+        ));
+        assert!(!dream_settings_ok("enabled = true\nagent = \"bash\"\n"));
+        assert!(!dream_settings_ok(
+            "enabled = true\nsession_threshold = 0\n"
+        ));
+        assert!(!dream_settings_ok(
+            "enabled = true\ndeep_interval_days = 999\n"
+        ));
     }
 
     #[test]

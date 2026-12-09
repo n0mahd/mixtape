@@ -2320,6 +2320,172 @@ pub fn memory(
 }
 
 #[derive(Debug)]
+pub struct DreamAgentChoice {
+    pub value: &'static str,
+    pub label: String,
+    pub checked: bool,
+}
+
+#[derive(Debug)]
+pub struct DreamRunView {
+    pub date: String,
+    pub mode: &'static str,
+    pub machine: String,
+    pub ok: bool,
+    pub notes_delta: String,
+    pub summary: String,
+}
+
+#[derive(Debug)]
+pub struct DreamView {
+    pub enabled: bool,
+    pub cadences: Vec<Choice>,
+    pub uses_sessions: bool,
+    pub session_threshold: u32,
+    pub deep_interval_days: u32,
+    pub machines: Vec<Choice>,
+    pub agents: Vec<DreamAgentChoice>,
+    pub last_run: Option<DreamRunView>,
+}
+
+fn dream_agent_choices(
+    cfg: &mixtape_core::dream::DreamConfig,
+    clients: &[crate::clients::Client],
+    hub_machine: &str,
+    snap: &Snapshot,
+) -> Vec<DreamAgentChoice> {
+    use mixtape_core::dream::DreamAgent;
+
+    let chosen_report = cfg.machine.as_deref().and_then(|chosen| {
+        clients
+            .iter()
+            .find(|c| c.machine.eq_ignore_ascii_case(chosen))
+            .and_then(|c| c.report.as_ref())
+    });
+    let chosen_is_hub = cfg
+        .machine
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case(hub_machine));
+
+    DreamAgent::ALL
+        .into_iter()
+        .map(|agent| {
+            let kind = agent.harness_kind();
+            let installed = if let Some(report) = chosen_report {
+                report
+                    .harnesses
+                    .iter()
+                    .find(|h| h.kind == kind)
+                    .map(|h| h.present)
+            } else if chosen_is_hub {
+                snap.harnesses
+                    .iter()
+                    .find(|h| h.kind == kind)
+                    .map(|h| h.present)
+            } else {
+                None
+            };
+            let label = match installed {
+                Some(true) => format!("{} (installed)", agent.display_name()),
+                Some(false) => format!("{} (not installed)", agent.display_name()),
+                None => agent.display_name().to_owned(),
+            };
+            DreamAgentChoice {
+                value: agent.id(),
+                label,
+                checked: cfg.agent == Some(agent),
+            }
+        })
+        .collect()
+}
+
+/// Builds the Dreaming card view for `/memory`.
+#[must_use]
+pub fn dream(
+    cfg: &mixtape_core::dream::DreamConfig,
+    clients: &[crate::clients::Client],
+    last_run: Option<&mixtape_core::dream::DreamRunReport>,
+    hub_machine: &str,
+    snap: &Snapshot,
+) -> DreamView {
+    use mixtape_core::dream::DreamCadence;
+
+    let cadences = DreamCadence::ALL
+        .into_iter()
+        .map(|c| Choice {
+            value: c.id().to_owned(),
+            label: c.label(cfg.session_threshold),
+            checked: c == cfg.cadence,
+            disabled: false,
+        })
+        .collect();
+
+    // Unique paired machine names, sorted case-insensitively.
+    let mut machine_names: Vec<String> = Vec::new();
+    for c in clients {
+        if !machine_names
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&c.machine))
+        {
+            machine_names.push(c.machine.clone());
+        }
+    }
+    if let Some(chosen) = &cfg.machine
+        && !machine_names.iter().any(|m| m.eq_ignore_ascii_case(chosen))
+    {
+        machine_names.push(chosen.clone());
+    }
+    machine_names.sort_by_key(|m| m.to_ascii_lowercase());
+
+    let mut machines = vec![Choice {
+        value: String::new(),
+        label: "Manual only (no machine)".to_owned(),
+        checked: cfg.machine.is_none(),
+        disabled: false,
+    }];
+    machines.extend(machine_names.into_iter().map(|name| {
+        let checked = cfg
+            .machine
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(&name));
+        Choice {
+            value: name.clone(),
+            label: name,
+            checked,
+            disabled: false,
+        }
+    }));
+
+    let agents = dream_agent_choices(cfg, clients, hub_machine, snap);
+
+    let last_run = last_run.map(|r| {
+        let notes_delta = match (r.notes_before, r.notes_after) {
+            (Some(before), Some(after)) => format!("{before} → {after} notes"),
+            _ => String::new(),
+        };
+        DreamRunView {
+            date: crate::edit::day(r.at),
+            mode: r.mode.display_name(),
+            machine: r.machine.clone(),
+            ok: r.ok,
+            notes_delta,
+            summary: r.summary.clone(),
+        }
+    });
+
+    DreamView {
+        enabled: cfg.enabled,
+        cadences,
+        uses_sessions: cfg.cadence.uses_sessions(),
+        session_threshold: cfg.session_threshold,
+        deep_interval_days: cfg.deep_interval_days,
+        machines,
+        agents,
+        last_run,
+    }
+}
+
+#[derive(Debug)]
 pub struct LinkRow {
     pub name: String,
     pub exists: bool,

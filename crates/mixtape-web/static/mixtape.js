@@ -870,3 +870,18 @@
     if (drawer) load(drawer);
   }, true);
 })();
+
+// Show the numeric session threshold only when a session-based Dreaming cadence is chosen.
+(function () {
+  document.addEventListener("change", function (event) {
+    var sel = event.target;
+    if (!sel || !sel.matches || !sel.matches("[data-dream-cadence]")) return;
+    var form = sel.closest("form");
+    var field = form && form.querySelector("[data-dream-sessions]");
+    if (!field) return;
+    var hide = sel.value !== "both" && sel.value !== "sessions";
+    field.hidden = hide;
+    var input = field.querySelector('input[name="session_threshold"]');
+    if (input) input.disabled = hide;
+  });
+})();

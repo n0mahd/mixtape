@@ -930,6 +930,7 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 .section-head .head-action + * { margin-left: 0; }
 .row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .inline-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0; }
+.inline-form[hidden] { display: none; }
 .drawer-note { margin: 0; font-size: 13px; color: var(--ink-soft); }
 .drawer-note.warn, .choice-note.warn { color: var(--problem); }
 .problem-line { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 13px; color: var(--problem); overflow-wrap: anywhere; }
