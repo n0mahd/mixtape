@@ -556,6 +556,7 @@ pub(crate) async fn apply_public_settings(
         public_url: plan.next_public_url,
         dns_resolver: live.config.dns_resolver,
     });
+    s.ui_events.bump();
 
     Ok(plan.kind)
 }

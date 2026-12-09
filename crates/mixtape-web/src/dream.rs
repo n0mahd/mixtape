@@ -374,6 +374,7 @@ pub(crate) async fn api_report(
     }
     report.machine = client.machine;
     w.dream_runs.record(report).map_err(AppError::Bad)?;
+    s.ui_events.bump();
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

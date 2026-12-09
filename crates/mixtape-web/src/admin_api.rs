@@ -996,6 +996,7 @@ async fn secret_put(
     match gw.keystore().set(&name, &value) {
         Ok(()) => {
             gw.key_changed(&name);
+            s.ui_events.bump();
             let did = if replaced { "replaced" } else { "set" };
             tracing::warn!("MCP key {name} {did} with CLI token {}", auth.id);
             Json(json!({
@@ -1050,6 +1051,7 @@ async fn secret_delete(
     match gw.keystore().remove(&name) {
         Ok(true) => {
             gw.key_changed(&name);
+            s.ui_events.bump();
             tracing::warn!("MCP key {name} removed with CLI token {}", auth.id);
             Json(json!({ "name": name, "removed": true })).into_response()
         }
@@ -1143,14 +1145,15 @@ async fn settings_patch(
         subagents: p.subagents.unwrap_or(now.subagents),
         ..now.clone()
     };
-    if next != now
-        && let Err(e) = w.save_settings(next)
-    {
-        tracing::warn!("settings not saved: {e}");
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Settings couldn't be saved.",
-        );
+    if next != now {
+        if let Err(e) = w.save_settings(next) {
+            tracing::warn!("settings not saved: {e}");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Settings couldn't be saved.",
+            );
+        }
+        s.ui_events.bump();
     }
     if let Some(on) = p.auto_update_all
         && settings_json(&s, &w).auto_update_all != on
@@ -1194,7 +1197,7 @@ async fn sync_status(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response 
 }
 
 /// `POST /api/admin/sync/pause` (and `/lock`, its old name): Pause sync, as Settings does.
-async fn sync_lock(Cli { w, auth }: Cli) -> Response {
+async fn sync_lock(State(s): State<AppState>, Cli { w, auth }: Cli) -> Response {
     if let Err(e) = w.delegation.pause() {
         tracing::error!("{e}");
         return error(
@@ -1202,6 +1205,7 @@ async fn sync_lock(Cli { w, auth }: Cli) -> Response {
             "Background sync stopped, but the pause couldn't be saved to disk.",
         );
     }
+    s.ui_events.bump();
     tracing::warn!("background sync paused with CLI token {}", auth.id);
     Json(json!({
         "live": false,

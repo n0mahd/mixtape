@@ -83,6 +83,7 @@ pub(crate) async fn set(
     match gw.keystore().set(&name, &value) {
         Ok(()) => {
             gw.key_changed(&name);
+            s.ui_events.bump();
             tracing::warn!(
                 "MCP key {name} {}",
                 if replaced { "replaced" } else { "set" }
@@ -130,6 +131,7 @@ pub(crate) async fn remove(
     match gw.keystore().remove(&name) {
         Ok(_) => {
             gw.key_changed(&name);
+            s.ui_events.bump();
             tracing::warn!("MCP key {name} removed");
             Ok(back("removed"))
         }

@@ -572,7 +572,10 @@ pub(crate) fn decline_checked(s: &AppState, id: &str) -> Result<(), ChangeError>
         "Declined on the hub.",
         crate::clients::now(),
     ) {
-        Ok(true) => Ok(()),
+        Ok(true) => {
+            s.ui_events.bump();
+            Ok(())
+        }
         Ok(false) => Err(ChangeError::Refused(GONE.to_owned())),
         Err(e) => {
             tracing::warn!("couldn't decline proposal {id}: {e}");

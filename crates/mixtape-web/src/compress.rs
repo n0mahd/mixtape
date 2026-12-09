@@ -60,6 +60,7 @@ fn never(path: &str) -> bool {
     const EXACT: &[&str] = &[
         "/gateway",
         "/api/events",
+        "/ui/events",
         "/install",
         "/api/pair",
         "/api/cookies/sync",
@@ -250,6 +251,7 @@ mod tests {
         for path in [
             "/gateway/mixtape",
             "/api/events",
+            "/ui/events",
             "/api/source/knowledge/abc",
             "/install",
             "/install/mxtp-x86_64",

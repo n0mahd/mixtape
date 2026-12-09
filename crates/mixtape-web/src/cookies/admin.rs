@@ -161,6 +161,7 @@ pub(crate) async fn off(State(s): State<AppState>, Cli { w, .. }: Cli) -> Respon
     }
     match hub.run(store::off).await {
         Ok(()) => {
+            s.ui_events.bump();
             tracing::warn!("cookie sync turned off from the CLI; the vault was emptied");
             Json(json!({ "enabled": false })).into_response()
         }

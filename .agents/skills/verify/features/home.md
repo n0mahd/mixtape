@@ -8,6 +8,7 @@ Instructions, Memory, Hooks, MCP servers), and **To review** when something wait
 
 ## Routes
 - `GET /`
+- `GET /ui/events` (owner-only SSE generation tick stream for zero-polling UI live refresh)
 
 ## Sub-features
 - Step 1 is done once the hub holds a passkey; until then it offers **Create passkey**
@@ -43,6 +44,10 @@ Instructions, Memory, Hooks, MCP servers), and **To review** when something wait
 
 - Background sync band between the tiles and To review (signed-in owner, after the first
   signed update): see `send.md`.
+- Live refresh (`GET /ui/events`): signed-in pages emit `data-ui-gen` on `<body>` and open
+  `/ui/events` while visible (closing when hidden, reconnecting on visibility/focus); any
+  hub mutation bumps the monotonic integer generation counter so idle pages refresh
+  without polling or clobbering active edits. Unit tests in `crates/mixtape-web/src/ui_events.rs`.
 
 ## How to get to it (owner's view)
 Open the hub.

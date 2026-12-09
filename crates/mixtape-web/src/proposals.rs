@@ -369,6 +369,7 @@ pub(crate) async fn api_submit(
         .unwrap_or_else(|_| Err(Refusal::Failed("the hub stopped keeping it".to_owned())));
     match outcome {
         Ok((status, true)) => {
+            s.ui_events.bump();
             tracing::info!(
                 "kept a proposal from {} ({}): {} {}",
                 client.machine,

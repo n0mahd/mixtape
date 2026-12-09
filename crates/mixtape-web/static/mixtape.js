@@ -885,3 +885,315 @@
     if (input) input.disabled = hide;
   });
 })();
+
+// Owner live refresh: zero-polling push via GET /ui/events (generation tick only).
+// Active only on signed-in hub pages (<body data-ui-gen="...">), open only while visible,
+// closed when hidden/pagehide, and reconnected lazily on visibilitychange/focus.
+// Never clobbers unsaved edits, focused inputs, open dialogs, passkey ceremonies, one-time
+// secrets/pairing codes, or same-page optimistic saves.
+(function () {
+  if (!window.EventSource) return;
+
+  function init() {
+    var body = document.body;
+    if (!body || !body.hasAttribute("data-ui-gen")) return;
+    var currentGen = parseInt(body.getAttribute("data-ui-gen"), 10);
+    if (!Number.isFinite(currentGen)) return;
+
+    // Never auto-reload editors, review/approval ceremonies, or POST-rendered pair pages.
+    var path = window.location.pathname || "/";
+    if (
+      /\/(edit|new|add|confirm|tidy|compare|compare-copies|update)(\/|$)/.test(path) ||
+      /^\/(send\/(review|check)|mcp\/(approve|connect)|machines\/pair|auth|setup|signin)(\/|$)/.test(path) ||
+      /\/(rename|delete)\//.test(path)
+    ) {
+      return;
+    }
+
+    var es = null;
+    var dirty = false;
+    var pendingRefresh = false;
+    var pendingGen = currentGen;
+    var reloadTimer = 0;
+    var retryTimer = 0;
+    var connectTimer = 0;
+    var retries = 0;
+    var authFailed = false;
+    var reloading = false;
+    var optimisticUntil = 0;
+    var loadedAt = Date.now();
+    var hasInitialFlash = !!document.querySelector(".flash");
+    var wasHidden = false;
+
+    function markOptimistic() {
+      optimisticUntil = Date.now() + 4000;
+    }
+
+    function isEditable(el) {
+      if (!el || !el.matches) return false;
+      if (el.matches('textarea, select, [contenteditable="true"]')) return true;
+      if (el.matches("input")) {
+        var t = (el.type || "text").toLowerCase();
+        return t !== "hidden" && t !== "submit" && t !== "button" && t !== "reset" && t !== "image";
+      }
+      return false;
+    }
+
+    function isFocusedEditable() {
+      return isEditable(document.activeElement);
+    }
+
+    function isBlocked() {
+      if (dirty) return true;
+      if (isFocusedEditable()) return true;
+      if (document.documentElement.hasAttribute("data-saving")) return true;
+      if (document.querySelector("dialog[open]")) return true;
+      if (document.querySelector('[data-confirm-handoff]:not([hidden]), [data-handoff], [data-sending], [data-delegation-unlock]:disabled')) return true;
+      if (document.querySelector('form[aria-busy="true"], form[data-busy] button[type="submit"]:disabled')) return true;
+      if (document.querySelector("details.confirm-remove[open]")) return true;
+      // Never lose a shown-once CLI token, share link, or pairing command/QR.
+      if (document.querySelector("[data-token], .pair-qr-row")) return true;
+      return false;
+    }
+
+    function doReload() {
+      if (reloading || document.hidden || isBlocked()) {
+        pendingRefresh = true;
+        return;
+      }
+      // On detail pages (skill, memory note, etc.), verify the item still exists via HEAD
+      // before reloading so deleting an item outside Mixtape never replaces the screen with
+      // a raw 404 page.
+      if (document.querySelector("h1.detail-title") && window.fetch) {
+        reloading = true;
+        fetch(window.location.href, {
+          method: "HEAD",
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "manual"
+        }).then(function (res) {
+          if (res.ok && !document.hidden && !isBlocked()) {
+            closeStream();
+            window.location.reload();
+          } else {
+            reloading = false;
+            if (res.status === 404 || res.status === 410) {
+              currentGen = pendingGen;
+              pendingRefresh = false;
+            }
+          }
+        }, function () {
+          reloading = false;
+        });
+        return;
+      }
+      reloading = true;
+      closeStream();
+      window.location.reload();
+    }
+
+    function scheduleRefresh() {
+      if (reloading || document.hidden) return;
+      if (isBlocked()) {
+        pendingRefresh = true;
+        return;
+      }
+      if (reloadTimer) window.clearTimeout(reloadTimer);
+      reloadTimer = window.setTimeout(function () {
+        reloadTimer = 0;
+        if (!pendingRefresh) return;
+        doReload();
+      }, 250);
+    }
+
+    function onState(gen, fromReconnect) {
+      if (typeof gen !== "number" || !Number.isFinite(gen)) return;
+      if (gen === currentGen) return;
+      // Ignore bumps caused by this same page's optimistic save (and its background sync
+      // landing moments later) or a fresh post-redirect flash page settling its async push.
+      if (!fromReconnect) {
+        if (document.documentElement.hasAttribute("data-saving") || Date.now() < optimisticUntil) {
+          currentGen = gen;
+          return;
+        }
+        if (hasInitialFlash && Date.now() - loadedAt < 2500) {
+          currentGen = gen;
+          return;
+        }
+      }
+      pendingGen = gen;
+      pendingRefresh = true;
+      scheduleRefresh();
+    }
+
+    function closeStream() {
+      if (connectTimer) {
+        window.clearTimeout(connectTimer);
+        connectTimer = 0;
+      }
+      if (retryTimer) {
+        window.clearTimeout(retryTimer);
+        retryTimer = 0;
+      }
+      if (es) {
+        es.close();
+        es = null;
+      }
+    }
+
+    function scheduleReconnect() {
+      if (authFailed || document.hidden || es || retryTimer) return;
+      var delay = Math.min(30000, 2000 * Math.pow(2, Math.min(retries, 4)));
+      retries += 1;
+      retryTimer = window.setTimeout(function () {
+        retryTimer = 0;
+        connect(false);
+      }, delay);
+    }
+
+    function handleError(stream) {
+      if (es !== stream) return;
+      var closed = stream.readyState === 2;
+      closeStream();
+      if (document.hidden || authFailed) return;
+      if (closed && window.fetch) {
+        fetch("/ui/events", {
+          method: "HEAD",
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "manual"
+        }).then(function (res) {
+          if (res.status === 401 || res.status === 403 || res.type === "opaqueredirect") {
+            authFailed = true;
+            return;
+          }
+          scheduleReconnect();
+        }, function () {
+          scheduleReconnect();
+        });
+      } else {
+        scheduleReconnect();
+      }
+    }
+
+    function connect(fromReconnect) {
+      if (authFailed || document.hidden || es) return;
+      if (connectTimer) {
+        window.clearTimeout(connectTimer);
+        connectTimer = 0;
+      }
+      if (retryTimer) {
+        window.clearTimeout(retryTimer);
+        retryTimer = 0;
+      }
+      var stream;
+      try {
+        stream = new EventSource("/ui/events");
+      } catch (e) {
+        return;
+      }
+      es = stream;
+      var first = true;
+      stream.addEventListener("state", function (event) {
+        retries = 0;
+        var data;
+        try { data = JSON.parse(event.data); } catch (e) { return; }
+        var reconnect = first && fromReconnect;
+        first = false;
+        if (data && typeof data.gen === "number") onState(data.gen, reconnect);
+      });
+      stream.onerror = function () { handleError(stream); };
+    }
+
+    // Track unsaved edits without marking optimistic switches or autosubmit pickers dirty.
+    function onUserEdit(event) {
+      var el = event.target;
+      if (!isEditable(el)) return;
+      if (el.closest && el.closest("form[data-optimistic]")) {
+        markOptimistic();
+        return;
+      }
+      if (el.matches && el.matches("select[data-autosubmit]")) return;
+      dirty = true;
+      if (reloadTimer) {
+        window.clearTimeout(reloadTimer);
+        reloadTimer = 0;
+      }
+    }
+    document.addEventListener("input", onUserEdit, true);
+    document.addEventListener("change", onUserEdit, true);
+
+    // Track optimistic saves (both form submits and <html data-saving>) so this page never
+    // reloads from its own background saves or their follow-up background sync releases.
+    document.addEventListener("submit", function (event) {
+      var form = event.target;
+      if (form && form.matches && form.matches("form[data-optimistic]")) markOptimistic();
+    }, true);
+    if (window.MutationObserver) {
+      new MutationObserver(function () {
+        markOptimistic();
+      }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-saving"] });
+    }
+
+    // If a refresh waited only because focus was in an unmodified control, run once focus leaves.
+    document.addEventListener("focusout", function () {
+      if (!pendingRefresh || dirty) return;
+      window.setTimeout(function () {
+        if (pendingRefresh && !isBlocked()) scheduleRefresh();
+      }, 0);
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        wasHidden = true;
+        closeStream();
+        if (reloadTimer) {
+          window.clearTimeout(reloadTimer);
+          reloadTimer = 0;
+        }
+        return;
+      }
+      var returning = wasHidden;
+      wasHidden = false;
+      retries = 0;
+      connect(returning);
+      if (pendingRefresh && !isBlocked()) scheduleRefresh();
+    });
+
+    window.addEventListener("focus", function () {
+      if (document.hidden || authFailed) return;
+      if (!es) {
+        retries = 0;
+        connect(true);
+      }
+      if (pendingRefresh && !isBlocked()) scheduleRefresh();
+    });
+
+    // Close on pagehide so the page stays eligible for bfcache, and reconnect on pageshow.
+    window.addEventListener("pagehide", function () {
+      closeStream();
+      if (reloadTimer) {
+        window.clearTimeout(reloadTimer);
+        reloadTimer = 0;
+      }
+    });
+    window.addEventListener("pageshow", function (event) {
+      if (event.persisted && !document.hidden) {
+        retries = 0;
+        connect(true);
+      }
+    });
+
+    // Defer initial SSE connection briefly so rapid link-hopping doesn't churn streams;
+    // visibilitychange and focus reconnects still connect immediately.
+    if (document.visibilityState === "visible") {
+      connectTimer = window.setTimeout(function () {
+        connectTimer = 0;
+        connect(false);
+      }, 200);
+    }
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();

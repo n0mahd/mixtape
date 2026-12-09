@@ -168,6 +168,8 @@ pub struct Page {
     pub is_detail: bool,
     /// Standalone passkey-only mode (no Tailscale).
     pub passkey_only: bool,
+    /// Current hub UI state generation when signed in, emitted on `<body data-ui-gen="...">`.
+    pub ui_gen: u64,
 }
 
 /// "3 notes and 1 skill changed outside Mixtape", and what they are.

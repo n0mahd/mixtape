@@ -144,6 +144,7 @@ pub(crate) async fn approve_decide(
             } else {
                 "Declined. The agent will not be allowed to run this tool call.".to_owned()
             };
+            s.ui_events.bump();
             (Some(ApproveView::from_req(item)), msg, String::new())
         }
         Err(why) => (
@@ -522,6 +523,7 @@ pub(crate) async fn oauth_callback(
     save_bundle(gw.keystore(), &pending.token_key, &bundle)
         .await
         .map_err(|e| AppError::Bad(e.to_owned()))?;
+    s.ui_events.bump();
     let _ = gw.probe_server(&name).await;
     Ok(Redirect::to(&format!("/mcp/{name}/tools")).into_response())
 }
@@ -630,6 +632,7 @@ pub(crate) async fn connect_save(
         .map_err(|e| AppError::Bad(e.to_string()))?;
     gw.key_changed(&key_name);
     gw.oauth.mark_connect_link_used(&id);
+    s.ui_events.bump();
 
     let frame = s.frame().await?;
     let page = s.page_frame(&headers, "/mcp", "Connect credential", &frame);

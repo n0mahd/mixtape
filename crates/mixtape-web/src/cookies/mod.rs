@@ -158,6 +158,7 @@ pub(crate) struct CookieHub {
     vault: Vault,
     path: PathBuf,
     hard_block_hosts: Vec<String>,
+    ui_events: Option<crate::ui_events::UiEvents>,
 }
 
 impl CookieHub {
@@ -193,7 +194,13 @@ impl CookieHub {
             vault,
             path,
             hard_block_hosts,
+            ui_events: None,
         })
+    }
+
+    pub(crate) fn with_ui_events(mut self, ui_events: crate::ui_events::UiEvents) -> Self {
+        self.ui_events = Some(ui_events);
+        self
     }
 
     /// The hosts no cookie may come from: the hub's own.
@@ -254,6 +261,9 @@ impl CookieHub {
                 })?;
             }
             *guard = next;
+            if persist && let Some(ui) = &hub.ui_events {
+                ui.bump();
+            }
             Ok(out)
         })
         .await

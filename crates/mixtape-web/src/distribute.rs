@@ -1400,6 +1400,7 @@ pub(crate) async fn forget_machine_ui(
         w.machines.remove(name).map_err(AppError::Bad)?;
         w.clients.remove_machine(name).map_err(AppError::Bad)?;
         crate::gateway::forget_unpaired(&s);
+        s.ui_events.bump();
     }
     Ok(Redirect::to("/machines").into_response())
 }
@@ -1411,6 +1412,7 @@ pub(crate) async fn unpair(
 ) -> Result<Response, AppError> {
     w.clients.remove(&id).map_err(AppError::Bad)?;
     crate::gateway::forget_unpaired(&s);
+    s.ui_events.bump();
     Ok(Redirect::to("/machines").into_response())
 }
 
@@ -1496,6 +1498,7 @@ pub(crate) async fn api_admin_add_machine(
         return Err(AppError::Bad(format!("{trimmed} is already this hub.")));
     }
     let name = w.machines.add(trimmed).map_err(AppError::Bad)?;
+    s.ui_events.bump();
     Ok((StatusCode::CREATED, Json(AddMachineRequest { name })).into_response())
 }
 
@@ -1512,6 +1515,7 @@ pub(crate) async fn api_admin_remove_machine(
     if w.clients.list().iter().any(|c| c.id == target) {
         w.clients.remove(target).map_err(AppError::Bad)?;
         crate::gateway::forget_unpaired(&s);
+        s.ui_events.bump();
         return Ok(Json(RemoveMachineResponse {
             removed_machine: false,
             removed_clients: 1,
@@ -1533,6 +1537,7 @@ pub(crate) async fn api_admin_remove_machine(
         )
             .into_response());
     }
+    s.ui_events.bump();
     Ok(Json(RemoveMachineResponse {
         removed_machine,
         removed_clients,
@@ -1579,6 +1584,7 @@ pub(crate) async fn api_pair(
         .map_err(AppError::Bad)?;
     tracing::warn!("paired {} ({})", paired.machine, req.user);
     crate::gateway::forget_unpaired(&s);
+    s.ui_events.bump();
     Ok(Json(PairResponse {
         client_id: paired.id,
         token: paired.token,
@@ -1644,13 +1650,17 @@ pub(crate) async fn api_report(
     let Some(client) = w.clients.authenticate(&headers) else {
         return Ok((StatusCode::UNAUTHORIZED, "Unknown client token.\n").into_response());
     };
-    w.clients
-        .record(
+    let news = w
+        .clients
+        .record_news(
             &client.id,
             Some(report),
             &crate::clients::Build::of(&headers),
         )
         .map_err(AppError::Bad)?;
+    if news {
+        s.ui_events.bump();
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
