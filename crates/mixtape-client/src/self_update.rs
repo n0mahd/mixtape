@@ -487,12 +487,13 @@ fn restart_services_if_live_home(layout: &Layout) {
     if std::env::var_os("MIXTAPE_SKIP_SERVICE_RESTART").is_some() {
         return;
     }
-    let is_live_home =
-        std::env::var_os("HOME").is_some_and(|h| Layout::new(Path::new(&h)).lib == layout.lib);
-    if !is_live_home {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    if Layout::new(&home).lib != layout.lib {
         return;
     }
-    let _ = crate::t3_overlay::onboarding::restart_overlay_service_if_active();
+    let _ = crate::t3_overlay::onboarding::restart_overlay_service_if_active(&home);
 }
 
 /// The installed `mxtp`, resolved, when this layout put it there: the plain

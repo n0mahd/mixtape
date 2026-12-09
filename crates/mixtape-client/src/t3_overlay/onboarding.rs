@@ -895,17 +895,32 @@ fn run_cmd_raw(program: &str, args: &[&str]) -> std::io::Result<(Option<i32>, St
     Ok((out.status.code(), stdout, stderr))
 }
 
-/// Best-effort, non-fatal restart of the `mxtp-t3-overlay` background service ONLY when it is
-/// already active (never starts a disabled or stopped service).
+/// Best-effort, non-fatal restart of the `mxtp-t3-overlay` background service ONLY when its
+/// user service unit/plist is installed under `home` and the service is already active (never
+/// starts a disabled or stopped service, and never spawns `systemctl`/`launchctl` when no
+/// unit/plist exists under `home`).
 ///
 /// Called by `self_update` once `~/.local/lib/mixtape/current` has been atomically swapped and
 /// verified so a long-running overlay proxy reloads into the newly installed `mxtp` build.
 #[must_use]
-pub fn restart_overlay_service_if_active() -> ServiceRestartOutcome {
+pub fn restart_overlay_service_if_active(home: &Path) -> ServiceRestartOutcome {
+    restart_overlay_service_if_active_with(home, run_cmd_raw)
+}
+
+fn restart_overlay_service_if_active_with<F>(home: &Path, run: F) -> ServiceRestartOutcome
+where
+    F: FnMut(&str, &[&str]) -> std::io::Result<(Option<i32>, String, String)>,
+{
     if cfg!(target_os = "macos") {
-        restart_launchd_with(run_cmd_raw)
+        if !launchd_plist_path(home).exists() {
+            return ServiceRestartOutcome::NotActive;
+        }
+        restart_launchd_with(run)
     } else {
-        restart_systemd_with(run_cmd_raw)
+        if !systemd_unit_path(home).exists() {
+            return ServiceRestartOutcome::NotActive;
+        }
+        restart_systemd_with(run)
     }
 }
 
@@ -1420,5 +1435,48 @@ mod tests {
             )),
         });
         assert_eq!(out, ServiceRestartOutcome::Unavailable);
+    }
+
+    #[test]
+    fn restart_overlay_service_skips_service_manager_when_unit_or_plist_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // No systemd unit / launchd plist under `home` -> never invokes service manager at all.
+        let out = restart_overlay_service_if_active_with(home, |prog, args| {
+            panic!(
+                "must not spawn `{prog} {}` when service file is absent",
+                args.join(" ")
+            );
+        });
+        assert_eq!(out, ServiceRestartOutcome::NotActive);
+
+        // Once the platform service definition exists under `home`, the runner IS invoked.
+        let service_file = if cfg!(target_os = "macos") {
+            launchd_plist_path(home)
+        } else {
+            systemd_unit_path(home)
+        };
+        std::fs::create_dir_all(service_file.parent().unwrap()).unwrap();
+        std::fs::write(&service_file, b"unit").unwrap();
+
+        let mut called = 0usize;
+        let out = restart_overlay_service_if_active_with(home, |prog, args| {
+            called += 1;
+            match prog {
+                "id" => Ok((Some(0), "501".to_owned(), String::new())),
+                "launchctl" if args.first() == Some(&"print") => Ok((
+                    Some(0),
+                    "gui/501/dev.mxtp.t3-overlay = {\n\tstate = running\n}".to_owned(),
+                    String::new(),
+                )),
+                _ => Ok((Some(0), String::new(), String::new())),
+            }
+        });
+        assert_eq!(out, ServiceRestartOutcome::Restarted);
+        assert!(
+            called >= 2,
+            "expected service-manager check + restart, got {called}"
+        );
     }
 }

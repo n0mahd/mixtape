@@ -1116,20 +1116,54 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     findTopHeader() {
+      const isVisibleBar = (el, minW, minH, maxTop) => {
+        if (!el || !this.isNodeVisible(el)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= minW && r.height >= minH && r.height <= 76 && r.top >= -2 && r.top <= maxTop;
+      };
       const chatHeader = document.querySelector("header[data-chat-header]");
-      if (chatHeader) {
-        const r = chatHeader.getBoundingClientRect();
-        if (r.width >= 120 && r.height >= 24 && r.top >= -2 && r.top <= 24) {
-          return chatHeader;
-        }
+      if (isVisibleBar(chatHeader, 120, 24, 24)) {
+        return chatHeader;
       }
       for (const cand of document.querySelectorAll("header")) {
-        const r = cand.getBoundingClientRect();
-        if (r.top >= -2 && r.top <= 20 && r.height >= 28 && r.height <= 76 && r.width >= 180) {
+        if (isVisibleBar(cand, 180, 28, 20)) {
           return cand;
         }
       }
+      // When the right panel is maximized, `header[data-chat-header]` collapses to width 0
+      // and `[data-right-panel-tabbar]` becomes the visible top bar.
+      const tabbar = document.querySelector("[data-right-panel-tabbar]");
+      if (isVisibleBar(tabbar, 120, 24, 24)) {
+        return tabbar;
+      }
       return null;
+    }
+
+    isNodeVisible(node) {
+      let cur = node;
+      while (cur && cur.nodeType === 1) {
+        if (cur.inert || cur.hasAttribute("inert") || cur.getAttribute("aria-hidden") === "true") {
+          return false;
+        }
+        const cs = getComputedStyle(cur);
+        if (
+          cs.display === "none" ||
+          cs.visibility === "hidden" ||
+          Number.parseFloat(cs.opacity) === 0
+        ) {
+          return false;
+        }
+        if (cur === document.body) break;
+        cur = cur.parentElement;
+      }
+      return true;
+    }
+
+    parsePxCssVar(el, name) {
+      const raw = getComputedStyle(el).getPropertyValue(name).trim();
+      if (!raw) return 0;
+      const n = Number.parseFloat(raw);
+      return Number.isFinite(n) && n > 0 ? n : 0;
     }
 
     scheduleDockSync() {
@@ -1144,11 +1178,19 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
       const pillH = 26;
       const header = this.findTopHeader();
+      const titlebarControls = document.querySelector("[data-workspace-titlebar-controls]");
 
-      if (this._headerResizeObserver && header !== this._dockHeader) {
-        if (this._dockHeader) this._headerResizeObserver.unobserve(this._dockHeader);
-        this._dockHeader = header;
-        if (header) this._headerResizeObserver.observe(header);
+      if (this._headerResizeObserver) {
+        if (header !== this._dockHeader) {
+          if (this._dockHeader) this._headerResizeObserver.unobserve(this._dockHeader);
+          this._dockHeader = header;
+          if (header) this._headerResizeObserver.observe(header);
+        }
+        if (titlebarControls !== this._dockControls) {
+          if (this._dockControls) this._headerResizeObserver.unobserve(this._dockControls);
+          this._dockControls = titlebarControls;
+          if (titlebarControls) this._headerResizeObserver.observe(titlebarControls);
+        }
       }
 
       let barTop = 0;
@@ -1163,11 +1205,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         barLeft = Math.max(0, r.left);
         barRight = Math.min(vw, r.right);
       } else {
-        const raw = getComputedStyle(document.documentElement)
-          .getPropertyValue("--workspace-topbar-height")
-          .trim();
-        const parsed = Number.parseFloat(raw);
-        if (Number.isFinite(parsed) && parsed >= 32 && parsed <= 72) {
+        const parsed = this.parsePxCssVar(document.documentElement, "--workspace-topbar-height");
+        if (parsed >= 32 && parsed <= 72) {
           barHeight = parsed;
         }
       }
@@ -1182,14 +1221,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       const considerObstacle = (node) => {
         if (!node || this.host.contains(node)) return;
-        const cs = getComputedStyle(node);
-        if (
-          cs.display === "none" ||
-          cs.visibility === "hidden" ||
-          Number.parseFloat(cs.opacity) === 0
-        ) {
-          return;
-        }
+        if (node.closest('[inert], [aria-hidden="true"]')) return;
+        if (!this.isNodeVisible(node)) return;
         const r = node.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) return;
         if (r.bottom <= barTop + 2 || r.top >= barBottom - 2) return;
@@ -1202,7 +1235,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       };
 
       for (const ctrl of document.querySelectorAll(
-        "[data-panel-layout-controls], [data-right-panel-toggle]",
+        '[data-workspace-titlebar-controls] button, [data-workspace-titlebar-controls] [role="button"], [data-panel-layout-controls], [data-right-panel-toggle]',
       )) {
         considerObstacle(ctrl);
       }
@@ -1212,14 +1245,27 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         }
       }
 
-      let rightEdge;
-      if (foundRightControl) {
-        rightEdge = rightObstacleLeft - 8;
-      } else if (header) {
+      // Respect Electron WCO native-controls right inset (e.g. ~140px) without hard-clamping to 24px.
+      const maxInset = Math.max(24, Math.floor((barRight - barLeft) * 0.4));
+      let fallbackInset;
+      if (header) {
         const pr = Number.parseFloat(getComputedStyle(header).paddingRight) || 12;
-        rightEdge = barRight - Math.max(12, Math.min(pr, 24));
+        fallbackInset = Math.max(12, Math.min(pr, maxInset));
       } else {
-        rightEdge = barRight - 16;
+        const nativeInset = this.parsePxCssVar(
+          document.documentElement,
+          "--workspace-native-controls-inset",
+        );
+        const controlsRight = this.parsePxCssVar(
+          document.documentElement,
+          "--workspace-controls-right",
+        );
+        fallbackInset = Math.max(16, Math.min(Math.max(nativeInset, controlsRight), maxInset));
+      }
+
+      let rightEdge = foundRightControl ? rightObstacleLeft - 8 : barRight - fallbackInset;
+      if (foundRightControl && barRight >= vw - 4) {
+        rightEdge = Math.min(rightEdge, barRight - fallbackInset);
       }
 
       // Detect tight horizontal room beside left-side title/breadcrumbs and switch to compact icon mode.
@@ -1228,6 +1274,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         for (const leftEl of header.querySelectorAll(
           'ol > li, h1, h2, [data-slot="workspace-breadcrumb-text"]',
         )) {
+          if (!this.isNodeVisible(leftEl)) continue;
           const r = leftEl.getBoundingClientRect();
           if (r.width > 0 && r.bottom > barTop && r.top < barBottom && r.left < rightEdge) {
             leftContentRight = Math.max(leftContentRight, Math.min(r.right, rightEdge));
@@ -1398,6 +1445,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     bindGlobalEvents() {
+      this._keyDockTimer = null;
       this._onKeydown = (e) => {
         if (e.key === "Escape" && this.state.open) {
           e.preventDefault();
@@ -1415,6 +1463,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             e.preventDefault();
             this.saveActiveItem();
           }
+        } else if (!this.state.open && (e.metaKey || e.ctrlKey || e.altKey)) {
+          // Re-dock promptly after keyboard shortcuts (e.g. right-panel toggle / maximize / sidebar).
+          this.scheduleDockSync();
+          if (this._keyDockTimer) window.clearTimeout(this._keyDockTimer);
+          this._keyDockTimer = window.setTimeout(() => {
+            this._keyDockTimer = null;
+            this.scheduleDockSync();
+          }, 120);
         }
       };
       window.addEventListener("keydown", this._onKeydown);
@@ -1450,13 +1506,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       window.addEventListener("click", this._onWindowClick, true);
 
       this._dockHeader = null;
+      this._dockControls = null;
       if (typeof ResizeObserver !== "undefined") {
         this._headerResizeObserver = new ResizeObserver(() => this.scheduleDockSync());
         this._headerResizeObserver.observe(document.documentElement);
       }
-      // Lightweight fallback re-check if React mounts/unmounts a new route <header>.
+      // Lightweight fallback re-check if React mounts/unmounts a new route <header> or titlebar controls.
       this._dockCheckTimer = window.setInterval(() => {
-        if (!this._dockHeader || !this._dockHeader.isConnected) {
+        if (
+          !this._dockHeader ||
+          !this._dockHeader.isConnected ||
+          (this._dockControls && !this._dockControls.isConnected)
+        ) {
           this.scheduleDockSync();
         }
       }, 1000);
@@ -1497,6 +1558,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       if (this._clickDockTimer) {
         window.clearTimeout(this._clickDockTimer);
         this._clickDockTimer = null;
+      }
+      if (this._keyDockTimer) {
+        window.clearTimeout(this._keyDockTimer);
+        this._keyDockTimer = null;
       }
       if (this._reattachTimer) {
         window.clearTimeout(this._reattachTimer);
