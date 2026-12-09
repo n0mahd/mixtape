@@ -1869,3 +1869,20 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .art-public-form { padding-top: 12px; border-top: 1px solid var(--hair); }
 .art-public-head { display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; align-items: baseline; }
 .art-sheet-flush { margin: 12px 0 4px; }
+
+/* ------------------------------------------------------------ dreaming (/memory#dreaming) */
+#dreaming .setting-row { min-width: 0; }
+#dreaming .setting-row .row-desc { overflow: visible; text-overflow: clip; }
+#dreaming .marginalia { min-width: 0; overflow-wrap: anywhere; }
+#dreaming > .marginalia + .setting-row { border-top: 1px solid var(--hair); }
+#dreaming .dream-form { align-items: center; gap: 10px 14px; }
+#dreaming .dream-form .inline-form { min-width: 0; max-width: 100%; }
+#dreaming .dream-form .select { min-width: 0; max-width: 100%; }
+#dreaming .dream-sessions-input { width: 5em; height: 34px; text-align: center; }
+#dreaming .dream-form > [data-dream-agent-warn] { flex-basis: 100%; margin: 0; }
+#dreaming .dream-form > [data-dream-agent-warn][hidden] { display: none; }
+@media (max-width: 720px) {
+  #dreaming .dream-form .inline-form:not([data-dream-sessions]) { flex: 1 1 100%; }
+  #dreaming .dream-form .inline-form:not([data-dream-sessions]) .select { flex: 1 1 auto; }
+  #dreaming .dream-sessions-input { width: 5em; }
+}
