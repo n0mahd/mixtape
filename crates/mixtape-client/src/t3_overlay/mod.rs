@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod crypto;
+pub mod onboarding;
 pub mod proxy;
 pub mod upstream;
 

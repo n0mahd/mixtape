@@ -14,6 +14,7 @@ fn main() {
             "set_cookie_consent",
             "sync_cookies_now",
             "launch_cookie_browser",
+            "set_t3_overlay",
             "hub_setup_checks",
             "open_hub_first_run",
             "passkey_status",

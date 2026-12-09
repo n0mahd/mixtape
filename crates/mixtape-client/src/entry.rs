@@ -47,8 +47,9 @@ usage:
                                                   needs for folders outside the home
   mxtp ui [--print]                               open Local Mixtape, this machine's page, in
                                                   the browser; --print shows its address
-  mxtp t3-overlay [--port 47391]                  run the loopback Mixtape overlay proxy for
-                                                  T3 Code (View → Use Custom Frontend…)
+  mxtp t3-overlay [enable [--configure-t3-desktop] [--port 47391] | disable | status [--json] | serve [--port 47391]]
+                                                  manage or run the loopback Mixtape overlay proxy
+                                                  for T3 Code (View → Use Custom Frontend…)
   mxtp dream status                               show Memory Dreaming status and due state
   mxtp dream run [--light|--deep] [--agent A] [--dry-run]
                                                   run one Memory Dreaming pass now
@@ -861,25 +862,7 @@ fn ui(paths: &Paths, open: crate::ui::Open) -> Result<ExitCode, String> {
 }
 
 fn t3_overlay(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
-    let default_port = client_config::T3Config::load(&paths.config)
-        .map_or(crate::t3_overlay::DEFAULT_PORT, |c| c.overlay_port);
-    let port = match args {
-        [] => default_port,
-        ["--port", p] => parse_overlay_port(p)?,
-        [flag] if flag.starts_with("--port=") => {
-            parse_overlay_port(flag.trim_start_matches("--port="))?
-        }
-        _ => return Err("usage: mxtp t3-overlay [--port 47391]".to_owned()),
-    };
-    crate::t3_overlay::run(paths, port)?;
-    Ok(ExitCode::SUCCESS)
-}
-
-fn parse_overlay_port(raw: &str) -> Result<u16, String> {
-    raw.parse::<u16>()
-        .ok()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| format!("invalid --port {raw:?}: expected a port between 1 and 65535"))
+    crate::t3_overlay::onboarding::run_cli(paths, args)
 }
 
 fn auth(paths: &Paths, hub: &str, token: &str) -> Result<ExitCode, String> {

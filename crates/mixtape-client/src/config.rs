@@ -316,32 +316,330 @@ impl T3Config {
         *self == Self::default()
     }
 
+    /// Parses the optional `[t3]` table from a `client.toml` string.
+    ///
+    /// # Errors
+    /// If `text` isn't valid TOML or has an invalid `[t3]` section.
+    pub fn parse_str(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize, Default)]
+        struct ClientT3 {
+            #[serde(default)]
+            t3: T3Config,
+        }
+        let parsed: ClientT3 = toml::from_str(text).map_err(|e| format!("isn't valid: {e}"))?;
+        if parsed.t3.overlay_port == 0 {
+            return Err("isn't valid: [t3].overlay_port must be between 1 and 65535".to_owned());
+        }
+        Ok(parsed.t3)
+    }
+
     /// Reads the optional `[t3]` table from `client.toml`. Returns [`Self::default`] when
     /// the file or `[t3]` section is absent.
     ///
     /// # Errors
     /// The file exists and isn't valid TOML or has an invalid `[t3]` section.
     pub fn load(path: &Path) -> Result<Self, String> {
-        #[derive(Deserialize, Default)]
-        struct ClientT3 {
-            #[serde(default)]
-            t3: T3Config,
-        }
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("can't read {}: {e}", path.display())),
         };
-        let parsed: ClientT3 =
-            toml::from_str(&text).map_err(|e| format!("{} isn't valid: {e}", path.display()))?;
-        if parsed.t3.overlay_port == 0 {
-            return Err(format!(
-                "{} isn't valid: [t3].overlay_port must be between 1 and 65535",
-                path.display()
-            ));
-        }
-        Ok(parsed.t3)
+        Self::parse_str(&text).map_err(|e| format!("{} {e}", path.display()))
     }
+
+    /// Atomically updates `[t3]` in `client.toml` while preserving all other keys, sections,
+    /// and comments verbatim. Writes nothing if the resulting bytes are unchanged.
+    ///
+    /// # Errors
+    /// If `path` is a symlink/non-regular file, holds invalid TOML, sets `overlay_port = 0`,
+    /// or cannot be written privately.
+    pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self, String> {
+        let (existed, existing) = match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{} is a symlink; refusing to modify it",
+                        path.display()
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(format!(
+                        "{} is not a regular file; refusing to modify it",
+                        path.display()
+                    ));
+                }
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("can't read {}: {e}", path.display()))?;
+                (true, text)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
+            Err(e) => return Err(format!("can't inspect {}: {e}", path.display())),
+        };
+        let mut t3 = if existed {
+            Self::parse_str(&existing).map_err(|e| format!("{} {e}", path.display()))?
+        } else {
+            Self::default()
+        };
+        change(&mut t3);
+        if t3.overlay_port == 0 {
+            return Err("[t3].overlay_port must be between 1 and 65535".to_owned());
+        }
+        let next = rewrite_t3_toml(&existing, &t3)?;
+        if (!existed && next.is_empty()) || (existed && next == existing) {
+            return Ok(t3);
+        }
+        fsx::write_private(path, next.as_bytes())
+            .map_err(|e| format!("can't write {}: {e}", path.display()))?;
+        Ok(t3)
+    }
+}
+
+/// Parses a TOML table header name if `line` starts a `[table]` (not `[[array]]`).
+fn toml_table_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('[')?;
+    if rest.starts_with('[') {
+        return None;
+    }
+    let end = rest.find(']')?;
+    let after = rest[end + 1..].trim();
+    if !after.is_empty() && !after.starts_with('#') {
+        return None;
+    }
+    Some(rest[..end].trim())
+}
+
+fn is_t3_header(header: &str) -> bool {
+    matches!(header, "t3" | "\"t3\"" | "'t3'")
+}
+
+/// Returns the bare key name on a TOML `key = value` line (trimmed), if any.
+fn toml_assignment_key(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+        return None;
+    }
+    let (key, _) = trimmed.split_once('=')?;
+    Some(key.trim())
+}
+
+/// Tracks whether we are inside a multi-line TOML string (`"""` or `'''`) across lines.
+fn advance_toml_multiline(line: &str, state: &mut Option<&'static str>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    while i < bytes.len() {
+        if let Some(delim) = *state {
+            if delim == "\"\"\"" && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if line[i..].starts_with(delim) {
+                *state = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double_quote {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single_quote {
+            if bytes[i] == b'\'' {
+                in_single_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            break;
+        }
+        if line[i..].starts_with("\"\"\"") {
+            *state = Some("\"\"\"");
+            i += 3;
+        } else if line[i..].starts_with("'''") {
+            *state = Some("'''");
+            i += 3;
+        } else if bytes[i] == b'"' {
+            in_double_quote = true;
+            i += 1;
+        } else if bytes[i] == b'\'' {
+            in_single_quote = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Finds the `[t3]` table line range `(start, end)` and any root-level `t3.overlay*` dotted lines.
+fn scan_t3_locations(raw_lines: &[&str]) -> (Option<(usize, usize)>, Vec<usize>) {
+    let mut ml_state: Option<&'static str> = None;
+    let mut t3_range: Option<(usize, usize)> = None;
+    let mut in_root = true;
+    let mut root_dotted_lines: Vec<usize> = Vec::new();
+
+    for (idx, line) in raw_lines.iter().enumerate() {
+        let was_multiline = ml_state.is_some();
+        if !was_multiline {
+            if let Some(header) = toml_table_header(line) {
+                in_root = false;
+                if let Some((start, end)) = t3_range
+                    && end == usize::MAX
+                {
+                    t3_range = Some((start, idx));
+                }
+                if is_t3_header(header) && t3_range.is_none() {
+                    t3_range = Some((idx, usize::MAX));
+                }
+            } else if in_root
+                && let Some(k) = toml_assignment_key(line)
+                && matches!(k, "t3.overlay" | "t3.overlay_port")
+            {
+                root_dotted_lines.push(idx);
+            }
+        }
+        advance_toml_multiline(line, &mut ml_state);
+    }
+    if let Some((start, end)) = t3_range
+        && end == usize::MAX
+    {
+        t3_range = Some((start, raw_lines.len()));
+    }
+    (t3_range, root_dotted_lines)
+}
+
+/// Emits the updated `[t3]` section (or drops it when `desired` is default with no extra content).
+fn append_updated_t3_section(
+    out_lines: &mut Vec<String>,
+    raw_lines: &[&str],
+    start: usize,
+    end: usize,
+    desired: &T3Config,
+) {
+    let mut body_end = end;
+    while body_end > start + 1 && raw_lines[body_end - 1].trim().is_empty() {
+        body_end -= 1;
+    }
+    let trailing_blanks = &raw_lines[body_end..end];
+    let body = &raw_lines[start + 1..body_end];
+
+    let has_other_content = body.iter().any(|l| {
+        !l.trim().is_empty() && !matches!(toml_assignment_key(l), Some("overlay" | "overlay_port"))
+    });
+
+    if desired.is_default() && !has_other_content {
+        while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            out_lines.pop();
+        }
+        if end < raw_lines.len() && !out_lines.is_empty() {
+            out_lines.push(String::new());
+        }
+        return;
+    }
+
+    out_lines.push(raw_lines[start].to_owned());
+    let mut wrote_overlay = false;
+    let mut wrote_port = false;
+    for line in body {
+        match toml_assignment_key(line) {
+            Some("overlay") => {
+                if !wrote_overlay {
+                    out_lines.push(format!("overlay = {}", desired.overlay));
+                    wrote_overlay = true;
+                }
+            }
+            Some("overlay_port") => {
+                if !wrote_port {
+                    out_lines.push(format!("overlay_port = {}", desired.overlay_port));
+                    wrote_port = true;
+                }
+            }
+            _ => out_lines.push((*line).to_owned()),
+        }
+    }
+    if !wrote_overlay {
+        out_lines.push(format!("overlay = {}", desired.overlay));
+    }
+    if !wrote_port && desired.overlay_port != DEFAULT_T3_OVERLAY_PORT {
+        out_lines.push(format!("overlay_port = {}", desired.overlay_port));
+    }
+    for blank in trailing_blanks {
+        out_lines.push((*blank).to_owned());
+    }
+}
+
+/// Rewrites only the `[t3]` section of `existing` TOML while preserving all other sections,
+/// keys, and comments verbatim. Validates the result with `toml` before returning.
+pub(crate) fn rewrite_t3_toml(existing: &str, desired: &T3Config) -> Result<String, String> {
+    if desired.overlay_port == 0 {
+        return Err("[t3].overlay_port must be between 1 and 65535".to_owned());
+    }
+    if !existing.trim().is_empty() {
+        toml::from_str::<toml::Table>(existing)
+            .map_err(|e| format!("client.toml isn't valid TOML: {e}"))?;
+    }
+
+    let raw_lines: Vec<&str> = existing.lines().collect();
+    let (t3_range, root_dotted_lines) = scan_t3_locations(&raw_lines);
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 4);
+    if let Some((start, end)) = t3_range {
+        for (i, line) in raw_lines[..start].iter().enumerate() {
+            if !root_dotted_lines.contains(&i) {
+                out_lines.push((*line).to_owned());
+            }
+        }
+        append_updated_t3_section(&mut out_lines, &raw_lines, start, end, desired);
+        for line in &raw_lines[end..] {
+            out_lines.push((*line).to_owned());
+        }
+    } else {
+        for (i, line) in raw_lines.iter().enumerate() {
+            if !root_dotted_lines.contains(&i) {
+                out_lines.push((*line).to_owned());
+            }
+        }
+        if !desired.is_default() {
+            while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                out_lines.pop();
+            }
+            if !out_lines.is_empty() {
+                out_lines.push(String::new());
+            }
+            out_lines.push("[t3]".to_owned());
+            out_lines.push(format!("overlay = {}", desired.overlay));
+            if desired.overlay_port != DEFAULT_T3_OVERLAY_PORT {
+                out_lines.push(format!("overlay_port = {}", desired.overlay_port));
+            }
+        }
+    }
+
+    let mut rendered = out_lines.join("\n");
+    if !rendered.is_empty() {
+        rendered.push('\n');
+    }
+
+    if !rendered.trim().is_empty() {
+        toml::from_str::<toml::Table>(&rendered)
+            .map_err(|e| format!("internal error: generated invalid client.toml: {e}"))?;
+        let parsed = T3Config::parse_str(&rendered)
+            .map_err(|e| format!("internal error: generated invalid [t3] config: {e}"))?;
+        if parsed != *desired {
+            return Err("internal error: updated [t3] config did not round-trip".to_owned());
+        }
+    }
+    Ok(rendered)
 }
 
 /// Where project checkouts are looked for unless `client.toml` says otherwise.
@@ -703,5 +1001,115 @@ mod tests {
         // overlay_port = 0 is rejected.
         std::fs::write(&path, "[t3]\noverlay = true\noverlay_port = 0\n").unwrap();
         assert!(T3Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn t3_config_update_round_trip_preserves_comments_sections_and_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client.toml");
+        let original = "\
+# Pairing details — keep this comment
+hub = \"https://hub.example.ts.net:7443\"
+client_id = \"client-1\"
+token = \"secret-machine-token-abc\"
+machine = \"dev-box\"
+
+[cookies]
+# Cookie sync settings
+source = true
+cdp-port = 9223
+
+[artifacts]
+mirror = false
+";
+        std::fs::write(&path, original).unwrap();
+
+        // Enable with default port.
+        let enabled = T3Config::update(&path, |c| {
+            c.overlay = true;
+        })
+        .unwrap();
+        assert!(enabled.overlay);
+        assert_eq!(enabled.overlay_port, DEFAULT_T3_OVERLAY_PORT);
+        let after_enable = std::fs::read_to_string(&path).unwrap();
+        assert!(after_enable.contains("# Pairing details — keep this comment"));
+        assert!(after_enable.contains("# Cookie sync settings"));
+        assert!(after_enable.contains("token = \"secret-machine-token-abc\""));
+        assert!(after_enable.contains("[cookies]"));
+        assert!(after_enable.contains("[artifacts]"));
+        assert!(after_enable.contains("[t3]\noverlay = true\n"));
+        assert!(!after_enable.contains("overlay_port"));
+
+        // Idempotent second enable keeps exact same text.
+        let _ = T3Config::update(&path, |c| {
+            c.overlay = true;
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after_enable);
+
+        // Update custom port.
+        let custom = T3Config::update(&path, |c| {
+            c.overlay = true;
+            c.overlay_port = 48123;
+        })
+        .unwrap();
+        assert_eq!(custom.overlay_port, 48123);
+        let after_custom = std::fs::read_to_string(&path).unwrap();
+        assert!(after_custom.contains("overlay_port = 48123"));
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.token, "secret-machine-token-abc");
+        assert!(loaded.cookies.source);
+        assert!(!loaded.artifacts.mirror);
+
+        // Disable resets to default and removes `[t3]` when at default port, leaving everything else intact.
+        let disabled = T3Config::update(&path, |c| {
+            c.overlay = false;
+            c.overlay_port = DEFAULT_T3_OVERLAY_PORT;
+        })
+        .unwrap();
+        assert!(!disabled.overlay);
+        let after_disable = std::fs::read_to_string(&path).unwrap();
+        assert!(!after_disable.contains("[t3]"), "{after_disable}");
+        assert!(after_disable.contains("# Pairing details — keep this comment"));
+        assert!(after_disable.contains("token = \"secret-machine-token-abc\""));
+        assert!(after_disable.contains("[cookies]"));
+        assert!(after_disable.contains("[artifacts]"));
+
+        // Disabling when `[t3]` has a custom port keeps `[t3]` with `overlay = false`.
+        T3Config::update(&path, |c| {
+            c.overlay = true;
+            c.overlay_port = 48200;
+        })
+        .unwrap();
+        let disabled_keep_port = T3Config::update(&path, |c| {
+            c.overlay = false;
+        })
+        .unwrap();
+        assert!(!disabled_keep_port.overlay);
+        assert_eq!(disabled_keep_port.overlay_port, 48200);
+        let after_keep = std::fs::read_to_string(&path).unwrap();
+        assert!(after_keep.contains("overlay = false"), "{after_keep}");
+        assert!(after_keep.contains("overlay_port = 48200"), "{after_keep}");
+    }
+
+    #[test]
+    fn t3_config_update_refuses_symlinks_and_handles_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("client.toml");
+        // Disabling when missing writes nothing.
+        T3Config::update(&missing, |c| c.overlay = false).unwrap();
+        assert!(!missing.exists());
+
+        // Enabling when missing creates a valid private file.
+        T3Config::update(&missing, |c| c.overlay = true).unwrap();
+        assert!(T3Config::load(&missing).unwrap().overlay);
+
+        // Symlink is refused.
+        let target = tmp.path().join("real.toml");
+        std::fs::write(&target, "hub = \"x\"\n").unwrap();
+        let link = tmp.path().join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = T3Config::update(&link, |c| c.overlay = true).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
     }
 }

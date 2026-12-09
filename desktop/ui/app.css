@@ -224,6 +224,13 @@ em { font-style: normal; font-weight: 400; }
   padding: 1px 8px; border-radius: 999px; font-size: 12px; color: var(--ink-soft);
   background: var(--well); box-shadow: var(--well-shadow);
 }
+.pill.pill-on {
+  color: var(--ink); font-weight: 600;
+}
+.pill.pill-on::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--live); margin-right: 5px; vertical-align: 1px;
+}
 
 /* Keys: a lit top rim, a 2px bottom edge, a 1px press. */
 .key {

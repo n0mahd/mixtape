@@ -80,6 +80,24 @@ impl OverlayIdentity {
         Self::from_seed(&seed)
     }
 
+    /// Reads an existing ML-DSA-44 key file without creating one or modifying disk state,
+    /// returning `(public_key_b64url, fingerprint)` if present.
+    ///
+    /// # Errors
+    /// If `key_path` is a symlink, non-regular file, unreadable, or has an unexpected length.
+    pub fn load_existing_public(key_path: &Path) -> Result<Option<(String, String)>, String> {
+        let Some(seed_bytes) = read_existing_seed(key_path)? else {
+            return Ok(None);
+        };
+        let seed = Zeroizing::new(Seed::from(*seed_bytes));
+        let signing = SigningKey::<MlDsa44>::from_seed(&seed);
+        let vk_raw = signing.verifying_key().encode();
+        let spki = encode_spki_der(vk_raw.as_slice());
+        let public_key_b64url = URL_SAFE_NO_PAD.encode(&spki);
+        let fingerprint = compute_fingerprint(&public_key_b64url);
+        Ok(Some((public_key_b64url, fingerprint)))
+    }
+
     /// Builds an [`OverlayIdentity`] from an explicit 32-byte seed with a fresh instance ID
     /// and ephemeral API token.
     ///
@@ -174,6 +192,43 @@ impl OverlayIdentity {
             .sign_deterministic(payload, b"")
             .map_err(|e| format!("ML-DSA-44 signing failed: {e}"))?;
         Ok(URL_SAFE_NO_PAD.encode(sig.encode().as_slice()))
+    }
+}
+
+/// Reads an existing 32-byte ML-DSA-44 seed from `path` without mutating the filesystem.
+/// Returns `Ok(None)` if the file does not exist.
+fn read_existing_seed(path: &Path) -> Result<Option<Zeroizing<[u8; SEED_LEN]>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{} is a symlink; refusing to load overlay signing key",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "{} is not a regular file; refusing to load overlay signing key",
+                    path.display()
+                ));
+            }
+            let bytes = Zeroizing::new(
+                std::fs::read(path)
+                    .map_err(|e| format!("couldn't read {}: {e}", path.display()))?,
+            );
+            if bytes.len() != SEED_LEN {
+                return Err(format!(
+                    "{} has {} bytes, expected {SEED_LEN}-byte ML-DSA-44 seed",
+                    path.display(),
+                    bytes.len()
+                ));
+            }
+            let mut arr = Zeroizing::new([0u8; SEED_LEN]);
+            arr.copy_from_slice(&bytes);
+            Ok(Some(arr))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("couldn't inspect {}: {e}", path.display())),
     }
 }
 
