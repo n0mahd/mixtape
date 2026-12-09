@@ -209,8 +209,8 @@ fn delegate_alg(delegation: &Delegation) -> Result<KeyAlg, VerifyError> {
 }
 
 /// Builds an owner key from a raw credential id and raw public key bytes (65-byte
-/// uncompressed SEC1 for ES256, 32 bytes for Ed25519), checking that the key is a valid
-/// point.
+/// uncompressed SEC1 for ES256, 32 bytes for Ed25519, or 2624 bytes for hybrid
+/// `Ed25519 + ML-DSA-87`), checking that the key parses cleanly for `alg`.
 ///
 /// # Errors
 /// [`VerifyError::Malformed`] if the key isn't valid for `alg`.
@@ -903,7 +903,7 @@ pub fn already_applied(
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::Signer as _;
-    use ml_dsa::{ExpandedSigningKey, Keypair as _, MlDsa87, Seed, SigningKey as MlDsaSigningKey};
+    use ml_dsa::{Keypair as _, MlDsa87, Seed, SigningKey as MlDsaSigningKey};
 
     use super::*;
 
@@ -921,8 +921,9 @@ mod tests {
 
     fn hybrid_sign(ed: &ed25519_dalek::SigningKey, pq_seed: [u8; 32], msg: &[u8]) -> Vec<u8> {
         let ed_sig = ed.sign(msg);
-        let pq_sk = ExpandedSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
+        let pq_sk = MlDsaSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
         let pq_sig = pq_sk
+            .expanded_key()
             .sign_deterministic(msg, ML_DSA_RELEASE_CONTEXT)
             .expect("deterministic ML-DSA-87 signing succeeds");
         let mut out = Vec::with_capacity(HYBRID_ML_DSA_87_SIGNATURE_LEN);
@@ -966,8 +967,11 @@ mod tests {
         );
 
         // Wrong ML-DSA context fails verification.
-        let pq_sk = ExpandedSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
-        let wrong_ctx_pq = pq_sk.sign_deterministic(msg, b"wrong-context").unwrap();
+        let pq_sk = MlDsaSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
+        let wrong_ctx_pq = pq_sk
+            .expanded_key()
+            .sign_deterministic(msg, b"wrong-context")
+            .unwrap();
         let mut wrong_ctx_sig = Vec::with_capacity(HYBRID_ML_DSA_87_SIGNATURE_LEN);
         wrong_ctx_sig.extend_from_slice(&ed.sign(msg).to_bytes());
         wrong_ctx_sig.extend_from_slice(wrong_ctx_pq.encode().as_slice());
