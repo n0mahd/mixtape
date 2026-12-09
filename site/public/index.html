@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mixtape: one setup for every AI agent, on every machine</title>
 <meta name="description" content="Self-hosted git hub for your AI agents' skills, instructions, memory, hooks and MCP servers. Passkey-signed updates, written to each agent's own files.">
-<meta name="theme-color" content="#F5F2EB">
+<meta name="theme-color" content="#0D0C10">
 <script>
 (function(){
   var s = null;
@@ -16,9 +16,7 @@
       if (q === "dark" || q === "light") s = q;
     } catch (e) {}
   }
-  var m = false;
-  try { m = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) {}
-  var t = (s === "dark" || s === "light") ? s : (m ? "dark" : "light");
+  var t = (s === "light" || s === "dark") ? s : "dark";
   document.documentElement.dataset.theme = t;
   var mc = document.querySelector('meta[name="theme-color"]');
   if (mc) mc.setAttribute("content", t === "dark" ? "#0D0C10" : "#F5F2EB");
@@ -142,96 +140,6 @@
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --max: 1040px; --chrome-g: 32px; --gl: 72px; --gr: 72px; --lane: 56px;
   color-scheme: light;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --ground: #0D0C10;
-    --grain: rgba(255, 244, 220, .032);
-    --wash: rgba(255, 236, 200, .035);
-    --hero-glow: rgba(255, 236, 200, .065);
-    --surface: #18171D;
-    --surface-head: #1F1E25;
-    --bevel: rgba(255, 244, 220, .085);
-    --plate-top-hi: rgba(255, 244, 220, .07);
-    --plate-shadow: rgba(0, 0, 0, .42);
-    --sheet-shadow: inset 0 1px 0 var(--bevel), 0 6px 18px rgba(0, 0, 0, .48);
-    --well: #09080C;
-    --well-shadow: inset 0 1.5px 4px rgba(0, 0, 0, .70), 0 1px 0 rgba(255, 244, 220, .04);
-    --nav-plate: #19191E;
-    --nav-bezel: #2F2E37;
-    --nav-hover: rgba(255, 244, 220, .06);
-    --ink: #EDEAE4;
-    --heading-ink: #FFF4DC;
-    --brand-ink: #FFF4DC;
-    --brand-glow: 0 0 10px rgba(255, 236, 200, .24);
-    --ink-soft: #CBC6CF;
-    --muted: #A29DAA;
-    --hair: #2B2930;
-    --hair-strong: #3C3943;
-    --accent: #3EC6E0;
-    --accent-deep: #7FD9EA;
-    --accent-soft: rgba(62, 198, 224, .12);
-    --ok: #3DBE7A;
-    --ok-border: #3DBE7A;
-    --ok-fg: #0A0A0C;
-    --ok-soft: rgba(61, 190, 122, .14);
-    --ok-glow: rgba(61, 190, 122, .26);
-    --warn-ink: #FFCB47;
-    --warn-bg: rgba(255, 184, 0, .14);
-    --warn-border: rgba(255, 203, 71, .50);
-    --problem: #FF6B60;
-    --problem-border: rgba(255, 107, 96, .58);
-    --problem-soft: rgba(255, 107, 96, .10);
-    --code-bg: #0A0A0C;
-    --code-fg: #EDEAE4;
-    --cap-bg: linear-gradient(180deg, #2A2A32, #1F1F26);
-    --cap-bg-hover: linear-gradient(180deg, #33333D, #25252E);
-    --cap-border: #383742;
-    --cap-border-hover: #4C4B59;
-    --cap-shadow: inset 0 1px 0 rgba(255, 244, 220, .10), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, .45);
-    --cap-active-bg: linear-gradient(180deg, #16161B, #1D1D24);
-    --cap-active-shadow: inset 0 2px 4px rgba(0, 0, 0, .65);
-    --btn-ink-bg: linear-gradient(180deg, #FFF7E6, #EBDDC0);
-    --btn-ink-hover: linear-gradient(180deg, #FFFFFF, #F5E9CE);
-    --btn-ink-border: #FFF4DC;
-    --btn-ink-fg: #0A0A0C;
-    --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, .90), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, .45);
-    --btn-ink-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .25);
-    --stars-div: rgba(10, 10, 12, .22);
-    --stars-ic: #B97E00;
-    --cass-shadow: drop-shadow(0 0 8px rgba(255, 236, 200, .22)) drop-shadow(0 12px 26px rgba(0, 0, 0, .65));
-    --tagline-color: var(--red);
-    --tagline-glow: 0 0 10px rgba(255, 68, 54, .42);
-    --trust-dot-border: var(--cream);
-    --trust-dot-bg: transparent;
-    --step-active-bg: var(--cream);
-    --step-active-fg: var(--tape);
-    --step-active-border: var(--cream);
-    --step-active-code-bg: var(--code-bg);
-    --step-active-code-fg: var(--cream);
-    --step-active-code-border: var(--hair-strong);
-    --slot-shadow: 0 0 8px rgba(255, 244, 220, .22);
-    --hub-lit-ring: rgba(255, 244, 220, calc(var(--lit) * .20));
-    --hub-lit-shadow: 0 0 calc(var(--lit) * 38px) rgba(255, 184, 0, calc(var(--lit) * .14));
-    --tap-glow: rgba(255, 244, 220, .20);
-    --row-flash: rgba(255, 184, 0, .18);
-    --beam-s1: 0 0 12px var(--red); --beam-s2: 0 0 12px var(--orange); --beam-s3: 0 0 12px var(--amber); --beam-s4: 0 0 12px var(--green); --beam-s5: 0 0 12px var(--cyan);
-    --beam-core-bg: var(--cream);
-    --beam-core-shadow: 0 0 14px 3px rgba(255, 244, 220, .55);
-    --beam-filter: none;
-    --rail-shadow: 0 0 10px rgba(255, 244, 220, .18);
-    --core-ring-1: var(--hair-strong);
-    --core-ring-2: var(--hair);
-    --core-ticks: var(--muted);
-    --core-hub-outer: #0A0A0C;
-    --core-hub-badge-bg: #0A0A0C;
-    --core-hub-badge-stroke: var(--hair-strong);
-    --ch-fr-bg: var(--ground);
-    --ch-ic-lit: var(--c);
-    --ch-ic-lit-filter: drop-shadow(0 0 5px color-mix(in srgb, var(--c) 55%, transparent));
-    --tap-node-lit: var(--cream);
-    color-scheme: dark;
-  }
 }
 :root[data-theme="dark"] {
   --ground: #0D0C10;
@@ -392,10 +300,6 @@ button { font: inherit; color: inherit; }
 .theme-btn { width: 34px; padding: 0; }
 .theme-btn .ic-sun { display: none; }
 .theme-btn .ic-moon { display: block; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .theme-btn .ic-sun { display: block; }
-  :root:not([data-theme="light"]) .theme-btn .ic-moon { display: none; }
-}
 :root[data-theme="dark"] .theme-btn .ic-sun { display: block; }
 :root[data-theme="dark"] .theme-btn .ic-moon { display: none; }
 
@@ -848,7 +752,7 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
       <a class="brand" href="/" aria-label="Mixtape home"><svg aria-hidden="true"><use href="#mark-tile"/></svg><span>MIXTAPE</span></a>
       <nav class="nav" aria-label="Site"><a href="/" aria-current="page">Overview</a><a href="/download/">Download</a><a href="https://docs.mxtp.dev/">Docs</a></nav>
       <div class="bar-end">
-        <button class="pill theme-btn" type="button" id="theme-toggle" aria-label="Switch to dark theme" aria-pressed="false" title="Switch to dark theme"><svg class="ic-moon" aria-hidden="true"><use href="#ic-moon"/></svg><svg class="ic-sun" aria-hidden="true"><use href="#ic-sun"/></svg></button>
+        <button class="pill theme-btn" type="button" id="theme-toggle" aria-label="Switch to light theme" aria-pressed="true" title="Switch to light theme"><svg class="ic-moon" aria-hidden="true"><use href="#ic-moon"/></svg><svg class="ic-sun" aria-hidden="true"><use href="#ic-sun"/></svg></button>
         <a class="pill" href="https://github.com/n0mahd/mixtape" aria-label="Mixtape on GitHub"><svg aria-hidden="true"><use href="#gh"/></svg><span class="pill-t">GitHub</span></a>
       </div>
     </div>
@@ -1099,7 +1003,7 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
 </footer>
 
 <script>
-/* shared light/dark theme toggle (localStorage on normal origins, ?theme= link fallback when storage is blocked) */
+/* shared light/dark theme toggle (defaults to dark; localStorage on normal origins, ?theme= link fallback when storage is blocked) */
 (function () {
   "use strict";
   var KEY = "mxtp-theme";
@@ -1107,7 +1011,6 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
   var root = document.documentElement;
   var btn = document.getElementById("theme-toggle");
   var meta = document.querySelector('meta[name="theme-color"]');
-  var mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
   var canStore = (function () {
     try { var k = "__mxtp_t__"; localStorage.setItem(k, "1"); localStorage.removeItem(k); return true; }
     catch (e) { return false; }
@@ -1123,7 +1026,7 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
     catch (e) { return null; }
   }
   function saved() { return stored() || fromQuery(); }
-  function current() { return root.dataset.theme === "dark" ? "dark" : "light"; }
+  function current() { return root.dataset.theme === "light" ? "light" : "dark"; }
   function syncLinks(theme) {
     if (canStore) return;
     var links = document.querySelectorAll("a[href]");
@@ -1153,21 +1056,16 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
     try { window.dispatchEvent(new CustomEvent("mxtp-theme-change", { detail: theme })); } catch (e) {}
   }
 
-  apply(saved() || (mq && mq.matches ? "dark" : "light"), false);
+  apply(saved() || "dark", false);
 
   if (btn) {
     btn.addEventListener("click", function () {
       apply(current() === "dark" ? "light" : "dark", true);
     });
   }
-  if (mq) {
-    var onMq = function (e) { if (!saved() && !explicit) apply(e.matches ? "dark" : "light", false); };
-    if (mq.addEventListener) mq.addEventListener("change", onMq);
-    else if (mq.addListener) mq.addListener(onMq);
-  }
   if (canStore) {
     window.addEventListener("storage", function (e) {
-      if (e.key === KEY) apply(stored() || (mq && mq.matches ? "dark" : "light"), false);
+      if (e.key === KEY) apply(stored() || "dark", false);
     });
   }
 })();
@@ -1182,7 +1080,7 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
   var NS = "http://www.w3.org/2000/svg";
   var COL = ["#FF4436", "#FF8A1F", "#FFB800", "#3DBE7A", "#3EC6E0"];
   var CREAM = "#FFF4DC", INK = "#17171A", DARK_BG = "#0A0A0C";
-  function isDark() { return root.dataset.theme === "dark"; }
+  function isDark() { return root.dataset.theme !== "light"; }
   function $(s, c) { return (c || d).querySelector(s); }
   function $$(s, c) { return Array.prototype.slice.call((c || d).querySelectorAll(s)); }
   function mk(tag, attrs, parent) { var e = d.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
