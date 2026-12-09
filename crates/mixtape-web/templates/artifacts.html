@@ -23,7 +23,7 @@
   </section>
   {% endif %}
   <section class="section" id="list">
-    <div class="section-head"><h2>Artifacts</h2><span class="count">{{ rows.len() }}</span>{% if listener %}<a class="link-cap art-head-link" href="/artifacts/domains">Domains</a>{% endif %}</div>
+    <div class="section-head"><h2>Artifacts</h2><span class="count">{{ rows.len() }}</span><a class="link-cap art-head-link" href="/artifacts/domains">Domains{% if domains_count > 0 %} ({{ domains_count }}){% endif %}</a></div>
     <nav class="art-filters" aria-label="Filter">{% for f in filters %}<a href="{{ f.href }}"{% if f.active %} class="active" aria-current="page"{% endif %}>{{ f.label }}</a>{% endfor %}</nav>
     {% if rows.is_empty() %}
     <p class="empty">{{ empty_line }}</p>

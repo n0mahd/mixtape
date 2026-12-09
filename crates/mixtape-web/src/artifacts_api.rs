@@ -617,10 +617,10 @@ async fn export(
 // ---------------------------------------------------------------- the owner's CLI only
 
 fn needs_listener(s: &AppState, what: &str) -> Option<Response> {
-    (!s.artifact_rt.config.listener()).then(|| {
+    (!s.artifact_rt.listener()).then(|| {
         error(
             StatusCode::CONFLICT,
-            &format!("{what} need the public listener: set artifact_bind in hub.toml."),
+            &format!("{what} need the public listener. Turn it on in Settings → Artifacts or set artifact_bind in hub.toml."),
         )
     })
 }
@@ -844,7 +844,7 @@ async fn domains_list(State(s): State<AppState>, OwnerCli: OwnerCli) -> Response
         Ok(st) => st,
         Err(r) => return *r,
     };
-    let listener = s.artifact_rt.config.listener();
+    let listener = s.artifact_rt.listener();
     answer(
         blocking(move || {
             let all: Vec<_> = st.domains()?.iter().map(domain_view).collect();
@@ -897,14 +897,7 @@ async fn domain_check(
     if let Some(r) = needs_listener(&s, "Domains") {
         return r;
     }
-    match domains::recheck(
-        s.artifact_rt.config.dns_resolver,
-        st,
-        Publisher::Cli,
-        &r.name,
-    )
-    .await
-    {
+    match domains::recheck(s.artifact_rt.dns_resolver(), st, Publisher::Cli, &r.name).await {
         Ok(Ok(d)) => Json(domain_view(&d)).into_response(),
         Ok(Err(e)) => json_error(e),
         Err(e) => e.into_response(),

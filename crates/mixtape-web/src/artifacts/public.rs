@@ -95,7 +95,7 @@ async fn handle(State(s): State<AppState>, req: Request) -> Response {
     let host = host_of(req.headers());
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
-    let share_host = s.artifact_rt.config.public_host();
+    let share_host = s.artifact_rt.public_host();
     if let Some(rest) = path.strip_prefix("/.well-known/mixtape-artifacts/") {
         if req.method() != Method::GET {
             return not_found();
@@ -487,7 +487,7 @@ async fn may_issue(
     if asked.is_empty() {
         return false;
     }
-    if s.artifact_rt.config.public_host().as_deref() == Some(asked) {
+    if s.artifact_rt.public_host().as_deref() == Some(asked) {
         return true;
     }
     if domains

@@ -29,6 +29,7 @@ repo turns it on from Settings; off, every route here answers 404 and nothing is
 - `GET /a/{site}/`
 - `GET /a/{site}/{*path}`
 - `POST /settings/artifacts`
+- `POST /settings/artifacts/public`
 - `GET /api/artifacts/index`
 - `GET /api/artifacts/blob/{sha}`
 - `GET /api/artifacts/{slug}`
@@ -55,9 +56,12 @@ repo turns it on from Settings; off, every route here answers 404 and nothing is
 - `POST /api/admin/settings/artifacts`
 
 ## Sub-features
-- **Switch** (Settings → Artifacts): on adds Artifacts to the nav after Machines (no
-  stripe) and an unstriped Home tile ("N · M public"); shows the public listener, the
-  share address and storage against the quota.
+- **Switch & public serving** (Settings → Artifacts): on adds Artifacts to the nav after
+  Machines (no stripe) and an unstriped Home tile ("N · M public"); shows Open Artifacts,
+  Custom domains counts + Manage domains, live Public serving setup (`POST
+  /settings/artifacts/public`, loopback-only `>= 1024`, owner session + CSRF, persisted to
+  `<state_dir>/artifacts/public.json` unless locked by `hub.toml`), and storage against
+  the quota.
 - **Publish** (`/artifacts` drop zone): a folder (drag or picker), one `.html`/`.md`, or a
   `.zip`. Files are hashed in the browser (SHA-256); start → only missing blobs are sent
   → finish. A `.zip` goes up whole and is checked by the hub (no ZIP64, encryption,

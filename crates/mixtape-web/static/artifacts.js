@@ -41,7 +41,55 @@
   document.addEventListener("submit", function (event) {
     var form = event.target;
     var ask = form.getAttribute && form.getAttribute("data-art-confirm");
-    if (ask && !window.confirm(ask)) event.preventDefault();
+    if (ask && !window.confirm(ask)) {
+      event.preventDefault();
+      return;
+    }
+    if (!form.hasAttribute || !form.hasAttribute("data-art-ajax")) return;
+    event.preventDefault();
+    var err = form.querySelector("[data-error]");
+    if (err) {
+      err.hidden = true;
+      err.textContent = "";
+    }
+    var params = new URLSearchParams(new FormData(form));
+    var submitter = event.submitter;
+    if (submitter && submitter.name) {
+      params.set(submitter.name, submitter.value);
+    }
+    var buttons = form.querySelectorAll('button[type="submit"]');
+    buttons.forEach(function (b) { b.disabled = true; });
+    fetch(form.action, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+        "X-Mixtape-Csrf": csrf()
+      },
+      body: params.toString(),
+      credentials: "same-origin"
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw new Error(j.error || ("Hub error " + r.status + "."));
+        var next = j.next || location.href;
+        var dest = new URL(next, location.href);
+        if (dest.origin === location.origin
+          && dest.pathname === location.pathname
+          && dest.search === location.search
+          && dest.hash) {
+          if (dest.hash !== location.hash) location.hash = dest.hash;
+          location.reload();
+        } else {
+          location.href = dest.href;
+        }
+      });
+    }).catch(function (e) {
+      buttons.forEach(function (b) { b.disabled = false; });
+      if (err) {
+        err.textContent = e.message;
+        err.hidden = false;
+      }
+    });
   });
 
   // ---- The drop zone

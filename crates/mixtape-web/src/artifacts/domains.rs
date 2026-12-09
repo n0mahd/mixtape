@@ -283,7 +283,7 @@ pub(crate) fn own_hosts(s: &crate::AppState) -> Vec<String> {
         let host = rest.split(['/', ':']).next().unwrap_or_default();
         out.push(host.to_ascii_lowercase());
     }
-    out.extend(s.artifact_rt.config.public_host());
+    out.extend(s.artifact_rt.public_host());
     out
 }
 

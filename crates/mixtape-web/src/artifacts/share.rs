@@ -57,14 +57,10 @@ pub(crate) async fn create(
 ) -> Result<Result<(ShareLink, String), mixtape_core::artifacts::port::StoreError>, crate::AppError>
 {
     use crate::AppError;
-    let Some(origin) = s
-        .artifact_rt
-        .config
-        .public_origin()
-        .filter(|_| s.artifact_rt.config.listener())
-    else {
+    let cfg = s.artifact_rt.config();
+    let Some(origin) = cfg.public_origin().filter(|_| cfg.listener()) else {
         return Err(AppError::Bad(
-            "Share links need the public listener and a share address: set artifact_bind and artifact_public_url in hub.toml."
+            "Share links need the public listener and a share-link address. Turn them on in Settings → Artifacts (or set artifact_bind and artifact_public_url in hub.toml)."
                 .into(),
         ));
     };

@@ -5,35 +5,58 @@
 {% if !flash.is_empty() %}<p class="marginalia flash" role="status">{{ flash }}</p>{% endif %}
 <div class="sections">
   {% if !listener %}
-  <section class="section">
-    <p class="row-desc">Domains need the public listener. <span class="info-wrap"><button type="button" class="info-btn" aria-label="About the public listener" aria-expanded="false" aria-controls="info-listener">i</button><span class="info-pop" role="tooltip" id="info-listener">Set artifact_bind in hub.toml (such as 127.0.0.1:8787), restart the hub, and point a proxy at it. It serves only public artifacts and share links, never the hub.</span></span></p>
+  <section class="section" id="listener-setup">
+    <div class="section-head"><span class="num" aria-hidden="true">1</span><h2>Turn on the public listener</h2></div>
+    {% if page.signed_in %}
+    <form method="post" action="/settings/artifacts/public" class="art-sheet" data-art-ajax>
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="next" value="{{ listener_next }}">
+      <input type="hidden" name="action" value="enable">
+      <p class="row-desc wrap">Custom domains and share links are served by a separate local listener on loopback (127.0.0.1) behind your reverse proxy or tunnel — it never serves the hub or cookies.</p>
+      <div class="art-row">
+        <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{ bind_input }}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        {% if public_url_from_file %}
+        <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc mono">{{ share_url }} · Set in hub.toml</span></span>
+        {% else %}
+        <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{ share_url }}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        {% endif %}
+      </div>
+      <div class="art-actions"><button class="button-ink" type="submit">Enable public listener</button></div>
+      <p class="row-desc wrap">You can also configure <code class="mono">artifact_bind</code> in <code class="mono">hub.toml</code> or manage domains with <code class="mono">mxtp artifacts domains</code>.</p>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% else %}
+    <p class="row-desc wrap art-pad">Sign in to turn on the public listener, or set <code class="mono">artifact_bind</code> in <code class="mono">hub.toml</code>.</p>
+    {% endif %}
   </section>
   {% else %}
   <section class="section" id="add">
     <div class="section-head"><span class="num" aria-hidden="true">1</span><h2>Add a domain</h2></div>
     {% if page.signed_in %}
-    <form method="post" action="/artifacts/domains" class="art-sheet">
+    <form method="post" action="/artifacts/domains" class="art-sheet" data-art-ajax>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <div class="art-row">
         <label class="field grow"><span class="row-name">Domain</span><input class="search mono" name="name" required maxlength="253" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="docs.example.org or *.sites.example.org"></label>
-        <label class="field"><span class="row-name">Serves</span><select class="select" name="target">{% for t in targets %}<option value="{{ t.value }}">{{ t.label }}</option>{% endfor %}</select></label>
+        <label class="field"><span class="row-name">Serves</span><select class="select" name="target">{% for t in targets %}<option value="{{ t.value }}"{% if t.value == selected_target %} selected{% endif %}>{{ t.label }}</option>{% endfor %}</select></label>
       </div>
       <p class="row-desc wrap">A wildcard (*.base) serves every public artifact at its own name, such as notes.sites.example.org.</p>
       <div class="art-actions"><button class="button-plain" type="submit">Add</button></div>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
-    {% else %}<p class="row-desc">Sign in to add a domain.</p>{% endif %}
+    {% else %}<p class="row-desc art-pad">Sign in to add a domain.</p>{% endif %}
   </section>
   {% endif %}
   {% for d in rows %}
   <section class="section art-domain" id="d-{{ d.name }}">
     <div class="section-head"><h2 class="mono">{{ d.name }}</h2><span class="count{% if d.ok %} ok{% endif %}">{{ d.status }}</span></div>
-    <p class="row-desc wrap">Serves {{ d.target }}{% if !d.checked.is_empty() %} · checked {{ d.checked }}{% endif %}</p>
-    {% if !d.points.is_empty() %}<p class="row-desc wrap mono">Points at: {% for p in d.points %}{{ p }}{% if !loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+    <p class="row-desc wrap art-pad">Serves {{ d.target }}{% if !d.checked.is_empty() %} · checked {{ d.checked }}{% endif %}</p>
+    {% if d.verified_pending_proxy %}<p class="row-desc wrap art-pad">DNS is verified — finish proxy setup below so visitors reach this hub.</p>{% endif %}
+    {% if !d.points.is_empty() %}<p class="row-desc wrap mono art-pad">Points at: {% for p in d.points %}{{ p }}{% if !loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
     {% if !d.problem.is_empty() %}<p class="marginalia warn-note" role="status">{{ d.problem }}</p>{% endif %}
     <details class="art-steps"{% if d.open %} open{% endif %}>
       <summary>Set up</summary>
       <h3><span class="num" aria-hidden="true">2</span> Add these DNS records</h3>
+      <p class="row-desc wrap">Add the TXT record to prove ownership, and point an A, AAAA, or CNAME record at your reverse proxy or tunnel.</p>
       <div class="table-wrap">
         <table class="ledger-table">
           <thead><tr><th scope="col">Type</th><th scope="col">Name</th><th scope="col">Value</th></tr></thead>
@@ -60,5 +83,41 @@
     {% endif %}
   </section>
   {% endfor %}
+  {% if listener %}
+  <section class="section" id="listener-settings">
+    <details class="art-steps">
+      <summary>Public listener settings · <span class="mono">{{ bind }}</span>{% if !share_url.is_empty() %} · <span class="mono">{{ share_url }}</span>{% endif %}</summary>
+      {% if bind_from_file && public_url_from_file %}
+      <p class="row-desc wrap">Listener (<span class="mono">{{ bind }}</span>) and share-link address (<span class="mono">{{ share_url }}</span>) are set in <code class="mono">hub.toml</code>.</p>
+      {% else if page.signed_in %}
+      <form method="post" action="/settings/artifacts/public" class="art-sheet art-sheet-flush" data-art-ajax>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="next" value="{{ listener_next }}">
+        <div class="art-row">
+          {% if bind_from_file %}
+          <span class="field"><span class="row-name">Listener address</span><span class="row-desc mono">{{ bind }} · Set in hub.toml</span></span>
+          {% else %}
+          <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{ bind_input }}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          {% endif %}
+          {% if public_url_from_file %}
+          <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc mono">{{ share_url }} · Set in hub.toml</span></span>
+          {% else %}
+          <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{ share_url }}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          {% endif %}
+        </div>
+        <div class="art-actions">
+          <button class="button-plain button-sm" type="submit" name="action" value="save">Save</button>
+          {% if !bind_from_file %}
+          <button class="button-plain button-sm warn-btn" type="submit" name="action" value="disable" formnovalidate>Turn off listener</button>
+          {% endif %}
+        </div>
+        <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      </form>
+      {% else %}
+      <p class="row-desc wrap">Sign in to change public listener settings.</p>
+      {% endif %}
+    </details>
+  </section>
+  {% endif %}
 </div>
 {% endblock %}
