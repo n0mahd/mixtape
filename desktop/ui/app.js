@@ -168,6 +168,7 @@
     $("cookies-sync").disabled = !s.mxtp_found || cookieBusy || (!c.source && !c.sink);
     $("cookies-hub").disabled = !s.hub_url;
     $("cookies-done").disabled = !s.hub_url;
+    renderT3Overlay(s);
     applyCookiesFocus(s);
 
     var list = $("problems");
@@ -371,6 +372,62 @@
     }, function (e) { toast(errorText(e)); }).then(refresh);
   }
 
+  var t3OverlayBusy = false;
+  var t3OverlayJustEnabled = false;
+
+  function isT3OverlayOn(o) {
+    return !!(o && o.enabled && (o.service === "active" || o.listening || o.desktop_configured));
+  }
+
+  function renderT3Overlay(s) {
+    var o = s && s.t3_overlay;
+    var detected = !!(o && o.t3_detected);
+    show($("t3-overlay-card"), detected);
+    if (!detected) return;
+
+    var on = isT3OverlayOn(o);
+    if (!on) t3OverlayJustEnabled = false;
+
+    var pill = $("t3-overlay-pill");
+    text(pill, on ? "On" : "Off");
+    pill.classList.toggle("pill-on", on);
+
+    var showFacts = on && !!o.fingerprint;
+    show($("t3-overlay-facts"), showFacts);
+    if (showFacts) {
+      serviceLine($("t3-overlay-service"), (o.service === "active" || o.listening) ? "active" : "inactive", "Running");
+      text($("t3-overlay-fingerprint"), o.fingerprint);
+    }
+
+    show($("t3-overlay-hint"), on && t3OverlayJustEnabled);
+
+    var btn = $("t3-overlay-toggle");
+    btn.classList.toggle("primary", !on);
+    if (!t3OverlayBusy) {
+      busy(btn, false, on ? "Turn off" : "Turn on");
+      btn.disabled = !s.mxtp_found;
+    }
+  }
+
+  function toggleT3Overlay() {
+    if (t3OverlayBusy || !status || !status.t3_overlay) return;
+    var targetOn = !isT3OverlayOn(status.t3_overlay);
+    t3OverlayBusy = true;
+    busy($("t3-overlay-toggle"), true, targetOn ? "Turning on…" : "Turning off…");
+    invoke("set_t3_overlay", { enabled: targetOn }).then(function (r) {
+      if (r.ok) {
+        t3OverlayJustEnabled = targetOn;
+        show($("t3-overlay-output-wrap"), false);
+      } else {
+        output($("t3-overlay-output-wrap"), $("t3-overlay-output"), targetOn ? "Couldn't turn on" : "Couldn't turn off", r);
+        $("t3-overlay-output-wrap").open = true;
+      }
+    }, function (e) { toast(errorText(e)); }).then(function () {
+      t3OverlayBusy = false;
+      return refresh();
+    });
+  }
+
   var cookieBusy = false;
   function toggleCookieRole(role) {
     if (cookieBusy || !status) return;
@@ -482,6 +539,7 @@
     $("cookies-launch").addEventListener("click", launchCookieBrowser);
     $("cookies-sync").addEventListener("click", syncCookiesNow);
     $("cookies-hub").addEventListener("click", function () { returnToHub("/cookies"); });
+    $("t3-overlay-toggle").addEventListener("click", toggleT3Overlay);
     $("to-dashboard").addEventListener("click", function () {
       onboardingForced = false;
       choosePath(null);

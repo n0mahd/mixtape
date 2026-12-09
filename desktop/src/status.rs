@@ -112,6 +112,74 @@ impl From<&CookiesFile> for CookiesConsent {
     }
 }
 
+/// Default loopback port for `mxtp t3-overlay`, matching `mixtape_client::config::DEFAULT_T3_OVERLAY_PORT`.
+const DEFAULT_T3_OVERLAY_PORT: u16 = 47391;
+
+const fn default_t3_overlay_port() -> u16 {
+    DEFAULT_T3_OVERLAY_PORT
+}
+
+/// `[t3]` in `client.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct T3OverlayFile {
+    pub overlay: bool,
+    #[serde(default = "default_t3_overlay_port")]
+    pub overlay_port: u16,
+}
+
+impl Default for T3OverlayFile {
+    fn default() -> Self {
+        Self {
+            overlay: false,
+            overlay_port: DEFAULT_T3_OVERLAY_PORT,
+        }
+    }
+}
+
+/// Status of the zero-fork T3 Code overlay on this machine, parsed from
+/// `mxtp t3-overlay status --json` (never holds any secret).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3OverlayStatus {
+    pub t3_detected: bool,
+    pub enabled: bool,
+    /// `"active"` or `"stopped"`.
+    pub service: String,
+    #[serde(default)]
+    pub service_installed: bool,
+    #[serde(default)]
+    pub listening: bool,
+    pub port: u16,
+    pub url: String,
+    pub fingerprint: Option<String>,
+    pub desktop_configured: bool,
+}
+
+impl T3OverlayStatus {
+    /// Fallback when T3 Code is detected locally (`~/.t3/userdata`) but `mxtp` is missing
+    /// or older than `mxtp t3-overlay status --json`.
+    #[must_use]
+    pub fn fallback(t3: &T3OverlayFile) -> Self {
+        let port = if t3.overlay_port > 0 {
+            t3.overlay_port
+        } else {
+            DEFAULT_T3_OVERLAY_PORT
+        };
+        Self {
+            t3_detected: true,
+            enabled: t3.overlay,
+            service: "stopped".to_owned(),
+            service_installed: false,
+            listening: false,
+            port,
+            url: format!("http://127.0.0.1:{port}"),
+            fingerprint: None,
+            desktop_configured: false,
+        }
+    }
+}
+
 /// The fields of `client.toml` the desktop reads; serde skips the rest.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Pairing {
@@ -123,6 +191,8 @@ pub struct Pairing {
     pub token: Token,
     #[serde(default)]
     pub cookies: CookiesFile,
+    #[serde(default)]
+    pub t3: T3OverlayFile,
 }
 
 /// The fields of `state.json` the desktop reads, under mxtp's own names.
@@ -206,6 +276,8 @@ pub struct Status {
     pub mxtp_found: bool,
     pub services: Services,
     pub cookies: CookiesConsent,
+    /// Present only when T3 Code (`~/.t3/userdata`) is detected on this machine.
+    pub t3_overlay: Option<T3OverlayStatus>,
     /// A file that exists but couldn't be read.
     pub read_error: Option<String>,
 }
@@ -349,6 +421,7 @@ impl Snapshot {
         mxtp_version: Option<String>,
         mxtp_found: bool,
         services: Services,
+        t3_overlay: Option<T3OverlayStatus>,
     ) -> Status {
         let hub_url = self.hub_url();
         let mut problems = self.problems();
@@ -377,6 +450,7 @@ impl Snapshot {
                 .pairing
                 .as_ref()
                 .map_or_default(|p| CookiesConsent::from(&p.cookies)),
+            t3_overlay,
             read_error: self.read_error.clone(),
         }
     }
@@ -474,6 +548,7 @@ project_roots = ["~/Projects"]
             Some("mxtp 0.1.0".into()),
             true,
             Services::default(),
+            None,
         ))
         .unwrap()
     }
@@ -499,7 +574,7 @@ project_roots = ["~/Projects"]
             ),
         );
         let s = Snapshot::read(&f);
-        let st = s.status(false, Vec::new(), None, true, Services::default());
+        let st = s.status(false, Vec::new(), None, true, Services::default(), None);
         assert!(st.cookies.source);
         assert!(!st.cookies.sink);
         assert_eq!(st.cookies.cdp_port, 9333);
@@ -627,7 +702,7 @@ project_roots = ["~/Projects"]
         assert_eq!(s.led(false), Led::Synced);
         assert_eq!(s.headline(false), "Synced · Update 14");
         assert_eq!(s.headline(true), "Syncing · Update 14");
-        let st = s.status(false, Vec::new(), None, false, Services::default());
+        let st = s.status(false, Vec::new(), None, false, Services::default(), None);
         assert_eq!(st.applied_update, Some(14));
         assert_eq!(st.last_ok_at, Some(1_764_900_000));
     }
@@ -642,7 +717,7 @@ project_roots = ["~/Projects"]
             timer: ServiceState::Missing,
             ..Services::default()
         };
-        let st = Snapshot::read(&f).status(false, Vec::new(), None, true, services);
+        let st = Snapshot::read(&f).status(false, Vec::new(), None, true, services, None);
         assert_eq!(
             st.problems,
             vec![Problem {
@@ -758,5 +833,47 @@ project_roots = ["~/Projects"]
             display_host("https://hub.example.ts.net:7443"),
             "hub.example.ts.net"
         );
+    }
+
+    #[test]
+    fn t3_overlay_status_parses_cli_json_and_exposes_no_token() {
+        let home = tempfile::tempdir().unwrap();
+        let f = files(home.path());
+        write(&f.config, &format!("{CLIENT}\n[t3]\noverlay = true\n"));
+        let s = Snapshot::read(&f);
+        let cli_json = r#"{
+            "t3_detected": true,
+            "enabled": true,
+            "service": "active",
+            "service_installed": true,
+            "listening": true,
+            "port": 47391,
+            "url": "http://127.0.0.1:47391",
+            "fingerprint": "abcd 1234 ef56 7890 abcd 1234",
+            "desktop_configured": true
+        }"#;
+        let overlay: T3OverlayStatus = serde_json::from_str(cli_json).unwrap();
+        assert!(overlay.t3_detected);
+        assert!(overlay.enabled);
+        assert_eq!(overlay.service, "active");
+        assert!(overlay.desktop_configured);
+        let st = s.status(
+            false,
+            Vec::new(),
+            Some("mxtp 0.1.0".into()),
+            true,
+            Services::default(),
+            Some(overlay),
+        );
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("SECRET-MACHINE-TOKEN"), "{json}");
+        assert!(!json.to_lowercase().contains("token"), "{json}");
+        assert!(json.contains("\"desktop_configured\":true"), "{json}");
+
+        let fallback = T3OverlayStatus::fallback(&s.pairing.as_ref().unwrap().t3);
+        assert!(fallback.t3_detected);
+        assert!(fallback.enabled);
+        assert_eq!(fallback.port, DEFAULT_T3_OVERLAY_PORT);
+        assert_eq!(fallback.service, "stopped");
     }
 }

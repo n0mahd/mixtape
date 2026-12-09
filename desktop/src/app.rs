@@ -21,7 +21,7 @@ use crate::passkey::{
 use crate::passkey_prompt::{self, TauriPinProvider};
 use crate::process::{self, RunOutput};
 use crate::setup::{self, HubSetup};
-use crate::status::{self, Files, Snapshot, Status};
+use crate::status::{self, Files, Snapshot, Status, T3OverlayStatus};
 use crate::{agents, services};
 use crate::{browser, hub_window};
 
@@ -64,6 +64,31 @@ impl Shared {
         process::find_tool(&self.home, "mxtp")
     }
 
+    fn t3_overlay_status(
+        &self,
+        snap: &Snapshot,
+        mxtp: Option<&PathBuf>,
+    ) -> Option<T3OverlayStatus> {
+        if !self.home.join(".t3/userdata").is_dir() {
+            return None;
+        }
+        if let Some(bin) = mxtp {
+            let out = process::run(
+                bin,
+                &["t3-overlay", "status", "--json"],
+                Duration::from_secs(5),
+                &[],
+            );
+            if out.ok
+                && let Ok(parsed) = serde_json::from_str::<T3OverlayStatus>(out.text.trim())
+            {
+                return Some(parsed);
+            }
+        }
+        let t3_cfg = snap.pairing.as_ref().map_or_default(|p| p.t3.clone());
+        Some(T3OverlayStatus::fallback(&t3_cfg))
+    }
+
     fn status(&self) -> Status {
         let snap = self.snapshot();
         let mxtp = self.mxtp();
@@ -71,12 +96,14 @@ impl Shared {
             let out = process::run(m, &["--version"], Duration::from_secs(5), &[]);
             out.ok.then(|| out.text.trim().to_owned())
         });
+        let t3_overlay = self.t3_overlay_status(&snap, mxtp.as_ref());
         snap.status(
             self.syncing.load(Ordering::SeqCst),
             agents::detect(&self.home),
             version,
             mxtp.is_some(),
             services::check(&self.home),
+            t3_overlay,
         )
     }
 
@@ -282,6 +309,35 @@ async fn launch_cookie_browser(
     let out =
         blocking(move || friendly_cookie_output(s.run_mxtp(&["cookies", "launch"], PAIR_LIMIT)))
             .await?;
+    changed(&app);
+    Ok(out)
+}
+
+fn friendly_t3_overlay_output(out: RunOutput) -> RunOutput {
+    if !out.ok
+        && (out.text.contains("usage: mxtp t3-overlay [--port 47391]")
+            || out.text.contains("isn't an mxtp command"))
+    {
+        return RunOutput::failed(
+            "This machine's mxtp is too old for 1-click T3 Code overlay setup. Send a signed update from the hub's Settings → Updates, then try again.",
+        );
+    }
+    out
+}
+
+#[tauri::command]
+async fn set_t3_overlay(
+    app: AppHandle,
+    shared: State<'_, Handles>,
+    enabled: bool,
+) -> Result<RunOutput, String> {
+    let s = Arc::clone(&shared);
+    let args: &[&str] = if enabled {
+        &["t3-overlay", "enable", "--configure-t3-desktop"]
+    } else {
+        &["t3-overlay", "disable"]
+    };
+    let out = blocking(move || friendly_t3_overlay_output(s.run_mxtp(args, PAIR_LIMIT))).await?;
     changed(&app);
     Ok(out)
 }
@@ -549,6 +605,7 @@ pub fn run() {
             set_cookie_consent,
             sync_cookies_now,
             launch_cookie_browser,
+            set_t3_overlay,
             hub_setup_checks,
             open_hub_first_run,
             passkey_status,

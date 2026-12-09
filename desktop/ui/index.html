@@ -256,6 +256,30 @@
         </p>
       </div>
 
+      <div class="sheet" id="t3-overlay-card" hidden>
+        <div class="sheet-head">
+          <h2>T3 Code overlay</h2>
+          <span class="pill" id="t3-overlay-pill">Off</span>
+        </div>
+        <div class="sheet-body">
+          <p class="muted small">Show a Mixtape pill and drawer right inside T3 Code.</p>
+          <dl class="facts" id="t3-overlay-facts" hidden>
+            <div><dt>Service</dt><dd id="t3-overlay-service">—</dd></div>
+            <div><dt>Fingerprint</dt><dd class="mono" id="t3-overlay-fingerprint">—</dd></div>
+          </dl>
+          <p class="notice" id="t3-overlay-hint" hidden>Reload T3 Code to see the Mixtape pill.</p>
+          <div class="row-end">
+            <button type="button" class="key primary" id="t3-overlay-toggle">
+              <span class="spinner" aria-hidden="true"></span><span class="label-text">Turn on</span>
+            </button>
+          </div>
+          <details class="drawer" id="t3-overlay-output-wrap" hidden>
+            <summary id="t3-overlay-output-summary">T3 Code overlay</summary>
+            <pre id="t3-overlay-output"></pre>
+          </details>
+        </div>
+      </div>
+
       <div class="sheet" id="agents-card">
         <div class="sheet-head">
           <h2>Agents on this machine</h2>

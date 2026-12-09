@@ -16,6 +16,7 @@
     "allow-set-cookie-consent",
     "allow-sync-cookies-now",
     "allow-launch-cookie-browser",
+    "allow-set-t3-overlay",
     "allow-hub-setup-checks",
     "allow-open-hub-first-run"
   ]

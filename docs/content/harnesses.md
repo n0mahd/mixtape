@@ -75,13 +75,26 @@ When `~/.t3` exists on a paired machine, `mxtp` automatically installs the built
 
 ## T3 Code Mixtape overlay (`mxtp t3-overlay`)
 
-To manage Mixtape directly inside T3 Code without forking T3 Code, run the loopback overlay proxy:
+To manage Mixtape directly inside T3 Code without forking T3 Code, turn on the loopback overlay proxy in one command (or with one click from **This machine** in **Mixtape Desktop**, where a **T3 Code overlay** card appears automatically whenever T3 Code is installed):
+
+```sh
+mxtp t3-overlay enable --configure-t3-desktop   # enable in client.toml, start background service, and configure T3 Code Desktop
+mxtp t3-overlay status                          # check detection, service, URL, fingerprint, and Desktop state (--json supported)
+mxtp t3-overlay disable                         # stop & remove background service, disable in client.toml, and clean up T3 Code Desktop
+```
+
+`mxtp t3-overlay enable` writes `[t3] overlay = true` in `~/.config/mixtape/client.toml` (leaving every other section and comment intact), generates and persists the **ML-DSA-44** signing key at `~/.local/state/mixtape-client/t3-overlay-key.bin` (mode `0600`), and installs & starts a user-level background service (`~/.config/systemd/user/mxtp-t3-overlay.service` on Linux, `~/Library/LaunchAgents/dev.mxtp.t3-overlay.plist` on macOS). Passing `--configure-t3-desktop` saves a one-time backup to `~/.t3/userdata/desktop-settings.json.mixtape-backup` and atomically writes only `"customFrontend"` in `~/.t3/userdata/desktop-settings.json` (especially helpful on Linux Wayland/Hyprland where Electron hides the native menu bar); reload T3 Code to see the `[5-stripes] ● Synced` pill and slide-over drawer. `mxtp t3-overlay disable` removes `"customFrontend"` only when it points to Mixtape's loopback overlay URL, leaving any third-party custom frontend and all other T3 Code settings untouched.
+
+You can also run the proxy manually in the foreground and trust it from T3 Code's menu:
 
 ```sh
 mxtp t3-overlay                  # listens on http://127.0.0.1:47391 (override with --port)
 ```
 
-Then open **View → Use Custom Frontend…** in T3 Code, paste `http://127.0.0.1:47391`, compare the printed **ML-DSA-44** fingerprint, and choose **Trust and Use**. Mixtape persists its ML-DSA-44 signing key at `~/.local/state/mixtape-client/t3-overlay-key.bin` (mode `0600`) so restarts do not re-prompt, discovers T3 Code's live stock UI origin from `~/.t3/userdata/server-runtime.json`, and mounts an isolated Shadow-DOM `[5-stripes] ● Synced` pill and slide-over drawer for Skills, Instructions, Memory, Hooks, and MCP servers. To run it automatically alongside `mxtp daemon`, add `[t3]` with `overlay = true` (and optional `overlay_port = 47391`) to `~/.config/mixtape/client.toml`.
+Then open **View → Use Custom Frontend…** in T3 Code, paste `http://127.0.0.1:47391`, compare the printed **ML-DSA-44** fingerprint, and choose **Trust and Use**. The proxy discovers T3 Code's live stock UI origin from `~/.t3/userdata/server-runtime.json`, mounts an isolated closed Shadow-DOM pill and drawer for Skills, Instructions, Memory, Hooks, and MCP servers, and can also auto-start inside `mxtp daemon` when `[t3] overlay = true` is set in `~/.config/mixtape/client.toml`.
+
+> [!NOTE]
+> **Herdr Desktop** uses its own native theme and plugin system rather than T3 Code's Electron custom-frontend protocol, so `mxtp t3-overlay` applies to T3 Code only.
 
 ## Agent-specific notes
 
