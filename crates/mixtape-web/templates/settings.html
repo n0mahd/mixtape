@@ -121,7 +121,7 @@
       <button class="button-plain" type="button" data-action="enrol">Add a passkey</button>
     </div>
     <p class="marginalia warn-note" data-error hidden role="alert"></p>
-    <form method="post" action="/settings/passkey-window" class="setting-row" id="passkey-window" data-confirm="settings:passkey-window">
+    <form method="post" action="/settings/passkey-window" class="setting-row" id="passkey-window" data-confirm="settings:passkey-window" data-confirm-above="{{ passkey_verification.current_secs }}">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="grant" value="">
       <span class="row-main">
@@ -133,7 +133,6 @@
         {% for opt in passkey_verification.options %}<option value="{{ opt.secs }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}
       </select>
       <button class="button-plain" type="submit">Save</button>
-      <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
     {% if let Some(left) = passkey_verification.unlocked_left %}
     <form method="post" action="/settings/passkey-lock" class="setting-row" id="passkey-lock">

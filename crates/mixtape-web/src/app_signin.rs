@@ -456,6 +456,13 @@ impl ConfirmHandoffs {
             })
     }
 
+    /// Clears all pending and approved desktop confirmation hand-offs (e.g. on Lock now).
+    pub(crate) fn clear(&self) {
+        if let Ok(mut map) = self.0.lock() {
+            map.clear();
+        }
+    }
+
     fn poll(&self, secret: &str, session: &str) -> ConfirmPolled {
         let Ok(mut map) = self.0.lock() else {
             return ConfirmPolled::Gone;
@@ -592,7 +599,6 @@ pub(crate) async fn confirm_poll(
             "That confirmation expired. Try again.",
         )),
         ConfirmPolled::Approved { action } => {
-            w.auth.mark_verified(&session);
             let grant = w.auth.grant(&session, &action);
             Ok(Json(serde_json::json!({ "grant": grant })).into_response())
         }
@@ -606,6 +612,8 @@ struct ConfirmApprovePage {
     id: String,
     pending: Option<PendingConfirm>,
     done: bool,
+    /// Human-readable configured verification window (e.g. `"24 hours"`), or `None` for Always ask.
+    verify_window_label: Option<&'static str>,
 }
 
 async fn render_confirm(
@@ -615,14 +623,17 @@ async fn render_confirm(
     pending: Option<PendingConfirm>,
     done: bool,
 ) -> Result<Response, AppError> {
+    let w = crate::edit::writer(s)?;
     let frame = s.frame().await?;
     let page = s.page_frame(headers, "/settings", "Confirm action", &frame);
+    let verify_window_label = auth::verify_ttl_label(w.auth.verify_ttl_secs());
     Ok(Html(
         ConfirmApprovePage {
             page,
             id,
             pending,
             done,
+            verify_window_label,
         }
         .render()?,
     )
@@ -669,7 +680,6 @@ pub(crate) async fn confirm_approve(
     }
     let approved = w.auth.confirm_handoffs.approve(&id);
     if let Some(action) = &approved {
-        w.auth.mark_verified(&session);
         tracing::warn!(action = %action, "desktop app action confirmed");
     }
     render_confirm(&s, &headers, id, None, approved.is_some()).await

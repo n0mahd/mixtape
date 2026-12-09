@@ -49,7 +49,7 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
 ## Signing in and what your passkey signs
 
 - **Passkeys only.** Signing in, adding or removing a passkey and making a CLI token
-  each need a passkey tap with the user present and verified (WebAuthn UP and UV). Sessions last 24 hours; their ids are stored hashed. Once a session re-verifies for a sensitive action, that verification stays valid for subsequent sensitive actions in the same session for 24 hours (cross-session desktop approvals always take a fresh browser tap).
+  each need a passkey tap with the user present and verified (WebAuthn UP and UV). Sessions last 24 hours; their ids are stored hashed. Any real passkey tap — signing in, confirming a sensitive action, sending a signed update, or enabling/resuming background sync — unlocks sensitive actions across your browser and Mixtape Desktop for a configurable verification window (**Settings → Passkeys**: `Always ask`, `1 hour`, `8 hours`, `24 hours` default, or `7 days`). Shortening the window or clicking **Lock now** clears or clamps verification immediately (invalidating pending grants and desktop confirm hand-offs), while lengthening requires passkey confirmation and signing a new Mixtape Desktop session into the hub always requires a fresh browser tap.
 - **What machines trust is signed.** A machine applies an update only if your passkey
   signed it, or background sync's key signed it under a delegation your passkey signed
   (decision 0108). That key can carry content and config, but never a new list of your

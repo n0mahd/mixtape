@@ -1023,6 +1023,7 @@ struct PasskeyWindowOption {
 }
 
 struct PasskeyVerificationView {
+    current_secs: u64,
     options: Vec<PasskeyWindowOption>,
     /// Remaining unlocked time like `"23h 45m"`, or `None` when locked or set to `Always ask`.
     unlocked_left: Option<String>,
@@ -1258,6 +1259,7 @@ async fn render_settings(
         .and_then(|k| w.auth.verified_remaining_secs(&k))
         .map(format_verify_remaining);
     let passkey_verification = PasskeyVerificationView {
+        current_secs: current_window,
         options: auth::VERIFY_TTL_OPTIONS
             .iter()
             .map(|&(secs, label)| PasskeyWindowOption {
@@ -1423,25 +1425,24 @@ pub(crate) async fn save_passkey_window(
             AppError::Bad("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.".into()),
         ));
     };
-    if !auth::is_allowed_verify_ttl(secs) {
-        return Ok(crate::change::form_error(
-            &headers,
-            AppError::Bad("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.".into()),
-        ));
-    }
-    let current = w.auth.verify_ttl_secs();
-    if secs > current {
-        if !w.auth.use_grant(&f.grant, &session, CONFIRM_PASSKEY_WINDOW) {
+    match w
+        .auth
+        .update_verify_ttl(secs, &session, &f.grant, CONFIRM_PASSKEY_WINDOW)
+    {
+        Ok(()) => {}
+        Err(auth::WindowUpdateError::Invalid) => {
+            return Ok(crate::change::form_error(
+                &headers,
+                AppError::Bad("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.".into()),
+            ));
+        }
+        Err(auth::WindowUpdateError::NeedsConfirm) => {
             return Ok(forbidden(
                 "Confirm with your passkey to lengthen the verification window.\n",
             ));
         }
-    } else if !f.grant.is_empty() {
-        let _ = w.auth.use_grant(&f.grant, &session, CONFIRM_PASSKEY_WINDOW);
+        Err(auth::WindowUpdateError::Unavailable) => return Err(AppError::Internal),
     }
-    w.auth
-        .set_verify_ttl(secs)
-        .map_err(|e| AppError::Bad(e.to_owned()))?;
     tracing::warn!(secs, "sensitive-action passkey verification window updated");
     Ok(settings_saved(
         &headers,
@@ -1975,6 +1976,7 @@ mod tests {
         _tmp: tempfile::TempDir,
         knowledge: std::path::PathBuf,
         project: std::path::PathBuf,
+        app_state: AppState,
         app: axum::Router,
         cookie: String,
         csrf: String,
@@ -2034,12 +2036,13 @@ mod tests {
             .unwrap()
             .csrf;
         let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
-        let app = crate::test_router(state, &[LOGIN]);
+        let app = crate::test_router(state.clone(), &[LOGIN]);
         Hub {
             state: home.join("state"),
             _tmp: tmp,
             knowledge,
             project,
+            app_state: state,
             app,
             cookie,
             csrf,
@@ -3418,6 +3421,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(
             page.contains("Sensitive-action verification")
+                && page.contains(r#"data-confirm-above="86400""#)
                 && page.contains(r#"value="86400" selected"#)
                 && page.contains("Unlocked for sensitive actions (")
                 && page.contains("Lock now")
@@ -3579,6 +3583,203 @@ mod tests {
         assert_eq!(location, "/settings?flash=window_saved#passkeys");
         let (_, _, page) = page_as(&hub, "/settings", &browser).await;
         assert!(page.contains(r#"value="604800" selected"#), "{page}");
+        assert!(page.contains(r#"data-confirm-above="604800""#), "{page}");
+    }
+
+    /// Locking verification (`POST /settings/passkey-lock`) immediately invalidates minted
+    /// single-use grants and pending or already-approved desktop confirm hand-offs, and
+    /// `confirm_approve` / `confirm_poll` never re-unlock or extend `owner_verified_until`
+    /// without a fresh WebAuthn tap.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn lock_now_invalidates_grants_and_handoffs_and_approve_never_extends_window() {
+        let hub = hub();
+        let mut laptop = Authenticator::new(47, Kind::Es256, ORIGIN);
+        let browser = first_passkey(&hub, &mut laptop).await;
+        let desktop = with_csrf(&hub, sign_in_with(&hub, &mut laptop).await.cookie).await;
+
+        // 1. A grant minted before Lock now cannot be redeemed after Lock now.
+        let pre_lock_grant = confirm(&hub, &browser, &mut laptop, "create_token")
+            .await
+            .unwrap();
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-lock",
+            &[("csrf", &browser.csrf)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, location, _) = form_as(
+            &hub,
+            "/settings/tokens",
+            &[
+                ("csrf", &browser.csrf),
+                ("name", "after-lock"),
+                ("grant", &pre_lock_grant),
+            ],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            location, "/settings?flash=unconfirmed#cli-tokens",
+            "Lock now must invalidate previously minted grants"
+        );
+
+        // 2. An approved desktop confirm hand-off waiting to be polled is invalidated by Lock
+        //    now and cannot issue a grant or re-unlock Desktop.
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let poll = v["poll"].as_str().unwrap().to_owned();
+        let approve = v["approve"].as_str().unwrap().strip_prefix(ORIGIN).unwrap();
+        let id = approve.rsplit('/').next().unwrap();
+
+        let tap_grant = confirm(&hub, &browser, &mut laptop, &format!("app_confirm:{id}"))
+            .await
+            .unwrap();
+        let (status, _, _) = form_as(
+            &hub,
+            approve,
+            &[("csrf", &browser.csrf), ("grant", &tap_grant)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Owner clicks Lock now before Desktop polls.
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-lock",
+            &[("csrf", &browser.csrf)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        // Desktop poll is now rejected (410 Gone) and Desktop remains locked.
+        let (status, ..) = call_json(
+            &hub,
+            "/auth/app/confirm/poll",
+            &serde_json::json!({ "poll": poll }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "Lock now must clear approved confirm hand-offs"
+        );
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &serde_json::json!({ "action": "create_token" }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("grant").is_none(),
+            "Desktop must stay locked after Lock now: {body}"
+        );
+        let poll2 = v["poll"].as_str().unwrap().to_owned();
+        let approve2 = v["approve"].as_str().unwrap().strip_prefix(ORIGIN).unwrap();
+        let id2 = approve2.rsplit('/').next().unwrap();
+
+        // 3. Verify dynamic window copy on `/auth/app/confirm/{id}` matches the configured window.
+        let (status, _, page) = page_as(&hub, approve2, &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("for 24 hours."), "{page}");
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[("csrf", &browser.csrf), ("window", "3600")],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, page) = page_as(&hub, approve2, &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("for 1 hour."), "{page}");
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[("csrf", &browser.csrf), ("window", "0")],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, page) = page_as(&hub, approve2, &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!page.contains("Approving also covers"), "{page}");
+
+        // 4. Approving a desktop confirm hand-off while already unlocked (no fresh tap) does
+        //    NOT extend `owner_verified_until` past its remaining time.
+        let grant_24h = confirm(&hub, &browser, &mut laptop, super::CONFIRM_PASSKEY_WINDOW)
+            .await
+            .unwrap();
+        let (status, ..) = form_as(
+            &hub,
+            "/settings/passkey-window",
+            &[
+                ("csrf", &browser.csrf),
+                ("window", "86400"),
+                ("grant", &grant_24h),
+            ],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        // Unlock via a real tap, clamp in-memory verification to 120s, and approve `approve2`
+        // without a fresh WebAuthn tap (confirm_start grants directly since already unlocked).
+        let _ = confirm(&hub, &browser, &mut laptop, "create_token")
+            .await
+            .unwrap();
+        let auth = &hub.app_state.writer.as_ref().unwrap().auth;
+        let short_window_until = crate::clients::now() + 120;
+        auth.set_verified_until_for_test(short_window_until);
+        let direct_grant = confirm(&hub, &browser, &mut laptop, &format!("app_confirm:{id2}"))
+            .await
+            .unwrap();
+        let (status, _, _) = form_as(
+            &hub,
+            approve2,
+            &[("csrf", &browser.csrf), ("grant", &direct_grant)],
+            &browser,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = call_json(
+            &hub,
+            "/auth/app/confirm/poll",
+            &serde_json::json!({ "poll": poll2 }),
+            &desktop,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            format!("{}={}", crate::auth::COOKIE, browser.cookie)
+                .parse()
+                .unwrap(),
+        );
+        let key = auth.session_key(&h).unwrap();
+        let rem = auth.verified_remaining_secs(&key).unwrap();
+        assert!(
+            rem <= 120,
+            "confirm_approve/confirm_poll must not extend owner_verified_until without a tap (rem={rem}s)"
+        );
     }
 
     #[tokio::test]

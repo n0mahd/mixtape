@@ -76,8 +76,8 @@
     };
   }
 
-  // A passkey confirmation for one sensitive action; if this session already re-verified
-  // within the last 24 hours, /auth/confirm/start returns the single-use grant directly.
+  // A passkey confirmation for one sensitive action; if the owner already verified within
+  // the configured verification window, /auth/confirm/start returns the single-use grant directly.
   async function confirmAction(action) {
     var start = await post("/auth/confirm/start", { action: action });
     if (start.grant) return start.grant;
@@ -400,6 +400,12 @@
   document.addEventListener("submit", function (event) {
     var form = event.target;
     if (!form.matches("form[data-confirm]") || form.dataset.confirmed) return;
+    if (form.dataset.confirmAbove !== undefined) {
+      var sel = form.querySelector('select[name="window"]');
+      var next = sel ? Number(sel.value) : NaN;
+      var above = Number(form.dataset.confirmAbove);
+      if (Number.isFinite(next) && Number.isFinite(above) && next <= above) return;
+    }
     event.preventDefault();
     var button = event.submitter || form.querySelector('[type="submit"]');
     if (!window.fetch) {

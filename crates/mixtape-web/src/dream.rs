@@ -291,8 +291,8 @@ fn parse_enabled_config(
 
 /// `POST /memory/dream`: updates `mixtape/dream.toml` in Knowledge and triggers background
 /// sync if active. Turning Dreaming off is 1-click with no passkey re-verification; turning
-/// it on or changing policy while on requires passkey session verification (24-hour window
-/// or single-use confirmation grant).
+/// it on or changing policy while on requires passkey session verification (active
+/// verification window or single-use confirmation grant).
 pub(crate) async fn save(
     State(s): State<AppState>,
     headers: HeaderMap,

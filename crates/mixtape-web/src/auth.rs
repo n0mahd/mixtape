@@ -35,6 +35,28 @@ pub fn is_allowed_verify_ttl(secs: u64) -> bool {
     VERIFY_TTL_OPTIONS.iter().any(|(s, _)| *s == secs)
 }
 
+/// Human-readable label for a configured verification window (`None` for `0` / `Always ask`).
+#[must_use]
+pub fn verify_ttl_label(secs: u64) -> Option<&'static str> {
+    if secs == 0 {
+        return None;
+    }
+    VERIFY_TTL_OPTIONS
+        .iter()
+        .find_map(|&(s, label)| (s == secs).then_some(label))
+}
+
+/// Error returned by [`Auth::update_verify_ttl`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowUpdateError {
+    /// Duration is not in [`VERIFY_TTL_OPTIONS`].
+    Invalid,
+    /// Lengthening the window requires a valid passkey confirmation grant.
+    NeedsConfirm,
+    /// Session store lock could not be acquired.
+    Unavailable,
+}
+
 const fn default_verify_ttl_secs() -> u64 {
     DEFAULT_VERIFY_TTL_SECS
 }
@@ -438,7 +460,8 @@ impl Auth {
         self.end_where(|s| s.credential == credential)
     }
 
-    /// Ends every session, this one included, and clears sensitive-action verification.
+    /// Ends every session, this one included, and clears sensitive-action verification,
+    /// pending single-use grants, and desktop confirm hand-offs.
     pub fn end_all(&self) -> usize {
         let Ok(mut store) = self.store.lock() else {
             return 0;
@@ -450,9 +473,11 @@ impl Auth {
         if ended > 0 || had_verified {
             self.save(&store);
         }
+        drop(store);
         if let Ok(mut grants) = self.grants.lock() {
             grants.clear();
         }
+        self.confirm_handoffs.clear();
         ended
     }
 
@@ -508,20 +533,7 @@ impl Auth {
             .map_or(DEFAULT_VERIFY_TTL_SECS, |s| s.verify_ttl_secs)
     }
 
-    /// Updates the sensitive-action passkey verification window (must be in
-    /// [`VERIFY_TTL_OPTIONS`]), persists it, and clamps any active verification window to at
-    /// most `now + secs` (or clears it when `secs == 0`).
-    ///
-    /// # Errors
-    /// If `secs` is not one of the allowlisted durations.
-    pub fn set_verify_ttl(&self, secs: u64) -> Result<(), &'static str> {
-        if !is_allowed_verify_ttl(secs) {
-            return Err("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.");
-        }
-        let Ok(mut store) = self.store.lock() else {
-            return Err("Session store unavailable.");
-        };
-        let now = crate::clients::now();
+    fn apply_verify_ttl(store: &mut SessionStore, secs: u64, now: u64) {
         store.verify_ttl_secs = secs;
         if secs == 0 {
             store.owner_verified_until = None;
@@ -541,12 +553,63 @@ impl Auth {
                     .map(|u| u.min(max_until));
             }
         }
+    }
+
+    /// Updates the sensitive-action passkey verification window (must be in
+    /// [`VERIFY_TTL_OPTIONS`]), persists it, and clamps any active verification window to at
+    /// most `now + secs` (or clears it when `secs == 0`).
+    ///
+    /// # Errors
+    /// If `secs` is not one of the allowlisted durations.
+    pub fn set_verify_ttl(&self, secs: u64) -> Result<(), &'static str> {
+        if !is_allowed_verify_ttl(secs) {
+            return Err("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.");
+        }
+        let Ok(mut store) = self.store.lock() else {
+            return Err("Session store unavailable.");
+        };
+        Self::apply_verify_ttl(&mut store, secs, crate::clients::now());
+        self.save(&store);
+        Ok(())
+    }
+
+    /// Atomically checks whether `secs` lengthens the current verification window and applies
+    /// the change under the store lock, preventing TOCTOU races between reading the current
+    /// window and persisting the update. Lengthening consumes a single-use `action` grant for
+    /// `session_key`; shortening or keeping applies immediately and consumes any unused grant.
+    ///
+    /// # Errors
+    /// [`WindowUpdateError::Invalid`] if `secs` is not allowlisted,
+    /// [`WindowUpdateError::NeedsConfirm`] if lengthening without a valid grant, or
+    /// [`WindowUpdateError::Unavailable`] if the store lock is unavailable.
+    pub fn update_verify_ttl(
+        &self,
+        secs: u64,
+        session_key: &str,
+        grant: &str,
+        action: &str,
+    ) -> Result<(), WindowUpdateError> {
+        if !is_allowed_verify_ttl(secs) {
+            return Err(WindowUpdateError::Invalid);
+        }
+        let Ok(mut store) = self.store.lock() else {
+            return Err(WindowUpdateError::Unavailable);
+        };
+        if secs > store.verify_ttl_secs {
+            if !self.use_grant(grant, session_key, action) {
+                return Err(WindowUpdateError::NeedsConfirm);
+            }
+        } else if !grant.is_empty() {
+            let _ = self.use_grant(grant, session_key, action);
+        }
+        Self::apply_verify_ttl(&mut store, secs, crate::clients::now());
         self.save(&store);
         Ok(())
     }
 
     /// Immediately clears sensitive-action verification across every active session and the
-    /// shared owner window, and persists the locked state.
+    /// shared owner window, invalidates all pending single-use confirmation grants and
+    /// desktop confirm hand-offs, and persists the locked state.
     pub fn lock_verification(&self) {
         if let Ok(mut store) = self.store.lock() {
             store.owner_verified_until = None;
@@ -555,6 +618,10 @@ impl Auth {
             }
             self.save(&store);
         }
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.clear();
+        }
+        self.confirm_handoffs.clear();
     }
 
     /// Marks the owner (both `owner_verified_until` and every live session) as freshly
@@ -616,6 +683,17 @@ impl Auth {
             store.owner_verified_until = None;
             if let Some(s) = store.sessions.get_mut(session_key) {
                 s.verified_until = Some(expired);
+            }
+            self.save(&store);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_verified_until_for_test(&self, until: u64) {
+        if let Ok(mut store) = self.store.lock() {
+            store.owner_verified_until = Some(until);
+            for s in store.sessions.values_mut() {
+                s.verified_until = Some(until);
             }
             self.save(&store);
         }
