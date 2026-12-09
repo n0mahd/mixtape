@@ -227,7 +227,7 @@ test("Edit hook in its drawer saves, keeping the script's file name", async ({ o
   expect(commit.files.sort()).toEqual(["hooks/no-rm/check.sh", "hooks/no-rm/hook.toml"]);
   expect(atHead(world, world.knowledge, "hooks/no-rm/check.sh")).toContain("Edited in the hub");
   expect(fs.statSync(path.join(world.knowledge, "hooks/no-rm/check.sh")).mode & 0o111).not.toBe(0);
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expect.poll(() => remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
   await expect(owner.locator("details.row", { hasText: "no-rm" }).locator(".drawer-desc")).toHaveText("Block rm -rf, everywhere");
 });
 
@@ -251,5 +251,5 @@ test("Delete hook in its drawer removes it from Mixtape in one commit", async ({
   expect(commit.subject).toBe("Delete hook no-rm in Mixtape");
   expect(commit.files.sort()).toEqual(["hooks/no-rm/check.sh", "hooks/no-rm/hook.toml"]);
   expect(fs.existsSync(path.join(world.knowledge, "hooks/no-rm"))).toBe(false);
-  expect(remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
+  await expect.poll(() => remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
 });

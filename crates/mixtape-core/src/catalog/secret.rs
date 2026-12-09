@@ -735,17 +735,18 @@ pub fn secret_lines(text: &str) -> Vec<usize> {
                 .iter()
                 .any(|s| l.split(['/', ' ']).any(|w| w == *s))
     });
-    let lines: Vec<&str> = text.lines().collect();
-    let mut found: Vec<usize> = (0..lines.len())
-        .filter(|&i| private_key_block(lines[i], lines.get(i + 1).copied()))
-        .map(|i| i + 1)
-        .collect();
-    found.extend(
-        logical_lines(text)
-            .into_iter()
-            .filter(|(_, l)| secret_in_line(l, shell))
-            .map(|(n, _)| n),
-    );
+    let mut found: Vec<usize> = Vec::new();
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((i, line)) = lines.next() {
+        if private_key_block(line, lines.peek().map(|&(_, next)| next)) {
+            found.push(i + 1);
+        }
+    }
+    for_each_logical_line(text, |n, line| {
+        if secret_in_line(&line, shell) {
+            found.push(n);
+        }
+    });
     found.sort_unstable();
     found.dedup();
     found
@@ -806,17 +807,28 @@ fn private_key_block(line: &str, next: Option<&str>) -> bool {
     })
 }
 
-/// The lines of `text` with their numbers, a string continued on the next line
-/// (`("abc"` then `"def")`) joined to its first line, and strings joined by `+` read as one.
-/// A line nothing is joined to is borrowed, not copied.
-fn logical_lines(text: &str) -> Vec<(usize, Cow<'_, str>)> {
-    let mut out: Vec<(usize, Cow<'_, str>)> = Vec::new();
+/// Streams each logical line of `text` with its 1-based starting line number, joining a
+/// string continued on the next line (`("abc"` then `"def")`) to its first line and folding
+/// strings joined by `+`. A line nothing is joined to is borrowed, not copied.
+fn for_each_logical_line(text: &str, mut visit: impl FnMut(usize, Cow<'_, str>)) {
+    let mut emit = |n: usize, mut l: Cow<'_, str>| {
+        // Every joint holds a `+`; a line without one has none to take out.
+        if l.contains('+') {
+            for joint in ["\" + \"", "' + '", "\"+\"", "'+'"] {
+                if l.contains(joint) {
+                    l = Cow::Owned(l.replace(joint, ""));
+                }
+            }
+        }
+        visit(n, l);
+    };
+    let mut current: Option<(usize, Cow<'_, str>)> = None;
     let mut open = false;
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim_end_matches('\r');
         let t = line.trim_start();
         let continues = open && t.starts_with(['"', '\'']);
-        if continues && let Some((_, last)) = out.last_mut() {
+        if continues && let Some((_, last)) = current.as_mut() {
             let last = last.to_mut();
             let q = t.chars().next().unwrap_or('"');
             if last.ends_with(q) {
@@ -826,24 +838,19 @@ fn logical_lines(text: &str) -> Vec<(usize, Cow<'_, str>)> {
                 last.push_str(t);
             }
         } else {
-            out.push((i + 1, Cow::Borrowed(line)));
+            if let Some((n, prev)) = current.take() {
+                emit(n, prev);
+            }
+            current = Some((i + 1, Cow::Borrowed(line)));
         }
-        open = out.last().is_some_and(|(_, l)| {
+        open = current.as_ref().is_some_and(|(_, l)| {
             let l = l.trim_end();
             l.ends_with(['"', '\'']) && l.contains('(') && !l.contains(')')
         });
     }
-    // Every joint holds a `+`; a line without one has none to take out.
-    for (_, l) in &mut out {
-        if l.contains('+') {
-            for joint in ["\" + \"", "' + '", "\"+\"", "'+'"] {
-                if l.contains(joint) {
-                    *l = Cow::Owned(l.replace(joint, ""));
-                }
-            }
-        }
+    if let Some((n, last)) = current {
+        emit(n, last);
     }
-    out
 }
 
 fn secret_in_line(line: &str, shell: bool) -> bool {

@@ -116,14 +116,14 @@ pub fn scan(text: &str, format: Format) -> Vec<Flag> {
             });
         }
     };
-    let lines: Vec<&str> = text.lines().collect();
     let secrets = secret_lines(text);
     let mut fence: Option<&'static str> = None;
     // The line last flagged for sending secrets, so one spanning two lines counts once.
     let mut exfil_at: Option<usize> = None;
     // The next line, lower-cased while it was this line's window; reused, not redone.
     let mut ahead: Option<Cow<'_, str>> = None;
-    for (i, line) in lines.iter().enumerate() {
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((i, line)) = lines.next() {
         let n = i + 1;
         if prefilter::may_hide(line)
             && let Some(c) = hidden_char(line, i == 0)
@@ -154,7 +154,7 @@ pub fn scan(text: &str, format: Format) -> Vec<Flag> {
             }
         }
         // Exfiltration often spans a line break: "read ~/.ssh/id_rsa / and send it to …".
-        let next = lines.get(i + 1).map(|l| normalise(l));
+        let next = lines.peek().map(|&(_, l)| normalise(l));
         if prefilter::may_send(&lower, next.as_deref()) {
             let window = match &next {
                 Some(next) => format!("{lower} {next}"),
@@ -683,21 +683,21 @@ fn strip_code_spans(line: &str) -> String {
 
 /// Raw HTML that runs or submits: script, frames, forms, event handlers, `javascript:`.
 fn markup(lower: &str) -> Option<&'static str> {
-    let tag = |name: &str| {
-        lower.match_indices(&format!("<{name}")).any(|(i, m)| {
+    let tag = |needle: &str| {
+        lower.match_indices(needle).any(|(i, m)| {
             lower[i + m.len()..]
                 .chars()
                 .next()
                 .is_none_or(|c| c.is_whitespace() || c == '>' || c == '/')
         })
     };
-    if tag("script") {
+    if tag("<script") {
         return Some("a <script> tag");
     }
-    if tag("iframe") {
+    if tag("<iframe") {
         return Some("an <iframe>");
     }
-    if tag("form") {
+    if tag("<form") {
         return Some("a <form>");
     }
     if event_handler(lower) {
@@ -1032,9 +1032,11 @@ mod tests {
         s
     }
 
-    fn timed(text: &str) -> std::time::Duration {
+    fn timed_n(text: &str, iters: u32) -> std::time::Duration {
         let t = std::time::Instant::now();
-        let _ = scan(text, Format::Markdown);
+        for _ in 0..iters {
+            let _ = std::hint::black_box(scan(std::hint::black_box(text), Format::Markdown));
+        }
         t.elapsed()
     }
 
@@ -1069,14 +1071,37 @@ mod tests {
         for (what, unit, lines) in units {
             let large = repeat(unit, lines, MAX_SCAN_BYTES);
             let small = repeat(unit, lines, MAX_SCAN_BYTES / 8);
+            // Warm up once so cold caches / page faults do not skew the first sample.
+            let _ = std::hint::black_box(scan(&small, Format::Markdown));
             // Eight times the text: linear work takes about eight times as long, quadratic
-            // about sixty-four. Timing is noisy, so a slow sample is measured again.
-            let ratio = (0..3)
-                .map(|_| timed(&large).as_secs_f64() / timed(&small).as_secs_f64().max(1e-6))
-                .find(|r| *r < 24.0);
+            // about sixty-four. Measure each (small, large) pair back-to-back under the
+            // same CPU/contention state (alternating order so a sudden contention ramp or
+            // core migration cannot bias every pair in one direction), measuring `small`
+            // over 4 iterations (512 KiB) so sub-ms timer jitter doesn't inflate the ratio.
+            let mut best = (f64::INFINITY, 0.0, 0.0);
+            for i in 0..5 {
+                let (small_secs, large_secs) = if i % 2 == 0 {
+                    let s = timed_n(&small, 4).as_secs_f64() / 4.0;
+                    let l = timed_n(&large, 1).as_secs_f64();
+                    (s, l)
+                } else {
+                    let l = timed_n(&large, 1).as_secs_f64();
+                    let s = timed_n(&small, 4).as_secs_f64() / 4.0;
+                    (s, l)
+                };
+                let ratio = large_secs / small_secs.max(1e-6);
+                if ratio < best.0 {
+                    best = (ratio, large_secs, small_secs);
+                }
+                if ratio < 24.0 {
+                    break;
+                }
+            }
+            let (ratio, large_secs, small_secs) = best;
             assert!(
-                ratio.is_some(),
-                "{what} (lines: {lines}) grows faster than linearly"
+                ratio < 24.0,
+                "{what} (lines: {lines}) grows faster than linearly: \
+                 large={large_secs:.6}s, small={small_secs:.6}s, ratio={ratio:.2}x (limit 24.0x)"
             );
         }
     }
