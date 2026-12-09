@@ -20,6 +20,7 @@ fn main() {
             "passkey_status",
             "passkey_create",
             "passkey_get",
+            "install_linux_passkey_helper",
             "passkey_prompt_info",
             "passkey_prompt_submit",
             "passkey_prompt_cancel",

@@ -36,6 +36,51 @@ pub const MAX_HELPER_REQUEST_BYTES: usize = 64 * 1024;
 /// Fixed absolute-path allowlist for `pkexec` (never searched via `$PATH`).
 #[cfg(target_os = "linux")]
 const PKEXEC_ALLOWLIST: &[&str] = &["/usr/bin/pkexec", "/bin/pkexec", "/run/wrappers/bin/pkexec"];
+/// Hardcoded atomic root installer run via `pkexec /bin/sh -c <script> _ <bin> <policy>`.
+/// Never executes any user-writable `.sh` file from disk as root.
+#[cfg(target_os = "linux")]
+const INSTALL_HELPER_SH: &str = r#"set -eu
+BIN_SRC="$1"
+POLICY_SRC="$2"
+BIN_DIR="/usr/local/libexec"
+POLICY_DIR="/usr/share/polkit-1/actions"
+BIN_DST="$BIN_DIR/mixtape-passkey-helper"
+POLICY_DST="$POLICY_DIR/dev.mxtp.passkey.policy"
+VAULT_ROOT="/var/lib/mixtape-passkey"
+[ -f "$BIN_SRC" ] && [ ! -L "$BIN_SRC" ]
+[ -f "$POLICY_SRC" ] && [ ! -L "$POLICY_SRC" ]
+for p in "$BIN_DIR" "$POLICY_DIR" "$VAULT_ROOT" "$BIN_DST" "$POLICY_DST"; do
+  [ ! -L "$p" ]
+done
+install -d -o root -g root -m 0755 "$BIN_DIR"
+install -d -o root -g root -m 0755 "$POLICY_DIR"
+if [ -e "$VAULT_ROOT" ] && [ ! -d "$VAULT_ROOT" ]; then
+  exit 1
+fi
+install -d -o root -g root -m 0700 "$VAULT_ROOT"
+chown root:root "$VAULT_ROOT"
+chmod 0700 "$VAULT_ROOT"
+BIN_TMP="$(mktemp "$BIN_DIR/.mixtape-passkey-helper.tmp.XXXXXX")"
+POLICY_TMP="$(mktemp "$POLICY_DIR/.dev.mxtp.passkey.policy.tmp.XXXXXX")"
+cleanup() { rm -f "$BIN_TMP" "$POLICY_TMP"; }
+trap cleanup EXIT INT TERM
+cp -- "$BIN_SRC" "$BIN_TMP"
+chown root:root "$BIN_TMP"
+chmod 0755 "$BIN_TMP"
+cp -- "$POLICY_SRC" "$POLICY_TMP"
+chown root:root "$POLICY_TMP"
+chmod 0644 "$POLICY_TMP"
+mv -f "$BIN_TMP" "$BIN_DST"
+mv -f "$POLICY_TMP" "$POLICY_DST"
+trap - EXIT INT TERM
+"#;
+
+/// Validated staged Linux Polkit helper assets ready for 1-click GUI installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedHelperAssets {
+    pub helper_bin: PathBuf,
+    pub policy_file: PathBuf,
+}
 
 /// JSON request written to `mixtape-passkey-helper`'s stdin (never in argv).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -584,13 +629,278 @@ fn save_helper_vault(path: &Path, vault: &HelperVaultFile) -> Result<(), Passkey
 
 /// Checks whether the root-owned Linux Polkit passkey helper, its dedicated policy, and
 /// an allowlisted `pkexec` binary are safely installed (root-owned, safe ancestors up to
-/// `/`, not group/world writable).
-#[cfg(target_os = "linux")]
+/// `/`, not group/world writable). Always `false` on non-Linux targets.
 #[must_use]
 pub fn is_helper_installed() -> bool {
-    verify_owned_path_and_ancestors(Path::new(HELPER_BIN_PATH), 0, true, false)
-        && verify_owned_path_and_ancestors(Path::new(HELPER_POLICY_PATH), 0, false, false)
-        && find_pkexec().is_some()
+    #[cfg(target_os = "linux")]
+    {
+        verify_owned_path_and_ancestors(Path::new(HELPER_BIN_PATH), 0, true, false)
+            && verify_owned_path_and_ancestors(Path::new(HELPER_POLICY_PATH), 0, false, false)
+            && find_pkexec().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Validates a staged installer asset (helper binary or Polkit policy):
+/// - must be an absolute path
+/// - immediate parent must be a non-symlink directory owned by `current_uid` or root (`0`),
+///   not group- or world-writable (`mode & 0o022 == 0`)
+/// - file itself must be a regular non-symlink file (re-checked via `O_NOFOLLOW` open) owned
+///   by `current_uid` or root (`0`), non-empty, not group/world writable, and executable when
+///   `require_exec` is `true`.
+#[cfg(unix)]
+#[must_use]
+pub fn validate_staged_file(path: &Path, current_uid: u32, require_exec: bool) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    if !path.is_absolute() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || (parent_meta.uid() != current_uid && parent_meta.uid() != 0)
+        || (parent_meta.permissions().mode() & 0o022 != 0)
+    {
+        return false;
+    }
+
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return false;
+    }
+
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if meta.uid() != current_uid && meta.uid() != 0 {
+        return false;
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return false;
+    }
+    !require_exec || (mode & 0o111 != 0)
+}
+
+/// Locates staged `mixtape-passkey-helper` and `dev.mxtp.passkey.policy` files under
+/// `exe_dir` first, then `<home>/.local/lib/mixtape/passkey-helper/`, enforcing strict
+/// `O_NOFOLLOW` / ownership / non-writable checks on both files.
+#[cfg(unix)]
+#[must_use]
+pub fn find_staged_helper_assets_in(
+    exe_dir: Option<&Path>,
+    home: Option<&Path>,
+    current_uid: u32,
+) -> Option<StagedHelperAssets> {
+    let user_stage = home.map(|h| h.join(".local/lib/mixtape/passkey-helper"));
+
+    let mut bin_candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        bin_candidates.push(dir.join("mixtape-passkey-helper"));
+    }
+    if let Some(ref dir) = user_stage {
+        bin_candidates.push(dir.join("mixtape-passkey-helper"));
+    }
+    let helper_bin = bin_candidates
+        .into_iter()
+        .find(|p| validate_staged_file(p, current_uid, true))?;
+
+    let mut policy_candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        policy_candidates.push(dir.join("dev.mxtp.passkey.policy"));
+        policy_candidates.push(dir.join("linux/dev.mxtp.passkey.policy"));
+    }
+    if let Some(ref dir) = user_stage {
+        policy_candidates.push(dir.join("dev.mxtp.passkey.policy"));
+    }
+    let policy_file = policy_candidates
+        .into_iter()
+        .find(|p| validate_staged_file(p, current_uid, false))?;
+
+    Some(StagedHelperAssets {
+        helper_bin,
+        policy_file,
+    })
+}
+
+/// Returns the current process's effective UID on Linux without `unsafe`.
+#[cfg(target_os = "linux")]
+fn current_process_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Locates validated staged helper assets for the running `mixtape-desktop` process.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn find_staged_helper_assets() -> Option<StagedHelperAssets> {
+    let uid = current_process_uid()?;
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    find_staged_helper_assets_in(exe_dir.as_deref(), home.as_deref(), uid)
+}
+
+/// Whether 1-click GUI installation of the Linux Polkit passkey helper is available right
+/// now (Linux only, not yet installed, allowlisted `pkexec` present, and staged helper +
+/// policy files validated).
+#[must_use]
+pub fn can_install_linux_helper() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !is_helper_installed()
+            && find_pkexec().is_some()
+            && verify_owned_path_and_ancestors(Path::new("/bin/sh"), 0, true, true)
+            && find_staged_helper_assets().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Installs the Linux Polkit passkey helper via the native desktop `pkexec` prompt using a
+/// hardcoded literal atomic shell recipe (never executing a user-writable `.sh` file as
+/// root). Takes zero untrusted path or command inputs from callers.
+///
+/// # Errors
+/// Fails closed if `pkexec`, `/bin/sh`, or validated staged assets are missing, if the user
+/// cancels the Polkit prompt, if installation times out, or if post-install verification
+/// fails.
+#[cfg(target_os = "linux")]
+pub fn install_helper_via_pkexec() -> Result<(), PasskeyError> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+    const MAX_OUT: u64 = 64 * 1024;
+
+    if is_helper_installed() {
+        return Ok(());
+    }
+    let pkexec = find_pkexec().ok_or_else(|| {
+        PasskeyError::NotAllowed("Polkit (pkexec) is not available on this machine.".to_owned())
+    })?;
+    if !verify_owned_path_and_ancestors(Path::new("/bin/sh"), 0, true, true) {
+        return Err(PasskeyError::Store(
+            "System /bin/sh failed ownership verification.".to_owned(),
+        ));
+    }
+    let assets = find_staged_helper_assets().ok_or_else(|| {
+        PasskeyError::Store(
+            "Staged Linux Fingerprint helper files were not found next to Mixtape Desktop or in ~/.local/lib/mixtape/passkey-helper/."
+                .to_owned(),
+        )
+    })?;
+
+    let mut child = Command::new(&pkexec)
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(INSTALL_HELPER_SH)
+        .arg("_")
+        .arg(&assets.helper_bin)
+        .arg(&assets.policy_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| PasskeyError::NotAllowed(format!("Couldn't start Polkit prompt: {e}")))?;
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout {
+            let _ = pipe.take(MAX_OUT).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.take(MAX_OUT).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if started.elapsed() > INSTALL_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let _ = out_handle.join();
+    let _ = err_handle.join();
+
+    let Some(status) = status else {
+        return Err(PasskeyError::NotAllowed(
+            "Fingerprint setup timed out.".to_owned(),
+        ));
+    };
+    if !status.success() {
+        return match status.code() {
+            Some(126 | 127) => Err(PasskeyError::NotAllowed(
+                "Fingerprint setup was cancelled.".to_owned(),
+            )),
+            _ => Err(PasskeyError::NotAllowed(
+                "Couldn't enable Fingerprint unlock.".to_owned(),
+            )),
+        };
+    }
+    if !is_helper_installed() {
+        return Err(PasskeyError::Store(
+            "Fingerprint helper installed, but verification failed.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Non-Linux stub returning [`PasskeyError::NotSupported`].
+///
+/// # Errors
+/// Always returns [`PasskeyError::NotSupported`] on non-Linux targets.
+#[cfg(not(target_os = "linux"))]
+pub fn install_helper_via_pkexec() -> Result<(), PasskeyError> {
+    Err(PasskeyError::NotSupported(
+        "The Linux Polkit helper is only available on Linux.".to_owned(),
+    ))
 }
 
 /// Resolves `pkexec` strictly from the fixed absolute allowlist (never `$PATH`).
@@ -860,5 +1170,72 @@ mod tests {
         // World-writable ancestor directory rejected.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(!verify_owned_path_and_ancestors(&file, my_uid, true, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_staged_helper_assets_prefers_exe_dir_then_user_dir_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_dir = tmp.path().join("bin");
+        let home_dir = tmp.path().join("home");
+        let user_stage = home_dir.join(".local/lib/mixtape/passkey-helper");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&user_stage).unwrap();
+        fs::set_permissions(&exe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&user_stage, fs::Permissions::from_mode(0o755)).unwrap();
+        let my_uid = fs::metadata(&exe_dir).unwrap().uid();
+
+        // Empty dirs -> None.
+        assert!(find_staged_helper_assets_in(Some(&exe_dir), Some(&home_dir), my_uid).is_none());
+
+        // Populate ~/.local/lib/mixtape/passkey-helper/.
+        let user_bin = user_stage.join("mixtape-passkey-helper");
+        let user_pol = user_stage.join("dev.mxtp.passkey.policy");
+        fs::write(&user_bin, b"elf-user").unwrap();
+        fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&user_pol, b"<policyconfig/>").unwrap();
+        fs::set_permissions(&user_pol, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let found = find_staged_helper_assets_in(Some(&exe_dir), Some(&home_dir), my_uid).unwrap();
+        assert_eq!(found.helper_bin, user_bin);
+        assert_eq!(found.policy_file, user_pol);
+
+        // Wrong owner UID rejected (unless running as root).
+        let fake_uid = my_uid.wrapping_add(1).max(1);
+        if my_uid != 0 {
+            assert!(
+                find_staged_helper_assets_in(Some(&exe_dir), Some(&home_dir), fake_uid).is_none()
+            );
+        }
+
+        // Populate sibling exe_dir -> preferred over user_stage.
+        let exe_bin = exe_dir.join("mixtape-passkey-helper");
+        let exe_pol = exe_dir.join("dev.mxtp.passkey.policy");
+        fs::write(&exe_bin, b"elf-exe").unwrap();
+        fs::set_permissions(&exe_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&exe_pol, b"<policyconfig/>").unwrap();
+        fs::set_permissions(&exe_pol, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let found = find_staged_helper_assets_in(Some(&exe_dir), Some(&home_dir), my_uid).unwrap();
+        assert_eq!(found.helper_bin, exe_bin);
+        assert_eq!(found.policy_file, exe_pol);
+
+        // Symlink helper binary in exe_dir is refused (falls back to valid user_bin).
+        fs::remove_file(&exe_bin).unwrap();
+        symlink(&user_bin, &exe_bin).unwrap();
+        let found = find_staged_helper_assets_in(Some(&exe_dir), Some(&home_dir), my_uid).unwrap();
+        assert_eq!(found.helper_bin, user_bin);
+        assert_eq!(found.policy_file, exe_pol);
+
+        // Group-writable policy is rejected.
+        fs::set_permissions(&exe_pol, fs::Permissions::from_mode(0o664)).unwrap();
+        let found = find_staged_helper_assets_in(Some(&exe_dir), Some(&home_dir), my_uid).unwrap();
+        assert_eq!(found.policy_file, user_pol);
+
+        // Non-executable helper binary is rejected.
+        fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(find_staged_helper_assets_in(Some(&exe_dir), Some(&home_dir), my_uid).is_none());
     }
 }

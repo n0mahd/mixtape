@@ -530,10 +530,16 @@
   });
 
   function backendLabel(backend) {
-    if (backend === "secure-enclave") return "Touch ID";
-    if (backend === "linux-polkit-helper" || backend === "linux-polkit") return "Touch ID via Polkit";
+    if (backend === "secure-enclave" || backend === "macos-touch-id") return "Touch ID";
+    if (backend === "linux-polkit-helper" || backend === "linux-polkit") return "Fingerprint / Touch ID";
     if (backend === "encrypted-vault") return "encrypted unlock PIN";
     return "";
+  }
+  function isBiometricBackend(backend) {
+    return backend === "secure-enclave"
+      || backend === "macos-touch-id"
+      || backend === "linux-polkit-helper"
+      || backend === "linux-polkit";
   }
 
   // On older Desktop builds without native passkeys, the sign-in button says where the tap happens.
@@ -547,58 +553,154 @@
     });
   }
 
+  function renderDesktopPasskeyRow(box, api, st, keyIds) {
+    if (!st || st.available === false) return;
+    var existing = box.querySelector("[data-desktop-passkey]");
+    if (existing) existing.remove();
+
+    var hasCred = !!(st.hasCredential === true || (st.hasCredential === undefined && st.credentialCount > 0));
+    var activeBackend = st.backend || api.backend || "";
+    var credBackend = st.credentialBackend || (hasCred ? activeBackend : "");
+    var activeLabel = backendLabel(activeBackend);
+    var credLabel = backendLabel(credBackend);
+    var canUpgrade = hasCred && credBackend === "encrypted-vault" && isBiometricBackend(activeBackend);
+    var canInstallHelper = !!(st.canInstallLinuxHelper
+      && activeBackend === "encrypted-vault"
+      && typeof api.installLinuxHelper === "function");
+
+    var row = document.createElement("div");
+    row.className = "setting-row";
+    var main = document.createElement("span");
+    main.className = "row-main";
+    var title = document.createElement("span");
+
+    function triggerEnrol(defaultName) {
+      var nameInput = box.querySelector('[name="name"]');
+      if (nameInput) {
+        if (!nameInput.value.trim()) nameInput.value = defaultName;
+        nameInput.focus();
+      }
+      var enrolBtn = box.querySelector('[data-action="enrol"]');
+      if (enrolBtn && !enrolBtn.disabled) enrolBtn.click();
+    }
+
+    function makeInstallHelperButton() {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "button-plain button-small";
+      btn.setAttribute("data-desktop-install-helper", "");
+      btn.textContent = "Enable Fingerprint / Touch ID";
+      btn.addEventListener("click", function () {
+        var error = box.querySelector("[data-error]");
+        if (error) error.hidden = true;
+        btn.disabled = true;
+        btn.textContent = "Enabling…";
+        Promise.resolve().then(function () { return api.installLinuxHelper(); }).then(function (nextSt) {
+          if (keyIds.length && typeof api.status === "function") {
+            return api.status(keyIds).catch(function () { return nextSt; });
+          }
+          return nextSt;
+        }).then(function (nextSt) {
+          renderDesktopPasskeyRow(box, api, nextSt, keyIds);
+        }).catch(function (e) {
+          btn.disabled = false;
+          btn.textContent = "Enable Fingerprint / Touch ID";
+          if (error) {
+            error.textContent = (e && e.message) ? e.message : "Couldn't enable Fingerprint / Touch ID.";
+            error.hidden = false;
+          }
+        });
+      });
+      return btn;
+    }
+
+    if (canUpgrade) {
+      row.setAttribute("data-desktop-passkey", "upgrade");
+      title.className = "row-name";
+      title.textContent = "This app's passkey uses a PIN";
+      var upgradeDesc = document.createElement("span");
+      upgradeDesc.className = "row-desc";
+      upgradeDesc.textContent = "Switch to " + activeLabel + " for one-tap approvals, or remove the old PIN passkey above after switching.";
+      main.append(title, upgradeDesc);
+      var upgradeBtn = document.createElement("button");
+      upgradeBtn.type = "button";
+      upgradeBtn.className = "button-ink button-small";
+      upgradeBtn.setAttribute("data-desktop-upgrade", "");
+      upgradeBtn.textContent = "Switch to " + activeLabel;
+      upgradeBtn.addEventListener("click", function () {
+        triggerEnrol("Mixtape Desktop (" + activeLabel + ")");
+      });
+      row.append(main, upgradeBtn);
+    } else if (hasCred) {
+      row.setAttribute("data-desktop-passkey", "ready");
+      title.className = "row-name plain";
+      title.textContent = credLabel ? "This app has a passkey ready (" + credLabel + ")" : "This app has a passkey ready";
+      main.appendChild(title);
+      if (canInstallHelper) {
+        var helperDesc = document.createElement("span");
+        helperDesc.className = "row-desc";
+        helperDesc.textContent = "Enable Fingerprint / Touch ID to unlock without typing a PIN.";
+        main.appendChild(helperDesc);
+        row.append(main, makeInstallHelperButton());
+      } else {
+        row.appendChild(main);
+      }
+    } else {
+      row.setAttribute("data-desktop-passkey", "prompt");
+      title.className = "row-name";
+      title.textContent = "Mixtape Desktop passkey";
+      var desc = document.createElement("span");
+      desc.className = "row-desc";
+      if (isBiometricBackend(activeBackend)) {
+        desc.textContent = "Sign updates and changes right inside Mixtape Desktop with " + activeLabel + ".";
+      } else if (canInstallHelper) {
+        desc.textContent = "Sign updates and changes right inside Mixtape Desktop. Enable Fingerprint / Touch ID first, or add with a PIN.";
+      } else {
+        desc.textContent = "Sign updates and changes right inside Mixtape Desktop without opening your browser.";
+      }
+      main.append(title, desc);
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "button-ink button-small";
+      btn.setAttribute("data-desktop-enrol", "");
+      btn.textContent = "Add this app as a passkey";
+      btn.addEventListener("click", function () {
+        triggerEnrol("Mixtape Desktop");
+      });
+      if (canInstallHelper) {
+        var actions = document.createElement("span");
+        actions.className = "row-actions";
+        actions.append(makeInstallHelperButton(), btn);
+        row.append(main, actions);
+      } else {
+        row.append(main, btn);
+      }
+    }
+
+    var enrolBtn = box.querySelector('[data-action="enrol"]');
+    var addRow = enrolBtn ? enrolBtn.closest(".setting-row") : null;
+    if (addRow && addRow.parentNode === box) box.insertBefore(row, addRow);
+    else box.appendChild(row);
+  }
+
   // Inside Mixtape Desktop with native passkeys, Settings -> Passkeys shows a calm prompt
-  // to enrol this app (or a quiet status line once enrolled). Regular browsers see nothing.
+  // to enrol this app (or a quiet status / upgrade row once enrolled). Regular browsers see nothing.
   function initDesktopPasskeys() {
     if (!inApp || !hasNativePasskey()) return;
     var box = document.getElementById("passkeys");
     if (!box || box.querySelector("[data-desktop-passkey]")) return;
     var api = window.__MIXTAPE_NATIVE_PASSKEY__;
     if (!api || typeof api.status !== "function") return;
-    Promise.resolve().then(function () { return api.status(); }).then(function (st) {
-      if (!st || st.available === false) return;
+    var keyIds = [];
+    box.querySelectorAll("[data-key-id]").forEach(function (el) {
+      var id = el.getAttribute("data-key-id");
+      if (id) keyIds.push(id);
+    });
+    Promise.resolve().then(function () {
+      return keyIds.length ? api.status(keyIds) : api.status();
+    }).then(function (st) {
       if (box.querySelector("[data-desktop-passkey]")) return;
-      var hasCred = !!(st.hasCredential === true || (st.hasCredential === undefined && st.credentialCount > 0));
-      var label = backendLabel(st.backend || api.backend || "");
-      var row = document.createElement("div");
-      row.className = "setting-row";
-      var main = document.createElement("span");
-      main.className = "row-main";
-      var title = document.createElement("span");
-      if (hasCred) {
-        row.setAttribute("data-desktop-passkey", "ready");
-        title.className = "row-name plain";
-        title.textContent = label ? "This app has a passkey ready (" + label + ")" : "This app has a passkey ready";
-        main.appendChild(title);
-        row.appendChild(main);
-      } else {
-        row.setAttribute("data-desktop-passkey", "prompt");
-        title.className = "row-name";
-        title.textContent = "Mixtape Desktop passkey";
-        var desc = document.createElement("span");
-        desc.className = "row-desc";
-        desc.textContent = "Sign updates and changes right inside Mixtape Desktop without opening your browser.";
-        main.append(title, desc);
-        var btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "button-ink button-small";
-        btn.setAttribute("data-desktop-enrol", "");
-        btn.textContent = "Add this app as a passkey";
-        btn.addEventListener("click", function () {
-          var nameInput = box.querySelector('[name="name"]');
-          if (nameInput) {
-            if (!nameInput.value.trim()) nameInput.value = "Mixtape Desktop";
-            nameInput.focus();
-          }
-          var enrolBtn = box.querySelector('[data-action="enrol"]');
-          if (enrolBtn && !enrolBtn.disabled) enrolBtn.click();
-        });
-        row.append(main, btn);
-      }
-      var enrolBtn = box.querySelector('[data-action="enrol"]');
-      var addRow = enrolBtn ? enrolBtn.closest(".setting-row") : null;
-      if (addRow && addRow.parentNode === box) box.insertBefore(row, addRow);
-      else box.appendChild(row);
+      renderDesktopPasskeyRow(box, api, st, keyIds);
     }).catch(function () {});
   }
 
@@ -622,7 +724,7 @@
     }
     if (error) error.hidden = true;
     button.disabled = true;
-    var desktopBtn = action === "enrol" ? box.querySelector("[data-desktop-enrol]") : null;
+    var desktopBtn = action === "enrol" ? box.querySelector("[data-desktop-enrol], [data-desktop-upgrade]") : null;
     if (desktopBtn) desktopBtn.disabled = true;
     var run = action === "enrol" ? enrol : action === "send" ? sendButton : signIn;
     run(box, button).catch(function (e) {

@@ -18,6 +18,7 @@
     "allow-launch-cookie-browser",
     "allow-set-t3-overlay",
     "allow-hub-setup-checks",
-    "allow-open-hub-first-run"
+    "allow-open-hub-first-run",
+    "allow-install-linux-passkey-helper"
   ]
 }

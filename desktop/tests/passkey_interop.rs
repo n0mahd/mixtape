@@ -514,7 +514,8 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
         serde_json::json!([
             "allow-passkey-status",
             "allow-passkey-create",
-            "allow-passkey-get"
+            "allow-passkey-get",
+            "allow-install-linux-passkey-helper"
         ])
     );
     let remote_urls = hub_cap["remote"]["urls"].as_array().unwrap();
