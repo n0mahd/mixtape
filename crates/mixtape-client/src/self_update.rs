@@ -313,6 +313,13 @@ pub fn consider(
 /// Brings the installed mxtp to `req.expected`, as the module explains.
 #[must_use]
 pub fn update(req: &Request, source: &dyn Source) -> Outcome {
+    update_with_post_swap(req, source, &|| restart_services_if_live_home(req.layout))
+}
+
+/// Like [`update`], running `on_settled` once a swap is verified and settled (or when a
+/// previously interrupted `Pending` swap settles on the next pass).
+#[must_use]
+pub fn update_with_post_swap(req: &Request, source: &dyn Source, on_settled: &dyn Fn()) -> Outcome {
     let layout = req.layout;
     let Some(running) = installed(layout) else {
         return Outcome::Idle;
@@ -326,7 +333,7 @@ pub fn update(req: &Request, source: &dyn Source) -> Outcome {
         // A swap whose first run was cut short (the machine stopped while it ran): the
         // build runs fine now, so it's settled. Written once.
         if let Some(r) = recorded.filter(|r| r.status == Status::Pending) {
-            let _ = settle(layout, r);
+            let _ = settle(layout, r, on_settled);
         }
         return Outcome::Idle;
     }
@@ -348,10 +355,16 @@ pub fn update(req: &Request, source: &dyn Source) -> Outcome {
         Ok(None) => return Outcome::Idle,
         Err(e) => return Outcome::fault(e),
     };
-    swap(req, source, &running, &running_sha)
+    swap(req, source, &running, &running_sha, on_settled)
 }
 
-fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -> Outcome {
+fn swap(
+    req: &Request,
+    source: &dyn Source,
+    running: &Path,
+    running_sha: &str,
+    on_settled: &dyn Fn(),
+) -> Outcome {
     let layout = req.layout;
     let expected = req.expected.sha256.as_str();
     let record = |status: Status, detail: Option<String>, at: Option<u64>| UpdateState {
@@ -421,7 +434,7 @@ fn swap(req: &Request, source: &dyn Source, running: &Path, running_sha: &str) -
         .status();
     match ran {
         Ok(status) if status.success() => {
-            let _ = settle(layout, record(Status::Pending, None, None));
+            let _ = settle(layout, record(Status::Pending, None, None), on_settled);
             Outcome::Updated
         }
         failed => {
@@ -454,13 +467,32 @@ fn problem(layout: &Layout, r: &UpdateState) -> Outcome {
     Outcome::Problem(said)
 }
 
-/// The swap held: recorded, and builds other than `current` and `previous` go.
-fn settle(layout: &Layout, mut r: UpdateState) -> Result<(), String> {
+/// The swap held: recorded, builds other than `current` and `previous` go, and any
+/// long-lived helper services (`mxtp-t3-overlay`) reload into the newly installed build.
+fn settle(layout: &Layout, mut r: UpdateState, on_settled: &dyn Fn()) -> Result<(), String> {
     r.status = Status::Ok;
     r.detail = None;
-    r.save(&layout.state)?;
-    prune(layout);
-    Ok(())
+    let saved = r.save(&layout.state);
+    if saved.is_ok() {
+        prune(layout);
+    }
+    on_settled();
+    saved
+}
+
+/// Best-effort restart of active long-lived user services (`mxtp-t3-overlay`) after a swap
+/// in the process's real `$HOME`. Isolated test layouts (tempdir homes) and callers setting
+/// `MIXTAPE_SKIP_SERVICE_RESTART` skip touching the host's service manager.
+fn restart_services_if_live_home(layout: &Layout) {
+    if std::env::var_os("MIXTAPE_SKIP_SERVICE_RESTART").is_some() {
+        return;
+    }
+    let is_live_home =
+        std::env::var_os("HOME").is_some_and(|h| Layout::new(Path::new(&h)).lib == layout.lib);
+    if !is_live_home {
+        return;
+    }
+    let _ = crate::t3_overlay::onboarding::restart_overlay_service_if_active();
 }
 
 /// The installed `mxtp`, resolved, when this layout put it there: the plain

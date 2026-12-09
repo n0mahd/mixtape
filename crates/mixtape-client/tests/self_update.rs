@@ -502,3 +502,112 @@ fn only_the_owners_signed_update_names_the_build() {
     assert_eq!(consider(&m, &manifest, &state), Outcome::Updated);
     assert_eq!(m.ran(), "B run --after-self-update\n");
 }
+
+#[test]
+fn post_swap_hook_runs_after_verified_swap_not_on_idle_or_failure() {
+    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let a = b"#!/bin/sh\n# build A\nexit 0\n".to_vec();
+    let m = Machine::new(&a);
+    let args = vec!["run".to_owned(), "--after-self-update".to_owned()];
+
+    let calls = Cell::new(0u32);
+    let seen_current_at_hook: std::cell::RefCell<Option<Vec<u8>>> = std::cell::RefCell::new(None);
+    let run = |expected: &ClientBuild, from: &Serves, now: u64| {
+        self_update::update_with_post_swap(
+            &Request {
+                layout: &m.layout,
+                target: "linux-x86_64",
+                expected,
+                child_args: &args,
+                now,
+            },
+            from,
+            &|| {
+                calls.set(calls.get() + 1);
+                *seen_current_at_hook.borrow_mut() = fs::read(m.layout.current()).ok();
+            },
+        )
+    };
+
+    // 1. Idle (already on A): hook does NOT fire.
+    assert_eq!(run(&build(&a), &Serves::new(&a), NOW), Outcome::Idle);
+    assert_eq!(calls.get(), 0);
+
+    // 2. Hash mismatch (Refused): hook does NOT fire.
+    let b_bytes = program("B", answers(), &m.mark, 0);
+    let b = build(&b_bytes);
+    assert!(matches!(
+        run(&b, &Serves::new(b"wrong bytes"), NOW),
+        Outcome::Problem(_)
+    ));
+    assert_eq!(calls.get(), 0);
+
+    // 3. First-run failure (RolledBack): hook does NOT fire.
+    let bad_bytes = program("BAD", answers(), &m.mark, 7);
+    assert!(matches!(
+        run(
+            &build(&bad_bytes),
+            &Serves::new(&bad_bytes),
+            NOW + RETRY_REFUSED_SECS
+        ),
+        Outcome::Problem(_)
+    ));
+    assert_eq!(calls.get(), 0);
+
+    // 4. Verified swap to B: hook fires exactly ONCE, after `current` already points to B.
+    assert_eq!(
+        run(&b, &Serves::new(&b_bytes), NOW + RETRY_REFUSED_SECS),
+        Outcome::Updated
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        seen_current_at_hook.borrow().as_deref(),
+        Some(b_bytes.as_slice()),
+        "`current` must already point to the new binary when the post-swap restart hook runs"
+    );
+}
+
+#[test]
+fn post_swap_hook_runs_once_when_interrupted_pending_swap_settles() {
+    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let a = b"#!/bin/sh\n# build A\nexit 0\n".to_vec();
+    let m = Machine::new(&a);
+    let args = vec!["run".to_owned(), "--after-self-update".to_owned()];
+
+    let b_bytes = program("B", answers(), &m.mark, 0);
+    let b = build(&b_bytes);
+    assert_eq!(m.update(&b, &Serves::new(&b_bytes), NOW), Outcome::Updated);
+
+    // Simulate a swap whose first run was interrupted while Pending.
+    let pending = UpdateState {
+        from_sha256: sha(&a),
+        target_sha256: b.sha256.clone(),
+        status: Status::Pending,
+        detail: None,
+        at: None,
+    };
+    fs::write(&m.layout.state, serde_json::to_vec(&pending).unwrap()).unwrap();
+
+    let calls = Cell::new(0u32);
+    let run = |now: u64| {
+        self_update::update_with_post_swap(
+            &Request {
+                layout: &m.layout,
+                target: "linux-x86_64",
+                expected: &b,
+                child_args: &args,
+                now,
+            },
+            &Serves::new(&b_bytes),
+            &|| calls.set(calls.get() + 1),
+        )
+    };
+
+    assert_eq!(run(NOW + 60), Outcome::Idle);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(m.record().status, Status::Ok);
+
+    // Subsequent idle pass does NOT fire hook again.
+    assert_eq!(run(NOW + 120), Outcome::Idle);
+    assert_eq!(calls.get(), 1);
+}

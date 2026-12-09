@@ -428,8 +428,16 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
     assert!(!js_text.contains("__MIXTAPE_API_TOKEN__"));
     assert!(js_text.contains("-webkit-app-region: no-drag"));
     assert!(js_text.contains("app-region: no-drag"));
-    assert!(js_text.contains("top: 6px;"));
-    assert!(js_text.contains("right: 112px;"));
+    assert!(js_text.contains("var(--mx-dock-top,"));
+    assert!(js_text.contains("var(--mx-dock-right,"));
+    assert!(js_text.contains("syncDockPosition"));
+    assert!(js_text.contains("box-shadow: none;"));
+    assert!(js_text.contains(r#"this.pill.classList.toggle("mx-hidden", open)"#));
+    for color in [
+        "#0A0A0C", "#FFF4DC", "#FF4436", "#FF8A1F", "#FFB800", "#3DBE7A", "#3EC6E0",
+    ] {
+        assert!(js_text.contains(color), "missing brand color {color}");
+    }
     assert!(js_text.contains(r#"addEventListener("click""#));
     assert!(!js_text.contains("POS_KEY"));
     assert!(!js_text.contains("enablePillDrag"));
