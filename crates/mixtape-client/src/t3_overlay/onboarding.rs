@@ -877,6 +877,135 @@ fn probe_service(home: &Path) -> (bool, ServiceStatus) {
     }
 }
 
+/// Outcome of attempting to restart the `mxtp-t3-overlay` user service after a self-update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceRestartOutcome {
+    /// The service was already active and was asked to restart onto the new binary.
+    Restarted,
+    /// The service is not installed or not currently active; nothing was started.
+    NotActive,
+    /// The service manager was unavailable or returned a non-fatal error.
+    Unavailable,
+}
+
+fn run_cmd_raw(program: &str, args: &[&str]) -> std::io::Result<(Option<i32>, String, String)> {
+    let out = Command::new(program).args(args).output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Ok((out.status.code(), stdout, stderr))
+}
+
+/// Best-effort, non-fatal restart of the `mxtp-t3-overlay` background service ONLY when its
+/// user service unit/plist is installed under `home` and the service is already active (never
+/// starts a disabled or stopped service, and never spawns `systemctl`/`launchctl` when no
+/// unit/plist exists under `home`).
+///
+/// Called by `self_update` once `~/.local/lib/mixtape/current` has been atomically swapped and
+/// verified so a long-running overlay proxy reloads into the newly installed `mxtp` build.
+#[must_use]
+pub fn restart_overlay_service_if_active(home: &Path) -> ServiceRestartOutcome {
+    restart_overlay_service_if_active_with(home, run_cmd_raw)
+}
+
+fn restart_overlay_service_if_active_with<F>(home: &Path, run: F) -> ServiceRestartOutcome
+where
+    F: FnMut(&str, &[&str]) -> std::io::Result<(Option<i32>, String, String)>,
+{
+    if cfg!(target_os = "macos") {
+        if !launchd_plist_path(home).exists() {
+            return ServiceRestartOutcome::NotActive;
+        }
+        restart_launchd_with(run)
+    } else {
+        if !systemd_unit_path(home).exists() {
+            return ServiceRestartOutcome::NotActive;
+        }
+        restart_systemd_with(run)
+    }
+}
+
+fn restart_systemd_with<F>(mut run: F) -> ServiceRestartOutcome
+where
+    F: FnMut(&str, &[&str]) -> std::io::Result<(Option<i32>, String, String)>,
+{
+    match run(
+        "systemctl",
+        &["--user", "is-active", "--quiet", SYSTEMD_UNIT_NAME],
+    ) {
+        Ok((Some(0), _, _)) => {}
+        // systemd exit codes: 3 = inactive/dead/activating, 4 = unit not found.
+        Ok((Some(3 | 4), _, _)) => return ServiceRestartOutcome::NotActive,
+        // Missing `systemctl` or unreachable user bus (e.g. exit 1 in containers/headless).
+        Ok(_) | Err(_) => return ServiceRestartOutcome::Unavailable,
+    }
+
+    match run(
+        "systemctl",
+        &["--user", "try-restart", "--no-block", SYSTEMD_UNIT_NAME],
+    ) {
+        Ok((Some(0), _, _)) => ServiceRestartOutcome::Restarted,
+        Ok((code, stdout, stderr)) => {
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            eprintln!(
+                "mxtp: couldn't restart {SYSTEMD_UNIT_NAME} after self-update (exit {code:?}): {detail}"
+            );
+            ServiceRestartOutcome::Unavailable
+        }
+        Err(e) => {
+            eprintln!("mxtp: couldn't restart {SYSTEMD_UNIT_NAME} after self-update: {e}");
+            ServiceRestartOutcome::Unavailable
+        }
+    }
+}
+
+fn restart_launchd_with<F>(mut run: F) -> ServiceRestartOutcome
+where
+    F: FnMut(&str, &[&str]) -> std::io::Result<(Option<i32>, String, String)>,
+{
+    let uid = match run("id", &["-u"]) {
+        Ok((Some(0), out, _)) if !out.is_empty() && out.bytes().all(|b| b.is_ascii_digit()) => out,
+        _ => return ServiceRestartOutcome::Unavailable,
+    };
+
+    let mut saw_launchctl = false;
+    for domain in ["gui", "user"] {
+        let target = format!("{domain}/{uid}/{LAUNCHD_LABEL}");
+        match run("launchctl", &["print", &target]) {
+            Ok((Some(0), out, _)) => {
+                saw_launchctl = true;
+                if out.contains("state = running") {
+                    return match run("launchctl", &["kickstart", "-k", &target]) {
+                        Ok((Some(0), _, _)) => ServiceRestartOutcome::Restarted,
+                        Ok((code, stdout, stderr)) => {
+                            let detail = if stderr.is_empty() { stdout } else { stderr };
+                            eprintln!(
+                                "mxtp: couldn't restart {LAUNCHD_LABEL} after self-update (exit {code:?}): {detail}"
+                            );
+                            ServiceRestartOutcome::Unavailable
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "mxtp: couldn't restart {LAUNCHD_LABEL} after self-update: {e}"
+                            );
+                            ServiceRestartOutcome::Unavailable
+                        }
+                    };
+                }
+            }
+            Ok(_) => {
+                saw_launchctl = true;
+            }
+            Err(_) => return ServiceRestartOutcome::Unavailable,
+        }
+    }
+
+    if saw_launchctl {
+        ServiceRestartOutcome::NotActive
+    } else {
+        ServiceRestartOutcome::Unavailable
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,5 +1286,197 @@ mod tests {
         assert_eq!(s1.url, "http://127.0.0.1:48999");
         assert_eq!(s1.fingerprint.as_deref(), Some(id.fingerprint()));
         assert!(s1.desktop_configured);
+    }
+
+    #[test]
+    fn restart_systemd_restarts_only_when_active_and_ignores_errors() {
+        // Active unit -> issues `try-restart --no-block` and returns Restarted.
+        let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+        let out = restart_systemd_with(|prog, args| {
+            calls.push((
+                prog.to_owned(),
+                args.iter().map(|s| (*s).to_owned()).collect(),
+            ));
+            Ok((Some(0), String::new(), String::new()))
+        });
+        assert_eq!(out, ServiceRestartOutcome::Restarted);
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "systemctl".to_owned(),
+                    vec![
+                        "--user".to_owned(),
+                        "is-active".to_owned(),
+                        "--quiet".to_owned(),
+                        SYSTEMD_UNIT_NAME.to_owned(),
+                    ],
+                ),
+                (
+                    "systemctl".to_owned(),
+                    vec![
+                        "--user".to_owned(),
+                        "try-restart".to_owned(),
+                        "--no-block".to_owned(),
+                        SYSTEMD_UNIT_NAME.to_owned(),
+                    ],
+                ),
+            ]
+        );
+
+        // Inactive (exit 3) or missing unit (exit 4) -> never calls try-restart.
+        for exit_code in [3, 4] {
+            let mut inactive_calls = Vec::new();
+            let out = restart_systemd_with(|prog, args| {
+                inactive_calls.push((prog.to_owned(), args.join(" ")));
+                Ok((Some(exit_code), String::new(), String::new()))
+            });
+            assert_eq!(out, ServiceRestartOutcome::NotActive);
+            assert_eq!(inactive_calls.len(), 1);
+        }
+
+        // No user D-Bus (exit 1) or missing systemctl binary -> Unavailable, never panics.
+        let out = restart_systemd_with(|_, _| {
+            Ok((
+                Some(1),
+                String::new(),
+                "Failed to connect to user scope bus".to_owned(),
+            ))
+        });
+        assert_eq!(out, ServiceRestartOutcome::Unavailable);
+
+        let out = restart_systemd_with(|_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "systemctl not found",
+            ))
+        });
+        assert_eq!(out, ServiceRestartOutcome::Unavailable);
+
+        // Active, but try-restart fails -> non-fatal Unavailable.
+        let mut step = 0;
+        let out = restart_systemd_with(|_, _| {
+            step += 1;
+            if step == 1 {
+                Ok((Some(0), String::new(), String::new()))
+            } else {
+                Ok((Some(1), String::new(), "bus closed".to_owned()))
+            }
+        });
+        assert_eq!(out, ServiceRestartOutcome::Unavailable);
+    }
+
+    #[test]
+    fn restart_launchd_kickstarts_only_when_running_and_ignores_errors() {
+        // Loaded and running under gui/<uid> -> kickstarts -k and returns Restarted.
+        let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+        let out = restart_launchd_with(|prog, args| {
+            calls.push((
+                prog.to_owned(),
+                args.iter().map(|s| (*s).to_owned()).collect(),
+            ));
+            match prog {
+                "id" => Ok((Some(0), "501".to_owned(), String::new())),
+                "launchctl" if args[0] == "print" => Ok((
+                    Some(0),
+                    "gui/501/dev.mxtp.t3-overlay = {\n\tstate = running\n}".to_owned(),
+                    String::new(),
+                )),
+                "launchctl" if args[0] == "kickstart" => {
+                    Ok((Some(0), String::new(), String::new()))
+                }
+                _ => unreachable!("unexpected command: {prog} {args:?}"),
+            }
+        });
+        assert_eq!(out, ServiceRestartOutcome::Restarted);
+        assert_eq!(
+            calls,
+            vec![
+                ("id".to_owned(), vec!["-u".to_owned()]),
+                (
+                    "launchctl".to_owned(),
+                    vec!["print".to_owned(), format!("gui/501/{LAUNCHD_LABEL}"),],
+                ),
+                (
+                    "launchctl".to_owned(),
+                    vec![
+                        "kickstart".to_owned(),
+                        "-k".to_owned(),
+                        format!("gui/501/{LAUNCHD_LABEL}"),
+                    ],
+                ),
+            ]
+        );
+
+        // Loaded but not running / not loaded -> never calls kickstart.
+        let mut called_kickstart = false;
+        let out = restart_launchd_with(|prog, args| match prog {
+            "id" => Ok((Some(0), "501".to_owned(), String::new())),
+            "launchctl" if args[0] == "print" => Ok((
+                Some(113),
+                String::new(),
+                "Could not find service".to_owned(),
+            )),
+            "launchctl" if args[0] == "kickstart" => {
+                called_kickstart = true;
+                Ok((Some(0), String::new(), String::new()))
+            }
+            _ => unreachable!(),
+        });
+        assert_eq!(out, ServiceRestartOutcome::NotActive);
+        assert!(!called_kickstart);
+
+        // Missing launchctl -> Unavailable, non-fatal.
+        let out = restart_launchd_with(|prog, _| match prog {
+            "id" => Ok((Some(0), "501".to_owned(), String::new())),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "launchctl not found",
+            )),
+        });
+        assert_eq!(out, ServiceRestartOutcome::Unavailable);
+    }
+
+    #[test]
+    fn restart_overlay_service_skips_service_manager_when_unit_or_plist_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // No systemd unit / launchd plist under `home` -> never invokes service manager at all.
+        let out = restart_overlay_service_if_active_with(home, |prog, args| {
+            panic!(
+                "must not spawn `{prog} {}` when service file is absent",
+                args.join(" ")
+            );
+        });
+        assert_eq!(out, ServiceRestartOutcome::NotActive);
+
+        // Once the platform service definition exists under `home`, the runner IS invoked.
+        let service_file = if cfg!(target_os = "macos") {
+            launchd_plist_path(home)
+        } else {
+            systemd_unit_path(home)
+        };
+        std::fs::create_dir_all(service_file.parent().unwrap()).unwrap();
+        std::fs::write(&service_file, b"unit").unwrap();
+
+        let mut called = 0usize;
+        let out = restart_overlay_service_if_active_with(home, |prog, args| {
+            called += 1;
+            match prog {
+                "id" => Ok((Some(0), "501".to_owned(), String::new())),
+                "launchctl" if args.first() == Some(&"print") => Ok((
+                    Some(0),
+                    "gui/501/dev.mxtp.t3-overlay = {\n\tstate = running\n}".to_owned(),
+                    String::new(),
+                )),
+                _ => Ok((Some(0), String::new(), String::new())),
+            }
+        });
+        assert_eq!(out, ServiceRestartOutcome::Restarted);
+        assert!(
+            called >= 2,
+            "expected service-manager check + restart, got {called}"
+        );
     }
 }

@@ -59,9 +59,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       --btn-ink-fg: #FFF4DC;
       --btn-ink-border: #121114;
       --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1.5px 0 #070709, 0 3px 6px rgba(0, 0, 0, 0.22);
-      --pill-bg: linear-gradient(180deg, #FAF8F3, #ECE8DF);
-      --pill-border: #C4C0B6;
-      --pill-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 4px 16px rgba(23, 23, 26, 0.16), 0 1px 2px rgba(23, 23, 26, 0.12);
+      --dock-bg: #F3F1EC;
+      --dock-bg-hover: #EAE7DF;
+      --dock-bg-active: #E1DDD3;
+      --dock-border: #D5D1C7;
+      --dock-border-hover: #BDB8AC;
       --code-bg: #17171A;
       --code-fg: #EDEAE4;
       --backdrop: rgba(13, 12, 16, 0.32);
@@ -113,9 +115,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       --btn-ink-fg: #0A0A0C;
       --btn-ink-border: #FFF4DC;
       --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1.5px 0 #09090B, 0 3px 6px rgba(0, 0, 0, 0.45);
-      --pill-bg: linear-gradient(180deg, #24232B, #19181F);
-      --pill-border: #383742;
-      --pill-shadow: inset 0 1px 0 rgba(255, 244, 220, 0.10), 0 6px 20px rgba(0, 0, 0, 0.55), 0 1px 2px rgba(0, 0, 0, 0.5);
+      --dock-bg: #1A1920;
+      --dock-bg-hover: #24232C;
+      --dock-bg-active: #2D2C37;
+      --dock-border: #2F2E38;
+      --dock-border-hover: #42404E;
       --code-bg: #0A0A0C;
       --code-fg: #EDEAE4;
       --backdrop: rgba(5, 5, 8, 0.52);
@@ -125,43 +129,56 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       box-sizing: border-box;
     }
 
-    /* Pinned Top-Right Header Pill (sits cleanly beside T3 Code's right-hand toolbar icons) */
+    /* Header-Docked Mixtape Toolbar Button (flush inside T3 Code's topbar, non-floating, non-draggable) */
     .mx-pill {
       pointer-events: auto;
       -webkit-app-region: no-drag;
       app-region: no-drag;
       position: fixed;
-      top: 6px;
-      right: 112px;
+      top: var(--mx-dock-top, 13px);
+      right: var(--mx-dock-right, 112px);
+      z-index: 1;
       display: inline-flex;
       align-items: center;
-      gap: 7px;
-      height: 28px;
-      padding: 0 10px 0 8px;
-      border-radius: 999px;
-      border: 1px solid var(--pill-border);
-      background: var(--pill-bg);
-      box-shadow: var(--pill-shadow);
+      gap: 6px;
+      height: 26px;
+      padding: 0 8px 0 6px;
+      border-radius: 6px;
+      border: 1px solid var(--dock-border);
+      background: var(--dock-bg);
+      box-shadow: none;
       color: var(--ink);
       font-family: var(--ui);
       font-size: 12px;
-      font-weight: 600;
+      font-weight: 500;
       letter-spacing: -0.01em;
+      line-height: 1;
       cursor: pointer;
       user-select: none;
-      transition: transform 120ms cubic-bezier(.2,.8,.2,1), border-color 140ms ease, box-shadow 140ms ease;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+    .mx-pill[data-compact="true"] {
+      padding: 0 6px;
+      gap: 5px;
+    }
+    .mx-pill[data-compact="true"] .mx-pill-label {
+      display: none;
     }
     .mx-pill:hover {
-      border-color: var(--hair-strong);
-      transform: translateY(-1px);
+      background: var(--dock-bg-hover);
+      border-color: var(--dock-border-hover);
     }
     .mx-pill:active {
-      transform: translateY(1px);
-      box-shadow: var(--key-active-shadow);
+      background: var(--dock-bg-active);
     }
     .mx-pill:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
+    }
+    .mx-root[data-open="true"] .mx-pill {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
     }
 
     .mx-stripes {
@@ -233,6 +250,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       app-region: no-drag;
       position: fixed;
       inset: 0;
+      z-index: 1;
       background: var(--backdrop);
       opacity: 0;
       transition: opacity 180ms ease;
@@ -249,6 +267,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       top: 0;
       right: 0;
       bottom: 0;
+      z-index: 2;
       width: clamp(420px, 38vw, 560px);
       max-width: 100vw;
       background: var(--ground);
@@ -296,9 +315,19 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       gap: 8px;
       min-width: 0;
     }
+    .mx-brand-mark {
+      width: 24px;
+      height: 24px;
+      flex: none;
+      display: block;
+      border-radius: 5px;
+      box-shadow: 0 0 0 1px rgba(255, 244, 220, 0.14), 0 1px 2px rgba(0, 0, 0, 0.22);
+    }
     .mx-wordmark {
       font-family: var(--display);
-      font-size: 14px;
+      font-weight: 700;
+      font-size: 14.5px;
+      line-height: 1;
       letter-spacing: 0.04em;
       text-transform: uppercase;
       color: var(--ink);
@@ -785,38 +814,45 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
   function cassetteMarkSvg() {
     const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("width", "20");
-    svg.setAttribute("height", "14");
-    svg.setAttribute("viewBox", "0 0 24 16");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("aria-hidden", "true");
-    const rect = document.createElementNS(ns, "rect");
-    rect.setAttribute("x", "1");
-    rect.setAttribute("y", "1");
-    rect.setAttribute("width", "22");
-    rect.setAttribute("height", "14");
-    rect.setAttribute("rx", "2.5");
-    rect.setAttribute("stroke", "currentColor");
-    rect.setAttribute("stroke-width", "1.7");
-    svg.appendChild(rect);
-    for (const cx of ["7.5", "16.5"]) {
-      const c = document.createElementNS(ns, "circle");
-      c.setAttribute("cx", cx);
-      c.setAttribute("cy", "8");
-      c.setAttribute("r", "2.1");
-      c.setAttribute("stroke", "currentColor");
-      c.setAttribute("stroke-width", "1.5");
-      svg.appendChild(c);
+    const svgEl = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, String(v));
+      }
+      return node;
+    };
+
+    const svg = svgEl("svg", {
+      class: "mx-brand-mark",
+      width: "24",
+      height: "24",
+      viewBox: "0 0 64 64",
+      fill: "none",
+      "aria-hidden": "true",
+    });
+
+    // Official Mixtape dark-bezel 5-stripe cassette emblem (matches assets/logo/mixtape-icon.svg).
+    svg.appendChild(svgEl("rect", { width: "64", height: "64", rx: "14", fill: "#0A0A0C" }));
+    svg.appendChild(
+      svgEl("rect", { x: "7", y: "14", width: "50", height: "36", rx: "4", fill: "#FFF4DC" }),
+    );
+    const stripes = [
+      { y: "17.5", fill: "#FF4436" },
+      { y: "20.8", fill: "#FF8A1F" },
+      { y: "24.1", fill: "#FFB800" },
+      { y: "27.4", fill: "#3DBE7A" },
+      { y: "30.7", fill: "#3EC6E0" },
+    ];
+    for (const s of stripes) {
+      svg.appendChild(
+        svgEl("rect", { x: "7", y: s.y, width: "50", height: "2.6", fill: s.fill }),
+      );
     }
-    const line = document.createElementNS(ns, "line");
-    line.setAttribute("x1", "9.8");
-    line.setAttribute("y1", "8");
-    line.setAttribute("x2", "14.2");
-    line.setAttribute("y2", "8");
-    line.setAttribute("stroke", "currentColor");
-    line.setAttribute("stroke-width", "1.4");
-    svg.appendChild(line);
+    svg.appendChild(
+      svgEl("rect", { x: "17", y: "36", width: "30", height: "10", rx: "5", fill: "#0A0A0C" }),
+    );
+    svg.appendChild(svgEl("circle", { cx: "24.5", cy: "41", r: "3.2", fill: "#FFF4DC" }));
+    svg.appendChild(svgEl("circle", { cx: "39.5", cy: "41", r: "3.2", fill: "#FFF4DC" }));
     return svg;
   }
 
@@ -1053,12 +1089,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       style.textContent = CSS;
       this.shadow.appendChild(style);
 
-      this.root = el("div", { class: "mx-root", "data-theme": detectTheme() });
+      this.root = el("div", {
+        class: "mx-root",
+        "data-theme": detectTheme(),
+        "data-open": "false",
+      });
       this.shadow.appendChild(this.root);
 
       this.buildShell();
       this.attachHost();
       this.bindGlobalEvents();
+      this.scheduleDockSync();
       this.refreshStatus();
       this.pollTimer = window.setInterval(() => this.refreshStatus(), 30000);
     }
@@ -1071,17 +1112,194 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       if (!document.body.contains(this.host)) {
         document.body.appendChild(this.host);
       }
+      this.scheduleDockSync();
+    }
+
+    findTopHeader() {
+      const isVisibleBar = (el, minW, minH, maxTop) => {
+        if (!el || !this.isNodeVisible(el)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= minW && r.height >= minH && r.height <= 76 && r.top >= -2 && r.top <= maxTop;
+      };
+      const chatHeader = document.querySelector("header[data-chat-header]");
+      if (isVisibleBar(chatHeader, 120, 24, 24)) {
+        return chatHeader;
+      }
+      for (const cand of document.querySelectorAll("header")) {
+        if (isVisibleBar(cand, 180, 28, 20)) {
+          return cand;
+        }
+      }
+      // When the right panel is maximized, `header[data-chat-header]` collapses to width 0
+      // and `[data-right-panel-tabbar]` becomes the visible top bar.
+      const tabbar = document.querySelector("[data-right-panel-tabbar]");
+      if (isVisibleBar(tabbar, 120, 24, 24)) {
+        return tabbar;
+      }
+      return null;
+    }
+
+    isNodeVisible(node) {
+      let cur = node;
+      while (cur && cur.nodeType === 1) {
+        if (cur.inert || cur.hasAttribute("inert") || cur.getAttribute("aria-hidden") === "true") {
+          return false;
+        }
+        const cs = getComputedStyle(cur);
+        if (
+          cs.display === "none" ||
+          cs.visibility === "hidden" ||
+          Number.parseFloat(cs.opacity) === 0
+        ) {
+          return false;
+        }
+        if (cur === document.body) break;
+        cur = cur.parentElement;
+      }
+      return true;
+    }
+
+    parsePxCssVar(el, name) {
+      const raw = getComputedStyle(el).getPropertyValue(name).trim();
+      if (!raw) return 0;
+      const n = Number.parseFloat(raw);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    }
+
+    scheduleDockSync() {
+      if (this._dockRaf) return;
+      this._dockRaf = window.requestAnimationFrame(() => {
+        this._dockRaf = null;
+        this.syncDockPosition();
+      });
+    }
+
+    syncDockPosition() {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const pillH = 26;
+      const header = this.findTopHeader();
+      const titlebarControls = document.querySelector("[data-workspace-titlebar-controls]");
+
+      if (this._headerResizeObserver) {
+        if (header !== this._dockHeader) {
+          if (this._dockHeader) this._headerResizeObserver.unobserve(this._dockHeader);
+          this._dockHeader = header;
+          if (header) this._headerResizeObserver.observe(header);
+        }
+        if (titlebarControls !== this._dockControls) {
+          if (this._dockControls) this._headerResizeObserver.unobserve(this._dockControls);
+          this._dockControls = titlebarControls;
+          if (titlebarControls) this._headerResizeObserver.observe(titlebarControls);
+        }
+      }
+
+      let barTop = 0;
+      let barHeight = 52;
+      let barLeft = 0;
+      let barRight = vw;
+
+      if (header) {
+        const r = header.getBoundingClientRect();
+        barTop = Math.max(0, r.top);
+        barHeight = r.height;
+        barLeft = Math.max(0, r.left);
+        barRight = Math.min(vw, r.right);
+      } else {
+        const parsed = this.parsePxCssVar(document.documentElement, "--workspace-topbar-height");
+        if (parsed >= 32 && parsed <= 72) {
+          barHeight = parsed;
+        }
+      }
+
+      const barBottom = barTop + barHeight;
+      const top = Math.max(4, Math.round(barTop + (barHeight - pillH) / 2));
+
+      // Seat flush to the left of T3's right-hand header controls without ever overlapping them.
+      const barCenter = barLeft + (barRight - barLeft) * 0.45;
+      let rightObstacleLeft = barRight;
+      let foundRightControl = false;
+
+      const considerObstacle = (node) => {
+        if (!node || this.host.contains(node)) return;
+        if (node.closest('[inert], [aria-hidden="true"]')) return;
+        if (!this.isNodeVisible(node)) return;
+        const r = node.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return;
+        if (r.bottom <= barTop + 2 || r.top >= barBottom - 2) return;
+        if (r.right > barRight + 8 || r.left < barCenter) return;
+        if (node.closest('nav, ol, [data-slot="workspace-breadcrumb-text"], h1, h2')) return;
+        if (r.left < rightObstacleLeft) {
+          rightObstacleLeft = r.left;
+          foundRightControl = true;
+        }
+      };
+
+      for (const ctrl of document.querySelectorAll(
+        '[data-workspace-titlebar-controls] button, [data-workspace-titlebar-controls] [role="button"], [data-panel-layout-controls], [data-right-panel-toggle]',
+      )) {
+        considerObstacle(ctrl);
+      }
+      if (header) {
+        for (const ctrl of header.querySelectorAll('button, a, [role="button"]')) {
+          considerObstacle(ctrl);
+        }
+      }
+
+      // Respect Electron WCO native-controls right inset (e.g. ~140px) without hard-clamping to 24px.
+      const maxInset = Math.max(24, Math.floor((barRight - barLeft) * 0.4));
+      let fallbackInset;
+      if (header) {
+        const pr = Number.parseFloat(getComputedStyle(header).paddingRight) || 12;
+        fallbackInset = Math.max(12, Math.min(pr, maxInset));
+      } else {
+        const nativeInset = this.parsePxCssVar(
+          document.documentElement,
+          "--workspace-native-controls-inset",
+        );
+        const controlsRight = this.parsePxCssVar(
+          document.documentElement,
+          "--workspace-controls-right",
+        );
+        fallbackInset = Math.max(16, Math.min(Math.max(nativeInset, controlsRight), maxInset));
+      }
+
+      let rightEdge = foundRightControl ? rightObstacleLeft - 8 : barRight - fallbackInset;
+      if (foundRightControl && barRight >= vw - 4) {
+        rightEdge = Math.min(rightEdge, barRight - fallbackInset);
+      }
+
+      // Detect tight horizontal room beside left-side title/breadcrumbs and switch to compact icon mode.
+      let leftContentRight = barLeft + 12;
+      if (header) {
+        for (const leftEl of header.querySelectorAll(
+          'ol > li, h1, h2, [data-slot="workspace-breadcrumb-text"]',
+        )) {
+          if (!this.isNodeVisible(leftEl)) continue;
+          const r = leftEl.getBoundingClientRect();
+          if (r.width > 0 && r.bottom > barTop && r.top < barBottom && r.left < rightEdge) {
+            leftContentRight = Math.max(leftContentRight, Math.min(r.right, rightEdge));
+          }
+        }
+      }
+
+      const available = rightEdge - leftContentRight;
+      const compact = available < 112 || barRight - barLeft < 520;
+      const right = Math.max(8, Math.round(vw - rightEdge));
+
+      this.root.style.setProperty("--mx-dock-top", `${top}px`);
+      this.root.style.setProperty("--mx-dock-right", `${right}px`);
+      this.pill.setAttribute("data-compact", compact ? "true" : "false");
     }
 
     buildShell() {
-      // Pinned top-right header pill
+      // Header-docked Mixtape toolbar button
       const stripes = el(
         "span",
         { class: "mx-stripes", "aria-hidden": "true" },
         TABS.map((t) => el("span", { class: "mx-stripe", style: { background: t.color } })),
       );
       this.pillLed = el("span", { class: "mx-led", "data-state": "offline" });
-      this.pillText = el("span", null, "Offline");
+      this.pillText = el("span", { class: "mx-pill-label" }, "Offline");
       this.pillBadge = el("span", { class: "mx-pill-badge mx-hidden" }, "0");
       this.pill = el(
         "button",
@@ -1221,12 +1439,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.body,
       );
 
+      this.root.appendChild(this.pill);
       this.root.appendChild(this.backdrop);
       this.root.appendChild(this.drawer);
-      this.root.appendChild(this.pill);
     }
 
     bindGlobalEvents() {
+      this._keyDockTimer = null;
       this._onKeydown = (e) => {
         if (e.key === "Escape" && this.state.open) {
           e.preventDefault();
@@ -1244,6 +1463,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             e.preventDefault();
             this.saveActiveItem();
           }
+        } else if (!this.state.open && (e.metaKey || e.ctrlKey || e.altKey)) {
+          // Re-dock promptly after keyboard shortcuts (e.g. right-panel toggle / maximize / sidebar).
+          this.scheduleDockSync();
+          if (this._keyDockTimer) window.clearTimeout(this._keyDockTimer);
+          this._keyDockTimer = window.setTimeout(() => {
+            this._keyDockTimer = null;
+            this.scheduleDockSync();
+          }, 120);
         }
       };
       window.addEventListener("keydown", this._onKeydown);
@@ -1261,6 +1488,40 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         attributeFilter: ["class", "data-theme", "style"],
       });
 
+      // Re-dock cleanly on viewport/header resizes, route changes, or panel toggles.
+      this._onResize = () => this.scheduleDockSync();
+      window.addEventListener("resize", this._onResize);
+      window.addEventListener("popstate", this._onResize);
+      window.addEventListener("hashchange", this._onResize);
+
+      this._clickDockTimer = null;
+      this._onWindowClick = (e) => {
+        if (this.host.contains(e.target)) return;
+        if (this._clickDockTimer) window.clearTimeout(this._clickDockTimer);
+        this._clickDockTimer = window.setTimeout(() => {
+          this._clickDockTimer = null;
+          this.scheduleDockSync();
+        }, 120);
+      };
+      window.addEventListener("click", this._onWindowClick, true);
+
+      this._dockHeader = null;
+      this._dockControls = null;
+      if (typeof ResizeObserver !== "undefined") {
+        this._headerResizeObserver = new ResizeObserver(() => this.scheduleDockSync());
+        this._headerResizeObserver.observe(document.documentElement);
+      }
+      // Lightweight fallback re-check if React mounts/unmounts a new route <header> or titlebar controls.
+      this._dockCheckTimer = window.setInterval(() => {
+        if (
+          !this._dockHeader ||
+          !this._dockHeader.isConnected ||
+          (this._dockControls && !this._dockControls.isConnected)
+        ) {
+          this.scheduleDockSync();
+        }
+      }, 1000);
+
       // Keep host mounted if T3's React ever re-renders document.body.
       this._reattachTimer = null;
       this._bodyObserver = new MutationObserver(() => {
@@ -1270,6 +1531,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           if (document.body && !document.body.contains(this.host)) {
             document.body.appendChild(this.host);
           }
+          this.scheduleDockSync();
         }, 120);
       });
       if (document.body) {
@@ -1285,11 +1547,34 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         window.clearInterval(this.pollTimer);
         this.pollTimer = null;
       }
+      if (this._dockCheckTimer) {
+        window.clearInterval(this._dockCheckTimer);
+        this._dockCheckTimer = null;
+      }
+      if (this._dockRaf) {
+        window.cancelAnimationFrame(this._dockRaf);
+        this._dockRaf = null;
+      }
+      if (this._clickDockTimer) {
+        window.clearTimeout(this._clickDockTimer);
+        this._clickDockTimer = null;
+      }
+      if (this._keyDockTimer) {
+        window.clearTimeout(this._keyDockTimer);
+        this._keyDockTimer = null;
+      }
       if (this._reattachTimer) {
         window.clearTimeout(this._reattachTimer);
         this._reattachTimer = null;
       }
       if (this._onKeydown) window.removeEventListener("keydown", this._onKeydown);
+      if (this._onResize) {
+        window.removeEventListener("resize", this._onResize);
+        window.removeEventListener("popstate", this._onResize);
+        window.removeEventListener("hashchange", this._onResize);
+      }
+      if (this._onWindowClick) window.removeEventListener("click", this._onWindowClick, true);
+      if (this._headerResizeObserver) this._headerResizeObserver.disconnect();
       if (this._mql && this._syncTheme) this._mql.removeEventListener("change", this._syncTheme);
       if (this._themeObserver) this._themeObserver.disconnect();
       if (this._bodyObserver) this._bodyObserver.disconnect();
@@ -1400,7 +1685,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     setOpen(open) {
       this.state.open = open;
+      this.root.setAttribute("data-open", open ? "true" : "false");
       this.pill.setAttribute("aria-expanded", open ? "true" : "false");
+      this.pill.setAttribute("aria-hidden", open ? "true" : "false");
+      this.pill.tabIndex = open ? -1 : 0;
+      this.pill.classList.toggle("mx-hidden", open);
       if (open) {
         this.root.setAttribute("data-theme", detectTheme());
         this.backdrop.classList.remove("mx-hidden");
@@ -1415,6 +1704,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.refreshStatus();
         this.loadTab(this.state.tab, false);
       } else {
+        this.scheduleDockSync();
         this.backdrop.classList.remove("open");
         this.drawer.classList.remove("open");
         window.setTimeout(() => {
