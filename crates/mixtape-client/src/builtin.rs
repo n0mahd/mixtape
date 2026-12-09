@@ -72,7 +72,9 @@ mod tests {
         for needle in [
             "upsert_skill",
             "add_skill_from_github",
+            "request_secret_link",
             "mxtp skills add",
+            "mxtp mcp secrets set",
             "{secret:",
         ] {
             assert!(SKILL_MD.contains(needle), "missing {needle}");

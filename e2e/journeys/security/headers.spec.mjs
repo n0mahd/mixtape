@@ -74,7 +74,7 @@ test("pages render in the browser with no CSP violation", async ({ owner }) => {
   // subsetted fonts, build-time compressed assets, and lean desktop bundle").
   await expect(owner.locator('meta[name="htmx-config"]')).toHaveCount(0);
   const scripts = await owner.evaluate(() => [...document.scripts].map((s) => new URL(s.src).pathname.split("/").pop()));
-  expect(scripts.sort()).toEqual(["mixtape.js", "optimistic.js", "passkey.js"]);
+  expect(scripts.sort()).toEqual(["home-tip.js", "mixtape.js", "optimistic.js", "passkey.js"]);
   expect(await owner.evaluate(() => typeof window.htmx)).toBe("undefined");
   await shot(owner, "front page under the strict CSP");
 });

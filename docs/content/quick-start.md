@@ -60,6 +60,9 @@ curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 
 The installer downloads the matching `mxtp` binary from your hub, verifies its SHA-256 digest, pairs the machine, prints a dry-run plan of what it will link, runs the first pass, and starts both the background timer and `mxtp wake` for instant updates.
 
+> [!TIP]
+> **Let an agent import and clean up for you:** once a machine is paired, ask any connected coding agent: *"Use `$mixtape` to import my outside skills, notes, hooks, and MCPs and clean up anything flagged on my hub."* If a skill or note holds a hardcoded secret, `$mixtape` guides your agent to strip it out, send you a one-time `request_secret_link` (or `mxtp mcp secrets set <name>`) to store the real secret under **MCP → Secrets**, and re-import the cleaned item.
+
 ## 4. Test an edit
 
 1. In the hub, open **Skills** (or **Instructions**) and edit an item, then press **Save**.

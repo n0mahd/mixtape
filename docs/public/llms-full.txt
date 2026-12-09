@@ -101,6 +101,9 @@ curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 
 The installer downloads the matching `mxtp` binary from your hub, verifies its SHA-256 digest, pairs the machine, prints a dry-run plan of what it will link, runs the first pass, and starts both the background timer and `mxtp wake` for instant updates.
 
+> [!TIP]
+> **Let an agent import and clean up for you:** once a machine is paired, ask any connected coding agent: *"Use `$mixtape` to import my outside skills, notes, hooks, and MCPs and clean up anything flagged on my hub."* If a skill or note holds a hardcoded secret, `$mixtape` guides your agent to strip it out, send you a one-time `request_secret_link` (or `mxtp mcp secrets set <name>`) to store the real secret under **MCP → Secrets**, and re-import the cleaned item.
+
 ## 4. Test an edit
 
 1. In the hub, open **Skills** (or **Instructions**) and edit an item, then press **Save**.
@@ -676,7 +679,8 @@ mxtp skills scope deploy --global
 
 ## Importing skills and Tidy up
 
-- **Outside Mixtape:** the Skills page lists unmanaged skills found in your agents' home folders on the hub machine (and Local Mixtape lets you propose unmanaged skills from any other machine). Press **Import** (or `mxtp skills import`) to copy them into Mixtape.
+- **Outside Mixtape:** the Skills page lists unmanaged skills found in your agents' home folders on the hub machine (and Local Mixtape lets you propose unmanaged skills from any other machine). Press **Import** (or `mxtp skills import`) to copy them into Mixtape, or ask a connected agent to use `$mixtape` to import and clean up everything in **Home → To review**.
+- **Secrets in skills:** Mixtape refuses skills or notes containing hardcoded keys or tokens. When `$mixtape` hits a refusal, it guides your agent to strip the secret out (replacing it with an environment variable or `{secret:<name>}`), offer `request_secret_link` (or `mxtp mcp secrets set <name>`) so you move the real value into **MCP → Secrets** without pasting it into chat, and save the cleaned skill.
 - **Tidy up:** detects duplicate skills that exist in both Global and a project repo and lets you choose which copy to keep.
 
 ## Adding skills from GitHub and auto-updates

@@ -35,3 +35,28 @@ test("no identity, no entry", async ({ world }) => {
   const res = await rawRequest(world, { path: "/" });
   expect(res.status).toBe(403);
 });
+
+test("home agent cleanup tip copies prompt and dismisses once", async ({ owner }) => {
+  await owner.goto("/");
+  await owner.evaluate(() => localStorage.removeItem("mixtape.homeAgentTipDismissed"));
+  await owner.reload();
+  try {
+    const tip = owner.locator("[data-home-tip]");
+    await expect(tip).toBeVisible();
+    await owner.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    const copyBtn = tip.locator("[data-home-tip-copy]");
+    await copyBtn.click();
+    await expect(copyBtn).toHaveText("Copied");
+    const copied = await owner.evaluate(() => navigator.clipboard.readText());
+    expect(copied).toContain("Use $mixtape to import my outside skills");
+
+    await tip.locator("[data-home-tip-dismiss]").click();
+    await expect(tip).toBeHidden();
+    expect(await owner.evaluate(() => localStorage.getItem("mixtape.homeAgentTipDismissed"))).toBe("1");
+
+    await owner.reload();
+    await expect(tip).toBeHidden();
+  } finally {
+    await owner.evaluate(() => localStorage.removeItem("mixtape.homeAgentTipDismissed"));
+  }
+});
