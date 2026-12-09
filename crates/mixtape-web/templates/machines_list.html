@@ -39,7 +39,7 @@
       {% if c.suggest_run || page.signed_in %}
       <div class="client-actions">
         {% if c.suggest_run %}
-        <button class="button-plain button-sm" type="button" data-copy="mxtp run" data-js-only title="Copy command to run an immediate sync pass on {{ m.name }}" aria-label="Copy mxtp run for {{ m.name }}">Copy <span class="mono">mxtp run</span></button>
+        <button class="button-plain button-sm" type="button" data-copy="mxtp run" data-js-only title="Copy mxtp run to trigger an immediate sync pass on {{ m.name }}" aria-label="Copy sync command for {{ m.name }}">Copy sync command</button>
         {% endif %}
         {% if page.signed_in %}
         <details class="confirm-remove" data-key="unpair/{{ c.id }}">

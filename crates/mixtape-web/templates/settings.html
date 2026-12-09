@@ -245,10 +245,10 @@
     {% endif %}
     {% if ar.bind_from_file && ar.public_url_from_file %}
     <div class="setting-row">
-      <span class="row-main"><span class="row-name">Public listener</span><span class="row-desc mono">{{ ar.bind }} · Set in hub.toml</span></span>
+      <span class="row-main"><span class="row-name">Public listener</span><span class="row-desc mono">{{ ar.bind }} · <span title="Configured in hub.toml">Set in server config</span></span></span>
     </div>
     <div class="setting-row">
-      <span class="row-main"><span class="row-name">Share links</span><span class="row-desc mono">{{ ar.share_url }} · Set in hub.toml</span></span>
+      <span class="row-main"><span class="row-name">Share links</span><span class="row-desc mono">{{ ar.share_url }} · <span title="Configured in hub.toml">Set in server config</span></span></span>
     </div>
     {% else if page.signed_in %}
     <form method="post" action="/settings/artifacts/public" class="art-sheet art-public-form" data-art-ajax>
@@ -260,12 +260,12 @@
       </div>
       <div class="art-row">
         {% if ar.bind_from_file %}
-        <span class="field"><span class="row-name">Listener address</span><span class="row-desc mono">{{ ar.bind }} · Set in hub.toml</span></span>
+        <span class="field"><span class="row-name">Listener address</span><span class="row-desc mono">{{ ar.bind }} · <span title="Configured in hub.toml">Set in server config</span></span></span>
         {% else %}
         <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{ ar.bind_input }}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         {% endif %}
         {% if ar.public_url_from_file %}
-        <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc mono">{{ ar.share_url }} · Set in hub.toml</span></span>
+        <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc mono">{{ ar.share_url }} · <span title="Configured in hub.toml">Set in server config</span></span></span>
         {% else %}
         <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{ ar.share_url }}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         {% endif %}

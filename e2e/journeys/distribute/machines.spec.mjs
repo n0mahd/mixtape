@@ -130,7 +130,15 @@ test("T3 Code and Herdr host agents but aren't listed as agents", async ({ owner
   await expect(ledger).not.toContainText(/\bT3\b|Herdr/);
   // Nor on the hub's own ledger.
   await expect(ledgerOf(owner, "verify-hub")).not.toContainText(/\bT3\b|Herdr/);
+  // One-time T3 Code discovery tip sits outside the ledger and stays dismissed across reloads.
+  const tip = owner.locator('[data-dismiss-tip="mixtape.t3DiscoveryTipDismissed"]');
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText("T3 Code detected on studio");
   await shot(owner, "studio lists only its agent");
+  await tip.getByRole("button", { name: "Dismiss" }).click();
+  await expect(tip).toBeHidden();
+  await owner.reload();
+  await expect(tip).toBeHidden();
 });
 
 test("Removing a paired machine also unpairs its clients", async ({ owner, world }) => {

@@ -1,4 +1,6 @@
 {% extends "base.html" %}
+{% block scripts %}{% if page.signed_in && t3_tip.is_some() %}<script src="{{ crate::assets::url("home-tip.js")|safe }}" defer></script>
+{% endif %}{% endblock %}
 {% block content %}
 <div class="sections">
   {% if !page.signed_in && page.can_sign_in %}
@@ -6,32 +8,81 @@
   {% endif %}
   {% if page.signed_in %}
   {% if !builds %}
-  <p class="marginalia warn-note" role="status">No mxtp builds yet, so no install command. See “Give the hub mxtp builds to hand out” in <span class="mono">documents/guide/install-hub.md</span>.</p>
+  <p class="marginalia warn-note" role="status">No client updates built on this hub yet. Add builds for your machines — see <a href="https://docs.mxtp.dev/install-hub/#give-the-hub-mxtp-builds-to-hand-out" target="_blank" rel="noopener">the hub install guide</a>.</p>
   {% else %}
   {% if let Some(cmd) = pair_command %}
-  <section class="section">
+  <section class="section pair-card">
     <div class="section-head"><span class="num" aria-hidden="true">§</span><h2>Add a machine</h2><a class="icon-button head-action" href="/machines" title="Close" aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></a></div>
-    <p>Run on the machine in a terminal, as the account to manage:</p>
-    <div class="code-row">
-      <pre class="ink-block wrap">{{ cmd }}</pre>
-      <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ cmd }}">Copy</button>
-    </div>
-    {% if let Some(qr) = pair_qr_svg %}
-    <div class="pair-qr-row">
-      <div class="pair-qr-frame">{{ qr|safe }}</div>
-      <div class="pair-qr-copy">
-        <p class="row-name">Or pair an iPhone</p>
-        <p class="editor-note">Scan with your iPhone's Camera or the Mixtape app's QR scanner.{% if page.passkey_only %} Your phone must be able to reach this hub.{% else %} Tailscale must be on so the phone can reach this hub.{% endif %}</p>
+    <div class="pair-primary">
+      <div class="pair-desktop">
+        <div class="pair-option-head">
+          <span class="row-name">Mixtape Desktop</span>
+          <span class="badge">Recommended</span>
+        </div>
+        <ol class="pair-steps">
+          <li>Install <strong>Mixtape Desktop</strong> on the other Mac or Linux computer — <a href="https://mxtp.dev/download/" target="_blank" rel="noopener">mxtp.dev/download</a>.</li>
+          <li>
+            <span>Open Mixtape Desktop and paste your Hub address and pairing code:</span>
+            <div class="pair-fields">
+              {% if let Some(hub_url) = pair_hub_url %}
+              <div class="pair-field">
+                <span class="pair-label">Hub address</span>
+                <div class="pair-value-row">
+                  <code class="pair-value mono" data-pair-hub>{{ hub_url }}</code>
+                  <button class="button-plain button-sm" type="button" data-copy="{{ hub_url }}">Copy</button>
+                </div>
+              </div>
+              {% endif %}
+              {% if let Some(code) = pair_code %}
+              <div class="pair-field">
+                <span class="pair-label">Pairing code</span>
+                <div class="pair-value-row">
+                  <code class="pair-value pair-code mono" data-pair-code>{{ code }}</code>
+                  <button class="button-plain button-sm" type="button" data-copy="{{ code }}">Copy</button>
+                </div>
+              </div>
+              {% endif %}
+            </div>
+            {% if let Some(link) = pair_deep_link %}
+            <div class="pair-deeplink">
+              <a class="button-ink button-sm" href="{{ link }}">Open in Mixtape Desktop</a>
+              <button class="button-plain button-sm" type="button" data-copy="{{ link }}">Copy link</button>
+            </div>
+            {% endif %}
+          </li>
+          <li>Once connected, the machine appears in the list below automatically.</li>
+        </ol>
       </div>
+      {% if let Some(qr) = pair_qr_svg %}
+      <div class="pair-qr-row">
+        <div class="pair-qr-frame">{{ qr|safe }}</div>
+        <div class="pair-qr-copy">
+          <p class="row-name">Pair an iPhone</p>
+          <p class="editor-note">Scan with your iPhone's Camera or the Mixtape app's QR scanner.{% if page.passkey_only %} Your phone must be able to reach this hub.{% else %} Tailscale must be on so the phone can reach this hub.{% endif %}</p>
+        </div>
+      </div>
+      {% endif %}
     </div>
-    {% endif %}
+    <details class="row pair-terminal">
+      <summary>
+        <span class="row-main"><span class="row-name">Terminal or headless server</span><span class="row-desc">Install and pair from the command line without Mixtape Desktop.</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <p class="editor-note">Run on the machine in a terminal, as the account to manage:</p>
+        <div class="code-row">
+          <pre class="ink-block wrap">{{ cmd }}</pre>
+          <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ cmd }}">Copy</button>
+        </div>
+      </div>
+    </details>
     <p class="editor-note">Single-use, valid for 15 minutes. Appears below once it finishes.</p>
   </section>
   {% else %}
   <section class="section">
     <form method="post" action="/machines/pair" class="setting-row">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <span class="row-main"><span class="row-name">Add a machine</span><span class="row-desc">Gives you one command to paste on it. It installs mxtp and pairs it.</span></span>
+      <span class="row-main"><span class="row-name">Add a machine</span><span class="row-desc">Connect another Mac, Linux computer, or iPhone to your Hub.</span></span>
       <button class="button-ink" type="submit">Add a machine</button>
     </form>
   </section>
@@ -56,6 +107,28 @@
     </div>
   </details>
   {% endif %}
+  {% endif %}
+  {% endif %}
+  {% if page.signed_in %}
+  {% if let Some(tip) = t3_tip %}
+  <section class="section t3-tip-sheet" data-dismiss-tip="mixtape.t3DiscoveryTipDismissed" hidden>
+    <div class="agent-tip">
+      <div class="agent-tip-head">
+        <div class="agent-tip-copy">
+          <p class="agent-tip-title">T3 Code detected on {{ tip.machines }}</p>
+          <p class="agent-tip-desc">Add the Mixtape drawer inside T3 Code with one click in <strong>Mixtape Desktop → This machine</strong>.</p>
+        </div>
+        <button type="button" class="button-plain button-small agent-tip-dismiss" data-tip-dismiss aria-label="Dismiss tip">Dismiss</button>
+      </div>
+      <div class="agent-tip-bar">
+        <a class="button-ink button-small desktop-only" href="/_desktop/this-machine">Open This machine</a>
+        <details class="cli-disclosure">
+          <summary>CLI</summary>
+          <span class="cli-disclosure-body"><code class="mono">mxtp t3-overlay enable</code> <button class="button-plain button-sm" type="button" data-copy="mxtp t3-overlay enable">Copy</button></span>
+        </details>
+      </div>
+    </div>
+  </section>
   {% endif %}
   {% endif %}
   <div class="machines-bar">

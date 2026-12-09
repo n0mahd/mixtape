@@ -22,7 +22,7 @@
       <summary class="button-plain button-small warn-btn">Delete subagent</summary>
       <form method="post" action="/subagents/{{ v.name }}/delete" class="confirm-box" data-send-on-save>
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
-        <span class="confirm-text">Delete <strong>{{ v.name }}</strong>? Git keeps the history, and mxtp removes its link from your machines.</span>
+        <span class="confirm-text">Delete <strong>{{ v.name }}</strong>? Git keeps the history, and Mixtape removes it from your machines.</span>
         <button class="button-ink button-small danger" type="submit">Delete</button>
         <p class="marginalia warn-note" data-error hidden role="alert"></p>
       </form>

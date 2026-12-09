@@ -70,12 +70,11 @@ enum SinkHintKind {
 pub(crate) struct MachineHint {
     pub text: String,
     pub command: String,
-    /// Optional trailing text placed after the command (e.g. `"there"` for remote machines).
-    pub suffix: &'static str,
     /// True when the machine hit a read/decrypt issue rather than just waiting.
     pub warn: bool,
-    /// True only when this row is the matching local desktop machine and needs local Source consent.
-    pub enable_here: bool,
+    /// Prominent Mixtape Desktop button label when this row is the matching local desktop
+    /// machine (links to `/_desktop/this-machine#browser-signins`).
+    pub desktop_action: Option<&'static str>,
     sink_kind: Option<SinkHintKind>,
 }
 
@@ -230,21 +229,21 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
         let (text, command) = match issue {
             KeyringIssue::ToolMissing => (
                 format!(
-                    "Can't decrypt {} cookies: install libsecret (secret-tool) or kwallet-query, then run",
+                    "Can't decrypt {} cookies: install libsecret (secret-tool) or kwallet-query on this machine.",
                     src.undecryptable
                 ),
                 "mxtp cookies doctor",
             ),
             KeyringIssue::Unavailable => (
                 format!(
-                    "Can't decrypt {} cookies: unlock the login keyring and open the browser once, then run",
+                    "Can't decrypt {} cookies: unlock the login keyring and open the browser once.",
                     src.undecryptable
                 ),
                 "mxtp cookies sync",
             ),
             KeyringIssue::KeychainDenied => (
                 format!(
-                    "macOS Keychain access needed to decrypt {} cookies: run while unlocked and choose Allow",
+                    "macOS Keychain access is needed to decrypt {} cookies: unlock Keychain and choose Allow.",
                     src.undecryptable
                 ),
                 "mxtp cookies doctor",
@@ -253,33 +252,29 @@ fn source_hint(src: mixtape_core::cookies::SourceStatus) -> Option<MachineHint> 
         return Some(MachineHint {
             text,
             command: command.to_owned(),
-            suffix: "",
             warn: true,
-            enable_here: false,
+            desktop_action: None,
             sink_kind: None,
         });
     }
     if src.no_browsers {
         return Some(MachineHint {
-            text: "No supported browser cookie store was found on this machine. Check with"
-                .to_owned(),
+            text: "No supported browser cookie store was found on this machine.".to_owned(),
             command: "mxtp cookies doctor".to_owned(),
-            suffix: "",
             warn: true,
-            enable_here: false,
+            desktop_action: None,
             sink_kind: None,
         });
     }
     if src.undecryptable > 0 {
         return Some(MachineHint {
             text: format!(
-                "{} cookies couldn't be decrypted on this machine. Check with",
+                "{} cookies couldn't be decrypted on this machine.",
                 src.undecryptable
             ),
             command: "mxtp cookies doctor".to_owned(),
-            suffix: "",
             warn: true,
-            enable_here: false,
+            desktop_action: None,
             sink_kind: None,
         });
     }
@@ -300,23 +295,20 @@ fn machine_hint(
     if m.role.sources() && !m.consent.source {
         return Some(if is_this_machine {
             MachineHint {
-                text: "Waiting for this machine to agree to share. Enable sharing in This machine or run"
-                    .to_owned(),
+                text: "Approve sharing sign-ins on this machine to start syncing.".to_owned(),
                 command: "mxtp cookies enable --source".to_owned(),
-                suffix: "",
                 warn: false,
-                enable_here: true,
+                desktop_action: Some("Share sign-ins from this machine"),
                 sink_kind: None,
             }
         } else {
             MachineHint {
                 text: format!(
-                    "Waiting for {machine} to agree to share. Open Mixtape on {machine} or run"
+                    "Waiting for {machine} to approve sharing. Open Mixtape Desktop on {machine} → This machine → Share this browser's sign-ins."
                 ),
                 command: "mxtp cookies enable --source".to_owned(),
-                suffix: "there",
                 warn: false,
-                enable_here: false,
+                desktop_action: None,
                 sink_kind: None,
             }
         });
@@ -334,24 +326,20 @@ fn machine_hint(
                 let port = sink.cdp_port.unwrap_or(9223);
                 return Some(if is_this_machine {
                     MachineHint {
-                        text: format!(
-                            "No Chromium browser listening on 127.0.0.1:{port}. Open one in This machine or run"
-                        ),
+                        text: format!("No synced browser open on this machine (port {port})."),
                         command: "mxtp cookies launch".to_owned(),
-                        suffix: "",
                         warn: false,
-                        enable_here: false,
+                        desktop_action: Some("Open synced browser"),
                         sink_kind: Some(SinkHintKind::NotListening(port)),
                     }
                 } else {
                     MachineHint {
                         text: format!(
-                            "No Chromium browser listening on 127.0.0.1:{port} on {machine}. Open one in Mixtape on {machine} or run"
+                            "No synced browser open on {machine} (port {port}). Open Mixtape Desktop on {machine} → This machine → Open synced browser."
                         ),
                         command: "mxtp cookies launch".to_owned(),
-                        suffix: "there",
                         warn: false,
-                        enable_here: false,
+                        desktop_action: None,
                         sink_kind: Some(SinkHintKind::NotListening(port)),
                     }
                 });
@@ -359,23 +347,21 @@ fn machine_hint(
             None => {
                 return Some(if is_this_machine {
                     MachineHint {
-                        text: "Ready to receive once a synced Chromium browser is open. Open one in This machine or run"
+                        text: "Ready to receive once a synced browser is open on this machine."
                             .to_owned(),
                         command: "mxtp cookies launch".to_owned(),
-                        suffix: "",
                         warn: false,
-                        enable_here: false,
+                        desktop_action: Some("Open synced browser"),
                         sink_kind: Some(SinkHintKind::ReadyToReceive),
                     }
                 } else {
                     MachineHint {
                         text: format!(
-                            "Ready to receive on {machine} once a synced Chromium browser is open. Open one in Mixtape on {machine} or run"
+                            "Ready to receive on {machine}. Open Mixtape Desktop on {machine} → This machine → Open synced browser."
                         ),
                         command: "mxtp cookies launch".to_owned(),
-                        suffix: "there",
                         warn: false,
-                        enable_here: false,
+                        desktop_action: None,
                         sink_kind: Some(SinkHintKind::ReadyToReceive),
                     }
                 });
@@ -446,11 +432,15 @@ fn machine_rows(
         })
         .collect();
 
-    // Consolidate identical sink-browser hints shared across two or more machines.
+    // Consolidate identical sink-browser hints shared across two or more remote machines
+    // (a matching local desktop machine keeps its own inline Open synced browser button).
     let mut groups: std::collections::BTreeMap<SinkHintKind, Vec<usize>> =
         std::collections::BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
-        if let Some(kind) = row.hint.as_ref().and_then(|h| h.sink_kind) {
+        if let Some(hint) = row.hint.as_ref()
+            && hint.desktop_action.is_none()
+            && let Some(kind) = hint.sink_kind
+        {
             groups.entry(kind).or_default().push(i);
         }
     }
@@ -469,18 +459,17 @@ fn machine_rows(
         }
         let text = match kind {
             SinkHintKind::NotListening(port) => format!(
-                "No Chromium browser listening on 127.0.0.1:{port} on {list}. Open one in Mixtape on those machines or run"
+                "No synced browser open on {list} (port {port}). Open Mixtape Desktop on those machines → This machine → Open synced browser."
             ),
             SinkHintKind::ReadyToReceive => format!(
-                "Ready to receive on {list} once a synced Chromium browser is open. Open one in Mixtape on those machines or run"
+                "Ready to receive on {list}. Open Mixtape Desktop on those machines → This machine → Open synced browser."
             ),
         };
         shared_hints.push(MachineHint {
             text,
             command: "mxtp cookies launch".to_owned(),
-            suffix: "there",
             warn: false,
-            enable_here: false,
+            desktop_action: None,
             sink_kind: Some(kind),
         });
     }
@@ -1336,7 +1325,7 @@ mod tests {
         // Off never shows a hint.
         assert!(machine_hint(&MachineState::default(), "laptop", true).is_none());
 
-        // Missing local source consent: local desktop machine gets enable_here; remote does not.
+        // Missing local source consent: local desktop machine gets Share sign-ins action; remote does not.
         let m = MachineState {
             role: Role::Source,
             ..MachineState::default()
@@ -1344,15 +1333,17 @@ mod tests {
         let local = machine_hint(&m, "laptop", true).unwrap();
         assert_eq!(local.command, "mxtp cookies enable --source");
         assert!(!local.warn);
-        assert!(local.enable_here);
-        assert_eq!(local.suffix, "");
+        assert_eq!(
+            local.desktop_action,
+            Some("Share sign-ins from this machine")
+        );
 
         let remote = machine_hint(&m, "workstation", false).unwrap();
         assert_eq!(remote.command, "mxtp cookies enable --source");
         assert!(!remote.warn);
-        assert!(!remote.enable_here);
+        assert_eq!(remote.desktop_action, None);
         assert!(remote.text.contains("workstation"));
-        assert_eq!(remote.suffix, "there");
+        assert!(remote.text.contains("Mixtape Desktop"));
 
         // Linux keyring tool missing.
         let m = MachineState {
@@ -1371,7 +1362,10 @@ mod tests {
         };
         let h = machine_hint(&m, "laptop", true).unwrap();
         assert!(
-            h.warn && !h.enable_here && h.text.contains("secret-tool") && h.text.contains("16")
+            h.warn
+                && h.desktop_action.is_none()
+                && h.text.contains("secret-tool")
+                && h.text.contains("16")
         );
 
         // macOS Keychain denied.
@@ -1385,9 +1379,10 @@ mod tests {
             ..m
         };
         let h = machine_hint(&m, "laptop", true).unwrap();
-        assert!(h.warn && !h.enable_here && h.text.contains("Keychain"));
+        assert!(h.warn && h.desktop_action.is_none() && h.text.contains("Keychain"));
 
-        // Sink needs no local consent: browser not open -> launch hint directly (never enable_here).
+        // Sink needs no local consent: browser not open -> launch hint directly; local desktop
+        // gets the Open synced browser button while remote names the machine.
         let m = MachineState {
             role: Role::Sink,
             consent: Consent::default(),
@@ -1401,11 +1396,11 @@ mod tests {
         };
         let h = machine_hint(&m, "agent-box", false).unwrap();
         assert_eq!(h.command, "mxtp cookies launch");
-        assert!(!h.enable_here);
+        assert_eq!(h.desktop_action, None);
         assert!(h.text.contains("9223") && h.text.contains("agent-box"));
         let h_local = machine_hint(&m, "agent-box", true).unwrap();
         assert_eq!(h_local.command, "mxtp cookies launch");
-        assert!(!h_local.enable_here);
+        assert_eq!(h_local.desktop_action, Some("Open synced browser"));
 
         // Sink without local consent and browser open -> quiet.
         let m = MachineState {
@@ -1427,7 +1422,7 @@ mod tests {
         };
         let h = machine_hint(&m, "laptop", true).unwrap();
         assert_eq!(h.command, "mxtp cookies enable --source");
-        assert!(h.enable_here);
+        assert_eq!(h.desktop_action, Some("Share sign-ins from this machine"));
     }
 
     #[test]

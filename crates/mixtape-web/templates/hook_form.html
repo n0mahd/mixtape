@@ -15,7 +15,7 @@
       {% for msg in p.problems %}<p class="problem-line" data-check="problem">{% include "problem_icon.html" %}<span>{{ msg }}</span></p>{% endfor %}
       {% endif %}
       {% if !p.manifest.is_empty() %}
-      <p class="compare-label mono">hooks/{% if f.name.is_empty() %}&lt;name&gt;{% else %}{{ f.name }}{% endif %}/hook.toml</p>
+      <p class="compare-label">Hook configuration <span class="muted mono">· hooks/{% if f.name.is_empty() %}&lt;name&gt;{% else %}{{ f.name }}{% endif %}/hook.toml</span></p>
       <pre class="ink-block wrap" data-preview="manifest">{{ p.manifest }}</pre>
       {% endif %}
     </div>

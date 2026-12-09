@@ -54,7 +54,7 @@ test("with no build, /install, Add a machine and pair-code all say how to add on
   expect(() => hubCli(world, "pair-code")).toThrow(/No mxtp builds on this hub yet/);
 
   await owner.goto("/machines");
-  await expect(owner.getByText("No mxtp builds yet, so no install command.")).toBeVisible();
+  await expect(owner.getByText("No client updates built on this hub yet.")).toBeVisible();
   await expect(owner.getByRole("button", { name: "Add a machine" })).toHaveCount(0);
   await expect(owner.locator("pre.ink-block")).toHaveCount(0);
   await shot(owner, "no build: no pairing code");

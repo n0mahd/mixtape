@@ -62,7 +62,7 @@
           <div class="drawer">
             {% if o.state == "blocked" %}<p class="problem-line">{% include "problem_icon.html" %}<span>{{ o.note }}</span></p>
             {% else if !o.note.is_empty() %}<p class="drawer-note">{{ o.note }}</p>
-            {% else %}<p class="drawer-note">Import copies it into Mixtape unchanged; mxtp then links Mixtape's copy in its place.</p>{% endif %}
+            {% else %}<p class="drawer-note">Import copies it into Mixtape unchanged; Mixtape keeps it synced across your machines.</p>{% endif %}
             {% if page.signed_in && o.state != "same" %}
             <div class="row-actions">
               {% if o.state == "new" %}
