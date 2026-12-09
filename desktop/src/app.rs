@@ -21,7 +21,7 @@ use crate::passkey::{
 use crate::passkey_prompt::{self, TauriPinProvider};
 use crate::process::{self, RunOutput};
 use crate::setup::{self, HubSetup};
-use crate::status::{self, Files, Snapshot, Status, T3OverlayStatus};
+use crate::status::{self, Files, LinuxPasskeyHelperStatus, Snapshot, Status, T3OverlayStatus};
 use crate::{agents, services};
 use crate::{browser, hub_window};
 
@@ -97,6 +97,14 @@ impl Shared {
             out.ok.then(|| out.text.trim().to_owned())
         });
         let t3_overlay = self.t3_overlay_status(&snap, mxtp.as_ref());
+        let linux_passkey_helper = {
+            let installed = crate::linux_helper::is_helper_installed();
+            let can_install = crate::linux_helper::can_install_linux_helper();
+            (installed || can_install).then_some(LinuxPasskeyHelperStatus {
+                installed,
+                can_install,
+            })
+        };
         snap.status(
             self.syncing.load(Ordering::SeqCst),
             agents::detect(&self.home),
@@ -105,6 +113,7 @@ impl Shared {
             services::check(&self.home),
             t3_overlay,
         )
+        .with_linux_passkey_helper(linux_passkey_helper)
     }
 
     /// Runs mxtp with the token blanked out of what it prints.
@@ -418,6 +427,38 @@ async fn passkey_get(
 }
 
 #[tauri::command]
+async fn install_linux_passkey_helper(
+    app: AppHandle,
+    webview: Webview,
+    shared: State<'_, Handles>,
+) -> Result<PasskeyStatus, IpcErrorPayload> {
+    // Strictly scoped: callable ONLY from the local `main` ("This machine") window or the
+    // origin-verified `hub` window. Takes ZERO untrusted paths or arguments from JS.
+    let origin = if webview.label() == "main" {
+        shared.snapshot().hub_url()
+    } else {
+        Some(hub_window::verify_hub_ipc(&webview).map_err(|e| e.to_ipc_payload())?)
+    };
+    let rp_id = origin
+        .as_deref()
+        .and_then(|o| tauri::Url::parse(o).ok())
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+
+    let s = Arc::clone(&shared);
+    let status = blocking(move || {
+        crate::linux_helper::install_helper_via_pkexec()?;
+        let store = s.passkey_store()?;
+        Ok::<_, PasskeyError>(store.status_for(&rp_id, &[]))
+    })
+    .await
+    .map_err(|e| PasskeyError::Store(e).to_ipc_payload())?
+    .map_err(|e| e.to_ipc_payload())?;
+    changed(&app);
+    Ok(status)
+}
+
+#[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned Webview values.
 fn passkey_prompt_info(webview: Webview) -> Result<PinPromptRequest, String> {
     if webview.label() != passkey_prompt::LABEL {
@@ -611,6 +652,7 @@ pub fn run() {
             passkey_status,
             passkey_create,
             passkey_get,
+            install_linux_passkey_helper,
             passkey_prompt_info,
             passkey_prompt_submit,
             passkey_prompt_cancel,

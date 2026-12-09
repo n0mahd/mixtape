@@ -103,7 +103,7 @@
     <div class="section-head"><span class="num" aria-hidden="true">II</span><h2>Passkeys</h2><span class="count">{{ keys.len() }}</span></div>
     <ul class="rows" data-capped="10">
       {% for k in keys %}
-      <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static">
+      <li data-key-id="{{ k.id }}"{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static">
         <span class="row-main"><span class="row-name wrap">{{ k.name }}</span><span class="row-desc mono wrap">added {{ k.added }}{% if !k.added_by.is_empty() %} {{ k.added_by }}{% endif %} · last used {{ k.last_used }}</span></span>
         {% if keys.len() > 1 %}
         <form method="post" action="/settings/keys/{{ k.id }}/remove" data-confirm="remove_key:{{ k.id }}"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value=""><button class="icon-button" type="submit" title="Remove {{ k.name }}" aria-label="Remove {{ k.name }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button></form>

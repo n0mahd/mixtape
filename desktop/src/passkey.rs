@@ -2,12 +2,17 @@
 //! and agent-resistant credential store for Mixtape Desktop.
 //!
 //! Private keys are **never** written in plaintext to any user-readable file on disk.
-//! Three key-custodian tiers are supported:
+//! Key-custodian tiers:
 //!
-//! - **Tier A (macOS Secure Enclave)**: P-256 keys live inside hardware
-//!   (`kSecAttrTokenIDSecureEnclave`) gated by `SecAccessControl` Touch ID / device
-//!   presence, falling back seamlessly to Tier B if the Secure Enclave or keychain
-//!   entitlement is unavailable.
+//! - **Tier A1 (macOS Secure Enclave)**: P-256 keys live inside hardware
+//!   (`kSecAttrTokenIDSecureEnclave` + Data Protection Keychain) gated by `SecAccessControl`
+//!   Touch ID / device presence when the app is signed with Apple Developer entitlements.
+//! - **Tier A2 (macOS Touch ID + Login Keychain)**: when Data Protection Keychain / Secure
+//!   Enclave entitlements are unavailable (for example, ad-hoc signed / self-built Mac apps),
+//!   private keys live in the macOS Login Keychain (`service = "dev.mxtp.passkey"`) and every
+//!   create and sign is gated by native `LAContext` (`DeviceOwnerAuthentication`: Touch ID
+//!   with automatic Apple Watch / Mac password fallback). Only non-secret metadata
+//!   (`{ "storage": "macos-touch-id", "account": "..." }`) is written to `passkeys.json`.
 //! - **Tier B (Zero-root Argon2id + AES-256-GCM encrypted vault, default on Linux &
 //!   Windows and fallback on macOS)**: every P-256 private key is encrypted at rest under
 //!   a user-chosen Mixtape unlock PIN/passphrase (`>= 6` chars) with random 16-byte salt,
@@ -20,7 +25,7 @@
 //!   policy (`dev.mxtp.passkey.sign`) are installed, private keys live in root-only
 //!   `/var/lib/mixtape-passkey/<uid>/passkeys.json` (`0600`) completely unreadable by
 //!   same-UID local coding agents, while a non-secret index in `passkeys.json` avoids
-//!   ever popping a Polkit Touch ID prompt when no local credential matches.
+//!   ever popping a Polkit Fingerprint prompt when no local credential matches.
 
 use std::fmt;
 use std::fs;
@@ -92,8 +97,10 @@ pub fn b64url_decode(input: &str, field: &'static str) -> Result<Vec<u8>, Passke
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendKind {
-    /// Tier A: macOS Secure Enclave + Touch ID.
+    /// Tier A1: macOS Secure Enclave + Touch ID (Data Protection Keychain).
     SecureEnclave,
+    /// Tier A2: macOS Touch ID (`LocalAuthentication`) + Login Keychain (ad-hoc/self-built).
+    MacosTouchId,
     /// Tier B: Zero-root Argon2id + AES-256-GCM PIN-encrypted vault.
     EncryptedVault,
     /// Tier C: Linux root-isolated Polkit + `pam_fprintd` helper.
@@ -106,9 +113,19 @@ impl BackendKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SecureEnclave => "secure-enclave",
+            Self::MacosTouchId => "macos-touch-id",
             Self::EncryptedVault => "encrypted-vault",
             Self::LinuxPolkitHelper => "linux-polkit-helper",
         }
+    }
+
+    /// Whether this backend uses OS biometric/hardware verification rather than a local PIN.
+    #[must_use]
+    pub const fn is_biometric(self) -> bool {
+        matches!(
+            self,
+            Self::SecureEnclave | Self::MacosTouchId | Self::LinuxPolkitHelper
+        )
     }
 }
 
@@ -336,6 +353,12 @@ pub struct PasskeyStatus {
     pub available: bool,
     pub has_credential: bool,
     pub backend: BackendKind,
+    /// Storage backend of the enrolled local credential for this hub, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_backend: Option<BackendKind>,
+    /// Whether the 1-click GUI Linux Polkit helper installer is ready to run on this machine.
+    #[serde(default)]
+    pub can_install_linux_helper: bool,
 }
 
 /// Attestation payload inside [`CreateResponse`].
@@ -418,10 +441,24 @@ impl fmt::Debug for EncryptedBlob {
 enum StoredKeyMaterial {
     /// Tier B: PKCS#8 DER encrypted under the user's PIN with Argon2id + AES-256-GCM.
     Encrypted(EncryptedBlob),
-    /// Tier A (macOS): private key lives in Secure Enclave hardware under `label`.
+    /// Tier A1 (macOS): private key lives in Secure Enclave hardware under `label`.
     SecureEnclave { label: String },
+    /// Tier A2 (macOS): private key lives in macOS Login Keychain under `account`, gated by
+    /// `LAContext` (`DeviceOwnerAuthentication`).
+    MacosTouchId { account: String },
     /// Tier C (Linux): private key lives in root-owned `/var/lib/mixtape-passkey/<uid>/`.
     LinuxHelper,
+}
+
+impl StoredKeyMaterial {
+    const fn backend_kind(&self) -> BackendKind {
+        match self {
+            Self::Encrypted(_) => BackendKind::EncryptedVault,
+            Self::SecureEnclave { .. } => BackendKind::SecureEnclave,
+            Self::MacosTouchId { .. } => BackendKind::MacosTouchId,
+            Self::LinuxHelper => BackendKind::LinuxPolkitHelper,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -595,7 +632,12 @@ impl PasskeyStore {
         if self.enable_os_backends {
             #[cfg(target_os = "macos")]
             {
-                return BackendKind::SecureEnclave;
+                if data_protection_keychain_available() {
+                    return BackendKind::SecureEnclave;
+                }
+                if macos_touch_id_keychain_available() {
+                    return BackendKind::MacosTouchId;
+                }
             }
             #[cfg(target_os = "linux")]
             {
@@ -607,36 +649,45 @@ impl PasskeyStore {
         BackendKind::EncryptedVault
     }
 
-    /// Returns whether this store holds a local credential for `rp_id` (and matching at
-    /// least one entry in `allow_ids` when `allow_ids` is non-empty). Never prompts.
+    /// Returns the storage backend of the best matching local credential for `rp_id` (and
+    /// `allow_ids` when non-empty), preferring OS biometric credentials over legacy PIN-vault
+    /// credentials when both exist. Never prompts.
     #[must_use]
-    pub fn has_credential_for(&self, rp_id: &str, allow_ids: &[String]) -> bool {
+    pub fn credential_backend_for(&self, rp_id: &str, allow_ids: &[String]) -> Option<BackendKind> {
         let rp = rp_id.trim().to_ascii_lowercase();
         if rp.is_empty() {
-            return false;
-        }
-        let guard = self.lock();
-        if allow_ids.is_empty() {
-            return guard.credentials.iter().any(|c| c.rp_id == rp);
+            return None;
         }
         let decoded_allowed: Vec<Vec<u8>> = allow_ids
             .iter()
             .filter_map(|id| b64url_decode(id, "allowCredentials").ok())
             .collect();
-        guard.credentials.iter().any(|c| {
-            c.rp_id == rp
-                && b64url_decode(&c.credential_id, "credential_id")
-                    .is_ok_and(|stored| decoded_allowed.contains(&stored))
-        })
+        if !allow_ids.is_empty() && decoded_allowed.is_empty() {
+            return None;
+        }
+        let guard = self.lock();
+        find_matching_credential(&guard.credentials, &rp, &decoded_allowed)
+            .map(|c| c.key.backend_kind())
+    }
+
+    /// Returns whether this store holds a local credential for `rp_id` (and matching at
+    /// least one entry in `allow_ids` when `allow_ids` is non-empty). Never prompts.
+    #[must_use]
+    pub fn has_credential_for(&self, rp_id: &str, allow_ids: &[String]) -> bool {
+        self.credential_backend_for(rp_id, allow_ids).is_some()
     }
 
     /// Returns status metadata for `rp_id` without prompting the user.
     #[must_use]
     pub fn status_for(&self, rp_id: &str, allow_ids: &[String]) -> PasskeyStatus {
+        let credential_backend = self.credential_backend_for(rp_id, allow_ids);
         PasskeyStatus {
             available: true,
-            has_credential: self.has_credential_for(rp_id, allow_ids),
+            has_credential: credential_backend.is_some(),
             backend: self.active_backend(),
+            credential_backend,
+            can_install_linux_helper: self.enable_os_backends
+                && crate::linux_helper::can_install_linux_helper(),
         }
     }
 
@@ -668,7 +719,11 @@ impl PasskeyStore {
             ));
         }
 
+        let target_backend = self.active_backend();
+
         // Check excludeCredentials BEFORE triggering any PIN modal or OS Touch ID prompt.
+        // Upgrading from a local Tier B PIN credential to a stronger OS biometric backend
+        // is allowed so the user can switch seamlessly before removing the old PIN key.
         let excluded: Vec<Vec<u8>> = options
             .exclude_credentials
             .iter()
@@ -676,7 +731,7 @@ impl PasskeyStore {
             .collect::<Result<_, _>>()?;
         if !excluded.is_empty() {
             let guard = self.lock();
-            if has_excluded(&guard.credentials, &rp_id, &excluded) {
+            if has_excluded_for_target(&guard.credentials, &rp_id, &excluded, target_backend) {
                 return Err(PasskeyError::InvalidState(
                     "A desktop passkey for this hub is already enrolled.".to_owned(),
                 ));
@@ -702,10 +757,24 @@ impl PasskeyStore {
             );
         }
 
-        // Tier A: macOS Secure Enclave (falls back to Tier B if unavailable).
+        // Tier A1: macOS Secure Enclave (when Apple Developer Data Protection Keychain works).
+        // Tier A2: macOS Touch ID (LocalAuthentication) + Login Keychain (ad-hoc/self-built).
         #[cfg(target_os = "macos")]
         if self.enable_os_backends {
-            match self.try_create_secure_enclave(
+            if data_protection_keychain_available() {
+                match self.try_create_secure_enclave(
+                    &canonical_origin,
+                    &rp_id,
+                    &challenge_b64,
+                    user_id.clone(),
+                    &excluded,
+                ) {
+                    Ok(resp) => return Ok(resp),
+                    Err(OsCreateErr::Unavailable) => {}
+                    Err(OsCreateErr::Fatal(e)) => return Err(e),
+                }
+            }
+            match self.try_create_macos_touch_id(
                 &canonical_origin,
                 &rp_id,
                 &challenge_b64,
@@ -713,12 +782,27 @@ impl PasskeyStore {
                 &excluded,
             ) {
                 Ok(resp) => return Ok(resp),
-                Err(SeCreateErr::Unavailable) => {}
-                Err(SeCreateErr::Fatal(e)) => return Err(e),
+                Err(OsCreateErr::Unavailable) => {}
+                Err(OsCreateErr::Fatal(e)) => return Err(e),
             }
         }
 
         // Tier B: Zero-root Argon2id + AES-256-GCM PIN-encrypted vault.
+        // If we fell through from a biometric target_backend (Unavailable), re-check
+        // excludeCredentials for Tier B BEFORE prompting the user for a PIN.
+        if !excluded.is_empty() && target_backend != BackendKind::EncryptedVault {
+            let guard = self.lock();
+            if has_excluded_for_target(
+                &guard.credentials,
+                &rp_id,
+                &excluded,
+                BackendKind::EncryptedVault,
+            ) {
+                return Err(PasskeyError::InvalidState(
+                    "A desktop passkey for this hub is already enrolled.".to_owned(),
+                ));
+            }
+        }
         self.create_encrypted_vault(
             &canonical_origin,
             &rp_id,
@@ -786,6 +870,25 @@ impl PasskeyStore {
                     let _ = label;
                     Err(PasskeyError::NotAllowed(
                         "Secure Enclave credential is only usable on macOS.".to_owned(),
+                    ))
+                }
+            }
+            StoredKeyMaterial::MacosTouchId { account } => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.get_macos_touch_id(
+                        &canonical_origin,
+                        &rp_id,
+                        &challenge_b64,
+                        &cred.credential_id,
+                        account,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = account;
+                    Err(PasskeyError::NotAllowed(
+                        "macOS Touch ID credential is only usable on macOS.".to_owned(),
                     ))
                 }
             }
@@ -866,7 +969,14 @@ impl PasskeyStore {
 
         // Clone-then-save rollback: only swap in-memory state AFTER atomic persistence succeeds.
         let mut guard = self.lock();
-        if !excluded.is_empty() && has_excluded(&guard.credentials, rp_id, excluded) {
+        if !excluded.is_empty()
+            && has_excluded_for_target(
+                &guard.credentials,
+                rp_id,
+                excluded,
+                BackendKind::EncryptedVault,
+            )
+        {
             return Err(PasskeyError::InvalidState(
                 "A desktop passkey for this hub is already enrolled.".to_owned(),
             ));
@@ -981,7 +1091,14 @@ impl PasskeyStore {
 
         // Persist non-secret index marker so status/NoLocalCredential never triggers pkexec.
         let mut guard = self.lock();
-        if !excluded.is_empty() && has_excluded(&guard.credentials, rp_id, excluded) {
+        if !excluded.is_empty()
+            && has_excluded_for_target(
+                &guard.credentials,
+                rp_id,
+                excluded,
+                BackendKind::LinuxPolkitHelper,
+            )
+        {
             return Err(PasskeyError::InvalidState(
                 "A desktop passkey for this hub is already enrolled.".to_owned(),
             ));
@@ -1011,7 +1128,7 @@ impl PasskeyStore {
         challenge_b64: &str,
         user_id: Option<String>,
         excluded: &[Vec<u8>],
-    ) -> Result<CreateResponse, SeCreateErr> {
+    ) -> Result<CreateResponse, OsCreateErr> {
         use security_framework::access_control::{ProtectionMode, SecAccessControl};
         use security_framework::item::Location;
         use security_framework::key::{GenerateKeyOptions, KeyType, SecKey, Token};
@@ -1019,7 +1136,7 @@ impl PasskeyStore {
             kSecAccessControlPrivateKeyUsage, kSecAccessControlUserPresence,
         };
 
-        let cred_id = random_credential_id().map_err(SeCreateErr::Fatal)?;
+        let cred_id = random_credential_id().map_err(OsCreateErr::Fatal)?;
         let cred_id_b64 = b64url_encode(&cred_id);
         let key_label = format!("dev.mxtp.passkey.{cred_id_b64}");
 
@@ -1027,7 +1144,7 @@ impl PasskeyStore {
             Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
             kSecAccessControlUserPresence | kSecAccessControlPrivateKeyUsage,
         )
-        .map_err(|_| SeCreateErr::Unavailable)?;
+        .map_err(|_| OsCreateErr::Unavailable)?;
 
         let mut opts = GenerateKeyOptions::default();
         opts.set_key_type(KeyType::ec_sec_prime_random())
@@ -1037,44 +1154,51 @@ impl PasskeyStore {
             .set_label(&key_label)
             .set_access_control(access);
 
-        let priv_key = SecKey::new(&opts).map_err(|_| SeCreateErr::Unavailable)?;
+        let priv_key = SecKey::new(&opts).map_err(|_| OsCreateErr::Unavailable)?;
 
         let pub_key = priv_key.public_key().ok_or_else(|| {
             delete_dpk_private_key(&key_label);
-            SeCreateErr::Fatal(PasskeyError::Store(
+            OsCreateErr::Fatal(PasskeyError::Store(
                 "Secure Enclave key missing public key".to_owned(),
             ))
         })?;
         let raw_pub = pub_key.external_representation().ok_or_else(|| {
             delete_dpk_private_key(&key_label);
-            SeCreateErr::Fatal(PasskeyError::Store(
+            OsCreateErr::Fatal(PasskeyError::Store(
                 "Secure Enclave public key export failed".to_owned(),
             ))
         })?;
         let pub_bytes = raw_pub.bytes();
         if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
             delete_dpk_private_key(&key_label);
-            return Err(SeCreateErr::Fatal(PasskeyError::Store(
+            return Err(OsCreateErr::Fatal(PasskeyError::Store(
                 "unexpected Secure Enclave P-256 public key format".to_owned(),
             )));
         }
         let cose_key =
             encode_es256_cose_key(&pub_bytes[1..33], &pub_bytes[33..65]).map_err(|e| {
                 delete_dpk_private_key(&key_label);
-                SeCreateErr::Fatal(e)
+                OsCreateErr::Fatal(e)
             })?;
 
         let response =
             build_create_response(canonical_origin, rp_id, challenge_b64, &cred_id, &cose_key)
                 .map_err(|e| {
                     delete_dpk_private_key(&key_label);
-                    SeCreateErr::Fatal(e)
+                    OsCreateErr::Fatal(e)
                 })?;
 
         let mut guard = self.lock();
-        if !excluded.is_empty() && has_excluded(&guard.credentials, rp_id, excluded) {
+        if !excluded.is_empty()
+            && has_excluded_for_target(
+                &guard.credentials,
+                rp_id,
+                excluded,
+                BackendKind::SecureEnclave,
+            )
+        {
             delete_dpk_private_key(&key_label);
-            return Err(SeCreateErr::Fatal(PasskeyError::InvalidState(
+            return Err(OsCreateErr::Fatal(PasskeyError::InvalidState(
                 "A desktop passkey for this hub is already enrolled.".to_owned(),
             )));
         }
@@ -1092,12 +1216,166 @@ impl PasskeyStore {
         });
         if let Err(e) = save_store_file(&self.path, &next) {
             delete_dpk_private_key(&key_label);
-            return Err(SeCreateErr::Fatal(e));
+            return Err(OsCreateErr::Fatal(e));
         }
         let old = std::mem::replace(&mut *guard, next);
         drop(guard);
         drop(old);
         Ok(response)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_create_macos_touch_id(
+        &self,
+        canonical_origin: &str,
+        rp_id: &str,
+        challenge_b64: &str,
+        user_id: Option<String>,
+        excluded: &[Vec<u8>],
+    ) -> Result<CreateResponse, OsCreateErr> {
+        use security_framework::passwords::set_generic_password;
+
+        if !macos_touch_id_keychain_available() {
+            return Err(OsCreateErr::Unavailable);
+        }
+
+        // Gate key creation with native macOS Touch ID / DeviceOwnerAuthentication BEFORE
+        // generating or storing any private key. Fails closed on cancel; falls back to
+        // Tier B only when LocalAuthentication itself is unavailable on this session.
+        evaluate_macos_touch_id(&format!("create a Mixtape passkey for {rp_id}"))?;
+
+        let signing_key = generate_p256_signing_key().map_err(OsCreateErr::Fatal)?;
+        let pkcs8_doc = signing_key.to_pkcs8_der().map_err(|e| {
+            OsCreateErr::Fatal(PasskeyError::Store(format!(
+                "failed to encode P-256 key: {e}"
+            )))
+        })?;
+        let pkcs8_raw = Zeroizing::new(pkcs8_doc.as_bytes().to_vec());
+        drop(pkcs8_doc);
+
+        let cred_id = random_credential_id().map_err(OsCreateErr::Fatal)?;
+        let cred_id_b64 = b64url_encode(&cred_id);
+        let cose_key = cose_key_from_signing_key(&signing_key).map_err(OsCreateErr::Fatal)?;
+        drop(signing_key);
+
+        set_generic_password(MACOS_TOUCH_ID_SERVICE, &cred_id_b64, pkcs8_raw.as_slice()).map_err(
+            |e| {
+                OsCreateErr::Fatal(PasskeyError::Store(format!(
+                    "couldn't store passkey in macOS Login Keychain: {e}"
+                )))
+            },
+        )?;
+        drop(pkcs8_raw);
+
+        let response =
+            build_create_response(canonical_origin, rp_id, challenge_b64, &cred_id, &cose_key)
+                .map_err(|e| {
+                    delete_macos_touch_id_key(&cred_id_b64);
+                    OsCreateErr::Fatal(e)
+                })?;
+
+        let mut guard = self.lock();
+        if !excluded.is_empty()
+            && has_excluded_for_target(
+                &guard.credentials,
+                rp_id,
+                excluded,
+                BackendKind::MacosTouchId,
+            )
+        {
+            delete_macos_touch_id_key(&cred_id_b64);
+            return Err(OsCreateErr::Fatal(PasskeyError::InvalidState(
+                "A desktop passkey for this hub is already enrolled.".to_owned(),
+            )));
+        }
+        let mut next = guard.clone();
+        next.credentials.push(StoredCredential {
+            rp_id: rp_id.to_owned(),
+            credential_id: cred_id_b64.clone(),
+            user_id,
+            public_key_cose: b64url_encode(&cose_key),
+            sign_count: 0,
+            created_at: now_unix(),
+            key: StoredKeyMaterial::MacosTouchId {
+                account: cred_id_b64.clone(),
+            },
+        });
+        if let Err(e) = save_store_file(&self.path, &next) {
+            delete_macos_touch_id_key(&cred_id_b64);
+            return Err(OsCreateErr::Fatal(e));
+        }
+        let old = std::mem::replace(&mut *guard, next);
+        drop(guard);
+        drop(old);
+        Ok(response)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn get_macos_touch_id(
+        &self,
+        canonical_origin: &str,
+        rp_id: &str,
+        challenge_b64: &str,
+        target_cred_id: &str,
+        account: &str,
+    ) -> Result<GetResponse, PasskeyError> {
+        use security_framework::passwords::get_generic_password;
+
+        // Gate every assertion with native macOS Touch ID / DeviceOwnerAuthentication.
+        // Never silently succeeds on cancel or failure.
+        evaluate_macos_touch_id(&format!("approve a Mixtape passkey request for {rp_id}"))
+            .map_err(|err| match err {
+                OsCreateErr::Fatal(e) => e,
+                OsCreateErr::Unavailable => PasskeyError::NotAllowed(
+                    "macOS Touch ID / device authentication is not available.".to_owned(),
+                ),
+            })?;
+
+        let pkcs8_bytes = Zeroizing::new(
+            get_generic_password(MACOS_TOUCH_ID_SERVICE, account).map_err(|_| {
+                PasskeyError::NotAllowed(
+                    "Passkey could not be loaded from macOS Login Keychain.".to_owned(),
+                )
+            })?,
+        );
+        let signing_key = SigningKey::from_pkcs8_der(&pkcs8_bytes)
+            .map_err(|e| PasskeyError::Store(format!("corrupt stored P-256 key: {e}")))?;
+        drop(pkcs8_bytes);
+
+        let mut guard = self.lock();
+        let idx = guard
+            .credentials
+            .iter()
+            .position(|c| c.rp_id == rp_id && c.credential_id == target_cred_id)
+            .ok_or(PasskeyError::NoLocalCredential)?;
+        let next_count = guard.credentials[idx]
+            .sign_count
+            .checked_add(1)
+            .ok_or_else(|| PasskeyError::Store("passkey sign counter overflow".to_owned()))?;
+
+        let parts = build_assertion_payload(canonical_origin, rp_id, challenge_b64, next_count)?;
+        let sig: Signature = signing_key.sign(&parts.signed_payload);
+        let der_sig = sig.to_der();
+        drop(signing_key);
+
+        let mut next = guard.clone();
+        next.credentials[idx].sign_count = next_count;
+        save_store_file(&self.path, &next)?;
+        let old = std::mem::replace(&mut *guard, next);
+        drop(guard);
+        drop(old);
+
+        Ok(GetResponse {
+            id: target_cred_id.to_owned(),
+            raw_id: target_cred_id.to_owned(),
+            kind: "public-key".to_owned(),
+            response: AssertionResponse {
+                authenticator_data: b64url_encode(&parts.auth_data),
+                client_data_json: b64url_encode(&parts.client_data_json),
+                signature: b64url_encode(der_sig.as_bytes()),
+                user_handle: None,
+            },
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -1189,9 +1467,128 @@ impl PasskeyStore {
 }
 
 #[cfg(target_os = "macos")]
-enum SeCreateErr {
+const MACOS_TOUCH_ID_SERVICE: &str = "dev.mxtp.passkey";
+
+#[cfg(target_os = "macos")]
+enum OsCreateErr {
     Unavailable,
     Fatal(PasskeyError),
+}
+
+#[cfg(target_os = "macos")]
+fn data_protection_keychain_available() -> bool {
+    use std::sync::OnceLock;
+
+    use security_framework::item::Location;
+    use security_framework::key::{GenerateKeyOptions, KeyType, SecKey, Token};
+
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // Probe actual Secure Enclave + Data Protection Keychain write capability once per
+        // process (no SecAccessControl user-presence flag, so it never prompts the user).
+        // Ad-hoc / self-built Mac apps without Apple Developer keychain entitlements fail
+        // immediately with `errSecMissingEntitlement` (-34018), and Macs without a Secure
+        // Enclave fail as unsupported. If creation succeeds on an entitled Apple Developer
+        // build, immediately remove the temporary probe key.
+        let probe_label = format!("dev.mxtp.passkey.se-probe.{}", std::process::id());
+        let mut opts = GenerateKeyOptions::default();
+        opts.set_key_type(KeyType::ec_sec_prime_random())
+            .set_size_in_bits(256)
+            .set_token(Token::SecureEnclave)
+            .set_location(Location::DataProtectionKeychain)
+            .set_label(&probe_label);
+        if SecKey::new(&opts).is_ok() {
+            delete_dpk_private_key(&probe_label);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_touch_id_keychain_available() -> bool {
+    use security_framework::passwords::get_generic_password;
+    use security_framework_sys::base::errSecItemNotFound;
+
+    // Non-prompting probe against the standard Login Keychain.
+    match get_generic_password(MACOS_TOUCH_ID_SERVICE, "dev.mxtp.passkey.probe") {
+        Ok(_) => true,
+        Err(e) => e.code() == errSecItemNotFound,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn evaluate_macos_touch_id(reason: &str) -> Result<(), OsCreateErr> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use robius_authentication::{
+        AndroidText, BiometricStrength, Context, Error as AuthError, PolicyBuilder, Text,
+        WindowsText,
+    };
+
+    const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+    let policy = PolicyBuilder::new()
+        .biometrics(Some(BiometricStrength::Strong))
+        .password(true)
+        .companion(true)
+        .build()
+        .ok_or(OsCreateErr::Unavailable)?;
+
+    let text = Text {
+        android: AndroidText {
+            title: "Mixtape passkey",
+            subtitle: None,
+            description: None,
+        },
+        apple: reason,
+        windows: WindowsText::new_truncated("Mixtape passkey", reason),
+    };
+
+    let (tx, rx) = mpsc::channel();
+    // Bind `ctx` across the evaluation lifetime; `robius-authentication` also retains the
+    // underlying `LAContext` inside its ObjC reply block until the prompt finishes.
+    let ctx = Context::new(());
+    if let Err(err) = ctx.authenticate(text, &policy, move |res| {
+        let _ = tx.send(res);
+    }) {
+        return match err {
+            AuthError::Unavailable
+            | AuthError::PasscodeNotSet
+            | AuthError::NotInteractive
+            | AuthError::BiometryDisconnected
+            | AuthError::NotEnrolled
+            | AuthError::NotPaired => Err(OsCreateErr::Unavailable),
+            _ => Err(OsCreateErr::Fatal(PasskeyError::NotAllowed(
+                "Touch ID verification failed.".to_owned(),
+            ))),
+        };
+    }
+
+    let outcome = rx.recv_timeout(AUTH_TIMEOUT);
+    let _ = &ctx;
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(AuthError::UserCanceled | AuthError::AppCanceled | AuthError::SystemCanceled)) => {
+            Err(OsCreateErr::Fatal(PasskeyError::NotAllowed(
+                "Touch ID verification was cancelled.".to_owned(),
+            )))
+        }
+        Ok(Err(_)) => Err(OsCreateErr::Fatal(PasskeyError::NotAllowed(
+            "Touch ID verification failed.".to_owned(),
+        ))),
+        Err(_) => Err(OsCreateErr::Fatal(PasskeyError::NotAllowed(
+            "Touch ID verification timed out or was cancelled.".to_owned(),
+        ))),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn delete_macos_touch_id_key(account: &str) {
+    use security_framework::passwords::delete_generic_password;
+    let _ = delete_generic_password(MACOS_TOUCH_ID_SERVICE, account);
 }
 
 fn validate_pin(pin: &str) -> Result<(), PasskeyError> {
@@ -1351,11 +1748,22 @@ fn verify_pin_check(check: &EncryptedBlob, pin: &str) -> Result<(), PasskeyError
     Ok(())
 }
 
-fn has_excluded(creds: &[StoredCredential], rp_id: &str, excluded: &[Vec<u8>]) -> bool {
+fn has_excluded_for_target(
+    creds: &[StoredCredential],
+    rp_id: &str,
+    excluded: &[Vec<u8>],
+    target_backend: BackendKind,
+) -> bool {
     creds.iter().any(|c| {
-        c.rp_id == rp_id
-            && b64url_decode(&c.credential_id, "credential_id")
-                .is_ok_and(|id| excluded.contains(&id))
+        if c.rp_id != rp_id {
+            return false;
+        }
+        // Allow upgrading from a legacy Tier B PIN-vault credential to a stronger OS
+        // biometric backend without forcing the owner to remove their old passkey first.
+        if target_backend.is_biometric() && !c.key.backend_kind().is_biometric() {
+            return false;
+        }
+        b64url_decode(&c.credential_id, "credential_id").is_ok_and(|id| excluded.contains(&id))
     })
 }
 
@@ -1364,14 +1772,19 @@ fn find_matching_credential<'a>(
     rp_id: &str,
     allowed: &[Vec<u8>],
 ) -> Option<&'a StoredCredential> {
-    if allowed.is_empty() {
-        return creds.iter().rev().find(|c| c.rp_id == rp_id);
-    }
-    creds.iter().find(|c| {
+    let matches = |c: &&StoredCredential| {
         c.rp_id == rp_id
-            && b64url_decode(&c.credential_id, "credential_id")
-                .is_ok_and(|stored| allowed.contains(&stored))
-    })
+            && (allowed.is_empty()
+                || b64url_decode(&c.credential_id, "credential_id")
+                    .is_ok_and(|stored| allowed.contains(&stored)))
+    };
+    // Prefer an OS biometric credential over a legacy PIN-vault credential when both match,
+    // and pick the most recently enrolled matching credential.
+    creds
+        .iter()
+        .rev()
+        .find(|c| matches(c) && c.key.backend_kind().is_biometric())
+        .or_else(|| creds.iter().rev().find(matches))
 }
 
 /// Validates `origin` and `rp_id`:
@@ -2063,5 +2476,134 @@ mod tests {
                 "accepted {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn backend_kind_and_macos_touch_id_metadata_serialize_as_kebab_case() {
+        assert_eq!(BackendKind::MacosTouchId.as_str(), "macos-touch-id");
+        assert_eq!(
+            serde_json::to_string(&BackendKind::MacosTouchId).unwrap(),
+            "\"macos-touch-id\""
+        );
+        assert!(BackendKind::SecureEnclave.is_biometric());
+        assert!(BackendKind::MacosTouchId.is_biometric());
+        assert!(BackendKind::LinuxPolkitHelper.is_biometric());
+        assert!(!BackendKind::EncryptedVault.is_biometric());
+
+        let mat = StoredKeyMaterial::MacosTouchId {
+            account: "cred-abc".to_owned(),
+        };
+        let json = serde_json::to_value(&mat).unwrap();
+        assert_eq!(json["storage"], "macos-touch-id");
+        assert_eq!(json["account"], "cred-abc");
+        assert_eq!(mat.backend_kind(), BackendKind::MacosTouchId);
+
+        let status = PasskeyStatus {
+            available: true,
+            has_credential: true,
+            backend: BackendKind::MacosTouchId,
+            credential_backend: Some(BackendKind::EncryptedVault),
+            can_install_linux_helper: false,
+        };
+        let st_json = serde_json::to_value(&status).unwrap();
+        assert_eq!(st_json["backend"], "macos-touch-id");
+        assert_eq!(st_json["credentialBackend"], "encrypted-vault");
+        assert_eq!(st_json["canInstallLinuxHelper"], false);
+    }
+
+    #[test]
+    fn upgrade_exclusion_and_biometric_preference_work_without_lockout() {
+        let pin_id = b64url_encode(b"pin-cred-00000000000000000000000");
+        let bio_id = b64url_encode(b"bio-cred-00000000000000000000000");
+        let pin_bytes = b64url_decode(&pin_id, "pin").unwrap();
+        let bio_bytes = b64url_decode(&bio_id, "bio").unwrap();
+
+        let pin_cred = StoredCredential {
+            rp_id: "hub.example.ts.net".to_owned(),
+            credential_id: pin_id.clone(),
+            user_id: None,
+            public_key_cose: "cose-pin".to_owned(),
+            sign_count: 1,
+            created_at: 100,
+            key: StoredKeyMaterial::Encrypted(EncryptedBlob {
+                salt: "s".to_owned(),
+                nonce: "n".to_owned(),
+                ciphertext: "c".to_owned(),
+                m_cost_kib: 4096,
+                t_cost: 1,
+                p_cost: 1,
+            }),
+        };
+        let bio_cred = StoredCredential {
+            rp_id: "hub.example.ts.net".to_owned(),
+            credential_id: bio_id.clone(),
+            user_id: None,
+            public_key_cose: "cose-bio".to_owned(),
+            sign_count: 0,
+            created_at: 200,
+            key: StoredKeyMaterial::MacosTouchId {
+                account: bio_id.clone(),
+            },
+        };
+
+        // 1. With only a PIN credential locally:
+        //    - Re-enrolling another PIN credential is blocked.
+        //    - Upgrading to any biometric backend is ALLOWED.
+        let only_pin = [pin_cred.clone()];
+        assert!(has_excluded_for_target(
+            &only_pin,
+            "hub.example.ts.net",
+            std::slice::from_ref(&pin_bytes),
+            BackendKind::EncryptedVault
+        ));
+        assert!(!has_excluded_for_target(
+            &only_pin,
+            "hub.example.ts.net",
+            std::slice::from_ref(&pin_bytes),
+            BackendKind::LinuxPolkitHelper
+        ));
+        assert!(!has_excluded_for_target(
+            &only_pin,
+            "hub.example.ts.net",
+            std::slice::from_ref(&pin_bytes),
+            BackendKind::MacosTouchId
+        ));
+
+        // 2. Once a biometric credential is also enrolled:
+        //    - Enrolling a duplicate biometric credential IS blocked.
+        let both = [pin_cred, bio_cred];
+        assert!(has_excluded_for_target(
+            &both,
+            "hub.example.ts.net",
+            &[pin_bytes.clone(), bio_bytes.clone()],
+            BackendKind::MacosTouchId
+        ));
+
+        // 3. Matching prefers biometric over legacy PIN when both are allowed (or empty list),
+        //    while still matching the legacy PIN key if allowCredentials asks for it alone.
+        let picked_any = find_matching_credential(&both, "hub.example.ts.net", &[]).unwrap();
+        assert_eq!(picked_any.credential_id, bio_id);
+        let picked_both =
+            find_matching_credential(&both, "hub.example.ts.net", &[pin_bytes.clone(), bio_bytes])
+                .unwrap();
+        assert_eq!(picked_both.credential_id, bio_id);
+        let picked_pin_only =
+            find_matching_credential(&both, "hub.example.ts.net", &[pin_bytes]).unwrap();
+        assert_eq!(picked_pin_only.credential_id, pin_id);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn adhoc_macos_test_binary_does_not_falsely_report_secure_enclave() {
+        // Unsigned / ad-hoc cargo test binaries lack Apple Developer Data Protection Keychain
+        // entitlements, so `active_backend()` must never falsely report `SecureEnclave`.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PasskeyStore::open(tmp.path().join("passkeys.json")).unwrap();
+        assert!(!data_protection_keychain_available());
+        assert_ne!(store.active_backend(), BackendKind::SecureEnclave);
+        assert!(matches!(
+            store.active_backend(),
+            BackendKind::MacosTouchId | BackendKind::EncryptedVault
+        ));
     }
 }

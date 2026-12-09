@@ -4,7 +4,8 @@
 //! Security boundary:
 //! - The `hub` window receives ONLY the scoped `hub-passkey` Tauri v2 capability
 //!   (`desktop/capabilities/hub-passkey.json`: `passkey_status`, `passkey_create`,
-//!   `passkey_get` — zero `core:*`, shell, fs, opener, or dashboard permissions).
+//!   `passkey_get`, `install_linux_passkey_helper` — zero `core:*`, shell, fs, opener, or
+//!   dashboard permissions).
 //! - Every passkey IPC call fails closed in Rust unless `webview.label() == "hub"` AND
 //!   `webview.url()` matches the exact paired hub origin (`scheme + host + port`).
 //! - The window stays on the paired hub's origin: any link elsewhere, or one opening a
@@ -223,6 +224,9 @@ fn show_url(
 ) -> tauri::Result<()> {
     let parsed_origin = Url::parse(origin).map_err(tauri::Error::InvalidUrl)?;
     let canonical_origin = parsed_origin.origin().ascii_serialization();
+    let rp_id = parsed_origin
+        .host_str()
+        .map_or_default(str::to_ascii_lowercase);
     if let Some(w) = app.get_webview_window(LABEL) {
         if active_origin().as_deref() == Some(canonical_origin.as_str()) {
             if let Some(url) = target {
@@ -243,9 +247,11 @@ fn show_url(
     let app_new = app.clone();
     let ua = user_agent(client_id);
 
-    let backend =
-        PasskeyStore::open_default().map_or(BackendKind::EncryptedVault, |s| s.active_backend());
-    let init_script = build_passkey_init_script(&canonical_origin, backend);
+    let (backend, credential_backend) = PasskeyStore::open_default()
+        .map_or((BackendKind::EncryptedVault, None), |s| {
+            (s.active_backend(), s.credential_backend_for(&rp_id, &[]))
+        });
+    let init_script = build_passkey_init_script(&canonical_origin, backend, credential_backend);
 
     set_active_origin(Some(canonical_origin));
     let built = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
@@ -373,6 +379,10 @@ const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
     return callIpc("passkey_status", args);
   }
 
+  function nativeInstallLinuxHelper() {
+    return callIpc("install_linux_passkey_helper", {});
+  }
+
   function nativeCreate(pk) {
     if (!pk || typeof pk !== "object") {
       return PromiseCtor.reject(new TypeErrorCtor("Missing publicKey options."));
@@ -455,9 +465,11 @@ const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
   var api = ObjectFreeze({
     available: true,
     backend: BACKEND_NAME,
+    credentialBackend: CREDENTIAL_BACKEND,
     status: nativeStatus,
     create: nativeCreate,
-    get: nativeGet
+    get: nativeGet,
+    installLinuxHelper: nativeInstallLinuxHelper
   });
   try {
     ObjectDefineProperty(window, "__MIXTAPE_NATIVE_PASSKEY__", {
@@ -543,12 +555,20 @@ const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
 /// Builds the top-frame origin-checked `initialization_script` injected solely into the
 /// `hub` webview, bridging WebAuthn calls through Tauri v2's scoped `hub-passkey` IPC.
 #[must_use]
-pub fn build_passkey_init_script(hub_origin: &str, backend: BackendKind) -> String {
+pub fn build_passkey_init_script(
+    hub_origin: &str,
+    backend: BackendKind,
+    credential_backend: Option<BackendKind>,
+) -> String {
     let origin_js = serde_json::to_string(hub_origin).unwrap_or_else(|_| "\"\"".to_owned());
     let backend_js = serde_json::to_string(backend.as_str())
         .unwrap_or_else(|_| "\"encrypted-vault\"".to_owned());
+    let cred_backend_js = credential_backend.map_or_else(
+        || "null".to_owned(),
+        |b| serde_json::to_string(b.as_str()).unwrap_or_else(|_| "null".to_owned()),
+    );
     format!(
-        "(function () {{\n  var HUB_ORIGIN = {origin_js};\n  var BACKEND_NAME = {backend_js};{PASSKEY_INIT_SCRIPT_BODY}"
+        "(function () {{\n  var HUB_ORIGIN = {origin_js};\n  var BACKEND_NAME = {backend_js};\n  var CREDENTIAL_BACKEND = {cred_backend_js};{PASSKEY_INIT_SCRIPT_BODY}"
     )
 }
 
@@ -631,13 +651,17 @@ mod tests {
     fn init_script_uses_scoped_tauri_ipc_and_never_loopback_http() {
         let script = build_passkey_init_script(
             "https://hub.example.ts.net:7443",
-            BackendKind::EncryptedVault,
+            BackendKind::MacosTouchId,
+            Some(BackendKind::EncryptedVault),
         );
         assert!(script.contains("window !== window.top || window.location.origin !== HUB_ORIGIN"));
         assert!(script.contains("window.__TAURI_INTERNALS__"));
+        assert!(script.contains("var BACKEND_NAME = \"macos-touch-id\";"));
+        assert!(script.contains("var CREDENTIAL_BACKEND = \"encrypted-vault\";"));
         assert!(script.contains("passkey_status"));
         assert!(script.contains("passkey_create"));
         assert!(script.contains("passkey_get"));
+        assert!(script.contains("install_linux_passkey_helper"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));
         assert!(script.contains("isUserVerifyingPlatformAuthenticatorAvailable"));
         assert!(!script.contains("127.0.0.1"));

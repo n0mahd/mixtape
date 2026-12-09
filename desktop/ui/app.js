@@ -49,7 +49,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { show(el, false); }, 8000);
   }
-  function errorText(e) { return typeof e === "string" ? e : (e && e.message) || "Something went wrong."; }
+  function errorText(e) { return typeof e === "string" ? e : (e && (e.error || e.message)) || "Something went wrong."; }
 
   function ago(seconds) {
     if (!seconds) return "Never";
@@ -169,6 +169,7 @@
     $("cookies-hub").disabled = !s.hub_url;
     $("cookies-done").disabled = !s.hub_url;
     renderT3Overlay(s);
+    renderLinuxPasskeyHelper(s);
     applyCookiesFocus(s);
 
     var list = $("problems");
@@ -428,6 +429,46 @@
     });
   }
 
+  var linuxHelperBusy = false;
+
+  function renderLinuxPasskeyHelper(s) {
+    var h = s && s.linux_passkey_helper;
+    var visible = !!(h && (h.installed || h.can_install));
+    show($("linux-helper-card"), visible);
+    if (!visible) return;
+
+    var pill = $("linux-helper-pill");
+    text(pill, h.installed ? "Ready" : "Off");
+    pill.classList.toggle("pill-on", !!h.installed);
+
+    text($("linux-helper-desc"), h.installed
+      ? "Fingerprint unlock is ready for Mixtape Desktop passkeys."
+      : "Use Fingerprint / Touch ID or your Linux desktop prompt for Mixtape Desktop passkeys instead of a PIN.");
+    show($("linux-helper-actions"), !h.installed && !!h.can_install);
+    if (h.installed) show($("linux-helper-error"), false);
+
+    if (!linuxHelperBusy) {
+      busy($("linux-helper-enable"), false, "Enable Fingerprint / Touch ID");
+    }
+  }
+
+  function enableLinuxPasskeyHelper() {
+    if (linuxHelperBusy) return;
+    linuxHelperBusy = true;
+    show($("linux-helper-error"), false);
+    busy($("linux-helper-enable"), true, "Enabling…");
+    invoke("install_linux_passkey_helper").then(function () {
+      show($("linux-helper-error"), false);
+    }, function (e) {
+      text($("linux-helper-error"), errorText(e));
+      show($("linux-helper-error"), true);
+    }).then(function () {
+      linuxHelperBusy = false;
+      busy($("linux-helper-enable"), false, "Enable Fingerprint / Touch ID");
+      return refresh();
+    });
+  }
+
   var cookieBusy = false;
   function toggleCookieRole(role) {
     if (cookieBusy || !status) return;
@@ -540,6 +581,7 @@
     $("cookies-sync").addEventListener("click", syncCookiesNow);
     $("cookies-hub").addEventListener("click", function () { returnToHub("/cookies"); });
     $("t3-overlay-toggle").addEventListener("click", toggleT3Overlay);
+    $("linux-helper-enable").addEventListener("click", enableLinuxPasskeyHelper);
     $("to-dashboard").addEventListener("click", function () {
       onboardingForced = false;
       choosePath(null);

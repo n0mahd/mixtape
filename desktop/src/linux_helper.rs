@@ -10,11 +10,14 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::passkey::{
@@ -33,9 +36,182 @@ pub const HELPER_POLICY_PATH: &str = "/usr/share/polkit-1/actions/dev.mxtp.passk
 pub const HELPER_VAULT_ROOT: &str = "/var/lib/mixtape-passkey";
 /// Maximum JSON request bytes read from stdin by the helper.
 pub const MAX_HELPER_REQUEST_BYTES: usize = 64 * 1024;
+/// Canonical Polkit policy embedded at compile time (never read from user-writable disk).
+pub const EMBEDDED_POLKIT_POLICY: &str = include_str!("../linux/dev.mxtp.passkey.policy");
 /// Fixed absolute-path allowlist for `pkexec` (never searched via `$PATH`).
 #[cfg(target_os = "linux")]
 const PKEXEC_ALLOWLIST: &[&str] = &["/usr/bin/pkexec", "/bin/pkexec", "/run/wrappers/bin/pkexec"];
+/// Standard root-owned system package locations checked for Source A helper binaries.
+#[cfg(target_os = "linux")]
+const SYSTEM_PACKAGE_HELPER_PATHS: &[&str] = &[
+    "/usr/lib/mixtape/mixtape-passkey-helper",
+    "/usr/libexec/mixtape/mixtape-passkey-helper",
+];
+/// Maximum staged helper binary size hashed/installed (64 MiB safety bound).
+#[cfg(unix)]
+const MAX_HELPER_BIN_BYTES: u64 = 64 * 1024 * 1024;
+/// Hardcoded atomic root installer run via:
+/// `pkexec /bin/sh -c <script> _ <mode> <bin_src> <expected_bin_sha> <expected_policy_sha>`
+/// with the embedded Polkit policy delivered on `stdin`.
+///
+/// Security invariants:
+/// - Never executes any user-writable `.sh` file as root.
+/// - Never reads the Polkit policy from disk (reads `stdin` into a `root:root 0600` temp
+///   file, verifies its SHA-256 against the compile-time digest, then `chmod 0644` + `mv -f`).
+/// - Accepts ONLY either a root-owned helper binary whose entire ancestor chain up to `/`
+///   is root-owned and non-group/world-writable (`mode = "root-owned"`), OR a binary copied
+///   into a `root:root 0600` temp file whose post-copy SHA-256 matches the compile-time
+///   `MIXTAPE_PASSKEY_HELPER_SHA256` digest (`mode = "pinned"`), eliminating TOCTOU.
+#[cfg(target_os = "linux")]
+const INSTALL_HELPER_SH: &str = r#"set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+
+MODE="$1"
+BIN_SRC="$2"
+EXPECTED_BIN_SHA="$3"
+EXPECTED_POLICY_SHA="$4"
+
+BIN_DIR="/usr/local/libexec"
+POLICY_DIR="/usr/share/polkit-1/actions"
+BIN_DST="$BIN_DIR/mixtape-passkey-helper"
+POLICY_DST="$POLICY_DIR/dev.mxtp.passkey.policy"
+VAULT_ROOT="/var/lib/mixtape-passkey"
+
+check_root_safe_dir() {
+  d="$1"
+  [ ! -L "$d" ]
+  if [ -e "$d" ]; then
+    [ -d "$d" ]
+    uid="$(stat -c '%u' "$d")"
+    [ "$uid" = "0" ]
+    mode="$(stat -c '%a' "$d")"
+    [ "$(( 0$mode & 022 ))" -eq 0 ]
+  fi
+}
+
+walk_root_ancestors() {
+  cur="$(dirname -- "$1")"
+  while true; do
+    if [ -L "$cur" ]; then
+      luid="$(stat -c '%u' "$cur")"
+      [ "$luid" = "0" ]
+      [ -d "$cur" ]
+      tuid="$(stat -Lc '%u' "$cur")"
+      tmode="$(stat -Lc '%a' "$cur")"
+      [ "$tuid" = "0" ]
+      [ "$(( 0$tmode & 022 ))" -eq 0 ]
+    else
+      check_root_safe_dir "$cur"
+    fi
+    if [ "$cur" = "/" ]; then
+      break
+    fi
+    cur="$(dirname -- "$cur")"
+  done
+}
+
+# Verify destination ancestors and targets are not symlinks or writable by non-root.
+for d in /usr /usr/local /usr/share /usr/share/polkit-1 /var /var/lib; do
+  check_root_safe_dir "$d"
+done
+for p in "$BIN_DIR" "$POLICY_DIR" "$VAULT_ROOT" "$BIN_DST" "$POLICY_DST"; do
+  [ ! -L "$p" ]
+done
+
+[ -f "$BIN_SRC" ] && [ ! -L "$BIN_SRC" ]
+
+install -d -o root -g root -m 0755 "$BIN_DIR"
+install -d -o root -g root -m 0755 "$POLICY_DIR"
+if [ -e "$VAULT_ROOT" ] && [ ! -d "$VAULT_ROOT" ]; then
+  exit 1
+fi
+install -d -o root -g root -m 0700 "$VAULT_ROOT"
+chown root:root "$VAULT_ROOT"
+chmod 0700 "$VAULT_ROOT"
+
+BIN_TMP="$(mktemp "$BIN_DIR/.mixtape-passkey-helper.tmp.XXXXXX")"
+POLICY_TMP="$(mktemp "$POLICY_DIR/.dev.mxtp.passkey.policy.tmp.XXXXXX")"
+cleanup() { rm -f "$BIN_TMP" "$POLICY_TMP"; }
+trap cleanup EXIT INT TERM
+
+if [ "$MODE" = "root-owned" ]; then
+  walk_root_ancestors "$BIN_SRC"
+  [ -x "$BIN_SRC" ]
+  buid="$(stat -c '%u' "$BIN_SRC")"
+  bmode="$(stat -c '%a' "$BIN_SRC")"
+  [ "$buid" = "0" ]
+  [ "$(( 0$bmode & 022 ))" -eq 0 ]
+  cp -- "$BIN_SRC" "$BIN_TMP"
+  chown root:root "$BIN_TMP"
+  chmod 0700 "$BIN_TMP"
+elif [ "$MODE" = "pinned" ]; then
+  cp -- "$BIN_SRC" "$BIN_TMP"
+  chown root:root "$BIN_TMP"
+  chmod 0700 "$BIN_TMP"
+  ACTUAL_BIN_SHA="$(sha256sum "$BIN_TMP" | awk '{print $1}')"
+  [ "$ACTUAL_BIN_SHA" = "$EXPECTED_BIN_SHA" ]
+else
+  exit 1
+fi
+
+cat > "$POLICY_TMP"
+chown root:root "$POLICY_TMP"
+chmod 0600 "$POLICY_TMP"
+ACTUAL_POLICY_SHA="$(sha256sum "$POLICY_TMP" | awk '{print $1}')"
+[ "$ACTUAL_POLICY_SHA" = "$EXPECTED_POLICY_SHA" ]
+
+chmod 0755 "$BIN_TMP"
+chmod 0644 "$POLICY_TMP"
+mv -f "$BIN_TMP" "$BIN_DST"
+mv -f "$POLICY_TMP" "$POLICY_DST"
+trap - EXIT INT TERM
+"#;
+
+/// Process-wide concurrency guard preventing overlapping `pkexec` installer prompts.
+#[cfg(any(target_os = "linux", test))]
+static INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard that releases [`INSTALL_IN_PROGRESS`] on drop (either on normal completion
+/// or when a detached setuid reaper finishes waiting for a timed-out `pkexec`).
+#[cfg(any(target_os = "linux", test))]
+struct InstallGuard;
+
+#[cfg(any(target_os = "linux", test))]
+impl InstallGuard {
+    fn acquire() -> Result<Self, PasskeyError> {
+        if INSTALL_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(PasskeyError::NotAllowed(
+                "Fingerprint setup is already in progress.".to_owned(),
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+/// Verified helper binary source eligible for 1-click GUI installation via `pkexec`.
+/// Unverified user-writable binaries are never accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StagedHelperSource {
+    /// Source A: root-owned system package binary with root-owned non-writable ancestors up to `/`.
+    RootOwned { helper_bin: PathBuf },
+    /// Source B: staged binary verified against compile-time `MIXTAPE_PASSKEY_HELPER_SHA256`.
+    DigestPinned {
+        helper_bin: PathBuf,
+        expected_sha256: String,
+    },
+}
 
 /// JSON request written to `mixtape-passkey-helper`'s stdin (never in argv).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -584,13 +760,441 @@ fn save_helper_vault(path: &Path, vault: &HelperVaultFile) -> Result<(), Passkey
 
 /// Checks whether the root-owned Linux Polkit passkey helper, its dedicated policy, and
 /// an allowlisted `pkexec` binary are safely installed (root-owned, safe ancestors up to
-/// `/`, not group/world writable).
-#[cfg(target_os = "linux")]
+/// `/`, not group/world writable). Always `false` on non-Linux targets.
 #[must_use]
 pub fn is_helper_installed() -> bool {
-    verify_owned_path_and_ancestors(Path::new(HELPER_BIN_PATH), 0, true, false)
-        && verify_owned_path_and_ancestors(Path::new(HELPER_POLICY_PATH), 0, false, false)
-        && find_pkexec().is_some()
+    #[cfg(target_os = "linux")]
+    {
+        verify_owned_path_and_ancestors(Path::new(HELPER_BIN_PATH), 0, true, false)
+            && verify_owned_path_and_ancestors(Path::new(HELPER_POLICY_PATH), 0, false, false)
+            && find_pkexec().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Formats raw bytes as lowercase hex.
+#[must_use]
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Computes the lowercase SHA-256 hex digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    bytes_to_hex(&digest)
+}
+
+/// Computes the lowercase SHA-256 hex digest of [`EMBEDDED_POLKIT_POLICY`].
+#[must_use]
+pub fn embedded_policy_sha256_hex() -> String {
+    sha256_hex(EMBEDDED_POLKIT_POLICY.as_bytes())
+}
+
+/// Parses a compile-time `MIXTAPE_PASSKEY_HELPER_SHA256` value: must be exact 64 lowercase
+/// ASCII hex characters.
+#[must_use]
+pub fn parse_pinned_sha256(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Compile-time pinned SHA-256 digest of `mixtape-passkey-helper`, when provided at build time
+/// via `MIXTAPE_PASSKEY_HELPER_SHA256=<64-lowercase-hex>`.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn compile_time_pinned_helper_sha256() -> Option<&'static str> {
+    option_env!("MIXTAPE_PASSKEY_HELPER_SHA256")
+}
+
+/// Validates a digest-pinned staged helper binary (Source B):
+/// - must be an absolute path
+/// - immediate parent must be a non-symlink directory owned by `current_uid` or root (`0`),
+///   not group- or world-writable (`mode & 0o022 == 0`)
+/// - file itself must be a regular non-symlink file opened via `O_NOFOLLOW`, owned by
+///   `current_uid` or root (`0`), non-empty, `<= 64 MiB`, not group/world writable,
+///   executable, and its streamed SHA-256 digest must match `expected_sha256`.
+#[cfg(unix)]
+#[must_use]
+pub fn validate_pinned_staged_binary(path: &Path, current_uid: u32, expected_sha256: &str) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    if !path.is_absolute() || parse_pinned_sha256(Some(expected_sha256)).is_none() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || (parent_meta.uid() != current_uid && parent_meta.uid() != 0)
+        || (parent_meta.permissions().mode() & 0o022 != 0)
+    {
+        return false;
+    }
+
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return false;
+    }
+
+    let Ok(mut file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_HELPER_BIN_BYTES {
+        return false;
+    }
+    if meta.uid() != current_uid && meta.uid() != 0 {
+        return false;
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 || mode & 0o111 == 0 {
+        return false;
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > MAX_HELPER_BIN_BYTES {
+                    return false;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    bytes_to_hex(&hasher.finalize()) == expected_sha256
+}
+
+/// Locates a strictly verified helper binary source eligible for 1-click GUI installation:
+/// - **Source A (Root-owned system package or root-owned sibling of `current_exe()`):**
+///   every ancestor up to `/` and the binary itself are root-owned and non-group/world-writable.
+/// - **Source B (Compile-time SHA-256 pinned build):** only when `pinned_sha256` is a valid
+///   64-char lowercase hex digest and the staged binary in `exe_dir` or
+///   `<home>/.local/lib/mixtape/passkey-helper/` matches that exact digest.
+///
+/// Unverified user-writable binaries are NEVER accepted. The Polkit policy is always
+/// [`EMBEDDED_POLKIT_POLICY`] and is never read from disk.
+#[cfg(unix)]
+#[must_use]
+pub fn find_verified_helper_source_in(
+    exe_dir: Option<&Path>,
+    home: Option<&Path>,
+    system_pkg_paths: &[&Path],
+    current_uid: u32,
+    pinned_sha256: Option<&str>,
+) -> Option<StagedHelperSource> {
+    // Source A: root-owned system package binary (or root-owned sibling of current_exe).
+    let mut root_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        root_candidates.push(dir.join("mixtape-passkey-helper"));
+    }
+    for &p in system_pkg_paths {
+        root_candidates.push(p.to_path_buf());
+    }
+    if let Some(helper_bin) = root_candidates
+        .into_iter()
+        .find(|p| verify_owned_path_and_ancestors(p, 0, true, false))
+    {
+        return Some(StagedHelperSource::RootOwned { helper_bin });
+    }
+
+    // Source B: compile-time SHA-256 pinned staged binary.
+    let expected_sha256 = parse_pinned_sha256(pinned_sha256)?;
+    let user_stage = home.map(|h| h.join(".local/lib/mixtape/passkey-helper"));
+    let mut pinned_candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        pinned_candidates.push(dir.join("mixtape-passkey-helper"));
+    }
+    if let Some(ref dir) = user_stage {
+        pinned_candidates.push(dir.join("mixtape-passkey-helper"));
+    }
+    let helper_bin = pinned_candidates
+        .into_iter()
+        .find(|p| validate_pinned_staged_binary(p, current_uid, &expected_sha256))?;
+
+    Some(StagedHelperSource::DigestPinned {
+        helper_bin,
+        expected_sha256,
+    })
+}
+
+/// Returns the current process's effective UID on Linux without `unsafe`.
+#[cfg(target_os = "linux")]
+fn current_process_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Locates a strictly verified helper binary source for the running `mixtape-desktop` process.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn find_verified_helper_source() -> Option<StagedHelperSource> {
+    let uid = current_process_uid()?;
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let sys_paths: Vec<&Path> = SYSTEM_PACKAGE_HELPER_PATHS.iter().map(Path::new).collect();
+    find_verified_helper_source_in(
+        exe_dir.as_deref(),
+        home.as_deref(),
+        &sys_paths,
+        uid,
+        compile_time_pinned_helper_sha256(),
+    )
+}
+
+/// Whether 1-click GUI installation of the Linux Polkit passkey helper is available right
+/// now (Linux only, not yet installed, allowlisted `pkexec` + `/bin/sh` present, and a
+/// strictly verified Source A root-owned or Source B digest-pinned helper binary exists).
+#[must_use]
+pub fn can_install_linux_helper() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !is_helper_installed()
+            && find_pkexec().is_some()
+            && verify_owned_path_and_ancestors(Path::new("/bin/sh"), 0, true, true)
+            && find_verified_helper_source().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Reaps a timed-out child process (such as setuid-root `pkexec`) without blocking the
+/// caller thread if `child.kill()` fails with `EPERM`.
+#[cfg(target_os = "linux")]
+fn reap_timed_out_child(
+    mut child: std::process::Child,
+    in_handle: Option<std::thread::JoinHandle<()>>,
+    out_handle: std::thread::JoinHandle<Vec<u8>>,
+    err_handle: std::thread::JoinHandle<Vec<u8>>,
+    guard: Option<InstallGuard>,
+) {
+    if child.kill().is_ok() {
+        let _ = child.wait();
+        if let Some(h) = in_handle {
+            let _ = h.join();
+        }
+        let _ = out_handle.join();
+        let _ = err_handle.join();
+        drop(guard);
+    } else {
+        // Setuid-root `pkexec` cannot be signalled by an unprivileged caller (`EPERM`).
+        // Detach a lightweight reaper so the caller gets an immediate timeout error
+        // while keeping `guard` (when present) held until the lingering prompt exits.
+        let _ = std::thread::Builder::new()
+            .name("pkexec-reaper".to_owned())
+            .spawn(move || {
+                let _guard = guard;
+                let _ = child.wait();
+                if let Some(h) = in_handle {
+                    let _ = h.join();
+                }
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+            });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_pkexec_install_child(
+    pkexec: &Path,
+    mode: &str,
+    helper_bin: &Path,
+    expected_bin_sha: &str,
+    expected_policy_sha: &str,
+    guard: InstallGuard,
+) -> Result<std::process::ExitStatus, PasskeyError> {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+    const MAX_OUT: u64 = 64 * 1024;
+
+    let mut child = Command::new(pkexec)
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(INSTALL_HELPER_SH)
+        .arg("_")
+        .arg(mode)
+        .arg(helper_bin)
+        .arg(expected_bin_sha)
+        .arg(expected_policy_sha)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| PasskeyError::NotAllowed(format!("Couldn't start Polkit prompt: {e}")))?;
+
+    // Stream the compile-time embedded Polkit policy over stdin on a background thread so
+    // the timeout/wait loop runs immediately even while Polkit waits for user confirmation.
+    let mut stdin_pipe = child.stdin.take();
+    let in_handle = std::thread::spawn(move || {
+        if let Some(ref mut pipe) = stdin_pipe {
+            let _ = pipe.write_all(EMBEDDED_POLKIT_POLICY.as_bytes());
+            let _ = pipe.flush();
+        }
+        drop(stdin_pipe);
+    });
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout {
+            let _ = pipe.take(MAX_OUT).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.take(MAX_OUT).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if started.elapsed() > INSTALL_TIMEOUT => {
+                reap_timed_out_child(child, Some(in_handle), out_handle, err_handle, Some(guard));
+                return Err(PasskeyError::NotAllowed(
+                    "Fingerprint setup timed out.".to_owned(),
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => {
+                reap_timed_out_child(child, Some(in_handle), out_handle, err_handle, Some(guard));
+                return Err(PasskeyError::NotAllowed(
+                    "Couldn't enable Fingerprint unlock.".to_owned(),
+                ));
+            }
+        }
+    };
+
+    let _ = in_handle.join();
+    let _ = out_handle.join();
+    let _ = err_handle.join();
+    drop(guard);
+    Ok(status)
+}
+
+/// Installs the Linux Polkit passkey helper via the native desktop `pkexec` prompt using a
+/// hardcoded literal atomic shell recipe (never executing a user-writable `.sh` file as
+/// root, never loading the Polkit policy from disk, and accepting only root-owned or
+/// compile-time SHA-256 pinned helper binaries). Takes zero untrusted inputs from callers.
+///
+/// # Errors
+/// Fails closed if another install is in progress, if `pkexec` / `/bin/sh` / verified helper
+/// source are missing, if the user cancels the Polkit prompt, if installation times out, or
+/// if post-install verification fails.
+#[cfg(target_os = "linux")]
+pub fn install_helper_via_pkexec() -> Result<(), PasskeyError> {
+    let guard = InstallGuard::acquire()?;
+
+    if is_helper_installed() {
+        return Ok(());
+    }
+    let pkexec = find_pkexec().ok_or_else(|| {
+        PasskeyError::NotAllowed("Polkit (pkexec) is not available on this machine.".to_owned())
+    })?;
+    if !verify_owned_path_and_ancestors(Path::new("/bin/sh"), 0, true, true) {
+        return Err(PasskeyError::Store(
+            "System /bin/sh failed ownership verification.".to_owned(),
+        ));
+    }
+    let source = find_verified_helper_source().ok_or_else(|| {
+        PasskeyError::Store(
+            "No verified Linux Fingerprint helper binary is available for 1-click install. Install from a system package or run sudo sh desktop/linux/install-passkey-helper.sh."
+                .to_owned(),
+        )
+    })?;
+
+    let (mode, helper_bin, expected_bin_sha) = match &source {
+        StagedHelperSource::RootOwned { helper_bin } => ("root-owned", helper_bin.as_path(), ""),
+        StagedHelperSource::DigestPinned {
+            helper_bin,
+            expected_sha256,
+        } => ("pinned", helper_bin.as_path(), expected_sha256.as_str()),
+    };
+    let expected_policy_sha = embedded_policy_sha256_hex();
+
+    let status = run_pkexec_install_child(
+        &pkexec,
+        mode,
+        helper_bin,
+        expected_bin_sha,
+        &expected_policy_sha,
+        guard,
+    )?;
+    if !status.success() {
+        return match status.code() {
+            Some(126 | 127) => Err(PasskeyError::NotAllowed(
+                "Fingerprint setup was cancelled.".to_owned(),
+            )),
+            _ => Err(PasskeyError::NotAllowed(
+                "Couldn't enable Fingerprint unlock.".to_owned(),
+            )),
+        };
+    }
+    if !is_helper_installed() {
+        return Err(PasskeyError::Store(
+            "Fingerprint helper installed, but verification failed.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Non-Linux stub returning [`PasskeyError::NotSupported`].
+///
+/// # Errors
+/// Always returns [`PasskeyError::NotSupported`] on non-Linux targets.
+#[cfg(not(target_os = "linux"))]
+pub fn install_helper_via_pkexec() -> Result<(), PasskeyError> {
+    Err(PasskeyError::NotSupported(
+        "The Linux Polkit helper is only available on Linux.".to_owned(),
+    ))
 }
 
 /// Resolves `pkexec` strictly from the fixed absolute allowlist (never `$PATH`).
@@ -701,17 +1305,19 @@ fn invoke_pkexec(req: &HelperRequest) -> Result<HelperResponse, PasskeyError> {
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(s)) => break s,
             Ok(None) if started.elapsed() > HELPER_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+                reap_timed_out_child(child, Some(in_handle), out_handle, err_handle, None);
+                return Err(PasskeyError::NotAllowed(
+                    "Passkey verification timed out.".to_owned(),
+                ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+                reap_timed_out_child(child, Some(in_handle), out_handle, err_handle, None);
+                return Err(PasskeyError::NotAllowed(
+                    "Passkey verification timed out.".to_owned(),
+                ));
             }
         }
     };
@@ -720,11 +1326,6 @@ fn invoke_pkexec(req: &HelperRequest) -> Result<HelperResponse, PasskeyError> {
     let out_bytes = out_handle.join().unwrap_or_default();
     let _err_bytes = err_handle.join().unwrap_or_default();
 
-    let Some(status) = status else {
-        return Err(PasskeyError::NotAllowed(
-            "Passkey verification timed out.".to_owned(),
-        ));
-    };
     if !status.success() {
         return Err(PasskeyError::NotAllowed(
             "Passkey verification was cancelled or denied.".to_owned(),
@@ -860,5 +1461,96 @@ mod tests {
         // World-writable ancestor directory rejected.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(!verify_owned_path_and_ancestors(&file, my_uid, true, false));
+    }
+
+    #[test]
+    fn embedded_polkit_policy_matches_repo_file_and_has_valid_sha256() {
+        let repo_policy = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("linux/dev.mxtp.passkey.policy"),
+        )
+        .unwrap();
+        assert_eq!(EMBEDDED_POLKIT_POLICY, repo_policy);
+        assert!(EMBEDDED_POLKIT_POLICY.contains("dev.mxtp.passkey.sign"));
+        assert!(EMBEDDED_POLKIT_POLICY.contains(HELPER_BIN_PATH));
+        let digest = embedded_policy_sha256_hex();
+        assert!(parse_pinned_sha256(Some(&digest)).is_some());
+    }
+
+    #[test]
+    fn install_guard_blocks_concurrent_installs_and_releases_on_drop() {
+        let g1 = InstallGuard::acquire().unwrap();
+        let err = InstallGuard::acquire().err().unwrap();
+        assert_eq!(
+            err,
+            PasskeyError::NotAllowed("Fingerprint setup is already in progress.".to_owned())
+        );
+        drop(g1);
+        let g2 = InstallGuard::acquire().unwrap();
+        drop(g2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_helper_source_rejects_unpinned_user_binary_and_enforces_sha256() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_dir = tmp.path().join("bin");
+        let home_dir = tmp.path().join("home");
+        let user_stage = home_dir.join(".local/lib/mixtape/passkey-helper");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&user_stage).unwrap();
+        fs::set_permissions(&exe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&user_stage, fs::Permissions::from_mode(0o755)).unwrap();
+        let my_uid = fs::metadata(&exe_dir).unwrap().uid();
+
+        let user_bin = user_stage.join("mixtape-passkey-helper");
+        let genuine_bytes = b"genuine-mixtape-passkey-helper-elf";
+        fs::write(&user_bin, genuine_bytes).unwrap();
+        fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let expected_sha = sha256_hex(genuine_bytes);
+        let lookup = |pin: Option<&str>| {
+            find_verified_helper_source_in(Some(&exe_dir), Some(&home_dir), &[], my_uid, pin)
+        };
+
+        // 1. Unpinned or malformed-pin user-owned binary MUST be rejected.
+        if my_uid != 0 {
+            assert!(lookup(None).is_none());
+            for bad_pin in ["", "not-hex", "ABCDEF", &"0".repeat(63), &"A".repeat(64)] {
+                assert!(lookup(Some(bad_pin)).is_none(), "accepted {bad_pin:?}");
+            }
+        }
+
+        // 2. Pinned SHA-256 matching staged binary is accepted (no policy file on disk needed).
+        assert_eq!(
+            lookup(Some(&expected_sha)),
+            Some(StagedHelperSource::DigestPinned {
+                helper_bin: user_bin.clone(),
+                expected_sha256: expected_sha.clone(),
+            })
+        );
+
+        // 3. Tampered binary at the same path is rejected.
+        fs::write(&user_bin, b"agent-planted-trojan-binary").unwrap();
+        fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(lookup(Some(&expected_sha)).is_none());
+
+        // 4. Symlink in exe_dir is refused and falls back to the valid pinned binary.
+        fs::write(&user_bin, genuine_bytes).unwrap();
+        fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&user_bin, exe_dir.join("mixtape-passkey-helper")).unwrap();
+        assert_eq!(
+            lookup(Some(&expected_sha)),
+            Some(StagedHelperSource::DigestPinned {
+                helper_bin: user_bin.clone(),
+                expected_sha256: expected_sha.clone(),
+            })
+        );
+
+        // 5. Group-writable or non-executable binary is rejected even with matching SHA-256.
+        for bad_mode in [0o775, 0o644] {
+            fs::set_permissions(&user_bin, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(lookup(Some(&expected_sha)).is_none(), "mode {bad_mode:o}");
+        }
     }
 }

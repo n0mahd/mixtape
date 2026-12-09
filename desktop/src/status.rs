@@ -253,6 +253,14 @@ pub struct Problem {
     pub fault: bool,
 }
 
+/// Status of the optional Linux Polkit Fingerprint / Touch ID passkey helper on this
+/// machine (present only on Linux when installed or staged for 1-click GUI setup).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LinuxPasskeyHelperStatus {
+    pub installed: bool,
+    pub can_install: bool,
+}
+
 /// Everything the window shows. Built only from the fields above: there is deliberately
 /// no way to put the token in it.
 #[derive(Clone, Debug, Serialize)]
@@ -278,8 +286,23 @@ pub struct Status {
     pub cookies: CookiesConsent,
     /// Present only when T3 Code (`~/.t3/userdata`) is detected on this machine.
     pub t3_overlay: Option<T3OverlayStatus>,
+    /// Present only on Linux when the Polkit Fingerprint passkey helper is installed or
+    /// staged and ready for 1-click GUI installation.
+    pub linux_passkey_helper: Option<LinuxPasskeyHelperStatus>,
     /// A file that exists but couldn't be read.
     pub read_error: Option<String>,
+}
+
+impl Status {
+    /// Attaches Linux Polkit passkey helper status when applicable.
+    #[must_use]
+    pub const fn with_linux_passkey_helper(
+        mut self,
+        helper: Option<LinuxPasskeyHelperStatus>,
+    ) -> Self {
+        self.linux_passkey_helper = helper;
+        self
+    }
 }
 
 /// What the files say, before the slower facts (agents, mxtp, services) are added.
@@ -451,6 +474,7 @@ impl Snapshot {
                 .as_ref()
                 .map_or_default(|p| CookiesConsent::from(&p.cookies)),
             t3_overlay,
+            linux_passkey_helper: None,
             read_error: self.read_error.clone(),
         }
     }
@@ -617,13 +641,14 @@ project_roots = ["~/Projects"]
         assert_eq!(hub_wins, vec!["hub"]);
         assert_eq!(prompt_wins, vec!["passkey-prompt"]);
 
-        // Strict cross-window isolation: hub receives ONLY the 3 passkey IPC commands.
+        // Strict cross-window isolation: hub receives ONLY the passkey IPC commands.
         assert_eq!(
             hub_perms,
             vec![
                 "allow-passkey-status",
                 "allow-passkey-create",
                 "allow-passkey-get",
+                "allow-install-linux-passkey-helper",
             ]
         );
         assert!(
