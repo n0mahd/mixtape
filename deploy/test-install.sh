@@ -517,11 +517,11 @@ if mawk_path="$(command -v mawk 2>/dev/null)"; then
   run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
   check "get.sh + install.sh succeed under mawk" test "$status" -eq 0
   check "hub installed under mawk" test -x "$home/.local/bin/mxtp"
-  check "all four mixtaped builds installed under mawk" test \
-    -x "$w/state/mixtape-hub/dist/mixtaped-linux-x86_64" \
-    -a -x "$w/state/mixtape-hub/dist/mixtaped-linux-aarch64" \
-    -a -x "$w/state/mixtape-hub/dist/mixtaped-macos-x86_64" \
-    -a -x "$w/state/mixtape-hub/dist/mixtaped-macos-aarch64"
+  check "all four mxtp builds installed under mawk" test \
+    -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" \
+    -a -x "$w/state/mixtape-hub/dist/mxtp-linux-aarch64" \
+    -a -x "$w/state/mixtape-hub/dist/mxtp-macos-x86_64" \
+    -a -x "$w/state/mixtape-hub/dist/mxtp-macos-aarch64"
 fi
 
 if dash_path="$(command -v dash 2>/dev/null)"; then

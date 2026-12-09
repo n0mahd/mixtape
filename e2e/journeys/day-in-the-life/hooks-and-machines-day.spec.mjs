@@ -4,9 +4,12 @@
 // it into Claude Code, Codex and Gemini CLI. A hook that wraps a script only workstation
 // has goes in there, is skipped on laptop, and comes out of workstation's settings again
 // once the script is gone. Last, laptop's Claude Code memory notes that Mixtape doesn't
-// hold yet come back as proposals waiting on Home's To review, and a project skill linking out of its repository is
-// a fault on laptop's card. Machines shows only faults to fix on that machine (decision
-// 0089): neither the skipped hook nor the notes turn a card red.
+// hold yet come back as proposals waiting on Home's To review, a project skill linking out
+// of its repository is skipped safely without turning Machines red (it is a store/repo
+// skill problem, not a machine fault), and a real machine-level I/O fault (an unwritable
+// harness config) shows in red on laptop's card. Machines shows only faults to fix on that
+// machine (decision 0089): neither the skipped hook, the notes, nor the skipped skill turns
+// a card red.
 //
 // Seed: both machines run Claude Code, Codex and Gemini CLI. Only workstation has
 // ~/.claude/hooks/guard.py.
@@ -136,6 +139,8 @@ test("Edit hook changes its script and tools; the next update rewrites every age
   expect(commit.subject).toBe("Edit hook fmt-check in Mixtape");
   expect(commit.files.sort()).toEqual(["hooks/fmt-check/hook.toml", "hooks/fmt-check/run.sh"]);
   expect(atHead(world, world.knowledge, "hooks/fmt-check/hook.toml")).toContain('matcher = "Bash|Edit"');
+  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15_000 }).toBe(commit.sha);
+  await expect.poll(() => updateCount(owner), { timeout: 15_000 }).toBe(u(3));
 
   for (const m of [workstation, laptop]) {
     expect(await run(m)).toContain(`Update ${u(3)} is applied.`);
@@ -152,7 +157,10 @@ test("a hook wrapping workstation's own script: installed there, skipped on lapt
   await owner.getByLabel("Tools").fill("Bash");
   await owner.getByLabel("Text").fill(`#!/bin/sh\n# Wraps the guard that lives on workstation.\n${GUARD_LINE}\n`);
   await press(owner, owner.getByRole("button", { name: "Create" }), /\/hooks\?.*sent=1/);
-  expect(lastCommit(world, world.knowledge).subject).toBe("Create hook guard in Mixtape");
+  const commit = lastCommit(world, world.knowledge);
+  expect(commit.subject).toBe("Create hook guard in Mixtape");
+  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15_000 }).toBe(commit.sha);
+  await expect.poll(() => updateCount(owner), { timeout: 15_000 }).toBe(u(4));
 
   let out = await run(workstation);
   expect(out).toContain(`Update ${u(4)} is applied.`);
@@ -172,6 +180,7 @@ test("a hook wrapping workstation's own script: installed there, skipped on lapt
   for (const name of ["laptop", "workstation"]) {
     await expect(clientRow(owner, name)).not.toContainText("skipped here");
     await expect(clientRow(owner, name).locator(".row-desc.warn"), `${name}'s card isn't red`).toHaveCount(0);
+    await expect(clientRow(owner, name).locator(".fault"), `${name} has no faults`).toHaveCount(0);
   }
   await noSideScroll(owner);
   await shot(owner, "machines: guard skipped on laptop, nothing red");
@@ -186,10 +195,11 @@ test("a hook wrapping workstation's own script: installed there, skipped on lapt
   await owner.goto("/machines");
   await expect(clientRow(owner, "workstation")).not.toContainText("skipped here");
   await expect(clientRow(owner, "workstation").locator(".row-desc.warn")).toHaveCount(0);
+  await expect(clientRow(owner, "workstation").locator(".fault")).toHaveCount(0);
   await shot(owner, "machines: guard skipped on workstation too, nothing red");
 });
 
-test("laptop's memory notes Mixtape lacks wait on Home, not Machines; a skill linking out of its repository is a fault there", async ({ owner, world }) => {
+test("laptop's memory notes wait on Home, skipped skills stay off Machines, and a write fault shows in red there", async ({ owner, world }) => {
   const git = (cwd, ...args) => execFileSync("git", args, { cwd, env: sandboxEnv(laptop.home), stdio: "pipe" });
   // The owner's own checkouts on laptop: Knowledge (where memory links go) and shop.
   git(laptop.home, "clone", "-q", path.join(world.remotes, "Knowledge.git"), "Knowledge");
@@ -212,6 +222,7 @@ test("laptop's memory notes Mixtape lacks wait on Home, not Machines; a skill li
   await expect(row.locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${u(4)}, up to date`));
   await expect(row).not.toContainText("in Mixtape yet");
   await expect(row.locator(".row-desc.warn"), "laptop's card isn't red").toHaveCount(0);
+  await expect(row.locator(".fault"), "laptop has no faults").toHaveCount(0);
   await expect(row.getByRole("link")).toHaveCount(0);
   await noSideScroll(owner);
   await shot(owner, "machines: laptop's notes aren't a fault");
@@ -233,7 +244,9 @@ test("laptop's memory notes Mixtape lacks wait on Home, not Machines; a skill li
   await expect(owner.locator("section#from-machines details.proposal")).toHaveCount(2);
   await shot(owner, "memory, from Home's To review");
 
-  // A project skill whose SKILL.md links out of the shop repository is a fault on laptop.
+  // A project skill whose SKILL.md links out of the shop repository is skipped safely on
+  // laptop, and does NOT turn Machines red (decision 0089: skill problems belong on Skills
+  // or Home, not as red machine faults on Machines).
   put(laptop, "notes/scratch.md", "---\nname: scratch\ndescription: A scratchpad\n---\nScratch.\n");
   fs.mkdirSync(path.join(shop, ".agents/skills/scratch"), { recursive: true });
   fs.symlinkSync(path.join(laptop.home, "notes/scratch.md"), path.join(shop, ".agents/skills/scratch/SKILL.md"));
@@ -241,13 +254,34 @@ test("laptop's memory notes Mixtape lacks wait on Home, not Machines; a skill li
   expect(out).toContain("skill scratch skipped: SKILL.md (external symlink)");
 
   await owner.goto("/machines");
-  // The one red line is that fault, in words that don't ask for a committed file to change.
-  const red = row.locator(".row-desc.warn");
-  await expect(red).toHaveCount(1);
-  await expect(red).toHaveText(
-    "skill scratch skipped: SKILL.md (external symlink) Its symlink points outside the repository, so Mixtape won't follow it.",
-  );
+  await expect(row.locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${u(4)}, up to date`));
+  await expect(row.locator(".row-desc.warn"), "skipped skill does not turn laptop red").toHaveCount(0);
+  await expect(row.locator(".fault"), "skipped skill is not a machine fault").toHaveCount(0);
+  await expect(row).not.toContainText("skill scratch skipped");
   await expect(row).not.toContainText("in Mixtape yet");
   await noSideScroll(owner);
-  await shot(owner, "machines: laptop's skill linking out of its repository");
+  await shot(owner, "machines: skipped skill stays off laptop's card");
+
+  // A genuine machine-level I/O fault (unwritable harness config directory) DOES show in
+  // red on laptop's card, in a short headline that opens to mixtaped's full sentence.
+  const geminiDir = path.join(laptop.home, ".gemini");
+  fs.rmSync(path.join(geminiDir, "settings.json"));
+  fs.chmodSync(geminiDir, 0o500);
+  try {
+    const failed = await mixtaped(laptop, ["run"]);
+    test.info().attach("mixtaped run on laptop (write fault)", { body: failed.out });
+    expect(failed.code, failed.out).not.toBe(0);
+    expect(failed.out).toContain("~/.gemini/settings.json");
+
+    await owner.goto("/machines");
+    const fault = row.locator(".fault");
+    await expect(fault).toHaveCount(1);
+    await expect(fault).toContainText("~/.gemini/settings.json");
+    await expect(row).not.toContainText("skill scratch skipped");
+    await expect(row).not.toContainText("in Mixtape yet");
+    await noSideScroll(owner);
+    await shot(owner, "machines: laptop's write fault shows in red");
+  } finally {
+    fs.chmodSync(geminiDir, 0o755);
+  }
 });
