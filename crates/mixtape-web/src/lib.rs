@@ -20,6 +20,7 @@ mod cookies;
 mod core_mcp;
 pub mod delegation;
 mod distribute;
+mod dream;
 mod edit;
 pub mod events;
 #[cfg(test)]
@@ -803,6 +804,11 @@ fn distribute_routes() -> Router<AppState> {
         .route("/api/source/{key}/{commit}", get(trees::api_source))
         .route("/api/report", post(distribute::api_report))
         .route(
+            "/api/dream/report",
+            post(dream::api_report).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/dream/status", get(dream::api_status))
+        .route(
             "/api/proposals",
             get(proposals::api_list).post(proposals::api_submit),
         )
@@ -832,6 +838,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .route("/", get(overview))
         .merge(catalog_routes())
         .route("/memory", get(memory))
+        .route("/memory/dream", post(dream::save))
         .route("/memory/confirm", get(memory_ops::confirm))
         .route("/memory/bulk", post(memory_ops::bulk))
         .route("/memory/{name}", get(memory_detail))
@@ -1228,6 +1235,7 @@ struct SkillPage {
 struct MemoryPage {
     page: Page,
     v: views::MemoryList,
+    dream: views::DreamView,
     outside: import::MemoryOutside,
     /// Notes paired machines sent, waiting for the owner.
     from: proposal_review::FromMachines,
@@ -1738,10 +1746,18 @@ async fn memory(
     let pending = proposal_review::pending_notes(&s);
     let outside = import::memory_outside(&snap, &scope, &s.sources.home, &pending);
     let from = proposal_review::for_memory(&s, &scope);
+    let dream_cfg = dream::read_config(&s.sources.knowledge);
+    let clients = s
+        .writer
+        .as_ref()
+        .map_or_else(Vec::new, |w| w.clients.list());
+    let last_dream = s.writer.as_ref().and_then(|w| w.dream_runs.last_run());
+    let dream = views::dream(&dream_cfg, &clients, last_dream.as_ref(), &s.hub, &snap);
     Ok(Html(
         MemoryPage {
             page,
             v,
+            dream,
             outside,
             from,
         }

@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod catalog;
 pub mod cookies;
 pub mod distribution;
+pub mod dream;
 pub mod kernel;
 pub mod proposal;
 pub mod release;

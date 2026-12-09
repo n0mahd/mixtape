@@ -34,47 +34,121 @@
 </form>
 {% endif %}
 
-<div id="results" class="sections">
-  {% include "from_machines.html" %}
-  <section class="section" id="in-mixtape" data-fold="memory-mixtape">
-    <div class="section-head is-collapsible">
-      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
-        {% if let Some(k) = v.kept_by %}
-        <span class="mark" aria-hidden="true">{{ k.icon|safe }}</span><h2>{{ k.label }}</h2>
-        {% else %}
-        <h2>In Mixtape</h2>
+<div class="sections">
+  {% if v.project.is_none() %}
+  <section class="section" id="dreaming">
+    <div class="section-head">
+      <h2>Dreaming</h2>
+      <span class="count">{% if dream.enabled %}On{% else %}Off{% endif %}</span>
+    </div>
+    {% if page.signed_in %}
+    <form method="post" action="/memory/dream" class="setting-row"{% if !dream.enabled %} data-confirm="dream_config"{% endif %}>
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="enabled" value="{% if dream.enabled %}0{% else %}1{% endif %}">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ dream.enabled }}"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Dreaming</span><span class="toggle-state">{% if dream.enabled %}On{% else %}Off{% endif %}</span></button></span>
+      <span class="row-main"><span class="row-desc">Reviews recent sessions in the background to merge notes, fix contradictions, prune stale facts, and propose instruction upgrades.</span></span>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% else %}
+    <div class="setting-row">
+      <span class="row-main"><span class="row-desc">Reviews recent sessions in the background to merge notes, fix contradictions, prune stale facts, and propose instruction upgrades.</span></span>
+    </div>
+    {% endif %}
+    {% if dream.enabled %}
+    {% if page.signed_in %}
+    <form method="post" action="/memory/dream" class="setting-row" data-confirm="dream_config">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="enabled" value="1">
+      <input type="hidden" name="update" value="1">
+      <label class="inline-form">
+        <span class="field-inline">Schedule</span>
+        <select class="select" name="cadence" data-dream-cadence>
+          {% for c in dream.cadences %}<option value="{{ c.value }}"{% if c.checked %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="inline-form" data-dream-sessions{% if !dream.uses_sessions %} hidden{% endif %}>
+        <span class="field-inline">Every</span>
+        <input class="input-small" type="number" name="session_threshold" min="1" max="500" value="{{ dream.session_threshold }}" aria-label="Sessions between runs">
+        <span class="field-inline">sessions</span>
+      </label>
+      <label class="inline-form">
+        <span class="field-inline">Run on</span>
+        <select class="select" name="machine">
+          {% for m in dream.machines %}<option value="{{ m.value }}"{% if m.checked %} selected{% endif %}>{{ m.label }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="inline-form">
+        <span class="field-inline">Agent</span>
+        <select class="select" name="agent">
+          <option value="">Choose agent…</option>
+          {% for a in dream.agents %}<option value="{{ a.value }}"{% if a.checked %} selected{% endif %}>{{ a.label }}</option>{% endfor %}
+        </select>
+      </label>
+      <button class="button-plain" type="submit">Save</button>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% endif %}
+    <p class="marginalia">Automatic passes run Light consolidation and a Deep audit every {{ dream.deep_interval_days }} days. Uses your signed-in agent CLI on the chosen machine.</p>
+    {% endif %}
+    {% if let Some(run) = dream.last_run %}
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-desc">Last dreamed: {{ run.date }} ({{ run.mode }}, {{ run.machine }}){% if !run.ok %} · failed{% endif %}{% if !run.notes_delta.is_empty() %} · {{ run.notes_delta }}{% endif %}</span>
+        {% if !run.summary.is_empty() %}
+        <details class="others">
+          <summary>Latest run summary</summary>
+          <p class="row-desc">{{ run.summary }}</p>
+        </details>
         {% endif %}
-        <span class="count">{{ v.rows.len() }}</span>
-      </button>
-      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand notes"><span class="chev" aria-hidden="true"></span></button>
+      </span>
     </div>
-    <div class="section-body">
-      {% if v.rows.is_empty() %}
-      <p class="empty">{% if v.total == 0 %}No memory for this {% if v.project.is_some() %}project{% else %}scope{% endif %} yet.{% else %}No note matches.{% endif %}</p>
-      {% else %}
-      <ul class="rows"{% if !v.filtered() && v.rows.len() > 15 %} data-capped="15"{% endif %}>
-        {% for r in v.rows %}
-        <li{% if v.select && page.signed_in && v.project.is_none() %} class="pick"{% endif %}{% if !v.filtered() && loop.index0 >= 15 %} hidden{% endif %}>
-          {% if v.select && page.signed_in && v.project.is_none() %}<input class="pick-box" type="checkbox" form="bulk" name="f" value="{{ r.file }}" id="pick-{{ loop.index }}"><label class="sr" for="pick-{{ loop.index }}">Choose {{ r.name }}</label>{% endif %}
-          <a class="row" href="{{ r.href }}"{% if !r.description.is_empty() %} title="{{ r.description }}"{% endif %}>
-            <span class="row-main">
-              <span class="row-name">{{ r.name }}</span>
-            </span>
-            {% if let Some(src) = r.source %}<span class="mark" title="{{ src.label }}" aria-label="{{ src.label }}" role="img">{{ src.icon|safe }}</span>{% endif %}
-            {% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% endif %}
-            {% if !r.host.is_empty() %}<span class="row-meta">{{ r.host }}</span>{% endif %}
-            <span class="row-kind {{ r.kind_class }}">{{ r.kind }}</span>
-            <span class="chev right" aria-hidden="true"></span>
-          </a>
-        </li>
-        {% endfor %}
-      </ul>
-      {% if !v.filtered() && v.rows.len() > 15 %}
-      <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{ v.rows.len() - 15 }} remaining)</button></div>
-      {% endif %}
-      {% endif %}
-    </div>
+    {% endif %}
   </section>
-  {% include "outside_memory.html" %}
+  {% endif %}
+  <div id="results" class="sections">
+    {% include "from_machines.html" %}
+    <section class="section" id="in-mixtape" data-fold="memory-mixtape">
+      <div class="section-head is-collapsible">
+        <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+          {% if let Some(k) = v.kept_by %}
+          <span class="mark" aria-hidden="true">{{ k.icon|safe }}</span><h2>{{ k.label }}</h2>
+          {% else %}
+          <h2>In Mixtape</h2>
+          {% endif %}
+          <span class="count">{{ v.rows.len() }}</span>
+        </button>
+        <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand notes"><span class="chev" aria-hidden="true"></span></button>
+      </div>
+      <div class="section-body">
+        {% if v.rows.is_empty() %}
+        <p class="empty">{% if v.total == 0 %}No memory for this {% if v.project.is_some() %}project{% else %}scope{% endif %} yet.{% else %}No note matches.{% endif %}</p>
+        {% else %}
+        <ul class="rows"{% if !v.filtered() && v.rows.len() > 15 %} data-capped="15"{% endif %}>
+          {% for r in v.rows %}
+          <li{% if v.select && page.signed_in && v.project.is_none() %} class="pick"{% endif %}{% if !v.filtered() && loop.index0 >= 15 %} hidden{% endif %}>
+            {% if v.select && page.signed_in && v.project.is_none() %}<input class="pick-box" type="checkbox" form="bulk" name="f" value="{{ r.file }}" id="pick-{{ loop.index }}"><label class="sr" for="pick-{{ loop.index }}">Choose {{ r.name }}</label>{% endif %}
+            <a class="row" href="{{ r.href }}"{% if !r.description.is_empty() %} title="{{ r.description }}"{% endif %}>
+              <span class="row-main">
+                <span class="row-name">{{ r.name }}</span>
+              </span>
+              {% if let Some(src) = r.source %}<span class="mark" title="{{ src.label }}" aria-label="{{ src.label }}" role="img">{{ src.icon|safe }}</span>{% endif %}
+              {% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% endif %}
+              {% if !r.host.is_empty() %}<span class="row-meta">{{ r.host }}</span>{% endif %}
+              <span class="row-kind {{ r.kind_class }}">{{ r.kind }}</span>
+              <span class="chev right" aria-hidden="true"></span>
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% if !v.filtered() && v.rows.len() > 15 %}
+        <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{ v.rows.len() - 15 }} remaining)</button></div>
+        {% endif %}
+        {% endif %}
+      </div>
+    </section>
+    {% include "outside_memory.html" %}
+  </div>
 </div>
 {% endblock %}

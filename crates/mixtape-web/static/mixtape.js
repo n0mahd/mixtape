@@ -869,4 +869,13 @@
     var drawer = details.querySelector(":scope > .drawer[data-drawer-src]");
     if (drawer) load(drawer);
   }, true);
+
+  // Show the numeric session threshold only when a session-based Dreaming cadence is chosen.
+  document.addEventListener("change", function (event) {
+    var sel = event.target;
+    if (!sel || !sel.matches || !sel.matches("[data-dream-cadence]")) return;
+    var form = sel.closest("form");
+    var field = form && form.querySelector("[data-dream-sessions]");
+    if (field) field.hidden = sel.value !== "both" && sel.value !== "sessions";
+  });
 })();

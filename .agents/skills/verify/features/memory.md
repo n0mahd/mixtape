@@ -2,6 +2,7 @@
 
 ## Routes
 - `GET /memory`
+- `POST /memory/dream`
 - `GET /memory/confirm`
 - `POST /memory/bulk`
 - `GET /memory/{name}`
@@ -9,6 +10,8 @@
 - `POST /memory/{name}/delete`
 - `GET /memory/{name}/edit`
 - `POST /memory/{name}/edit`
+- `POST /api/dream/report`
+- `GET /api/dream/status`
 - `GET /proposals`
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
@@ -16,6 +19,13 @@
 - `POST /send/finish`
 
 ## Sub-features
+- **Dreaming** (`#dreaming`): background memory consolidation policy (`mixtape/dream.toml`)
+  controlled from `/memory`. Off by default; enabling or changing schedule, machine, or
+  allowlisted agent requires passkey session verification (24-hour window or confirmation
+  grant), while turning it off is 1-click without re-verification. Paired machines report
+  finished runs via `POST /api/dream/report` (client bearer token matching the reported
+  machine; secrets masked before saving to 0600 `dream-runs.json`, capped at 10) and query
+  fleet status via `GET /api/dream/status` (client token or passkey session).
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged note shows the red `!` and
   a few words on its row, and its page has the flag at the top of the margin with its lines
   behind an expand. Clean notes show nothing.

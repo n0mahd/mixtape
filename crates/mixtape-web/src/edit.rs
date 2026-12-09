@@ -64,6 +64,8 @@ pub struct Writer {
     pub tokens: crate::tokens::CliTokens,
     /// What paired machines asked to bring into Mixtape, kept out of git until decided.
     pub proposals: crate::proposals::Proposals,
+    /// Recent background dreaming runs reported by paired machines.
+    pub dream_runs: crate::dream::DreamRuns,
     /// Sent updates (signed releases).
     pub releases: crate::release::Store,
     /// Wakes paired machines' `mixtaped wake` when an update is stored, and ends the
@@ -148,6 +150,7 @@ impl Writer {
             machines: crate::clients::Machines::open(state_dir),
             tokens: crate::tokens::CliTokens::open(state_dir),
             proposals: crate::proposals::Proposals::open(state_dir),
+            dream_runs: crate::dream::DreamRuns::open(state_dir),
             releases: crate::release::Store::new(state_dir).waking(wake.clone()),
             wake,
             delegation: crate::delegation::DelegationStore::open(state_dir),
@@ -242,6 +245,20 @@ impl Writer {
         self.auth
             .session_key(&h)
             .map_or_else(String::new, |s| self.auth.grant(&s, action))
+    }
+
+    /// Marks the session `cookie` as recently passkey-verified (24-hour `verified_until`
+    /// window), as `/auth/confirm/finish` does. Only with the `testing` feature.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn test_verify_session(&self, cookie: &str) {
+        let mut h = HeaderMap::new();
+        if let Ok(v) = cookie.parse() {
+            h.insert(axum::http::header::COOKIE, v);
+        }
+        if let Some(s) = self.auth.session_key(&h) {
+            self.auth.mark_verified(&s);
+        }
     }
 
     /// The live session's id: its CSRF secret, which ceremonies and built updates are
@@ -543,6 +560,7 @@ pub struct ConfirmStart {
 pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bool {
     action == CONFIRM_ENROL
         || action == CONFIRM_CREATE_TOKEN
+        || action == crate::dream::CONFIRM_DREAM
         || (s.cookies.is_some()
             && (action == crate::cookies::pages::CONFIRM_COOKIES_ON
                 || action == crate::cookies::pages::CONFIRM_COOKIES_BLOCKLIST
