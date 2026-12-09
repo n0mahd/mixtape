@@ -148,7 +148,13 @@ async fn unauthenticated_hub_pages_redirect_to_signin_and_leak_zero_catalog_cont
     );
 
     // Non-GET mutations fail closed with 401 before reaching handlers.
-    for path in ["/skills/new", "/settings", "/send/start"] {
+    for path in [
+        "/skills/new",
+        "/settings",
+        "/settings/passkey-window",
+        "/settings/passkey-lock",
+        "/send/start",
+    ] {
         let (status, _, _) = hub
             .send(
                 Request::builder()

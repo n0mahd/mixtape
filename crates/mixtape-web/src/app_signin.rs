@@ -489,6 +489,9 @@ fn describe_action(w: &crate::edit::Writer, action: &str) -> String {
         }
         crate::cookies::pages::CONFIRM_COOKIES_ON => "Turn on browser sign-in sync.".to_owned(),
         crate::dream::CONFIRM_DREAM => "Change Memory Dreaming settings in Mixtape.".to_owned(),
+        crate::edit::CONFIRM_PASSKEY_WINDOW => {
+            "Change the sensitive-action passkey verification window.".to_owned()
+        }
         "create_token" => "Create a new CLI token.".to_owned(),
         "enrol" => "Add a new passkey to this hub.".to_owned(),
         "set_key" => "Save an MCP secret key in the hub keystore.".to_owned(),
@@ -666,6 +669,7 @@ pub(crate) async fn confirm_approve(
     }
     let approved = w.auth.confirm_handoffs.approve(&id);
     if let Some(action) = &approved {
+        w.auth.mark_verified(&session);
         tracing::warn!(action = %action, "desktop app action confirmed");
     }
     render_confirm(&s, &headers, id, None, approved.is_some()).await
