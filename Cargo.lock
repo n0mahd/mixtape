@@ -2346,7 +2346,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "tempfile",
  "tokio",
@@ -2398,6 +2398,7 @@ dependencies = [
  "ciborium",
  "ed25519-dalek",
  "mixtape-core",
+ "ml-dsa",
  "p256",
  "serde",
  "serde_json",
@@ -2432,6 +2433,7 @@ dependencies = [
  "mixtape-tailscale",
  "mixtape-verify",
  "mixtape-web",
+ "ml-dsa",
  "p256",
  "pbkdf2",
  "pulldown-cmark",
@@ -2446,6 +2448,22 @@ dependencies = [
  "tower-http",
  "tracing",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "crypto-common",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8",
+ "shake",
+ "signature",
  "zeroize",
 ]
 

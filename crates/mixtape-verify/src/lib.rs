@@ -18,8 +18,10 @@ use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 pub use mixtape_core::release::TrustLevel;
 use mixtape_core::release::{
-    DELEGATION_CHALLENGE_DOMAIN, Delegation, DelegationScope, FORMAT, KeyAlg, MAX_DELEGATION_TTL,
-    Manifest, OwnerKey, ReleaseRejected, Signature, SignedDelegation, SignedRelease,
+    DELEGATION_CHALLENGE_DOMAIN, Delegation, DelegationScope, ED25519_PUBLIC_KEY_LEN,
+    ED25519_SIGNATURE_LEN, FORMAT, HYBRID_ML_DSA_87_PUBLIC_KEY_LEN, HYBRID_ML_DSA_87_SIGNATURE_LEN,
+    KeyAlg, MAX_DELEGATION_TTL, ML_DSA_RELEASE_CONTEXT, Manifest, OwnerKey, ReleaseRejected,
+    Signature, SignedDelegation, SignedRelease,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -116,6 +118,10 @@ struct ClientData {
 enum Key {
     Es256(p256::ecdsa::VerifyingKey),
     EdDsa(ed25519_dalek::VerifyingKey),
+    Ed25519MlDsa87 {
+        ed25519: ed25519_dalek::VerifyingKey,
+        ml_dsa: Box<ml_dsa::VerifyingKey<ml_dsa::MlDsa87>>,
+    },
 }
 
 impl Key {
@@ -131,10 +137,22 @@ impl Key {
                     .map_err(|_| BAD)
             }
             KeyAlg::EdDsa => {
-                let bytes: &[u8; 32] = raw.try_into().map_err(|_| BAD)?;
+                let bytes: &[u8; ED25519_PUBLIC_KEY_LEN] = raw.try_into().map_err(|_| BAD)?;
                 ed25519_dalek::VerifyingKey::from_bytes(bytes)
                     .map(Key::EdDsa)
                     .map_err(|_| BAD)
+            }
+            KeyAlg::Ed25519MlDsa87 => {
+                if raw.len() != HYBRID_ML_DSA_87_PUBLIC_KEY_LEN {
+                    return Err(BAD);
+                }
+                let (ed_raw, pq_raw) = raw.split_at(ED25519_PUBLIC_KEY_LEN);
+                let ed_bytes: &[u8; ED25519_PUBLIC_KEY_LEN] = ed_raw.try_into().map_err(|_| BAD)?;
+                let ed25519 = ed25519_dalek::VerifyingKey::from_bytes(ed_bytes).map_err(|_| BAD)?;
+                let pq_enc = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(pq_raw)
+                    .map_err(|_| BAD)?;
+                let ml_dsa = Box::new(ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&pq_enc));
+                Ok(Key::Ed25519MlDsa87 { ed25519, ml_dsa })
             }
         }
     }
@@ -149,14 +167,44 @@ impl Key {
                     .map_err(|_| VerifyError::BadSignature)
             }
             Key::EdDsa(key) => {
-                let bytes: &[u8; 64] = signature
+                let bytes: &[u8; ED25519_SIGNATURE_LEN] = signature
                     .try_into()
                     .map_err(|_| VerifyError::Malformed("signature"))?;
                 let sig = ed25519_dalek::Signature::from_bytes(bytes);
                 key.verify_strict(message, &sig)
                     .map_err(|_| VerifyError::BadSignature)
             }
+            Key::Ed25519MlDsa87 { ed25519, ml_dsa } => {
+                if signature.len() != HYBRID_ML_DSA_87_SIGNATURE_LEN {
+                    return Err(VerifyError::Malformed("signature"));
+                }
+                let (ed_raw, pq_raw) = signature.split_at(ED25519_SIGNATURE_LEN);
+                let ed_bytes: &[u8; ED25519_SIGNATURE_LEN] = ed_raw
+                    .try_into()
+                    .map_err(|_| VerifyError::Malformed("signature"))?;
+                let ed_sig = ed25519_dalek::Signature::from_bytes(ed_bytes);
+                ed25519
+                    .verify_strict(message, &ed_sig)
+                    .map_err(|_| VerifyError::BadSignature)?;
+                let pq_sig = ml_dsa::Signature::<ml_dsa::MlDsa87>::try_from(pq_raw)
+                    .map_err(|_| VerifyError::BadSignature)?;
+                if !ml_dsa.verify_with_context(message, ML_DSA_RELEASE_CONTEXT, &pq_sig) {
+                    return Err(VerifyError::BadSignature);
+                }
+                Ok(())
+            }
         }
+    }
+}
+
+/// Checks that a delegation names a permitted delegate key algorithm (hybrid
+/// `Ed25519 + ML-DSA-87` or legacy classical Ed25519).
+fn delegate_alg(delegation: &Delegation) -> Result<KeyAlg, VerifyError> {
+    match delegation.delegate_key_alg() {
+        Some(alg @ (KeyAlg::EdDsa | KeyAlg::Ed25519MlDsa87)) => Ok(alg),
+        Some(KeyAlg::Es256) | None => Err(VerifyError::DelegationInvalid(
+            "unsupported delegate algorithm",
+        )),
     }
 }
 
@@ -605,9 +653,10 @@ fn verify_delegation_inner(
     match parsed.scope {
         DelegationScope::RoutineOnly | DelegationScope::Full => {}
     }
-    // Validate that the delegate public key is a valid 32-byte Ed25519 point.
+    // Validate that the delegate algorithm is permitted and its public key parses cleanly.
+    let alg = delegate_alg(&parsed)?;
     let pk_bytes = decode(&parsed.delegate_public_key, "delegate public key")?;
-    let _ = Key::parse(KeyAlg::EdDsa, &pk_bytes)?;
+    let _ = Key::parse(alg, &pk_bytes)?;
 
     if let Some(expires_at) = parsed.expires_at {
         if expires_at <= parsed.issued_at {
@@ -746,9 +795,10 @@ fn verify_release_inner(
             if last_applied.is_none() && delegation.scope != DelegationScope::Full {
                 return Err(ReleaseRefused::DelegatedFirstRelease);
             }
+            let alg = delegate_alg(&delegation).map_err(ReleaseRefused::Signature)?;
             let pk_bytes = decode(&delegation.delegate_public_key, "delegate public key")
                 .map_err(ReleaseRefused::Signature)?;
-            let key = Key::parse(KeyAlg::EdDsa, &pk_bytes).map_err(ReleaseRefused::Signature)?;
+            let key = Key::parse(alg, &pk_bytes).map_err(ReleaseRefused::Signature)?;
             let sig_bytes =
                 decode(&del.signature, "signature").map_err(ReleaseRefused::Signature)?;
             key.verify(&digest, &sig_bytes)
@@ -848,4 +898,108 @@ pub fn already_applied(
         digest,
         trust,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::Signer as _;
+    use ml_dsa::{ExpandedSigningKey, Keypair as _, MlDsa87, Seed, SigningKey as MlDsaSigningKey};
+
+    use super::*;
+
+    fn hybrid_keypair(
+        ed_seed: [u8; 32],
+        pq_seed: [u8; 32],
+    ) -> (ed25519_dalek::SigningKey, Vec<u8>) {
+        let ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let pq = MlDsaSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
+        let mut raw = Vec::with_capacity(HYBRID_ML_DSA_87_PUBLIC_KEY_LEN);
+        raw.extend_from_slice(ed.verifying_key().as_bytes());
+        raw.extend_from_slice(pq.verifying_key().encode().as_slice());
+        (ed, raw)
+    }
+
+    fn hybrid_sign(ed: &ed25519_dalek::SigningKey, pq_seed: [u8; 32], msg: &[u8]) -> Vec<u8> {
+        let ed_sig = ed.sign(msg);
+        let pq_sk = ExpandedSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
+        let pq_sig = pq_sk
+            .sign_deterministic(msg, ML_DSA_RELEASE_CONTEXT)
+            .expect("deterministic ML-DSA-87 signing succeeds");
+        let mut out = Vec::with_capacity(HYBRID_ML_DSA_87_SIGNATURE_LEN);
+        out.extend_from_slice(&ed_sig.to_bytes());
+        out.extend_from_slice(pq_sig.encode().as_slice());
+        out
+    }
+
+    #[test]
+    fn key_parse_and_verify_hybrid_ed25519_mldsa87() {
+        let ed_seed = [0x11u8; 32];
+        let pq_seed = [0x22u8; 32];
+        let (ed, pk_raw) = hybrid_keypair(ed_seed, pq_seed);
+        assert_eq!(pk_raw.len(), HYBRID_ML_DSA_87_PUBLIC_KEY_LEN);
+
+        let key = Key::parse(KeyAlg::Ed25519MlDsa87, &pk_raw).unwrap();
+        let msg = b"hybrid release digest";
+        let sig = hybrid_sign(&ed, pq_seed, msg);
+        assert_eq!(sig.len(), HYBRID_ML_DSA_87_SIGNATURE_LEN);
+        assert!(key.verify(msg, &sig).is_ok());
+
+        // Flip 1 bit in the Ed25519 half -> BadSignature.
+        let mut bad_ed = sig.clone();
+        bad_ed[0] ^= 0x01;
+        assert_eq!(key.verify(msg, &bad_ed), Err(VerifyError::BadSignature));
+
+        // Flip 1 bit in the ML-DSA-87 challenge (c_tilde) -> BadSignature.
+        let mut bad_pq_ctilde = sig.clone();
+        bad_pq_ctilde[ED25519_SIGNATURE_LEN] ^= 0x01;
+        assert_eq!(
+            key.verify(msg, &bad_pq_ctilde),
+            Err(VerifyError::BadSignature)
+        );
+
+        // Flip 1 bit in the ML-DSA-87 hint region (last byte) -> BadSignature (not Malformed).
+        let mut bad_pq_hint = sig.clone();
+        *bad_pq_hint.last_mut().unwrap() ^= 0x80;
+        assert_eq!(
+            key.verify(msg, &bad_pq_hint),
+            Err(VerifyError::BadSignature)
+        );
+
+        // Wrong ML-DSA context fails verification.
+        let pq_sk = ExpandedSigningKey::<MlDsa87>::from_seed(&Seed::from(pq_seed));
+        let wrong_ctx_pq = pq_sk.sign_deterministic(msg, b"wrong-context").unwrap();
+        let mut wrong_ctx_sig = Vec::with_capacity(HYBRID_ML_DSA_87_SIGNATURE_LEN);
+        wrong_ctx_sig.extend_from_slice(&ed.sign(msg).to_bytes());
+        wrong_ctx_sig.extend_from_slice(wrong_ctx_pq.encode().as_slice());
+        assert_eq!(
+            key.verify(msg, &wrong_ctx_sig),
+            Err(VerifyError::BadSignature)
+        );
+
+        // Wrong-length signatures are rejected as Malformed.
+        assert_eq!(
+            key.verify(msg, &sig[..HYBRID_ML_DSA_87_SIGNATURE_LEN - 1]),
+            Err(VerifyError::Malformed("signature"))
+        );
+        let mut too_long = sig.clone();
+        too_long.push(0);
+        assert_eq!(
+            key.verify(msg, &too_long),
+            Err(VerifyError::Malformed("signature"))
+        );
+
+        // Wrong-length public keys are rejected as Malformed.
+        assert_eq!(
+            Key::parse(KeyAlg::Ed25519MlDsa87, &pk_raw[..32]).err(),
+            Some(VerifyError::Malformed("public key"))
+        );
+        assert_eq!(
+            Key::parse(
+                KeyAlg::Ed25519MlDsa87,
+                &pk_raw[..HYBRID_ML_DSA_87_PUBLIC_KEY_LEN - 1]
+            )
+            .err(),
+            Some(VerifyError::Malformed("public key"))
+        );
+    }
 }

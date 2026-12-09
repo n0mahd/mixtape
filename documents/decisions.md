@@ -3971,3 +3971,51 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** All new canonical links and agent documentation endpoints use `mxtp.dev` /
   `docs.mxtp.dev`, while existing bookmarks, scripts, and older built-in skills pointing at
   `mixtapeai.dev` or `docs.mixtapeai.dev` transparently 301-redirect without breaking.
+
+## 00XX · 2026-12-08 · Hybrid post-quantum cryptography (ML-KEM-768 + X25519 keystore and Ed25519 + ML-DSA-87 delegated signing)
+
+- **Context.** Mixtape protects three long-lived security surfaces: TLS transport between
+  clients and the hub, encrypted MCP secrets and synced cookies stored at rest on the hub,
+  and cryptographically signed updates that `mixtaped` applies on every paired machine.
+  "Harvest now, decrypt later" adversaries threaten classical key exchange and at-rest
+  encryption first, and a cryptographically relevant quantum computer would later threaten
+  classical signatures. Upgrading all three surfaces to hybrid classical + NIST post-quantum
+  algorithms must preserve Mixtape's invariants: `mixtape-core` stays pure, `mixtape-client`
+  stays free of `age` / `ml-kem`, `#![forbid(unsafe_code)]` and `cargo deny check` stay
+  clean, and existing hubs and paired machines upgrade seamlessly without re-pairing or
+  losing access to legacy files.
+- **Decision.**
+  - **Transport TLS (`X25519MLKEM768`).** Keep `rustls` backed by `aws-lc-rs` (never swapping
+    for `ring`), which negotiates hybrid `X25519MLKEM768` post-quantum key exchange by
+    default for hub-to-client, outbound tunnel, and gateway HTTPS connections.
+  - **At-rest keystore & cookie vault (`ML-KEM-768 + X25519`, PR #20).** Upgrade
+    `mixtape-keystore` to `age 0.13.0` (`age::pq`, `mlkem768x25519`). New hubs mint a hybrid
+    `ML-KEM-768 + X25519` identity (`AGE-SECRET-KEY-PQ-1...`); existing classical X25519
+    identities remain transparently readable and upgrade via a 3-phase crash-safe re-key
+    guarded by a file lock, keeping `age` and `ml-kem` out of `mixtape-client` (`store`
+    feature only).
+  - **Delegated update signing (`Ed25519 + ML-DSA-87`).** Add `KeyAlg::Ed25519MlDsa87`
+    (`"ed25519+ml-dsa-87"`) and optional `Delegation::delegate_alg` in
+    `mixtape-core::release`, using the pure-Rust FIPS 204 `ml-dsa 0.1.2` crate
+    (`default-features = false, features = ["alloc", "zeroize"]`) in `mixtape-verify` and
+    `mixtape-web`:
+    - Public keys concatenate `32-byte Ed25519 || 2592-byte ML-DSA-87` (`2624` bytes);
+      signatures concatenate `64-byte Ed25519 || 4627-byte ML-DSA-87` (`4691` bytes) signed
+      deterministically with explicit FIPS 204 domain context
+      `ML_DSA_RELEASE_CONTEXT` (`b"mixtape-release-v1"`).
+    - `mixtape-verify` fails closed: both the Ed25519 signature and the ML-DSA-87 signature
+      must verify, algorithm mismatches and unknown/non-delegate algorithms (`es256`, etc.)
+      are rejected, and `delegate_alg` sits inside the owner-signed `Delegation` bytes so a
+      compromised hub cannot downgrade a hybrid delegation.
+    - `DelegationStore` (`crates/mixtape-web/src/delegation.rs`) mints fresh OS-CSPRNG
+      32-byte seeds for both Ed25519 and ML-DSA-87 (wrapped in `Zeroizing`, persisted mode
+      `0600`, never logged or exposed in HTTP/Debug), exposes `post_quantum: bool` on
+      `DelegationStatus`, and continues loading and signing legacy classical Ed25519
+      `delegation.json` files without forcing an immediate re-tap.
+    - Direct owner passkey taps remain WebAuthn ES256 / Ed25519 until FIDO2/WebAuthn
+      standardizes post-quantum authenticators.
+- **Consequences.** Transport, at-rest secrets/cookies, and background-synced updates are
+  all protected by hybrid classical + post-quantum cryptography with zero `unsafe` code,
+  zero new `deny.toml` exceptions, and 100% backward compatibility for legacy X25519
+  keystores and legacy Ed25519 delegations. `mixtape-client` gains pure-Rust ML-DSA-87
+  verification via `mixtape-verify` while remaining completely free of `age` and `ml-kem`.

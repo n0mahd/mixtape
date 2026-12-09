@@ -1,14 +1,15 @@
 //! Passkey delegation for seamless background sync (decision 0108).
 //!
-//! One passkey tap (the sign-in tap, or Resume sync) authorises an ephemeral Ed25519
-//! keypair held by the hub with `DelegationScope::Full` and no expiry. Every saved change
-//! (skills, instructions, memory, hooks, MCP servers, scripts, projects, outside commits)
-//! then syncs in the background without another tap, while every machine (`mixtaped`)
-//! still refuses a delegated update that changes the trusted passkeys or the mixtaped
-//! builds (`mixtape_client::scope`). Delegations signed before decision 0108 keep their
-//! routine-only scope and bounded lifetimes.
+//! One passkey tap (the sign-in tap, or Resume sync) authorises an ephemeral hybrid
+//! `Ed25519 + ML-DSA-87` keypair held by the hub with `DelegationScope::Full` and no
+//! expiry. Every saved change (skills, instructions, memory, hooks, MCP servers, scripts,
+//! projects, outside commits) then syncs in the background without another tap, while
+//! every machine (`mixtaped`) still refuses a delegated update that changes the trusted
+//! passkeys or the mixtaped builds (`mixtape_client::scope`). Delegations signed before
+//! decision 0108 keep their routine-only scope and bounded lifetimes, and legacy classical
+//! Ed25519 delegations on disk continue loading and signing until replaced.
 //!
-//! The active delegation and its ephemeral Ed25519 secret key are stored in
+//! The active delegation and its ephemeral secret seeds are stored in
 //! `<state>/delegation.json` (mode `0600`), wrapped in [`zeroize::Zeroizing`] in memory,
 //! cleared on expiry, revoke or Pause, and never logged or returned in HTTP responses or
 //! `Debug`. Pause sync ends it, advances the revocation epoch machines learn from the next
@@ -28,8 +29,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use ed25519_dalek::{Signer as _, SigningKey};
 use mixtape_core::release::{
-    DelegatedSignature, Delegation, DelegationLifetime, DelegationScope, FORMAT,
-    MAX_DELEGATION_TTL, Signature, SignedDelegation,
+    DelegatedSignature, Delegation, DelegationLifetime, DelegationScope, ED25519_PUBLIC_KEY_LEN,
+    FORMAT, HYBRID_ML_DSA_87_PUBLIC_KEY_LEN, HYBRID_ML_DSA_87_SIGNATURE_LEN, KeyAlg,
+    MAX_DELEGATION_TTL, ML_DSA_RELEASE_CONTEXT, Signature, SignedDelegation,
+};
+use ml_dsa::{
+    ExpandedSigningKey as MlDsaExpandedSigningKey, Keypair as _, MlDsa87, Seed as MlDsaSeed,
+    SigningKey as MlDsaSigningKey,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -51,6 +57,7 @@ const MAX_PENDING_CEREMONIES: usize = 32;
 
 /// Public status of the hub's delegation. Never includes any secret key material.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // HTTP JSON wire status flags
 pub struct DelegationStatus {
     pub active: bool,
     /// When an active delegation ends; `None` while paused or when it never expires.
@@ -60,15 +67,18 @@ pub struct DelegationStatus {
     pub never_expires: bool,
     /// The owner paused background sync; only a passkey tap on Resume starts it again.
     pub paused: bool,
+    /// Active delegation uses hybrid post-quantum `Ed25519 + ML-DSA-87` signing.
+    pub post_quantum: bool,
 }
 
 impl DelegationStatus {
-    fn active(expires_at: Option<u64>) -> Self {
+    fn active(expires_at: Option<u64>, post_quantum: bool) -> Self {
         Self {
             active: true,
             expires_at,
             never_expires: expires_at.is_none(),
             paused: false,
+            post_quantum,
         }
     }
 }
@@ -78,11 +88,14 @@ fn live(expires_at: Option<u64>, now: u64) -> bool {
     expires_at.is_none_or(|e| now < e)
 }
 
-/// Active delegation held in memory. Deliberately has no `Debug` impl so the secret key
+/// Active delegation held in memory. Deliberately has no `Debug` impl so the secret keys
 /// can never be logged.
 struct ActiveDelegation {
     delegation: SignedDelegation,
     secret_key: Zeroizing<[u8; 32]>,
+    /// 32-byte FIPS 204 ML-DSA-87 seed when the delegation uses `ed25519+ml-dsa-87`, or
+    /// `None` for legacy classical Ed25519 delegations loaded from disk.
+    pq_secret_key: Option<Zeroizing<[u8; 32]>>,
     issued_at: u64,
     expires_at: Option<u64>,
     /// From the owner-signed bytes: what background sync may send under it.
@@ -93,6 +106,7 @@ struct ActiveDelegation {
 pub(crate) struct PendingDelegation {
     delegation_bytes: Vec<u8>,
     secret_key: Zeroizing<[u8; 32]>,
+    pq_secret_key: Zeroizing<[u8; 32]>,
     issued_at: u64,
     expires_at: Option<u64>,
     scope: DelegationScope,
@@ -135,6 +149,8 @@ impl<'de> Deserialize<'de> for ZeroizingString {
 struct StoredDelegation {
     delegation: SignedDelegation,
     secret_key: ZeroizingString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_secret_key: Option<ZeroizingString>,
     issued_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
@@ -247,7 +263,7 @@ impl DelegationStore {
         };
         if let Some(a) = slot.as_ref() {
             if live(a.expires_at, now) {
-                return DelegationStatus::active(a.expires_at);
+                return DelegationStatus::active(a.expires_at, a.pq_secret_key.is_some());
             }
             *slot = None;
             remove_file_quiet(&self.path);
@@ -362,13 +378,21 @@ impl DelegationStore {
         let expires_at =
             ttl_secs.map(|ttl| issued_at.saturating_add(ttl.clamp(1, MAX_DELEGATION_TTL)));
         let secret_key = fresh_secret_seed()?;
+        let pq_secret_key = fresh_secret_seed()?;
         let signing = SigningKey::from_bytes(&secret_key);
-        let delegate_public_key = mixtape_verify::encode(signing.verifying_key().as_bytes());
+        let pq_seed = Zeroizing::new(MlDsaSeed::from(*pq_secret_key));
+        let pq_signing = MlDsaSigningKey::<MlDsa87>::from_seed(&pq_seed);
+        let pq_vk = pq_signing.verifying_key().encode();
+        let mut hybrid_pk = Vec::with_capacity(HYBRID_ML_DSA_87_PUBLIC_KEY_LEN);
+        hybrid_pk.extend_from_slice(signing.verifying_key().as_bytes());
+        hybrid_pk.extend_from_slice(pq_vk.as_slice());
+        let delegate_public_key = mixtape_verify::encode(&hybrid_pk);
 
         let delegation = Delegation {
             format: FORMAT,
             hub: hub_origin.to_owned(),
             delegate_public_key,
+            delegate_alg: Some(KeyAlg::Ed25519MlDsa87.name().to_owned()),
             issued_at,
             expires_at,
             scope: DelegationScope::Full,
@@ -405,6 +429,7 @@ impl DelegationStore {
                 PendingDelegation {
                     delegation_bytes,
                     secret_key,
+                    pq_secret_key,
                     issued_at,
                     expires_at,
                     scope: delegation.scope,
@@ -502,6 +527,7 @@ impl DelegationStore {
         self.activate(ActiveDelegation {
             delegation: signed,
             secret_key: pending.secret_key,
+            pq_secret_key: Some(pending.pq_secret_key),
             issued_at: pending.issued_at,
             expires_at: pending.expires_at,
             scope: pending.scope,
@@ -528,6 +554,10 @@ impl DelegationStore {
             secret_key: ZeroizingString(Zeroizing::new(mixtape_verify::encode(
                 &*active.secret_key,
             ))),
+            pq_secret_key: active
+                .pq_secret_key
+                .as_ref()
+                .map(|k| ZeroizingString(Zeroizing::new(mixtape_verify::encode(&**k)))),
             issued_at: active.issued_at,
             expires_at: active.expires_at,
         };
@@ -539,7 +569,8 @@ impl DelegationStore {
     }
 
     /// Signs `manifest_digest` (`SHA-256(manifest_bytes)`) using the active ephemeral
-    /// Ed25519 key if the delegation is live at `now`. Clears an expired delegation.
+    /// hybrid `Ed25519 + ML-DSA-87` key (or legacy Ed25519 key) if the delegation is live
+    /// at `now`. Clears an expired delegation.
     #[must_use]
     pub fn sign_manifest(
         &self,
@@ -554,10 +585,23 @@ impl DelegationStore {
             return None;
         }
         let signing = SigningKey::from_bytes(&active.secret_key);
-        let sig = signing.sign(manifest_digest);
+        let ed_sig = signing.sign(manifest_digest);
+        let signature = if let Some(pq_seed_bytes) = &active.pq_secret_key {
+            let pq_seed = Zeroizing::new(MlDsaSeed::from(**pq_seed_bytes));
+            let pq_signing = MlDsaExpandedSigningKey::<MlDsa87>::from_seed(&pq_seed);
+            let pq_sig = pq_signing
+                .sign_deterministic(manifest_digest, ML_DSA_RELEASE_CONTEXT)
+                .ok()?;
+            let mut hybrid_sig = Vec::with_capacity(HYBRID_ML_DSA_87_SIGNATURE_LEN);
+            hybrid_sig.extend_from_slice(&ed_sig.to_bytes());
+            hybrid_sig.extend_from_slice(pq_sig.encode().as_slice());
+            mixtape_verify::encode(&hybrid_sig)
+        } else {
+            mixtape_verify::encode(&ed_sig.to_bytes())
+        };
         Some(DelegatedSignature {
             delegation: active.delegation.clone(),
-            signature: mixtape_verify::encode(&sig.to_bytes()),
+            signature,
         })
     }
 
@@ -577,6 +621,7 @@ impl DelegationStore {
         self.activate(ActiveDelegation {
             delegation,
             secret_key: Zeroizing::new(secret_key),
+            pq_secret_key: None,
             issued_at,
             expires_at,
             scope,
@@ -641,9 +686,56 @@ fn load_from_disk(path: &Path, now: u64, revoked_before: Option<u64>) -> Option<
     };
     let mut arr = Zeroizing::new([0u8; 32]);
     arr.copy_from_slice(&key_bytes);
+    let Some(pk_bytes) = crate::distribute::decode_b64(&signed.delegate_public_key) else {
+        remove_file_quiet(path);
+        return None;
+    };
+    let ed_vk = SigningKey::from_bytes(&arr).verifying_key().to_bytes();
+
+    let pq_secret_key = match signed.delegate_key_alg() {
+        Some(KeyAlg::EdDsa) => {
+            if stored.pq_secret_key.is_some() || pk_bytes.as_slice() != ed_vk.as_slice() {
+                remove_file_quiet(path);
+                return None;
+            }
+            None
+        }
+        Some(KeyAlg::Ed25519MlDsa87) => {
+            let Some(pq_raw) = stored.pq_secret_key.as_ref() else {
+                remove_file_quiet(path);
+                return None;
+            };
+            let ml_dsa_seed_bytes = match crate::distribute::decode_b64(&pq_raw.0) {
+                Some(b) if b.len() == 32 => Zeroizing::new(b),
+                _ => {
+                    remove_file_quiet(path);
+                    return None;
+                }
+            };
+            let mut pq_arr = Zeroizing::new([0u8; 32]);
+            pq_arr.copy_from_slice(&ml_dsa_seed_bytes);
+            let pq_seed = Zeroizing::new(MlDsaSeed::from(*pq_arr));
+            let pq_vk = MlDsaSigningKey::<MlDsa87>::from_seed(&pq_seed)
+                .verifying_key()
+                .encode();
+            if pk_bytes.len() != HYBRID_ML_DSA_87_PUBLIC_KEY_LEN
+                || pk_bytes[..ED25519_PUBLIC_KEY_LEN] != ed_vk
+                || pk_bytes[ED25519_PUBLIC_KEY_LEN..] != *pq_vk.as_slice()
+            {
+                remove_file_quiet(path);
+                return None;
+            }
+            Some(pq_arr)
+        }
+        Some(KeyAlg::Es256) | None => {
+            remove_file_quiet(path);
+            return None;
+        }
+    };
     Some(ActiveDelegation {
         delegation: stored.delegation,
         secret_key: arr,
+        pq_secret_key,
         issued_at: signed.issued_at,
         expires_at: signed.expires_at,
         scope: signed.scope,
@@ -1201,6 +1293,7 @@ mod tests {
             format: FORMAT,
             hub: ORIGIN.to_owned(),
             delegate_public_key: mixtape_verify::encode(signing.verifying_key().as_bytes()),
+            delegate_alg: None,
             issued_at: now,
             expires_at,
             scope,
@@ -1247,6 +1340,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // full delegation lifecycle: auth, hybrid PQ, persistence, pause, resume
     async fn delegation_lifecycle_security_persistence_and_pause() {
         let hub = SendHub::new();
 
@@ -1284,9 +1378,11 @@ mod tests {
         let status_json: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(status_json["active"], false);
         assert_eq!(status_json["paused"], false);
+        assert_eq!(status_json["post_quantum"], false);
         assert!(status_json.get("secret_key").is_none());
+        assert!(status_json.get("pq_secret_key").is_none());
 
-        // One check turns it on with the full scope and no expiry.
+        // One check turns it on with the full scope, hybrid Ed25519+ML-DSA-87, and no expiry.
         let done = unlock(&hub).await;
         assert_eq!(done["active"], true);
         assert!(done["expires_at"].is_null(), "{done}");
@@ -1295,7 +1391,9 @@ mod tests {
         let (signed, bytes) = on_disk(&hub);
         assert_eq!(signed.scope, DelegationScope::Full);
         assert_eq!(signed.expires_at, None);
+        assert_eq!(signed.delegate_key_alg(), Some(KeyAlg::Ed25519MlDsa87));
         assert!(String::from_utf8_lossy(&bytes).contains(r#""scope":"full""#));
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""delegate_alg":"ed25519+ml-dsa-87""#));
 
         // Disk file exists with mode 0600.
         let file = hub.writer().state_dir.join("delegation.json");
@@ -1303,19 +1401,25 @@ mod tests {
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        // Secret key never appears in status HTTP response or Debug output.
+        // Neither secret seed ever appears in status HTTP response or Debug output.
         let raw_disk = std::fs::read_to_string(&file).unwrap();
         let stored: Value = serde_json::from_str(&raw_disk).unwrap();
         let secret = stored["secret_key"].as_str().unwrap();
+        let pq_secret = stored["pq_secret_key"].as_str().unwrap();
         let (_, status_body) = call(&hub.app, hub.get("/delegation/status")).await;
         assert!(!status_body.contains(secret));
+        assert!(!status_body.contains(pq_secret));
+        let active_status: Value = serde_json::from_str(&status_body).unwrap();
+        assert_eq!(active_status["post_quantum"], true);
         let debug_str = format!("{:?}", hub.writer().delegation);
         assert!(!debug_str.contains(secret));
+        assert!(!debug_str.contains(pq_secret));
 
-        // Persists across restart, without expiry: years later it is still on.
+        // Persists across restart, without expiry: years later it is still on and PQ.
         let ten_years = crate::clients::now() + 10 * 365 * 86_400;
         let reopened = DelegationStore::open(&hub.writer().state_dir);
         assert!(reopened.is_active(ten_years));
+        assert!(reopened.status(ten_years).post_quantum);
         assert_eq!(reopened.scope(ten_years), Some(DelegationScope::Full));
 
         // A timed delegation a script asks for still ends, and its file goes.
@@ -2081,6 +2185,7 @@ mod tests {
             format: FORMAT,
             hub: ORIGIN.to_owned(),
             delegate_public_key: mixtape_verify::encode(expired_signing.verifying_key().as_bytes()),
+            delegate_alg: None,
             issued_at: past_issued,
             expires_at: past_expires,
             scope: DelegationScope::RoutineOnly,
@@ -2217,5 +2322,178 @@ mod tests {
             store.take_ceremony(&owner_id, "owner-session").is_some(),
             "unauthenticated signin_ceremony flood must not evict an owner ceremony"
         );
+    }
+
+    /// Newly minted delegations sign hybrid `Ed25519 + ML-DSA-87` updates that persist
+    /// across restart and are accepted end-to-end by both `mixtape-verify` and
+    /// `mixtape-client::pass::run`.
+    #[tokio::test]
+    async fn hybrid_delegation_persists_signs_and_applies_in_mixtape_client() {
+        let hub = SendHub::new();
+        std::fs::write(hub.knowledge.join("AGENTS.md"), "# PQ signed rules\n").unwrap();
+        git(&hub.knowledge, &["add", "AGENTS.md"]);
+        git(&hub.knowledge, &["commit", "-q", "-m", "pq seed"]);
+
+        let done = unlock(&hub).await;
+        assert_eq!(done["released"], 1, "{done}");
+        let now = crate::clients::now();
+        assert!(hub.writer().delegation.status(now).post_quantum);
+
+        // Reload from disk and verify it still signs hybrid updates.
+        let reopened = DelegationStore::open(&hub.writer().state_dir);
+        assert!(reopened.status(now).active);
+        assert!(reopened.status(now).post_quantum);
+
+        let r1 = hub.writer().releases.get(1).unwrap();
+        let del_sig = r1.delegated.as_ref().unwrap();
+        let parsed_del: Delegation = serde_json::from_slice(&del_sig.delegation.bytes).unwrap();
+        assert_eq!(parsed_del.delegate_key_alg(), Some(KeyAlg::Ed25519MlDsa87));
+        let raw_sig = crate::distribute::decode_b64(&del_sig.signature).unwrap();
+        assert_eq!(raw_sig.len(), HYBRID_ML_DSA_87_SIGNATURE_LEN);
+
+        // End-to-end verification + apply through mixtape-client.
+        let client_tmp = tempfile::tempdir().unwrap();
+        let home = client_tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = mixtape_client::config::Paths::new(&home);
+        let config = mixtape_client::config::Config {
+            hub: ORIGIN.to_owned(),
+            token: "tok".to_owned(),
+            client_id: "c1".to_owned(),
+            machine: "pq-box".to_owned(),
+            adopt: Vec::new(),
+            memory_store: None,
+            project_roots: Vec::new(),
+            cookies: mixtape_client::config::CookiesConfig::default(),
+            artifacts: mixtape_client::config::ArtifactsConfig::default(),
+        };
+        let state = mixtape_client::config::State {
+            owner_keys: hub.writer().signer.owner_keys(),
+            ..Default::default()
+        };
+        // Rewrite the Knowledge source remote in a freshly signed hybrid release from
+        // `reopened` so `mixtape-client` can fetch the local repo without needing HTTP.
+        let mut manifest = crate::distribute::decode_manifest(&r1).unwrap();
+        manifest.sources[0].remote = Some(hub.knowledge.to_string_lossy().into_owned());
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let digest: [u8; 32] = sha2::Sha256::digest(&manifest_bytes).into();
+        let signed_again = reopened.sign_manifest(&digest, now).unwrap();
+        let release = mixtape_core::release::SignedRelease::delegated(
+            1,
+            mixtape_verify::encode(&manifest_bytes),
+            signed_again,
+        );
+
+        let pass = tokio::task::spawn_blocking(move || {
+            mixtape_client::pass::run(
+                &paths,
+                &config,
+                &state,
+                mixtape_client::pass::Fetched::Release(Box::new(release)),
+                &mixtape_client::sources::NoHub,
+                false,
+                now,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            !pass.failed,
+            "mixtape-client must accept hybrid PQ delegated release: {:?}",
+            pass.problems
+        );
+        assert_eq!(pass.state.last_applied, Some(1));
+    }
+
+    /// Legacy classical `delegation.json` files (without `pq_secret_key` or `delegate_alg`)
+    /// continue loading, report `post_quantum: false`, and sign valid classical releases.
+    #[test]
+    fn legacy_classical_delegation_on_disk_still_loads_and_signs() {
+        let hub = SendHub::new();
+        install(&hub, DelegationScope::Full, None);
+        let now = crate::clients::now();
+
+        let file = hub.writer().state_dir.join("delegation.json");
+        let raw_text = std::fs::read_to_string(&file).unwrap();
+        assert!(!raw_text.contains("pq_secret_key"), "{raw_text}");
+        assert!(!raw_text.contains("delegate_alg"), "{raw_text}");
+
+        let reopened = DelegationStore::open(&hub.writer().state_dir);
+        let st = reopened.status(now);
+        assert!(st.active);
+        assert!(!st.post_quantum);
+
+        let manifest = mixtape_core::release::Manifest {
+            format: FORMAT,
+            number: 1,
+            created: now,
+            hub: ORIGIN.to_owned(),
+            sources: Vec::new(),
+            owner_keys: hub.writer().signer.owner_keys(),
+            projects: Vec::new(),
+            delegations_not_before: None,
+            client_builds: std::collections::BTreeMap::new(),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let digest: [u8; 32] = sha2::Sha256::digest(&manifest_bytes).into();
+        let del_sig = reopened.sign_manifest(&digest, now).unwrap();
+        assert_eq!(
+            crate::distribute::decode_b64(&del_sig.signature)
+                .unwrap()
+                .len(),
+            64
+        );
+        let rel = mixtape_core::release::SignedRelease::delegated(
+            1,
+            mixtape_verify::encode(&manifest_bytes),
+            del_sig,
+        );
+        let verified = mixtape_verify::verify_release_at(
+            &rel,
+            ORIGIN,
+            &hub.writer().signer.owner_keys(),
+            None,
+            now,
+            None,
+        )
+        .unwrap();
+        assert_eq!(verified.number(), 1);
+    }
+
+    /// A hybrid `delegation.json` missing `pq_secret_key`, with a truncated seed, or with a
+    /// mismatched PQ seed fails closed on load and deletes the unusable file.
+    #[tokio::test]
+    async fn corrupt_or_mismatched_hybrid_delegation_on_disk_fails_closed() {
+        for case in ["missing_pq", "short_pq", "mismatched_pq"] {
+            let hub = SendHub::new();
+            let _ = unlock(&hub).await;
+            let file = hub.writer().state_dir.join("delegation.json");
+            let mut stored: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            match case {
+                "missing_pq" => {
+                    stored.as_object_mut().unwrap().remove("pq_secret_key");
+                }
+                "short_pq" => {
+                    stored["pq_secret_key"] = json!(mixtape_verify::encode(&[7u8; 16]));
+                }
+                "mismatched_pq" => {
+                    stored["pq_secret_key"] = json!(mixtape_verify::encode(&[0xABu8; 32]));
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(&file, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+            let reopened = DelegationStore::open(&hub.writer().state_dir);
+            let now = crate::clients::now();
+            assert!(
+                !reopened.is_active(now),
+                "case {case}: corrupt hybrid delegation must fail closed"
+            );
+            assert!(
+                !file.exists(),
+                "case {case}: corrupt hybrid delegation file must be removed"
+            );
+        }
     }
 }
