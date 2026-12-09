@@ -41,6 +41,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use mixtape_core::distribution::is_benign_requires_skip;
 use mixtape_core::kernel::HarnessKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -448,11 +449,22 @@ fn parse_mcp_response(text: &str, sse: bool) -> Result<Value, GatewayError> {
     serde_json::from_str(content_text).or_else(|_| Ok(json!({ "text": content_text })))
 }
 
+/// Loads local machine problems from `last-update.json`, omitting expected benign
+/// `requires`-skipped items (optional skills whose CLI isn't installed here and unscoped
+/// MCP servers whose `requires` path is missing here).
+fn actionable_local_problems(path: &Path) -> Vec<String> {
+    last::LastUpdate::load(path).map_or_else(Vec::new, |u| {
+        u.problems
+            .into_iter()
+            .filter(|p| !is_benign_requires_skip(p))
+            .collect()
+    })
+}
+
 async fn build_status(state: &OverlayState) -> Value {
     let config = Config::load(&state.paths.config).ok();
     let local_state = ClientState::load(&state.paths.state).ok();
-    let last_update = last::LastUpdate::load(&state.paths.last_update);
-    let local_problems: Vec<String> = last_update.map_or_else(Vec::new, |u| u.problems);
+    let local_problems = actionable_local_problems(&state.paths.last_update);
     let syncing = state.syncing.load(Ordering::SeqCst);
 
     let hub_url = resolve_hub_origin(state).unwrap_or_default();
@@ -601,8 +613,7 @@ async fn get_review(State(state): State<Arc<OverlayState>>) -> Response {
         .as_ref()
         .map_or_else(String::new, |c| c.machine.clone());
     let hub_url = resolve_hub_origin(&state).unwrap_or_default();
-    let local_problems: Vec<String> =
-        last::LastUpdate::load(&state.paths.last_update).map_or_else(Vec::new, |u| u.problems);
+    let local_problems = actionable_local_problems(&state.paths.last_update);
 
     match call_mcp_tool(
         &state,
@@ -1908,4 +1919,165 @@ async fn open_hub(
         "url": url,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+    use crate::last::LastUpdate;
+    use crate::t3_overlay::{OverlayIdentity, UpstreamOrigin};
+    use axum::body::to_bytes;
+
+    async fn spawn_mock_gateway(review_items: Vec<Value>) -> (u16, tokio::task::JoinHandle<()>) {
+        let items = Arc::new(review_items);
+        let router = Router::new().route(
+            "/gateway/mixtape",
+            post(move |Json(req): Json<Value>| {
+                let items = Arc::clone(&items);
+                async move {
+                    let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let name = req
+                        .pointer("/params/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let payload = match name {
+                        "mixtape_status" => json!({
+                            "latest_update": 12,
+                            "counts": {
+                                "skills": { "total": 1 },
+                                "instructions": 1,
+                                "memory": 0,
+                                "hooks": 0,
+                                "subagents": 0,
+                                "mcp_servers": { "total": 1 },
+                                "pending_review_items": { "total": items.len() }
+                            }
+                        }),
+                        "list_review_items" => json!({
+                            "hub": "hub",
+                            "count": items.len(),
+                            "items": *items,
+                            "next_step": Value::Null,
+                        }),
+                        _ => json!({}),
+                    };
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": payload.to_string() }],
+                            "isError": false
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (port, handle)
+    }
+
+    fn make_state(tmp: &Path, gw_port: u16, problems: Vec<&str>) -> Arc<OverlayState> {
+        let paths = Paths::new(tmp);
+        LastUpdate {
+            number: 12,
+            at: 1_700_000_000,
+            summary: vec![],
+            lines: vec![],
+            problems: problems.into_iter().map(str::to_owned).collect(),
+        }
+        .save(&paths.last_update)
+        .unwrap();
+        let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+        let mut state = OverlayState::with_parts(
+            paths,
+            identity,
+            UpstreamOrigin::fixed("http://127.0.0.1:1", 47391),
+            47391,
+        )
+        .unwrap();
+        state.gateway_override = Some((
+            format!("http://127.0.0.1:{gw_port}"),
+            Zeroizing::new("atg_test_token".to_owned()),
+        ));
+        state.disable_local_sync = true;
+        Arc::new(state)
+    }
+
+    #[tokio::test]
+    async fn benign_requires_skips_stay_synced_and_absent_from_review() {
+        let (gw_port, _gw) = spawn_mock_gateway(Vec::new()).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_state(
+            tmp.path(),
+            gw_port,
+            vec![
+                "MCP server cua-driver isn't set up on this machine: a path it requires is missing",
+                "skill apple-release skipped here: requires xcodebuild (not installed)",
+            ],
+        );
+
+        let status = build_status(&state).await;
+        assert_eq!(status["state"], "synced", "{status}");
+        assert_eq!(status["review_count"], 0, "{status}");
+        assert_eq!(status["problems"], json!([]), "{status}");
+
+        let review_resp = get_review(State(Arc::clone(&state))).await;
+        let body = to_bytes(review_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let review: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(review["count"], 0, "{review}");
+        assert_eq!(review["items"], json!([]), "{review}");
+        assert_eq!(review["local_problems"], json!([]), "{review}");
+    }
+
+    #[tokio::test]
+    async fn pinned_mcp_missing_requires_and_real_faults_still_trigger_needs_attention() {
+        let (gw_port, _gw) = spawn_mock_gateway(Vec::new()).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_state(
+            tmp.path(),
+            gw_port,
+            vec![
+                "MCP server optional-tool isn't set up on this machine: a path it requires is missing",
+                "skill apple-release skipped here: requires xcodebuild (not installed)",
+                "MCP server cua-driver is pinned to this machine, but a path it requires is missing",
+                "can't write ~/.codex/config.toml: permission denied",
+            ],
+        );
+
+        let status = build_status(&state).await;
+        assert_eq!(status["state"], "needs_attention", "{status}");
+        assert_eq!(status["review_count"], 2, "{status}");
+        assert_eq!(
+            status["problems"],
+            json!([
+                "MCP server cua-driver is pinned to this machine, but a path it requires is missing",
+                "can't write ~/.codex/config.toml: permission denied"
+            ])
+        );
+
+        let review_resp = get_review(State(Arc::clone(&state))).await;
+        let body = to_bytes(review_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let review: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(review["count"], 2, "{review}");
+        let items = review["items"].as_array().unwrap();
+        assert!(items.iter().any(|it| {
+            it["kind"] == "local-notice"
+                && it["hub_path"] == "/mcp"
+                && it["title"]
+                    == "MCP server cua-driver is pinned to this machine, but a path it requires is missing"
+        }));
+        assert!(items.iter().any(|it| {
+            it["kind"] == "local-notice"
+                && it["title"] == "can't write ~/.codex/config.toml: permission denied"
+        }));
+    }
 }

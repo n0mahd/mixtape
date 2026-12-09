@@ -191,10 +191,21 @@ pub(super) fn plan(
                 });
             if missing {
                 // The path isn't repeated: a report is no place for what an entry holds.
-                plan.conflicts.push(format!(
-                    "MCP server {} isn't set up on this machine: a path it requires is missing",
-                    s.name
-                ));
+                // When the owner explicitly pinned this server to this machine via
+                // `machines = [...]`, a missing `requires` path is an actionable issue;
+                // when unscoped (`machines = None`), it's an expected skip on machines
+                // that don't have the tool installed.
+                if s.machines.is_some() {
+                    plan.conflicts.push(format!(
+                        "MCP server {} is pinned to this machine, but a path it requires is missing",
+                        s.name
+                    ));
+                } else {
+                    plan.conflicts.push(format!(
+                        "MCP server {} isn't set up on this machine: a path it requires is missing",
+                        s.name
+                    ));
+                }
                 plan.mcp.skipped.insert(s.name.to_string());
                 return false;
             }
@@ -763,7 +774,7 @@ mod unified_tests {
         assert!(!codex_step.wanted);
 
         // On the matching machine (case-insensitive) when the required binary IS missing:
-        // emits the normal missing-requires conflict.
+        // emits the pinned-machine missing-requires conflict.
         let matching_missing = McpDesired {
             machine: "MacBook".to_owned(),
             ..other_desired.clone()
@@ -776,7 +787,12 @@ mod unified_tests {
             &matching_missing,
             &mixtape_fs::mcp::Unpinned::default(),
         );
-        assert_eq!(p_missing.conflicts.len(), 1, "{:?}", p_missing.conflicts);
+        assert_eq!(
+            p_missing.conflicts,
+            vec![
+                "MCP server cua-driver is pinned to this machine, but a path it requires is missing"
+            ]
+        );
         assert!(p_missing.mcp.skipped.contains("cua-driver"));
 
         // On the matching machine once the required binary exists: installed cleanly.
@@ -796,6 +812,50 @@ mod unified_tests {
             codex_bytes.contains("[mcp_servers.cua-driver]"),
             "{codex_bytes}"
         );
+    }
+
+    #[test]
+    fn unscoped_local_server_missing_requires_keeps_expected_skip_wording_and_records_skip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let refs: Vec<&Layout> = mixtape_harness::layouts()
+            .iter()
+            .filter(|l| matches!(l.kind, HarnessKind::Codex | HarnessKind::ClaudeCode))
+            .collect();
+        let toml = concat!(
+            "version = 1\n",
+            "[servers.cua-driver]\n",
+            "kind = \"local\"\n",
+            "command = \"~/.local/bin/cua-driver\"\n",
+            "requires = [\"~/.local/bin/cua-driver\"]\n",
+        );
+        let parsed = mixtape_fs::mcp::parse_mcp(toml).unwrap();
+        assert_eq!(parsed.servers.len(), 1);
+        assert!(parsed.servers[0].machines.is_none());
+
+        let desired = McpDesired {
+            gateway_mode: GatewayMode::PerServer,
+            servers: parsed.servers,
+            gateway: Vec::new(),
+            skipped: BTreeSet::new(),
+            access: None,
+            machine: "linux-box".to_owned(),
+        };
+        let mut p = Plan::default();
+        let _ = super::plan(
+            &mut p,
+            home,
+            &refs,
+            &desired,
+            &mixtape_fs::mcp::Unpinned::default(),
+        );
+        assert_eq!(
+            p.conflicts,
+            vec![
+                "MCP server cua-driver isn't set up on this machine: a path it requires is missing"
+            ]
+        );
+        assert!(p.mcp.skipped.contains("cua-driver"));
     }
 
     #[test]
