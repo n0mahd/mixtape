@@ -100,44 +100,58 @@ for (const scheme of SCHEMES) {
     await s.context.close();
   });
 
-  // A new hub, no passkey yet: Home's Get started leads with it (signed out, first-run window).
-  test(`front: first run (${scheme})`, async ({ browser }, info) => {
-    const fresh = await createWorld(`${info.project.name}-front-first-run-${scheme}`, { firstRunMinutes: 30 });
-    try {
-      const s = await strangerPage(browser, fresh, info);
-      await s.page.emulateMedia({ colorScheme: scheme });
-      await s.page.goto("/");
-      await expect(s.page.getByRole("link", { name: "Create passkey" })).toBeVisible();
-      await settle(s.page);
-      await snap(s.page, `front-first-run-${scheme}.png`);
-      if (scheme === "light") await words(s.page, "front-first-run");
-      expect(s.problems).toEqual([]);
-      await s.context.close();
-    } finally {
-      await destroyWorld(fresh);
-    }
+  // A new hub, no passkey yet: Home's Get started and /signin (first-run and closed).
+  // Two fresh worlds shared across light and dark instead of six separate world boots.
+}
+
+test.describe("signed-out fresh hub screens", () => {
+  let firstRun;
+  let closed;
+  test.beforeAll(async ({}, info) => {
+    [firstRun, closed] = await Promise.all([
+      createWorld(`${info.project.name}-front-first-run`, { firstRunMinutes: 30 }),
+      createWorld(`${info.project.name}-signin-closed`, { firstRunMinutes: 0 }),
+    ]);
+  });
+  test.afterAll(async () => {
+    await Promise.all([destroyWorld(firstRun), destroyWorld(closed)]);
   });
 
-  for (const [mode, opts, handle] of [
-    ["first run", { firstRunMinutes: 30 }, "Create passkey"],
-    ["closed", { firstRunMinutes: 0 }, null],
-  ]) {
-    test(`sign-in: ${mode} (${scheme})`, async ({ browser }, info) => {
-      const fresh = await createWorld(`${info.project.name}-signin-${mode.replace(" ", "-")}`, opts);
+  for (const scheme of SCHEMES) {
+    test(`front: first run (${scheme})`, async ({ browser }, info) => {
+      const s = await strangerPage(browser, firstRun, info);
       try {
-        const s = await strangerPage(browser, fresh, info);
         await s.page.emulateMedia({ colorScheme: scheme });
-        await s.page.goto("/signin");
-        if (handle) await expect(s.page.getByRole("button", { name: handle })).toBeVisible();
-        else await expect(s.page.getByText("mxtp hub setup", { exact: true })).toBeVisible();
+        await s.page.goto("/");
+        await expect(s.page.getByRole("link", { name: "Create passkey" })).toBeVisible();
         await settle(s.page);
-        // The first-run note counts down minutes.
-        await snap(s.page, `signin-${mode.replace(" ", "-")}-${scheme}.png`, [s.page.locator(".editor-note")]);
+        await snap(s.page, `front-first-run-${scheme}.png`);
+        if (scheme === "light") await words(s.page, "front-first-run");
         expect(s.problems).toEqual([]);
-        await s.context.close();
       } finally {
-        await destroyWorld(fresh);
+        await s.context.close();
       }
     });
+
+    for (const [mode, getWorld, handle] of [
+      ["first run", () => firstRun, "Create passkey"],
+      ["closed", () => closed, null],
+    ]) {
+      test(`sign-in: ${mode} (${scheme})`, async ({ browser }, info) => {
+        const s = await strangerPage(browser, getWorld(), info);
+        try {
+          await s.page.emulateMedia({ colorScheme: scheme });
+          await s.page.goto("/signin");
+          if (handle) await expect(s.page.getByRole("button", { name: handle })).toBeVisible();
+          else await expect(s.page.getByText("mxtp hub setup", { exact: true })).toBeVisible();
+          await settle(s.page);
+          // The first-run note counts down minutes.
+          await snap(s.page, `signin-${mode.replace(" ", "-")}-${scheme}.png`, [s.page.locator(".editor-note")]);
+          expect(s.problems).toEqual([]);
+        } finally {
+          await s.context.close();
+        }
+      });
+    }
   }
-}
+});

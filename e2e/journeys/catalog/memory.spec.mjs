@@ -1,12 +1,18 @@
-// Memory: the list and its filters, notes for one host, [[wiki]] links between notes,
-// and editing a note so one commit lands in Knowledge.
+// Memory: list and filters, host notes, [[wiki]] links and backlinks, editing, duplicating,
+// and deleting one note or several via Select mode + confirm page.
 
+import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
+import { commitSeed, commitsSince, press, remoteHead, write } from "../../lib/library.mjs";
+
+test.describe.configure({ mode: "serial" });
 
 const title = (page) => page.locator("header.masthead h1");
 const names = (page) => page.locator("#results .row-name");
+const mixtapeNames = (page) => page.locator("#in-mixtape .row-name");
+const noteOnDisk = (world, n) => fs.existsSync(path.join(world.knowledge, "memory", `${n}.md`));
 const note = (name, description, type, host, body) =>
   `---\nname: ${name}\ndescription: ${description}\nmetadata:\n  type: ${type}\n  host: ${host}\n---\n${body}\n`;
 
@@ -153,4 +159,99 @@ test("Duplicate note copies a memory note in one commit and Copy raw markdown is
   expect(commit.subject).toBe("Duplicate memory disk as disk-backup in Mixtape");
   expect(commit.files).toEqual(["memory/hosts/laptop/disk-backup.md"]);
   expect(atHead(world, world.knowledge, "memory/hosts/laptop/disk-backup.md")).toContain("name: disk-backup");
+});
+
+test("Delete note, bulk Select + confirm page, and Cancel on confirm", async ({ owner, world }) => {
+  const scratch = ["scratch-a", "scratch-b", "scratch-c", "scratch-d"];
+  for (const n of scratch)
+    write(path.join(world.knowledge, "memory", `${n}.md`), note(n, `A note made to be deleted (${n})`, "project", "all", "Nothing to keep."));
+  commitSeed(world, world.knowledge, "Scratch notes");
+  await expect
+    .poll(
+      async () => {
+        await owner.goto("/memory");
+        return mixtapeNames(owner).allInnerTexts();
+      },
+      { timeout: 6000, intervals: [300, 500, 1000] },
+    )
+    .toContain("scratch-a");
+
+  // 1. Delete single note from its page.
+  let before = lastCommit(world, world.knowledge).sha;
+  await owner.goto("/memory/scratch-a");
+  const remove = owner.locator("aside details.confirm-remove");
+  await remove.locator("summary", { hasText: "Delete note" }).click();
+  await expect(remove.locator(".confirm-text")).toContainText("Delete scratch-a?");
+  await shot(owner, "delete note asked");
+  await press(owner, remove.getByRole("button", { name: "Delete", exact: true }), /\/memory\?.*sent=1/);
+  await expect(owner.locator(".flash")).toHaveText("Saved");
+  await expect(mixtapeNames(owner)).not.toContainText(["scratch-a"]);
+  await shot(owner, "scratch-a gone from the list");
+  let commit = lastCommit(world, world.knowledge);
+  expect(commit.sha).not.toBe(before);
+  expect(commit.subject).toBe("Delete memory scratch-a in Mixtape");
+  expect(commit.files).toEqual(["memory/scratch-a.md"]);
+  expect(noteOnDisk(world, "scratch-a")).toBe(false);
+  expect(remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
+  expect((await owner.request.get("/memory/scratch-a")).status()).toBe(404);
+
+  // 2. Select mode: Select all / Clear, then pick two and confirm.
+  before = lastCommit(world, world.knowledge).sha;
+  await owner.goto("/memory");
+  await owner.locator(".toolbar").getByRole("link", { name: "Select" }).click();
+  await expect(owner).toHaveURL(/[?&]select=1/);
+  const bar = owner.locator("form#bulk");
+  await expect(bar.locator("[data-select-count]")).toHaveText("0 selected");
+  await shot(owner, "select mode");
+
+  await bar.getByRole("button", { name: "Select all" }).click();
+  const total = await owner.locator("input.pick-box").count();
+  await expect(bar.locator("[data-select-count]")).toHaveText(`${total} selected`);
+  await bar.getByRole("button", { name: "Clear" }).click();
+  await expect(bar.locator("[data-select-count]")).toHaveText("0 selected");
+
+  await owner.getByRole("checkbox", { name: "Choose scratch-b" }).check();
+  await owner.getByRole("checkbox", { name: "Choose scratch-c" }).check();
+  await expect(bar.locator("[data-select-count]")).toHaveText("2 selected");
+  await shot(owner, "two notes chosen");
+
+  await press(owner, bar.getByRole("button", { name: "Delete", exact: true }), /\/memory\/confirm\?/);
+  await expect(title(owner)).toHaveText("Delete 2 notes?");
+  const listed = owner.locator("ul.confirm-list li strong");
+  await expect.poll(async () => (await listed.allInnerTexts()).sort()).toEqual(["scratch-b", "scratch-c"]);
+  await expect(owner.locator("ul.confirm-list")).toContainText("memory/scratch-b.md");
+  await shot(owner, "confirm page");
+  expect(lastCommit(world, world.knowledge).sha).toBe(before);
+  expect(noteOnDisk(world, "scratch-b")).toBe(true);
+
+  await press(owner, owner.getByRole("button", { name: "Delete 2 notes" }), /\/memory\?.*sent=1/);
+  await expect(owner.locator(".flash")).toHaveText("Saved");
+  await shot(owner, "two notes deleted");
+
+  expect(commitsSince(world, world.knowledge, before)).toEqual(["Delete 2 memory notes in Mixtape"]);
+  commit = lastCommit(world, world.knowledge);
+  expect(commit.files.sort()).toEqual(["memory/scratch-b.md", "memory/scratch-c.md"]);
+  expect(noteOnDisk(world, "scratch-b")).toBe(false);
+  expect(noteOnDisk(world, "scratch-c")).toBe(false);
+  for (const kept of ["scratch-d", "user-tz", "verify-outcomes"]) expect(noteOnDisk(world, kept), `${kept} kept`).toBe(true);
+  expect(fs.existsSync(path.join(world.knowledge, "memory/hosts/laptop/disk.md")), "disk kept").toBe(true);
+  expect(remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
+  await expect.poll(async () => (await mixtapeNames(owner).allInnerTexts()).sort()).toEqual([
+    "disk",
+    "disk-backup",
+    "scratch-d",
+    "user-tz",
+    "verify-outcomes",
+  ]);
+
+  // 3. Cancel on the confirm page deletes nothing.
+  before = lastCommit(world, world.knowledge).sha;
+  await owner.goto("/memory?select=1");
+  await owner.getByRole("checkbox", { name: "Choose scratch-d" }).check();
+  await press(owner, owner.locator("form#bulk").getByRole("button", { name: "Delete", exact: true }), /\/memory\/confirm\?/);
+  await expect(title(owner)).toHaveText("Delete 1 note?");
+  await owner.getByRole("link", { name: "Cancel" }).click();
+  await expect(owner).toHaveURL(/\/memory(\?|$)/);
+  expect(lastCommit(world, world.knowledge).sha).toBe(before);
+  expect(noteOnDisk(world, "scratch-d")).toBe(true);
 });

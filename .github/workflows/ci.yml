@@ -1,6 +1,6 @@
 # Runs what AGENTS.md asks for before a merge, on the platforms Mixtape runs on: x86_64
 # and arm64 Linux (hub and mixtaped) and Apple Silicon macOS (mixtaped), plus the
-# end-to-end journeys in three shards. The toolchain comes from rust-toolchain.toml;
+# end-to-end journeys in two shards. The toolchain comes from rust-toolchain.toml;
 # actions are pinned by commit. The slower levels (phone width, perf, real VMs) run in
 # nightly.yml.
 name: ci
@@ -105,7 +105,7 @@ jobs:
           retention-days: 1
 
   e2e:
-    # The journeys at desktop width, split three ways. Pixel baselines are recorded on the
+    # The journeys at desktop width, split two ways. Pixel baselines are recorded on the
     # owner's machine and fonts differ here, so screenshot and text baselines are left to
     # the full local run (--ignore-snapshots); every other assertion runs.
     needs: build-e2e
@@ -114,7 +114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
     env:
       MIXTAPE_SKIP_BUILD: "1"
       MIXTAPE_VERIFY_WORKERS: 2
@@ -154,9 +154,9 @@ jobs:
           if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
             npx playwright install chromium
           fi
-      - name: Journeys (shard ${{ matrix.shard }}/3)
+      - name: Journeys (shard ${{ matrix.shard }}/2)
         working-directory: e2e
-        run: npx playwright test --project desktop --ignore-snapshots --shard=${{ matrix.shard }}/3
+        run: npx playwright test --project desktop --ignore-snapshots --shard=${{ matrix.shard }}/2
       - name: Report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

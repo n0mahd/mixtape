@@ -4,7 +4,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { addAuthenticator, watchConsole } from "./owner.mjs";
+import { expect } from "@playwright/test";
+import { addAuthenticator, shot, watchConsole } from "./owner.mjs";
 import { BIN, sandboxEnv } from "./world.mjs";
 
 /**
@@ -64,10 +65,36 @@ export async function settle(page) {
  * is opened on the page.
  */
 export async function quietSync(page) {
-  for (let i = 0; i < 40 && (await page.locator('a.live-pill[data-sync="syncing"]').count()); i++) {
-    await page.waitForTimeout(250);
+  for (let i = 0; i < 80 && (await page.locator('a.live-pill[data-sync="syncing"]').count()); i++) {
+    await page.waitForTimeout(100);
     await page.reload();
   }
+}
+
+export const MULTI_VIEWS = [
+  [1280, "light"],
+  [1280, "dark"],
+  [390, "light"],
+  [390, "dark"],
+];
+
+/**
+ * Checks horizontal overflow and takes one screenshot per `[width, colorScheme]` view,
+ * then restores the original viewport and light scheme.
+ */
+export async function multiViewShots(page, label, views = MULTI_VIEWS) {
+  const before = page.viewportSize();
+  for (const [width, scheme] of views) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.emulateMedia({ colorScheme: scheme });
+    await page.mouse.move(0, 0);
+    await page.evaluate(() => document.fonts.ready.then(() => new Promise((r) => requestAnimationFrame(r))));
+    const scroll = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(scroll, `${label} at ${width}px scrolls sideways`).toBeLessThanOrEqual(0);
+    await shot(page, `${label} ${width} ${scheme}`);
+  }
+  await page.emulateMedia({ colorScheme: "light" });
+  if (before) await page.setViewportSize(before);
 }
 
 /**

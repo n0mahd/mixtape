@@ -1,22 +1,140 @@
-// The one-line install: `curl <hub>/install | sh -s -- <code>`. The hub serves a script with
-// each build's checksum and the builds it keeps in <state>/dist/. The script is run for
-// real on a fake machine: its own HOME and hostname, with systemctl and loginctl replaced
-// by shims that only record their arguments, so nothing reaches the real systemd session.
+// The one-line install (`curl <hub>/install | sh -s -- <code>`):
+// 1. With no builds on the hub (decision 0041), /install, Machines and pair-code all refuse.
+// 2. With only another architecture's build, the script refuses cleanly without spending the code.
+// 3. A tampered binary download fails SHA-256 verification and leaves the machine/code untouched.
+// 4. With the genuine debug build, the script verifies checksums, installs, pairs, runs the
+//    first pass before Done, and configures the systemd timer and wake listener.
 
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
-import { REPO, machine, rawRequest } from "../../lib/world.mjs";
-import { mixtaped, installHarnesses, pairCode, publishBuild, runAsMachine, sendNow, writeFakeBin } from "../../lib/distribute.mjs";
+import { BIN, REPO, hubCli, machine, overrideResponse, rawRequest } from "../../lib/world.mjs";
+import { installHarnesses, mixtaped, pairCode, publishRealBuild, runAsMachine, sendNow, writeFakeBin } from "../../lib/distribute.mjs";
 
-test.use({ worldOptions: { tag: "install" } });
+test.use({ worldOptions: { tag: "install", noBuild: true } });
+test.describe.configure({ mode: "serial" });
 
+const ARCH = { x64: "x86_64", arm64: "aarch64" }[os.arch()] ?? os.arch();
+const OTHER = ARCH === "x86_64" ? "aarch64" : "x86_64";
+const NO_BUILDS = "No mxtp builds on this hub yet.";
 const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 
+function expectNothingInstalled(m) {
+  for (const rel of [
+    ".local/bin/mxtp",
+    ".local/bin/mixtaped",
+    ".config/mixtape/client.toml",
+    ".config/systemd/user/mixtaped.service",
+    ".config/systemd/user/mixtaped.timer",
+    ".config/systemd/user/mixtaped-wake.service",
+    ".fake-loginctl.log",
+  ])
+    expect(m.exists(rel), `${rel} on ${m.name}`).toBe(false);
+  if (m.exists(".fake-systemctl.log")) {
+    const calls = m.read(".fake-systemctl.log").trim().split("\n").filter(Boolean);
+    expect(calls, `.fake-systemctl.log on ${m.name}`).toEqual(["systemctl --user show-environment"]);
+  }
+}
 
-test("the script carries the hub's address and the build's checksum", async ({ world }) => {
-  const { arch, file } = publishBuild(world);
+test("with no build, /install, Add a machine and pair-code all say how to add one", async ({ owner, world }) => {
+  const res = await fetch(`${world.url}/install`);
+  expect(res.status).toBe(200);
+  const script = await res.text();
+  expect(script).toContain(NO_BUILDS);
+  let ran;
+  try {
+    execFileSync("sh", ["-c", script], { encoding: "utf8", stdio: "pipe" });
+  } catch (e) {
+    ran = e;
+  }
+  expect(ran?.status, "the script exits 1").toBe(1);
+  expect(`${ran?.stdout}${ran?.stderr}`).toContain(NO_BUILDS);
+  expect(() => hubCli(world, "pair-code")).toThrow(/No mxtp builds on this hub yet/);
+
+  await owner.goto("/machines");
+  await expect(owner.getByText("No mxtp builds yet, so no install command.")).toBeVisible();
+  await expect(owner.getByRole("button", { name: "Add a machine" })).toHaveCount(0);
+  await expect(owner.locator("pre.ink-block")).toHaveCount(0);
+  await shot(owner, "no build: no pairing code");
+});
+
+test("other-arch-only hub refuses without spending the code; tampered download is refused by SHA-256", async ({ owner, world }) => {
+  // 1. Only another architecture's build exists on the hub.
+  const dist = path.join(world.state, "dist");
+  fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
+  const otherFile = path.join(dist, `mxtp-linux-${OTHER}`);
+  try {
+    fs.linkSync(path.join(BIN, "mxtp"), otherFile);
+  } catch {
+    fs.copyFileSync(path.join(BIN, "mxtp"), otherFile);
+  }
+  const fake = writeFakeBin(world.root);
+  const other = machine(world, "otherarch");
+  installHarnesses(other, ["claude"]);
+
+  const { command: otherCmd } = await pairCode(owner);
+  await shot(owner, "pairing command shown");
+  const r = await runAsMachine(fake, other, otherCmd);
+  test.info().attach("install output (other arch)", { body: r.out });
+  expect(r.code, r.out).not.toBe(0);
+  expect(r.out).toContain(`This hub has no mixtaped build for linux on ${ARCH}.`);
+  expectNothingInstalled(other);
+  await owner.goto("/machines");
+  await expect(owner.getByRole("heading", { name: "otherarch", exact: true })).toHaveCount(0);
+
+  // Publish this architecture's real debug binary (hard-linked): the unspent code now pairs.
+  const { file } = publishRealBuild(world);
+  const okOther = await runAsMachine(fake, other, otherCmd);
+  expect(okOther.code, okOther.out).toBe(0);
+  expect(okOther.out).toContain("Paired otherarch");
+
+  // 2. Tampered download: checksum fails, attacker binary never runs, code stays unspent.
+  const tampered = machine(world, "tampered");
+  installHarnesses(tampered, ["claude"]);
+  const { command: tamperCmd } = await pairCode(owner);
+  const marker = path.join(tampered.home, "attacker-ran");
+  const evil = `#!/bin/sh\necho owned > "${marker}"\nexit 0\n`;
+  const download = `/install/mxtp-linux-${ARCH}`;
+  const served = [];
+  const restore = overrideResponse(world, download, (req, res) => {
+    served.push(req.url);
+    res.writeHead(200, { "content-type": "application/octet-stream" }).end(evil);
+  });
+  let bad;
+  try {
+    bad = await runAsMachine(fake, tampered, tamperCmd);
+  } finally {
+    restore();
+  }
+  test.info().attach("install output (tampered)", { body: bad.out });
+  expect(served, "the attacker answered the download").toEqual([download]);
+  expect(bad.code, bad.out).not.toBe(0);
+  expect(bad.out).toMatch(/did not match|didn't match|does not match|checksum/i);
+  expect(bad.out).not.toContain("Paired");
+  expect(bad.out).not.toContain("Done.");
+  expect(fs.existsSync(marker), "the tampered binary never ran").toBe(false);
+  expectNothingInstalled(tampered);
+  await owner.goto("/machines");
+  await expect(owner.getByRole("heading", { name: "tampered", exact: true })).toHaveCount(0);
+  await shot(owner, "machines: nothing paired after the tampered download");
+
+  // Genuine download with the same command pairs cleanly with the real binary.
+  const genuine = await runAsMachine(fake, tampered, tamperCmd);
+  test.info().attach("install output (genuine)", { body: genuine.out });
+  expect(genuine.code, genuine.out).toBe(0);
+  expect(genuine.out).toContain("Paired tampered");
+  expect(sha256(fs.readFileSync(path.join(tampered.home, ".local/bin/mxtp")))).toBe(sha256(fs.readFileSync(file)));
+  expect(tampered.read(".config/mixtape/client.toml")).toContain('machine = "tampered"');
+  await owner.goto("/machines");
+  await expect(owner.getByRole("heading", { name: "tampered", exact: true })).toBeVisible();
+});
+
+test("the script carries address, checksum and units, and installs, pairs and runs first pass on a fresh machine", async ({ owner, world }) => {
+  const { arch, file } = publishRealBuild(world);
+  const expectedSha = sha256(fs.readFileSync(file));
   const res = await fetch(`${world.url}/install`);
   expect(res.status).toBe(200);
   expect(res.headers.get("content-type")).toContain("text/x-shellscript");
@@ -24,8 +142,7 @@ test("the script carries the hub's address and the build's checksum", async ({ w
   test.info().attach("install script", { body: script, contentType: "text/plain" });
   expect(script).toContain(`hub="${world.url}"`);
   expect(script).toContain(`# Usage: curl -fsSL ${world.url}/install | sh -s -- <pairing code>`);
-  expect(script).toContain(`  linux-${arch}) sum=${sha256(fs.readFileSync(file))} ;;`);
-  // What the script does to the session, so the run below can shim it.
+  expect(script).toContain(`  linux-${arch}) sum=${expectedSha} ;;`);
   expect(script).toContain("systemctl --user enable --now mixtaped.timer");
   expect(script).toContain("systemctl --user enable --now mixtaped-wake.service");
   expect(script).toContain("loginctl enable-linger");
@@ -34,21 +151,17 @@ test("the script carries the hub's address and the build's checksum", async ({ w
 
   const bin = await fetch(`${world.url}/install/mxtp-linux-${arch}`);
   expect(bin.status).toBe(200);
-  expect(sha256(Buffer.from(await bin.arrayBuffer()))).toBe(sha256(fs.readFileSync(file)));
+  expect(sha256(Buffer.from(await bin.arrayBuffer()))).toBe(expectedSha);
   expect((await fetch(`${world.url}/install/mxtp-linux-sparc`)).status).toBe(404);
   expect((await fetch(`${world.url}/install/passkeys.json`)).status).toBe(404);
   expect((await rawRequest(world, { path: "/install" })).status, "only the owner's tailnet login").toBe(403);
-});
 
-test("running the script installs, pairs and sets up the timer on a fresh machine", async ({ owner, world }) => {
-  publishBuild(world);
   const fake = writeFakeBin(world.root);
   const m = machine(world, "fresh");
   installHarnesses(m, ["claude", "codex"]);
-  fs.mkdirSync(path.join(m.home, "Knowledge")); // an older setup's folder, offered for adoption
+  fs.mkdirSync(path.join(m.home, "Knowledge"));
   await sendNow(owner);
 
-  // A code that doesn't exist: the script stops at pairing and says why.
   const bad = await runAsMachine(fake, m, `curl -fsSL ${world.url}/install | sh -s -- not-a-code`);
   expect(bad.code).not.toBe(0);
   expect(bad.out).toContain("expired or was already used");
@@ -59,30 +172,24 @@ test("running the script installs, pairs and sets up the timer on a fresh machin
   test.info().attach("install output", { body: r.out });
   expect(r.code, r.out).toBe(0);
   expect(r.out).toContain("Paired fresh (verify)");
-  // The plan shows before anything is applied; with no terminal the script doesn't ask.
   expect(r.out).toContain("What mixtaped will change on this machine:");
   expect(r.out).toContain("would link ~/.claude/skills/deploy → ~/.local/share/mixtape/sources/knowledge/skills/deploy");
   expect(r.out.indexOf("Paired fresh")).toBeLessThan(r.out.indexOf("What mixtaped will change"));
   expect(r.out.indexOf("What mixtaped will change")).toBeLessThan(r.out.indexOf("Applied update"));
   expect(r.out).not.toContain("Apply this now");
-  // Decision 0041: the script runs the first pass itself, with a short summary, then says Done.
   expect(r.out).toContain("Done. mixtaped checks for updates every minute (log: journalctl --user -u mixtaped).");
   expect(r.out.indexOf("Paired fresh")).toBeLessThan(r.out.indexOf("Done."));
   expect(m.link(".claude/skills/deploy"), "the first pass ran before Done").toBe(path.join(m.home, ".local/share/mixtape/sources/knowledge/skills/deploy"));
 
   const installed = path.join(m.home, ".local/bin/mxtp");
   expect(fs.statSync(installed).mode & 0o777).toBe(0o755);
-  expect(sha256(fs.readFileSync(installed))).toBe(sha256(fs.readFileSync(path.join(REPO, "target/debug/mixtaped"))));
+  expect(sha256(fs.readFileSync(installed))).toBe(expectedSha);
   const config = m.read(".config/mixtape/client.toml");
   expect(config).toContain('machine = "fresh"');
   expect(config).toContain(`hub = "${world.url}"`);
-  // 0041: the script adopts no folder on its own (mixtaped pair --adopt stays for the owner).
   expect(config).not.toContain(path.join(m.home, "Knowledge"));
   for (const unit of ["mixtaped.service", "mixtaped.timer", "mixtaped-wake.service"])
     expect(m.read(`.config/systemd/user/${unit}`)).toBe(fs.readFileSync(path.join(REPO, "deploy", unit), "utf8"));
-  // 0041: checks for systemd user services before downloading, then sets up the timer and,
-  // after it, the wake listener; the first pass already ran in the foreground, so nothing
-  // starts the service.
   const systemctl = m.read(".fake-systemctl.log").trim().split("\n");
   expect(systemctl[0]).toBe("systemctl --user show-environment");
   expect(systemctl.slice(-3)).toEqual([
@@ -92,11 +199,9 @@ test("running the script installs, pairs and sets up the timer on a fresh machin
   ]);
   expect(r.out).not.toContain("Couldn't start mixtaped-wake.service");
   expect(systemctl.filter((l) => / start /.test(l)), "nothing starts the service").toEqual([]);
-  // Lingering is turned on, then asked about: the shim answers nothing, which isn't a no.
   expect(m.read(".fake-loginctl.log").trim().split("\n")).toEqual(["loginctl enable-linger verify", "loginctl show-user verify -p Linger"]);
   expect(r.out).not.toContain("Couldn't turn on lingering");
 
-  // The shimmed service never ran, so run what it would run.
   const run = await runAsMachine(fake, m, "$HOME/.local/bin/mxtp run");
   expect(run.code, run.out).toBe(0);
   expect(m.link(".claude/skills/deploy")).toBe(path.join(m.home, ".local/share/mixtape/sources/knowledge/skills/deploy"));

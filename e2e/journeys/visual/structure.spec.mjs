@@ -3,10 +3,19 @@
 // block turns every later rule into a phone-only rule) gets blessed when baselines are
 // re-recorded. These checks fail on that regardless of baselines.
 
+import os from "node:os";
 import { test, expect } from "../../lib/owner.mjs";
 import { SCREENS, screensSeed } from "../../lib/screens.mjs";
 
 test.use({ worldOptions: { purpose: "visual", seedWith: screensSeed } });
+
+/** What would identify the machine or person running the suite (must never appear in baselines). */
+const PRIVATE = [
+  ["hostname", os.hostname()],
+  ["OS user", os.userInfo().username],
+  ["real home", os.homedir()],
+  ["real home's parent", os.homedir().split("/").slice(0, -1).join("/") + "/"],
+].filter(([, v]) => v && v.length > 2 && v !== "/home/");
 
 /**
  * Computed styles every screen must have at desktop width, in the light theme, from
@@ -67,12 +76,18 @@ test("the stylesheet has no @media nested in @media", async ({ owner }, info) =>
   expect(nested, "an unclosed @media block nests every later block inside it").toEqual([]);
 });
 
-for (const screen of SCREENS) {
-  test(`desktop styles apply: ${screen.name}`, async ({ owner }, info) => {
-    test.skip(info.project.name === "phone", "this guards desktop-width styles");
-    await owner.setViewportSize({ width: 1280, height: 900 });
-    await owner.emulateMedia({ colorScheme: "light" });
+test("desktop styles apply and no baselined screen leaks machine identity", async ({ owner, world }, info) => {
+  test.skip(info.project.name === "phone", "this guards desktop-width styles and shared screen text");
+  await owner.setViewportSize({ width: 1280, height: 900 });
+  await owner.emulateMedia({ colorScheme: "light" });
+  const leaked = [];
+  for (const screen of SCREENS) {
     await owner.goto(screen.path);
+    const html = await owner.content();
+    for (const [what, value] of PRIVATE)
+      if (html.includes(value)) leaked.push(`${screen.path}: ${what}`);
+    if (html.includes(world.root)) leaked.push(`${screen.path}: an absolute path into the world`);
+
     for (const probe of [...ALWAYS, ...WHEN_PRESENT]) {
       const el = owner.locator(probe.sel).first();
       if (!(await el.count())) {
@@ -86,5 +101,6 @@ for (const screen of SCREENS) {
       });
       expect(probe.check(style), `${probe.what} on ${screen.path}: ${JSON.stringify(style)}`).toBe(true);
     }
-  });
-}
+  }
+  expect(leaked).toEqual([]);
+});

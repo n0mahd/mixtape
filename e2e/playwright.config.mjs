@@ -39,7 +39,12 @@ export default defineConfig({
     ["html", { outputFolder: path.join(run, "report"), open: "never" }],
     ["json", { outputFile: path.join(run, "results.json") }],
   ],
-  use: { trace: "on", screenshot: "on", video: "on", ...chromium },
+  use: {
+    trace: process.env.MIXTAPE_VERIFY_TRACE === "1" ? "on" : "retain-on-failure",
+    screenshot: "only-on-failure",
+    video: process.env.MIXTAPE_VERIFY_VIDEO === "1" ? "on" : "retain-on-failure",
+    ...chromium,
+  },
   projects: [
     { name: "desktop", use: { ...devices["Desktop Chrome"], ...chromium, viewport: { width: 1366, height: 900 } } },
     { name: "phone", use: { ...devices["Pixel 7"], ...chromium } },

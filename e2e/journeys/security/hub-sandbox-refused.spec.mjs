@@ -8,9 +8,10 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
+import { test, expect } from "../../lib/owner.mjs";
 import { REPO } from "../../lib/world.mjs";
-import { commitFiles } from "../../lib/distribute.mjs";
+import { commitFiles, sendWithReview } from "../../lib/distribute.mjs";
+import { multiViewShots } from "../../lib/screens.mjs";
 
 // The hub looks for bubblewrap only where root alone can change it; pointed at a place with
 // none, it finds none, as on a hub without the package.
@@ -23,29 +24,6 @@ test.beforeEach(({}, info) => test.skip(info.project.name !== "desktop", "one ru
 const REFUSAL = "Not started: this hub can't isolate servers (install bubblewrap)";
 /** Made up, shaped like a GitHub token; not a real credential. */
 const FAKE = "ghp_000000000000000000000000000000000000";
-const VIEWS = [
-  [1280, "light"],
-  [1280, "dark"],
-  [390, "light"],
-  [390, "dark"],
-];
-
-/** One screenshot per width and scheme, then back to the project's own size and light. */
-async function shots(page, label) {
-  const before = page.viewportSize();
-  for (const [width, scheme] of VIEWS) {
-    await page.setViewportSize({ width, height: 900 });
-    await page.emulateMedia({ colorScheme: scheme });
-    await page.mouse.move(0, 0);
-    await page.waitForTimeout(300);
-    await page.evaluate(() => document.fonts.ready);
-    const scroll = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    expect(scroll, `${label} at ${width}px scrolls sideways`).toBeLessThanOrEqual(0);
-    await shot(page, `${label} ${width} ${scheme}`);
-  }
-  await page.emulateMedia({ colorScheme: "light" });
-  await page.setViewportSize(before);
-}
 
 test("without bubblewrap a hub server is never started, and the MCP page says so", async ({ owner, world }) => {
   expect(fs.readFileSync(world.hubLog, "utf8")).toMatch(/hub-run MCP servers won't start: bubblewrap \(bwrap\) isn't installed where the hub looks/);
@@ -56,13 +34,7 @@ test("without bubblewrap a hub server is never started, and the MCP page says so
     { "mcp.toml": `version = 1\n[servers.probe]\nkind = "hub"\ndescription = "A hub server"\ncommand = "node"\nargs = ["${script}", "${world.root}"]\n` },
     "A hub server",
   );
-  manualReview(owner);
-  await owner.goto("/settings");
-  await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
-  await owner.waitForURL(/\/send\/review\//);
-  await owner.locator("section[data-pending] [data-action='send']").click();
-  await owner.waitForURL((u) => u.searchParams.has("flash") || u.searchParams.has("sent"));
-  manualReview(owner, false);
+  await sendWithReview(owner);
 
   // The hub's own agents have servers of their own, for the Outside Mixtape notes.
   fs.writeFileSync(
@@ -82,7 +54,7 @@ test("without bubblewrap a hub server is never started, and the MCP page says so
   await outside.locator('[data-key="codex/docs"] > summary').click();
   await expect(outside).toContainText("Goes to every agent in your next signed update; this copy stays.");
   expect(await owner.content()).not.toContain(FAKE);
-  await shots(owner, "mcp hub server not started");
+  await multiViewShots(owner, "mcp hub server not started");
 
   // Nothing of it ever started: not even its folder was made.
   expect(fs.existsSync(path.join(world.state, "mcp-servers/probe"))).toBe(false);

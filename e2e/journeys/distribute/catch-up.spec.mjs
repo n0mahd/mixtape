@@ -8,7 +8,7 @@ import fs from "node:fs";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import { openEditor, saveText } from "../../lib/catalog.mjs";
-import { copy, mixtaped, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { copy, mixtaped, pairCode, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { clientRow, noSideScroll, served, taps } from "../../lib/day.mjs";
 
 test.use({ worldOptions: { tag: "catch-up" } });
@@ -80,4 +80,50 @@ test("a machine paired during background sync takes the owner's update, then the
   await expect(clientRow(owner, "fresh")).toHaveCount(1);
   await expect(clientRow(owner, "fresh").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${next}, up to date`));
   expect(await taps(auth)).toBe(before);
+});
+
+test("two machines called ubuntu both stay paired; pairing one again replaces only itself", async ({ owner, world }) => {
+  const clientToken = (m) => m.read(".config/mixtape/client.toml").match(/token = "([0-9a-f]{64})"/)[1];
+  const pairAsUbuntu = async (m) => {
+    const { code } = await pairCode(owner);
+    const r = await mixtaped(m, ["pair", world.url, code, "--machine", "ubuntu"]);
+    expect(r.code, r.out).toBe(0);
+    return r;
+  };
+  const a = machine(world, "image-a");
+  const b = machine(world, "image-b");
+  expect((await pairAsUbuntu(a)).out).toMatch(/^Paired ubuntu \(/);
+  const tokenA = clientToken(a);
+  expect((await pairAsUbuntu(b)).out).toMatch(/^Paired ubuntu-2 \(/);
+  expect(b.read(".config/mixtape/client.toml")).toContain('machine = "ubuntu-2"');
+
+  const latest = await updateCount(owner);
+  for (const m of [a, b]) {
+    const r = await mixtaped(m, ["run"]);
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toContain(`Update ${latest} is applied.`);
+  }
+  await owner.goto("/machines");
+  await expect(clientRow(owner, "ubuntu").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${latest}, up to date · seen just now$`));
+  await expect(clientRow(owner, "ubuntu-2").locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${latest}, up to date · seen just now$`));
+  await noSideScroll(owner);
+  await shot(owner, "machines: two machines called ubuntu, both reporting");
+
+  // Re-pairing ubuntu replaces only its own entry and keeps what it had applied.
+  expect((await pairAsUbuntu(a)).out).toMatch(/^Paired ubuntu \(/);
+  const old = await fetch(`${world.url}/api/release`, { headers: { authorization: `Bearer ${tokenA}` } });
+  expect(old.status, "its old token stops working").toBe(401);
+  expect(appliedOn(a), "it keeps the update it had applied").toBe(latest);
+  for (const m of [a, b]) {
+    const r = await mixtaped(m, ["run"]);
+    expect(r.code, `${m.name} is still paired: ${r.out}`).toBe(0);
+    expect(r.out).not.toContain("isn't paired");
+    expect(r.out, "nothing to apply again").not.toContain("is applied.");
+  }
+  await owner.goto("/machines");
+  await expect(clientRow(owner, "ubuntu")).toHaveCount(1);
+  await expect(clientRow(owner, "ubuntu-2")).toHaveCount(1);
+  for (const name of ["ubuntu", "ubuntu-2"])
+    await expect(clientRow(owner, name).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${latest}, up to date`));
+  await shot(owner, "machines: ubuntu paired again, ubuntu-2 untouched");
 });

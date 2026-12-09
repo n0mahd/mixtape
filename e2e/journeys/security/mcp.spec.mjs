@@ -8,10 +8,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { test, expect, shot, manualReview, allowConsole } from "../../lib/owner.mjs";
+import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
 import { mixtaped, pair } from "../../lib/harnesses.mjs";
-import { commitFiles } from "../../lib/distribute.mjs";
+import { commitFiles, confirmReview, sendWithReview } from "../../lib/distribute.mjs";
 import { filesContaining } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "mcp-security" } });
@@ -27,29 +27,8 @@ const HELD = "ghp_VERIFYheld00000000000000000000000000000";
 const history = (world, dir) =>
   execFileSync("git", ["log", "--all", "-p", "--format=%H %s"], { cwd: dir, env: sandboxEnv(world.home), encoding: "utf8", maxBuffer: 64 << 20 });
 
-/**
- * Send update from Settings. With `look`, stop on "Check before sending" and let the journey
- * inspect it (it must appear); otherwise confirm it if it appears (a first update lists
- * every hook) and wait for the sent flash.
- */
-async function send(owner, { look = false } = {}) {
-  manualReview(owner);
-  await owner.goto("/settings");
-  await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
-  await owner.waitForURL((u) => u.pathname.startsWith("/send/review/") || u.searchParams.has("flash"));
-  const onPage = new URL(owner.url()).pathname.startsWith("/send/review/");
-  if (look) {
-    expect(onPage, "the update is shown on Check before sending first").toBe(true);
-    return;
-  }
-  if (onPage) await confirm(owner);
-  manualReview(owner, false);
-}
-async function confirm(owner) {
-  await owner.locator("section[data-pending] [data-action='send']").click();
-  await owner.waitForURL((u) => u.searchParams.has("flash") || u.searchParams.has("sent"));
-  manualReview(owner, false);
-}
+const send = sendWithReview;
+const confirm = confirmReview;
 const servers = (m) => {
   const file = path.join(m.home, ".claude/skills/mixtape-mcp/.mcp.json");
   return fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers ?? {}).sort() : [];
@@ -125,5 +104,4 @@ test("a server pushed while the check page is open is not sent", async ({ owner,
   // The late server waits for its own look.
   await send(owner, { look: true });
   await expect(owner.locator('[data-mcp="late"]')).toBeVisible();
-  manualReview(owner, false);
 });

@@ -185,7 +185,7 @@ Machines page after each run.
   output or git), settings show/set, sync status/lock, and the paired machine gets the
   built-in mixtape skill
 
-`e2e/journeys/distribute/more-agents.spec.mjs`:
+`e2e/journeys/distribute/placements.spec.mjs`:
 - Cursor, Gemini CLI, Copilot CLI and Kiro: skills, instructions, hooks, switches, owner comments/trailing commas kept, and brand marks on Machines and Instructions
 
 ## Evidence

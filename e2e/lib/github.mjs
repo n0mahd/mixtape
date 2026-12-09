@@ -15,38 +15,36 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import { sandboxEnv } from "./world.mjs";
+import { RUN_DIR, freePort, sandboxEnv } from "./world.mjs";
 
 const HOST = "api.github.com";
 
-/** A free port, found synchronously (the hub's environment is fixed before it starts). */
-function freePortSync() {
-  const out = execFileSync(
-    process.execPath,
-    ["-e", "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})"],
-    // Without Playwright's NODE_OPTIONS, which would load its test runner hooks.
-    { encoding: "utf8", env: { PATH: process.env.PATH } },
-  );
-  const port = Number(out.trim().split("\n").pop());
-  if (!Number.isInteger(port)) throw new Error(`no free port from: ${out}`);
-  return port;
-}
-
-/** A CA and a certificate for api.github.com signed by it, made with openssl. */
-function makeCertificates(dir) {
-  fs.mkdirSync(dir, { recursive: true });
-  const ssl = (...args) => execFileSync("openssl", args, { cwd: dir, stdio: "pipe" });
-  ssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
+/** A CA and a certificate for api.github.com signed by it, cached once per run. */
+function makeCertificates() {
+  const dir = path.join(RUN_DIR, "_github_certs");
+  const leaf = path.join(dir, "leaf.pem");
+  if (fs.existsSync(leaf)) {
+    return { ca: path.join(dir, "ca.pem"), key: path.join(dir, "leaf.key"), cert: leaf };
+  }
+  const tmp = `${dir}.tmp-${process.pid}-${Date.now()}`;
+  fs.mkdirSync(tmp, { recursive: true });
+  const ssl = (...args) => execFileSync("openssl", args, { cwd: tmp, stdio: "pipe" });
+  ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
     "-subj", "/CN=Mixtape verify stand-in CA",
     "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign");
-  ssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", `/CN=${HOST}`);
+  ssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", `/CN=${HOST}`);
   fs.writeFileSync(
-    path.join(dir, "leaf.ext"),
+    path.join(tmp, "leaf.ext"),
     `basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:${HOST}\n`,
   );
   ssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "leaf.pem",
     "-days", "2", "-extfile", "leaf.ext");
-  return { ca: path.join(dir, "ca.pem"), key: path.join(dir, "leaf.key"), cert: path.join(dir, "leaf.pem") };
+  try {
+    fs.renameSync(tmp, dir);
+  } catch {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  return { ca: path.join(dir, "ca.pem"), key: path.join(dir, "leaf.key"), cert: leaf };
 }
 
 /**
@@ -54,9 +52,9 @@ function makeCertificates(dir) {
  * returns the hub's extra environment. Nothing listens until `serveGitHub`, so until then
  * a check finds GitHub unreachable, as it would offline.
  */
-export function githubEnv(world) {
-  const certs = makeCertificates(path.join(world.root, "github"));
-  const port = freePortSync();
+export async function githubEnv(world) {
+  const certs = makeCertificates();
+  const port = await freePort();
   world.github = { ...certs, port };
   const proxy = `http://127.0.0.1:${port}`;
   return { HTTPS_PROXY: proxy, https_proxy: proxy, SSL_CERT_FILE: certs.ca };

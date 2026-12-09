@@ -90,13 +90,12 @@ decline drops it, signed out and read-only refused), `mixtape-client`'s
 - a host's note shows its host and file
 - saving a note commits it to Knowledge, and new links show
 - saving a host's note commits it under that host's folder
-
-`e2e/journeys/catalog/memory-delete.spec.mjs` (four scratch notes added to the seed):
+- Duplicate note copies a memory note in one commit and Copy raw markdown is present
 - Delete note on a note's page removes it in one commit
 - Select, pick two, Delete: the confirm page lists exactly those, then one commit
 - Cancel on the confirm page deletes nothing
 
-`e2e/journeys/catalog/folds.spec.mjs`:
+`e2e/journeys/catalog/hooks.spec.mjs`:
 - Memory: In Mixtape folds, and filtering opens it again
 
 ## Evidence

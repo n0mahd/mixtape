@@ -294,3 +294,83 @@ test("Tidy up plans each change, compares copies, and runs as one commit per rep
   await expect(owner.locator("p.empty")).toContainText("Nothing to tidy");
 });
 
+test("Tidy up three-way choice: Keep in shop, Keep in Global, and Keep both", async ({ owner, world }) => {
+  // Remove Codex's earlier outside copy so deleting Global's pdf-tools doesn't re-offer it as an outside skill.
+  fs.rmSync(path.join(world.home, ".codex/skills/pdf-tools"), { recursive: true, force: true });
+  const s = shop(world);
+  for (const name of ["pdf-tools", "deploy"])
+    fs.cpSync(path.join(world.knowledge, "skills", name), path.join(s, ".agents/skills", name), { recursive: true });
+  write(path.join(s, ".agents/skills/deploy/SKILL.md"), skillMd("deploy", "Ship the app to production", "Shop: deploy only on Tuesdays."));
+  fs.cpSync(path.join(world.publicSkills, "review"), path.join(s, ".agents/skills/review"), { recursive: true });
+  commitSeed(world, s, "Copies of Global skills");
+
+  const choice = (name) => owner.locator("fieldset.choice-row", { has: owner.locator(".row-name", { hasText: new RegExp(`^${name}$`) }) });
+  const heads = () => ({
+    knowledge: lastCommit(world, world.knowledge).sha,
+    skills: lastCommit(world, world.publicSkills).sha,
+    shop: lastCommit(world, s).sha,
+  });
+
+  await expect
+    .poll(
+      async () => {
+        await owner.goto("/skills/tidy");
+        return choice("pdf-tools").count();
+      },
+      { timeout: 6000, intervals: [300, 500, 1000] },
+    )
+    .toBe(1);
+
+  for (const name of ["pdf-tools", "deploy", "review"]) {
+    const row = choice(name);
+    await expect(row.getByRole("radio")).toHaveCount(3);
+    await expect(row.getByLabel("Keep in shop")).not.toBeChecked();
+    await expect(row.getByLabel("Keep in Global")).not.toBeChecked();
+    await expect(row.getByLabel("Keep both")).toBeChecked();
+  }
+  await expect(choice("pdf-tools").locator(".row-desc")).toHaveText("In both Global and shop · identical");
+  await expect(choice("deploy").locator(".row-desc")).toHaveText("In both Global and shop · copies differ");
+  await shot(owner, "tidy up choices");
+
+  // 1. Keep in shop deletes Global's copy and keeps the project's.
+  let before = heads();
+  await choice("pdf-tools").getByLabel("Keep in shop").check();
+  await choice("review").getByLabel("Keep in shop").check();
+  await press(owner, owner.getByRole("button", { name: "Tidy up", exact: true }), /\/skills\/tidy\?.*sent=1/);
+  await expect(owner.locator(".flash")).toHaveText("Tidied");
+  await shot(owner, "tidied: kept in shop");
+
+  expect(commitsSince(world, world.knowledge, before.knowledge)).toEqual([
+    expect.stringMatching(/^Tidy up: remove 1 duplicate from Global, forget 2 dropped copies$/),
+  ]);
+  expect(fs.existsSync(path.join(world.knowledge, "skills/pdf-tools"))).toBe(false);
+  expect(fs.existsSync(path.join(world.knowledge, "skills/deploy/SKILL.md")), "Keep both left deploy").toBe(true);
+  expect(commitsSince(world, world.publicSkills, before.skills)).toEqual(["Tidy up: remove 1 duplicate from public skills"]);
+  expect(fs.existsSync(path.join(world.publicSkills, "review"))).toBe(false);
+  expect(commitsSince(world, s, before.shop)).toEqual([]);
+  for (const name of ["pdf-tools", "review", "deploy"])
+    expect(fs.existsSync(path.join(s, ".agents/skills", name, "SKILL.md")), `shop keeps ${name}`).toBe(true);
+  expect(clean(world, world.knowledge)).toBe(true);
+  expect(clean(world, world.publicSkills)).toBe(true);
+  await expect(choice("pdf-tools")).toHaveCount(0);
+  await expect(choice("review")).toHaveCount(0);
+  await expect(choice("deploy")).toHaveCount(1);
+
+  // 2. Keep in Global deletes the project's copy and keeps Global's.
+  before = heads();
+  await choice("deploy").getByLabel("Keep in Global").check();
+  await press(owner, owner.getByRole("button", { name: "Tidy up", exact: true }), /\/skills\/tidy\?saved=[0-9a-f]+$/);
+  await expect(owner.locator(".flash")).toHaveText("Tidied and committed.");
+  await shot(owner, "tidied: kept in Global");
+
+  expect(commitsSince(world, s, before.shop)).toEqual(["Tidy up shop: drop 1 copy also in Global"]);
+  expect(fs.existsSync(path.join(s, ".agents/skills/deploy"))).toBe(false);
+  expect(lastCommit(world, s).files.sort()).toEqual([".agents/skills/deploy/SKILL.md", ".agents/skills/deploy/scripts/run.sh"]);
+  expect(commitsSince(world, world.knowledge, before.knowledge)).toEqual([]);
+  expect(fs.existsSync(path.join(world.knowledge, "skills/deploy/SKILL.md"))).toBe(true);
+  expect(placements(world)).not.toContain("shop.deploy");
+  expect(commitsSince(world, world.publicSkills, before.skills)).toEqual([]);
+  expect(clean(world, s)).toBe(true);
+  await expect(owner.locator("p.empty")).toContainText("Nothing to tidy");
+});
+

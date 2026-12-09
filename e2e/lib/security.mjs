@@ -244,7 +244,7 @@ export async function restartHubWithClock(world, { keepClock = false } = {}) {
     if (hub.exitCode !== null) throw new Error(`mixtape-hub exited:\n${fs.readFileSync(world.hubLog, "utf8")}`);
     if (fs.existsSync(world.socket) && (await rawRequest(world, { path: "/" }).catch(() => null))) return;
     if (Date.now() > end) throw new Error("timed out waiting for the hub");
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 15));
   }
 }
 

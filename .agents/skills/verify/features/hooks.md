@@ -57,10 +57,11 @@ Rail **Hooks** → **New hook**; or expand a Global row → **Edit hook**.
 ## Journeys
 `e2e/journeys/catalog/hooks.spec.mjs`:
 - hooks in Mixtape show their manifest; none outside
+- Hooks and Memory sections fold on their own and stay folded (sessionStorage)
 - a hand-made agent hook shows outside Mixtape
 - signed out, a Mixtape hook has no Delete hook
-- Delete hook in its drawer removes it from Mixtape in one commit (through Check before
-  sending, as every hook change)
+- New hook (Preview, a key refused, Create) and Edit hook keeping the script's file name (stale edits, project scope 404 and signed-out/CSRF refusals are HTTP-tested in `crates/mixtape-web/tests/suite/hooks_subagents.rs`)
+- Delete hook in its drawer removes it from Mixtape in one commit (through Check before sending, as every hook change)
 
 `e2e/journeys/catalog/hook-scripts.spec.mjs`:
 - a hook brought in before is flagged on Check before sending, skipped by mixtaped where its
@@ -68,11 +69,6 @@ Rail **Hooks** → **New hook**; or expand a Global row → **Edit hook**.
   from Home with **Import** (its script); the paired machine then runs it
 - bringing in a hook that calls a script carries it, Check before sending shows the copy,
   and a paired machine without the script runs the hook
-
-`e2e/journeys/catalog/hook-editor.spec.mjs`: New hook (Preview, a key refused, Create
-through Check before sending) and Edit hook keeping the script's file name. Stale edits,
-project scope 404 and signed-out/CSRF refusals are HTTP-tested in
-`crates/mixtape-web/tests/hooks_subagents.rs`.
 
 `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs` (two paired machines with
 Claude Code, Codex and Gemini CLI):
@@ -87,9 +83,6 @@ Claude Code, Codex and Gemini CLI):
   the next run takes the managed entry out of every agent's settings there
 - (New hook while sync is Live still asks for the passkey and shows Check
   before sending: `multi-machine-day.spec.mjs`)
-
-`e2e/journeys/catalog/folds.spec.mjs`:
-- Hooks: In Mixtape and Outside Mixtape fold on their own and stay folded
 
 ## Evidence
 Screenshots of both sections and the open drawers; the title counts
