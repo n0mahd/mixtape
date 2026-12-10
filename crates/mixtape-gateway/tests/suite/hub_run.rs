@@ -156,12 +156,12 @@ impl HubFixture {
     async fn wait_for_key_present(&self) -> String {
         for _ in 0..60 {
             let (_, body) = self.call(9, "check_key").await;
-            if body.contains("key present") {
+            if body.contains("key present") && body.contains("cwd private at") {
                 return body;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("no answer with key present");
+        panic!("no answer with key present and private cwd");
     }
 
     fn starts(&self) -> usize {
@@ -298,7 +298,7 @@ async fn a_line_past_the_limit_is_dropped_and_the_child_still_answers() {
         "{}",
         &body[..body.len().min(500)]
     );
-    assert!(h.wait_for_key_present().await.contains("key present"));
+    h.wait_for_key_present().await;
     assert_eq!(h.starts(), 1, "the child kept running");
 }
 
