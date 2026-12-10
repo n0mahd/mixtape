@@ -290,86 +290,127 @@ mod tests {
             .collect()
     }
 
-    fn all_of(p: &[&Layout]) -> BTreeSet<HarnessKind> {
-        p.iter().map(|l| l.kind).collect()
-    }
-
     use HarnessKind::{Amp, Antigravity, ClaudeCode, Codex, Grok, Muse, OpenCode, Pi};
+    use Reach::{Agents, Commands, Home, Project};
+
+    fn check(
+        p: &[HarnessKind],
+        wanted: &[HarnessKind],
+        reach: Reach,
+        dirs: &[&str],
+        stuck: &[HarnessKind],
+    ) {
+        let p = present(p);
+        let wanted: BTreeSet<HarnessKind> = wanted.iter().copied().collect();
+        let got = solve(&p, &wanted, reach, &[], |_| false);
+        assert_eq!(got.folders, dirs, "{wanted:?} @ {reach:?}");
+        assert!(got.switch_off.is_empty(), "{got:?}");
+        assert_eq!(got.stuck_on, stuck.iter().copied().collect(), "{got:?}");
+    }
 
     #[test]
-    fn everyone_wanted_matches_the_old_plan() {
-        let p = present(&[ClaudeCode, Codex, OpenCode, Pi, Antigravity]);
-        let got = solve(&p, &all_of(&p), Reach::Home, &[], |_| false);
-        // Pi reads Codex's `~/.agents/skills` too (checked on Pi 1.7.0), so it needs no
-        // link of its own and doesn't see every skill twice.
-        assert_eq!(
-            got.folders,
-            [".claude/skills", ".agents/skills", ".gemini/config/skills"]
+    fn placement_scenarios() {
+        let all5 = &[ClaudeCode, Codex, OpenCode, Pi, Antigravity][..];
+        let cmd4 = &[ClaudeCode, Grok, OpenCode, Pi][..];
+        let ag3 = &[ClaudeCode, Codex, Grok][..];
+        // Pi reads Codex's `~/.agents/skills` too (checked on Pi 1.7.0), so it needs no link.
+        let home3 = &[".claude/skills", ".agents/skills", ".gemini/config/skills"][..];
+        let cmds3 = &[
+            ".claude/commands",
+            ".config/opencode/commands",
+            ".pi/agent/prompts",
+        ][..];
+        check(all5, all5, Home, home3, &[]);
+        check(&[Codex, OpenCode], &[Codex], Home, &[".codex/skills"], &[]);
+        check(&[Codex, Amp], &[Amp], Project, &[".claude/skills"], &[]);
+        check(
+            &[Codex, Amp, Muse, Grok],
+            &[Codex],
+            Home,
+            &[".codex/skills"],
+            &[Muse],
         );
-        assert!(got.switch_off.is_empty() && got.stuck_on.is_empty());
-    }
+        check(
+            &[Codex, Pi, Antigravity, Amp, Grok],
+            &[Amp],
+            Project,
+            &[".claude/skills"],
+            &[Grok],
+        );
+        check(cmd4, cmd4, Commands, cmds3, &[]);
+        check(cmd4, &[Grok], Commands, &[".grok/commands"], &[]);
+        check(
+            cmd4,
+            &[ClaudeCode],
+            Commands,
+            &[".claude/commands"],
+            &[Grok],
+        );
+        check(ag3, ag3, Agents, &[".claude/agents", ".codex/agents"], &[]);
 
-    #[test]
-    fn a_folder_no_unwanted_agent_reads_is_preferred() {
-        // Codex only: ~/.agents/skills is also OpenCode's, ~/.codex/skills isn't.
-        let p = present(&[Codex, OpenCode]);
-        let got = solve(&p, &BTreeSet::from([Codex]), Reach::Home, &[], |_| false);
-        assert_eq!(got.folders, [".codex/skills"]);
-        assert!(got.stuck_on.is_empty());
-    }
-
-    #[test]
-    fn an_agents_own_folder_avoids_a_shared_one() {
-        // OpenCode only: its own folder isn't Claude Code's.
-        let p = present(&[ClaudeCode, OpenCode]);
-        let got = solve(&p, &BTreeSet::from([OpenCode]), Reach::Home, &[], |k| {
-            k == ClaudeCode
-        });
-        assert_eq!(got.folders, [".config/opencode/skills"]);
-        assert!(got.switch_off.is_empty());
-        let p = present(&[ClaudeCode, Grok]);
-        let got = solve(&p, &BTreeSet::from([Grok]), Reach::Home, &[], |k| {
-            k == ClaudeCode
-        });
-        assert_eq!(got.folders, [".grok/skills"]);
-    }
-
-    #[test]
-    fn an_unwanted_reader_is_switched_off_when_every_folder_is_shared() {
-        // Amp in a project reads .agents/skills (Codex's too) and .claude/skills (Claude
-        // Code's too).
-        let p = present(&[ClaudeCode, Codex, Amp]);
-        let got = solve(&p, &BTreeSet::from([Amp]), Reach::Project, &[], |k| {
-            k == Codex
-        });
-        assert_eq!(got.folders, [".agents/skills"]);
-        assert_eq!(got.switch_off, BTreeSet::from([Codex]));
-        assert!(got.stuck_on.is_empty());
-        let p = present(&[Codex, Amp]);
-        let got = solve(&p, &BTreeSet::from([Amp]), Reach::Project, &[], |_| false);
-        assert_eq!(got.folders, [".claude/skills"]);
-        assert!(got.stuck_on.is_empty() && got.switch_off.is_empty());
-    }
-
-    #[test]
-    fn the_fewest_agents_are_left_seeing_a_skill_they_should_not() {
-        // From review: .agents/skills would reach Amp, Muse and Grok; .codex/skills only Muse.
-        let p = present(&[Codex, Amp, Muse, Grok]);
-        let got = solve(&p, &BTreeSet::from([Codex]), Reach::Home, &[], |_| false);
-        assert_eq!(got.folders, [".codex/skills"]);
-        assert_eq!(got.stuck_on, BTreeSet::from([Muse]));
-        // .agents/skills would also need OpenCode switched off; .codex/skills doesn't.
-        let p = present(&[Codex, OpenCode, Muse]);
-        let got = solve(&p, &BTreeSet::from([Codex]), Reach::Home, &[], |k| {
-            k == OpenCode
-        });
-        assert_eq!(got.folders, [".codex/skills"]);
-        assert!(got.switch_off.is_empty());
-        // A global skill used only in a project, for Amp alone.
-        let p = present(&[Codex, Pi, Antigravity, Amp, Grok]);
-        let got = solve(&p, &BTreeSet::from([Amp]), Reach::Project, &[], |_| false);
-        assert_eq!(got.folders, [".claude/skills"]);
-        assert_eq!(got.stuck_on, BTreeSet::from([Grok]));
+        // Own-folder preference, switch-off, unavoidable own-dir, and empty wanted.
+        for (p, w, r, sw, dirs, off, stuck) in [
+            (
+                &[ClaudeCode, OpenCode][..],
+                &[OpenCode][..],
+                Home,
+                ClaudeCode,
+                &[".config/opencode/skills"][..],
+                &[][..],
+                &[][..],
+            ),
+            (
+                &[ClaudeCode, Grok],
+                &[Grok],
+                Home,
+                ClaudeCode,
+                &[".grok/skills"],
+                &[],
+                &[],
+            ),
+            (
+                &[ClaudeCode, Codex, Amp],
+                &[Amp],
+                Project,
+                Codex,
+                &[".agents/skills"],
+                &[Codex],
+                &[],
+            ),
+            (
+                &[Codex, OpenCode, Muse],
+                &[Codex],
+                Home,
+                OpenCode,
+                &[".codex/skills"],
+                &[],
+                &[Muse],
+            ),
+        ] {
+            let p = present(p);
+            let wanted: BTreeSet<_> = w.iter().copied().collect();
+            let got = solve(&p, &wanted, r, &[], |k| k == sw);
+            assert_eq!(got.folders, dirs, "{wanted:?}");
+            assert_eq!(got.switch_off, off.iter().copied().collect(), "{wanted:?}");
+            assert_eq!(got.stuck_on, stuck.iter().copied().collect(), "{wanted:?}");
+        }
+        let p = present(&[Codex, Grok]);
+        let got = solve(
+            &p,
+            &BTreeSet::from([Codex]),
+            Project,
+            &[".agents/skills"],
+            |_| false,
+        );
+        assert_eq!(
+            (got.folders, got.stuck_on),
+            (Vec::<&str>::new(), BTreeSet::from([Grok]))
+        );
+        let p = present(&[ClaudeCode, Codex]);
+        assert_eq!(
+            solve(&p, &BTreeSet::new(), Home, &[], |_| true),
+            Solved::default()
+        );
     }
 
     /// The search as first written, building every candidate: the oracle the bitmask
@@ -499,60 +540,5 @@ mod tests {
         assert_eq!(got.switch_off, BTreeSet::from([Codex]));
         assert!(got.sees(ClaudeCode, &p, Reach::Project, &[".agents/skills"]));
         assert!(!got.sees(Codex, &p, Reach::Project, &[".agents/skills"]));
-    }
-
-    #[test]
-    fn an_agent_without_a_setting_is_reported_when_it_cannot_be_avoided() {
-        let p = present(&[Codex, Grok]);
-        // Grok reads .agents/skills too and has no off switch; Codex's own .codex/skills
-        // avoids it.
-        let got = solve(
-            &p,
-            &BTreeSet::from([Codex]),
-            Reach::Project,
-            &[".agents/skills"],
-            |_| false,
-        );
-        assert_eq!(got.folders, Vec::<&str>::new());
-        assert_eq!(got.stuck_on, BTreeSet::from([Grok]));
-    }
-
-    #[test]
-    fn one_claude_folder_serves_claude_code_and_grok_build() {
-        let p = present(&[ClaudeCode, Grok, OpenCode, Pi]);
-        let got = solve(&p, &all_of(&p), Reach::Commands, &[], |_| false);
-        assert_eq!(
-            got.folders,
-            [
-                ".claude/commands",
-                ".config/opencode/commands",
-                ".pi/agent/prompts"
-            ]
-        );
-        // Off for Claude Code only: Grok Build's own folder.
-        let got = solve(&p, &BTreeSet::from([Grok]), Reach::Commands, &[], |_| false);
-        assert_eq!(got.folders, [".grok/commands"]);
-        assert!(got.stuck_on.is_empty());
-        // Off for Grok Build only: Claude Code's one folder is Grok's too, and no agent
-        // has an off switch for a command.
-        let got = solve(
-            &p,
-            &BTreeSet::from([ClaudeCode]),
-            Reach::Commands,
-            &[],
-            |_| false,
-        );
-        assert_eq!(got.folders, [".claude/commands"]);
-        assert_eq!(got.stuck_on, BTreeSet::from([Grok]));
-        let p = present(&[ClaudeCode, Codex, Grok]);
-        let got = solve(&p, &all_of(&p), Reach::Agents, &[], |_| false);
-        assert_eq!(got.folders, [".claude/agents", ".codex/agents"]);
-    }
-
-    #[test]
-    fn nobody_wanted_links_nothing() {
-        let p = present(&[ClaudeCode, Codex]);
-        let got = solve(&p, &BTreeSet::new(), Reach::Home, &[], |_| true);
-        assert_eq!(got, Solved::default());
     }
 }

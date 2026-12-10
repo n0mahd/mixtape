@@ -1716,61 +1716,42 @@ mod tests {
             & 0o777;
         assert_eq!(dir_mode, 0o700);
 
+        let assert_refused_link = |name: &str, path: &Path| {
+            assert!(!global_lock_writable(path), "case {name}: writable");
+            assert_eq!(
+                read_global_lock_for_write(path).unwrap_err(),
+                LockError::Link,
+                "case {name}: read"
+            );
+            assert_eq!(
+                write_global_lock(path, text),
+                Err(LockError::Link),
+                "case {name}: write"
+            );
+        };
+
         // Symlinked target file is refused and target stays untouched.
         let victim = tmp.path().join("victim.json");
         std::fs::write(&victim, "keep").unwrap();
         let sym_file = tmp.path().join("state/skills/link.json");
         std::os::unix::fs::symlink(&victim, &sym_file).unwrap();
-        assert_eq!(write_global_lock(&sym_file, text), Err(LockError::Link));
+        assert_refused_link("leaf_symlink", &sym_file);
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 
-        // Symlinked parent directory is refused.
+        // Symlinked parent directory and symlinked ancestor (missing and existing child dir).
         let outside = tmp.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         let sym_dir = tmp.path().join("symdir");
         std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
-        assert_eq!(
-            write_global_lock(&sym_dir.join(".skill-lock.json"), text),
-            Err(LockError::Link)
-        );
+        assert_refused_link("sym_parent", &sym_dir.join(".skill-lock.json"));
         assert!(!outside.join(".skill-lock.json").exists());
-        assert!(!global_lock_writable(&sym_dir.join(".skill-lock.json")));
-        assert_eq!(
-            read_global_lock_for_write(&sym_dir.join(".skill-lock.json")).unwrap_err(),
-            LockError::Link
-        );
 
-        // Symlinked ancestor with missing child directory is refused (never creates through link).
         let nested_under_link = sym_dir.join("skills/.skill-lock.json");
-        assert!(!global_lock_writable(&nested_under_link));
-        assert_eq!(
-            read_global_lock_for_write(&nested_under_link).unwrap_err(),
-            LockError::Link
-        );
-        assert_eq!(
-            write_global_lock(&nested_under_link, text),
-            Err(LockError::Link)
-        );
+        assert_refused_link("sym_ancestor_missing_child", &nested_under_link);
         assert!(!outside.join("skills").exists());
 
-        // Symlinked ancestor with existing real child directory is also refused.
         std::fs::create_dir(outside.join("skills")).unwrap();
-        assert!(!global_lock_writable(&nested_under_link));
-        assert_eq!(
-            read_global_lock_for_write(&nested_under_link).unwrap_err(),
-            LockError::Link
-        );
-        assert_eq!(
-            write_global_lock(&nested_under_link, text),
-            Err(LockError::Link)
-        );
+        assert_refused_link("sym_ancestor_real_child", &nested_under_link);
         assert!(!outside.join("skills/.skill-lock.json").exists());
-
-        // Leaf symlink is refused on read_global_lock_for_write as well.
-        assert!(!global_lock_writable(&sym_file));
-        assert_eq!(
-            read_global_lock_for_write(&sym_file).unwrap_err(),
-            LockError::Link
-        );
     }
 }

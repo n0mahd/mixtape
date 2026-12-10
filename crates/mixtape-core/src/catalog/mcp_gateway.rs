@@ -777,29 +777,21 @@ mod tests {
             d.url = Some(u.into());
             GatewayServer::new("x", d)
         };
-        assert!(url("https://example.com/mcp").is_ok());
-        assert!(url("http://127.0.0.1:9000/mcp").is_ok());
+        for ok in [
+            "https://example.com/mcp",
+            "http://127.0.0.1:9000/mcp",
+            "http://[::1]:9000/mcp",
+            "https://[2001:db8::1]:8443/mcp",
+            "https://example.com:443/mcp?x=1",
+        ] {
+            assert!(url(ok).is_ok(), "case {ok}");
+        }
         for bad in [
             "http://example.com/mcp",
             "https://user:pw@example.com/",
             "https://example.com/?k={secret:t}",
             "ftp://example.com",
             "https://exаmple.com/mcp",
-        ] {
-            assert!(url(bad).is_err(), "{bad}");
-        }
-        let mut d = def(McpKind::Remote);
-        d.url = Some("https://example.com/".into());
-        d.command = Some("x".into());
-        assert!(GatewayServer::new("x", d.clone()).is_err());
-        d.command = None;
-        d.key = Some("k".into());
-        d.header = Some("Host".into());
-        assert!(GatewayServer::new("x", d).is_err());
-        assert_eq!(secret_ref("{secret:ok}"), Some("ok"));
-        assert_eq!(secret_ref("{secret:Bad}"), None);
-
-        for bad in [
             "http://localhost:9000/mcp",
             "http://127.0.0.2/mcp",
             "https://example.com\\@evil.com/",
@@ -814,15 +806,19 @@ mod tests {
             "https://example.com:/",
             "https://exa_mple.com/",
         ] {
-            assert!(url(bad).is_err(), "{bad}");
+            assert!(url(bad).is_err(), "case {bad}");
         }
-        for ok in [
-            "http://[::1]:9000/mcp",
-            "https://[2001:db8::1]:8443/mcp",
-            "https://example.com:443/mcp?x=1",
-        ] {
-            assert!(url(ok).is_ok(), "{ok}");
-        }
+        let mut d = def(McpKind::Remote);
+        d.url = Some("https://example.com/".into());
+        d.command = Some("x".into());
+        assert!(GatewayServer::new("x", d.clone()).is_err());
+        d.command = None;
+        d.key = Some("k".into());
+        d.header = Some("Host".into());
+        assert!(GatewayServer::new("x", d).is_err());
+        assert_eq!(secret_ref("{secret:ok}"), Some("ok"));
+        assert_eq!(secret_ref("{secret:Bad}"), None);
+
         let mut net = def(McpKind::Remote);
         net.url = Some("https://example.com/".into());
         net.network = Some(false);

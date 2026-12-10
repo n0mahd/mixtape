@@ -615,20 +615,14 @@ mod tests {
 
     #[test]
     fn only_machine_faults_are_faults() {
-        assert!(
-            !ProblemKind::NotesToBringIn {
+        for non_fault in [
+            ProblemKind::NotesToBringIn {
                 count: 1,
-                folders: 1
-            }
-            .is_fault()
-        );
-        assert!(
-            !ProblemKind::HookSkipped {
-                name: "guard".to_owned()
-            }
-            .is_fault()
-        );
-        for store in [
+                folders: 1,
+            },
+            ProblemKind::HookSkipped {
+                name: "guard".to_owned(),
+            },
             ProblemKind::SkillSkipped {
                 name: "x".to_owned(),
             },
@@ -637,7 +631,7 @@ mod tests {
                 project: "app".to_owned(),
             },
         ] {
-            assert!(!store.is_fault(), "{store:?}");
+            assert!(!non_fault.is_fault(), "{non_fault:?}");
         }
         for fault in [
             ProblemKind::HubUnreachable {
@@ -657,15 +651,13 @@ mod tests {
 
     #[test]
     fn benign_requires_skip_matches_only_expected_skips() {
-        assert!(is_benign_requires_skip(
-            "skill apple-release skipped here: requires xcodebuild (not installed)"
-        ));
-        assert!(is_benign_requires_skip(
-            "skill apple-release skipped here: requires xcodebuild"
-        ));
-        assert!(is_benign_requires_skip(
-            "MCP server cua-driver isn't set up on this machine: a path it requires is missing"
-        ));
+        for benign in [
+            "skill apple-release skipped here: requires xcodebuild (not installed)",
+            "skill apple-release skipped here: requires xcodebuild",
+            "MCP server cua-driver isn't set up on this machine: a path it requires is missing",
+        ] {
+            assert!(is_benign_requires_skip(benign), "must match: {benign}");
+        }
 
         for real in [
             "MCP server cua-driver is pinned to this machine, but a path it requires is missing",

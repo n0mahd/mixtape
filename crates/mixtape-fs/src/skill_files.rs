@@ -483,22 +483,21 @@ mod tests {
         fs::write(outside.path().join("secret"), "s\n").unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret"), r.join("skills/x/leak")).unwrap();
         std::os::unix::fs::symlink(outside.path(), r.join("skills/x/out")).unwrap();
-        assert!(matches!(
-            read_text(r, "skills/x", "leak"),
-            Err(FileError::Link(_))
-        ));
-        assert!(matches!(
-            delete(r, "skills/x", "leak"),
-            Err(FileError::Link(_))
-        ));
-        assert!(matches!(
-            add(r, "skills/x", "out/new", "x"),
-            Err(FileError::Link(_))
-        ));
-        assert!(matches!(
-            rename(r, "skills/x", "notes.md", "out/notes.md"),
-            Err(FileError::Link(_))
-        ));
+        let ops: &[(&str, Result<(), FileError>)] = &[
+            ("read_leak", read_text(r, "skills/x", "leak").map(|_| ())),
+            ("delete_leak", delete(r, "skills/x", "leak")),
+            ("add_via_link_dir", add(r, "skills/x", "out/new", "x")),
+            (
+                "rename_into_link_dir",
+                rename(r, "skills/x", "notes.md", "out/notes.md"),
+            ),
+        ];
+        for (name, res) in ops {
+            assert!(
+                matches!(res, Err(FileError::Link(_))),
+                "case {name}: {res:?}"
+            );
+        }
         assert!(!outside.path().join("new").exists());
         assert!(!outside.path().join("notes.md").exists());
         assert_eq!(

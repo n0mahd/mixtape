@@ -92,25 +92,22 @@ mod hostname_tests {
 
     #[test]
     fn normalizes_macos_and_linux_hostnames_consistently() {
-        assert_eq!(
-            normalize_machine_hostname("MacBook-Pro.local\n").as_deref(),
-            Some("macbook-pro")
-        );
-        assert_eq!(
-            normalize_machine_hostname("  MacBook-Air.LOCAL.  ").as_deref(),
-            Some("macbook-air")
-        );
-        assert_eq!(
-            normalize_machine_hostname("WORKSTATION\n").as_deref(),
-            Some("workstation")
-        );
-        assert_eq!(
-            normalize_machine_hostname("studio.example").as_deref(),
-            Some("studio.example")
-        );
-        assert_eq!(normalize_machine_hostname("   \n\t "), None);
-        assert_eq!(normalize_machine_hostname(".local"), None);
-        assert_eq!(normalize_machine_hostname("."), None);
+        const CASES: &[(&str, Option<&str>)] = &[
+            ("MacBook-Pro.local\n", Some("macbook-pro")),
+            ("  MacBook-Air.LOCAL.  ", Some("macbook-air")),
+            ("WORKSTATION\n", Some("workstation")),
+            ("studio.example", Some("studio.example")),
+            ("   \n\t ", None),
+            (".local", None),
+            (".", None),
+        ];
+        for &(raw, want) in CASES {
+            assert_eq!(
+                normalize_machine_hostname(raw).as_deref(),
+                want,
+                "case {raw:?}"
+            );
+        }
     }
 
     #[test]

@@ -1276,73 +1276,39 @@ mod key_tests {
     #[test]
     fn a_secret_reference_and_a_key_name_are_not_keys() {
         let ok = "version = 1\n[servers.search]\nkind = \"remote\"\nurl = \"https://mcp.example.com/mcp\"\nkey = \"search\"\nheader = \"X-Api-Key\"\n\n[servers.gh]\nkind = \"hub\"\ncommand = \"gh-mcp\"\nenv = { GITHUB_TOKEN = \"{secret:github}\" }\n";
-        assert!(!holds_key(ok));
-        // Made up; not a real credential.
-        let fake = "ghp_000000000000000000000000000000000000";
-        assert!(holds_key(&ok.replace("{secret:github}", fake)));
-        assert!(holds_key(
-            &ok.replace("key = \"search\"", &format!("key = \"{fake}\""))
-        ));
-        // Only a whole value is a reference.
-        assert!(holds_key(
-            &ok.replace("{secret:github}", "Bearer {secret:github}")
-        ));
-        // Only a remote server's own `key` and `header` are names.
-        let nested = "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { kind = \"remote\", key = \"plainword\" }\n";
-        assert!(holds_key(nested));
-        assert!(holds_key(&ok.replace(
-            "X-Api-Key",
-            "ghp_000000000000000000000000000000000000"
-        )));
-        // A local server's `key` field isn't a keystore name.
-        assert!(holds_key(
-            "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { API_KEY = \"hunter2hunter2\" }\n"
-        ));
-
-        // Remote OAuth2 metadata names are safe only with valid non-secret values.
         let oauth_ok = concat!(
             "version = 1\n[servers.linear]\nkind = \"remote\"\n",
             "url = \"https://mcp.linear.app/mcp\"\nauth = \"oauth2\"\n",
             "oauth_client_secret = \"linear-client\"\n",
             "oauth_token_url = \"https://api.linear.app/oauth/token\"\n",
         );
-        assert!(!holds_key(oauth_ok));
-        assert!(!holds_key(&oauth_ok.replace(
-            "https://api.linear.app/oauth/token",
-            "http://127.0.0.1:9000/token",
-        )));
-        assert!(!holds_key(&oauth_ok.replace(
-            "https://api.linear.app/oauth/token",
-            "http://[::1]/token",
-        )));
-
-        // Negative cases: secrets in auth, oauth_client_secret, non-remote/nested contexts,
-        // and credential-bearing or malformed oauth_token_url are all caught.
+        // Made up; not a real credential.
+        let fake = "ghp_000000000000000000000000000000000000";
         let sk_fake = "sk-test0000000000000000";
-        assert!(holds_key(
-            &oauth_ok.replace("auth = \"oauth2\"", &format!("auth = \"{sk_fake}\""))
-        ));
-        assert!(holds_key(&oauth_ok.replace(
-            "oauth_client_secret = \"linear-client\"",
-            &format!("oauth_client_secret = \"{fake}\""),
-        )));
-        assert!(holds_key(
-            "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\noauth_client_secret = \"plainword\"\n"
-        ));
-        assert!(holds_key(
-            "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { kind = \"remote\", oauth_client_secret = \"plainword\" }\n"
-        ));
-        for bad_url in [
-            format!("https://api.linear.app/oauth/token?api_key={fake}"),
-            "https://user:pass@api.linear.app/oauth/token".to_owned(),
-            "http://127.0.0.1.evil.example/oauth/token".to_owned(),
-            "https://api.linear.app/oauth/token extra".to_owned(),
-            "https://api.linear.app/oauth/token\\n".to_owned(),
-        ] {
-            assert!(
-                holds_key(&oauth_ok.replace("https://api.linear.app/oauth/token", &bad_url)),
-                "expected holds_key for {bad_url}"
-            );
+        let oauth_url = "https://api.linear.app/oauth/token";
+        let cases: &[(&str, String, bool)] = &[
+            ("remote_and_hub_refs", ok.to_owned(), false),
+            ("hub_env_literal_key", ok.replace("{secret:github}", fake), true),
+            ("remote_key_literal", ok.replace("key = \"search\"", &format!("key = \"{fake}\"")), true),
+            ("partial_secret_ref", ok.replace("{secret:github}", "Bearer {secret:github}"), true),
+            ("nested_local_env_key", "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { kind = \"remote\", key = \"plainword\" }\n".to_owned(), true),
+            ("header_literal_key", ok.replace("X-Api-Key", fake), true),
+            ("local_env_api_key", "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { API_KEY = \"hunter2hunter2\" }\n".to_owned(), true),
+            ("oauth_https", oauth_ok.to_owned(), false),
+            ("oauth_loopback_v4", oauth_ok.replace(oauth_url, "http://127.0.0.1:9000/token"), false),
+            ("oauth_loopback_v6", oauth_ok.replace(oauth_url, "http://[::1]/token"), false),
+            ("oauth_auth_secret", oauth_ok.replace("auth = \"oauth2\"", &format!("auth = \"{sk_fake}\"")), true),
+            ("oauth_secret_literal", oauth_ok.replace("oauth_client_secret = \"linear-client\"", &format!("oauth_client_secret = \"{fake}\"")), true),
+            ("local_oauth_secret", "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\noauth_client_secret = \"plainword\"\n".to_owned(), true),
+            ("nested_oauth_secret", "version = 1\n[servers.x]\nkind = \"local\"\ncommand = \"x\"\nenv = { kind = \"remote\", oauth_client_secret = \"plainword\" }\n".to_owned(), true),
+            ("oauth_url_query_key", oauth_ok.replace(oauth_url, &format!("{oauth_url}?api_key={fake}")), true),
+            ("oauth_url_userinfo", oauth_ok.replace(oauth_url, "https://user:pass@api.linear.app/oauth/token"), true),
+            ("oauth_url_evil_host", oauth_ok.replace(oauth_url, "http://127.0.0.1.evil.example/oauth/token"), true),
+            ("oauth_url_space", oauth_ok.replace(oauth_url, "https://api.linear.app/oauth/token extra"), true),
+            ("oauth_url_escaped_nl", oauth_ok.replace(oauth_url, "https://api.linear.app/oauth/token\\n"), true),
+        ];
+        for (name, toml, want) in cases {
+            assert_eq!(holds_key(toml), *want, "case {name}");
         }
     }
 }
@@ -1549,12 +1515,16 @@ mod roots_tests {
         std::os::unix::fs::symlink(&root, t.path().join("elsewhere/k")).unwrap();
         let roots = vec![root.clone()];
         let at = |p: &str| vec![t.path().join(p).to_string_lossy().into_owned()];
-        assert!(runs_from(&at("Knowledge/bin/x.js"), &roots));
-        assert!(runs_from(&at("knowledge/bin/x.js"), &roots));
-        assert!(runs_from(&at("KNOWLEDGE/./bin//x.js"), &roots));
-        assert!(runs_from(&at("elsewhere/k/bin/x.js"), &roots));
-        assert!(runs_from(&at("Knowledge"), &roots));
-        assert!(!runs_from(&at("Knowledge-old/x.js"), &roots));
-        assert!(!runs_from(&at("elsewhere/x.js"), &roots));
+        for (path, want) in [
+            ("Knowledge/bin/x.js", true),
+            ("knowledge/bin/x.js", true),
+            ("KNOWLEDGE/./bin//x.js", true),
+            ("elsewhere/k/bin/x.js", true),
+            ("Knowledge", true),
+            ("Knowledge-old/x.js", false),
+            ("elsewhere/x.js", false),
+        ] {
+            assert_eq!(runs_from(&at(path), &roots), want, "case {path}");
+        }
     }
 }

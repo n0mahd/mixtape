@@ -277,30 +277,24 @@ mod tests {
 
         assert!(!check_no_symlinks_along(anchor, &real_dir.join("missing.json"), false).unwrap());
         assert!(check_no_symlinks_along(anchor, &real_dir, true).unwrap());
-        assert_eq!(
-            check_no_symlinks_along(anchor, &link_dir.join("a.json"), false)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            check_no_symlinks_along(&real_dir, &anchor.join("outside.json"), false)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            check_no_symlinks_along(anchor, &real_dir.join("../escape.json"), false)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            check_no_symlinks_along(anchor, anchor, false)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+        for (name, base, target) in [
+            ("symlink_dir", anchor, link_dir.join("a.json")),
+            (
+                "outside_anchor",
+                real_dir.as_path(),
+                anchor.join("outside.json"),
+            ),
+            ("parent_escape", anchor, real_dir.join("../escape.json")),
+            ("anchor_as_file", anchor, anchor.to_path_buf()),
+        ] {
+            assert_eq!(
+                check_no_symlinks_along(base, &target, false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "case {name}"
+            );
+        }
     }
 
     #[test]
@@ -310,28 +304,32 @@ mod tests {
         fs::write(&real, b"0123456789").unwrap();
         let link = tmp.path().join("link.json");
         symlink(&real, &link).unwrap();
-
-        assert_eq!(read_bounded_regular(&real, 10).unwrap(), b"0123456789");
-        assert_eq!(
-            read_bounded_regular(&real, 9).unwrap_err().kind(),
-            io::ErrorKind::FileTooLarge
-        );
-        assert_eq!(
-            read_bounded_regular(&link, 100).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            read_bounded_regular(tmp.path(), 100).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
         let dir_link = tmp.path().join("dir-link");
         symlink(tmp.path(), &dir_link).unwrap();
-        assert_eq!(
-            read_bounded_regular(&dir_link.join("data.json"), 100)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+
+        assert_eq!(read_bounded_regular(&real, 10).unwrap(), b"0123456789");
+        for (name, path, max, want) in [
+            ("oversized", real.as_path(), 9, io::ErrorKind::FileTooLarge),
+            (
+                "file_symlink",
+                link.as_path(),
+                100,
+                io::ErrorKind::InvalidInput,
+            ),
+            ("directory", tmp.path(), 100, io::ErrorKind::InvalidInput),
+            (
+                "dir_symlink",
+                &dir_link.join("data.json"),
+                100,
+                io::ErrorKind::InvalidInput,
+            ),
+        ] {
+            assert_eq!(
+                read_bounded_regular(path, max).unwrap_err().kind(),
+                want,
+                "case {name}"
+            );
+        }
     }
 
     #[test]
@@ -339,26 +337,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let settings = tmp.path().join("sub/settings.json");
 
-        let wrote = patch_json_object_atomic(tmp.path(), &settings, 4096, |map| {
-            map.insert("theme".into(), Value::String("mixtape".into()));
-            Ok(())
-        })
-        .unwrap();
-        assert!(wrote);
-
-        let unchanged = patch_json_object_atomic(tmp.path(), &settings, 4096, |map| {
-            map.insert("theme".into(), Value::String("mixtape".into()));
-            Ok(())
-        })
-        .unwrap();
-        assert!(!unchanged);
-
-        let updated = patch_json_object_atomic(tmp.path(), &settings, 4096, |map| {
-            map.insert("mode".into(), Value::String("dark".into()));
-            Ok(())
-        })
-        .unwrap();
-        assert!(updated);
+        for (name, key, val, want_wrote) in [
+            ("create", "theme", "mixtape", true),
+            ("unchanged", "theme", "mixtape", false),
+            ("update", "mode", "dark", true),
+        ] {
+            let wrote = patch_json_object_atomic(tmp.path(), &settings, 4096, |map| {
+                map.insert(key.into(), Value::String(val.into()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(wrote, want_wrote, "case {name}");
+        }
         let parsed: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
         assert_eq!(parsed["theme"], "mixtape");
         assert_eq!(parsed["mode"], "dark");
@@ -369,49 +359,48 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let anchor = tmp.path().join("anchor");
         fs::create_dir_all(&anchor).unwrap();
-
-        // Missing intermediate component before `..` must still be rejected.
-        assert_eq!(
-            check_no_symlinks_along(&anchor, &anchor.join("missing/../../escape.json"), false)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            check_no_symlinks_along(&anchor, &anchor.join("missing/../../escape"), true)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        // Missing anchor itself must still reject `..` traversal and empty non-dir target.
         let missing_anchor = tmp.path().join("does-not-exist");
-        assert_eq!(
-            check_no_symlinks_along(
+
+        for (name, base, target, is_dir) in [
+            (
+                "missing_intermediate_file",
+                &anchor,
+                anchor.join("missing/../../escape.json"),
+                false,
+            ),
+            (
+                "missing_intermediate_dir",
+                &anchor,
+                anchor.join("missing/../../escape"),
+                true,
+            ),
+            (
+                "missing_anchor_parent",
                 &missing_anchor,
-                &missing_anchor.join("../escape.json"),
-                false
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            check_no_symlinks_along(
+                missing_anchor.join("../escape.json"),
+                false,
+            ),
+            (
+                "missing_anchor_sub",
                 &missing_anchor,
-                &missing_anchor.join("sub/../../escape.json"),
-                false
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            check_no_symlinks_along(&missing_anchor, &missing_anchor, false)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+                missing_anchor.join("sub/../../escape.json"),
+                false,
+            ),
+            (
+                "missing_anchor_as_file",
+                &missing_anchor,
+                missing_anchor.clone(),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                check_no_symlinks_along(base, &target, is_dir)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "case {name}"
+            );
+        }
         assert!(!check_no_symlinks_along(&missing_anchor, &missing_anchor, true).unwrap());
     }
 
@@ -420,27 +409,29 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let anchor = tmp.path().join("anchor");
         fs::create_dir_all(&anchor).unwrap();
-
         let outside_dir = tmp.path().join("escaped_dir");
-        let escape_via_missing = anchor.join("missing/../../escaped_dir/escape.json");
-        let err = patch_json_object_atomic(&anchor, &escape_via_missing, 4096, |map| {
-            map.insert("pwned".into(), Value::Bool(true));
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(!outside_dir.exists());
-
         let missing_anchor = tmp.path().join("missing_anchor");
-        let escape_from_missing_anchor = missing_anchor.join("../escaped_dir/escape.json");
-        let err =
-            patch_json_object_atomic(&missing_anchor, &escape_from_missing_anchor, 4096, |map| {
+
+        for (name, base, target) in [
+            (
+                "via_missing_dir",
+                &anchor,
+                anchor.join("missing/../../escaped_dir/escape.json"),
+            ),
+            (
+                "from_missing_anchor",
+                &missing_anchor,
+                missing_anchor.join("../escaped_dir/escape.json"),
+            ),
+        ] {
+            let err = patch_json_object_atomic(base, &target, 4096, |map| {
                 map.insert("pwned".into(), Value::Bool(true));
                 Ok(())
             })
             .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(!outside_dir.exists());
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "case {name}");
+            assert!(!outside_dir.exists(), "case {name}");
+        }
         assert!(!missing_anchor.exists());
     }
 }

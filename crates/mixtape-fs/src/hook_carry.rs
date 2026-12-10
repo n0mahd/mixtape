@@ -475,22 +475,6 @@ mod tests {
             c.machine_only.as_deref(),
             Some("~/.claude/hooks/notify.sh line 2 looks like a secret; secrets never go in git")
         );
-        std::fs::create_dir_all(home.join(".ssh")).unwrap();
-        std::fs::write(home.join(".ssh/id_ed25519"), "not a key\n").unwrap();
-        assert_eq!(
-            refused("python3 ~/.ssh/id_ed25519"),
-            "~/.ssh/id_ed25519 is in a place for keys and passwords"
-        );
-        std::fs::write(home.join("deploy.pem"), "x\n").unwrap();
-        assert_eq!(
-            refused("python3 ~/deploy.pem"),
-            "~/deploy.pem is in a place for keys and passwords"
-        );
-        std::fs::write(home.join(".env.local"), "x\n").unwrap();
-        assert_eq!(
-            refused("bash ~/.env.local"),
-            "~/.env.local is in a place for keys and passwords"
-        );
         let lib = home.join("lib");
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("guard.py"), "import guardlib\nguardlib.main()\n").unwrap();
@@ -508,6 +492,9 @@ mod tests {
         );
         assert!(carry(&home, "python3 ~/lib/alone.py").file.is_some());
         for (rel, command) in [
+            (".ssh/id_ed25519", "python3 ~/.ssh/id_ed25519"),
+            ("deploy.pem", "python3 ~/deploy.pem"),
+            (".env.local", "bash ~/.env.local"),
             (".netrc", "bash ~/.netrc"),
             (".kube/config", "bash ~/.kube/config"),
             (".docker/config.json", "bash ~/.docker/config.json"),
@@ -520,8 +507,9 @@ mod tests {
             let at = home.join(rel);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(&at, "x\n").unwrap();
-            assert!(
-                refused(command).ends_with("is in a place for keys and passwords"),
+            assert_eq!(
+                refused(command),
+                format!("~/{rel} is in a place for keys and passwords"),
                 "{command}"
             );
         }

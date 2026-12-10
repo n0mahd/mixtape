@@ -1186,6 +1186,18 @@ mod tests {
         FsArtifactStore::open(&dir.join("artifacts"), 1 << 20, [9; 32]).unwrap()
     }
 
+    fn start_req(slug: &str, files: Vec<WireFile>, target: Target) -> PublishStart {
+        PublishStart {
+            slug: slug.into(),
+            title: None,
+            description: None,
+            files,
+            config: None,
+            message: None,
+            target,
+        }
+    }
+
     pub(crate) fn publish(
         s: &FsArtifactStore,
         by: &Publisher,
@@ -1203,18 +1215,7 @@ mod tests {
                 size: bytes.len() as u64,
             });
         }
-        let started = s.start(
-            by,
-            PublishStart {
-                slug: slug.into(),
-                title: None,
-                description: None,
-                files: wire,
-                config: None,
-                message: None,
-                target,
-            },
-        )?;
+        let started = s.start(by, start_req(slug, wire, target))?;
         assert_eq!(started.missing, Vec::new());
         s.finish(
             by,
@@ -1222,6 +1223,10 @@ mod tests {
                 draft: started.draft,
             },
         )
+    }
+
+    fn pub_live(s: &FsArtifactStore, slug: &str, files: &[(&str, &[u8])]) -> Published {
+        publish(s, &Publisher::Owner, slug, files, Target::Live).unwrap()
     }
 
     fn slug(s: &str) -> SiteSlug {
@@ -1235,14 +1240,7 @@ mod tests {
         let root = t.path().join("artifacts");
         assert_eq!(mode_of(&root), 0o700);
         assert_eq!(mode_of(&root.join("grant.key")), 0o600);
-        let p = publish(
-            &s,
-            &Publisher::Owner,
-            "site",
-            &[("index.html", b"<h1>hi</h1>")],
-            Target::Live,
-        )
-        .unwrap();
+        let p = pub_live(&s, "site", &[("index.html", b"<h1>hi</h1>")]);
         assert_eq!(p.version.get(), 1);
         let a = s.get(&slug("site")).unwrap().unwrap();
         assert_eq!(a.live, VersionNo::new(1));
@@ -1368,14 +1366,11 @@ mod tests {
         assert!(s.get(&slug("leak")).unwrap().is_none());
         // A clean binary file still publishes.
         let png: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
-        publish(
+        pub_live(
             &s,
-            &Publisher::Owner,
             "clean",
             &[("index.html", b"<p>hi</p>"), ("img.png", &png)],
-            Target::Live,
-        )
-        .unwrap();
+        );
     }
 
     #[test]
@@ -1413,14 +1408,7 @@ mod tests {
         let agent = Publisher::Agent {
             machine: "box".into(),
         };
-        publish(
-            &s,
-            &Publisher::Owner,
-            "old",
-            &[("a.txt", b"1")],
-            Target::Live,
-        )
-        .unwrap();
+        pub_live(&s, "old", &[("a.txt", b"1")]);
         s.delete(&Publisher::Owner, &slug("old")).unwrap();
         for by in [&agent, &Publisher::Owner, &Publisher::Cli] {
             let e = publish(&s, by, "old", &[("a.txt", b"2")], Target::Live).unwrap_err();
@@ -1434,19 +1422,15 @@ mod tests {
         let started = s
             .start(
                 &agent,
-                PublishStart {
-                    slug: "old".into(),
-                    title: None,
-                    description: None,
-                    files: vec![WireFile {
+                start_req(
+                    "old",
+                    vec![WireFile {
                         path: "a.txt".into(),
                         sha256: id,
                         size: 1,
                     }],
-                    config: None,
-                    message: None,
-                    target: Target::Live,
-                },
+                    Target::Live,
+                ),
             )
             .unwrap();
         s.delete(&Publisher::Owner, &slug("old")).unwrap();
@@ -1475,14 +1459,7 @@ mod tests {
             machine: "box".into(),
         };
         let v = |n| VersionNo::new(n).unwrap();
-        publish(
-            &s,
-            &Publisher::Owner,
-            "pub",
-            &[("i.html", b"1")],
-            Target::Live,
-        )
-        .unwrap();
+        pub_live(&s, "pub", &[("i.html", b"1")]);
         let a = s.get(&slug("pub")).unwrap().unwrap();
         assert!(a.public_versions.is_empty(), "private: nothing public yet");
         let a = s
@@ -1495,14 +1472,7 @@ mod tests {
         assert!(!a.serves_publicly(v(2)));
         let a = s.promote(&Publisher::Owner, &slug("pub"), v(2)).unwrap();
         assert!(a.serves_publicly(v(2)));
-        publish(
-            &s,
-            &Publisher::Owner,
-            "pub",
-            &[("i.html", b"3")],
-            Target::Live,
-        )
-        .unwrap();
+        pub_live(&s, "pub", &[("i.html", b"3")]);
         // Rolled back to v1: v2 and v3 stop being public at once.
         let a = s.promote(&Publisher::Owner, &slug("pub"), v(1)).unwrap();
         assert_eq!(a.public_versions, vec![v(1)]);
@@ -1534,19 +1504,15 @@ mod tests {
         let started = s
             .start(
                 &Publisher::Owner,
-                PublishStart {
-                    slug: "d".into(),
-                    title: None,
-                    description: None,
-                    files: vec![WireFile {
+                start_req(
+                    "d",
+                    vec![WireFile {
                         path: "x.txt".into(),
                         sha256: id,
                         size: 2,
                     }],
-                    config: None,
-                    message: None,
-                    target: Target::Live,
-                },
+                    Target::Live,
+                ),
             )
             .unwrap();
         let agent = Publisher::Agent {
@@ -1572,23 +1538,16 @@ mod tests {
             .is_err()
         );
         for bad in ["../x", "a\\b", "mixtape-artifact.json"] {
-            let e = s.start(
-                &Publisher::Owner,
-                PublishStart {
-                    slug: "d".into(),
-                    title: None,
-                    description: None,
-                    files: vec![WireFile {
-                        path: bad.into(),
-                        sha256: id,
-                        size: 1,
-                    }],
-                    config: None,
-                    message: None,
-                    target: Target::Live,
-                },
+            let req = start_req(
+                "d",
+                vec![WireFile {
+                    path: bad.into(),
+                    sha256: id,
+                    size: 1,
+                }],
+                Target::Live,
             );
-            assert!(e.is_err(), "{bad}");
+            assert!(s.start(&Publisher::Owner, req).is_err(), "{bad}");
         }
     }
 
@@ -1596,14 +1555,7 @@ mod tests {
     fn delete_restore_purge_and_orphan_gc() {
         let t = tempfile::tempdir().unwrap();
         let s = store(t.path());
-        publish(
-            &s,
-            &Publisher::Owner,
-            "gone",
-            &[("a.txt", b"keep me")],
-            Target::Live,
-        )
-        .unwrap();
+        pub_live(&s, "gone", &[("a.txt", b"keep me")]);
         s.delete(&Publisher::Owner, &slug("gone")).unwrap();
         assert!(s.get(&slug("gone")).unwrap().is_none());
         let all = s.list(true).unwrap();
@@ -1619,14 +1571,7 @@ mod tests {
         s.put_blob(&Publisher::Owner, None, 100, &mut r).unwrap();
         assert_eq!(s.gc().unwrap(), GcReport::default());
         // Aged past the grace, both orphans go; a referenced blob stays.
-        publish(
-            &s,
-            &Publisher::Owner,
-            "kept",
-            &[("k.txt", b"stay")],
-            Target::Live,
-        )
-        .unwrap();
+        pub_live(&s, "kept", &[("k.txt", b"stay")]);
         let old = SystemTime::now() - Duration::from_hours(2);
         let blobs = t.path().join("artifacts/blobs");
         for fan in std::fs::read_dir(&blobs).unwrap() {

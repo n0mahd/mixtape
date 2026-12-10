@@ -323,32 +323,27 @@ mod tests {
         );
 
         let dir = Dir::open_ambient_dir(&sub, cap_std::ambient_authority()).unwrap();
-        write_in_dir(&dir, "secret.bin", b"top-secret", Some(0o600)).unwrap();
-        let path = sub.join("secret.bin");
+        for (name, bytes, mode) in [
+            ("secret.bin", b"top-secret".as_slice(), 0o600),
+            ("blob.bin", b"readonly", 0o444),
+            ("owner-ro.bin", b"private-ro", 0o400),
+        ] {
+            write_in_dir(&dir, name, bytes, Some(mode)).unwrap();
+            let path = sub.join(name);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                mode,
+                "case {name}"
+            );
+            assert_eq!(
+                read_capped(&path, u64::try_from(bytes.len()).unwrap()).unwrap(),
+                bytes,
+                "case {name}"
+            );
+        }
         assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(read_capped(&path, 10).unwrap(), b"top-secret");
-        assert_eq!(
-            read_capped(&path, 9).unwrap_err().kind(),
+            read_capped(&sub.join("secret.bin"), 9).unwrap_err().kind(),
             io::ErrorKind::FileTooLarge
         );
-
-        write_in_dir(&dir, "blob.bin", b"readonly", Some(0o444)).unwrap();
-        let blob = sub.join("blob.bin");
-        assert_eq!(
-            fs::metadata(&blob).unwrap().permissions().mode() & 0o777,
-            0o444
-        );
-        assert_eq!(read_capped(&blob, 8).unwrap(), b"readonly");
-
-        write_in_dir(&dir, "owner-ro.bin", b"private-ro", Some(0o400)).unwrap();
-        let owner_ro = sub.join("owner-ro.bin");
-        assert_eq!(
-            fs::metadata(&owner_ro).unwrap().permissions().mode() & 0o777,
-            0o400
-        );
-        assert_eq!(read_capped(&owner_ro, 10).unwrap(), b"private-ro");
     }
 }

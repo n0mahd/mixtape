@@ -37,43 +37,41 @@ pub fn split_frontmatter(text: &str) -> Result<(Option<Frontmatter<'_>>, &str), 
 mod tests {
     use super::*;
 
-    #[test]
-    fn splits_frontmatter_from_body() {
-        let (fm, body) = split_frontmatter("---\nname: a\n---\n# Title\n").unwrap();
-        assert_eq!(fm, Some(Frontmatter("name: a\n")));
-        assert_eq!(body, "# Title\n");
-    }
+    type SplitCase<'a> = (
+        &'a str,
+        &'a str,
+        Result<(Option<&'a str>, &'a str), FrontmatterError>,
+    );
 
     #[test]
-    fn handles_crlf_bom_and_empty_blocks() {
-        let (fm, body) = split_frontmatter("\u{feff}---\r\nname: a\r\n---\r\nbody").unwrap();
-        assert_eq!(fm, Some(Frontmatter("name: a\r\n")));
-        assert_eq!(body, "body");
-        let (fm, body) = split_frontmatter("---\n---\n").unwrap();
-        assert_eq!(fm, Some(Frontmatter("")));
-        assert_eq!(body, "");
-    }
-
-    #[test]
-    fn no_frontmatter_is_all_body() {
-        assert_eq!(
-            split_frontmatter("# Hi\n---\n").unwrap(),
-            (None, "# Hi\n---\n")
-        );
-    }
-
-    #[test]
-    fn unclosed_block_is_an_error() {
-        assert_eq!(
-            split_frontmatter("---\nname: a\n"),
-            Err(FrontmatterError::Unclosed)
-        );
-    }
-
-    #[test]
-    fn a_dashed_line_inside_yaml_text_still_closes() {
-        let (fm, body) = split_frontmatter("---\na: 1\n---\nb\n---\n").unwrap();
-        assert_eq!(fm, Some(Frontmatter("a: 1\n")));
-        assert_eq!(body, "b\n---\n");
+    fn split_frontmatter_cases() {
+        const CASES: &[SplitCase<'_>] = &[
+            (
+                "basic",
+                "---\nname: a\n---\n# Title\n",
+                Ok((Some("name: a\n"), "# Title\n")),
+            ),
+            (
+                "crlf_and_bom",
+                "\u{feff}---\r\nname: a\r\n---\r\nbody",
+                Ok((Some("name: a\r\n"), "body")),
+            ),
+            ("empty_block", "---\n---\n", Ok((Some(""), ""))),
+            ("no_frontmatter", "# Hi\n---\n", Ok((None, "# Hi\n---\n"))),
+            (
+                "unclosed",
+                "---\nname: a\n",
+                Err(FrontmatterError::Unclosed),
+            ),
+            (
+                "dashed_line_after_close",
+                "---\na: 1\n---\nb\n---\n",
+                Ok((Some("a: 1\n"), "b\n---\n")),
+            ),
+        ];
+        for (name, input, want) in CASES {
+            let want = want.clone().map(|(fm, body)| (fm.map(Frontmatter), body));
+            assert_eq!(split_frontmatter(input), want, "case {name}");
+        }
     }
 }

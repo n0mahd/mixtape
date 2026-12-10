@@ -256,11 +256,21 @@ fn unmarked_entries_are_never_taken_for_mixtape() {
 
 #[test]
 fn shapes_mixtape_does_not_edit_are_refused() {
-    assert!(render_mcp(Codex, Some(b"mcp_servers = 3\n"), &[], &none()).is_err());
-    assert!(render_mcp(Pi, Some(b"{\"mcpServers\": []}"), &[], &none()).is_err());
-    assert!(render_mcp(Antigravity, Some(b"[]"), &[], &none()).is_err());
-    assert!(render_mcp(OpenCode, Some(b"{\"mcp\": 1}"), &[], &none()).is_err());
-    assert!(render_mcp(Pi, Some(b"{nope"), &[], &none()).is_err());
+    const BAD_SHAPES: &[(&str, HarnessKind, &[u8])] = &[
+        ("codex_non_table", Codex, b"mcp_servers = 3\n"),
+        ("pi_array_servers", Pi, b"{\"mcpServers\": []}"),
+        ("antigravity_array_root", Antigravity, b"[]"),
+        ("opencode_scalar_mcp", OpenCode, b"{\"mcp\": 1}"),
+        ("pi_invalid_json", Pi, b"{nope"),
+        ("t3_array_root", T3, b"[]"),
+        ("t3_array_servers", T3, br#"{"mcpServers": []}"#),
+    ];
+    for &(name, kind, bytes) in BAD_SHAPES {
+        assert!(
+            render_mcp_known(kind, Some(bytes), &[], &none(), &Known::new()).is_err(),
+            "case {name}"
+        );
+    }
 }
 
 #[test]
@@ -588,19 +598,6 @@ fn t3_adopts_identical_entries_protects_divergent_and_handles_missing_and_invali
     );
     let emptied = written(render_known(T3, Some(&created), &[], &proxy_known).change);
     assert_eq!(text(&emptied), "{}\n");
-
-    // Invalid shapes refused.
-    assert!(render_mcp_known(T3, Some(b"[]"), &[], &none(), &Known::new()).is_err());
-    assert!(
-        render_mcp_known(
-            T3,
-            Some(br#"{"mcpServers": []}"#),
-            &[],
-            &none(),
-            &Known::new()
-        )
-        .is_err()
-    );
 }
 
 fn t3_cua_entry() -> McpEntry {
@@ -669,76 +666,95 @@ fn t3_reserialized_sensitive_false_stays_owned_and_idempotent() {
     assert_eq!(out.change, Change::Unchanged);
 }
 
-#[test]
-fn t3_adopts_hand_fixed_two_key_env_without_conflict() {
-    let srv = t3_cua_entry();
-    let known = known_of(std::slice::from_ref(&srv));
-    let canonical_env = canonical_cua_env();
-    let hand_fixed = t3_cua_settings(&serde_json::json!([
-        {"name": "CUA_TELEMETRY_ENABLED", "value": "0"},
-        {"name": "LOG_LEVEL", "value": "warn"},
-    ]));
-    for rec in [Known::new(), known.clone()] {
-        let adopted = render_known(
-            T3,
-            Some(hand_fixed.as_bytes()),
-            std::slice::from_ref(&srv),
-            &rec,
-        );
-        assert!(adopted.hand_made.is_empty(), "{:?}", adopted.hand_made);
-        let bytes = written(adopted.change);
+fn t3_cua_first_env(first: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!([
+        first,
+        {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+    ])
+}
+
+fn assert_t3_heals_to_canonical(srv: &McpEntry, known: &Known, input: &str, records: &[Known]) {
+    let canonical = canonical_cua_env();
+    for rec in records {
+        let out = render_known(T3, Some(input.as_bytes()), std::slice::from_ref(srv), rec);
+        assert!(out.hand_made.is_empty(), "{:?}", out.hand_made);
+        let bytes = written(out.change);
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             parsed["mcpServers"]["cua-driver"]["transport"]["env"],
-            canonical_env
+            canonical
         );
-        let idle = render_known(T3, Some(&bytes), std::slice::from_ref(&srv), &known);
+        let idle = render_known(T3, Some(&bytes), std::slice::from_ref(srv), known);
         assert!(idle.hand_made.is_empty(), "{:?}", idle.hand_made);
         assert_eq!(idle.change, Change::Unchanged);
     }
 }
 
 #[test]
+fn t3_adopts_hand_fixed_two_key_env_without_conflict() {
+    let srv = t3_cua_entry();
+    let known = known_of(std::slice::from_ref(&srv));
+    let hand_fixed = t3_cua_settings(&serde_json::json!([
+        {"name": "CUA_TELEMETRY_ENABLED", "value": "0"},
+        {"name": "LOG_LEVEL", "value": "warn"},
+    ]));
+    assert_t3_heals_to_canonical(&srv, &known, &hand_fixed, &[Known::new(), known.clone()]);
+}
+
+#[test]
 fn t3_protects_owner_customized_sensitive_and_stored_env_vars() {
     let srv = t3_cua_entry();
     let known = known_of(std::slice::from_ref(&srv));
-    let customized_cases = [
-        serde_json::json!([
-            {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": true},
-            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
-        ]),
-        serde_json::json!([
-            {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "valueRedacted": true},
-            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
-        ]),
-        serde_json::json!([
-            {
+    let cases = [
+        (
+            "sensitive_true",
+            t3_cua_first_env(
+                &serde_json::json!({"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": true}),
+            ),
+        ),
+        (
+            "value_redacted",
+            t3_cua_first_env(
+                &serde_json::json!({"name": "CUA_TELEMETRY_ENABLED", "value": "0", "valueRedacted": true}),
+            ),
+        ),
+        (
+            "stored_redacted",
+            t3_cua_first_env(&serde_json::json!({
                 "name": "CUA_TELEMETRY_ENABLED",
                 "value": "",
                 "sensitive": true,
                 "valueRedacted": true,
                 "storedAs": {"server": "cua-driver", "variable": "CUA_TELEMETRY_ENABLED"}
-            },
-            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
-        ]),
-        serde_json::json!([
-            {
+            })),
+        ),
+        (
+            "stored_plain",
+            t3_cua_first_env(&serde_json::json!({
                 "name": "CUA_TELEMETRY_ENABLED",
                 "value": "0",
                 "storedAs": {"server": "cua-driver", "variable": "CUA_TELEMETRY_ENABLED"}
-            },
-            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
-        ]),
-        serde_json::json!([
-            {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "extra": "custom"},
-            {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
-        ]),
+            })),
+        ),
+        (
+            "extra_field",
+            t3_cua_first_env(
+                &serde_json::json!({"name": "CUA_TELEMETRY_ENABLED", "value": "0", "extra": "custom"}),
+            ),
+        ),
+        (
+            "legacy_key_with_extra",
+            serde_json::json!([
+                {"key": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
+                {"key": "LOG_LEVEL", "value": "warn"},
+            ]),
+        ),
     ];
-    for env_val in customized_cases {
+    for (name, env_val) in cases {
         let custom = t3_cua_settings(&env_val);
         assert!(
             managed_servers_known(T3, custom.as_bytes(), &known).is_empty(),
-            "customized entry must not count as managed: {custom}"
+            "case {name}: customized entry must not count as managed: {custom}"
         );
         let kept = render_known(
             T3,
@@ -746,10 +762,10 @@ fn t3_protects_owner_customized_sensitive_and_stored_env_vars() {
             std::slice::from_ref(&srv),
             &known,
         );
-        assert_eq!(kept.hand_made, ["cua-driver"], "{custom}");
-        assert_eq!(kept.change, Change::Unchanged, "{custom}");
+        assert_eq!(kept.hand_made, ["cua-driver"], "case {name}: {custom}");
+        assert_eq!(kept.change, Change::Unchanged, "case {name}: {custom}");
         let removed = render_known(T3, Some(custom.as_bytes()), &[], &known);
-        assert_eq!(removed.change, Change::Unchanged, "{custom}");
+        assert_eq!(removed.change, Change::Unchanged, "case {name}: {custom}");
     }
 }
 
@@ -757,7 +773,6 @@ fn t3_protects_owner_customized_sensitive_and_stored_env_vars() {
 fn t3_self_heals_legacy_key_env_tracked_in_known() {
     let srv = t3_cua_entry();
     let known = known_of(std::slice::from_ref(&srv));
-    let canonical_env = canonical_cua_env();
     let legacy = t3_cua_settings(&serde_json::json!([
         {"key": "CUA_TELEMETRY_ENABLED", "value": "0"},
         {"key": "LOG_LEVEL", "value": "warn"},
@@ -766,35 +781,5 @@ fn t3_self_heals_legacy_key_env_tracked_in_known() {
         managed_servers_known(T3, legacy.as_bytes(), &known),
         ["cua-driver"]
     );
-    let healed = render_known(
-        T3,
-        Some(legacy.as_bytes()),
-        std::slice::from_ref(&srv),
-        &known,
-    );
-    assert!(healed.hand_made.is_empty(), "{:?}", healed.hand_made);
-    let healed_bytes = written(healed.change);
-    let healed_json: serde_json::Value = serde_json::from_slice(&healed_bytes).unwrap();
-    assert_eq!(
-        healed_json["mcpServers"]["cua-driver"]["transport"]["env"],
-        canonical_env
-    );
-    assert_eq!(
-        render_known(T3, Some(&healed_bytes), std::slice::from_ref(&srv), &known).change,
-        Change::Unchanged
-    );
-
-    // Legacy `{"key", "value"}` with extra keys is NOT matched (treated as hand-made).
-    let legacy_extra = t3_cua_settings(&serde_json::json!([
-        {"key": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
-        {"key": "LOG_LEVEL", "value": "warn"},
-    ]));
-    let rejected = render_known(
-        T3,
-        Some(legacy_extra.as_bytes()),
-        std::slice::from_ref(&srv),
-        &known,
-    );
-    assert_eq!(rejected.hand_made, ["cua-driver"]);
-    assert_eq!(rejected.change, Change::Unchanged);
+    assert_t3_heals_to_canonical(&srv, &known, &legacy, std::slice::from_ref(&known));
 }

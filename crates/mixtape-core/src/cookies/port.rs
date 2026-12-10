@@ -738,18 +738,12 @@ mod tests {
         assert_eq!(store.hard_block_hosts(), ["hub.example.ts.net"]);
 
         // Hard-blocked host and malformed inputs are refused.
-        assert!(matches!(
-            store.keep("hub.example.ts.net", None),
-            Err(StoreError::Bad(_))
-        ));
-        assert!(matches!(
-            store.keep("sub.hub.example.ts.net", None),
-            Err(StoreError::Bad(_))
-        ));
-        assert!(matches!(
-            store.keep("127.0.0.1", None),
-            Err(StoreError::Bad(_))
-        ));
+        for bad in ["hub.example.ts.net", "sub.hub.example.ts.net", "127.0.0.1"] {
+            assert!(
+                matches!(store.keep(bad, None), Err(StoreError::Bad(_))),
+                "case {bad}"
+            );
+        }
 
         // Pasted URLs normalize and strip leading `www.`.
         store

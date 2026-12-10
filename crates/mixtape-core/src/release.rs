@@ -903,25 +903,20 @@ mod tests {
             del_release
         );
 
-        // L7: Unknown fields in Delegation JSON must be rejected.
-        let with_extra = format!(
-            r#"{{"format":1,"hub":"https://hub.example","delegate_public_key":"pk","issued_at":1000,"expires_at":{},"scope":"full","extra":"nope"}}"#,
-            1000 + MAX_DELEGATION_TTL
-        );
-        assert!(
-            serde_json::from_str::<Delegation>(&with_extra).is_err(),
-            "Delegation must reject unknown fields"
-        );
-
-        // Legacy pre-0108 routine-only delegations are retired and rejected cleanly.
-        let legacy_routine = format!(
-            r#"{{"format":1,"hub":"https://hub.example","delegate_public_key":"pk","issued_at":1000,"expires_at":{},"scope":"routine-only"}}"#,
-            1000 + MAX_DELEGATION_TTL
-        );
-        assert!(
-            serde_json::from_str::<Delegation>(&legacy_routine).is_err(),
-            "Delegation must reject retired routine-only scope"
-        );
+        // Unknown fields and retired pre-0108 routine-only scope are both rejected.
+        for (name, tail) in [
+            ("unknown_field", r#""scope":"full","extra":"nope""#),
+            ("retired_routine_only", r#""scope":"routine-only""#),
+        ] {
+            let bad = format!(
+                r#"{{"format":1,"hub":"https://hub.example","delegate_public_key":"pk","issued_at":1000,"expires_at":{},{tail}}}"#,
+                1000 + MAX_DELEGATION_TTL
+            );
+            assert!(
+                serde_json::from_str::<Delegation>(&bad).is_err(),
+                "case {name}: Delegation must reject {bad}"
+            );
+        }
 
         // A delegation that never expires leaves the field out entirely.
         let never = Delegation {
