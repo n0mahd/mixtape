@@ -12,7 +12,7 @@ Mixtape keeps your complete AI agent setup in one private, git-backed hub (`mixt
   <a class="card" href="/quick-start/">
     <span class="card-bar"></span>
     <strong>Quick start</strong>
-    <span>Install the hub on Linux, enrol your passkey, and pair your first machine in minutes.</span>
+    <span>Install Mixtape on macOS or Linux, start your hub, enrol a passkey, and pair your first machine in minutes.</span>
   </a>
   <a class="card" href="/agents/">
     <span class="card-bar stripe-mcp"></span>
@@ -82,10 +82,10 @@ Two optional features build on the hub. Both are off until you turn them on in *
 
 | Component | Where it runs | What it does |
 |---|---|---|
-| **mixtape-hub** | One Linux machine with systemd | Serves the private web UI over Tailscale HTTPS, commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore. |
+| **mixtape-hub** (`mxtp hub`) | One macOS or Linux machine | Serves the private web UI (over Tailscale HTTPS or standalone passkey mode), commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore. |
 | **mxtp** | Every Linux or macOS machine (one per login) | Pulls and verifies updates, checks out read-only local copies, writes only the entries Mixtape manages in each agent's own config files, and reports machine status. |
 | **Local Mixtape** (`mxtp ui`) | On any paired machine (`127.0.0.1`) | Shows what Mixtape manages locally, previews pending updates, toggles machine-only overrides, and sends local items back to the hub as proposals. |
-| **Mixtape desktop** | Optional tray app (`desktop/`) | Tray indicator, first-run pairing window, and local browser sign-in opt-in toggles built with Tauri v2 that delegate all work to `mxtp` and open the hub in your system browser. |
+| **Mixtape desktop** (`Mixtape.app` / `mixtape-desktop`) | Native macOS & Linux desktop app | Runs your Hub in a native window with a tray indicator, first-run Hub setup or machine pairing, Touch ID / Polkit passkeys, and **This machine** controls backed by `mxtp`. Installed automatically by `mxtp.dev/install.sh` or downloadable from [mxtp.dev/download](https://mxtp.dev/download/). |
 
 ## For AI agents reading these docs
 

@@ -21,7 +21,7 @@ Every machine and user account whose agents Mixtape should manage runs `mxtp` �
 
 Sign in to the hub, open **Machines**, and press **Add a machine**:
 
-1. **Mac or Linux desktop:** install **Mixtape Desktop** from [mxtp.dev/download](https://mxtp.dev/download/), then paste the **Hub address** and **Pairing code** shown on the page (or click **Open in Mixtape Desktop** to launch the `mixtape://pair?...` deep link directly).
+1. **Mac or Linux desktop:** install **Mixtape Desktop** and `mxtp` from [mxtp.dev/download](https://mxtp.dev/download/) (or `curl -fsSL https://mxtp.dev/install.sh | sh`, which installs `Mixtape.app` on macOS and `mixtape-desktop` on graphical Linux), then paste the **Hub address** and **Pairing code** shown on the page (or click **Open in Mixtape Desktop** to launch the `mixtape://pair?...` deep link directly).
 2. **iPhone or iPad:** scan the **Pair an iPhone** QR code shown alongside the desktop steps with your iPhone's Camera or the Mixtape iOS app.
 
 Codes work once and expire after 15 minutes (letter case and dashes do not matter).
@@ -117,10 +117,10 @@ It shuts down automatically after an hour of inactivity. Pass `--print` to print
 
 ## Desktop app
 
-The optional Tauri v2 desktop app (`desktop/`) runs your Hub in a single native webview with a persistent navigation rail and tray icon (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). When paired, **This machine** (`/_desktop/this-machine`) renders natively inside the same Hub webview over a strictly origin- and path-scoped IPC bridge, and drives the real `mxtp` binary for every action on this machine.
+Mixtape Desktop (`Mixtape.app` on macOS, `mixtape-desktop` on Linux — shipped in every GitHub release and installed alongside `mxtp` by `https://mxtp.dev/install.sh`) runs your Hub in a single native webview with a persistent navigation rail and tray icon (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). When paired, **This machine** (`/_desktop/this-machine`) renders natively inside the same Hub webview over a strictly origin- and path-scoped IPC bridge, and drives the real `mxtp` binary for every action on this machine.
 
 - **Zero-terminal onboarding**: paste a `mixtape://pair?...` link or enter your Hub URL and pairing code, then press **Connect & Set Up**. If `mxtp` is not installed yet, Desktop downloads the verified binary from your Hub (SHA-256 checked), pairs this machine, runs the first sync, and enables background sync automatically.
-- **Guided Linux Hub setup**: on an unpaired Linux computer, choose **Set up this computer as my Hub** to pick Tailscale, Cloudflare Tunnel, or local-only mode, download `mxtp` if needed, start the Hub service, and open passkey setup directly inside Desktop.
+- **Guided Hub setup (macOS & Linux)**: on an unpaired Mac or Linux computer, choose **Set up this computer as my Hub** to pick Tailscale, Cloudflare Tunnel, or local-only mode, download `mxtp` if needed, start the Hub service, and open passkey setup directly inside Desktop.
 - **1-click Browser sign-ins**: on **This machine**, flip **Share this browser's sign-ins** or click **Open synced browser** (and **Manage sites** to jump straight to `/cookies` in your Hub).
 - **1-click App themes**: on **This machine**, when **Herdr Desktop** or **T3 Code** is detected locally, click **Apply Mixtape theme** to install Mixtape's Tactile Studio Light & Dark themes (plus the full native **Mixtape** Tactile Studio Look — 3px 5-stripe cassette trim, cassette emblem, micro-grain faceplate, beveled hardware keycaps, recessed wells, spectral tabs & spaces, and elevated rounded pane cards — for Herdr Desktop) and follow your system theme live without restarting (or switch **Auto | Light | Dark**, **Add to picker**, or **Remove**; CLI equivalent: `mxtp themes apply herdr-desktop` / `mxtp themes apply t3`).
 

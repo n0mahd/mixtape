@@ -15,7 +15,7 @@ failures=0
 
 # Host tools the script may use; everything else is a stub or missing.
 host_tools=(bash sh env dirname id cat sed awk grep head tail mkdir touch rm ln install
-  cp mv chmod mktemp sleep git ls sha256sum tar gzip)
+  cp mv chmod mktemp sleep git ls sha256sum tar gzip find)
 
 stub() { # name body
   rm -f "$bin/$1"
@@ -35,6 +35,50 @@ make_release() {
   done
   tar -C "$repo" -czf "$dir/mixtape-deploy.tar.gz" deploy/install.sh deploy/mixtape-hub.service deploy/hub.example.toml
   (cd "$dir" && LC_ALL=C sha256sum mixtape-deploy.tar.gz mxtp-linux-x86_64 mxtp-linux-aarch64 mxtp-macos-x86_64 mxtp-macos-aarch64 >SHA256SUMS)
+}
+
+# Build a full release directory including Mixtape.app (macOS) and mixtape-desktop (Linux).
+make_release_with_desktop() {
+  local dir="$1" stage a
+  make_release "$dir"
+  stage="$(mktemp -d "$root/desktop-stage.XXXXXX")"
+  for a in aarch64 x86_64; do
+    rm -rf "$stage/mac"
+    mkdir -p "$stage/mac/Mixtape.app/Contents/MacOS" "$stage/mac/Mixtape.app/Contents/Resources"
+    printf '#!/usr/bin/env bash\n# prebuilt mixtape-desktop-macos-%s\n' "$a" \
+      >"$stage/mac/Mixtape.app/Contents/MacOS/mixtape-desktop"
+    chmod 755 "$stage/mac/Mixtape.app/Contents/MacOS/mixtape-desktop"
+    printf '<plist><dict><key>CFBundleIdentifier</key><string>dev.mxtp.desktop</string></dict></plist>\n' \
+      >"$stage/mac/Mixtape.app/Contents/Info.plist"
+    printf 'ICNS-STUB-%s\n' "$a" >"$stage/mac/Mixtape.app/Contents/Resources/icon.icns"
+    tar -C "$stage/mac" -czf "$dir/Mixtape-macos-${a}.app.tar.gz" Mixtape.app
+
+    rm -rf "$stage/lin"
+    mkdir -p "$stage/lin"
+    printf '#!/usr/bin/env bash\n# prebuilt mixtape-desktop-linux-%s\n' "$a" \
+      >"$stage/lin/mixtape-desktop"
+    printf '#!/usr/bin/env bash\n# prebuilt mixtape-passkey-helper-linux-%s\n' "$a" \
+      >"$stage/lin/mixtape-passkey-helper"
+    chmod 755 "$stage/lin/mixtape-desktop" "$stage/lin/mixtape-passkey-helper"
+    printf '[Desktop Entry]\nType=Application\nName=Mixtape\nExec=mixtape-desktop %%u\nIcon=mixtape\n' \
+      >"$stage/lin/mixtape.desktop"
+    printf 'PNG-STUB-%s\n' "$a" >"$stage/lin/icon-512.png"
+    tar -C "$stage/lin" -czf "$dir/mixtape-desktop-linux-${a}.tar.gz" \
+      icon-512.png mixtape-desktop mixtape-passkey-helper mixtape.desktop
+  done
+  (
+    cd "$dir"
+    LC_ALL=C sha256sum \
+      Mixtape-macos-aarch64.app.tar.gz \
+      Mixtape-macos-x86_64.app.tar.gz \
+      mixtape-deploy.tar.gz \
+      mixtape-desktop-linux-aarch64.tar.gz \
+      mixtape-desktop-linux-x86_64.tar.gz \
+      mxtp-linux-aarch64 \
+      mxtp-linux-x86_64 \
+      mxtp-macos-aarch64 \
+      mxtp-macos-x86_64 >SHA256SUMS
+  )
 }
 
 # A fresh world: $home, $bin, $log. Pass tool names to leave out.
@@ -567,19 +611,258 @@ case_name=site-install-macos-arm64
 world "$case_name" cargo
 rel="$w/release"
 make_release "$rel"
-run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
 check "maps Darwin/arm64 to macos-aarch64" test "$status" -eq 0
 check "installed binary is macos aarch64" grep -q '# prebuilt mxtp-macos-aarch64' "$home/.local/bin/mxtp"
+check "gracefully skips Mixtape.app on older release" says "does not include Mixtape.app"
+check "does not create Mixtape.app on older release" test ! -e "$home/Applications/Mixtape.app"
+check "prints macOS hub init next step" says "mxtp hub init"
 check "prints macOS pair next step" says "mxtp pair <hub-url> <code>"
-check "does not tell macOS users to run hub init" not says "mxtp hub init"
 
 case_name=site-install-macos-x86_64
 world "$case_name" cargo
 rel="$w/release"
 make_release "$rel"
-run_site_install STUB_OS=Darwin STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+run_site_install STUB_OS=Darwin STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
 check "maps Darwin/x86_64 to macos-x86_64" test "$status" -eq 0
 check "installed binary is macos x86_64" grep -q '# prebuilt mxtp-macos-x86_64' "$home/.local/bin/mxtp"
+
+case_name=site-install-macos-app-arm64
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "succeeds installing mxtp and Mixtape.app on macOS arm64" test "$status" -eq 0
+check "all curl calls enforce https/tls1.2" all_curl_https
+check "installed mxtp is macos aarch64" grep -q '# prebuilt mxtp-macos-aarch64' "$home/.local/bin/mxtp"
+check "installed Mixtape.app executable" test -x "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "Mixtape.app binary matches arm64" grep -q '# prebuilt mixtape-desktop-macos-aarch64' "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "Mixtape.app Info.plist installed" grep -q 'dev.mxtp.desktop' "$home/Applications/Mixtape.app/Contents/Info.plist"
+check "Mixtape.app icon installed" test -f "$home/Applications/Mixtape.app/Contents/Resources/icon.icns"
+check "no leftover temp entries in Applications" bash -c "test -z \"\$(ls -A '$home/Applications' | grep -v '^Mixtape\.app\$')\""
+check "prints open -a Mixtape next step" says "open -a Mixtape"
+check "prints macOS hub init next step" says "mxtp hub init"
+check "prints macOS pair next step" says "mxtp pair <hub-url> <code>"
+
+case_name=site-install-macos-app-replace-custom-dir
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+custom_apps="$w/custom-apps"
+mkdir -p "$custom_apps/Mixtape.app/Contents/MacOS"
+printf 'old-app\n' >"$custom_apps/Mixtape.app/Contents/MacOS/mixtape-desktop"
+run_site_install STUB_OS=Darwin STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_APP_DIR="$custom_apps/"
+check "replaces existing Mixtape.app in custom MIXTAPE_APP_DIR" test "$status" -eq 0
+check "replaced binary is new x86_64 build" grep -q '# prebuilt mixtape-desktop-macos-x86_64' "$custom_apps/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "no leftover temp or backup entries" bash -c "test -z \"\$(ls -A '$custom_apps' | grep -v '^Mixtape\.app\$')\""
+
+case_name=site-install-macos-cli-only
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_CLI_ONLY=1
+check "succeeds with MIXTAPE_CLI_ONLY=1" test "$status" -eq 0
+check "installs mxtp" test -x "$home/.local/bin/mxtp"
+check "does not download Mixtape.app archive" bash -c "! grep -q 'Mixtape-macos-' '$log'"
+check "does not install Mixtape.app" test ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-bad-checksum
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+printf 'tampered\n' >>"$rel/Mixtape-macos-aarch64.app.tar.gz"
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "exits non-zero on Mixtape.app checksum mismatch" failed
+check "reports checksum mismatch" says "Checksum mismatch for Mixtape-macos-aarch64.app.tar.gz"
+check "installs neither mxtp nor Mixtape.app" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-traversal-rejected
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+evil_stage="$w/evil-stage"
+mkdir -p "$evil_stage/Mixtape.app/Contents"
+printf 'pwn\n' >"$evil_stage/escape.txt"
+tar -P -C "$evil_stage" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app/Contents/../../escape.txt
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "rejects tar with .. traversal" failed
+check "reports unsafe archive" says "Refusing to extract unsafe archive"
+check "installs nothing on traversal attempt" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-symlink-rejected
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+sym_stage="$w/sym-stage"
+mkdir -p "$sym_stage/Mixtape.app/Contents/MacOS"
+printf '#!/bin/sh\n' >"$sym_stage/Mixtape.app/Contents/MacOS/mixtape-desktop"
+ln -s /etc/passwd "$sym_stage/Mixtape.app/Contents/leak"
+tar -C "$sym_stage" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "rejects tar containing symlinks before extraction" failed
+check "reports unsafe archive refusal" says "Refusing to extract unsafe archive"
+check "installs nothing on symlink archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-symlink-before-file-rejected
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+escape_dir="$w/escape-target"
+mkdir -p "$escape_dir"
+s1="$w/sym-order-1"
+s2="$w/sym-order-2"
+mkdir -p "$s1/Mixtape.app/Contents" "$s2/Mixtape.app/Contents/out"
+ln -s "$escape_dir" "$s1/Mixtape.app/Contents/out"
+printf 'pwned\n' >"$s2/Mixtape.app/Contents/out/pwned"
+tar -C "$s1" -cf "$w/sym-order.tar" Mixtape.app/Contents/out
+tar -C "$s2" -rf "$w/sym-order.tar" Mixtape.app/Contents/out/pwned
+gzip -n -c "$w/sym-order.tar" >"$rel/Mixtape-macos-aarch64.app.tar.gz"
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "rejects symlink-before-file tar before extraction" failed
+check "reports unsafe archive on symlink-before-file" says "Refusing to extract unsafe archive"
+check "did not write through symlink before rejection" test ! -e "$escape_dir/pwned"
+check "installs nothing on symlink-before-file archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-hardlink-rejected
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+hl_stage="$w/hl-stage"
+mkdir -p "$hl_stage/Mixtape.app/Contents/MacOS"
+printf '#!/bin/sh\n' >"$hl_stage/Mixtape.app/Contents/MacOS/mixtape-desktop"
+ln "$hl_stage/Mixtape.app/Contents/MacOS/mixtape-desktop" "$hl_stage/Mixtape.app/Contents/MacOS/hardlink"
+tar -C "$hl_stage" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "rejects tar containing hardlinks before extraction" failed
+check "reports unsafe archive on hardlink" says "Refusing to extract unsafe archive"
+check "installs nothing on hardlink archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-rollback-on-replace-failure
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+custom_apps="$w/custom-apps"
+mkdir -p "$custom_apps/Mixtape.app/Contents/MacOS"
+printf 'old-app\n' >"$custom_apps/Mixtape.app/Contents/MacOS/mixtape-desktop"
+real_mv="$(command -v mv)"
+stub mv 'if [[ "$1" == */.Mixtape.app.tmp.* && "$2" == */Mixtape.app ]]; then
+  echo "mv: simulated replace failure" >&2
+  exit 1
+fi
+exec '"$real_mv"' "$@"'
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_APP_DIR="$custom_apps"
+check "exits non-zero when replacing Mixtape.app fails" failed
+check "reports previous version restored" says "restored previous version"
+check "restored previous Mixtape.app intact" grep -q '^old-app$' "$custom_apps/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "no leftover temp or backup entries after rollback" bash -c "test -z \"\$(ls -A '$custom_apps' | grep -v '^Mixtape\.app\$')\""
+
+case_name=site-install-macos-app-preserve-backup-on-restore-failure
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+custom_apps="$w/custom-apps"
+mkdir -p "$custom_apps/Mixtape.app/Contents/MacOS"
+printf 'old-app\n' >"$custom_apps/Mixtape.app/Contents/MacOS/mixtape-desktop"
+real_mv="$(command -v mv)"
+stub mv 'if [[ "$1" == */.Mixtape.app.tmp.* && "$2" == */Mixtape.app ]]; then
+  echo "mv: simulated replace failure" >&2
+  exit 1
+fi
+if [[ "$1" == */.Mixtape.app.old.*/Mixtape.app && "$2" == */Mixtape.app ]]; then
+  echo "mv: simulated restore failure" >&2
+  exit 1
+fi
+exec '"$real_mv"' "$@"'
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_APP_DIR="$custom_apps"
+check "exits non-zero when both replace and restore fail" failed
+check "prints preserved backup location" says "Previous Mixtape.app preserved at"
+preserved_old="$(find "$custom_apps" -maxdepth 1 -name '.Mixtape.app.old.*' | head -n 1)"
+check "backup directory preserved on disk" test -n "$preserved_old" -a -f "$preserved_old/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "preserved backup still contains previous Mixtape.app" grep -q '^old-app$' "$preserved_old/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "staging directory cleaned up" bash -c "test -z \"\$(find '$custom_apps' -maxdepth 1 -name '.Mixtape.app.tmp.*')\""
+
+case_name=site-install-linux-headless-skips-desktop
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "succeeds on headless Linux" test "$status" -eq 0
+check "installs mxtp" test -x "$home/.local/bin/mxtp"
+check "does not download Linux desktop archive when headless" bash -c "! grep -q 'mixtape-desktop-linux-' '$log'"
+check "does not install mixtape-desktop when headless" test ! -e "$home/.local/bin/mixtape-desktop"
+
+case_name=site-install-linux-x11-desktop
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+check "succeeds on X11 Linux desktop" test "$status" -eq 0
+check "all curl calls enforce https/tls1.2" all_curl_https
+check "installs mxtp" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
+check "installs mixtape-desktop" grep -q '# prebuilt mixtape-desktop-linux-x86_64' "$home/.local/bin/mixtape-desktop"
+check "installs mixtape-passkey-helper" grep -q '# prebuilt mixtape-passkey-helper-linux-x86_64' "$home/.local/bin/mixtape-passkey-helper"
+check "installs desktop entry with quoted full Exec path" grep -qF "Exec=\"$home/.local/bin/mixtape-desktop\" %u" "$home/.local/share/applications/mixtape.desktop"
+check "installs desktop icon" test -f "$home/.local/share/icons/hicolor/512x512/apps/mixtape.png"
+
+case_name=site-install-linux-desktop-spaces-in-path
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+spaced_dir="$w/my apps/a\\b \$c 100%"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0 MIXTAPE_INSTALL_DIR="$spaced_dir"
+check "succeeds with spaces and special chars in MIXTAPE_INSTALL_DIR" test "$status" -eq 0
+check "installs mixtape-desktop into spaced dir" test -x "$spaced_dir/mixtape-desktop"
+expected_exec="Exec=\"$w/my apps/a\\\\\\\\b \\\\\$c 100%%/mixtape-desktop\" %u"
+check "quotes and escapes Exec= per Freedesktop spec" grep -qF -- "$expected_exec" "$home/.local/share/applications/mixtape.desktop"
+if command -v desktop-file-validate >/dev/null 2>&1; then
+  check "generated .desktop passes desktop-file-validate" desktop-file-validate "$home/.local/share/applications/mixtape.desktop"
+fi
+
+case_name=site-install-linux-desktop-umask-0002
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+old_umask="$(umask)"
+umask 0002
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+umask "$old_umask"
+check "succeeds under umask 0002" test "$status" -eq 0
+dir_mode="$(stat -c '%a' "$home/.local/bin")"
+helper_mode="$(stat -c '%a' "$home/.local/bin/mixtape-passkey-helper")"
+check "fresh install dir has no group/world write bits under umask 0002" test $(( 8#$dir_mode & 022 )) -eq 0
+check "passkey helper mode is 755 under umask 0002" test "$helper_mode" = "755"
+
+case_name=site-install-linux-wayland-desktop-aarch64
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=aarch64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 WAYLAND_DISPLAY=wayland-1
+check "succeeds on Wayland Linux aarch64" test "$status" -eq 0
+check "installs mixtape-desktop aarch64" grep -q '# prebuilt mixtape-desktop-linux-aarch64' "$home/.local/bin/mixtape-desktop"
+
+case_name=site-install-linux-desktop-cli-only
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0 MIXTAPE_CLI_ONLY=1
+check "succeeds on Linux desktop with MIXTAPE_CLI_ONLY=1" test "$status" -eq 0
+check "installs mxtp" test -x "$home/.local/bin/mxtp"
+check "skips Linux desktop download when MIXTAPE_CLI_ONLY=1" bash -c "! grep -q 'mixtape-desktop-linux-' '$log'"
+check "does not install mixtape-desktop" test ! -e "$home/.local/bin/mixtape-desktop"
+
+case_name=site-install-linux-desktop-bad-checksum
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+printf 'tampered\n' >>"$rel/mixtape-desktop-linux-x86_64.tar.gz"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+check "exits non-zero on Linux desktop checksum mismatch" failed
+check "reports checksum mismatch" says "Checksum mismatch for mixtape-desktop-linux-x86_64.tar.gz"
+check "installs nothing on Linux desktop checksum mismatch" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/.local/bin/mixtape-desktop"
 
 case_name=site-install-custom-dir-on-path
 world "$case_name" cargo
@@ -711,10 +994,19 @@ if dash_path="$(command -v dash 2>/dev/null)"; then
   world "$case_name" cargo
   ln -sf "$dash_path" "$bin/sh"
   rel="$w/release"
-  make_release "$rel"
-  run_site_install --sh "$dash_path" STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
-  check "site/public/install.sh succeeds under dash" test "$status" -eq 0
-  check "mxtp installed under dash" test -x "$home/.local/bin/mxtp"
+  make_release_with_desktop "$rel"
+  run_site_install --sh "$dash_path" STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+  check "site/public/install.sh Linux desktop succeeds under dash" test "$status" -eq 0
+  check "mxtp and mixtape-desktop installed under dash" test -x "$home/.local/bin/mxtp" -a -x "$home/.local/bin/mixtape-desktop"
+
+  case_name=dash-site-install-macos-app
+  world "$case_name" cargo
+  ln -sf "$dash_path" "$bin/sh"
+  rel="$w/release"
+  make_release_with_desktop "$rel"
+  run_site_install --sh "$dash_path" STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+  check "site/public/install.sh macOS Mixtape.app succeeds under dash" test "$status" -eq 0
+  check "Mixtape.app installed under dash" test -x "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop"
 fi
 
 if busybox_path="$(command -v busybox 2>/dev/null)"; then
