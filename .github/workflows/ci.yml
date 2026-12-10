@@ -54,6 +54,9 @@ jobs:
       - name: Format
         if: matrix.os == 'ubuntu-24.04'
         run: cargo fmt --all --check
+      - name: Desktop lockfile
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo metadata --locked --manifest-path desktop/Cargo.toml --format-version 1 > /dev/null
       - name: Lint
         if: matrix.os == 'ubuntu-24.04'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
