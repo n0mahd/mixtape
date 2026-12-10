@@ -176,7 +176,7 @@ jobs:
 
           tar -tzf "$archive"
           tar -tzf "$archive" | grep -Fx 'Mixtape.app/Contents/MacOS/mixtape-desktop'
-          ! tar -tzf "$archive" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|/\._)'
+          ! tar -tzf "$archive" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|(^|/)\._)'
           file "out/mxtp-macos-${{ matrix.arch }}" "$bundle/Contents/MacOS/mixtape-desktop"
       - name: Upload binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -268,8 +268,9 @@ jobs:
           mkdir -p out
           archive="out/mixtape-desktop-linux-${{ matrix.arch }}.tar.gz"
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
-            -C "$stage" -czf "$archive" \
-            icon-512.png mixtape-desktop mixtape-passkey-helper mixtape.desktop
+            -C "$stage" -cf - \
+            icon-512.png mixtape-desktop mixtape-passkey-helper mixtape.desktop \
+            | gzip -n > "$archive"
           chmod 644 "$archive"
 
           tar -tzf "$archive"

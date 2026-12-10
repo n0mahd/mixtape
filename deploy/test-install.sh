@@ -701,9 +701,89 @@ ln -s /etc/passwd "$sym_stage/Mixtape.app/Contents/leak"
 tar -C "$sym_stage" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app
 (cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
-check "rejects tar containing symlinks" failed
-check "reports symlink refusal" says "containing symlinks"
+check "rejects tar containing symlinks before extraction" failed
+check "reports unsafe archive refusal" says "Refusing to extract unsafe archive"
 check "installs nothing on symlink archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-symlink-before-file-rejected
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+escape_dir="$w/escape-target"
+mkdir -p "$escape_dir"
+s1="$w/sym-order-1"
+s2="$w/sym-order-2"
+mkdir -p "$s1/Mixtape.app/Contents" "$s2/Mixtape.app/Contents/out"
+ln -s "$escape_dir" "$s1/Mixtape.app/Contents/out"
+printf 'pwned\n' >"$s2/Mixtape.app/Contents/out/pwned"
+tar -C "$s1" -cf "$w/sym-order.tar" Mixtape.app/Contents/out
+tar -C "$s2" -rf "$w/sym-order.tar" Mixtape.app/Contents/out/pwned
+gzip -n -c "$w/sym-order.tar" >"$rel/Mixtape-macos-aarch64.app.tar.gz"
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "rejects symlink-before-file tar before extraction" failed
+check "reports unsafe archive on symlink-before-file" says "Refusing to extract unsafe archive"
+check "did not write through symlink before rejection" test ! -e "$escape_dir/pwned"
+check "installs nothing on symlink-before-file archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-hardlink-rejected
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+hl_stage="$w/hl-stage"
+mkdir -p "$hl_stage/Mixtape.app/Contents/MacOS"
+printf '#!/bin/sh\n' >"$hl_stage/Mixtape.app/Contents/MacOS/mixtape-desktop"
+ln "$hl_stage/Mixtape.app/Contents/MacOS/mixtape-desktop" "$hl_stage/Mixtape.app/Contents/MacOS/hardlink"
+tar -C "$hl_stage" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "rejects tar containing hardlinks before extraction" failed
+check "reports unsafe archive on hardlink" says "Refusing to extract unsafe archive"
+check "installs nothing on hardlink archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
+
+case_name=site-install-macos-app-rollback-on-replace-failure
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+custom_apps="$w/custom-apps"
+mkdir -p "$custom_apps/Mixtape.app/Contents/MacOS"
+printf 'old-app\n' >"$custom_apps/Mixtape.app/Contents/MacOS/mixtape-desktop"
+real_mv="$(command -v mv)"
+stub mv 'if [[ "$1" == */.Mixtape.app.tmp.* && "$2" == */Mixtape.app ]]; then
+  echo "mv: simulated replace failure" >&2
+  exit 1
+fi
+exec '"$real_mv"' "$@"'
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_APP_DIR="$custom_apps"
+check "exits non-zero when replacing Mixtape.app fails" failed
+check "reports previous version restored" says "restored previous version"
+check "restored previous Mixtape.app intact" grep -q '^old-app$' "$custom_apps/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "no leftover temp or backup entries after rollback" bash -c "test -z \"\$(ls -A '$custom_apps' | grep -v '^Mixtape\.app\$')\""
+
+case_name=site-install-macos-app-preserve-backup-on-restore-failure
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+custom_apps="$w/custom-apps"
+mkdir -p "$custom_apps/Mixtape.app/Contents/MacOS"
+printf 'old-app\n' >"$custom_apps/Mixtape.app/Contents/MacOS/mixtape-desktop"
+real_mv="$(command -v mv)"
+stub mv 'if [[ "$1" == */.Mixtape.app.tmp.* && "$2" == */Mixtape.app ]]; then
+  echo "mv: simulated replace failure" >&2
+  exit 1
+fi
+if [[ "$1" == */.Mixtape.app.old.*/Mixtape.app && "$2" == */Mixtape.app ]]; then
+  echo "mv: simulated restore failure" >&2
+  exit 1
+fi
+exec '"$real_mv"' "$@"'
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_APP_DIR="$custom_apps"
+check "exits non-zero when both replace and restore fail" failed
+check "prints preserved backup location" says "Previous Mixtape.app preserved at"
+preserved_old="$(find "$custom_apps" -maxdepth 1 -name '.Mixtape.app.old.*' | head -n 1)"
+check "backup directory preserved on disk" test -n "$preserved_old" -a -f "$preserved_old/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "preserved backup still contains previous Mixtape.app" grep -q '^old-app$' "$preserved_old/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "staging directory cleaned up" bash -c "test -z \"\$(find '$custom_apps' -maxdepth 1 -name '.Mixtape.app.tmp.*')\""
 
 case_name=site-install-linux-headless-skips-desktop
 world "$case_name" cargo
@@ -725,8 +805,36 @@ check "all curl calls enforce https/tls1.2" all_curl_https
 check "installs mxtp" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
 check "installs mixtape-desktop" grep -q '# prebuilt mixtape-desktop-linux-x86_64' "$home/.local/bin/mixtape-desktop"
 check "installs mixtape-passkey-helper" grep -q '# prebuilt mixtape-passkey-helper-linux-x86_64' "$home/.local/bin/mixtape-passkey-helper"
-check "installs desktop entry with full Exec path" grep -q "Exec=$home/.local/bin/mixtape-desktop %u" "$home/.local/share/applications/mixtape.desktop"
+check "installs desktop entry with quoted full Exec path" grep -qF "Exec=\"$home/.local/bin/mixtape-desktop\" %u" "$home/.local/share/applications/mixtape.desktop"
 check "installs desktop icon" test -f "$home/.local/share/icons/hicolor/512x512/apps/mixtape.png"
+
+case_name=site-install-linux-desktop-spaces-in-path
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+spaced_dir="$w/my apps/a\\b \$c 100%"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0 MIXTAPE_INSTALL_DIR="$spaced_dir"
+check "succeeds with spaces and special chars in MIXTAPE_INSTALL_DIR" test "$status" -eq 0
+check "installs mixtape-desktop into spaced dir" test -x "$spaced_dir/mixtape-desktop"
+expected_exec="Exec=\"$w/my apps/a\\\\\\\\b \\\\\$c 100%%/mixtape-desktop\" %u"
+check "quotes and escapes Exec= per Freedesktop spec" grep -qF -- "$expected_exec" "$home/.local/share/applications/mixtape.desktop"
+if command -v desktop-file-validate >/dev/null 2>&1; then
+  check "generated .desktop passes desktop-file-validate" desktop-file-validate "$home/.local/share/applications/mixtape.desktop"
+fi
+
+case_name=site-install-linux-desktop-umask-0002
+world "$case_name" cargo
+rel="$w/release"
+make_release_with_desktop "$rel"
+old_umask="$(umask)"
+umask 0002
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+umask "$old_umask"
+check "succeeds under umask 0002" test "$status" -eq 0
+dir_mode="$(stat -c '%a' "$home/.local/bin")"
+helper_mode="$(stat -c '%a' "$home/.local/bin/mixtape-passkey-helper")"
+check "fresh install dir has no group/world write bits under umask 0002" test $(( 8#$dir_mode & 022 )) -eq 0
+check "passkey helper mode is 755 under umask 0002" test "$helper_mode" = "755"
 
 case_name=site-install-linux-wayland-desktop-aarch64
 world "$case_name" cargo

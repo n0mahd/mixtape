@@ -14,6 +14,7 @@ set -eu
 
 tmp=""
 staged=""
+app_dir=""
 app_stage=""
 app_backup=""
 
@@ -25,7 +26,15 @@ cleanup() {
     rm -rf "$app_stage"
   fi
   if [ -n "$app_backup" ]; then
-    rm -rf "$app_backup"
+    if [ -n "$app_dir" ] && [ -e "$app_backup/Mixtape.app" ] && [ ! -e "$app_dir/Mixtape.app" ]; then
+      if mv "$app_backup/Mixtape.app" "$app_dir/Mixtape.app"; then
+        rm -rf "$app_backup"
+      else
+        printf 'Warning: could not restore previous Mixtape.app; preserved at %s/Mixtape.app\n' "$app_backup" >&2
+      fi
+    else
+      rm -rf "$app_backup"
+    fi
   fi
   if [ -n "$tmp" ]; then
     rm -rf "$tmp"
@@ -83,35 +92,61 @@ validate_tar_entries() {
   archive="$1"
   mode="$2"
   list_file="$tmp/tar-list"
+  verbose_file="$tmp/tar-vlist"
   tar -tzf "$archive" > "$list_file" 2>/dev/null || return 1
   [ -s "$list_file" ] || return 1
+  tar -tvzf "$archive" > "$verbose_file" 2>/dev/null || return 1
+  [ -s "$verbose_file" ] || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      -*|d*) ;;
+      *)
+        rm -f "$list_file" "$verbose_file"
+        return 1
+        ;;
+    esac
+  done < "$verbose_file"
   while IFS= read -r entry; do
     case "$entry" in
       /*|..|../*|*/..|*/../*)
+        rm -f "$list_file" "$verbose_file"
         return 1
         ;;
     esac
     if [ "$mode" = "macos-app" ]; then
       case "$entry" in
         Mixtape.app|Mixtape.app/*) ;;
-        *) return 1 ;;
+        *)
+          rm -f "$list_file" "$verbose_file"
+          return 1
+          ;;
       esac
     elif [ "$mode" = "linux-desktop" ]; then
       case "$entry" in
-        */*) return 1 ;;
+        */*)
+          rm -f "$list_file" "$verbose_file"
+          return 1
+          ;;
         mixtape-desktop|mixtape-passkey-helper|mixtape.desktop|icon-512.png) ;;
-        *) return 1 ;;
+        *)
+          rm -f "$list_file" "$verbose_file"
+          return 1
+          ;;
       esac
     else
+      rm -f "$list_file" "$verbose_file"
       return 1
     fi
   done < "$list_file"
-  rm -f "$list_file"
+  rm -f "$list_file" "$verbose_file"
   return 0
 }
 
 main() {
   trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   os="$(detect_os)"
   arch="$(detect_arch)"
@@ -218,8 +253,10 @@ main() {
     tar -xzf "$tmp/$desktop_asset" -C "$extract_dir" ||
       die "Couldn't extract $desktop_asset. Nothing was installed."
 
-    if [ -n "$(find "$extract_dir" -type l 2>/dev/null)" ]; then
-      die "Refusing archive $desktop_asset containing symlinks. Nothing was installed."
+    found_unsafe="$(find "$extract_dir" ! -type f ! -type d)" ||
+      die "Couldn't verify extracted archive $desktop_asset. Nothing was installed."
+    if [ -n "$found_unsafe" ]; then
+      die "Refusing archive $desktop_asset containing unsafe entries. Nothing was installed."
     fi
 
     if [ "$desktop_mode" = "macos-app" ]; then
@@ -264,6 +301,15 @@ main() {
     fi
   fi
 
+  # Ensure install_dir is not group- or world-writable (e.g. under umask 0002)
+  # so Linux mixtape-passkey-helper verification accepts its parent directory.
+  if [ ! -e "$install_dir" ]; then
+    mkdir -p "$install_dir"
+    chmod go-w "$install_dir"
+  elif [ -d "$install_dir" ] && [ ! -L "$install_dir" ]; then
+    chmod go-w "$install_dir" 2>/dev/null || true
+  fi
+
   # Atomically install mxtp.
   atomic_install_file "$tmp/$asset" "$install_dir" "mxtp" 755
 
@@ -282,10 +328,15 @@ main() {
         rm -rf "$app_backup"
         app_backup=""
       else
-        mv "$app_backup/Mixtape.app" "$app_dir/Mixtape.app" 2>/dev/null || true
-        rm -rf "$app_backup"
-        app_backup=""
-        die "Couldn't replace $app_dir/Mixtape.app."
+        if mv "$app_backup/Mixtape.app" "$app_dir/Mixtape.app"; then
+          rm -rf "$app_backup"
+          app_backup=""
+          die "Couldn't replace $app_dir/Mixtape.app (restored previous version)."
+        else
+          preserved_backup="$app_backup/Mixtape.app"
+          app_backup=""
+          die "Couldn't replace $app_dir/Mixtape.app or restore the previous version. Previous Mixtape.app preserved at $preserved_backup."
+        fi
       fi
     else
       mv "$app_stage" "$app_dir/Mixtape.app"
@@ -305,9 +356,29 @@ main() {
     fi
     if [ -n "$data_home" ]; then
       if [ -f "$extract_dir/mixtape.desktop" ]; then
-        awk -v dir="$install_dir" \
-          '{ if ($0 == "Exec=mixtape-desktop %u") print "Exec=" dir "/mixtape-desktop %u"; else print }' \
-          "$extract_dir/mixtape.desktop" > "$tmp/mixtape.desktop"
+        MIXTAPE_EXEC_DIR="$install_dir" awk '
+          BEGIN {
+            d = ENVIRON["MIXTAPE_EXEC_DIR"]
+            raw = (d == "/" ? "/mixtape-desktop" : d "/mixtape-desktop")
+            esc = ""
+            n = length(raw)
+            for (i = 1; i <= n; i++) {
+              c = substr(raw, i, 1)
+              if (c == "\\") esc = esc "\\\\\\\\"
+              else if (c == "\"") esc = esc "\\\\\""
+              else if (c == "$") esc = esc "\\\\$"
+              else if (c == "`") esc = esc "\\\\`"
+              else if (c == "%") esc = esc "%%"
+              else esc = esc c
+            }
+          }
+          {
+            if ($0 == "Exec=mixtape-desktop %u")
+              print "Exec=\"" esc "\" %u"
+            else
+              print
+          }
+        ' "$extract_dir/mixtape.desktop" > "$tmp/mixtape.desktop"
         atomic_install_file "$tmp/mixtape.desktop" "$data_home/applications" "mixtape.desktop" 644
         if command -v update-desktop-database >/dev/null 2>&1; then
           update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
