@@ -59,64 +59,30 @@ const SEARCH_ORDER: [Browser; 4] = [
     Browser::Edge,
 ];
 
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
+use crate::fsx;
 
 fn find_on_linux(home: &Path, browser: Browser) -> Option<PathBuf> {
     let names = linux_bins(browser);
     if names.is_empty() {
         return None;
     }
-    let mut dirs: Vec<PathBuf> =
-        std::env::var_os("PATH").map_or_default(|p| std::env::split_paths(&p).collect());
-    for extra in [
-        home.join(".local/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/snap/bin"),
-    ] {
-        if !dirs.contains(&extra) {
-            dirs.push(extra);
-        }
-    }
-    for name in names {
-        for dir in &dirs {
-            let candidate = dir.join(name);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let dirs = fsx::path_dirs_with_extras(
+        std::env::var_os("PATH").as_deref(),
+        [
+            home.join(".local/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/snap/bin"),
+        ],
+    );
+    names.iter().find_map(|name| fsx::find_in_dirs(name, &dirs))
 }
 
 fn find_on_macos(home: &Path, browser: Browser) -> Option<PathBuf> {
-    let rels = macos_apps(browser);
     let roots = [PathBuf::from("/Applications"), home.join("Applications")];
-    for rel in rels {
-        for root in &roots {
-            let candidate = root.join(rel);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    macos_apps(browser)
+        .iter()
+        .find_map(|rel| fsx::find_in_dirs(rel, &roots))
 }
 
 /// Finds an executable Chromium-family browser binary on `os`.

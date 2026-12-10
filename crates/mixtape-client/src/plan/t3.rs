@@ -18,6 +18,9 @@ use sha2::{Digest as _, Sha256};
 use crate::desired::Desired;
 use crate::display;
 use crate::fsx;
+use crate::themes::{
+    ManagedEntry, inspect_managed_entry, is_removable_t3_theme, stale_legacy_t3_staging_files,
+};
 
 use super::{Action, MAX_FILE, Plan, normalize, same_file};
 
@@ -51,6 +54,25 @@ pub fn read_themes_record(home: &Path) -> (Option<Vec<u8>>, BTreeMap<String, Str
     (bytes, map)
 }
 
+fn encode_themes_record(record: &BTreeMap<String, String>) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn plain_write(path: PathBuf, was: Option<Vec<u8>>, bytes: Vec<u8>, why: &'static str) -> Action {
+    Action::WriteFile {
+        path,
+        was,
+        bytes,
+        why,
+        keep: false,
+        reformats: false,
+        replaces: Vec::new(),
+        detail: String::new(),
+    }
+}
+
 /// Atomically writes (or removes when empty) `~/.local/state/mixtape-client/t3-themes.json`,
 /// refusing symlinks.
 ///
@@ -73,9 +95,7 @@ pub fn write_themes_record(home: &Path, record: &BTreeMap<String, String>) -> io
             Err(e) => Err(e),
         }
     } else {
-        let mut bytes = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
-        bytes.push(b'\n');
-        fsx::write_private(&path, &bytes)
+        fsx::write_private(&path, &encode_themes_record(record)?)
     }
 }
 
@@ -169,43 +189,32 @@ fn plan_wanted_theme(
     let wanted_sha = sha256_hex(wanted_bytes);
     let is_builtin = filename == format!("{}.json", crate::builtin_t3::DUAL_SLUG)
         && wanted_bytes == crate::builtin_t3::DUAL_JSON.as_bytes();
-    match fs::symlink_metadata(&dest) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+    match inspect_managed_entry(themes_dir, &dest, is_managed) {
+        Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
+        Ok(ManagedEntry::Missing) => {
             plan.ensure_dir(themes_dir);
-            plan.actions.push(Action::WriteFile {
+            plan.actions.push(plain_write(
+                dest,
+                None,
+                wanted_bytes.to_vec(),
+                "install Mixtape's T3 Code theme",
+            ));
+            next_record.insert(filename.to_owned(), wanted_sha);
+        }
+        Ok(ManagedEntry::ManagedSymlink(target)) => {
+            plan.actions.push(Action::LinkToFile {
                 path: dest,
-                was: None,
+                target,
                 bytes: wanted_bytes.to_vec(),
-                why: "install Mixtape's T3 Code theme",
-                keep: false,
-                reformats: false,
-                replaces: Vec::new(),
-                detail: String::new(),
             });
             next_record.insert(filename.to_owned(), wanted_sha);
         }
-        Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
-        Ok(m) if m.file_type().is_symlink() => match fs::read_link(&dest) {
-            Ok(cur) => {
-                let resolved = normalize(&themes_dir.join(&cur));
-                if is_managed(&resolved) {
-                    plan.actions.push(Action::LinkToFile {
-                        path: dest,
-                        target: resolved,
-                        bytes: wanted_bytes.to_vec(),
-                    });
-                    next_record.insert(filename.to_owned(), wanted_sha);
-                } else {
-                    plan.conflicts.push(format!(
-                        "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",
-                        display(home, &resolved)
-                    ));
-                }
-            }
-            Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
-        },
-        Ok(m) if m.is_file() => {
-            if m.len() > MAX_FILE {
+        Ok(ManagedEntry::ForeignSymlink(target)) => plan.conflicts.push(format!(
+            "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",
+            display(home, &target)
+        )),
+        Ok(ManagedEntry::Regular(len)) => {
+            if len > MAX_FILE {
                 if !is_builtin {
                     plan.conflicts.push(format!(
                         "{shown} is your own file, so Mixtape didn't overwrite it"
@@ -222,28 +231,24 @@ fn plan_wanted_theme(
             };
             if current_bytes == wanted_bytes {
                 next_record.insert(filename.to_owned(), wanted_sha);
-            } else {
-                let current_sha = sha256_hex(&current_bytes);
-                if old_record.get(filename).is_some_and(|s| s == &current_sha) {
-                    plan.actions.push(Action::WriteFile {
-                        path: dest,
-                        was: Some(current_bytes),
-                        bytes: wanted_bytes.to_vec(),
-                        why: "update Mixtape's T3 Code theme",
-                        keep: false,
-                        reformats: false,
-                        replaces: Vec::new(),
-                        detail: String::new(),
-                    });
-                    next_record.insert(filename.to_owned(), wanted_sha);
-                } else if !is_builtin {
-                    plan.conflicts.push(format!(
-                        "{shown} is your own file, so Mixtape didn't overwrite it; remove it or run `mxtp themes apply t3` to replace it"
-                    ));
-                }
+            } else if old_record
+                .get(filename)
+                .is_some_and(|s| s == &sha256_hex(&current_bytes))
+            {
+                plan.actions.push(plain_write(
+                    dest,
+                    Some(current_bytes),
+                    wanted_bytes.to_vec(),
+                    "update Mixtape's T3 Code theme",
+                ));
+                next_record.insert(filename.to_owned(), wanted_sha);
+            } else if !is_builtin {
+                plan.conflicts.push(format!(
+                    "{shown} is your own file, so Mixtape didn't overwrite it; remove it or run `mxtp themes apply t3` to replace it"
+                ));
             }
         }
-        Ok(_) => plan.conflicts.push(format!(
+        Ok(ManagedEntry::NonRegular) => plan.conflicts.push(format!(
             "{shown} isn't a regular file, so it was left alone"
         )),
     }
@@ -269,37 +274,26 @@ fn prune_removed_themes(
             continue;
         }
         let path = themes_dir.join(&name);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                if let Ok(cur) = fs::read_link(&path) {
-                    let resolved = normalize(&themes_dir.join(&cur));
-                    if is_managed(&resolved) {
-                        plan.actions.push(Action::RemoveLink {
-                            path,
-                            target: resolved,
-                        });
-                        next_record.remove(&name);
-                    }
-                }
+        match inspect_managed_entry(themes_dir, &path, is_managed) {
+            Ok(ManagedEntry::ManagedSymlink(target)) => {
+                plan.actions.push(Action::RemoveLink { path, target });
+                next_record.remove(&name);
             }
-            Ok(m) if m.is_file() && m.len() <= MAX_FILE => {
-                let tracked_sha = old_record.get(&name).map(String::as_str);
-                let legacy_sha = crate::builtin_t3::legacy_split_sha_for_filename(&name);
-                if tracked_sha.is_some() || legacy_sha.is_some() {
-                    if let Ok(current_bytes) = fs::read(&path) {
-                        let current_sha = sha256_hex(&current_bytes);
-                        if tracked_sha.is_some_and(|s| s == current_sha)
-                            || legacy_sha.is_some_and(|s| s == current_sha)
-                        {
-                            plan.actions.push(Action::RemoveFile {
-                                path,
-                                was: current_bytes,
-                                keep: false,
-                            });
-                        }
-                    }
-                    next_record.remove(&name);
+            Ok(ManagedEntry::Regular(len))
+                if len <= MAX_FILE
+                    && (old_record.contains_key(&name)
+                        || crate::builtin_t3::legacy_split_sha_for_filename(&name).is_some()) =>
+            {
+                if let Ok(was) = fs::read(&path)
+                    && is_removable_t3_theme(&was, &name, old_record)
+                {
+                    plan.actions.push(Action::RemoveFile {
+                        path,
+                        was,
+                        keep: false,
+                    });
                 }
+                next_record.remove(&name);
             }
             _ => {}
         }
@@ -314,31 +308,12 @@ fn prune_removed_themes(
 /// Removes stale legacy `mixtape-light.json` and `mixtape-dark.json` staging files under
 /// `~/.local/share/mixtape/builtin-t3-themes/` left behind by older builds.
 fn prune_stale_builtin_staging(plan: &mut Plan, home: &Path) {
-    let mut cur = home.to_path_buf();
-    for segment in [".local", "share", "mixtape", "builtin-t3-themes"] {
-        cur.push(segment);
-        let Ok(meta) = fs::symlink_metadata(&cur) else {
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return;
-        }
-    }
-    let staging_dir = cur;
-    for (slug, _) in crate::builtin_t3::LEGACY_SPLIT_THEMES {
-        let stale = staging_dir.join(format!("{slug}.json"));
-        if let Ok(m) = fs::symlink_metadata(&stale)
-            && !m.file_type().is_symlink()
-            && m.is_file()
-            && m.len() <= MAX_FILE
-            && let Ok(bytes) = fs::read(&stale)
-        {
-            plan.actions.push(Action::RemoveFile {
-                path: stale,
-                was: bytes,
-                keep: false,
-            });
-        }
+    for (path, was) in stale_legacy_t3_staging_files(home, MAX_FILE) {
+        plan.actions.push(Action::RemoveFile {
+            path,
+            was,
+            keep: false,
+        });
     }
 }
 
@@ -362,19 +337,13 @@ fn plan_themes_record(
             });
         }
     } else {
-        let mut bytes = serde_json::to_vec_pretty(next_record).unwrap_or_default();
-        bytes.push(b'\n');
         plan.ensure_dir(record_path.parent().unwrap_or(home));
-        plan.actions.push(Action::WriteFile {
-            path: record_path,
-            was: old_record_bytes,
-            bytes,
-            why: "remember which T3 Code themes are Mixtape's",
-            keep: false,
-            reformats: false,
-            replaces: Vec::new(),
-            detail: String::new(),
-        });
+        plan.actions.push(plain_write(
+            record_path,
+            old_record_bytes,
+            encode_themes_record(next_record).unwrap_or_default(),
+            "remember which T3 Code themes are Mixtape's",
+        ));
     }
 }
 
@@ -387,71 +356,52 @@ fn plan_t3_keybindings(
     let dest = home.join(mixtape_harness::t3::KEYBINDINGS_FILE);
     let parent = dest.parent().unwrap_or(home);
     let shown = display(home, &dest);
-    match &desired.t3_keybindings {
-        None => {
-            if !desired.t3_keybindings_invalid
-                && let Ok(meta) = fs::symlink_metadata(&dest)
-                && meta.file_type().is_symlink()
-                && let Ok(target) = fs::read_link(&dest)
-            {
-                let resolved = normalize(&parent.join(&target));
-                if is_managed(&resolved) {
-                    plan.actions.push(Action::RemoveLink {
-                        path: dest,
-                        target: resolved,
-                    });
-                }
+    let Some(source) = &desired.t3_keybindings else {
+        if !desired.t3_keybindings_invalid
+            && let Ok(ManagedEntry::ManagedSymlink(target)) =
+                inspect_managed_entry(parent, &dest, is_managed)
+        {
+            plan.actions.push(Action::RemoveLink { path: dest, target });
+        }
+        return;
+    };
+    let source = normalize(source);
+    plan.look_for_leftovers(parent);
+    match inspect_managed_entry(parent, &dest, is_managed) {
+        Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
+        Ok(ManagedEntry::Missing) => {
+            plan.ensure_dir(parent);
+            plan.actions.push(Action::CreateLink {
+                path: dest,
+                target: source,
+            });
+        }
+        Ok(ManagedEntry::ManagedSymlink(resolved)) if resolved == source => {}
+        Ok(ManagedEntry::ManagedSymlink(from)) => plan.actions.push(Action::ReplaceLink {
+            path: dest,
+            from,
+            to: source,
+        }),
+        Ok(ManagedEntry::ForeignSymlink(resolved)) => plan.conflicts.push(format!(
+            "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",
+            display(home, &resolved)
+        )),
+        Ok(ManagedEntry::Regular(_)) => {
+            if let Some(was) = same_file(&dest, &source) {
+                plan.actions.push(Action::FileToLink {
+                    path: dest,
+                    was,
+                    target: source,
+                    keep: false,
+                });
+            } else {
+                plan.conflicts.push(format!(
+                    "{shown} is your own file, so Mixtape left it alone; move your bindings into t3/keybindings.json or remove it there to let Mixtape manage it"
+                ));
             }
         }
-        Some(source) => {
-            let source = normalize(source);
-            plan.look_for_leftovers(parent);
-            match fs::symlink_metadata(&dest) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    plan.ensure_dir(parent);
-                    plan.actions.push(Action::CreateLink {
-                        path: dest,
-                        target: source,
-                    });
-                }
-                Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
-                Ok(m) if m.file_type().is_symlink() => match fs::read_link(&dest) {
-                    Ok(cur) => {
-                        let resolved = normalize(&parent.join(&cur));
-                        if resolved == source {
-                        } else if is_managed(&resolved) {
-                            plan.actions.push(Action::ReplaceLink {
-                                path: dest,
-                                from: resolved,
-                                to: source,
-                            });
-                        } else {
-                            plan.conflicts.push(format!(
-                                "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",
-                                display(home, &resolved)
-                            ));
-                        }
-                    }
-                    Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
-                },
-                Ok(m) if m.is_file() => {
-                    if let Some(was) = same_file(&dest, &source) {
-                        plan.actions.push(Action::FileToLink {
-                            path: dest,
-                            was,
-                            target: source,
-                            keep: false,
-                        });
-                    } else {
-                        plan.conflicts.push(format!(
-                            "{shown} is your own file, so Mixtape left it alone; move your bindings into t3/keybindings.json or remove it there to let Mixtape manage it"
-                        ));
-                    }
-                }
-                Ok(_) => plan.conflicts.push(format!(
-                    "{shown} isn't a regular file, so it was left alone"
-                )),
-            }
-        }
+        Ok(ManagedEntry::NonRegular) => plan.conflicts.push(format!(
+            "{shown} isn't a regular file, so it was left alone"
+        )),
     }
 }

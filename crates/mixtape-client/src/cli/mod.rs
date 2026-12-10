@@ -254,9 +254,7 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         ("hooks", "enable") => hooks_set_enabled(io, &a, true),
         ("hooks", "disable") => hooks_set_enabled(io, &a, false),
         ("hooks", "remove") => {
-            a.only(&["--project"])?;
-            let name = seg(need(&a, 1, "hook")?, "hook")?;
-            let scope = seg(a.value("--project").unwrap_or("global"), "project")?;
+            let (scope, name) = hook_target(&a)?;
             change(
                 io,
                 &a,
@@ -356,70 +354,138 @@ fn cookies(io: &mut dyn Io, a: &Args, verb: &str) -> Result<ExitCode, String> {
 
 fn cookies_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&["--domain"])?;
-    let v = io.call("GET", "/api/admin/cookies", None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let on = v["enabled"].as_bool() == Some(true);
-    io.say(&format!(
-        "Cookie sync: {}, {} ({} domains kept, {} cookies).",
-        if on { "on" } else { "off" },
-        text(&v, "mode"),
-        v["domains_kept"].as_u64().unwrap_or(0),
-        v["cookies_kept"].as_u64().unwrap_or(0)
-    ));
     let only = a.value("--domain").map(str::to_ascii_lowercase);
-    for d in v["domains"].as_array().into_iter().flatten() {
-        let domain = text(d, "domain");
-        if only.as_deref().is_some_and(|o| o != domain) {
-            continue;
-        }
-        let mut line = format!(
-            "  {domain}: {}, {} cookies",
-            text(d, "status").replace('_', " "),
-            d["cookies"].as_u64().unwrap_or(0)
-        );
-        let names: Vec<&str> = d["names"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        if !names.is_empty() {
-            let _ = write!(line, " ({})", names.join(", "));
-        }
-        if d["new"].as_bool() == Some(true) {
-            line.push_str(", new");
-        }
-        io.say(&line);
-    }
-    for m in v["machines"].as_array().into_iter().flatten() {
+    get_render(io, a, "/api/admin/cookies", |io, v| {
         io.say(&format!(
-            "  machine {}: {}{}{}",
-            text(m, "name"),
-            text(m, "role"),
-            if m["consent_source"].as_bool() == Some(true) {
-                ", source consent"
-            } else {
-                ""
-            },
-            if m["consent_sink"].as_bool() == Some(true) {
-                ", sink consent"
-            } else {
-                ""
-            },
+            "Cookie sync: {}, {} ({} domains kept, {} cookies).",
+            if is_true(v, "enabled") { "on" } else { "off" },
+            text(v, "mode"),
+            v["domains_kept"].as_u64().unwrap_or(0),
+            v["cookies_kept"].as_u64().unwrap_or(0)
         ));
-    }
-    Ok(ExitCode::SUCCESS)
+        for d in arr(v, "domains") {
+            let domain = text(d, "domain");
+            if only.as_deref().is_some_and(|o| o != domain) {
+                continue;
+            }
+            let mut line = format!(
+                "  {domain}: {}, {} cookies",
+                text(d, "status").replace('_', " "),
+                d["cookies"].as_u64().unwrap_or(0)
+            );
+            let names = str_list(d, "names");
+            if !names.is_empty() {
+                let _ = write!(line, " ({})", names.join(", "));
+            }
+            if is_true(d, "new") {
+                line.push_str(", new");
+            }
+            io.say(&line);
+        }
+        for m in arr(v, "machines") {
+            io.say(&format!(
+                "  machine {}: {}{}{}",
+                text(m, "name"),
+                text(m, "role"),
+                if is_true(m, "consent_source") {
+                    ", source consent"
+                } else {
+                    ""
+                },
+                if is_true(m, "consent_sink") {
+                    ", sink consent"
+                } else {
+                    ""
+                },
+            ));
+        }
+    })
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn is_true(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+fn str_list<'a>(v: &'a Value, key: &str) -> Vec<&'a str> {
+    arr(v, key).iter().filter_map(Value::as_str).collect()
+}
+
 fn print_json(io: &mut dyn Io, v: &Value) -> Result<ExitCode, String> {
     io.say(&serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
     Ok(ExitCode::SUCCESS)
+}
+
+/// Fetches `path` with GET; prints JSON when `--json` is set, else passes the payload to `render`.
+fn get_render(
+    io: &mut dyn Io,
+    a: &Args,
+    path: &str,
+    render: impl FnOnce(&mut dyn Io, &Value),
+) -> Result<ExitCode, String> {
+    let v = io.call("GET", path, None)?;
+    if a.json() {
+        return print_json(io, &v);
+    }
+    render(io, &v);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Renders an array field from `v` (or prints JSON when `--json` is set).
+fn render_list(
+    io: &mut dyn Io,
+    a: &Args,
+    v: &Value,
+    key: &str,
+    empty: Option<&str>,
+    row: impl Fn(&Value) -> String,
+) -> Result<ExitCode, String> {
+    if a.json() {
+        return print_json(io, v);
+    }
+    let items = arr(v, key);
+    if items.is_empty()
+        && let Some(msg) = empty
+    {
+        io.say(msg);
+    }
+    for item in items {
+        io.say(&row(item));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Fetches `path` with GET and renders the array at `key` (or prints JSON when `--json` is set).
+fn list_get(
+    io: &mut dyn Io,
+    a: &Args,
+    path: &str,
+    key: &str,
+    empty: Option<&str>,
+    row: impl Fn(&Value) -> String,
+) -> Result<ExitCode, String> {
+    let v = io.call("GET", path, None)?;
+    render_list(io, a, &v, key, empty, row)
+}
+
+fn show_content(io: &mut dyn Io, a: &Args, path: &str) -> Result<ExitCode, String> {
+    get_render(io, a, path, |io, v| io.say(text(v, "content").trim_end()))
+}
+
+fn hook_target(a: &Args) -> Result<(String, String), String> {
+    a.only(&["--project"])?;
+    let name = seg(need(a, 1, "hook")?, "hook")?;
+    let scope = seg(a.value("--project").unwrap_or("global"), "project")?;
+    Ok((scope, name))
 }
 
 /// One change: the call, then what it did.
@@ -449,15 +515,8 @@ fn saved(io: &mut dyn Io, a: &Args, v: &Value) -> Result<ExitCode, String> {
         return print_json(io, v);
     }
     io.say(text(v, "message"));
-    for r in v
-        .get("reasons")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(r) = r.as_str() {
-            io.note(&format!("  needs your passkey: {r}"));
-        }
+    for r in str_list(v, "reasons") {
+        io.note(&format!("  needs your passkey: {r}"));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -470,40 +529,29 @@ fn skills_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         Some(sc) => format!("/api/admin/skills?scope={}", seg(sc, "scope")?),
         None => "/api/admin/skills".to_owned(),
     };
-    let v = io.call("GET", &path, None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let skills = v
-        .get("skills")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if skills.is_empty() {
-        io.say("No skills on the hub yet.");
-    }
-    for k in &skills {
-        let off: Vec<&str> = k["placement"]["agents_off"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let mut line = format!("{}  ({})", text(k, "name"), text(k, "scope"));
-        if !off.is_empty() {
-            let _ = write!(line, "  off for {}", off.join(", "));
-        }
-        if let Some(only) = k["placement"]["only_projects"].as_array() {
-            let names: Vec<&str> = only.iter().filter_map(Value::as_str).collect();
-            let _ = write!(line, "  only in {}", names.join(", "));
-        }
-        let desc = text(k, "description");
-        if !desc.is_empty() {
-            let _ = write!(line, "  {desc}");
-        }
-        io.say(&line);
-    }
-    Ok(ExitCode::SUCCESS)
+    list_get(
+        io,
+        a,
+        &path,
+        "skills",
+        Some("No skills on the hub yet."),
+        |k| {
+            let mut line = format!("{}  ({})", text(k, "name"), text(k, "scope"));
+            let off = str_list(&k["placement"], "agents_off");
+            if !off.is_empty() {
+                let _ = write!(line, "  off for {}", off.join(", "));
+            }
+            if let Some(only) = k["placement"]["only_projects"].as_array() {
+                let names: Vec<&str> = only.iter().filter_map(Value::as_str).collect();
+                let _ = write!(line, "  only in {}", names.join(", "));
+            }
+            let desc = text(k, "description");
+            if !desc.is_empty() {
+                let _ = write!(line, "  {desc}");
+            }
+            line
+        },
+    )
 }
 
 /// Where skill `name` lives: `--project`/`--public` when given, else wherever the hub has
@@ -516,11 +564,8 @@ fn home_of(io: &mut dyn Io, a: &Args, name: &str) -> Result<String, String> {
         return Ok("public".to_owned());
     }
     let v = io.call("GET", "/api/admin/skills", None)?;
-    let homes: Vec<String> = v
-        .get("skills")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let homes: Vec<String> = arr(&v, "skills")
+        .iter()
         .filter(|k| text(k, "name") == name)
         .map(|k| text(k, "scope").to_owned())
         .collect();
@@ -542,23 +587,16 @@ fn skills_show(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     if let Some(f) = a.value("--file") {
         let _ = write!(path, "?file={}", seg(f, "file")?);
     }
-    let v = io.call("GET", &path, None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    io.say(text(&v, "content").trim_end());
-    let files: Vec<&str> = v
-        .get("files")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|f| *f != "SKILL.md")
-        .collect();
-    if !files.is_empty() {
-        io.note(&format!("Other files: {}", files.join(", ")));
-    }
-    Ok(ExitCode::SUCCESS)
+    get_render(io, a, &path, |io, v| {
+        io.say(text(v, "content").trim_end());
+        let files: Vec<&str> = str_list(v, "files")
+            .into_iter()
+            .filter(|f| *f != "SKILL.md")
+            .collect();
+        if !files.is_empty() {
+            io.note(&format!("Other files: {}", files.join(", ")));
+        }
+    })
 }
 
 /// `owner/repo`, or a github.com URL.
@@ -576,12 +614,13 @@ fn skills_add(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     if github_like(io, source) {
         let target = a.value("--project").unwrap_or("private");
         let names: Vec<&str> = a.value("--name").into_iter().collect();
-        let v = io.call(
+        return change(
+            io,
+            a,
             "POST",
             "/api/admin/skills/github",
             Some(&json!({ "repo": source, "target": target, "names": names })),
-        )?;
-        return saved(io, a, &v);
+        );
     }
     let (content, files) = io.read_skill(source)?;
     let name = if let Some(n) = a.value("--name") {
@@ -605,12 +644,13 @@ fn skills_add(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         .into_iter()
         .map(|(path, content)| json!({ "path": path, "content": content }))
         .collect();
-    let v = io.call(
+    change(
+        io,
+        a,
         "PUT",
         &format!("/api/admin/skills/{home}/{name}"),
         Some(&json!({ "content": content, "files": files })),
-    )?;
-    saved(io, a, &v)
+    )
 }
 
 fn skills_edit(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -621,12 +661,13 @@ fn skills_edit(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         .ok_or("give the new SKILL.md with --file <path|->")?;
     let content = io.read_text(file)?;
     let home = home_of(io, a, &name)?;
-    let v = io.call(
+    change(
+        io,
+        a,
         "PUT",
         &format!("/api/admin/skills/{home}/{name}"),
         Some(&json!({ "content": content })),
-    )?;
-    saved(io, a, &v)
+    )
 }
 
 fn skills_toggle(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -646,12 +687,13 @@ fn skills_toggle(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         json!(agent)
     };
     let home = home_of(io, a, &name)?;
-    let v = io.call(
+    change(
+        io,
+        a,
         "POST",
         &format!("/api/admin/skills/{home}/{name}/agents"),
         Some(&json!({ "agent": agent, "on": on })),
-    )?;
-    saved(io, a, &v)
+    )
 }
 
 fn skills_scope(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -672,67 +714,70 @@ fn skills_scope(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     } else {
         "private"
     };
-    let v = io.call(
+    change(
+        io,
+        a,
         "POST",
         &format!("/api/admin/skills/{home}/{name}/scope"),
         Some(&json!({ "projects": projects })),
-    )?;
-    saved(io, a, &v)
+    )
 }
 
 fn skills_updates(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&["--all"])?;
-    let v = match a.word(1).unwrap_or("check") {
-        "check" => io.call("POST", "/api/admin/skills/updates/check", None)?,
+    match a.word(1).unwrap_or("check") {
+        "check" => {
+            let v = io.call("POST", "/api/admin/skills/updates/check", None)?;
+            render_list(
+                io,
+                a,
+                &v,
+                "updates",
+                Some("Every tracked skill is up to date."),
+                |i| {
+                    let mark = if is_true(i, "can_apply") {
+                        "can update"
+                    } else {
+                        "review on the hub"
+                    };
+                    format!(
+                        "{}  ({})  {}: {mark}",
+                        text(i, "name"),
+                        text(i, "source"),
+                        text(i, "state")
+                    )
+                },
+            )
+        }
         "apply" => {
             let names: Vec<&str> = match (a.word(2), a.flag("--all")) {
                 (Some(n), false) => vec![n],
                 (None, true) => Vec::new(),
                 _ => return Err("say which skill to update, or --all".to_owned()),
             };
-            let v = io.call(
+            change(
+                io,
+                a,
                 "POST",
                 "/api/admin/skills/updates/apply",
                 Some(&json!({ "names": names })),
-            )?;
-            return saved(io, a, &v);
+            )
         }
-        other => return Err(format!("unknown: mxtp skills updates {other}")),
-    };
-    if a.json() {
-        return print_json(io, &v);
+        other => Err(format!("unknown: mxtp skills updates {other}")),
     }
-    let items = v
-        .get("updates")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if items.is_empty() {
-        io.say("Every tracked skill is up to date.");
-    }
-    for i in &items {
-        let mark = if i["can_apply"].as_bool() == Some(true) {
-            "can update"
-        } else {
-            "review on the hub"
-        };
-        io.say(&format!(
-            "{}  ({})  {}: {}",
-            text(i, "name"),
-            text(i, "source"),
-            text(i, "state"),
-            mark
-        ));
-    }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn skills_remove(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&["--project", "--public"])?;
     let name = seg(need(a, 1, "skill")?, "skill")?;
     let home = home_of(io, a, &name)?;
-    let v = io.call("DELETE", &format!("/api/admin/skills/{home}/{name}"), None)?;
-    saved(io, a, &v)
+    change(
+        io,
+        a,
+        "DELETE",
+        &format!("/api/admin/skills/{home}/{name}"),
+        None,
+    )
 }
 
 /// `skills|memory|hooks import [name | --all]`.
@@ -743,26 +788,26 @@ fn import(io: &mut dyn Io, a: &Args, what: &str) -> Result<ExitCode, String> {
         (None, true) => json!({}),
         _ => return Err("name one to bring in, or --all".to_owned()),
     };
-    let v = io.call("POST", &format!("/api/admin/{what}/import"), Some(&body))?;
-    saved(io, a, &v)
+    change(
+        io,
+        a,
+        "POST",
+        &format!("/api/admin/{what}/import"),
+        Some(&body),
+    )
 }
 
 // ---------------------------------------------------------------- instructions and memory
 
 fn instructions_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    let v = io.call("GET", "/api/admin/instructions", None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    for i in v
-        .get("instructions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        io.say(&format!("{}  {}", text(i, "scope"), text(i, "file")));
-    }
-    Ok(ExitCode::SUCCESS)
+    list_get(
+        io,
+        a,
+        "/api/admin/instructions",
+        "instructions",
+        None,
+        |i| format!("{}  {}", text(i, "scope"), text(i, "file")),
+    )
 }
 
 fn instruction_file(a: &Args) -> &'static str {
@@ -776,19 +821,14 @@ fn instruction_file(a: &Args) -> &'static str {
 fn instructions_show(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&["--claude"])?;
     let scope = seg(a.word(1).unwrap_or("global"), "project")?;
-    let v = io.call(
-        "GET",
+    show_content(
+        io,
+        a,
         &format!(
             "/api/admin/instructions/{scope}?file={}",
             instruction_file(a)
         ),
-        None,
-    )?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    io.say(text(&v, "content").trim_end());
-    Ok(ExitCode::SUCCESS)
+    )
 }
 
 fn instructions_set(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -798,43 +838,29 @@ fn instructions_set(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         .value("--file")
         .ok_or("give the new text with --file <path|->")?;
     let content = io.read_text(file)?;
-    let v = io.call(
+    change(
+        io,
+        a,
         "PUT",
         &format!("/api/admin/instructions/{scope}"),
         Some(&json!({ "content": content, "file": instruction_file(a) })),
-    )?;
-    saved(io, a, &v)
+    )
 }
 
 fn memory_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    let v = io.call("GET", "/api/admin/memory", None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    for m in v
-        .get("memory")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    list_get(io, a, "/api/admin/memory", "memory", None, |m| {
         let desc = text(m, "description");
-        io.say(&if desc.is_empty() {
+        if desc.is_empty() {
             text(m, "file").to_owned()
         } else {
             format!("{}  {desc}", text(m, "file"))
-        });
-    }
-    Ok(ExitCode::SUCCESS)
+        }
+    })
 }
 
 fn memory_show(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     let name = seg(need(a, 1, "note")?, "note")?;
-    let v = io.call("GET", &format!("/api/admin/memory/{name}"), None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    io.say(text(&v, "content").trim_end());
-    Ok(ExitCode::SUCCESS)
+    show_content(io, a, &format!("/api/admin/memory/{name}"))
 }
 
 fn memory_set(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -844,48 +870,36 @@ fn memory_set(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         .value("--file")
         .ok_or("give the note's text with --file <path|->")?;
     let content = io.read_text(file)?;
-    let v = io.call(
+    change(
+        io,
+        a,
         "PUT",
         &format!("/api/admin/memory/{name}"),
         Some(&json!({ "content": content })),
-    )?;
-    saved(io, a, &v)
+    )
 }
 
 // ---------------------------------------------------------------- hooks, MCP, proposals
 
 fn hooks_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    let v = io.call("GET", "/api/admin/hooks", None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    for h in v
-        .get("hooks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    list_get(io, a, "/api/admin/hooks", "hooks", None, |h| {
         let paused = if h.get("enabled").and_then(Value::as_bool) == Some(false) {
             "  (paused)"
         } else {
             ""
         };
-        io.say(&format!(
-            "{}  ({}){}  {}  {}",
+        format!(
+            "{}  ({}){paused}  {}  {}",
             text(h, "name"),
             text(h, "scope"),
-            paused,
             text(h, "event"),
             text(h, "description")
-        ));
-    }
-    Ok(ExitCode::SUCCESS)
+        )
+    })
 }
 
 fn hooks_set_enabled(io: &mut dyn Io, a: &Args, enabled: bool) -> Result<ExitCode, String> {
-    a.only(&["--project"])?;
-    let name = seg(need(a, 1, "hook")?, "hook")?;
-    let scope = seg(a.value("--project").unwrap_or("global"), "project")?;
+    let (scope, name) = hook_target(a)?;
     change(
         io,
         a,
@@ -896,127 +910,105 @@ fn hooks_set_enabled(io: &mut dyn Io, a: &Args, enabled: bool) -> Result<ExitCod
 }
 
 fn hooks_show(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    a.only(&["--project"])?;
-    let name = seg(need(a, 1, "hook")?, "hook")?;
-    let scope = seg(a.value("--project").unwrap_or("global"), "project")?;
-    let v = io.call("GET", &format!("/api/admin/hooks/{scope}/{name}"), None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    for key in ["hook_toml", "run_sh"] {
-        if let Some(t) = v.get(key).and_then(Value::as_str) {
-            io.say(t.trim_end());
-            io.say("");
-        }
-    }
-    for f in v
-        .get("files")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        io.say(&format!("--- {}", text(f, "path")));
-        io.say(text(f, "content").trim_end());
-    }
-    Ok(ExitCode::SUCCESS)
+    let (scope, name) = hook_target(a)?;
+    get_render(
+        io,
+        a,
+        &format!("/api/admin/hooks/{scope}/{name}"),
+        |io, v| {
+            for key in ["hook_toml", "run_sh"] {
+                if let Some(t) = v.get(key).and_then(Value::as_str) {
+                    io.say(t.trim_end());
+                    io.say("");
+                }
+            }
+            for f in arr(v, "files") {
+                io.say(&format!("--- {}", text(f, "path")));
+                io.say(text(f, "content").trim_end());
+            }
+        },
+    )
 }
 
 fn mcp_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    let v = io.call("GET", "/api/admin/mcp", None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    io.say("mixtape  (built in)");
-    for s in v
-        .get("local")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        io.say(&format!(
-            "{}  (local)  {}",
-            text(s, "name"),
-            text(s, "command")
-        ));
-    }
-    for s in v
-        .get("gateway")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let sent = if s["active_in_signed_update"].as_bool() == Some(true) {
-            ""
-        } else {
-            "  (not sent yet)"
-        };
-        io.say(&format!("{}  ({}){sent}", text(s, "name"), text(s, "kind")));
-    }
-    Ok(ExitCode::SUCCESS)
+    get_render(io, a, "/api/admin/mcp", |io, v| {
+        io.say("mixtape  (built in)");
+        for s in arr(v, "local") {
+            io.say(&format!(
+                "{}  (local)  {}",
+                text(s, "name"),
+                text(s, "command")
+            ));
+        }
+        for s in arr(v, "gateway") {
+            let sent = if is_true(s, "active_in_signed_update") {
+                ""
+            } else {
+                "  (not sent yet)"
+            };
+            io.say(&format!("{}  ({}){sent}", text(s, "name"), text(s, "kind")));
+        }
+    })
 }
 
 fn mcp_activity(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&["--q", "--server", "--machine", "--verdict"])?;
-    let mut qs = Vec::new();
-    for (flag, key) in [
+    let qs: Vec<String> = [
         ("--q", "q"),
         ("--server", "server"),
         ("--machine", "machine"),
         ("--verdict", "verdict"),
-    ] {
-        if let Some(val) = a.value(flag) {
-            qs.push(format!("{key}={}", pct_encode(val)));
-        }
-    }
+    ]
+    .into_iter()
+    .filter_map(|(flag, key)| {
+        a.value(flag)
+            .map(|val| format!("{key}={}", pct_encode(val)))
+    })
+    .collect();
     let path = if qs.is_empty() {
         "/api/admin/mcp/activity".to_owned()
     } else {
         format!("/api/admin/mcp/activity?{}", qs.join("&"))
     };
-    let v = io.call("GET", &path, None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let entries = v
-        .get("entries")
-        .and_then(Value::as_array)
-        .map_or_default(Vec::as_slice);
-    if entries.is_empty() {
-        io.say("No matching gateway activity.");
-        return Ok(ExitCode::SUCCESS);
-    }
-    for e in entries {
-        let call_ref = e.get("call_ref").and_then(Value::as_str).unwrap_or("-");
-        let machine = e.get("machine").and_then(Value::as_str).unwrap_or("-");
-        let server = e.get("server").and_then(Value::as_str).unwrap_or("-");
-        let tool = e
-            .get("tool")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("-");
-        let verdict = e.get("verdict").and_then(Value::as_str).unwrap_or_else(|| {
-            if e.get("allowed").and_then(Value::as_bool).unwrap_or(false) {
-                "allowed"
+    list_get(
+        io,
+        a,
+        &path,
+        "entries",
+        Some("No matching gateway activity."),
+        |e| {
+            let dash = |k: &str| {
+                e.get(k)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-")
+            };
+            let verdict = e.get("verdict").and_then(Value::as_str).unwrap_or_else(|| {
+                if is_true(e, "allowed") {
+                    "allowed"
+                } else {
+                    "denied"
+                }
+            });
+            let dur = e
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .map_or_else(String::new, |ms| format!(" ({ms}ms)"));
+            let reason = text(e, "reason");
+            let base = format!(
+                "{}\t{}\t{}.{}\t{verdict}{dur}",
+                dash("call_ref"),
+                dash("machine"),
+                dash("server"),
+                dash("tool")
+            );
+            if reason.is_empty() {
+                base
             } else {
-                "denied"
+                format!("{base}\t{reason}")
             }
-        });
-        let dur = e
-            .get("duration_ms")
-            .and_then(Value::as_u64)
-            .map_or_else(String::new, |ms| format!(" ({ms}ms)"));
-        let reason = e.get("reason").and_then(Value::as_str).unwrap_or("");
-        if reason.is_empty() {
-            io.say(&format!(
-                "{call_ref}\t{machine}\t{server}.{tool}\t{verdict}{dur}"
-            ));
-        } else {
-            io.say(&format!(
-                "{call_ref}\t{machine}\t{server}.{tool}\t{verdict}{dur}\t{reason}"
-            ));
-        }
-    }
-    Ok(ExitCode::SUCCESS)
+        },
+    )
 }
 
 fn pct_encode(s: &str) -> String {
@@ -1034,26 +1026,15 @@ fn pct_encode(s: &str) -> String {
 fn mcp_secrets(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&[])?;
     match a.word(1).unwrap_or("list") {
-        "list" => {
-            let v = io.call("GET", "/api/admin/mcp/secrets", None)?;
-            if a.json() {
-                return print_json(io, &v);
-            }
-            let names: Vec<&str> = v
-                .get("secrets")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
+        "list" => get_render(io, a, "/api/admin/mcp/secrets", |io, v| {
+            let names = str_list(v, "secrets");
             if names.is_empty() {
                 io.say("No keys in the hub's keystore.");
             }
             for n in names {
                 io.say(n);
             }
-            Ok(ExitCode::SUCCESS)
-        }
+        }),
         "set" => {
             let name = seg(need(a, 2, "key")?, "key")?;
             if a.word(3).is_some() {
@@ -1072,54 +1053,45 @@ fn mcp_secrets(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
                 Some(&json!({ "value": value })),
             )?;
             drop(value);
-            if a.json() {
-                return print_json(io, &v);
-            }
-            io.say(text(&v, "message"));
-            Ok(ExitCode::SUCCESS)
+            done(io, a, &v, text(&v, "message"))
         }
         "remove" => {
             let name = seg(need(a, 2, "key")?, "key")?;
             let v = io.call("DELETE", &format!("/api/admin/mcp/secrets/{name}"), None)?;
-            if a.json() {
-                return print_json(io, &v);
-            }
-            io.say(&format!("Removed the key {name} from the hub's keystore."));
-            Ok(ExitCode::SUCCESS)
+            done(
+                io,
+                a,
+                &v,
+                &format!("Removed the key {name} from the hub's keystore."),
+            )
         }
         other => Err(format!("unknown: mxtp mcp secrets {other}")),
     }
 }
 
 fn proposals_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    let v = io.call("GET", "/api/admin/proposals", None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let list = v
-        .get("proposals")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if list.is_empty() {
-        io.say("Nothing waiting from your machines.");
-    }
-    for p in &list {
-        let mut line = format!(
-            "{}  {} {}  from {}  → {}",
-            text(p, "id"),
-            text(p, "kind"),
-            text(p, "title"),
-            text(p, "machine"),
-            text(p, "goes_to")
-        );
-        let blocked = text(p, "blocked");
-        if !blocked.is_empty() {
-            let _ = write!(line, "  (can't come in: {blocked})");
-        }
-        io.say(&line);
-    }
-    Ok(ExitCode::SUCCESS)
+    list_get(
+        io,
+        a,
+        "/api/admin/proposals",
+        "proposals",
+        Some("Nothing waiting from your machines."),
+        |p| {
+            let mut line = format!(
+                "{}  {} {}  from {}  → {}",
+                text(p, "id"),
+                text(p, "kind"),
+                text(p, "title"),
+                text(p, "machine"),
+                text(p, "goes_to")
+            );
+            let blocked = text(p, "blocked");
+            if !blocked.is_empty() {
+                let _ = write!(line, "  (can't come in: {blocked})");
+            }
+            line
+        },
+    )
 }
 
 // ---------------------------------------------------------------- settings and sync
@@ -1133,13 +1105,7 @@ fn print_settings(io: &mut dyn Io, a: &Args, v: &Value) -> Result<ExitCode, Stri
     if a.json() {
         return print_json(io, v);
     }
-    let yes = |k: &str| {
-        if v[k].as_bool() == Some(true) {
-            "on"
-        } else {
-            "off"
-        }
-    };
+    let yes = |k: &str| if is_true(v, k) { "on" } else { "off" };
     io.say(&format!("Push after save: {}", yes("push_after_save")));
     io.say(&format!(
         "Auto-update all skills: {}",
@@ -1167,37 +1133,34 @@ fn settings_set(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
 }
 
 fn sync_status(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    let v = io.call("GET", "/api/admin/sync", None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let live = v["live"].as_bool() == Some(true);
-    io.say(&if !live && v["paused"].as_bool() == Some(true) {
-        "Background sync: paused".to_owned()
-    } else if !live {
-        "Background sync: off".to_owned()
-    } else if v["never_expires"].as_bool() == Some(true) {
-        "Background sync: on".to_owned()
-    } else {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let left = v["expires_at"]
-            .as_u64()
-            .map_or(0, |at| at.saturating_sub(now) / 3600);
-        format!("Background sync: on, about {left} hours left")
-    });
-    match v["latest_update"].as_u64() {
-        Some(n) => io.say(&format!("Latest update: {n}")),
-        None => io.say("Latest update: none yet"),
-    }
-    if let Some(w) = v["waiting"].as_str() {
-        io.say(w);
-    }
-    if !live {
-        io.say(text(&v, "unlock"));
-    }
-    Ok(ExitCode::SUCCESS)
+    get_render(io, a, "/api/admin/sync", |io, v| {
+        let live = is_true(v, "live");
+        io.say(&if !live && is_true(v, "paused") {
+            "Background sync: paused".to_owned()
+        } else if !live {
+            "Background sync: off".to_owned()
+        } else if is_true(v, "never_expires") {
+            "Background sync: on".to_owned()
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let left = v["expires_at"]
+                .as_u64()
+                .map_or(0, |at| at.saturating_sub(now) / 3600);
+            format!("Background sync: on, about {left} hours left")
+        });
+        match v["latest_update"].as_u64() {
+            Some(n) => io.say(&format!("Latest update: {n}")),
+            None => io.say("Latest update: none yet"),
+        }
+        if let Some(w) = v["waiting"].as_str() {
+            io.say(w);
+        }
+        if !live {
+            io.say(text(v, "unlock"));
+        }
+    })
 }
 
 #[cfg(test)]
