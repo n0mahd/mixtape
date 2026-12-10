@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{CookieHub, pages, store};
+use super::{CookieStore, CookieTarget, StoreError, pages};
 use crate::AppState;
 use crate::admin_api::Cli;
 
@@ -24,19 +24,22 @@ fn error(status: StatusCode, message: &str) -> Response {
     crate::change::json_error(status, message)
 }
 
-fn hub_of(s: &AppState) -> Result<Arc<CookieHub>, Box<Response>> {
-    s.cookies.clone().ok_or_else(|| {
-        Box::new(error(
-            StatusCode::NOT_FOUND,
-            "This hub has no cookie store.",
-        ))
-    })
+fn store_of(s: &AppState) -> Result<Arc<dyn CookieStore>, Box<Response>> {
+    s.cookies
+        .as_ref()
+        .map(|h| Arc::clone(h) as Arc<dyn CookieStore>)
+        .ok_or_else(|| {
+            Box::new(error(
+                StatusCode::NOT_FOUND,
+                "This hub has no cookie store.",
+            ))
+        })
 }
 
-fn store_error(e: &store::StoreError) -> Response {
+fn store_error(e: &StoreError) -> Response {
     match e {
-        store::StoreError::Bad(m) => error(StatusCode::BAD_REQUEST, m),
-        store::StoreError::Failed(m) => error(StatusCode::INTERNAL_SERVER_ERROR, m),
+        StoreError::Bad(m) => error(StatusCode::BAD_REQUEST, m),
+        StoreError::Failed(m) => error(StatusCode::INTERNAL_SERVER_ERROR, m),
     }
 }
 
@@ -61,12 +64,15 @@ struct MachineJson {
 
 /// `GET /api/admin/cookies`.
 pub(crate) async fn list(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
-    let hub = match hub_of(&s) {
-        Ok(h) => h,
+    let store = match store_of(&s) {
+        Ok(st) => st,
         Err(r) => return *r,
     };
-    let idx = hub.read().await;
-    let v = pages::view(&idx, hub.hub_host(), &w.clients.list(), "", "all", None);
+    let idx = match super::blocking(Arc::clone(&store), CookieStore::index).await {
+        Ok(idx) => idx,
+        Err(e) => return store_error(&e),
+    };
+    let v = pages::view(&idx, store.hub_host(), &w.clients.list(), "", "all", None);
     let domains: Vec<DomainJson> = v
         .rows
         .iter()
@@ -99,7 +105,7 @@ pub(crate) async fn list(State(s): State<AppState>, Cli { w, .. }: Cli) -> Respo
         "domains_kept": v.domains_kept,
         "cookies_kept": v.cookies_kept,
         "revoked": v.revoked,
-        "hub_host": hub.hub_host(),
+        "hub_host": store.hub_host(),
         "machines": machines,
         "domains": domains,
     }))
@@ -122,12 +128,12 @@ pub(crate) async fn revoke(
     _cli: Cli,
     Json(b): Json<RevokeBody>,
 ) -> Response {
-    let hub = match hub_of(&s) {
-        Ok(h) => h,
+    let store = match store_of(&s) {
+        Ok(st) => st,
         Err(r) => return *r,
     };
     let cookie = b.name.filter(|n| !n.is_empty()).map(|n| {
-        (
+        CookieTarget::new(
             n,
             b.path
                 .filter(|p| !p.is_empty())
@@ -135,10 +141,7 @@ pub(crate) async fn revoke(
         )
     });
     let domain = b.domain;
-    match hub
-        .run(move |idx, cx| store::revoke(idx, cx, &domain, cookie))
-        .await
-    {
+    match super::blocking(store, move |st| st.revoke(&domain, cookie)).await {
         Ok(()) => Json(json!({ "revoked": true })).into_response(),
         Err(e) => store_error(&e),
     }
@@ -146,8 +149,8 @@ pub(crate) async fn revoke(
 
 /// `POST /api/admin/cookies/off`.
 pub(crate) async fn off(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
-    let hub = match hub_of(&s) {
-        Ok(h) => h,
+    let store = match store_of(&s) {
+        Ok(st) => st,
         Err(r) => return *r,
     };
     let mut settings = w.settings();
@@ -159,7 +162,7 @@ pub(crate) async fn off(State(s): State<AppState>, Cli { w, .. }: Cli) -> Respon
             "Settings couldn't be saved.",
         );
     }
-    match hub.run(store::off).await {
+    match super::blocking(store, CookieStore::off).await {
         Ok(()) => {
             s.ui_events.bump();
             tracing::warn!("cookie sync turned off from the CLI; the vault was emptied");

@@ -16,8 +16,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use super::CookieHub;
 use super::wire::{SyncRequest, Wiped};
+use super::{CookieHub, CookieStore, StoreError};
 use crate::AppState;
 use crate::edit::Writer;
 
@@ -61,11 +61,20 @@ pub(crate) async fn policy(
         Ok(m) => m,
         Err(r) => return *r,
     };
-    let index = hub.read().await;
-    if q.v == Some(index.policy.version) {
+    let store: Arc<dyn CookieStore> = hub;
+    let id = client.id;
+    let enabled = w.settings().cookies;
+    let answer = match super::blocking(store, move |st| st.policy_answer(&id, enabled)).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("cookie policy read failed: {}", e.message());
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.\n");
+        }
+    };
+    if q.v == Some(answer.policy.version) {
         return StatusCode::NOT_MODIFIED.into_response();
     }
-    Json(hub.policy_answer(&index, &client.id, w.settings().cookies)).into_response()
+    Json(answer).into_response()
 }
 
 /// `POST /api/cookies/sync`.
@@ -102,7 +111,7 @@ pub(crate) async fn sync(State(s): State<AppState>, headers: HeaderMap, body: By
                 (super::store::Pushed::default(), false)
             };
             let notify = pushed.changed;
-            let policy = hub2.policy_answer(idx, &id, enabled);
+            let policy = hub2.policy_answer_for(idx, &id, enabled);
             let answer = super::store::answer(idx, cx, &id, &req, policy, pushed);
             Ok((answer.to_json(), persist, notify))
         })
@@ -110,7 +119,7 @@ pub(crate) async fn sync(State(s): State<AppState>, headers: HeaderMap, body: By
     let json = match result {
         Ok(Some(json)) => json,
         Ok(None) => return refused(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.\n"),
-        Err(super::store::StoreError::Bad(m)) => {
+        Err(StoreError::Bad(m)) => {
             return (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response();
         }
         Err(e) => {

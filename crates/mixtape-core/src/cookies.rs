@@ -1,10 +1,13 @@
-//! Cookie sync's pure rules (decision 0110): which browser a machine reads, what a
-//! cookie's metadata may be, and which cookies the owner's policy keeps.
+//! Cookie sync's pure rules and store port (decision 0110): which browser a machine reads,
+//! what a cookie's metadata may be, which cookies the owner's policy keeps, and the
+//! vault-absent [`port::CookieStore`] port that the hub implements.
 //!
 //! Nothing here ever holds a cookie's value. Values live only in the hub's vault
 //! (`mixtape-keystore`'s `Vault`, sealed by `mixtape-web::cookies::seal`) and in
 //! `Secret<String>` on the wire, so a type in this module can be logged, shown on a page or
 //! written to `index.json` without leaking a session.
+
+pub mod port;
 
 use serde::{Deserialize, Serialize};
 

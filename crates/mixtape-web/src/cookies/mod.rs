@@ -12,15 +12,19 @@
 //!
 //! Values are read only in `seal.rs` and `wire.rs` (`tests/expose_sites.rs` in
 //! `mixtape-gateway` counts them). Pages, the CLI's JSON, `index.json` and logs see
-//! metadata only. Source capture requires two keys: the owner's role for the machine here
-//! and its own local consent (`[cookies] source = true`). Sinks are hub-controlled while
-//! Cookie Sync is enabled. In Allowlist mode, non-allowlisted domains are never recorded in
-//! `seen` or kept in state. The hub's own host and its session cookie (`auth::COOKIE`) are
-//! refused whatever the policy says.
+//! metadata only and talk to the store through `mixtape-core`'s [`CookieStore`] port.
+//! Source capture requires two keys: the owner's role for the machine here and its own
+//! local consent (`[cookies] source = true`). Sinks are hub-controlled while Cookie Sync
+//! is enabled. In Allowlist mode, non-allowlisted domains are never recorded in `seen` or
+//! kept in state. The hub's own host and its session cookie (`auth::COOKIE`) are refused
+//! whatever the policy says.
 //!
-//! - `store`: the operations (push, answer, keep, revoke, …), with no axum types.
-//! - `pages`: `/cookies` and its forms. `api`: the machines' `/api/cookies/*`.
-//!   `admin`: the CLI's `/api/admin/cookies*`.
+//! - `store`: the [`CookieStore`] adapter implementation for [`CookieHub`] plus the
+//!   vault-coupled `push`/`answer` operations, with no axum types.
+//! - `pages`: `/cookies` and its forms (uses `dyn CookieStore`).
+//! - `api`: the machines' `/api/cookies/*` (`policy` via `dyn CookieStore`; `sync` via
+//!   [`CookieHub`] for sealed values).
+//! - `admin`: the CLI's `/api/admin/cookies*` (uses `dyn CookieStore`).
 
 pub(crate) mod admin;
 pub(crate) mod api;
@@ -29,15 +33,14 @@ pub(crate) mod seal;
 pub(crate) mod store;
 pub(crate) mod wire;
 
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use mixtape_core::cookies::{
-    Browser, Consent, CookieMeta, Policy, PolicyAnswer, Role, SinkStatus, SourceStatus, Tombstone,
+use mixtape_core::cookies::PolicyAnswer;
+pub(crate) use mixtape_core::cookies::port::{
+    CookieIndex as Index, CookieStore, CookieTarget, DomainEntry, MachineState, Seen, StoreError,
 };
 use mixtape_keystore::{Keystore, Vault};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// The largest sealed bundle (one domain's cookies).
@@ -45,90 +48,6 @@ const VAULT_MAX: usize = 1 << 20;
 
 /// Cookie names refused whatever the policy says: the hub's own session.
 pub(crate) const HARD_BLOCK_NAMES: &[&str] = &[crate::auth::COOKIE];
-
-/// What the owner set for one paired client, and what it last said.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct MachineState {
-    #[serde(default)]
-    pub role: Role,
-    /// The browser it reads as a source; None lets mxtp pick.
-    #[serde(default)]
-    pub browser: Option<Browser>,
-    #[serde(default)]
-    pub consent: Consent,
-    /// Browsers with a profile on it, as it last said.
-    #[serde(default)]
-    pub browsers: Vec<Browser>,
-    #[serde(default)]
-    pub last_push: Option<i64>,
-    #[serde(default)]
-    pub last_sync: Option<i64>,
-    /// The generation it last applied as a sink.
-    #[serde(default)]
-    pub applied: u64,
-    #[serde(default)]
-    pub sink: Option<SinkStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<SourceStatus>,
-}
-
-/// One domain in the vault.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DomainEntry {
-    /// Every cookie sealed for it, sorted by key. Metadata only.
-    pub cookies: Vec<CookieMeta>,
-    /// The client whose browser it came from.
-    pub source: String,
-    /// When it last changed (Unix seconds).
-    pub updated: i64,
-    /// The generation it last changed in.
-    pub generation: u64,
-}
-
-/// A domain sources have cookies for, and how many each has.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Seen {
-    #[serde(default)]
-    pub by: BTreeMap<String, u32>,
-    #[serde(default)]
-    pub first: i64,
-    #[serde(default)]
-    pub last: i64,
-    /// The owner kept or revoked it since it was first seen.
-    #[serde(default)]
-    pub reviewed: bool,
-}
-
-/// A removal sinks still need to hear of.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Stone {
-    pub generation: u64,
-    pub at: i64,
-    pub what: Tombstone,
-}
-
-/// `index.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Index {
-    /// Goes up with every change a sink must hear of.
-    #[serde(default)]
-    pub generation: u64,
-    #[serde(default)]
-    pub policy: Policy,
-    /// By client id.
-    #[serde(default)]
-    pub machines: BTreeMap<String, MachineState>,
-    #[serde(default)]
-    pub domains: BTreeMap<String, DomainEntry>,
-    #[serde(default)]
-    pub seen: BTreeMap<String, Seen>,
-    #[serde(default)]
-    pub tombstones: Vec<Stone>,
-    /// The newest generation whose tombstones were let go: a sink behind it gets a full
-    /// answer.
-    #[serde(default)]
-    pub floor: u64,
-}
 
 /// The vault entry name for `domain`: 32 hex characters of its SHA-256.
 pub(crate) fn entry_name(domain: &str) -> String {
@@ -151,10 +70,28 @@ pub(crate) fn host_of(origin: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// Cookie sync's store: the index in memory, its file, and the vault.
+/// Runs a synchronous [`CookieStore`] call off the async runtime.
+pub(crate) async fn blocking<T, F>(store: Arc<dyn CookieStore>, f: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(&(dyn CookieStore + 'static)) -> Result<T, StoreError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || f(store.as_ref()))
+        .await
+        .unwrap_or_else(|_| {
+            Err(StoreError::Failed(
+                "the change stopped unexpectedly".to_owned(),
+            ))
+        })
+}
+
+/// Cookie sync's hub adapter: the metadata index in memory, its atomic `index.json` file,
+/// and the encrypted per-domain vault. Implements [`CookieStore`] for metadata/policy
+/// operations and exposes [`Self::run_with_notify`] for the value-carrying `/api/cookies/sync`
+/// path.
 #[derive(Debug)]
 pub(crate) struct CookieHub {
-    inner: tokio::sync::Mutex<Index>,
+    inner: Mutex<Index>,
     vault: Vault,
     file: crate::json_store::JsonFile,
     hard_block_hosts: Vec<String>,
@@ -188,11 +125,11 @@ impl CookieHub {
         };
         let hard_block_hosts: Vec<String> = host_of(origin).into_iter().collect();
         let hard_refs: Vec<&str> = hard_block_hosts.iter().map(String::as_str).collect();
-        if store::prune_seen_for_policy(&mut index, &hard_refs) {
+        if index.prune_seen_for_policy(&hard_refs) {
             let _ = file.save(&index);
         }
         Ok(Self {
-            inner: tokio::sync::Mutex::new(index),
+            inner: Mutex::new(index),
             vault,
             file,
             hard_block_hosts,
@@ -206,89 +143,70 @@ impl CookieHub {
     }
 
     /// The hosts no cookie may come from: the hub's own.
-    pub(crate) fn hard_block_hosts(&self) -> Vec<&str> {
+    pub(crate) fn hard_block_hosts_refs(&self) -> Vec<&str> {
         self.hard_block_hosts.iter().map(String::as_str).collect()
     }
 
-    /// The hub's own host, shown locked on the page.
-    pub(crate) fn hub_host(&self) -> &str {
-        self.hard_block_hosts.first().map_or("", String::as_str)
+    /// What `GET /api/cookies/policy` answers `client`, computed from an already-locked index.
+    pub(crate) fn policy_answer_for(
+        &self,
+        index: &Index,
+        client: &str,
+        enabled: bool,
+    ) -> PolicyAnswer {
+        let names: Vec<String> = HARD_BLOCK_NAMES.iter().map(|s| (*s).to_owned()).collect();
+        index.policy_answer(client, enabled, &self.hard_block_hosts, &names)
     }
 
-    /// A copy of the index, for pages and the CLI's reads.
-    pub(crate) async fn read(&self) -> Index {
-        self.inner.lock().await.clone()
-    }
-
-    /// What `GET /api/cookies/policy` answers `client`.
-    pub(crate) fn policy_answer(&self, index: &Index, client: &str, enabled: bool) -> PolicyAnswer {
-        let m = index.machines.get(client).cloned().unwrap_or_default();
-        PolicyAnswer {
-            protocol: mixtape_core::cookies::PROTOCOL,
-            enabled,
-            role: if enabled { m.role } else { Role::Off },
-            browser: m.browser,
-            policy: index.policy.clone(),
-            hard_block_hosts: self.hard_block_hosts.clone(),
-            hard_block_names: HARD_BLOCK_NAMES.iter().map(|s| (*s).to_owned()).collect(),
-        }
-    }
-
-    /// Runs `op` on a copy of the index off the async runtime (it reads and writes the
-    /// vault), then, if it says so, writes `index.json` and only then keeps the copy. A
-    /// failed write leaves the index as it was.
-    pub(crate) async fn run<T, F>(self: &Arc<Self>, op: F) -> Result<T, store::StoreError>
+    /// Runs `op` synchronously on a copy of the index against the vault, then persists
+    /// `index.json` when requested and commits the in-memory copy only if persistence
+    /// succeeded.
+    pub(super) fn run_sync<T, F>(&self, op: F) -> Result<T, StoreError>
     where
-        T: Send + 'static,
-        F: FnOnce(&mut Index, &store::Ctx<'_>) -> Result<(T, bool), store::StoreError>
-            + Send
-            + 'static,
+        F: FnOnce(&mut Index, &store::Ctx<'_>) -> Result<(T, bool, bool), StoreError>,
     {
-        self.run_with_notify(move |idx, cx| {
-            let (out, persist) = op(idx, cx)?;
-            Ok((out, persist, persist))
-        })
-        .await
-    }
-
-    /// Like [`Self::run`], separating `persist` (write `index.json`) from `notify` (bump
-    /// live UI streams only when visible cookie/domain/machine state actually changed).
-    pub(crate) async fn run_with_notify<T, F>(
-        self: &Arc<Self>,
-        op: F,
-    ) -> Result<T, store::StoreError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut Index, &store::Ctx<'_>) -> Result<(T, bool, bool), store::StoreError>
-            + Send
-            + 'static,
-    {
-        let hub = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = hub.inner.blocking_lock();
+        let (out, notify) = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let mut next = guard.clone();
             let cx = store::Ctx {
-                vault: &hub.vault,
-                hard: hub.hard_block_hosts(),
+                vault: &self.vault,
+                hard: self.hard_block_hosts_refs(),
                 now: now(),
             };
             let (out, persist, notify) = op(&mut next, &cx)?;
             if persist {
-                hub.file.save(&next).map_err(|e| {
+                self.file.save(&next).map_err(|e| {
                     tracing::warn!("cookie index not saved: {e}");
-                    store::StoreError::Failed("the cookie index couldn't be saved")
+                    StoreError::Failed("the cookie index couldn't be saved".to_owned())
                 })?;
             }
             *guard = next;
-            if notify && let Some(ui) = &hub.ui_events {
-                ui.bump();
-            }
-            Ok(out)
-        })
-        .await
-        .unwrap_or(Err(store::StoreError::Failed(
-            "the change stopped unexpectedly",
-        )))
+            (out, notify)
+        };
+        if notify && let Some(ui) = &self.ui_events {
+            ui.bump();
+        }
+        Ok(out)
+    }
+
+    /// Runs `op` off the async runtime, separating `persist` (write `index.json`) from
+    /// `notify` (bump live UI streams only when visible cookie/domain/machine state
+    /// actually changed).
+    pub(crate) async fn run_with_notify<T, F>(self: &Arc<Self>, op: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Index, &store::Ctx<'_>) -> Result<(T, bool, bool), StoreError>
+            + Send
+            + 'static,
+    {
+        let hub = Arc::clone(self);
+        tokio::task::spawn_blocking(move || hub.run_sync(op))
+            .await
+            .unwrap_or_else(|_| {
+                Err(StoreError::Failed(
+                    "the change stopped unexpectedly".to_owned(),
+                ))
+            })
     }
 }
 
