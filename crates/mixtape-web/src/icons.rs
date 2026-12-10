@@ -36,7 +36,7 @@ pub const ALL_AGENTS: &str = r#"<svg class="agent-icon" viewBox="0 0 24 24" fill
 #[must_use]
 pub const fn icon(kind: HarnessKind) -> &'static str {
     match kind {
-        HarnessKind::ClaudeCode => CLAUDE,
+        HarnessKind::ClaudeCode | HarnessKind::ClaudeDesktop => CLAUDE,
         HarnessKind::Codex => CODEX,
         HarnessKind::OpenCode => OPENCODE,
         HarnessKind::Pi => PI,
@@ -76,7 +76,7 @@ const MARKS: &[(&str, &str)] = &[
 #[must_use]
 pub const fn sprite_id(kind: HarnessKind) -> &'static str {
     match kind {
-        HarnessKind::ClaudeCode => "claude",
+        HarnessKind::ClaudeCode | HarnessKind::ClaudeDesktop => "claude",
         HarnessKind::Codex => "codex",
         HarnessKind::OpenCode => "opencode",
         HarnessKind::Pi => "pi",

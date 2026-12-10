@@ -130,6 +130,11 @@ impl McpHub {
         let dir = self.state_dir.join("releases");
         fs::read_dir(dir).into_iter().flatten().flatten().count()
     }
+
+    fn gateway_log(&self) -> String {
+        self.state.flush_gateway_log();
+        fs::read_to_string(self.state_dir.join("gateway-log.jsonl")).unwrap()
+    }
 }
 
 #[tokio::test]
@@ -687,7 +692,7 @@ async fn write_tools_commit_with_mcp_trailer_enforce_secrets_and_never_sign_rele
     );
 
     // 9. Audit log records every tool call with server="mixtape" and NEVER leaks arguments/secrets!
-    let log_text = fs::read_to_string(hub.state_dir.join("gateway-log.jsonl")).unwrap();
+    let log_text = hub.gateway_log();
     assert!(log_text.contains("\"server\":\"mixtape\""), "{log_text}");
     assert!(log_text.contains("\"machine\":\"laptop\""), "{log_text}");
     assert!(log_text.contains("\"tool\":\"upsert_skill\""), "{log_text}");
@@ -1149,4 +1154,252 @@ async fn subagents_tools_fail_closed_when_disabled_and_enforce_crud_and_security
     assert_eq!(deleted["committed"], true);
     assert!(!file_path.exists());
     assert_eq!(commits(&hub.knowledge), commits_now + 1);
+}
+
+#[tokio::test]
+async fn initialize_and_prompts_provide_global_chat_context() {
+    let hub = setup().await;
+
+    // 1. initialize declares tools + prompts + resources and returns enriched bounded instructions.
+    let init = hub
+        .rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .await;
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    let instr = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instr.len() <= 12 * 1024,
+        "instructions len = {}",
+        instr.len()
+    );
+    assert!(instr.contains("read_skill"), "{instr}");
+    assert!(instr.contains("read_memory"), "{instr}");
+    assert!(instr.contains("upsert_memory"), "{instr}");
+    assert!(instr.contains("# Global Instructions"), "{instr}");
+    assert!(instr.contains("Be concise."), "{instr}");
+    assert!(instr.contains("`pdf`"), "{instr}");
+    assert!(instr.contains("Reads PDFs"), "{instr}");
+    assert!(instr.contains("`deploy-note`"), "{instr}");
+    assert!(instr.contains("Deploy facts"), "{instr}");
+    // Project-only skills stay out of global chat index.
+    assert!(!instr.contains("`checkout`"), "{instr}");
+
+    // 2. prompts/list exposes enabled global skills only.
+    let plist = hub
+        .rpc(json!({ "jsonrpc": "2.0", "id": 101, "method": "prompts/list" }))
+        .await;
+    let prompts = plist["result"]["prompts"].as_array().unwrap();
+    let pnames: Vec<&str> = prompts
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(pnames, vec!["pdf"]);
+    assert_eq!(prompts[0]["description"], "Reads PDFs");
+
+    // 3. prompts/get returns SKILL.md body as a user text message.
+    let pget = hub
+        .rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "prompts/get",
+            "params": { "name": "pdf" }
+        }))
+        .await;
+    assert_eq!(pget["result"]["description"], "Reads PDFs");
+    assert_eq!(pget["result"]["messages"][0]["role"], "user");
+    assert_eq!(pget["result"]["messages"][0]["content"]["type"], "text");
+    assert_eq!(
+        pget["result"]["messages"][0]["content"]["text"],
+        "---\nname: pdf\ndescription: Reads PDFs\n---\n# PDF\n"
+    );
+
+    // 4. prompts/get strictly refuses traversal and missing names with -32602.
+    for bad in ["../secret", "pdf/guide", "nonexistent", "checkout"] {
+        let err = hub
+            .rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "prompts/get",
+                "params": { "name": bad }
+            }))
+            .await;
+        assert_eq!(err["error"]["code"], -32602, "bad prompt {bad:?}: {err}");
+    }
+
+    // Audit log records prompts/* methods only — NEVER prompt names or skill content.
+    let log_text = hub.gateway_log();
+    assert!(log_text.contains("\"tool\":\"prompts/list\""), "{log_text}");
+    assert!(log_text.contains("\"tool\":\"prompts/get\""), "{log_text}");
+    for leaked in ["nonexistent", "Reads PDFs", "# PDF"] {
+        assert!(!log_text.contains(leaked), "leaked {leaked:?}: {log_text}");
+    }
+}
+
+#[tokio::test]
+async fn resources_list_read_and_audit_log_enforce_boundaries() {
+    let hub = setup().await;
+
+    // 1. resources/list exposes global instructions, global skills, and memory notes as text/markdown.
+    let rlist = hub
+        .rpc(json!({ "jsonrpc": "2.0", "id": 104, "method": "resources/list" }))
+        .await;
+    let resources = rlist["result"]["resources"].as_array().unwrap();
+    let uris: Vec<&str> = resources
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        uris,
+        vec![
+            "mixtape://instructions/global",
+            "mixtape://skills/pdf",
+            "mixtape://memory/deploy-note",
+        ]
+    );
+    for r in resources {
+        assert_eq!(r["mimeType"], "text/markdown");
+    }
+
+    // 2. resources/read returns exact UTF-8 markdown for valid URIs.
+    for (uri, expected) in [
+        (
+            "mixtape://instructions/global",
+            "# Global Instructions\nBe concise.\n",
+        ),
+        (
+            "mixtape://skills/pdf",
+            "---\nname: pdf\ndescription: Reads PDFs\n---\n# PDF\n",
+        ),
+        (
+            "mixtape://memory/deploy-note",
+            "---\nname: deploy-note\ndescription: Deploy facts\nmetadata:\n  type: reference\n  host: laptop\n---\n# Deploy\nAlways run tests.\n",
+        ),
+    ] {
+        let resp = hub
+            .rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }))
+            .await;
+        assert_eq!(resp["result"]["contents"][0]["uri"], uri);
+        assert_eq!(resp["result"]["contents"][0]["mimeType"], "text/markdown");
+        assert_eq!(resp["result"]["contents"][0]["text"], expected);
+    }
+
+    // 3. resources/read strictly refuses traversal (-32602) and unknown URIs (-32002).
+    for invalid in [
+        "file:///etc/passwd",
+        "mixtape://skills/../secret",
+        "mixtape://memory/../../etc/passwd",
+        "mixtape://skills/BadSlug",
+    ] {
+        let err = hub
+            .rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 108,
+                "method": "resources/read",
+                "params": { "uri": invalid }
+            }))
+            .await;
+        assert_eq!(
+            err["error"]["code"], -32602,
+            "invalid uri {invalid:?}: {err}"
+        );
+    }
+    for missing in [
+        "mixtape://skills/missing",
+        "mixtape://memory/missing",
+        "mixtape://unknown/resource",
+    ] {
+        let err = hub
+            .rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 109,
+                "method": "resources/read",
+                "params": { "uri": missing }
+            }))
+            .await;
+        assert_eq!(
+            err["error"]["code"], -32002,
+            "missing uri {missing:?}: {err}"
+        );
+    }
+
+    // 4. Audit log records resources/* methods & verdicts only — NEVER URIs or content!
+    let log_text = hub.gateway_log();
+    assert!(
+        log_text.contains("\"tool\":\"resources/list\""),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains("\"tool\":\"resources/read\""),
+        "{log_text}"
+    );
+    for leaked in [
+        "deploy-note",
+        "Always run tests",
+        "Be concise",
+        "mixtape://",
+    ] {
+        assert!(!log_text.contains(leaked), "leaked {leaked:?}: {log_text}");
+    }
+}
+
+#[tokio::test]
+async fn initialize_instructions_are_capped_and_suppress_secrets() {
+    let fake_secret = "ghp_000000000000000000000000000000000000";
+    let huge = format!("# Global\n{}\n", "word ".repeat(4000));
+    let mut client_token = String::new();
+    let hub = TestHub::builder()
+        .machine("hub")
+        .first_run(Duration::ZERO)
+        .knowledge_repo(&[("AGENTS.md", &huge)])
+        .build_with(
+            |writer, _| {
+                client_token = writer.clients.pair("laptop", "owner", None).unwrap().token;
+            },
+            |s| s,
+        );
+    let gw_token = hub.mint_gateway_token(&client_token).await;
+
+    let init = mcp_rpc(
+        &hub.app,
+        &gw_token,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+    )
+    .await;
+    let instr = init["result"]["instructions"].as_str().unwrap();
+    assert!(instr.len() <= 12 * 1024, "len = {}", instr.len());
+    assert!(instr.contains("truncated"), "{instr}");
+
+    // Secret-shaped line in AGENTS.md is omitted rather than echoed.
+    let mut ct2 = String::new();
+    let secret_hub = TestHub::builder()
+        .machine("hub")
+        .first_run(Duration::ZERO)
+        .knowledge_repo(&[("AGENTS.md", &format!("# Rules\nTOKEN={fake_secret}\n"))])
+        .build_with(
+            |writer, _| {
+                ct2 = writer.clients.pair("laptop", "owner", None).unwrap().token;
+            },
+            |s| s,
+        );
+    let gwt2 = secret_hub.mint_gateway_token(&ct2).await;
+    let init2 = mcp_rpc(
+        &secret_hub.app,
+        &gwt2,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize" }),
+    )
+    .await;
+    let instr2 = init2["result"]["instructions"].as_str().unwrap();
+    assert!(!instr2.contains(fake_secret), "secret leaked: {instr2}");
+    assert!(instr2.contains("Omitted"), "{instr2}");
 }

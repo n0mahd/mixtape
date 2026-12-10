@@ -47,12 +47,18 @@ pub const CODEX_RECORD: &str = ".local/state/mixtape-client/codex-mcp.json";
 /// keys there and tracks ownership via fingerprints here.
 pub const T3_RECORD: &str = ".local/state/mixtape-client/t3-mcp.json";
 
+/// mxtp's record of the Claude Desktop servers it wrote, under the home: Claude Desktop
+/// rewrites `claude_desktop_config.json` itself, so Mixtape adds no foreign keys there
+/// and tracks ownership via fingerprints here.
+pub const CLAUDE_DESKTOP_RECORD: &str = ".local/state/mixtape-client/claude-desktop-mcp.json";
+
 /// The state file holding Mixtape's fingerprint record for `kind`, when it uses one.
 #[must_use]
 pub const fn record_path(kind: HarnessKind) -> Option<&'static str> {
     match kind {
         HarnessKind::Codex => Some(CODEX_RECORD),
         HarnessKind::T3 => Some(T3_RECORD),
+        HarnessKind::ClaudeDesktop => Some(CLAUDE_DESKTOP_RECORD),
         _ => None,
     }
 }
@@ -320,7 +326,10 @@ fn harness_step(
         wanted: !entries.is_empty(),
         rerenders: matches!(
             kind,
-            HarnessKind::Pi | HarnessKind::Antigravity | HarnessKind::T3
+            HarnessKind::Pi
+                | HarnessKind::Antigravity
+                | HarnessKind::T3
+                | HarnessKind::ClaudeDesktop
         ),
         render,
         replaces: None,
@@ -364,6 +373,9 @@ pub(super) fn finish(plan: &mut Plan, home: &Path, pending: Vec<Pending>) {
             bytes.push(b'\n');
             let why = match p.kind {
                 HarnessKind::T3 => "remember which T3 Code MCP servers are Mixtape's",
+                HarnessKind::ClaudeDesktop => {
+                    "remember which Claude Desktop MCP servers are Mixtape's"
+                }
                 _ => "remember which Codex MCP servers are Mixtape's",
             };
             plan.actions.push(Action::WriteFile {
@@ -579,6 +591,32 @@ fn append_gateway_entries(
                 }
             }
         }
+    } else if kind == HarnessKind::ClaudeDesktop
+        && let Some(proxy_bin) = proxy_command(home)
+    {
+        if !entries.iter().any(|e| e.name.as_str() == builtin) {
+            entries.push(stdio_bridge_entry(builtin, None, &proxy_bin));
+        }
+        match desired.gateway_mode {
+            GatewayMode::PerServer => {
+                for s in &allowed_gateway {
+                    if !entries.iter().any(|e| e.name == s.name) {
+                        entries.push(stdio_bridge_entry(
+                            s.name.as_str(),
+                            Some(s.name.as_str()),
+                            &proxy_bin,
+                        ));
+                    }
+                }
+            }
+            GatewayMode::Unified => {
+                if !allowed_gateway.is_empty()
+                    && !entries.iter().any(|e| e.name.as_str() == unified)
+                {
+                    entries.push(stdio_bridge_entry(unified, Some(meta), &proxy_bin));
+                }
+            }
+        }
     } else if desired.gateway_mode == GatewayMode::Unified
         && let Some(proxy_bin) = proxy_command(home)
     {
@@ -591,10 +629,36 @@ fn append_gateway_entries(
     }
 }
 
-/// Path to this login's installed `mxtp` binary for `mcp-proxy`, when present.
+/// Path to this login's installed `mxtp` binary for `mcp-stdio` / `mcp-proxy`, when present.
+/// Prefers `~/.local/bin/mxtp` (repointed by signed self-update), then falls back to the
+/// running executable when it is an installed `mxtp` binary (e.g. Homebrew on macOS).
 fn proxy_command(home: &Path) -> Option<String> {
     let bin = home.join(".local/bin/mxtp");
-    bin.is_file().then(|| bin.to_string_lossy().into_owned())
+    if bin.is_file() {
+        return Some(bin.to_string_lossy().into_owned());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let is_mxtp = exe.file_name().and_then(|n| n.to_str()) == Some("mxtp");
+    (is_mxtp && exe.is_file()).then(|| exe.to_string_lossy().into_owned())
+}
+
+/// A stdio MCP entry bridging Claude Desktop to `<hub>/gateway/<target>` via `mxtp mcp-stdio`.
+fn stdio_bridge_entry(name: &str, server: Option<&str>, bin: &str) -> McpEntry {
+    let args = match server {
+        None => vec!["mcp-stdio".to_owned()],
+        Some(target) => vec![
+            "mcp-stdio".to_owned(),
+            "--server".to_owned(),
+            target.to_owned(),
+        ],
+    };
+    McpEntry {
+        name: Slug::new(name).expect("stdio bridge entry name is a valid slug"),
+        command: bin.to_owned(),
+        args,
+        env: BTreeMap::new(),
+        gateway: None,
+    }
 }
 
 /// A stdio MCP entry bridging a harness without token-file support to `<hub>/gateway/<target>`.
@@ -939,5 +1003,112 @@ mod unified_tests {
             "expected Claude Code .mcp.json removal: {:?}",
             p.actions
         );
+    }
+
+    #[test]
+    fn claude_desktop_wires_mcp_stdio_and_local_servers_with_zero_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let bin = home.join(".local/bin/mxtp");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let refs: Vec<&Layout> = mixtape_harness::layouts()
+            .iter()
+            .filter(|l| l.kind == HarnessKind::ClaudeDesktop)
+            .collect();
+        let local_toml = concat!(
+            "version = 1\n",
+            "[servers.notes]\n",
+            "kind = \"local\"\n",
+            "command = \"/usr/bin/notes-mcp\"\n",
+            "args = [\"--stdio\"]\n",
+        );
+        let parsed = mixtape_fs::mcp::parse_mcp(local_toml).unwrap();
+        let access = Access {
+            base: "https://hub.example/gateway/".to_owned(),
+            dir: home.join(".local/state/mixtape-client/gateway"),
+        };
+
+        // Per-server mode: mixtape (`["mcp-stdio"]`), each gateway server
+        // (`["mcp-stdio", "--server", "<name>"]`), and local stdio servers.
+        let desired_per_server = McpDesired {
+            gateway_mode: GatewayMode::PerServer,
+            servers: parsed.servers.clone(),
+            gateway: vec![remote("email")],
+            skipped: BTreeSet::new(),
+            access: Some(access.clone()),
+            machine: "macbook".to_owned(),
+        };
+        let mut p = Plan::default();
+        let (steps, _) = super::plan(
+            &mut p,
+            home,
+            &refs,
+            &desired_per_server,
+            &mixtape_fs::mcp::Unpinned::default(),
+        );
+        let cfg_path = home.join(mixtape_harness::CLAUDE_DESKTOP_MCP_CONFIG);
+        let existing = br#"{"preferences":{"theme":"dark"},"mcpServers":{"mine":{"command":"my-mcp","args":[]}}}"#;
+        let step = steps.get(&cfg_path).expect("claude desktop step");
+        let Change::Write(bytes) = (step.render)(Some(existing)).unwrap() else {
+            panic!("expected Write");
+        };
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("atg_"), "zero secrets in config: {text}");
+        assert!(!text.contains("Bearer"), "zero tokens in config: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(doc.get("mixtape:mcpServers").is_none());
+        assert_eq!(doc["preferences"]["theme"], "dark");
+        assert_eq!(doc["mcpServers"]["mine"]["command"], "my-mcp");
+        assert_eq!(
+            doc["mcpServers"]["mixtape"],
+            serde_json::json!({
+                "command": bin.to_string_lossy(),
+                "args": ["mcp-stdio"]
+            })
+        );
+        assert_eq!(
+            doc["mcpServers"]["email"],
+            serde_json::json!({
+                "command": bin.to_string_lossy(),
+                "args": ["mcp-stdio", "--server", "email"]
+            })
+        );
+        assert_eq!(
+            doc["mcpServers"]["notes"],
+            serde_json::json!({
+                "command": "/usr/bin/notes-mcp",
+                "args": ["--stdio"]
+            })
+        );
+
+        // Unified mode: mixtape (`["mcp-stdio"]`) + mixtape-gateway (`["mcp-stdio", "--server", "all"]`).
+        let desired_unified = McpDesired {
+            gateway_mode: GatewayMode::Unified,
+            servers: Vec::new(),
+            gateway: vec![remote("email"), remote("fantasy")],
+            skipped: BTreeSet::new(),
+            access: Some(access),
+            machine: "macbook".to_owned(),
+        };
+        let mut p2 = Plan::default();
+        let (steps2, _) = super::plan(
+            &mut p2,
+            home,
+            &refs,
+            &desired_unified,
+            &mixtape_fs::mcp::Unpinned::default(),
+        );
+        let unified_text = render_text(&steps2, &cfg_path);
+        let udoc: serde_json::Value = serde_json::from_str(&unified_text).unwrap();
+        assert_eq!(
+            udoc["mcpServers"]["mixtape"]["args"],
+            serde_json::json!(["mcp-stdio"])
+        );
+        assert_eq!(
+            udoc["mcpServers"]["mixtape-gateway"]["args"],
+            serde_json::json!(["mcp-stdio", "--server", "all"])
+        );
+        assert!(udoc["mcpServers"].get("email").is_none());
     }
 }

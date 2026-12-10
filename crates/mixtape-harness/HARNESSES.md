@@ -19,6 +19,7 @@ arrives only after a sign-in, so its rows are `docs` (kiro.dev), with the few fa
 | Harness | Skills | Instruction file | Hooks |
 |---|---|---|---|
 | Claude Code | `.claude/skills` · verified | `.claude/CLAUDE.md`, with `@<path>` imports · verified | `.claude/settings.json` key `hooks` · verified |
+| Claude Desktop | none: consumes skills, memory, and instructions via the `mixtape` MCP server | none (served via MCP `initialize` `instructions` & `mixtape://instructions/global`) | none |
 | Codex | `.agents/skills`, `.codex/skills` · verified | `.codex/AGENTS.md` · verified | `.codex/hooks.json` · verified (file); format and events · docs |
 | OpenCode | `.config/opencode/skills`, `.claude/skills`, `.agents/skills` (also `.config/opencode/skill`, `.opencode/skills`, `.opencode/skill`, which Mixtape doesn't use) · verified | `.config/opencode/AGENTS.md`, else `.claude/CLAUDE.md` · verified | none in a config file: JS/TS plugins in `.config/opencode/plugins/` · docs |
 | Pi | `.pi/agent/skills`, `.agents/skills` · verified | `.pi/agent/AGENTS.md` · verified (bundled docs) | none in a config file: TypeScript extensions in `.pi/agent/extensions/` · docs |
@@ -96,7 +97,7 @@ otherwise. Home folders, in the harness's own order.
 | Gemini CLI | not written yet; `~/.gemini/commands/*.toml` and repo `.gemini/commands/*.toml` (`description`, `prompt` with `{{args}}` and `!{...}`) · docs (geminicli.com/docs) | not written yet; `~/.gemini/agents/<name>.md` and repo `.gemini/agents/<name>.md` (YAML frontmatter + system prompt) · docs (geminicli.com/docs) |
 | Copilot CLI | not written yet; repo `.claude/commands/*.md` only · docs / verified (`copilot help config`) | not written yet; `~/.copilot/agents/<name>.md` (or `.agent.md`) and repo `.github/agents/` (also reads repo `.claude/agents/`) · docs (docs.github.com/en/copilot) / verified (`copilot help config`) |
 | Kiro | none separate: `/` menu aggregates skills, steering files and agents · docs (kiro.dev/docs) | not written yet; `~/.kiro/agents/` and repo `.kiro/agents/` (`*.json` or `*.md` custom agent definitions) · docs (kiro.dev/docs) |
-| T3 Code, Herdr | none: hosts | none: hosts |
+| T3 Code, Herdr, Claude Desktop | none: hosts / MCP-only desktop app | none: hosts / MCP-only desktop app |
 
 What Mixtape does with these (decisions 0078 and 0079):
 
@@ -130,6 +131,7 @@ is set up for the login.
 | Harness | File | Shape | Mixtape's entries | Source |
 |---|---|---|---|---|
 | Claude Code | `.claude/skills/mixtape-mcp`, a plugin folder Mixtape owns: `.claude-plugin/plugin.json` and `.mcp.json` | `{"mcpServers": {"<name>": {"type": "stdio", "command", "args", "env"}}}` | the whole folder; `plugin.json` names it `mixtape-mcp` with Mixtape's description, version `"<n>.0.0"` | verified (`e2e/lib/mcp-probe.mjs`, Claude Code 2.1.332): `claude -p /context` lists the plugin `mixtape-mcp@skills-dir` at version 1.0.0, the server `plugin:mixtape-mcp:<server>` connected, and the tool `mcp__plugin_mixtape-mcp_<server>__<tool>` |
+| Claude Desktop | `Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `.config/Claude/claude_desktop_config.json` (Linux) | `{"mcpServers": {"<name>": {"command", "args", "env"}}}` (stdio only) | zero foreign keys in `claude_desktop_config.json`; tracked via `~/.local/state/mixtape-client/claude-desktop-mcp.json` (name → fingerprint) | docs (modelcontextprotocol.io/quickstart/user): Claude Desktop reads and rewrites `claude_desktop_config.json`, so Mixtape preserves all user-owned servers and unrelated top-level keys |
 | Codex | `.codex/config.toml` | `[mcp_servers.<name>]` with `command`, `args`, and `[mcp_servers.<name>.env]` | header lines end `# mixtape:<name>`, and mxtp's record `~/.local/state/mixtape-client/codex-mcp.json` (name → what it wrote) | verified (`e2e/lib/mcp-probe.mjs`, Codex 0.172.0): `codex mcp list` lists the table; `codex mcp add` keeps its command, args and env but drops the `# mixtape:` comments and any unknown key, so the record is what keeps it Mixtape's, and mxtp puts the mark back |
 | OpenCode | `.config/opencode/opencode.jsonc` (never `opencode.json`, which OpenCode rewrites) | `"mcp": {"<name>": {"type": "local", "command": [cmd, ...args], "environment", "enabled": true}}` | one line each, ending `// mixtape:<name>` | docs (opencode.ai/docs/mcp-servers); not run |
 | Pi | `.pi/agent/mcp.json` | `{"mcpServers": {"<name>": {"command", "args", "env"}}}` | names listed under top-level `"mixtape:mcpServers"` | verified (`e2e/lib/mcp-probe.mjs`, Pi 1.7.0): `pi mcp list` lists the server with the extra key present, and `pi mcp add` keeps the key |
@@ -149,6 +151,7 @@ upstream key. Only agents that read a token from a file get them.
 | Claude Code | `{"type": "http", "url", "headersHelper": "cat '<…>/headers.json'"}` | `headers.json`, `{"Authorization": "Bearer <token>"}` | verified (`claude mcp list`, Claude Code in a throwaway HOME against a local server that logs headers): connected, `Authorization: Bearer <token>` sent |
 | OpenCode | `{"type": "remote", "url", "headers": {"Authorization": "Bearer {file:<…>/token}"}, "enabled": true}` | `token` | verified the same way: the server saw `Authorization: Bearer <token>` |
 | Pi | `{"url", "headers": {"Authorization": "!cat '<…>/auth'"}}` | `auth`, `Bearer <token>` | verified the same way (`pi mcp list`: connected, one tool) |
+| Claude Desktop | stdio bridge (`mxtp mcp-stdio` for `mixtape`, `mxtp mcp-stdio --server <name>` per server or `--server all` in unified mode) | `mxtp mcp-stdio` reads the 0600 gateway token file directly; zero secrets written to `claude_desktop_config.json` | Claude Desktop speaks stdio MCP locally |
 | Codex, Antigravity, T3 Code | stdio proxy in unified mode (`mxtp mcp-proxy <mixtape\|all>`) | they take a bearer token only from their environment or written inline; `mxtp mcp-proxy` reads the 0600 gateway token file itself | checked with `codex mcp add --help`, `agy mcp add --help`, and T3 Code's `settings.json` schema |
 
 Notes behind the table:

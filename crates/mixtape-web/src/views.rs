@@ -59,6 +59,7 @@ pub fn breakable(path: &str) -> String {
 pub(crate) const fn short(kind: HarnessKind) -> &'static str {
     match kind {
         HarnessKind::ClaudeCode => "Claude",
+        HarnessKind::ClaudeDesktop => "Claude Desktop",
         HarnessKind::Codex => "Codex",
         HarnessKind::OpenCode => "OpenCode",
         HarnessKind::Pi => "Pi",

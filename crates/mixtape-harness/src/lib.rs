@@ -50,7 +50,22 @@ pub struct Layout {
     pub project_instructions: &'static [&'static str],
 }
 
-const LAYOUTS: [Layout; 14] = [
+/// Claude Desktop's config directory relative to `$HOME` on the current platform.
+#[cfg(target_os = "macos")]
+pub const CLAUDE_DESKTOP_DIR: &str = "Library/Application Support/Claude";
+/// Claude Desktop's config directory relative to `$HOME` on the current platform.
+#[cfg(not(target_os = "macos"))]
+pub const CLAUDE_DESKTOP_DIR: &str = ".config/Claude";
+
+/// Claude Desktop's MCP config file relative to `$HOME` on the current platform.
+#[cfg(target_os = "macos")]
+pub const CLAUDE_DESKTOP_MCP_CONFIG: &str =
+    "Library/Application Support/Claude/claude_desktop_config.json";
+/// Claude Desktop's MCP config file relative to `$HOME` on the current platform.
+#[cfg(not(target_os = "macos"))]
+pub const CLAUDE_DESKTOP_MCP_CONFIG: &str = ".config/Claude/claude_desktop_config.json";
+
+const LAYOUTS: [Layout; 15] = [
     Layout {
         kind: HarnessKind::ClaudeCode,
         skill_dirs: &[".claude/skills"],
@@ -280,6 +295,19 @@ const LAYOUTS: [Layout; 14] = [
         command_dirs: &[],
         agent_dirs: &[],
         marker: ".config/herdr",
+        project_skill_dirs: &[],
+        project_instructions: &[],
+    },
+    // Claude Desktop consumes skills, memory, and instructions through the `mixtape` MCP
+    // server over stdio (`mxtp mcp-stdio`), so it has no local skill/instruction/hook folders.
+    Layout {
+        kind: HarnessKind::ClaudeDesktop,
+        skill_dirs: &[],
+        instruction_files: &[],
+        hook_config: None,
+        command_dirs: &[],
+        agent_dirs: &[],
+        marker: CLAUDE_DESKTOP_DIR,
         project_skill_dirs: &[],
         project_instructions: &[],
     },

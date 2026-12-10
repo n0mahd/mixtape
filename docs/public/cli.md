@@ -19,6 +19,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp daemon` | Run passes from one long-lived process (on start, every minute, and when poked by `mxtp wake`), keeping checked-copy stamps in memory. |
 | `mxtp wake [--trigger=systemd\|launchd\|exec]` | Listen to `GET /api/events` on the hub and trigger a pass as soon as a newer update is stored. |
 | `mxtp status` | Show pairing details, last applied update, and any pending changes. |
+| `mxtp mcp-stdio [--server <name>]` | Local stdio-to-HTTP MCP bridge to `<hub>/gateway/<name>` (defaults to `mixtape`) using this machine's 0600 gateway token, with bounded 4 MiB framing and zero secrets in client configs. |
 | `mxtp ui [--print]` | Start Local Mixtape on `127.0.0.1` and open it in the system browser (or print its URL with `--print`). |
 | `mxtp t3-overlay enable [--configure-t3-desktop] [--port 47391]` | Enable `[t3] overlay = true` in `client.toml`, install and start the user-level background service (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`), and with `--configure-t3-desktop` atomically configure `customFrontend` in `~/.t3/userdata/desktop-settings.json` (with a one-time `.mixtape-backup`). |
 | `mxtp t3-overlay disable` | Stop and remove the overlay background service, disable `[t3] overlay` in `client.toml`, and remove Mixtape's `customFrontend` entry from `desktop-settings.json` without touching third-party custom frontends. |
@@ -108,6 +109,7 @@ mxtp mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
 mxtp mcp secrets list [--json]
 mxtp mcp secrets set <name>      # reads value from stdin or hidden prompt, never an argument
 mxtp mcp secrets remove <name>
+mxtp mcp-stdio [--server <name>] # stdio-to-HTTP bridge to <hub>/gateway/<name> (default: mixtape)
 mxtp mcp-proxy [server|all]      # stdio-to-HTTP bridge to <hub>/gateway/<server> (default: all)
 ```
 

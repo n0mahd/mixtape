@@ -81,7 +81,7 @@ curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 
 3. Run it as your regular user account (never root) on the target machine.
 
-The installer downloads the matching `mxtp` binary from your hub, verifies its SHA-256 digest, pairs the machine, prints a dry-run plan of what it will link, runs the first pass, and starts both the background timer and `mxtp wake` for instant updates.
+The installer downloads the matching `mxtp` binary from your hub, verifies its SHA-256 digest, pairs the machine, prints a dry-run plan of what it will link, runs the first pass, and starts both the background timer and `mxtp wake` for instant updates. If **Claude Desktop** is installed on that Mac or Linux machine, `mxtp` also reconciles `claude_desktop_config.json` automatically with the local `mxtp mcp-stdio` bridge so Claude Desktop shares your Skills, Memory, and Global Instructions over MCP with zero public tunnel required.
 
 > [!TIP]
 > **Let an agent import and clean up for you:** once a machine is paired, ask any connected coding agent: *"Use `$mixtape` to import my outside skills, notes, hooks, and MCPs and clean up anything flagged on my hub."* If a skill or note holds a hardcoded secret, `$mixtape` guides your agent to strip it out, send you a one-time `request_secret_link` (or `mxtp mcp secrets set <name>`) to store the real secret under **MCP → Secrets**, and re-import the cleaned item.

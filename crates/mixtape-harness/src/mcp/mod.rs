@@ -16,11 +16,15 @@
 //!   `mcpServers.<name>` in strict JSON; Mixtape lists its names under `mixtape:mcpServers`.
 //! - T3 Code (`~/.t3/userdata/settings.json`): `mcpServers.<name>` in T3 Code's
 //!   `{enabled, transport}` JSON shape with zero foreign keys, tracked via [`Known`].
+//! - Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json` on
+//!   macOS, `~/.config/Claude/claude_desktop_config.json` on Linux): `mcpServers.<name>` in
+//!   strict JSON with zero foreign keys, tracked via [`Known`].
 //!
 //! Every format takes `leave`: names Mixtape may have written before whose definition is
 //! broken now. Their entries stay as they are instead of being removed.
 
 mod claude;
+mod claude_desktop;
 mod codex;
 mod json;
 mod opencode;
@@ -134,6 +138,7 @@ pub fn fingerprint(s: &McpEntry) -> String {
 pub const fn mcp_config(kind: HarnessKind) -> Option<&'static str> {
     match kind {
         HarnessKind::ClaudeCode => Some(CLAUDE_PLUGIN_DIR),
+        HarnessKind::ClaudeDesktop => Some(crate::CLAUDE_DESKTOP_MCP_CONFIG),
         HarnessKind::Codex => Some(".codex/config.toml"),
         HarnessKind::OpenCode => Some(".config/opencode/opencode.jsonc"),
         HarnessKind::Pi => Some(".pi/agent/mcp.json"),
@@ -170,6 +175,7 @@ pub fn render_mcp_known(
     known: &Known,
 ) -> Result<McpRender, FormatError> {
     match kind {
+        HarnessKind::ClaudeDesktop => claude_desktop::render(current, servers, leave, known),
         HarnessKind::Codex => codex::render(current, servers, leave, known),
         HarnessKind::OpenCode => opencode::render(current, servers, leave),
         HarnessKind::Pi | HarnessKind::Antigravity => json::render(current, servers, leave),
@@ -194,6 +200,7 @@ pub fn managed_servers(kind: HarnessKind, bytes: &[u8]) -> Vec<String> {
 pub fn managed_servers_known(kind: HarnessKind, bytes: &[u8], known: &Known) -> Vec<String> {
     match kind {
         HarnessKind::ClaudeCode => claude::servers(bytes),
+        HarnessKind::ClaudeDesktop => claude_desktop::managed(bytes, known),
         HarnessKind::Codex => codex::managed_known(bytes, known),
         HarnessKind::OpenCode => opencode::managed(bytes),
         HarnessKind::Pi | HarnessKind::Antigravity => json::managed(bytes),

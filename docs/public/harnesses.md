@@ -13,6 +13,7 @@ All paths below are relative to `$HOME`.
 | Agent | Skills | Global instructions | Hooks | MCP servers | Per-skill off switch |
 |---|---|---|---|---|---|
 | **Claude Code** | `.claude/skills` | `.claude/CLAUDE.md` (`@` import) | `.claude/settings.json` (`hooks`) | Local + Gateway (plugin in `.claude/skills/mixtape-mcp`) | `.claude/settings.json` / repo `.claude/settings.local.json` |
+| **Claude Desktop** | *(via MCP prompts & `mixtape://skills/*`)* | *(via MCP `initialize` & `mixtape://instructions/global`)* | *(none)* | Local + Gateway via `mxtp mcp-stdio` (`claude_desktop_config.json`) | *(none)* |
 | **Codex** | `.agents/skills`, `.codex/skills` | `.codex/AGENTS.md` | `.codex/hooks.json` | Local (`.codex/config.toml`) | `.codex/config.toml` (`[[skills.config]]`) |
 | **OpenCode** | `.config/opencode/skills`, `.claude/skills`, `.agents/skills` | `.config/opencode/AGENTS.md` | *(JS/TS plugins)* | Local + Gateway (`.config/opencode/opencode.jsonc`) | `.config/opencode/opencode.jsonc` (`permission.skill`) |
 | **Pi** | `.pi/agent/skills`, `.agents/skills` | `.pi/agent/AGENTS.md` | *(TS extensions)* | Local + Gateway (`.pi/agent/mcp.json`) | `.pi/agent/settings.json` (`skills`) |
@@ -58,6 +59,7 @@ When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each har
 ## MCP server formats
 
 - **Claude Code:** managed plugin folder `.claude/skills/mixtape-mcp` (`plugin.json` + `.mcp.json`). Gateway servers use `headersHelper` reading `~/.local/state/mixtape-client/gateway/headers.json`. Mixtape never writes `~/.claude.json`.
+- **Claude Desktop:** `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `~/.config/Claude/claude_desktop_config.json` (Linux) with zero foreign top-level keys, tracked via `~/.local/state/mixtape-client/claude-desktop-mcp.json`. Built-in `mixtape` and gateway servers bridge over local stdio via `mxtp mcp-stdio [--server <name>]` with zero secrets written to `claude_desktop_config.json`, while preserving all user-owned servers and preferences untouched.
 - **Codex:** `[mcp_servers.<name>]` in `.codex/config.toml` marked with `# mixtape:<name>` and tracked in `~/.local/state/mixtape-client/codex-mcp.json` (so Codex rewriting its own file never orphans Mixtape entries).
 - **OpenCode:** `.config/opencode/opencode.jsonc` entries marked `// mixtape:<name>`. Gateway servers reference `{file:<gateway>/token}`.
 - **Pi:** `.pi/agent/mcp.json` with managed names listed under `"mixtape:mcpServers"`. Gateway servers reference `!cat '<gateway>/auth'`.

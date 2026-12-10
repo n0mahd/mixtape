@@ -363,6 +363,16 @@ impl AppState {
         self
     }
 
+    /// For tests only: flushes queued gateway audit-log entries to `gateway-log.jsonl`
+    /// synchronously so disk assertions never race the background writer.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn flush_gateway_log(&self) {
+        if let Some(gw) = &self.gateway {
+            gw.log.flush();
+        }
+    }
+
     /// Current timed background sync delegation status (never includes secret keys).
     #[must_use]
     pub fn delegation_status(&self) -> delegation::DelegationStatus {

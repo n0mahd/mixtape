@@ -110,6 +110,7 @@ Every `kind = "hub"` server runs inside a `bubblewrap` (`bwrap`) sandbox:
 | Harness | Local stdio servers | Hub & remote gateway servers |
 |---|---|---|
 | **Claude Code** | Yes (managed plugin `~/.claude/skills/mixtape-mcp`) | Yes (`headersHelper` reading private `headers.json`) |
+| **Claude Desktop** | Yes (`claude_desktop_config.json`) | Yes, via local `mxtp mcp-stdio [--server <name>]` stdio bridge (zero secrets in config, no public tunnel needed) |
 | **OpenCode** | Yes (`~/.config/opencode/opencode.jsonc`) | Yes (`{file:...}` token reference) |
 | **Pi** | Yes (`~/.pi/agent/mcp.json`) | Yes (`!cat` token file reference) |
 | **Codex** | Yes (`~/.codex/config.toml`) | Via `mxtp mcp-proxy <server\|all>` stdio bridge |
@@ -128,6 +129,7 @@ gateway_mode = "unified"
 When enabled, `mxtp` replaces per-server gateway entries with a single **`mixtape-gateway`** entry pointing at **`<hub>/gateway/all`** (alongside the built-in `mixtape` server):
 
 - **Claude Code, OpenCode, Pi:** native HTTP endpoint with private token-file auth.
+- **Claude Desktop:** automatic local stdio bridge via `~/.local/bin/mxtp mcp-stdio` (for `mixtape`) and `mxtp mcp-stdio --server <name>` (or `--server all` in unified mode) reading this machine's 0600 gateway token directly from disk — zero secrets in `claude_desktop_config.json` and no public tunnel required.
 - **Codex, Antigravity, T3 Code:** automatic stdio bridge via `~/.local/bin/mxtp mcp-proxy all` (and `mxtp mcp-proxy mixtape`) reading the 0600 gateway token directly from disk, so zero secrets ever touch agent configs.
 
 `/gateway/all` exposes four compact tools:

@@ -18,6 +18,7 @@
 //! named by id and copied as it is, leaving anything flagged or keyed for the owner.
 
 mod artifacts;
+mod context;
 pub(crate) mod read;
 mod review;
 mod schema;
@@ -208,17 +209,22 @@ async fn handle_request(
                 .map(str::trim)
                 .filter(|v| !v.is_empty() && v.len() <= 32 && v.is_ascii());
             let protocol_version = requested.unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let instructions = context::instructions(s).await;
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
                     "protocolVersion": protocol_version,
-                    "capabilities": { "tools": {} },
+                    "capabilities": {
+                        "tools": {},
+                        "prompts": {},
+                        "resources": {},
+                    },
                     "serverInfo": {
                         "name": BUILTIN_SERVER,
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Built-in Mixtape hub MCP server. Read skills, hooks, instructions, memory, MCP servers, and paired machines. Write tools commit to git on the hub with Mixtape-Change: mcp; while the owner's background sync is on, they reach the owner's machines on their own.",
+                    "instructions": instructions,
                 }
             })
         }
@@ -238,6 +244,10 @@ async fn handle_request(
             },
         }),
         Some("tools/call") => handle_tool_call(s, gw, machine, message, params).await,
+        Some("prompts/list") => context::handle_prompts_list(s, gw, machine, id).await,
+        Some("prompts/get") => context::handle_prompts_get(s, gw, machine, id, params).await,
+        Some("resources/list") => context::handle_resources_list(s, gw, machine, id).await,
+        Some("resources/read") => context::handle_resources_read(s, gw, machine, id, params).await,
         other => {
             let name = other.unwrap_or("");
             note(gw, machine, name, Some("method not found"));

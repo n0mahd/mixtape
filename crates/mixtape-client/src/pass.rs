@@ -1162,18 +1162,22 @@ fn summarise(
         .into_iter()
         .filter(|l| !l.kind.is_host())
         .collect();
-    let t3_touched = home.join(".t3").exists()
-        && done.iter().any(|a| match a {
-            Action::CreateLink { path, .. }
-            | Action::ReplaceLink { path, .. }
-            | Action::RemoveLink { path, .. }
-            | Action::WriteFile { path, .. }
-            | Action::RemoveFile { path, .. }
-            | Action::FileToLink { path, .. }
-            | Action::LinkToFile { path, .. } => path.starts_with(home.join(".t3")),
-            _ => false,
-        });
-    if agents.is_empty() && !t3_touched {
+    let touched_under = |dir: &str| {
+        home.join(dir).exists()
+            && done.iter().any(|a| match a {
+                Action::CreateLink { path, .. }
+                | Action::ReplaceLink { path, .. }
+                | Action::RemoveLink { path, .. }
+                | Action::WriteFile { path, .. }
+                | Action::RemoveFile { path, .. }
+                | Action::FileToLink { path, .. }
+                | Action::LinkToFile { path, .. } => path.starts_with(home.join(dir)),
+                _ => false,
+            })
+    };
+    let t3_touched = touched_under(".t3");
+    let claude_desktop_touched = touched_under(mixtape_harness::CLAUDE_DESKTOP_DIR);
+    if agents.is_empty() && !t3_touched && !claude_desktop_touched {
         return vec![format!(
             "Update {number} has nothing to link here: no agents are set up for this login yet. mxtp links them on its next run after you install one."
         )];
@@ -1188,6 +1192,9 @@ fn summarise(
     }
 
     let mut names: Vec<String> = agents.iter().map(|l| l.kind.to_string()).collect();
+    if claude_desktop_touched {
+        names.push(mixtape_core::kernel::HarnessKind::ClaudeDesktop.to_string());
+    }
     if t3_touched {
         names.push(mixtape_core::kernel::HarnessKind::T3.to_string());
     }

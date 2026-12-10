@@ -88,7 +88,7 @@ fn agent_folders() -> (BTreeSet<&'static str>, BTreeSet<&'static str>) {
     let mut top = BTreeSet::new();
     let mut config = BTreeSet::new();
     for l in mixtape_harness::layouts() {
-        if matches!(l.kind, HarnessKind::T3 | HarnessKind::Herdr) {
+        if l.kind.is_host() {
             continue;
         }
         let paths = l

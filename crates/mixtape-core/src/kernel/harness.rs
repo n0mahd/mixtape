@@ -22,6 +22,7 @@ pub enum HarnessKind {
     Kiro,
     T3,
     Herdr,
+    ClaudeDesktop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,7 +30,7 @@ pub enum HarnessKind {
 pub struct UnknownHarness(String);
 
 impl HarnessKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::OpenCode,
@@ -44,6 +45,7 @@ impl HarnessKind {
         Self::Kiro,
         Self::T3,
         Self::Herdr,
+        Self::ClaudeDesktop,
     ];
 
     /// The stable identifier used in files and URLs.
@@ -51,6 +53,7 @@ impl HarnessKind {
     pub const fn id(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
+            Self::ClaudeDesktop => "claude-desktop",
             Self::Codex => "codex",
             Self::OpenCode => "open-code",
             Self::Pi => "pi",
@@ -67,11 +70,12 @@ impl HarnessKind {
         }
     }
 
-    /// Hosts run other agents and load no skills or instructions of their own (T3 Code,
-    /// Herdr), so "every agent" never includes them.
+    /// Hosts and MCP-only desktop clients load no local skill/instruction/hook folders of
+    /// their own (T3 Code, Herdr, Claude Desktop), so "every agent" for folder-based skill
+    /// placements never includes them.
     #[must_use]
     pub const fn is_host(self) -> bool {
-        matches!(self, Self::T3 | Self::Herdr)
+        matches!(self, Self::T3 | Self::Herdr | Self::ClaudeDesktop)
     }
 
     /// Every harness that is an agent (not a host), for "every agent" choices.
@@ -84,6 +88,7 @@ impl HarnessKind {
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude Code",
+            Self::ClaudeDesktop => "Claude Desktop",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
             Self::Pi => "Pi",
