@@ -1,23 +1,46 @@
 import { View, div } from "gpui-kit";
-import { h_flex } from "gpui-base";
-import { layoutOptions } from "herdr";
+import { layoutOptions, props, theme } from "herdr";
+import { palette, trimBar } from "./kit.js";
+import { MixtapeSide } from "./side.js";
+import { MixtapeTabs } from "./tabs.js";
+import { MixtapePane } from "./pane.js";
 
-const BRAND_STRIPES = [
-  "#FF4436",
-  "#FF8A1F",
-  "#FFB800",
-  "#3DBE7A",
-  "#3EC6E0",
-];
+export default class MixtapeMod extends View {
+  init(p, cx) {
+    const o = props() ?? {};
+    if (o.hidden || o.part === "tabs") {
+      this.role = "tabs";
+      this.delegate = new MixtapeTabs();
+      this.delegate.init(p, cx);
+      return;
+    }
+    if (o.part === "pane") {
+      this.role = "pane";
+      this.delegate = new MixtapePane();
+      this.delegate.init(p, cx);
+      return;
+    }
+    if (
+      o.menu ||
+      o.part === "menu" ||
+      o.part === "top" ||
+      o.part === "spaces" ||
+      o.part === "agents" ||
+      o.part === "foot"
+    ) {
+      this.role = "side";
+      this.delegate = new MixtapeSide();
+      this.delegate.init(p, cx);
+      return;
+    }
+    this.role = "trim";
+  }
 
-export default class MixtapeBrandTrim extends View {
-  render() {
+  render(cx) {
+    if (this.delegate) return this.delegate.render(cx);
     if (layoutOptions().brand_trim === false) {
       return div().w_full().h(0);
     }
-    return h_flex()
-      .size_full()
-      .h(3)
-      .children(BRAND_STRIPES.map((color) => div().flex_1().h_full().bg(color)));
+    return trimBar(palette(theme()), 3);
   }
 }
