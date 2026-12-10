@@ -757,33 +757,44 @@ fn filter_item(f: &mixtape_core::catalog::mcp::HarnessFilter) -> toml_edit::Item
     toml_edit::value(t)
 }
 
-fn server_table(input: &ServerInput) -> toml_edit::Table {
-    use toml_edit::{Array, InlineTable, value};
-    let mut t = toml_edit::Table::new();
-    if !input.description.is_empty() {
-        t.insert("description", value(input.description.as_str()));
+fn insert_str_array(t: &mut toml_edit::Table, key: &str, items: &[String]) {
+    if !items.is_empty() {
+        let a: toml_edit::Array = items.iter().map(String::as_str).collect();
+        t.insert(key, toml_edit::value(a));
     }
-    t.insert("kind", value("local"));
-    t.insert("command", value(input.command.as_str()));
-    if !input.args.is_empty() {
-        let a: Array = input.args.iter().map(String::as_str).collect();
-        t.insert("args", value(a));
-    }
-    if !input.env.is_empty() {
-        let mut e = InlineTable::new();
-        for (k, v) in &input.env {
+}
+
+fn write_command_fields(
+    t: &mut toml_edit::Table,
+    command: &str,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    t.insert("command", toml_edit::value(command));
+    insert_str_array(t, "args", args);
+    if !env.is_empty() {
+        let mut e = toml_edit::InlineTable::new();
+        for (k, v) in env {
             e.insert(k, v.as_str().into());
         }
-        t.insert("env", value(e));
+        t.insert("env", toml_edit::value(e));
     }
-    if !input.requires.is_empty() {
-        let a: Array = input.requires.iter().map(String::as_str).collect();
-        t.insert("requires", value(a));
+}
+
+impl From<&ServerInput> for McpEdit {
+    fn from(input: &ServerInput) -> Self {
+        Self {
+            description: input.description.clone(),
+            harnesses: input.harnesses.clone(),
+            machines: None,
+            kind: McpEditKind::Local {
+                command: input.command.clone(),
+                args: input.args.clone(),
+                env: input.env.clone(),
+                requires: input.requires.clone(),
+            },
+        }
     }
-    if let Some(f) = &input.harnesses {
-        t.insert("harnesses", filter_item(f));
-    }
-    t
 }
 
 /// Checks one server as mxtp will, before anything is written.
@@ -791,22 +802,7 @@ fn server_table(input: &ServerInput) -> toml_edit::Table {
 /// # Errors
 /// The name isn't a slug, a value looks like a key, or the server is otherwise invalid.
 pub fn check_server(name: &str, input: &ServerInput) -> Result<(), EditRefused> {
-    let def = McpServerDef {
-        kind: mixtape_core::catalog::mcp::McpKind::Local,
-        command: input.command.clone(),
-        args: input.args.clone(),
-        env: input.env.clone(),
-        requires: input.requires.clone(),
-        machines: None,
-        harnesses: input.harnesses.clone(),
-        description: (!input.description.is_empty()).then(|| input.description.clone()),
-    };
-    LocalServer::new(name, def)
-        .map(|_| ())
-        .map_err(|e| match e {
-            McpError::Secret(_) => EditRefused(mixtape_core::catalog::secret::REFUSAL.to_owned()),
-            other @ McpError::Invalid(_) => EditRefused(format!("{}: {other}", shown_name(name))),
-        })
+    check_edit(name, &McpEdit::from(input))
 }
 
 /// Authentication configuration for a remote MCP server edited through the UI.
@@ -962,7 +958,7 @@ fn gateway_def_of(edit: &McpEdit) -> Option<GatewayDef> {
 }
 
 fn write_remote_auth(t: &mut toml_edit::Table, auth: &RemoteAuth) {
-    use toml_edit::{Array, value};
+    use toml_edit::value;
     match auth {
         RemoteAuth::None => {}
         RemoteAuth::Key { key, header } => {
@@ -984,31 +980,24 @@ fn write_remote_auth(t: &mut toml_edit::Table, auth: &RemoteAuth) {
             token_url,
         } => {
             t.insert("auth", value("oauth2"));
-            if let Some(k) = clean_opt(token_key.as_deref()) {
-                t.insert("key", value(k.as_str()));
+            for (field, raw) in [
+                ("key", token_key.as_deref()),
+                ("oauth_client_id", client_id.as_deref()),
+                ("oauth_client_secret", client_secret_key.as_deref()),
+                ("oauth_authorize_url", authorize_url.as_deref()),
+                ("oauth_token_url", token_url.as_deref()),
+            ] {
+                if let Some(v) = clean_opt(raw) {
+                    t.insert(field, value(v.as_str()));
+                }
             }
-            if !scopes.is_empty() {
-                let a: Array = scopes.iter().map(String::as_str).collect();
-                t.insert("oauth_scopes", value(a));
-            }
-            if let Some(cid) = clean_opt(client_id.as_deref()) {
-                t.insert("oauth_client_id", value(cid.as_str()));
-            }
-            if let Some(cs) = clean_opt(client_secret_key.as_deref()) {
-                t.insert("oauth_client_secret", value(cs.as_str()));
-            }
-            if let Some(au) = clean_opt(authorize_url.as_deref()) {
-                t.insert("oauth_authorize_url", value(au.as_str()));
-            }
-            if let Some(tu) = clean_opt(token_url.as_deref()) {
-                t.insert("oauth_token_url", value(tu.as_str()));
-            }
+            insert_str_array(t, "oauth_scopes", scopes);
         }
     }
 }
 
 fn edit_table(edit: &McpEdit) -> toml_edit::Table {
-    use toml_edit::{Array, InlineTable, value};
+    use toml_edit::{Array, value};
     let mut t = toml_edit::Table::new();
     if !edit.description.is_empty() {
         t.insert("description", value(edit.description.as_str()));
@@ -1021,22 +1010,8 @@ fn edit_table(edit: &McpEdit) -> toml_edit::Table {
             requires,
         } => {
             t.insert("kind", value("local"));
-            t.insert("command", value(command.as_str()));
-            if !args.is_empty() {
-                let a: Array = args.iter().map(String::as_str).collect();
-                t.insert("args", value(a));
-            }
-            if !env.is_empty() {
-                let mut e = InlineTable::new();
-                for (k, v) in env {
-                    e.insert(k, v.as_str().into());
-                }
-                t.insert("env", value(e));
-            }
-            if !requires.is_empty() {
-                let a: Array = requires.iter().map(String::as_str).collect();
-                t.insert("requires", value(a));
-            }
+            write_command_fields(&mut t, command, args, env);
+            insert_str_array(&mut t, "requires", requires);
         }
         McpEditKind::Remote {
             url,
@@ -1065,18 +1040,7 @@ fn edit_table(edit: &McpEdit) -> toml_edit::Table {
             approve_destructive,
         } => {
             t.insert("kind", value("hub"));
-            t.insert("command", value(command.as_str()));
-            if !args.is_empty() {
-                let a: Array = args.iter().map(String::as_str).collect();
-                t.insert("args", value(a));
-            }
-            if !env.is_empty() {
-                let mut e = InlineTable::new();
-                for (k, v) in env {
-                    e.insert(k, v.as_str().into());
-                }
-                t.insert("env", value(e));
-            }
+            write_command_fields(&mut t, command, args, env);
             if !network {
                 t.insert("network", value(false));
             }
@@ -1107,21 +1071,14 @@ fn write_gateway_policies(
     approve_tools: Option<&[String]>,
     approve_destructive: bool,
 ) {
-    use toml_edit::{Array, value};
-    if let Some(list) = tools
-        && !list.is_empty()
-    {
-        let a: Array = list.iter().map(String::as_str).collect();
-        t.insert("tools", value(a));
+    if let Some(list) = tools {
+        insert_str_array(t, "tools", list);
     }
-    if let Some(list) = approve_tools
-        && !list.is_empty()
-    {
-        let a: Array = list.iter().map(String::as_str).collect();
-        t.insert("approve_tools", value(a));
+    if let Some(list) = approve_tools {
+        insert_str_array(t, "approve_tools", list);
     }
     if approve_destructive {
-        t.insert("approve_destructive", value(true));
+        t.insert("approve_destructive", toml_edit::value(true));
     }
 }
 
@@ -1159,18 +1116,15 @@ pub fn check_edit(name: &str, edit: &McpEdit) -> Result<(), EditRefused> {
     LocalServer::new(name, def).map(|_| ()).map_err(map_err)
 }
 
-/// `text` with server `name` (local, remote, or hub) added or replaced in place, removing
-/// `old` when renamed. Comments elsewhere and the existing server's header comment stay.
-///
-/// # Errors
-/// Refused by [`check_edit`], holds a literal key, or `text` isn't valid editable TOML.
-pub fn upsert_server(
+fn insert_server_table(
     text: &str,
     old: Option<&str>,
     name: &str,
-    edit: &McpEdit,
+    mut table: toml_edit::Table,
+    duplicate_target: &str,
+    check_secret: bool,
+    expect_gateway: bool,
 ) -> Result<String, EditRefused> {
-    check_edit(name, edit)?;
     let mut doc = doc_of(text)?;
     if doc.get("servers").is_none() {
         let mut t = toml_edit::Table::new();
@@ -1187,10 +1141,9 @@ pub fn upsert_server(
         })?;
     if old != Some(name) && servers.contains_key(name) {
         return Err(EditRefused(format!(
-            "A server named {name} is already in Mixtape."
+            "A server named {name} is already in {duplicate_target}."
         )));
     }
-    let mut table = edit_table(edit);
     let at = old
         .and_then(|o| servers.get(o))
         .and_then(toml_edit::Item::as_table)
@@ -1204,23 +1157,22 @@ pub fn upsert_server(
     }
     servers.insert(name, toml_edit::Item::Table(table));
     let out = doc.to_string();
-    if holds_key(&out) {
+    if check_secret && holds_key(&out) {
         return Err(EditRefused(
             mixtape_core::catalog::secret::REFUSAL.to_owned(),
         ));
     }
     let list =
         parse_mcp(&out).map_err(|e| EditRefused(format!("mcp.toml wouldn't be valid: {e}")))?;
-    if let Some((_, why)) = list.problems.iter().find(|(n, _)| n == name) {
+    if check_secret && let Some((_, why)) = list.problems.iter().find(|(n, _)| n == name) {
         return Err(EditRefused(format!(
             "{name} wouldn't be valid in mcp.toml: {why}"
         )));
     }
-    let present = match &edit.kind {
-        McpEditKind::Local { .. } => list.servers.iter().any(|s| s.name.as_str() == name),
-        McpEditKind::Remote { .. } | McpEditKind::Hub { .. } => {
-            list.gateway.iter().any(|s| s.name.as_str() == name)
-        }
+    let present = if expect_gateway {
+        list.gateway.iter().any(|s| s.name.as_str() == name)
+    } else {
+        list.servers.iter().any(|s| s.name.as_str() == name)
     };
     if !present {
         return Err(EditRefused(format!(
@@ -1228,6 +1180,29 @@ pub fn upsert_server(
         )));
     }
     Ok(out)
+}
+
+/// `text` with server `name` (local, remote, or hub) added or replaced in place, removing
+/// `old` when renamed. Comments elsewhere and the existing server's header comment stay.
+///
+/// # Errors
+/// Refused by [`check_edit`], holds a literal key, or `text` isn't valid editable TOML.
+pub fn upsert_server(
+    text: &str,
+    old: Option<&str>,
+    name: &str,
+    edit: &McpEdit,
+) -> Result<String, EditRefused> {
+    check_edit(name, edit)?;
+    insert_server_table(
+        text,
+        old,
+        name,
+        edit_table(edit),
+        "Mixtape",
+        true,
+        !matches!(edit.kind, McpEditKind::Local { .. }),
+    )
 }
 
 fn doc_of(text: &str) -> Result<toml_edit::DocumentMut, EditRefused> {
@@ -1255,49 +1230,9 @@ pub fn set_server(
     name: &str,
     input: &ServerInput,
 ) -> Result<String, EditRefused> {
-    check_server(name, input)?;
-    let mut doc = doc_of(text)?;
-    if doc.get("servers").is_none() {
-        let mut t = toml_edit::Table::new();
-        t.set_implicit(true);
-        doc.insert("servers", toml_edit::Item::Table(t));
-    }
-    let servers = doc
-        .get_mut("servers")
-        .and_then(toml_edit::Item::as_table_mut)
-        .ok_or_else(|| {
-            EditRefused(
-                "`servers` in mcp.toml isn't a table, so Mixtape won't change it.".to_owned(),
-            )
-        })?;
-    if old != Some(name) && servers.contains_key(name) {
-        return Err(EditRefused(format!(
-            "A server named {name} is already in mcp.toml."
-        )));
-    }
-    let mut table = server_table(input);
-    let at = old
-        .and_then(|o| servers.get(o))
-        .and_then(toml_edit::Item::as_table)
-        .map(|t| (t.position(), t.decor().clone()));
-    if let Some(o) = old {
-        servers.remove(o);
-    }
-    if let Some((position, decor)) = at {
-        table.set_position(position);
-        *table.decor_mut() = decor;
-    }
-    servers.insert(name, toml_edit::Item::Table(table));
-    let out = doc.to_string();
-    // The whole file must still read as mxtp reads it, with this server valid.
-    let list =
-        parse_mcp(&out).map_err(|e| EditRefused(format!("mcp.toml wouldn't be valid: {e}")))?;
-    if !list.servers.iter().any(|s| s.name.as_str() == name) {
-        return Err(EditRefused(format!(
-            "{name} wouldn't be valid in mcp.toml."
-        )));
-    }
-    Ok(out)
+    let edit = McpEdit::from(input);
+    check_edit(name, &edit)?;
+    insert_server_table(text, old, name, edit_table(&edit), "mcp.toml", false, false)
 }
 
 /// `text` with a new hub or remote server `name` added at the end as `table`, as Bring in
@@ -1311,45 +1246,7 @@ pub fn add_gateway_server(
     name: &str,
     table: toml_edit::Table,
 ) -> Result<String, EditRefused> {
-    let mut doc = doc_of(text)?;
-    if doc.get("servers").is_none() {
-        let mut t = toml_edit::Table::new();
-        t.set_implicit(true);
-        doc.insert("servers", toml_edit::Item::Table(t));
-    }
-    let servers = doc
-        .get_mut("servers")
-        .and_then(toml_edit::Item::as_table_mut)
-        .ok_or_else(|| {
-            EditRefused(
-                "`servers` in mcp.toml isn't a table, so Mixtape won't change it.".to_owned(),
-            )
-        })?;
-    if servers.contains_key(name) {
-        return Err(EditRefused(format!(
-            "A server named {name} is already in mcp.toml."
-        )));
-    }
-    servers.insert(name, toml_edit::Item::Table(table));
-    let out = doc.to_string();
-    if holds_key(&out) {
-        return Err(EditRefused(
-            mixtape_core::catalog::secret::REFUSAL.to_owned(),
-        ));
-    }
-    let list =
-        parse_mcp(&out).map_err(|e| EditRefused(format!("mcp.toml wouldn't be valid: {e}")))?;
-    if let Some((_, why)) = list.problems.iter().find(|(n, _)| n == name) {
-        return Err(EditRefused(format!(
-            "{name} wouldn't be valid in mcp.toml: {why}"
-        )));
-    }
-    if !list.gateway.iter().any(|s| s.name.as_str() == name) {
-        return Err(EditRefused(format!(
-            "{name} wouldn't be valid in mcp.toml."
-        )));
-    }
-    Ok(out)
+    insert_server_table(text, None, name, table, "mcp.toml", true, true)
 }
 
 /// `text` without server `name`.

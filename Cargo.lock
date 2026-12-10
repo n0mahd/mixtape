@@ -2250,6 +2250,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -2259,10 +2260,10 @@ dependencies = [
  "cap-std",
  "crc32fast",
  "flate2",
+ "libc",
  "mixtape-core",
  "mixtape-git",
  "mixtape-harness",
- "mixtape-keystore",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2368,6 +2369,7 @@ version = "0.1.0"
 dependencies = [
  "age",
  "mixtape-core",
+ "mixtape-fs",
  "tempfile",
  "thiserror 2.0.21",
  "zeroize",
@@ -2378,9 +2380,9 @@ name = "mixtape-signer"
 version = "0.1.0"
 dependencies = [
  "mixtape-core",
+ "mixtape-fs",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "webauthn-rs",

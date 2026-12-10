@@ -5,7 +5,7 @@
 //!
 //! [`plan`] reads the server once and says exactly what will change; [`take_key`] reads it
 //! again when the owner confirms, and refuses if the file changed since. The key is held
-//! only in an [`mixtape_keystore::Secret`]. [`without_entry`] gives the agent's file without
+//! only in a [`mixtape_core::Secret`]. [`without_entry`] gives the agent's file without
 //! the server's entry, and [`without_key`] a copy of the file as it was with the key's
 //! value taken out and every other server's key hidden too, which is what is kept as the
 //! copy of the old file: no key is ever written anywhere new.
@@ -17,12 +17,12 @@
 
 use std::collections::BTreeMap;
 
+use mixtape_core::Secret;
 use mixtape_core::catalog::mcp_gateway::valid_key_name;
 use mixtape_core::catalog::secret::{
     HIDDEN, looks_secret, mask_args, secret_env, secret_in_command, secret_name,
 };
 use mixtape_core::kernel::HarnessKind;
-use mixtape_keystore::Secret;
 use serde_json::{Map, Value};
 
 /// What bringing the server in does, with no value in it.

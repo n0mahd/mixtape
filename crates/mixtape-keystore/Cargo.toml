@@ -7,13 +7,14 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# The keystore's files and backups (src/store.rs). Without it the crate is only
-# `Secret<T>`, for crates that carry a key but never store one (mixtape-fs, mxtp).
+# The keystore's files and backups (src/store.rs). Without it the crate only re-exports
+# `mixtape_core::Secret`, for callers that carry a key without pulling in `age`.
 default = ["store"]
-store = ["dep:age", "dep:mixtape-core", "dep:thiserror"]
+store = ["dep:age", "dep:mixtape-fs", "dep:thiserror"]
 
 [dependencies]
-mixtape-core = { path = "../mixtape-core", optional = true }
+mixtape-core = { path = "../mixtape-core" }
+mixtape-fs = { path = "../mixtape-fs", optional = true }
 # Pinned exactly: every stored key and every backup is an age file. Hybrid post-quantum
 # (ML-KEM-768 + X25519) for new hub identities, `legacy` for decrypting existing X25519
 # identities and encrypting backups to classical `age1…` recipients, and scrypt for

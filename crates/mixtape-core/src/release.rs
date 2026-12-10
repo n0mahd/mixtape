@@ -461,10 +461,7 @@ impl ClientBuild {
 /// Whether `text` is a SHA-256 in the form [`ClientBuild::sha256`] holds.
 #[must_use]
 pub fn is_sha256_hex(text: &str) -> bool {
-    text.len() == 64
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::hex::is_hex(text, 64)
 }
 
 /// The remote as machines may see it in an update. A user name alone is dropped from

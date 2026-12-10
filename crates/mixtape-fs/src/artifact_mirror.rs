@@ -18,13 +18,15 @@
 //! the caller names. A blob no version links to any more (one link left) is removed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, MetadataExt as _, OpenOptions, Permissions, PermissionsExt as _};
+use cap_std::fs::{Dir, MetadataExt as _, Permissions, PermissionsExt as _};
 use mixtape_core::artifacts::{BlobId, SiteSlug, VersionManifest, VersionNo};
 use sha2::{Digest as _, Sha256};
+
+use crate::atomic::{private_dir, write_in_dir};
 
 const BLOBS: &str = ".blobs";
 const ETAG: &str = ".etag";
@@ -107,17 +109,8 @@ impl Mirror {
     /// # Errors
     /// The folder can't be made or opened.
     pub fn open(root: &Path) -> io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        if !root.is_dir() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(root)?;
-        }
+        private_dir(root)?;
         let dir = Dir::open_ambient_dir(root, ambient_authority())?;
-        if dir.dir_metadata()?.mode() & 0o777 != 0o700 {
-            dir.set_permissions(".", Permissions::from_mode(0o700))?;
-        }
         if !dir.is_dir(BLOBS) {
             dir.create_dir(BLOBS)?;
         }
@@ -136,7 +129,7 @@ impl Mirror {
         {
             return Ok(());
         }
-        write_new(&self.dir, ETAG, etag.as_bytes(), 0o600)
+        write_in_dir(&self.dir, ETAG, etag.as_bytes(), Some(0o600))
     }
 
     #[must_use]
@@ -158,7 +151,7 @@ impl Mirror {
         if self.has_blob(id) {
             return Ok(());
         }
-        write_new(&self.dir, &blob_rel(id), bytes, 0o444)
+        write_in_dir(&self.dir, blob_rel(id), bytes, Some(0o444))
     }
 
     /// The manifest kept beside a version this mirror wrote.
@@ -273,11 +266,11 @@ impl Mirror {
             }
             if self.dir.hard_link(&blob, &self.dir, &rel).is_err() {
                 let bytes = self.dir.read(&blob)?;
-                write_new(&self.dir, &rel, &bytes, 0o444)?;
+                write_in_dir(&self.dir, &rel, &bytes, Some(0o444))?;
             }
         }
         let text = serde_json::to_vec_pretty(m).map_err(io::Error::other)?;
-        write_new(&self.dir, &manifest_rel(slug, m.version), &text, 0o444)?;
+        write_in_dir(&self.dir, manifest_rel(slug, m.version), &text, Some(0o444))?;
         // Rename while the staging folder is still writable (macOS APFS refuses renaming a
         // 0555 directory with EACCES), then seal every folder in the finished version to 0555.
         let dst = version_dir(slug, m.version);
@@ -496,34 +489,6 @@ impl Mirror {
         }
         Ok(freed)
     }
-}
-
-/// Writes a file whole under a temporary name, then renames it in, with `mode`.
-fn write_new(dir: &Dir, rel: &str, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let path = Path::new(rel);
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("no file name"))?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = dir.remove_file(&tmp);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    let result = (|| {
-        let mut f = dir.open_with(&tmp, &opts)?;
-        f.write_all(bytes)?;
-        f.set_permissions(Permissions::from_mode(mode))?;
-        f.sync_all()?;
-        dir.rename(&tmp, dir, path)
-    })();
-    if result.is_err() {
-        let _ = dir.remove_file(&tmp);
-    }
-    result
 }
 
 /// Makes every folder under `rel` (and `rel`) read-only: 0555, deepest first.

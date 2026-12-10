@@ -18,7 +18,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write as _};
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -35,11 +34,12 @@ use mixtape_core::artifacts::{
     Artifact, BlobId, Comment, Domain, DomainTarget, FileEntry, FilePath, FileSet, Publisher,
     ShareLink, SiteConfig, SiteSlug, Target, VersionManifest, VersionNo, Visibility, limits, mime,
 };
+use mixtape_core::hex::hex_encode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 
-use crate::atomic::persist_stream;
+use crate::atomic::{persist_stream, private_dir, write_in_dir};
 
 const MAX_DRAFTS: usize = 8;
 const DRAFT_TTL: Duration = Duration::from_hours(1);
@@ -104,14 +104,6 @@ fn blob_rel(id: &BlobId) -> String {
     format!("blobs/{}/{hex}", &hex[..2])
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
 impl FsArtifactStore {
     /// Opens (or makes) the store at `root`. `new_key` becomes `grant.key` when there is
     /// none yet (the caller passes fresh randomness; this crate has none of its own).
@@ -119,11 +111,7 @@ impl FsArtifactStore {
     /// # Errors
     /// The folder can't be made or read.
     pub fn open(root: &Path, quota: u64, new_key: [u8; 32]) -> io::Result<Self> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root)?;
-        std::fs::set_permissions(root, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        private_dir(root)?;
         let dir = Dir::open_ambient_dir(root, ambient_authority())?;
         for d in ["blobs", "sites", "trash", "tmp"] {
             dir.create_dir_all(d)?;
@@ -141,7 +129,7 @@ impl FsArtifactStore {
                 a
             }
             _ => {
-                write_file(&dir, "grant.key", &new_key, 0o600)?;
+                write_in_dir(&dir, "grant.key", &new_key, Some(0o600))?;
                 new_key
             }
         };
@@ -173,7 +161,12 @@ impl FsArtifactStore {
 
     fn bump(&self) {
         let g = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = write_file(&self.dir, "generation", g.to_string().as_bytes(), 0o600);
+        let _ = write_in_dir(
+            &self.dir,
+            "generation",
+            g.to_string().as_bytes(),
+            Some(0o600),
+        );
     }
 
     /// A fresh id: unguessable enough for drafts and comments (the grant key is secret).
@@ -189,7 +182,7 @@ impl FsArtifactStore {
                 .to_le_bytes(),
         );
         let d: [u8; 32] = h.finalize().into();
-        format!("{prefix}{}", hex(&d[..12]))
+        format!("{prefix}{}", hex_encode(&d[..12]))
     }
 
     fn read_json<T: DeserializeOwned>(&self, rel: &str) -> Result<Option<T>, StoreError> {
@@ -204,7 +197,7 @@ impl FsArtifactStore {
 
     fn write_json<T: Serialize>(&self, rel: &str, v: &T) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(v).map_err(|e| StoreError::Io(e.to_string()))?;
-        write_file(&self.dir, rel, &bytes, 0o600).map_err(|e| io_err(&e))
+        write_in_dir(&self.dir, rel, &bytes, Some(0o600)).map_err(|e| io_err(&e))
     }
 
     fn site_rel(slug: &SiteSlug) -> String {
@@ -414,35 +407,6 @@ fn secret_line(bytes: &[u8]) -> Option<usize> {
         .first()
         .and_then(|n| starts.get(n - 1).copied())
 }
-
-fn write_file(dir: &Dir, rel: &str, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let path = Path::new(rel);
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("no file name"))?;
-    let tmp = parent.join(format!(
-        ".{}.mixtape-{}-{}",
-        name.to_string_lossy(),
-        std::process::id(),
-        TMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    let result = (|| {
-        let mut f = dir.open_with(&tmp, &opts)?;
-        f.write_all(bytes)?;
-        f.set_permissions(Permissions::from_mode(mode))?;
-        f.sync_all()?;
-        dir.rename(&tmp, dir, path)
-    })();
-    if result.is_err() {
-        let _ = dir.remove_file(&tmp);
-    }
-    result
-}
-
-static TMP: AtomicU64 = AtomicU64::new(0);
 
 /// Checks a title or description: plain text of at most `max` characters.
 fn clean_text(s: &str, max: usize, what: &str) -> Result<String, StoreError> {

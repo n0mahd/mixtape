@@ -296,11 +296,7 @@ impl Tree {
             h.update((f.bytes.len() as u64).to_le_bytes());
             h.update(&f.bytes);
         }
-        h.finalize().iter().fold(String::new(), |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+        mixtape_core::hex::hex_encode(&h.finalize())
     }
 
     /// The fingerprint only when the folder holds nothing but plain files and folders.

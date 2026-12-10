@@ -5,16 +5,14 @@
 //! crate runs the WebAuthn ceremonies; sessions and HTTP are the web layer's job.
 
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod setup;
 
 use mixtape_core::release::KeyAlg;
+use mixtape_fs::atomic::{private_dir, write_private};
 use serde::{Deserialize, Serialize};
 pub use webauthn_rs::prelude::{
     CreationChallengeResponse, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
@@ -71,53 +69,6 @@ struct StoredKey {
     #[serde(default)]
     sign_count: u32,
     passkey: Passkey,
-}
-
-/// Tells one writer's temp file from another's within this process.
-static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// Writes `bytes` to `path` (mode 0600) through a fresh temp file beside it and a rename,
-/// as `mixtape_fs::atomic` does (this crate sits below it): the temp is new
-/// (`create_new`, so never through a link or into another writer's temp), synced, renamed
-/// over `path`, and the folder is synced so the rename survives a power cut. A failed
-/// write removes its temp file.
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{name}.mixtape-{}-{n}", std::process::id()));
-    let result = (|| {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        // Best effort: the file is written either way.
-        if let Some(dir) = path.parent()
-            && let Ok(d) = fs::File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// Makes the hub's state folder (0700), and narrows an existing one to 0700 as well, as
-/// `Keystore::open` does for its folder: it holds the passkeys, sessions' secrets and the
-/// background sync key.
-pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
 const fn yes() -> bool {

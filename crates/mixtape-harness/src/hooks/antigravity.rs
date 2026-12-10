@@ -4,7 +4,7 @@
 use mixtape_core::catalog::HookEvent;
 use serde_json::{Map, Value};
 
-use super::{ManagedHook, handler, shell_quote};
+use super::{ManagedHook, handler, matcher_group, shell_quote};
 use crate::change::{Change, FormatError};
 use crate::json::{finish, parse_object};
 
@@ -32,13 +32,7 @@ fn is_tool_event(event: HookEvent) -> bool {
 fn spec(hook: &ManagedHook, event: &str) -> Value {
     let h = handler(hook, shell_quote(&hook.script));
     let list = if is_tool_event(hook.event) {
-        let mut g = Map::new();
-        g.insert(
-            "matcher".into(),
-            hook.matcher.clone().unwrap_or_else(|| "*".into()).into(),
-        );
-        g.insert("hooks".into(), Value::Array(vec![h]));
-        Value::Object(g)
+        matcher_group(Some(hook.matcher.clone().unwrap_or_else(|| "*".into())), h)
     } else {
         h
     };

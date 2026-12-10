@@ -42,6 +42,10 @@ const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// Chunk size when streaming HTTP request/response bodies through the tunnel.
 pub const BODY_CHUNK_SIZE: usize = 64 * 1024;
+/// Outbound WebSocket frame queue depth per tunnel connection.
+pub const WS_OUTBOX_CAP: usize = 256;
+/// Grace period to flush a Close frame and drain the writer task on shutdown.
+pub const WRITER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Timeout for TCP connect, TLS handshake, and HTTP/1.1 WebSocket upgrade.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -234,73 +238,56 @@ pub enum TunnelFrame {
 }
 
 impl TunnelFrame {
+    fn encode_bytes(tag: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(tag);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn encode_head<T: Serialize>(
+        tag: u8,
+        id: u32,
+        head: &T,
+        limit_msg: &'static str,
+    ) -> io::Result<Vec<u8>> {
+        let json =
+            serde_json::to_vec(head).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if json.len() > MAX_HEAD_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, limit_msg));
+        }
+        Ok(Self::encode_bytes(tag, id, &json))
+    }
+
     /// Encodes the frame as `[tag: u8][stream_id: u32 BE][payload...]`.
     ///
     /// # Errors
     /// Header JSON serialization fails or exceeds [`MAX_HEAD_BYTES`].
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        let mut out = Vec::new();
         match self {
-            Self::ReqHead { id, head } => {
-                let json = serde_json::to_vec(head)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                if json.len() > MAX_HEAD_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "request headers exceed tunnel limit",
-                    ));
-                }
-                out.reserve(5 + json.len());
-                out.push(TAG_REQ_HEAD);
-                out.extend_from_slice(&id.to_be_bytes());
-                out.extend_from_slice(&json);
-            }
-            Self::ReqBody { id, data } => {
-                out.reserve(5 + data.len());
-                out.push(TAG_REQ_BODY);
-                out.extend_from_slice(&id.to_be_bytes());
-                out.extend_from_slice(data);
-            }
-            Self::ReqEnd { id } => {
-                out.reserve(5);
-                out.push(TAG_REQ_END);
-                out.extend_from_slice(&id.to_be_bytes());
-            }
-            Self::ResHead { id, head } => {
-                let json = serde_json::to_vec(head)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                if json.len() > MAX_HEAD_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "response headers exceed tunnel limit",
-                    ));
-                }
-                out.reserve(5 + json.len());
-                out.push(TAG_RES_HEAD);
-                out.extend_from_slice(&id.to_be_bytes());
-                out.extend_from_slice(&json);
-            }
-            Self::ResBody { id, data } => {
-                out.reserve(5 + data.len());
-                out.push(TAG_RES_BODY);
-                out.extend_from_slice(&id.to_be_bytes());
-                out.extend_from_slice(data);
-            }
-            Self::ResEnd { id } => {
-                out.reserve(5);
-                out.push(TAG_RES_END);
-                out.extend_from_slice(&id.to_be_bytes());
-            }
+            Self::ReqHead { id, head } => Self::encode_head(
+                TAG_REQ_HEAD,
+                *id,
+                head,
+                "request headers exceed tunnel limit",
+            ),
+            Self::ReqBody { id, data } => Ok(Self::encode_bytes(TAG_REQ_BODY, *id, data)),
+            Self::ReqEnd { id } => Ok(Self::encode_bytes(TAG_REQ_END, *id, &[])),
+            Self::ResHead { id, head } => Self::encode_head(
+                TAG_RES_HEAD,
+                *id,
+                head,
+                "response headers exceed tunnel limit",
+            ),
+            Self::ResBody { id, data } => Ok(Self::encode_bytes(TAG_RES_BODY, *id, data)),
+            Self::ResEnd { id } => Ok(Self::encode_bytes(TAG_RES_END, *id, &[])),
             Self::Rst { id, reason } => {
                 let bytes = reason.as_bytes();
                 let take = bytes.len().min(256);
-                out.reserve(5 + take);
-                out.push(TAG_RST);
-                out.extend_from_slice(&id.to_be_bytes());
-                out.extend_from_slice(&bytes[..take]);
+                Ok(Self::encode_bytes(TAG_RST, *id, &bytes[..take]))
             }
         }
-        Ok(out)
     }
 
     /// Decodes a binary WebSocket message into a [`TunnelFrame`].
@@ -691,6 +678,102 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
     pub async fn write_close(&mut self) -> io::Result<()> {
         self.write_frame(OP_CLOSE, &[]).await
     }
+}
+
+/// Outbound message queued to the shared WebSocket writer task.
+#[derive(Debug)]
+pub enum WsOutbound {
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close,
+}
+
+/// Spawns a bounded background writer task driving `ws_tx` from an `mpsc` outbox.
+#[must_use]
+pub fn spawn_ws_writer<W: AsyncWrite + Unpin + Send + 'static>(
+    mut ws_tx: WsWriter<W>,
+    cap: usize,
+) -> (
+    tokio::sync::mpsc::Sender<WsOutbound>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WsOutbound>(cap);
+    let task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let res = match msg {
+                WsOutbound::Binary(bytes) => ws_tx.write_binary(&bytes).await,
+                WsOutbound::Ping(payload) => ws_tx.write_ping(&payload).await,
+                WsOutbound::Pong(payload) => ws_tx.write_pong(&payload).await,
+                WsOutbound::Close => {
+                    let _ = ws_tx.write_close().await;
+                    break;
+                }
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+    });
+    (out_tx, task)
+}
+
+/// Best-effort close frame via `try_send` (so a full outbox never hangs shutdown) and
+/// bounded graceful writer drain, aborting the writer task if the TCP socket is stalled.
+pub async fn close_and_shutdown_writer(
+    out_tx: tokio::sync::mpsc::Sender<WsOutbound>,
+    mut writer_task: tokio::task::JoinHandle<()>,
+    grace: Duration,
+    send_close: bool,
+) {
+    if send_close {
+        let _ = out_tx.try_send(WsOutbound::Close);
+    }
+    drop(out_tx);
+    if tokio::time::timeout(grace, &mut writer_task).await.is_err() {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
+}
+
+/// Encodes `frame` and awaits delivery to the outbound WebSocket queue. Returns `false` if
+/// encoding fails or the writer channel is closed.
+pub async fn send_frame(
+    out_tx: &tokio::sync::mpsc::Sender<WsOutbound>,
+    frame: &TunnelFrame,
+) -> bool {
+    let Ok(encoded) = frame.encode() else {
+        return false;
+    };
+    out_tx.send(WsOutbound::Binary(encoded)).await.is_ok()
+}
+
+/// Non-blocking best-effort `Rst` frame enqueue (never blocks the shared reader loop).
+pub fn try_send_rst(out_tx: &tokio::sync::mpsc::Sender<WsOutbound>, id: u32, reason: &str) {
+    if let Ok(encoded) = (TunnelFrame::Rst {
+        id,
+        reason: reason.to_owned(),
+    })
+    .encode()
+    {
+        let _ = out_tx.try_send(WsOutbound::Binary(encoded));
+    }
+}
+
+/// Awaits delivery of an `Rst` frame on the outbound WebSocket queue.
+pub async fn send_rst(
+    out_tx: &tokio::sync::mpsc::Sender<WsOutbound>,
+    id: u32,
+    reason: impl Into<String>,
+) {
+    let _ = send_frame(
+        out_tx,
+        &TunnelFrame::Rst {
+            id,
+            reason: reason.into(),
+        },
+    )
+    .await;
 }
 
 /// Errors returned while connecting a hub to a relay server.

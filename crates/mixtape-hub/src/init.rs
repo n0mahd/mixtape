@@ -459,4 +459,44 @@ mod tests {
         let err = run_init(tmp.path(), &args).unwrap_err();
         assert!(err.contains("--force"), "{err}");
     }
+
+    #[test]
+    fn run_init_preserves_existing_parent_dir_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("existing-parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config_path = parent.join("hub.toml");
+        let knowledge_path = tmp.path().join("Knowledge");
+
+        let args: Vec<String> = [
+            "--local",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--knowledge",
+            knowledge_path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let report = run_init(tmp.path(), &args).unwrap();
+        assert_eq!(report.config_path, config_path);
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "existing parent directory mode must not be narrowed by run_init"
+        );
+        assert_eq!(
+            std::fs::metadata(&config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "hub.toml must remain mode 0600"
+        );
+    }
 }

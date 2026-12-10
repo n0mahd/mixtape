@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::{McpEntry, stdio_object};
 use crate::FormatError;
+use crate::json::encode_pretty;
 
 /// The plugin's name and its folder's name in Claude's skills folder.
 pub const CLAUDE_PLUGIN: &str = "mixtape-mcp";
@@ -62,12 +63,6 @@ fn version_of(manifest: Option<&[u8]>) -> u64 {
         .unwrap_or(0)
 }
 
-fn pretty(v: &Value) -> Result<Vec<u8>, FormatError> {
-    let mut bytes = serde_json::to_vec_pretty(v)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
 /// The plugin for `servers`, given the folder's current files (`None` where missing).
 /// The caller has checked that an existing folder is Mixtape's ([`is_mixtape_plugin`]).
 ///
@@ -89,12 +84,12 @@ pub fn claude_plugin(
         .iter()
         .map(|s| (s.name.as_str().to_owned(), stdio_object(s, true)))
         .collect();
-    let wanted = pretty(&json!({ "mcpServers": list }))?;
+    let wanted = encode_pretty(&json!({ "mcpServers": list }))?;
     let servers_change = current != Some(wanted.as_slice());
     let version = version_of(manifest)
         .max(1)
         .saturating_add(u64::from(servers_change && manifest.is_some()));
-    let wanted_manifest = pretty(&json!({
+    let wanted_manifest = encode_pretty(&json!({
         "name": CLAUDE_PLUGIN,
         "description": DESCRIPTION,
         "version": format!("{version}.0.0"),

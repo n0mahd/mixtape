@@ -267,9 +267,9 @@ skills work about to land):
    `distribute.rs` are over 1,500 each and hold four or more jobs apiece.
 3. Retired (decision "Unified hook validation, data-driven MCP schema, single commit
    pipeline, and auth extractors"): the editor's save goes through `mixtape_fs::change`
-   like every other change. Left: `mixtape-keystore` and `mixtape-signer` keep their own
-   temp-file-and-rename writers (they don't depend on `mixtape-fs`), and the grant check
-   of decision 0038 is still called by hand after the session extractor.
+   like every other change, and `mixtape-keystore` and `mixtape-signer` now use
+   `mixtape_fs::atomic`. Left: the grant check of decision 0038 is still called by hand
+   after the session extractor.
 4. Retired (same decision): handlers take `change::Owner` (passkey session and CSRF) or
    `admin_api`'s `Cli` (CLI token) as extractors; the passkey ceremonies in `edit.rs`
    and the editor's save, whose refusal keeps the owner's text, still check by hand.
@@ -279,15 +279,11 @@ skills work about to land):
 6. Planned protections the architecture page lists as not built: builds signed with a
    separate key (machines already take a new mxtp only by a passkey-signed digest). (Tailscale WhoIs is no longer planned: it can't tie a request to a
    peer over a Unix socket. The hub checks the socket peer's user id instead.)
-7. One rule, four copies: whole private files are written atomically by
-   `mixtape_fs::atomic`, and again by small local copies in `mixtape-keystore` and
-   `mixtape-signer`, which sit below `mixtape-fs` (decision 0109). A tiny shared crate,
-   or moving the rule down into `mixtape-keystore`, would make it one. Cookie sync's vault
-   (`crates/mixtape-keystore/src/vault.rs`, decision 0110) is a third writer of age files
-   in `mixtape-keystore` (keys, export bundles, vault entries); it shares the keystore's
-   local copy. The artifact store (`crates/mixtape-fs/src/artifacts/store.rs`, decision
-   0111) adds a fourth: its own temp-and-rename inside its cap-std folder handle, since
-   `mixtape_fs::atomic` takes paths. A `Dir`-based form of `atomic` would fold it back.
+7. Retired: whole private files and `cap-std` directory writes are now consolidated in
+   `mixtape_fs::atomic` (`write_atomic`, `write_private`, `private_dir`, `write_in_dir`),
+   shared by `mixtape-fs`, `mixtape-keystore`, `mixtape-signer`, and `mixtape-hub`, with
+   `Secret<T>` moved to `mixtape-core` so `mixtape-fs` no longer depends on
+   `mixtape-keystore`.
 
 Then the standing items:
 - mxtp runs every minute (decision 0042), and also at once when `mxtp wake` hears

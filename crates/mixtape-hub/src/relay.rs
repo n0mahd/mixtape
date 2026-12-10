@@ -33,8 +33,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::tunnel_ws::{
     BODY_CHUNK_SIZE, HEALTH_PATH, MAX_TOKEN_BYTES, ReqHead, ResHead, SUBDOMAIN_HEADER, TUNNEL_PATH,
-    TunnelFrame, WsEvent, accept_key, filter_request_headers, filter_response_headers,
-    header_contains_token, is_valid_subdomain, split_ws,
+    TunnelFrame, WRITER_SHUTDOWN_GRACE, WS_OUTBOX_CAP, WsEvent, WsOutbound, accept_key,
+    close_and_shutdown_writer, filter_request_headers, filter_response_headers,
+    header_contains_token, is_valid_subdomain, send_frame, spawn_ws_writer, split_ws, try_send_rst,
 };
 
 /// Default loopback bind address for `mxtp relay`.
@@ -43,8 +44,6 @@ pub const DEFAULT_RELAY_BIND: &str = "127.0.0.1:8443";
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Default maximum concurrent streams per connected hub.
 pub const DEFAULT_MAX_STREAMS: usize = 128;
-/// Outbound WebSocket frame queue per hub tunnel.
-const WS_OUTBOX_CAP: usize = 256;
 /// Per-stream response body chunk queue depth.
 const RES_BODY_CAP: usize = 32;
 
@@ -87,14 +86,7 @@ struct TokensFile {
 /// Computes `sha256:<64-lowercase-hex>` for a raw tunnel bearer token.
 #[must_use]
 pub fn hash_token_hex(raw: &str) -> String {
-    let digest: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
-    let mut out = String::with_capacity(7 + 64);
-    out.push_str("sha256:");
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    format!("sha256:{}", mixtape_fs::sha256_hex(raw.as_bytes()))
 }
 
 /// Parses a 64-character hex SHA-256 digest (with optional `sha256:` prefix).
@@ -109,13 +101,8 @@ pub fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
             hex.len()
         ));
     }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let pair = &hex[i * 2..i * 2 + 2];
-        *slot = u8::from_str_radix(pair, 16)
-            .map_err(|_| format!("invalid hex byte {pair:?} in SHA-256 digest"))?;
-    }
-    Ok(out)
+    mixtape_core::hex::hex_decode_32(hex)
+        .ok_or_else(|| "invalid hex character in SHA-256 digest".to_owned())
 }
 
 impl TokenStore {
@@ -303,13 +290,6 @@ fn subdomain_from_host(host_header: &str, base_domain: &str) -> Option<String> {
     is_valid_subdomain(&slug).then_some(slug)
 }
 
-enum RelayOutbound {
-    Binary(Vec<u8>),
-    Ping(Vec<u8>),
-    Pong(Vec<u8>),
-    Close,
-}
-
 struct StreamSink {
     head_tx: Option<oneshot::Sender<Result<ResHead, String>>>,
     body_tx: mpsc::Sender<Result<Bytes, io::Error>>,
@@ -318,7 +298,7 @@ struct StreamSink {
 struct ActiveTunnel {
     conn_id: u64,
     next_stream_id: AtomicU32,
-    out_tx: mpsc::Sender<RelayOutbound>,
+    out_tx: mpsc::Sender<WsOutbound>,
     streams: Mutex<HashMap<u32, StreamSink>>,
     permits: Arc<Semaphore>,
     close_tx: watch::Sender<bool>,
@@ -390,7 +370,7 @@ impl RelayState {
             .insert(subdomain.to_owned(), tunnel);
         if let Some(old) = prev {
             let _ = old.close_tx.send(true);
-            let _ = old.out_tx.try_send(RelayOutbound::Close);
+            let _ = old.out_tx.try_send(WsOutbound::Close);
             old.fail_all("superseded by new hub connection");
         }
     }
@@ -441,7 +421,7 @@ pub async fn serve(
         .collect();
     for t in active {
         let _ = t.close_tx.send(true);
-        let _ = t.out_tx.try_send(RelayOutbound::Close);
+        let _ = t.out_tx.try_send(WsOutbound::Close);
         t.fail_all("relay shutting down");
     }
     res
@@ -558,8 +538,8 @@ async fn run_tunnel_connection(
     upgraded: hyper::upgrade::Upgraded,
 ) {
     let io = hyper_util::rt::TokioIo::new(upgraded);
-    let (mut ws_rx, mut ws_tx) = split_ws(io, false);
-    let (out_tx, mut out_rx) = mpsc::channel::<RelayOutbound>(WS_OUTBOX_CAP);
+    let (mut ws_rx, ws_tx) = split_ws(io, false);
+    let (out_tx, writer_task) = spawn_ws_writer(ws_tx, WS_OUTBOX_CAP);
     let (close_tx, mut close_rx) = watch::channel(false);
     let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let tunnel = Arc::new(ActiveTunnel {
@@ -573,23 +553,6 @@ async fn run_tunnel_connection(
     state.register_tunnel(&subdomain, Arc::clone(&tunnel));
     tracing::info!("hub tunnel online: {subdomain} (conn #{conn_id})");
 
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let res = match msg {
-                RelayOutbound::Binary(bytes) => ws_tx.write_binary(&bytes).await,
-                RelayOutbound::Ping(p) => ws_tx.write_ping(&p).await,
-                RelayOutbound::Pong(p) => ws_tx.write_pong(&p).await,
-                RelayOutbound::Close => {
-                    let _ = ws_tx.write_close().await;
-                    break;
-                }
-            };
-            if res.is_err() {
-                break;
-            }
-        }
-    });
-
     let mut ping_tick = tokio::time::interval(state.config.ping_interval);
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate first tick.
@@ -601,7 +564,7 @@ async fn run_tunnel_connection(
             ev = ws_rx.next_event() => {
                 match ev {
                     Ok(Some(WsEvent::Ping(p))) => {
-                        let _ = out_tx.try_send(RelayOutbound::Pong(p));
+                        let _ = out_tx.try_send(WsOutbound::Pong(p));
                     }
                     Ok(Some(WsEvent::Pong(_))) => {
                         awaiting_pong = None;
@@ -647,7 +610,7 @@ async fn run_tunnel_connection(
     state.unregister_if_same(&subdomain, conn_id);
     tunnel.fail_all("hub tunnel disconnected");
     drop(tunnel);
-    close_and_shutdown_writer(out_tx, writer_task, Duration::from_secs(2)).await;
+    close_and_shutdown_writer(out_tx, writer_task, WRITER_SHUTDOWN_GRACE, true).await;
     tracing::info!("hub tunnel offline: {subdomain} (conn #{conn_id})");
 }
 
@@ -668,7 +631,7 @@ enum PingTickOutcome {
 /// writer channel is closed; a temporarily full outbox (e.g. a sustained slow-uplink
 /// upload) keeps the tunnel open and lets `pong_timeout` decide whether the peer is dead.
 fn handle_ping_tick(
-    out_tx: &mpsc::Sender<RelayOutbound>,
+    out_tx: &mpsc::Sender<WsOutbound>,
     awaiting_pong: &mut Option<PingState>,
     pong_timeout: Duration,
     now: Instant,
@@ -680,7 +643,7 @@ fn handle_ping_tick(
     }
     if awaiting_pong.is_none_or(|state| !state.sent) {
         let awaiting_since = awaiting_pong.map_or(now, |state| state.awaiting_since);
-        match out_tx.try_send(RelayOutbound::Ping(b"mx".to_vec())) {
+        match out_tx.try_send(WsOutbound::Ping(b"mx".to_vec())) {
             Ok(()) => {
                 *awaiting_pong = Some(PingState {
                     awaiting_since,
@@ -701,32 +664,6 @@ fn handle_ping_tick(
     PingTickOutcome::Continue
 }
 
-/// Best-effort close frame and bounded graceful writer drain, aborting the writer task if
-/// the underlying TCP socket is stalled/half-open.
-async fn close_and_shutdown_writer(
-    out_tx: mpsc::Sender<RelayOutbound>,
-    mut writer_task: tokio::task::JoinHandle<()>,
-    grace: Duration,
-) {
-    let _ = out_tx.try_send(RelayOutbound::Close);
-    drop(out_tx);
-    if tokio::time::timeout(grace, &mut writer_task).await.is_err() {
-        writer_task.abort();
-        let _ = writer_task.await;
-    }
-}
-
-fn send_rst_only(out_tx: &mpsc::Sender<RelayOutbound>, id: u32, reason: &str) {
-    if let Ok(encoded) = (TunnelFrame::Rst {
-        id,
-        reason: reason.to_owned(),
-    })
-    .encode()
-    {
-        let _ = out_tx.try_send(RelayOutbound::Binary(encoded));
-    }
-}
-
 /// Dispatches one frame received from the hub without ever awaiting on a per-stream or
 /// outbox channel: a stalled consumer resets only its own stream and never blocks the
 /// shared tunnel reader loop.
@@ -743,7 +680,7 @@ fn dispatch_hub_frame(tunnel: &ActiveTunnel, frame: TunnelFrame) {
             if let Some(tx) = tx {
                 let _ = tx.send(Ok(head));
             } else {
-                send_rst_only(&tunnel.out_tx, id, "unknown stream");
+                try_send_rst(&tunnel.out_tx, id, "unknown stream");
             }
         }
         TunnelFrame::ResBody { id, data } => {
@@ -757,18 +694,18 @@ fn dispatch_hub_frame(tunnel: &ActiveTunnel, frame: TunnelFrame) {
             let Some(tx) = tx else {
                 // If an earlier Rst was dropped when out_tx was saturated, re-signal Rst
                 // immediately so the hub stops streaming into an abandoned slot.
-                send_rst_only(&tunnel.out_tx, id, "unknown stream");
+                try_send_rst(&tunnel.out_tx, id, "unknown stream");
                 return;
             };
             match tx.try_send(Ok(Bytes::from(data))) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tunnel.remove_stream(id);
-                    send_rst_only(&tunnel.out_tx, id, "slow client");
+                    try_send_rst(&tunnel.out_tx, id, "slow client");
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     tunnel.remove_stream(id);
-                    send_rst_only(&tunnel.out_tx, id, "client disconnected");
+                    try_send_rst(&tunnel.out_tx, id, "client disconnected");
                 }
             }
         }
@@ -847,15 +784,7 @@ impl Stream for TunnelResponseStream {
 impl Drop for TunnelResponseStream {
     fn drop(&mut self) {
         if !self.finished {
-            self.tunnel.remove_stream(self.id);
-            if let Ok(encoded) = (TunnelFrame::Rst {
-                id: self.id,
-                reason: "client closed".to_owned(),
-            })
-            .encode()
-            {
-                let _ = self.tunnel.out_tx.try_send(RelayOutbound::Binary(encoded));
-            }
+            send_rst(&self.tunnel, self.id, "client closed");
         }
     }
 }
@@ -891,28 +820,20 @@ async fn stream_request_body(
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
         }
         for slice in data.chunks(BODY_CHUNK_SIZE) {
-            if let Ok(encoded) = (TunnelFrame::ReqBody {
-                id,
-                data: slice.to_vec(),
-            })
-            .encode()
-                && tunnel
-                    .out_tx
-                    .send(RelayOutbound::Binary(encoded))
-                    .await
-                    .is_err()
+            if !send_frame(
+                &tunnel.out_tx,
+                &TunnelFrame::ReqBody {
+                    id,
+                    data: slice.to_vec(),
+                },
+            )
+            .await
             {
                 return Err((StatusCode::BAD_GATEWAY, "hub tunnel closed"));
             }
         }
     }
-    if let Ok(end_encoded) = (TunnelFrame::ReqEnd { id }).encode()
-        && tunnel
-            .out_tx
-            .send(RelayOutbound::Binary(end_encoded))
-            .await
-            .is_err()
-    {
+    if !send_frame(&tunnel.out_tx, &TunnelFrame::ReqEnd { id }).await {
         return Err((StatusCode::BAD_GATEWAY, "hub tunnel closed"));
     }
     Ok(())
@@ -920,7 +841,7 @@ async fn stream_request_body(
 
 fn send_rst(tunnel: &ActiveTunnel, id: u32, reason: &str) {
     tunnel.remove_stream(id);
-    send_rst_only(&tunnel.out_tx, id, reason);
+    try_send_rst(&tunnel.out_tx, id, reason);
 }
 
 fn build_tunnel_response(
@@ -1031,7 +952,7 @@ async fn forward_http(state: Arc<RelayState>, req: Request) -> Response {
     };
     if tunnel
         .out_tx
-        .send(RelayOutbound::Binary(head_encoded))
+        .send(WsOutbound::Binary(head_encoded))
         .await
         .is_err()
     {
@@ -1358,7 +1279,7 @@ mod tests {
             },
         );
         let msg = out_rx.try_recv().expect("must emit Rst for unknown stream");
-        let RelayOutbound::Binary(raw) = msg else {
+        let WsOutbound::Binary(raw) = msg else {
             panic!("expected binary frame");
         };
         assert!(matches!(
@@ -1371,7 +1292,7 @@ mod tests {
     fn ping_tick_full_outbox_does_not_disconnect_and_only_breaks_on_closed_or_timeout() {
         let (out_tx, mut out_rx) = mpsc::channel(1);
         // Fill the outbox to simulate a sustained slow-uplink request upload.
-        out_tx.try_send(RelayOutbound::Binary(vec![1])).unwrap();
+        out_tx.try_send(WsOutbound::Binary(vec![1])).unwrap();
 
         let t0 = Instant::now();
         let timeout = Duration::from_secs(10);
@@ -1402,10 +1323,7 @@ mod tests {
         );
 
         // Once the outbox drains, the next tick retries and queues the Ping.
-        assert!(matches!(
-            out_rx.try_recv().unwrap(),
-            RelayOutbound::Binary(_)
-        ));
+        assert!(matches!(out_rx.try_recv().unwrap(), WsOutbound::Binary(_)));
         assert_eq!(
             handle_ping_tick(
                 &out_tx,
@@ -1424,7 +1342,7 @@ mod tests {
         );
         assert!(matches!(
             out_rx.try_recv().unwrap(),
-            RelayOutbound::Ping(p) if p == b"mx"
+            WsOutbound::Ping(p) if p == b"mx"
         ));
 
         // If no pong/binary frame arrives by pong_timeout, disconnect via TimedOut.
@@ -1458,8 +1376,8 @@ mod tests {
             }
         }
 
-        let (out_tx, _out_rx) = mpsc::channel::<RelayOutbound>(1);
-        out_tx.try_send(RelayOutbound::Binary(vec![0])).unwrap();
+        let (out_tx, _out_rx) = mpsc::channel::<WsOutbound>(1);
+        out_tx.try_send(WsOutbound::Binary(vec![0])).unwrap();
         let dropped = Arc::new(AtomicBool::new(false));
         let dropped_clone = Arc::clone(&dropped);
         let stalled_writer = tokio::spawn(async move {
@@ -1469,7 +1387,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(1),
-            close_and_shutdown_writer(out_tx, stalled_writer, Duration::from_millis(40)),
+            close_and_shutdown_writer(out_tx, stalled_writer, Duration::from_millis(40), true),
         )
         .await
         .expect("shutdown must not hang on full outbox or stalled writer");

@@ -85,14 +85,33 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-fn handler(hook: &ManagedHook, command: String) -> Value {
+fn handler_with_timeout(command: String, timeout: Option<u64>) -> Value {
     let mut h = Map::new();
     h.insert("type".into(), "command".into());
     h.insert("command".into(), command.into());
-    if let Some(t) = hook.timeout {
+    if let Some(t) = timeout {
         h.insert("timeout".into(), t.into());
     }
     Value::Object(h)
+}
+
+fn handler(hook: &ManagedHook, command: String) -> Value {
+    handler_with_timeout(command, hook.timeout.map(u64::from))
+}
+
+fn matcher_group(matcher: Option<String>, handler_val: Value) -> Value {
+    let mut g = Map::new();
+    if let Some(m) = matcher {
+        g.insert("matcher".into(), m.into());
+    }
+    g.insert("hooks".into(), Value::Array(vec![handler_val]));
+    Value::Object(g)
+}
+
+fn handler_name(h: &Value) -> Option<&str> {
+    h.get("command")
+        .and_then(Value::as_str)
+        .and_then(managed_name)
 }
 
 #[cfg(test)]

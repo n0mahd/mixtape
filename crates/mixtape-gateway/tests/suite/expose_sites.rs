@@ -12,7 +12,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         8,
         "validate, encrypt, bundle, passphrase",
     ),
-    ("crates/mixtape-keystore/src/secret.rs", 0, "defines it"),
+    ("crates/mixtape-core/src/secret.rs", 0, "defines it"),
     // The upstream request header (Bearer or named), the one exit for remote servers.
     ("crates/mixtape-gateway/src/lib.rs", 3, "key_header"),
     // Response secret-masking: builds byte needles to scrub leaked secrets before returning.

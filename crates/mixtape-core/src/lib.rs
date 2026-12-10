@@ -8,8 +8,13 @@ pub mod catalog;
 pub mod cookies;
 pub mod distribution;
 pub mod dream;
+pub mod hex;
 pub mod kernel;
 pub mod proposal;
 pub mod release;
 pub mod scan;
+pub mod secret;
+pub mod time;
 pub mod untrusted;
+
+pub use secret::Secret;

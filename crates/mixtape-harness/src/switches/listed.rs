@@ -12,7 +12,10 @@
 use std::collections::BTreeSet;
 
 use crate::change::shape;
-use crate::jsonc::{self, Member, NewMember, Object, indent_unit};
+use crate::jsonc::{
+    self, Member, NewMember, Object, finish_blank_or_bare, indent_unit, load_or_empty,
+    nested_array_member, prune_empty_path, quoted, root_object, walk_objects,
+};
 use crate::{Change, FormatError};
 
 /// Where one agent keeps the names.
@@ -38,14 +41,6 @@ pub(super) const COPILOT: Listed = Listed {
     any_case: true,
 };
 
-fn quoted(s: &str) -> String {
-    serde_json::Value::from(s).to_string()
-}
-
-fn child<'o>(o: &'o Object, key: &str) -> Option<(usize, &'o Member)> {
-    o.position(key).map(|i| (i, &o.members[i]))
-}
-
 /// The strings of an array member, or a shape error naming `at`.
 fn strings(m: &Member, at: &str) -> Result<Vec<String>, FormatError> {
     let list = m
@@ -67,81 +62,36 @@ struct Found {
 
 fn read(spec: &Listed, text: &str) -> Result<Found, FormatError> {
     let parsed = jsonc::parse(text)?;
-    let root = parsed
-        .as_object()
-        .ok_or_else(|| shape("the top level", "an object"))?;
-    let mut at = root;
-    let mut list = Vec::new();
-    for (depth, key) in spec.path.iter().enumerate() {
-        let Some((_, m)) = child(at, key) else { break };
-        let shown = spec.path[..=depth].join(".");
-        if depth + 1 == spec.path.len() {
-            list = strings(m, &shown)?;
-        } else {
-            at = m
-                .value
-                .as_object()
-                .ok_or_else(|| shape(&shown, "an object"))?;
+    let root = root_object(&parsed)?;
+    let (leaf_key, parents) = spec.path.split_last().expect("a path");
+    let chain = walk_objects(root, parents)?;
+    let list = if chain.len() == parents.len() {
+        let holder = chain.last().map_or(root, |(_, o)| o);
+        match holder.get(leaf_key) {
+            Some(m) => strings(m, &spec.path.join("."))?,
+            None => Vec::new(),
         }
-    }
-    let record = match child(root, spec.record) {
-        Some((_, m)) => strings(m, spec.record)?,
+    } else {
+        Vec::new()
+    };
+    let record = match root.get(spec.record) {
+        Some(m) => strings(m, spec.record)?,
         None => Vec::new(),
     };
     Ok(Found { list, record })
 }
 
-/// The objects along `spec.path` that exist, and the list if it does, re-parsed from
-/// `text`. Positions are member indexes.
-fn walk<'v>(spec: &Listed, root: &'v Object) -> (Vec<(usize, &'v Object)>, Option<usize>) {
-    let mut chain = Vec::new();
-    let mut at = root;
-    for (depth, key) in spec.path.iter().enumerate() {
-        let Some((i, m)) = child(at, key) else {
-            return (chain, None);
-        };
-        if depth + 1 == spec.path.len() {
-            return (chain, Some(i));
-        }
-        let Some(o) = m.value.as_object() else {
-            return (chain, None);
-        };
-        chain.push((i, o));
-        at = o;
-    }
-    (chain, None)
-}
-
-/// `"<key>": <value>` laid out over lines from column 0 with the file's indent step: the
-/// rest of `path` as nested objects around a list holding `name`.
-fn nested(path: &[&str], name: &str, unit: &str) -> String {
-    let (key, rest) = path.split_first().expect("a path");
-    if rest.is_empty() {
-        return format!("{}: [\n{unit}{}\n]", quoted(key), quoted(name));
-    }
-    let inner = nested(rest, name, unit)
-        .lines()
-        .map(|l| format!("{unit}{l}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{}: {{\n{inner}\n}}", quoted(key))
-}
-
-fn root_of(parsed: &jsonc::Value) -> Result<&Object, FormatError> {
-    parsed
-        .as_object()
-        .ok_or_else(|| shape("the top level", "an object"))
-}
-
 /// Adds `name` to the list, making the list (and the objects above it) when missing.
 fn add(spec: &Listed, text: &str, name: &str) -> Result<String, FormatError> {
     let parsed = jsonc::parse(text)?;
-    let root = root_of(&parsed)?;
-    let (chain, list) = walk(spec, root);
-    let unit = indent_unit(text);
-    if let Some(i) = list {
-        let holder = chain.last().map_or(root, |(_, o)| o);
-        let array = holder.members[i]
+    let root = root_object(&parsed)?;
+    let (leaf_key, parents) = spec.path.split_last().expect("a path");
+    let chain = walk_objects(root, parents)?;
+    let holder = chain.last().map_or(root, |(_, o)| o);
+    if chain.len() == parents.len()
+        && let Some(m) = holder.get(leaf_key)
+    {
+        let array = m
             .value
             .as_array()
             .ok_or_else(|| shape(&spec.path.join("."), "a list of skill names"))?;
@@ -154,8 +104,8 @@ fn add(spec: &Listed, text: &str, name: &str) -> Result<String, FormatError> {
             }],
         ));
     }
-    let holder = chain.last().map_or(root, |(_, o)| o);
-    let body = nested(&spec.path[chain.len()..], name, &unit);
+    let unit = indent_unit(text);
+    let body = nested_array_member(&spec.path[chain.len()..], &quoted(name), &unit);
     Ok(jsonc::append_members(
         text,
         holder,
@@ -167,12 +117,14 @@ fn add(spec: &Listed, text: &str, name: &str) -> Result<String, FormatError> {
 /// when that leaves them empty.
 fn remove(spec: &Listed, text: &str, name: &str) -> Result<String, FormatError> {
     let parsed = jsonc::parse(text)?;
-    let root = root_of(&parsed)?;
-    let (chain, Some(i)) = walk(spec, root) else {
+    let root = root_object(&parsed)?;
+    let (leaf_key, parents) = spec.path.split_last().expect("a path");
+    let chain = walk_objects(root, parents)?;
+    if chain.len() != parents.len() {
         return Ok(text.to_owned());
-    };
-    let holder = chain.last().map_or(root, |(_, o)| o);
-    let Some(array) = holder.members[i].value.as_array() else {
+    }
+    let holder: &Object = chain.last().map_or(root, |(_, o)| o);
+    let Some(array) = holder.get(leaf_key).and_then(|m| m.value.as_array()) else {
         return Ok(text.to_owned());
     };
     let Some(at) = array
@@ -183,41 +135,21 @@ fn remove(spec: &Listed, text: &str, name: &str) -> Result<String, FormatError> 
         return Ok(text.to_owned());
     };
     let mut out = jsonc::remove_member(text, array, at);
-    // Containers Mixtape's removal left empty go, innermost first.
-    for depth in (0..spec.path.len()).rev() {
-        let parsed = jsonc::parse(&out)?;
-        let root = root_of(&parsed)?;
-        let (chain, list) = walk(spec, root);
-        let (holder, index, value) = if depth + 1 == spec.path.len() {
-            let Some(i) = list else { break };
-            let holder = chain.last().map_or(root, |(_, o)| o);
-            (holder, i, holder.members[i].value.as_array())
-        } else {
-            let Some(&(i, o)) = chain.get(depth) else {
-                break;
-            };
-            let holder = if depth == 0 { root } else { chain[depth - 1].1 };
-            (holder, i, Some(o))
-        };
-        match value {
-            Some(v) if v.is_bare(&out) => out = jsonc::remove_member(&out, holder, index),
-            _ => break,
-        }
-    }
+    prune_empty_path(&mut out, spec.path)?;
     Ok(out)
 }
 
 /// Writes Mixtape's record: the names it put in the list, or no key when there are none.
 fn set_record(spec: &Listed, text: &str, names: &BTreeSet<String>) -> Result<String, FormatError> {
     let parsed = jsonc::parse(text)?;
-    let root = root_of(&parsed)?;
+    let root = root_object(&parsed)?;
     let mut out = match root.position(spec.record) {
         Some(i) => jsonc::remove_member(text, root, i),
         None => text.to_owned(),
     };
     if !names.is_empty() {
         let parsed = jsonc::parse(&out)?;
-        let root = root_of(&parsed)?;
+        let root = root_object(&parsed)?;
         let list = names
             .iter()
             .map(|n| quoted(n))
@@ -240,18 +172,7 @@ pub(super) fn render(
     current: Option<&[u8]>,
     off: &BTreeSet<String>,
 ) -> Result<Change, FormatError> {
-    let original = match current {
-        Some(bytes) => std::str::from_utf8(bytes)
-            .map_err(|_| shape("the file", "UTF-8 text"))?
-            .to_owned(),
-        None => String::new(),
-    };
-    let blank = original.trim().is_empty();
-    let mut text = if blank {
-        "{}\n".to_owned()
-    } else {
-        original.clone()
-    };
+    let (original, mut text, blank) = load_or_empty(current)?;
     let found = read(spec, &text)?;
     let same = |a: &str, b: &str| {
         if spec.any_case {
@@ -285,19 +206,7 @@ pub(super) fn render(
         text = set_record(spec, &text, &kept)?;
     }
 
-    if blank {
-        let parsed = jsonc::parse(&text)?;
-        if root_of(&parsed)?.is_bare(&text) {
-            return Ok(Change::Unchanged);
-        }
-    } else if text == original {
-        return Ok(Change::Unchanged);
-    }
-    let parsed = jsonc::parse(&text)?;
-    if root_of(&parsed)?.is_bare(&text) {
-        return Ok(Change::Remove);
-    }
-    Ok(Change::Write(text.into_bytes()))
+    finish_blank_or_bare(&original, text, blank)
 }
 
 #[cfg(test)]

@@ -15,21 +15,20 @@
 //! [`Keystore::vault`] opens a [`Vault`]: opaque blobs (cookie sync's sealed bundles,
 //! decision 0110) encrypted to the same identity, in their own folder, never in a backup.
 //!
-//! [`Secret`] needs none of that: it is always here, so a crate that only carries keys
-//! (`mixtape-fs`'s bring-in, and through it mxtp) takes this crate with
-//! `default-features = false` and builds no `age`, scrypt or ML-KEM. The keystore itself
-//! is the default `store` feature.
+//! [`Secret`] lives in `mixtape-core` and is re-exported here for compatibility, so
+//! callers that only carry keys take this crate with `default-features = false` (or use
+//! `mixtape_core::Secret` directly) and build no `age`, scrypt or ML-KEM. The keystore
+//! itself is the default `store` feature.
 
-mod secret;
 #[cfg(feature = "store")]
 mod store;
 #[cfg(feature = "store")]
 mod vault;
 
-pub use crate::secret::Secret;
 #[cfg(feature = "store")]
 pub use crate::store::{
     BackupTo, Keystore, KeystoreError, MAX_NAME, MAX_VALUE, RestoreWith, valid_name,
 };
 #[cfg(feature = "store")]
 pub use crate::vault::Vault;
+pub use mixtape_core::Secret;
