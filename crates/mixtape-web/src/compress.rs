@@ -59,6 +59,10 @@ fn never(path: &str) -> bool {
     ];
     const EXACT: &[&str] = &[
         "/gateway",
+        "/mcp",
+        "/oauth/authorize",
+        "/oauth/register",
+        "/oauth/token",
         "/api/events",
         "/ui/events",
         "/install",

@@ -4270,7 +4270,6 @@ machine fault at all: a global skill whose only project has its own skill of tha
   regression to full-delegation background sync, passkey/build boundaries, Pause/Resume
   revocation epochs, clock-sync gating, or owner pre-send review.
 
-
 ## 00XX · 2026-12-10 · Local `mxtp mcp-stdio` bridge, Claude Desktop harness, and enriched MCP chat context
 - **Context.** Chat-first desktop apps such as Claude Desktop speak local stdio MCP (`claude_desktop_config.json`) rather than reading Mixtape's symlinked skill/instruction folders, and should work against a paired local or tailnet Hub with zero public tunnel and zero secrets written to client config files.
 - **Decision.**
@@ -4278,3 +4277,47 @@ machine fault at all: a global skill whose only project has its own skill of tha
   - **First-class `HarnessKind::ClaudeDesktop` (`id = "claude-desktop"`).** OS-aware marker and config paths (`Library/Application Support/Claude/claude_desktop_config.json` on macOS, `.config/Claude/claude_desktop_config.json` on Linux) with zero skill/instruction/hook folders (`is_host() = true`). Reconciles `mcpServers` in pure `crates/mixtape-harness/src/mcp/claude_desktop.rs` with zero foreign keys, tracked via `~/.local/state/mixtape-client/claude-desktop-mcp.json`, wiring `mixtape` (`["mcp-stdio"]`), gateway servers (`["mcp-stdio", "--server", "<name>"]` or `--server all` in unified mode), and local stdio servers while preserving all user-owned servers and unrelated top-level keys.
   - **Enriched `/gateway/mixtape` chat context (`crates/mixtape-web/src/core_mcp/context.rs`).** Declare `tools`, `prompts`, and `resources` capabilities on `initialize`; return bounded (12 KiB max) secret-checked `instructions` combining Mixtape guidance, clean Global Instructions (`AGENTS.md`), and compact indexes of enabled global skills and memory notes; serve enabled global skills via `prompts/list` + `prompts/get` and `mixtape://instructions/global`, `mixtape://skills/<name>`, `mixtape://memory/<name>` via `resources/list` + `resources/read`, audit-logging method and verdict only.
 - **Consequences.** A single paired Hub shares Skills, Memory, Global Instructions, and gateway MCP servers seamlessly across Claude Code, Claude Desktop, and other MCP clients with zero public tunnel and zero secrets in harness configs.
+
+## 00XX · 2026-12-10 · Optional Remote MCP over OAuth 2.1 with passkey consent
+
+- **Context.** Paired coding machines connect to the built-in Mixtape MCP server at
+  `/gateway/mixtape` using per-machine gateway tokens synced by `mxtp`. Cloud and desktop
+  chat apps (such as ChatGPT Desktop Work and Claude Desktop Enterprise) do not run `mxtp`
+  and instead discover and connect to Remote MCP servers over HTTPS using OAuth 2.1 +
+  PKCE (`S256`), RFC 9728 protected-resource metadata, RFC 8414 authorization-server
+  metadata, and RFC 7591 dynamic client registration.
+- **Decision.**
+  - **Self-contained OAuth 2.1 server (`crates/mixtape-web/src/mcp_oauth.rs`).** Serve
+    public discovery (`GET /.well-known/oauth-protected-resource`,
+    `GET /.well-known/oauth-protected-resource/mcp`,
+    `GET /.well-known/oauth-authorization-server`), bounded public-client DCR
+    (`POST /oauth/register`, max 16 KiB body, max 64 clients persisted `0600` in
+    `<state_dir>/oauth-clients.json`, strict `https` or exact loopback `http`
+    `redirect_uri` validation without fragments/userinfo/whitespace), token exchange &
+    rotation (`POST /oauth/token`, `Cache-Control: no-store`, `Pragma: no-cache`,
+    never compressed), and Streamable HTTP Remote MCP (`ANY /mcp`, returning RFC 9728
+    `401 WWW-Authenticate` when unauthenticated) without requiring Tailscale or session
+    cookies.
+  - **Passkey-gated consent (`GET`/`POST /oauth/authorize`).** Always requires a signed-in
+    owner passkey session (redirecting cleanly via `auth::signin_href` in both
+    `PasskeyOnly` and `Tailscale` modes) and CSRF + same-origin verification on `POST`.
+    Never auto-redirects on invalid `client_id` or `redirect_uri`, mandates PKCE `S256`,
+    permits only the validated redirect origin in `form-action`, and burns single-use
+    60-second authorization codes atomically on the first exchange attempt.
+  - **Hashed token storage, refresh rotation, and replay revocation.** Store only 256-bit
+    SHA-256 digests (`auth::stored_key`) of opaque `mxtp_at_*` (1h) and `mxtp_rt_*` (30d)
+    tokens in `<state_dir>/oauth-tokens.json` (mode `0600`). Rotate access and refresh
+    tokens atomically on refresh; replaying any previously rotated refresh token
+    immediately revokes the entire grant family.
+  - **Shared `core_mcp` dispatcher with prompts, resources, and read-only scope.** Route
+    `/mcp` directly into `core_mcp::handle_authenticated` with `prompts/*`, `resources/*`,
+    scope-aware bounded `initialize` instructions, and explicit read-only tool allowlisting
+    (`mixtape:read` hides write tools in `tools/list` and refuses them with `isError: true`
+    and audit verdict `"read-only scope"`). Log calls to `gateway-log.jsonl` under
+    `oauth:<sanitized-client-name>` with zero tokens, arguments, or content.
+  - **Zero-terminal Settings → Connected apps UI.** Show the copyable `<hub>/mcp` URL,
+    plain-English connector instructions, collapsible Advanced OAuth discovery URLs, and
+    1-click CSRF + owner-protected revocation (`POST /settings/connected-apps/{id}/revoke`).
+- **Consequences.** Owners can connect cloud chat apps to their private Mixtape Hub over
+  Cloudflare Tunnel or Mixtape Relay with zero manual token handling, full passkey
+  authority, strict least-privilege read-only option, and instant one-click revocation.

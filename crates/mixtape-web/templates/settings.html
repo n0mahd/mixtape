@@ -186,6 +186,51 @@
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
   </section>
+  <section class="section" id="connected-apps">
+    <div class="section-head"><span class="num" aria-hidden="true">IV</span><h2>Connected apps (Remote MCP)</h2><span class="count">{{ connected_apps.len() }}</span></div>
+    <div class="setting-row connected-apps-intro">
+      <span class="row-main">
+        <span class="row-name">Remote MCP URL<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Remote MCP" aria-expanded="false" aria-controls="info-remote-mcp">i</button><span class="info-pop" role="tooltip" id="info-remote-mcp">Connect ChatGPT Desktop (Work), Claude Desktop (Enterprise), or any OAuth 2.1 MCP client privately to this hub. Every connection requires your Hub passkey approval and can be revoked here with one click.</span></span></span>
+        <span class="row-desc wrap">Add this URL as a Custom MCP / Connector in ChatGPT Desktop or Claude Desktop, then approve with your Hub passkey.</span>
+      </span>
+    </div>
+    <div class="connected-apps-url">
+      <div class="code-row">
+        <pre class="ink-block wrap" id="remote-mcp-url">{{ remote_mcp_url }}</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ remote_mcp_url }}">Copy URL</button>
+      </div>
+      <details class="oauth-advanced">
+        <summary>Advanced · OAuth discovery URLs</summary>
+        <dl class="facts oauth-discovery-facts">
+          <dt>Protected resource</dt><dd class="mono wrap">{{ oauth_protected_resource_url }}</dd>
+          <dt>Authorization server</dt><dd class="mono wrap">{{ oauth_auth_server_url }}</dd>
+        </dl>
+      </details>
+    </div>
+    {% if connected_apps.is_empty() %}
+    <p class="empty connected-apps-empty">No apps connected yet. Paste your Remote MCP URL into ChatGPT or Claude and approve the connection with your passkey.</p>
+    {% else %}
+    <ul class="rows" data-capped="10">
+      {% for app in connected_apps %}
+      <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static connected-app-row">
+        <span class="row-main">
+          <span class="row-name wrap">{{ app.name }} <span class="count scope-badge">{{ app.scope_label }}</span></span>
+          <span class="row-desc mono wrap">connected {{ app.created }} · last used {{ app.last_used }}</span>
+        </span>
+        <span class="row-actions">
+          <form method="post" action="/settings/connected-apps/{{ app.id }}/revoke" class="inline-form">
+            <input type="hidden" name="csrf" value="{{ page.csrf }}">
+            <button class="button-plain button-small warn-btn" type="submit" aria-label="Revoke {{ app.name }}">Revoke</button>
+          </form>
+        </span>
+      </div></li>
+      {% endfor %}
+    </ul>
+    {% if connected_apps.len() > 10 %}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{ connected_apps.len() - 10 }} remaining)</button></div>
+    {% endif %}
+    {% endif %}
+  </section>
   <section class="section" id="subagents">
     <div class="section-head"><h2>Subagents</h2><span class="count">{% if subagents %}On{% else %}Off{% endif %}</span></div>
     <form method="post" action="/settings/subagents" class="setting-row">
@@ -278,7 +323,7 @@
   </section>
   {% endif %}
   <section class="section" id="gateway-log">
-    <div class="section-head"><span class="num" aria-hidden="true">IV</span><h2>Gateway use</h2><span class="count">{{ gateway_summary.total }}</span></div>
+    <div class="section-head"><span class="num" aria-hidden="true">V</span><h2>Gateway use</h2><span class="count">{{ gateway_summary.total }}</span></div>
     <div class="setting-row">
       <span class="row-main">
         {% if gateway_summary.total == 0 %}

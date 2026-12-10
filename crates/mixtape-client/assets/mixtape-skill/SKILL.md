@@ -19,7 +19,8 @@ only via the `mixtape` MCP server or the `mxtp` CLI.
 
 ## 2. The `mixtape` MCP server (preferred)
 
-Every paired machine has a `mixtape` MCP server (also bridged to Claude Desktop via `mxtp mcp-stdio`, with prompts for global skills and `mixtape://` resources). Read before writing:
+Every paired machine has a `mixtape` MCP server (bridged to Claude Desktop via `mxtp mcp-stdio`,
+and reachable from cloud chat apps at `<hub>/mcp` over OAuth 2.1, with skill prompts and `mixtape://` resources). Read before writing:
 
 - `mixtape_status`, `list_machines`: the hub, its counts and the synced machines
 - `list_skills`, `read_skill`; `list_instructions`, `read_instruction`; `list_memory`,
@@ -86,5 +87,4 @@ For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to
   link (lands in preview on public/shared artifacts).
 
 ## 6. Full documentation
-
 Fetch Markdown from `https://docs.mxtp.dev/llms.txt` (`/mcp-tools.md`, `/cli.md`, `/llms-full.txt`).

@@ -1,4 +1,4 @@
-//! Enriched MCP Chat Context on `/gateway/mixtape`:
+//! Enriched MCP Chat Context on `/gateway/mixtape` and `/mcp`:
 //! - Bounded `initialize` `instructions` combining Mixtape usage guidance, the owner's
 //!   clean Global Instructions (`AGENTS.md`), and a compact index of enabled global skills
 //!   and memory notes (capped at [`MAX_INSTRUCTIONS_BYTES`], never echoing secrets).
@@ -34,6 +34,8 @@ const MAX_GLOBAL_INSTRUCTIONS_BYTES: usize = 7 * 1024;
 pub(crate) const RESOURCE_NOT_FOUND: i64 = -32002;
 
 const BASE_GUIDANCE: &str = "Built-in Mixtape hub MCP server. Use `read_skill` (or MCP prompts / `mixtape://skills/<name>`) to load skills, `read_instruction` (or `mixtape://instructions/global`) for instructions, and `read_memory` / `upsert_memory` (or `mixtape://memory/<name>`) for persistent memory notes. Write tools commit to git on the hub with Mixtape-Change: mcp; while background sync is on, changes reach paired machines automatically.";
+
+const READ_ONLY_GUIDANCE: &str = "Built-in Mixtape hub MCP server (read-only access via `mixtape:read`). Use `read_skill` (or MCP prompts / `mixtape://skills/<name>`) to load skills, `read_instruction` (or `mixtape://instructions/global`) for instructions, and `read_memory` (or `mixtape://memory/<name>`) for persistent memory notes. Write tools are disabled for this connection.";
 
 /// Enabled global skills in deterministic slug order (Private takes precedence over Public
 /// when both share a name). Excludes skipped skills, project-restricted skills
@@ -100,16 +102,22 @@ fn clean_index_desc(desc: &str) -> Option<String> {
     Some(truncate_utf8(&single, 160, "…"))
 }
 
-/// Builds the bounded `initialize` `instructions` string from the current catalog.
-pub(crate) async fn instructions(s: &AppState) -> String {
-    let Ok(catalog) = s.catalog().await else {
-        return BASE_GUIDANCE.to_owned();
+/// Builds the bounded `initialize` `instructions` string from the current catalog,
+/// tailored to whether this connection may call write tools (`can_write`).
+pub(crate) async fn instructions(s: &AppState, can_write: bool) -> String {
+    let base = if can_write {
+        BASE_GUIDANCE
+    } else {
+        READ_ONLY_GUIDANCE
     };
-    build_instructions(&catalog)
+    let Ok(catalog) = s.catalog().await else {
+        return base.to_owned();
+    };
+    build_instructions(&catalog, base)
 }
 
-fn build_instructions(catalog: &Catalog) -> String {
-    let mut out = String::from(BASE_GUIDANCE);
+fn build_instructions(catalog: &Catalog, base: &str) -> String {
+    let mut out = String::from(base);
 
     if let Some(global_inst) = catalog
         .instructions

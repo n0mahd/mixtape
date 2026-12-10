@@ -31,9 +31,10 @@ pub(super) fn subagent_tools() -> &'static [Value] {
     &TOOLS
 }
 
-/// Every tool `/gateway/mixtape` lists, in stable order, as a JSON array: the Artifacts
-/// tools only while `artifacts` is on, and the Subagents tools only while `subagents` is on.
-pub(super) fn tools(artifacts: bool, subagents: bool) -> Value {
+/// Every tool `/gateway/mixtape` (or `/mcp`) lists, in stable order, as a JSON array:
+/// the Artifacts tools only while `artifacts` is on, the Subagents tools only while
+/// `subagents` is on, and write tools only while `can_write` is true.
+pub(super) fn tools_for_scope(artifacts: bool, subagents: bool, can_write: bool) -> Value {
     let mut all = core().to_vec();
     if artifacts {
         all.extend_from_slice(artifact_tools());
@@ -41,7 +42,19 @@ pub(super) fn tools(artifacts: bool, subagents: bool) -> Value {
     if subagents {
         all.extend_from_slice(subagent_tools());
     }
+    if !can_write {
+        all.retain(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(super::is_read_only_tool)
+        });
+    }
     Value::Array(all)
+}
+
+#[cfg(test)]
+pub(super) fn tools(artifacts: bool, subagents: bool) -> Value {
+    tools_for_scope(artifacts, subagents, true)
 }
 
 #[cfg(test)]
@@ -105,6 +118,25 @@ mod tests {
                 "{} is listed while Subagents is off",
                 t["name"]
             );
+        }
+    }
+
+    #[test]
+    fn read_and_write_tool_partition_covers_every_dispatched_tool() {
+        let all = dispatched();
+        for name in &all {
+            let ro = super::super::is_read_only_tool(name);
+            let wr = super::super::is_write_tool(name);
+            assert!(
+                ro ^ wr,
+                "tool {name} must be classified as exclusively read-only or write"
+            );
+        }
+        let ro_list = super::tools_for_scope(true, true, false);
+        for t in ro_list.as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            assert!(super::super::is_read_only_tool(name), "{name}");
+            assert!(!super::super::is_write_tool(name), "{name}");
         }
     }
 
