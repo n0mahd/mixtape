@@ -4,12 +4,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
-import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
+import { atHead, lastCommit, openEditor, saveText, title } from "../../lib/catalog.mjs";
 import { commitSeed, commitsSince, expectPushed, press, write } from "../../lib/library.mjs";
 
 test.describe.configure({ mode: "serial" });
 
-const title = (page) => page.locator("header.masthead h1");
 const names = (page) => page.locator("#results .row-name");
 const mixtapeNames = (page) => page.locator("#in-mixtape .row-name");
 const noteOnDisk = (world, n) => fs.existsSync(path.join(world.knowledge, "memory", `${n}.md`));

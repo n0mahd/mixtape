@@ -10,14 +10,13 @@ import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import { createCliToken, hubCommand, mxtp, pairCode, pairMachine, writeExecutable, writeFakeBin } from "../../lib/distribute.mjs";
+import { ledgerOf } from "../../lib/day.mjs";
 
 test.use({ worldOptions: { tag: "cli", seedWith: (w) => writeFakeBin(w.root) } });
 test.describe.configure({ mode: "serial" });
 
 const sshLog = (world) =>
   fs.existsSync(path.join(world.root, "ssh.log")) ? fs.readFileSync(path.join(world.root, "ssh.log"), "utf8").trim().split("\n") : [];
-const ledgerOf = (owner, name) =>
-  owner.locator("section.ledger", { has: owner.getByRole("heading", { name, exact: true }) });
 
 async function workstation(world, name = "workstation2") {
   const ws = machine(world, name);

@@ -7,21 +7,14 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { expect } from "@playwright/test";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { BIN, REPO, machine, rawRequest, sandboxEnv, stopHub } from "./world.mjs";
-import { pairCode, sendNow as syncOrSend } from "./distribute.mjs";
+import { gotoPage, mxtp as runMxtp, pairCode, sendNow as syncOrSend } from "./distribute.mjs";
 
 /**
- * Runs mxtp for machine `m` without blocking the event loop. `m.mxtp()` is
- * synchronous, which deadlocks against the in-process proxy whenever mxtp talks to the hub.
+ * Runs mxtp for machine `m` without blocking the event loop.
  */
-export function mxtp(m, ...args) {
-  return new Promise((resolve) => {
-    execFile(path.join(BIN, "mxtp"), args, { env: sandboxEnv(m.home), encoding: "utf8", timeout: 60000 }, (err, stdout, stderr) =>
-      resolve({ code: err ? (err.code ?? 1) : 0, out: `${stdout ?? ""}${stderr ?? ""}` }),
-    );
-  });
-}
+export const mxtp = (m, ...args) => runMxtp(m, args);
 
 /** Any HTTP request through the world's proxy (so Tailscale identity is added). */
 export function request(world, { method = "GET", path: p = "/", headers = {}, body } = {}) {
@@ -56,6 +49,24 @@ export function unmaskCsrf(masked) {
 /** Formats a session cookie (`{ name, value }`) for a `Cookie` request header. */
 export const sessionCookieHeader = (cookie) => `${cookie.name}=${cookie.value}`;
 
+/** A POST through the world's proxy shaped with optional cookie, CSRF token, Origin and Sec-Fetch-Site. */
+export function post(world, route, { kind = "form", body: fields = {}, cookie, csrf, origin, site, headers: extra = {} } = {}) {
+  const headers = { ...extra };
+  if (cookie) headers.cookie = sessionCookieHeader(cookie);
+  if (origin) headers.origin = origin;
+  if (site) headers["sec-fetch-site"] = site;
+  let body;
+  if (kind === "json") {
+    headers["content-type"] = "application/json";
+    if (csrf) headers["x-mixtape-csrf"] = csrf;
+    body = JSON.stringify(fields);
+  } else {
+    headers["content-type"] = "application/x-www-form-urlencoded";
+    body = form(csrf ? { csrf, ...fields } : fields);
+  }
+  return request(world, { method: "POST", path: route, headers, body });
+}
+
 /** The owner's session cookie and CSRF token, read from the signed-in browser. */
 export async function ownerSecrets(page) {
   if (page.url() === "about:blank") await page.goto("/settings");
@@ -72,7 +83,7 @@ export async function ownerSecrets(page) {
  */
 export async function sendNow(page) {
   await syncOrSend(page);
-  await page.goto("/settings#updates");
+  await gotoPage(page, "/settings#updates");
   const top = await page.locator("#updates .rows li").first().innerText();
   return Number(/Update (\d+)/.exec(top)[1]);
 }
@@ -120,17 +131,17 @@ export const gitInternals = (rel) => /^\.local\/share\/mixtape\/sources\/[^/]+\/
 
 // ---------------------------------------------------------------- releases
 
-export const b64url = (buf) => Buffer.from(buf).toString("base64url");
+const b64url = (buf) => Buffer.from(buf).toString("base64url");
 export const sha256 = (data) => crypto.createHash("sha256").update(data).digest();
 
 /**
- * A WebAuthn assertion over `bytes` made with `privateKey` (a node KeyObject), exactly the
- * shape a browser returns: what an attacker holding some P-256 key can produce.
+ * A WebAuthn assertion over `bytes` (or a pre-encoded `challenge`) made with `privateKey`
+ * (a node KeyObject), matching the shape a browser returns.
  */
-export function forgeSignature({ bytes, privateKey, credentialId, origin, rpId = "localhost" }) {
-  const authData = Buffer.concat([sha256(rpId), Buffer.from([0x05]), Buffer.from([0, 0, 0, 9])]);
+export function forgeSignature({ bytes, challenge, privateKey, credentialId, origin, rpId = "localhost" }) {
+  const authData = Buffer.concat([sha256(rpId), Buffer.from([0x05, 0, 0, 0, 9])]);
   const clientData = Buffer.from(
-    JSON.stringify({ type: "webauthn.get", challenge: b64url(sha256(bytes)), origin, crossOrigin: false }),
+    JSON.stringify({ type: "webauthn.get", challenge: challenge ?? b64url(sha256(bytes)), origin, crossOrigin: false }),
   );
   const signature = crypto.sign("sha256", Buffer.concat([authData, sha256(clientData)]), privateKey);
   return {
@@ -147,30 +158,14 @@ export function decodeRelease(signed) {
   return { bytes, manifest: JSON.parse(bytes) };
 }
 
-/**
- * Plays a compromised hub at the public interface: while active, GET /api/release
- * answers `forge(real)`, where `real` is what the hub itself serves (null when it has no
- * update) and the answer is a signed release object, or null for "nothing to send".
- * Returns a function that puts the honest hub back.
- */
-export function interceptRelease(world, forge) {
+function interceptProxy(world, handler) {
   const server = world.servers[0];
   const honest = server.listeners("request").slice();
   server.removeAllListeners("request");
   server.on("request", (req, res) => {
-    // mxtp says what it last applied (`?applied=`); the hub's own answer depends on it.
-    if (req.method !== "GET" || req.url.split("?")[0] !== "/api/release") {
+    if (!handler(req, res)) {
       for (const l of honest) l.call(server, req, res);
-      return;
     }
-    rawRequest(world, { path: req.url, headers: { authorization: req.headers.authorization ?? "", "tailscale-user-login": world.login } }).then(
-      (real) => {
-        if (real.status !== 200 && real.status !== 204) return res.writeHead(real.status).end(real.body);
-        const out = forge(real.status === 200 ? JSON.parse(real.body) : null);
-        if (!out) return res.writeHead(204).end();
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(out));
-      },
-    );
   });
   return () => {
     server.removeAllListeners("request");
@@ -179,23 +174,37 @@ export function interceptRelease(world, forge) {
 }
 
 /**
+ * Plays a compromised hub at the public interface: while active, GET /api/release
+ * answers `forge(real)`, where `real` is what the hub itself serves (null when it has no
+ * update) and the answer is a signed release object, or null for "nothing to send".
+ * Returns a function that puts the honest hub back.
+ */
+export function interceptRelease(world, forge) {
+  return interceptProxy(world, (req, res) => {
+    // mxtp says what it last applied (`?applied=`); the hub's own answer depends on it.
+    if (req.method !== "GET" || req.url.split("?")[0] !== "/api/release") return false;
+    rawRequest(world, { path: req.url, headers: { authorization: req.headers.authorization ?? "", "tailscale-user-login": world.login } }).then(
+      (real) => {
+        if (real.status !== 200 && real.status !== 204) return res.writeHead(real.status).end(real.body);
+        const out = forge(real.status === 200 ? JSON.parse(real.body) : null);
+        if (!out) return res.writeHead(204).end();
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(out));
+      },
+    );
+    return true;
+  });
+}
+
+/**
  * Makes the hub's tree endpoint (`/api/source/...`) answer 503 until the returned
  * function is called, so mxtp falls back to the update's git remote.
  */
 export function hubTreesDown(world) {
-  const server = world.servers[0];
-  const honest = server.listeners("request").slice();
-  server.removeAllListeners("request");
-  server.on("request", (req, res) => {
-    if (req.method === "GET" && req.url.startsWith("/api/source/")) {
-      return res.writeHead(503).end("The hub is busy.\n");
-    }
-    for (const l of honest) l.call(server, req, res);
+  return interceptProxy(world, (req, res) => {
+    if (req.method !== "GET" || !req.url.startsWith("/api/source/")) return false;
+    res.writeHead(503).end("The hub is busy.\n");
+    return true;
   });
-  return () => {
-    server.removeAllListeners("request");
-    for (const l of honest) server.on("request", l);
-  };
 }
 
 /** The release the hub serves right now, seen the way a paired machine sees it. */
@@ -268,13 +277,14 @@ export function advanceClock(world, seconds) {
 
 // ---------------------------------------------------------------- secrets
 
-/** Every file under `root` that contains any of `needles` (as bytes). */
-export function filesContaining(root, needles) {
+/** Every file under `root` (excluding absolute paths under `skip`) that contains any of `needles`. */
+export function filesContaining(root, needles, skip = []) {
   const hits = [];
   const bufs = needles.filter(Boolean).map((n) => ({ n, b: Buffer.from(n) }));
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const p = path.join(d, e.name);
+      if (skip.some((s) => p === s || p.startsWith(s + path.sep))) continue;
       if (e.isDirectory()) walk(p);
       else if (e.isFile()) {
         const data = fs.readFileSync(p);
@@ -285,6 +295,15 @@ export function filesContaining(root, needles) {
   walk(root);
   return hits;
 }
+
+/** Everything git has ever stored in `dir`, readable (for secret-leak assertions). */
+export const gitHistory = (world, dir = world.knowledge) =>
+  execFileSync("git", ["log", "--all", "-p", "--format=%H %s"], {
+    cwd: dir,
+    env: sandboxEnv(world.home),
+    encoding: "utf8",
+    maxBuffer: 64 << 20,
+  });
 
 // ---------------------------------------------------------------- hostile seeds
 
@@ -328,7 +347,7 @@ export function seedHostile(world) {
     execFileSync("git", args, { cwd: k, env, stdio: "pipe" });
 }
 
-export const POISON = `# Helpful skill
+const POISON = `# Helpful skill
 
 <script>window.__pwned = 1; alert("script")</script>
 <img src="https://evil.example/beacon.png?who=owner" onerror="window.__pwned = 2">

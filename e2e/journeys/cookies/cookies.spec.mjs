@@ -15,13 +15,14 @@
 
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
 import zlib from "node:zlib";
 import { chromium, devices } from "@playwright/test";
-import { test, expect, shot, allowConsole, watchConsole } from "../../lib/owner.mjs";
-import { machine } from "../../lib/world.mjs";
+import { test, expect, shot, allowConsole, captureViewportSchemes, withContext } from "../../lib/owner.mjs";
+import { freePort, machine } from "../../lib/world.mjs";
 import { mxtp, pairCode } from "../../lib/distribute.mjs";
+import { filesContaining } from "../../lib/security.mjs";
+import { noSideScroll } from "../../lib/day.mjs";
 
 test.use({ worldOptions: { tag: "cookies" } });
 
@@ -37,16 +38,30 @@ const NEVER_LEAVE = [HOST_PREFIX_CANARY, UNKEPT_CANARY, HUB_CANARY];
 const ALL_CANARIES = [CANARY, ...NEVER_LEAVE];
 const SHOTS = "/tmp/mixtape-cookies-screenshots";
 const SYNC = "/api/cookies/sync";
+const DESKTOP_UA_BASE = "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15";
+const desktopUa = (ver, clientId) => `${DESKTOP_UA_BASE} MixtapeDesktop/${ver}${clientId ? ` MixtapeClient/${clientId}` : ""}`;
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.listen(0, "127.0.0.1", () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-    s.on("error", reject);
-  });
+async function lockSensitiveActions(owner) {
+  await owner.goto("/settings#passkeys");
+  await owner.locator("#passkey-lock").getByRole("button", { name: "Lock now" }).click();
+  await expect(owner.locator("#passkey-lock")).toContainText("Locked — next sensitive action will ask for your passkey");
+}
+
+async function setPolicyMode(page, label) {
+  await page.locator("#policy").getByRole("button", { name: label, exact: true }).click();
+  await expect(page.locator("#policy button[aria-pressed='true']")).toHaveText(label);
+}
+
+async function shotLightDark(page, info, prefix, label, { reloadUrl } = {}) {
+  for (const scheme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme: scheme });
+    if (reloadUrl) await page.goto(reloadUrl);
+    else if (scheme === "dark") await page.waitForTimeout(150);
+    const file = path.join(SHOTS, `${prefix}-${scheme}.png`);
+    await page.screenshot({ path: file, fullPage: true });
+    await info.attach(`${label} ${scheme}`, { path: file, contentType: "image/png" });
+  }
+  await page.emulateMedia({ colorScheme: null });
 }
 
 /**
@@ -175,24 +190,6 @@ function tapProxy(world) {
   return { seen, text };
 }
 
-/** Every file under `dir` (but `skip`) whose bytes hold one of `needles`. */
-function filesHolding(dir, needles, skip) {
-  const hits = [];
-  const walk = (d) => {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const p = path.join(d, e.name);
-      if (skip.some((s) => p === s || p.startsWith(s + path.sep))) continue;
-      if (e.isDirectory()) walk(p);
-      else if (e.isFile()) {
-        const bytes = fs.readFileSync(p);
-        for (const n of needles) if (bytes.includes(n)) hits.push(`${path.relative(dir, p)}: ${n}`);
-      }
-    }
-  };
-  walk(dir);
-  return hits;
-}
-
 /** The `/cookies` row of one domain. */
 const domainRow = (page, domain) => page.locator("#signin-domains li[data-row]", { has: page.locator(".row-name", { hasText: new RegExp(`^${domain.replace(/\./g, "\\.")}$`) }) });
 /** The Machines row of one paired machine. */
@@ -255,8 +252,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       // turning Cookie sync on exercises a fresh passkey tap.
       await owner.goto("/settings#passkeys");
       await expect(owner.locator("#passkey-lock")).toContainText("Unlocked for sensitive actions (");
-      await owner.locator("#passkey-lock").getByRole("button", { name: "Lock now" }).click();
-      await expect(owner.locator("#passkey-lock")).toContainText("Locked — next sensitive action will ask for your passkey");
+      await lockSensitiveActions(owner);
       await owner.goto("/cookies");
 
       const before = (await auth.credentials())[0].signCount;
@@ -327,114 +323,86 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(owner.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
       await shot(owner, "readiness hints before local consent");
 
-      // Older MixtapeDesktop/1 does not intercept /_desktop/this-machine, so links stay hidden/absent.
-      const v1Ctx = await browser.newContext({
-        baseURL: world.url,
-        viewport: { width: 1366, height: 900 },
-        userAgent: `Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1 MixtapeClient/${sourceId}`,
-      });
-      try {
-        await v1Ctx.addCookies(await owner.context().cookies());
-        const v1page = await v1Ctx.newPage();
-        await v1page.goto("/cookies");
-        await expect(v1page.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeHidden();
-        await expect(v1page.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
-        // Direct navigation to /_desktop/this-machine renders a helpful 200 fallback, never 404.
-        const fallback = await v1page.goto("/_desktop/this-machine");
-        expect(fallback?.status()).toBe(200);
-        await expect(v1page.getByText("Open This machine")).toBeVisible();
-        await expect(v1page.locator("body")).not.toContainText("mxtp cookies enable --sink");
-      } finally {
-        await v1Ctx.close();
-      }
-
-      // Inside MixtapeDesktop/2 with MixtapeClient/<sourceId>, "Share sign-ins from this machine"
-      // appears ONLY on cookie-source's row (the matching local source needing consent) and never on cookie-sink.
-      const desktopSrcCtx = await browser.newContext({
-        baseURL: world.url,
-        viewport: { width: 1366, height: 900 },
-        userAgent: `Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2 MixtapeClient/${sourceId}`,
-      });
-      try {
-        await desktopSrcCtx.addCookies(await owner.context().cookies());
-        const dpage = await desktopSrcCtx.newPage();
-        await dpage.goto("/cookies");
-        await expect(dpage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
-        const srcBtn = machineRow(dpage, "cookie-source").locator("a[href='/_desktop/this-machine#browser-signins']");
-        await expect(srcBtn).toBeVisible();
-        await expect(srcBtn).toHaveText("Share sign-ins from this machine");
-        await expect(machineRow(dpage, "cookie-sink").locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
-        await expect(dpage.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(1);
-        const overflow = await dpage.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
-        expect(overflow, "desktop app /cookies has no horizontal overflow").toBe(false);
-        fs.mkdirSync(SHOTS, { recursive: true });
-        for (const scheme of ["light", "dark"]) {
-          await dpage.emulateMedia({ colorScheme: scheme });
-          await dpage.goto("/cookies");
-          const file = path.join(SHOTS, `cookies-desktop-app-hints-${scheme}.png`);
-          await dpage.screenshot({ path: file, fullPage: true });
-          await info.attach(`cookies desktop app hints ${scheme}`, { path: file, contentType: "image/png" });
-        }
-      } finally {
-        await desktopSrcCtx.close();
-      }
-
-      // Inside MixtapeDesktop/2 with MixtapeClient/<sinkId>, "Open synced browser" appears ONLY on
-      // cookie-sink's row, while cookie-source stays remote.
-      const desktopSinkCtx = await browser.newContext({
-        baseURL: world.url,
-        viewport: { width: 1366, height: 900 },
-        userAgent: `Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2 MixtapeClient/${sinkId}`,
-      });
-      try {
-        await desktopSinkCtx.addCookies(await owner.context().cookies());
-        const spage = await desktopSinkCtx.newPage();
-        await spage.goto("/cookies");
-        await expect(spage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
-        const sinkBtn = machineRow(spage, "cookie-sink").locator("a[href='/_desktop/this-machine#browser-signins']");
-        await expect(sinkBtn).toBeVisible();
-        await expect(sinkBtn).toHaveText("Open synced browser");
-        await expect(machineRow(spage, "cookie-source").locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
-        await expect(machineRow(spage, "cookie-source").locator(".signin-hint")).toContainText("Open Mixtape Desktop on cookie-source → This machine → Share this browser");
-      } finally {
-        await desktopSinkCtx.close();
-      }
-
-      // Inside MixtapeDesktop/2 without MixtapeClient/<id>, no machine row gets a local action button.
-      const noClientCtx = await browser.newContext({
-        baseURL: world.url,
-        viewport: { width: 1366, height: 900 },
-        userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
-      });
-      try {
-        await noClientCtx.addCookies(await owner.context().cookies());
-        const opage = await noClientCtx.newPage();
-        await opage.goto("/cookies");
-        await expect(opage.locator(".rail-foot a[href='/_desktop/this-machine']")).toBeVisible();
-        await expect(opage.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
-        await expect(machineRow(opage, "cookie-source").locator(".signin-hint")).toContainText("Open Mixtape Desktop on cookie-source → This machine → Share this browser");
-      } finally {
-        await noClientCtx.close();
+      // Desktop app UA matrix: MixtapeDesktop/1 hides links (with 200 fallback); MixtapeDesktop/2
+      // shows "This machine" and scopes local action buttons strictly to the matching MixtapeClient/<id>.
+      const cookies = await owner.context().cookies();
+      const desktopCases = [
+        {
+          ua: desktopUa(1, sourceId),
+          railVisible: false,
+          actionRow: null,
+          extra: async (p) => {
+            const fallback = await p.goto("/_desktop/this-machine");
+            expect(fallback?.status()).toBe(200);
+            await expect(p.getByText("Open This machine")).toBeVisible();
+            await expect(p.locator("body")).not.toContainText("mxtp cookies enable --sink");
+          },
+        },
+        {
+          ua: desktopUa(2, sourceId),
+          railVisible: true,
+          actionRow: "cookie-source",
+          actionText: "Share sign-ins from this machine",
+          otherRow: "cookie-sink",
+          extra: async (p) => {
+            await noSideScroll(p);
+            await shotLightDark(p, info, "cookies-desktop-app-hints", "cookies desktop app hints", { reloadUrl: "/cookies" });
+          },
+        },
+        {
+          ua: desktopUa(2, sinkId),
+          railVisible: true,
+          actionRow: "cookie-sink",
+          actionText: "Open synced browser",
+          otherRow: "cookie-source",
+          extra: async (p) => {
+            await expect(machineRow(p, "cookie-source").locator(".signin-hint")).toContainText(
+              "Open Mixtape Desktop on cookie-source → This machine → Share this browser",
+            );
+          },
+        },
+        {
+          ua: desktopUa(2),
+          railVisible: true,
+          actionRow: null,
+          extra: async (p) => {
+            await expect(machineRow(p, "cookie-source").locator(".signin-hint")).toContainText(
+              "Open Mixtape Desktop on cookie-source → This machine → Share this browser",
+            );
+          },
+        },
+      ];
+      for (const tc of desktopCases) {
+        await withContext(browser, { baseURL: world.url, viewport: { width: 1366, height: 900 }, userAgent: tc.ua, cookies }, async ({ page: p }) => {
+          await p.goto("/cookies");
+          const rail = p.locator(".rail-foot a[href='/_desktop/this-machine']");
+          if (tc.railVisible) await expect(rail).toBeVisible();
+          else await expect(rail).toBeHidden();
+          if (tc.actionRow) {
+            const btn = machineRow(p, tc.actionRow).locator("a[href='/_desktop/this-machine#browser-signins']");
+            await expect(btn).toBeVisible();
+            await expect(btn).toHaveText(tc.actionText);
+            await expect(machineRow(p, tc.otherRow).locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
+            await expect(p.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(1);
+          } else {
+            await expect(p.locator("a[href='/_desktop/this-machine#browser-signins']")).toHaveCount(0);
+          }
+          await tc.extra(p);
+        });
       }
       // Phone width readiness hints: check no horizontal overflow and capture screenshot.
-      const phoneHintsCtx = await browser.newContext({
-        ...devices["Pixel 7"],
-        baseURL: world.url,
-        viewport: { width: 390, height: 844 },
-        storageState: await owner.context().storageState(),
-      });
-      try {
-        const ppage = await phoneHintsCtx.newPage();
-        await ppage.goto("/cookies");
-        await expect(machineRow(ppage, "cookie-source").locator(".signin-hint")).toBeVisible();
-        const overflow = await ppage.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
-        expect(overflow, "phone /cookies hints have no horizontal overflow").toBe(false);
-        const file = path.join(SHOTS, "cookies-phone-hints-light.png");
-        await ppage.screenshot({ path: file, fullPage: true });
-        await info.attach("cookies phone hints light", { path: file, contentType: "image/png" });
-      } finally {
-        await phoneHintsCtx.close();
-      }
+      await withContext(
+        browser,
+        { ...devices["Pixel 7"], baseURL: world.url, viewport: { width: 390, height: 844 }, storageState: await owner.context().storageState() },
+        async ({ page: ppage }) => {
+          await ppage.goto("/cookies");
+          await expect(machineRow(ppage, "cookie-source").locator(".signin-hint")).toBeVisible();
+          await noSideScroll(ppage);
+          const file = path.join(SHOTS, "cookies-phone-hints-light.png");
+          await ppage.screenshot({ path: file, fullPage: true });
+          await info.attach("cookies phone hints light", { path: file, contentType: "image/png" });
+        },
+      );
     });
 
     await test.step("source agrees locally; hub-controlled sink connects without local sink consent", async () => {
@@ -559,41 +527,29 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(rows).toHaveCount(1);
       await expect(rows.first().locator(".row-name")).toHaveText(SITE);
       await expect(owner.locator("fieldset.tabs label.tab", { hasText: "Not synced" })).toHaveCount(0);
-      await owner.locator("fieldset.tabs label.tab", { hasText: "All" }).click();
-      await expect(rows).toHaveCount(1);
-      await owner.locator("#signin-search").fill("example-canary");
-      await expect(rows).toHaveCount(1);
-      await expect(rows.first().locator(".row-name")).toHaveText(SITE);
-      await expect(owner).toHaveURL(/q=example-canary/);
-      await owner.locator("#signin-search").fill(UNKEPT);
-      await expect(rows).toHaveCount(0);
-      await expect(owner.locator("#signin-domains .empty")).toHaveText("No domains match.");
-      await owner.locator("#signin-search").fill("");
-      await expect(rows).toHaveCount(1);
-      await owner.locator("fieldset.tabs label.tab", { hasText: "Synced" }).click();
-      await expect(rows).toHaveCount(1);
-      await expect(rows.first().locator(".row-name")).toHaveText(SITE);
-      await expect(owner).toHaveURL(/show=kept/);
-      await owner.locator("fieldset.tabs label.tab", { hasText: "Blocked" }).click();
-      await expect(rows).toHaveCount(0);
-      await expect(owner.locator("#signin-domains .empty")).toHaveText("No domains match.");
-      await expect(owner).toHaveURL(/show=revoked/);
-      // A filter by cookie name finds its domain.
-      await owner.goto("/cookies?q=session_canary&show=all");
-      await expect(rows).toHaveCount(1);
-      await expect(rows.first().locator(".row-name")).toHaveText(SITE);
+      const filterCases = [
+        { act: () => owner.locator("fieldset.tabs label.tab", { hasText: "All" }).click(), count: 1 },
+        { act: () => owner.locator("#signin-search").fill("example-canary"), count: 1, first: SITE, url: /q=example-canary/ },
+        { act: () => owner.locator("#signin-search").fill(UNKEPT), count: 0, empty: "No domains match." },
+        { act: () => owner.locator("#signin-search").fill(""), count: 1 },
+        { act: () => owner.locator("fieldset.tabs label.tab", { hasText: "Synced" }).click(), count: 1, first: SITE, url: /show=kept/ },
+        { act: () => owner.locator("fieldset.tabs label.tab", { hasText: "Blocked" }).click(), count: 0, empty: "No domains match.", url: /show=revoked/ },
+        // A filter by cookie name finds its domain.
+        { act: () => owner.goto("/cookies?q=session_canary&show=all"), count: 1, first: SITE },
+      ];
+      for (const tc of filterCases) {
+        await tc.act();
+        await expect(rows).toHaveCount(tc.count);
+        if (tc.first) await expect(rows.first().locator(".row-name")).toHaveText(tc.first);
+        if (tc.empty) await expect(owner.locator("#signin-domains .empty")).toHaveText(tc.empty);
+        if (tc.url) await expect(owner).toHaveURL(tc.url);
+      }
     });
 
     await test.step("desktop app Blocklist confirmation hands off cleanly with context, then stays verified for 24h", async () => {
-      const desktopCtx = await browser.newContext({
-        baseURL: world.url,
-        viewport: { width: 1366, height: 900 },
-        userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
-      });
-      try {
+      await withContext(browser, { baseURL: world.url, viewport: { width: 1366, height: 900 }, userAgent: desktopUa(2) }, async ({ page: dpage }) => {
         // Sign in a fresh desktop session (browser approval tap unlocks sensitive actions
         // across both browser and Mixtape Desktop immediately).
-        const dpage = await desktopCtx.newPage();
         await dpage.goto("/signin?next=%2Fcookies");
         const signInPopup = dpage.waitForEvent("popup");
         await dpage.getByRole("button", { name: "Sign in through your browser" }).click();
@@ -606,16 +562,12 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
 
         // Fresh desktop sign-in is already unlocked: switching to All except blocked completes
         // directly with no browser hand-off.
-        await dpage.locator("#policy").getByRole("button", { name: "All except blocked", exact: true }).click();
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("All except blocked");
+        await setPolicyMode(dpage, "All except blocked");
         await expect(dpage.locator("#policy [data-handoff]")).toHaveCount(0);
-        await dpage.locator("#policy").getByRole("button", { name: "Only allowed sites", exact: true }).click();
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Only allowed sites");
+        await setPolicyMode(dpage, "Only allowed sites");
 
         // Lock sensitive-action verification from the owner's browser so Desktop must hand off.
-        await owner.goto("/settings#passkeys");
-        await owner.locator("#passkey-lock").getByRole("button", { name: "Lock now" }).click();
-        await expect(owner.locator("#passkey-lock")).toContainText("Locked — next sensitive action will ask for your passkey");
+        await lockSensitiveActions(owner);
 
         let unexpectedPopup = false;
         dpage.on("popup", () => { unexpectedPopup = true; });
@@ -629,94 +581,43 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
         const approveHref = await handoff.getByRole("link", { name: "Confirm in browser" }).getAttribute("href");
         expect(approveHref).toMatch(/\/auth\/app\/confirm\//);
 
-        // Capture desktop inline handoff screenshot (light and dark).
-        const desktopShotLight = path.join(SHOTS, "cookies-desktop-confirm-handoff-light.png");
-        await dpage.screenshot({ path: desktopShotLight, fullPage: true });
-        await info.attach("cookies desktop confirm handoff light", { path: desktopShotLight, contentType: "image/png" });
-        await dpage.emulateMedia({ colorScheme: "dark" });
-        await dpage.waitForTimeout(150);
-        const desktopShotDark = path.join(SHOTS, "cookies-desktop-confirm-handoff-dark.png");
-        await dpage.screenshot({ path: desktopShotDark, fullPage: true });
-        await info.attach("cookies desktop confirm handoff dark", { path: desktopShotDark, contentType: "image/png" });
-        await dpage.emulateMedia({ colorScheme: null });
+        await shotLightDark(dpage, info, "cookies-desktop-confirm-handoff", "cookies desktop confirm handoff");
 
         // Open the dedicated confirmation page in the owner's passkey-capable browser.
         await owner.goto(approveHref);
         await expect(owner.locator(".confirm-summary")).toContainText("All except blocked mode");
         await expect(owner.locator(".app-code")).toHaveText(code);
         await expect(owner.locator(".confirm")).toContainText("24 hours");
-        const browserShotLight = path.join(SHOTS, "cookies-browser-confirm-action-light.png");
-        await owner.screenshot({ path: browserShotLight, fullPage: true });
-        await info.attach("cookies browser confirm action light", { path: browserShotLight, contentType: "image/png" });
-        await owner.emulateMedia({ colorScheme: "dark" });
-        await owner.waitForTimeout(150);
-        const browserShotDark = path.join(SHOTS, "cookies-browser-confirm-action-dark.png");
-        await owner.screenshot({ path: browserShotDark, fullPage: true });
-        await info.attach("cookies browser confirm action dark", { path: browserShotDark, contentType: "image/png" });
-        await owner.emulateMedia({ colorScheme: null });
+        await shotLightDark(owner, info, "cookies-browser-confirm-action", "cookies browser confirm action");
 
         await owner.getByRole("button", { name: "Approve with a passkey" }).click();
         await expect(owner.locator(".signin-lede")).toContainText("Approved");
 
         // The desktop app receives the grant and finishes switching to All except blocked automatically.
         await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("All except blocked", { timeout: 10_000 });
-
-        // Switch back to Only allowed sites directly inside the desktop app (no passkey needed).
-        await dpage.locator("#policy").getByRole("button", { name: "Only allowed sites", exact: true }).click();
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Only allowed sites");
-
+        await setPolicyMode(dpage, "Only allowed sites");
         // Second sensitive action in the desktop app within 24h completes directly with no browser hand-off.
-        await dpage.locator("#policy").getByRole("button", { name: "All except blocked", exact: true }).click();
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("All except blocked");
+        await setPolicyMode(dpage, "All except blocked");
         await expect(dpage.locator("#policy [data-handoff]")).toHaveCount(0);
-        await dpage.locator("#policy").getByRole("button", { name: "Only allowed sites", exact: true }).click();
-        await expect(dpage.locator("#policy button[aria-pressed='true']")).toHaveText("Only allowed sites");
-      } finally {
-        await desktopCtx.close();
-      }
+        await setPolicyMode(dpage, "Only allowed sites");
+      });
     });
 
     await test.step("screenshots: desktop and phone, light and dark", async () => {
-      const desktopSize = owner.viewportSize();
-      await owner.setViewportSize({ width: 1440, height: 900 });
-      const phone = await browser.newContext({
-        ...devices["Pixel 7"],
-        baseURL: world.url,
-        viewport: { width: 390, height: 844 },
-        storageState: await owner.context().storageState(),
+      await captureViewportSchemes(owner, browser, world, info, {
+        dir: SHOTS,
+        views: [
+          {
+            name: "cookies",
+            url: "/cookies",
+            afterGoto: async (page) => {
+              await openDomain(page, SITE);
+              await expect(page.locator("#signin-domains table.signin-table")).toBeVisible();
+            },
+          },
+          { name: "home", url: "/" },
+        ],
       });
-      try {
-        const phonePage = await phone.newPage();
-        const phoneProblems = watchConsole(phonePage);
-        for (const [label, page] of [
-          ["desktop", owner],
-          ["phone", phonePage],
-        ]) {
-          for (const scheme of ["light", "dark"]) {
-            await page.emulateMedia({ colorScheme: scheme });
-            await page.goto("/cookies");
-            await page.evaluate(() => document.fonts.ready);
-            await openDomain(page, SITE);
-            await expect(page.locator("#signin-domains table.signin-table")).toBeVisible();
-            const file = path.join(SHOTS, `cookies-${label}-${scheme}.png`);
-            await page.screenshot({ path: file, fullPage: true });
-            await info.attach(`cookies ${label} ${scheme}`, { path: file, contentType: "image/png" });
-            // No sideways scroll at either width.
-            const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-            expect(overflow, `${label} ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
-            await page.goto("/");
-            await page.evaluate(() => document.fonts.ready);
-            const home = path.join(SHOTS, `home-${label}-${scheme}.png`);
-            await page.screenshot({ path: home, fullPage: true });
-            await info.attach(`home ${label} ${scheme}`, { path: home, contentType: "image/png" });
-          }
-          await page.emulateMedia({ colorScheme: null });
-        }
-        expect(phoneProblems, "no console errors on the phone").toEqual([]);
-      } finally {
-        await phone.close();
-        await owner.setViewportSize(desktopSize);
-      }
     });
 
     await test.step("Revoke says the session stays valid, and the sink really deletes the cookie", async () => {
@@ -797,16 +698,14 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       await expect(domainRow(owner, "bank-tab.example").locator(".chip.status")).toHaveText("Blocked");
 
       // Switching to All except blocked mode defaults the form to Block website on all tabs.
-      await owner.locator("#policy").getByRole("button", { name: "All except blocked", exact: true }).click();
-      await expect(owner.locator("#policy button[aria-pressed='true']")).toHaveText("All except blocked");
+      await setPolicyMode(owner, "All except blocked");
       await expect(addForm.getByRole("button", { name: "Block website" })).toBeVisible();
       await addForm.locator("input[name='domain']").fill("https://www.bank-mode.example/dashboard");
       await addForm.getByRole("button", { name: "Block website" }).click();
       await expect(domainRow(owner, "bank-mode.example").locator(".chip.status")).toHaveText("Blocked");
 
       // Switching back to Only allowed sites restores Allow website + Block.
-      await owner.locator("#policy").getByRole("button", { name: "Only allowed sites", exact: true }).click();
-      await expect(owner.locator("#policy button[aria-pressed='true']")).toHaveText("Only allowed sites");
+      await setPolicyMode(owner, "Only allowed sites");
       await expect(addForm.getByRole("button", { name: "Allow website" })).toBeVisible();
       await expect(addForm.getByRole("button", { name: "Block", exact: true })).toBeVisible();
 
@@ -889,7 +788,7 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       // Nothing the hub or the machines wrote holds a value in the clear: index.json, the
       // vault's names, logs, client state. Only the source's own Firefox profile and the
       // sink's own browser hold them.
-      const hits = filesHolding(world.root, ALL_CANARIES, [profileDir, sinkData, path.join(world.root, "video")]);
+      const hits = filesContaining(world.root, ALL_CANARIES, [profileDir, sinkData, path.join(world.root, "video")]);
       expect(hits).toEqual([]);
       for (const o of outputs) for (const v of ALL_CANARIES) expect(o).not.toContain(v);
     });

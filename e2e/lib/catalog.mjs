@@ -6,8 +6,8 @@ import path from "node:path";
 import { expect } from "@playwright/test";
 import { git } from "./world.mjs";
 
-/** The hub's read of the store is shared for 3 seconds; changes made by hand show after it. */
-export const SNAPSHOT_TTL_MS = 3200;
+export const title = (page) => page.locator("header.masthead h1");
+export const section = (page, name) => page.locator("section.section", { has: page.locator("h2", { hasText: name }) });
 
 /** Writes a file in a repo the way the owner would with an editor (no commit). */
 export function handEdit(file, text) {

@@ -145,30 +145,31 @@ export async function createWorld(name, opts = {}) {
   return world;
 }
 
-/**
- * Puts a tiny executable wrapper that execs the debug mxtp where the hub hands builds
- * out (`<state>/dist/`). Avoids copying and SHA-256 hashing a 200+ MiB debug binary on
- * every world start and Send; install journeys call `publishRealBuild` to test the full binary.
- */
-export function publishDebugBuild(world) {
+function distBuildTarget(world) {
   const arch = { x64: "x86_64", arm64: "aarch64" }[process.arch] ?? process.arch;
   const dist = path.join(world.state, "dist");
   // The hub keeps its state closed to others (0700); create it that way before it does.
   fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
   const file = path.join(dist, `mxtp-linux-${arch}`);
   fs.rmSync(file, { force: true });
+  return { arch, file };
+}
+
+/**
+ * Puts a tiny executable wrapper that execs the debug mxtp where the hub hands builds
+ * out (`<state>/dist/`). Avoids copying and SHA-256 hashing a 200+ MiB debug binary on
+ * every world start and Send; install journeys call `publishRealBuild` to test the full binary.
+ */
+export function publishDebugBuild(world) {
+  const { arch, file } = distBuildTarget(world);
   fs.writeFileSync(file, `#!/bin/sh\nexec "${path.join(BIN, "mxtp")}" "$@"\n`, { mode: 0o755 });
   return { arch, file };
 }
 
 /** Hard-links (or copies) the real debug mxtp binary into `<state>/dist/`. */
 export function publishRealBuild(world) {
-  const arch = { x64: "x86_64", arm64: "aarch64" }[process.arch] ?? process.arch;
-  const dist = path.join(world.state, "dist");
-  fs.mkdirSync(dist, { recursive: true, mode: 0o700 });
-  const file = path.join(dist, `mxtp-linux-${arch}`);
+  const { arch, file } = distBuildTarget(world);
   const src = path.join(BIN, "mxtp");
-  fs.rmSync(file, { force: true });
   try {
     fs.linkSync(src, file);
   } catch {

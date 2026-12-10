@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
-import { mxtp, commitFiles, copy, harnessFiles, installHarnesses, pairMachine, put, remoteHead, sendNow } from "../../lib/distribute.mjs";
+import { mxtp, commitFiles, copy, harnessFiles, installHarnesses, pairMachine, put, remoteHead, seesSkill as sees, sendNow } from "../../lib/distribute.mjs";
 import { agentsOnHub, flip } from "../../lib/library.mjs";
 
 test.use({
@@ -22,37 +22,9 @@ test.use({
 });
 test.describe.configure({ mode: "serial" });
 
-// The folders each agent reads skills from in the home folder (mixtape_harness::layouts).
-const READS = {
-  "claude-code": [".claude/skills"],
-  codex: [".agents/skills", ".codex/skills"],
-  "open-code": [".config/opencode/skills", ".claude/skills", ".agents/skills"],
-  pi: [".pi/agent/skills", ".agents/skills"],
-};
-
 const opencodeText = '// my OpenCode config\n{\n  "theme": "tokyonight", // keep this comment\n  "permission": {\n    "bash": "ask" // mine\n  }\n}\n';
 const codexText = '# my Codex config\nmodel = "o4"  # keep me\n';
 const piText = JSON.stringify({ defaultModel: "sonnet" }, null, 2) + "\n";
-
-/** Whether `agent` has switched skill `name` off in its own settings on machine `m`. */
-function switchedOff(m, agent, name) {
-  const read = (rel) => (m.exists(rel) ? m.read(rel) : "");
-  switch (agent) {
-    case "claude-code":
-      return JSON.parse(read(".claude/settings.json") || "{}").skillOverrides?.[name] === "off";
-    case "codex":
-      return new RegExp(`\\[\\[skills\\.config\\]\\][^\\[]*${name}/SKILL\\.md[^\\[]*enabled = false`).test(read(".codex/config.toml"));
-    case "open-code":
-      return new RegExp(`"${name}": "deny"`).test(read(".config/opencode/opencode.jsonc"));
-    case "pi":
-      return (JSON.parse(read(".pi/agent/settings.json") || "{}").skills ?? []).some((s) => s.startsWith("-") && s.includes(`${name}/SKILL.md`));
-    default:
-      return false;
-  }
-}
-
-/** Whether `agent` would load skill `name` from its home folders on machine `m`. */
-const sees = (m, agent, name) => READS[agent].some((d) => m.exists(`${d}/${name}/SKILL.md`)) && !switchedOff(m, agent, name);
 
 test("switches in placements.toml reach each agent's own setting; the owner's entries stay", async ({ owner, world }) => {
   const m = machine(world, "laptop");

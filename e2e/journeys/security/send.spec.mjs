@@ -7,10 +7,12 @@
 import crypto from "node:crypto";
 import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
 import {
+  forgeSignature,
   mxtp,
   ownerSecrets,
   pairCodeFromUi,
   pairedMachine,
+  post,
   request,
   sendNow,
   servedRelease,
@@ -30,17 +32,7 @@ let servedBase; // the number laptop is served before that
 const servedNumber = async (world) => (await servedRelease(world, laptop))?.number ?? null;
 
 const json = (world, route, body, { cookie, csrf, origin = world.url } = {}) =>
-  request(world, {
-    method: "POST",
-    path: route,
-    headers: {
-      "content-type": "application/json",
-      ...(origin ? { origin } : {}),
-      ...(cookie ? { cookie: sessionCookieHeader(cookie) } : {}),
-      ...(csrf ? { "x-mixtape-csrf": csrf } : {}),
-    },
-    body: JSON.stringify(body),
-  });
+  post(world, route, { kind: "json", body, cookie, csrf, origin });
 
 async function updatesShown(owner) {
   await owner.goto("/settings#updates");
@@ -83,19 +75,6 @@ test("send needs the session, its CSRF token and the hub's origin", async ({ own
   expect(await servedNumber(world)).toBe(servedBase);
 });
 
-/** A WebAuthn assertion over the hub's `challenge` (base64url), made with `privateKey`. */
-function assertion(world, challenge, privateKey, credentialId) {
-  const authData = Buffer.concat([crypto.createHash("sha256").update("localhost").digest(), Buffer.from([0x05, 0, 0, 0, 9])]);
-  const clientData = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin: world.url, crossOrigin: false }));
-  const signed = Buffer.concat([authData, crypto.createHash("sha256").update(clientData).digest()]);
-  return {
-    credential_id: credentialId,
-    authenticator_data: authData.toString("base64url"),
-    client_data_json: clientData.toString("base64url"),
-    signature: crypto.sign("sha256", signed, privateKey).toString("base64url"),
-  };
-}
-
 test("a stolen session without the passkey can't sign an update", async ({ owner, world, auth }) => {
   // Attacker: has the cookie and CSRF token, can start a send, but holds only its own key.
   const { cookie, csrf } = await ownerSecrets(owner);
@@ -119,7 +98,12 @@ test("a stolen session without the passkey can't sign an update", async ({ owner
       expect(start.status, start.body).toBe(200);
     }
     const { challenge, pending: id } = JSON.parse(start.body);
-    const finish = await json(world, "/send/finish", { credential: assertion(world, challenge, attacker.privateKey, credentialId), next: "/settings", pending: id ?? pending }, as);
+    const finish = await json(
+      world,
+      "/send/finish",
+      { credential: forgeSignature({ challenge, privateKey: attacker.privateKey, credentialId, origin: world.url }), next: "/settings", pending: id ?? pending },
+      as,
+    );
     expect(finish.status, finish.body).toBe(403);
     expect(finish.body).toContain("That signature didn't check out, so nothing was sent.");
   }

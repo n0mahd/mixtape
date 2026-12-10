@@ -9,9 +9,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { test, expect } from "../../lib/owner.mjs";
-import { REPO, machine } from "../../lib/world.mjs";
-import { mxtp, commitFiles, confirmReview, hubCommand, sendWithReview, storeKey } from "../../lib/distribute.mjs";
-import { multiViewShots, pairCodeFrom } from "../../lib/screens.mjs";
+import { REPO } from "../../lib/world.mjs";
+import { commitFiles, confirmReview, pairWithGatewayToken, sendWithReview, storeKey } from "../../lib/distribute.mjs";
+import { multiViewShots } from "../../lib/screens.mjs";
 
 /** Made up: something of the hub's own environment that must never reach a server. */
 const HUB_ONLY = "atg_" + "7".repeat(64);
@@ -85,15 +85,7 @@ test("setup: a hub server with a key, sent in a signed update; the check page sa
   await multiViewShots(owner, "check before sending hub server");
   await confirmReview(owner);
 
-  const code = await hubCommand(world, "pair-code");
-  expect(code.code, code.out).toBe(0);
-  const m = machine(world, "laptop");
-  const paired = await mxtp(m, ["pair", world.url, pairCodeFrom(code.out), "--machine", "laptop"]);
-  expect(paired.code, paired.out).toBe(0);
-  const client = fs.readFileSync(path.join(m.home, ".config/mixtape/client.toml"), "utf8").match(/token = "([0-9a-f]{64})"/)[1];
-  const issued = await fetch(`${world.url}/api/gateway/token`, { method: "POST", headers: { authorization: `Bearer ${client}` } });
-  expect(issued.status).toBe(200);
-  ({ token } = await issued.json());
+  ({ token } = await pairWithGatewayToken(world, "laptop"));
 });
 
 test("the server can't read the keystore, the hub's config, the repos or ~/.ssh; its tool call still works", async ({ world }) => {

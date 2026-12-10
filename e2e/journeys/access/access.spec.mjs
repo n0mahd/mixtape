@@ -2,9 +2,10 @@
 // link from another device, managing passkeys, the settings switches and CLI tokens.
 // The tests run in order on one hub and one browser, like an owner's first evening.
 
-import { test, expect, shot, addAuthenticator, watchConsole, allowConsole, openNav, closeNav } from "../../lib/owner.mjs";
+import { test, expect, shot, addAuthenticator, watchConsole, allowConsole, openNav, closeNav, withContext } from "../../lib/owner.mjs";
 import { hubCli } from "../../lib/world.mjs";
-import { swapAuthenticator } from "../../lib/catalog.mjs";
+import { swapAuthenticator, title } from "../../lib/catalog.mjs";
+import { setupLinkFrom } from "../../lib/screens.mjs";
 
 test.use({ enrol: false });
 test.describe.configure({ mode: "serial" });
@@ -29,7 +30,7 @@ let phoneCredentials = [];
 test("first run: the owner creates the first passkey", async ({ owner, world }) => {
   await owner.goto("/");
   await owner.goto("/signin");
-  await expect(owner.locator("header.masthead h1")).toHaveText("Welcome to Mixtape");
+  await expect(title(owner)).toHaveText("Welcome to Mixtape");
   await expect(owner.locator(".signin-lede")).toHaveText(
     `Signed in to Tailscale as ${world.login}. Create the passkey that guards changes to this hub.`,
   );
@@ -46,7 +47,7 @@ test("first run: the owner creates the first passkey", async ({ owner, world }) 
   // Once a passkey exists, the first-run screen is gone for good.
   await signOut(owner);
   await owner.goto("/signin");
-  await expect(owner.locator("header.masthead h1")).toHaveText("Sign in");
+  await expect(title(owner)).toHaveText("Sign in");
   await expect(owner.getByRole("button", { name: "Create passkey" })).toHaveCount(0);
   await signInHere(owner);
 });
@@ -125,17 +126,13 @@ test("a cancelled passkey prompt says so, and trying again works", async ({ owne
 });
 
 test("a setup link adds a passkey from another device, once", async ({ owner, world, browser }, testInfo) => {
-  const out = hubCli(world, "setup");
-  const link = out.match(/https?:\/\/\S+\/setup\/\S+/)?.[0];
-  expect(link, out).toBeTruthy();
+  const link = setupLinkFrom(hubCli(world, "setup"));
   expect(link.startsWith(world.url)).toBe(true);
 
   // The owner opens it on their phone, which has its own authenticator.
-  const phone = await browser.newContext({ ...testInfo.project.use, baseURL: world.url });
-  const page = await phone.newPage();
-  const problems = watchConsole(page);
-  const phoneAuth = await addAuthenticator(page);
-  try {
+  await withContext(browser, { ...testInfo.project.use, baseURL: world.url }, async ({ page }) => {
+    const problems = watchConsole(page);
+    const phoneAuth = await addAuthenticator(page);
     await page.goto(link);
     await expect(page.locator(".signin-lede")).toHaveText("Add a passkey to this hub. This link works once.");
     await shot(page, "setup link");
@@ -152,9 +149,7 @@ test("a setup link adds a passkey from another device, once", async ({ owner, wo
     expect(again.status()).toBe(404);
     await expect(page.locator("body")).toContainText("This setup link has expired or was already used.");
     expect(problems.filter((p) => !/status of 404/.test(p))).toEqual([]);
-  } finally {
-    await phone.close();
-  }
+  });
 
   await owner.goto("/settings");
   await expect(keyNames(owner)).toHaveText(["Laptop", "Phone"]);
@@ -186,18 +181,14 @@ test("Settings adds a passkey and removes others, never the last", async ({ owne
   await shot(owner, "back to one passkey");
 
   // The removed phone passkey no longer signs in.
-  const phone = await browser.newContext({ ...testInfo.project.use, baseURL: world.url });
-  const page = await phone.newPage();
-  await addAuthenticator(page, phoneCredentials);
-  try {
+  await withContext(browser, { ...testInfo.project.use, baseURL: world.url }, async ({ page }) => {
+    await addAuthenticator(page, phoneCredentials);
     await page.goto("/signin");
     await page.getByRole("button", { name: /Sign in with a passkey/ }).click();
     await expect(page.getByRole("alert")).toBeVisible();
     await expect(page).toHaveURL(/\/signin/);
     await shot(page, "removed passkey refused");
-  } finally {
-    await phone.close();
-  }
+  });
 });
 
 test("the settings switches save and change what Save does", async ({ owner }) => {
@@ -316,36 +307,35 @@ test("Sign out everywhere ends every session, this one too", async ({ owner, wor
 
 test("the desktop app signs in with a code the browser approves with a tap", async ({ owner, world, browser }, testInfo) => {
   // The desktop app's webview can't use passkeys; the hub knows it by its user agent.
-  const desktop = await browser.newContext({
-    ...testInfo.project.use,
-    baseURL: world.url,
-    userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1",
-  });
-  const app = await desktop.newPage();
-  await app.goto("/signin?next=%2Fskills");
-  // In the app this opens the system browser; here it is a popup, closed unused.
-  const opened = app.waitForEvent("popup");
-  await app.getByRole("button", { name: "Sign in through your browser" }).click();
-  await (await opened).close();
-  const line = app.locator("[data-handoff]");
-  await expect(line).toContainText("Approve in your browser");
-  const code = (await line.locator("b").textContent()).trim();
-  expect(code).toMatch(/^\d{3} \d{3}$/);
-  const approve = await line.getByRole("link", { name: "Open it again" }).getAttribute("href");
-  await shot(app, "desktop app waits for approval");
+  await withContext(
+    browser,
+    { ...testInfo.project.use, baseURL: world.url, userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/1" },
+    async ({ page: app }) => {
+      await app.goto("/signin?next=%2Fskills");
+      // In the app this opens the system browser; here it is a popup, closed unused.
+      const opened = app.waitForEvent("popup");
+      await app.getByRole("button", { name: "Sign in through your browser" }).click();
+      await (await opened).close();
+      const line = app.locator("[data-handoff]");
+      await expect(line).toContainText("Approve in your browser");
+      const code = (await line.locator("b").textContent()).trim();
+      expect(code).toMatch(/^\d{3} \d{3}$/);
+      const approve = await line.getByRole("link", { name: "Open it again" }).getAttribute("href");
+      await shot(app, "desktop app waits for approval");
 
-  // The owner's browser, signed in, checks the code and approves with a fresh tap.
-  await owner.goto(approve);
-  await expect(owner.locator(".app-code")).toHaveText(code);
-  await shot(owner, "browser approves the desktop app");
-  await owner.getByRole("button", { name: "Approve with a passkey" }).click();
-  await expect(owner.locator(".signin-lede")).toContainText("Approved");
+      // The owner's browser, signed in, checks the code and approves with a fresh tap.
+      await owner.goto(approve);
+      await expect(owner.locator(".app-code")).toHaveText(code);
+      await shot(owner, "browser approves the desktop app");
+      await owner.getByRole("button", { name: "Approve with a passkey" }).click();
+      await expect(owner.locator(".signin-lede")).toContainText("Approved");
 
-  await app.waitForURL(/\/skills$/);
-  await expect(app.locator('meta[name="mixtape-csrf"]')).toHaveCount(1);
+      await app.waitForURL(/\/skills$/);
+      await expect(app.locator('meta[name="mixtape-csrf"]')).toHaveCount(1);
 
-  // Used once: the link now says so.
-  await owner.goto(approve);
-  await expect(owner.locator(".signin-lede")).toContainText("expired or was already used");
-  await desktop.close();
+      // Used once: the link now says so.
+      await owner.goto(approve);
+      await expect(owner.locator(".signin-lede")).toContainText("expired or was already used");
+    },
+  );
 });

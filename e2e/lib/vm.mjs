@@ -16,26 +16,25 @@
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test as ownerTest, expect } from "./owner.mjs";
-import { REPO, buildBinaries } from "./world.mjs";
+import { REPO, buildBinaries, freePort } from "./world.mjs";
 
 export { expect };
 export { shot } from "./owner.mjs";
 
-export const CACHE =
+const CACHE =
   process.env.MIXTAPE_VM_CACHE ?? path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), ".cache"), "mixtape-vm");
 export const KEY = path.join(CACHE, "vm_key");
 /** The account every VM has (e2e/vm/cloud-init): passwordless sudo, the cache's key. */
 export const USER = "mix";
 export const GUEST_HOME = `/home/${USER}`;
-export const DISTROS = ["ubuntu", "debian", "arch"];
+const DISTROS = ["ubuntu", "debian", "arch"];
 export const golden = (distro) => path.join(CACHE, `${distro}.golden.qcow2`);
 
 /** The static mxtp the guests run: any glibc, or none, can start it. */
-export const MUSL_MIXTAPED = path.join(REPO, "target/x86_64-unknown-linux-musl/release/mxtp");
+const MUSL_MIXTAPED = path.join(REPO, "target/x86_64-unknown-linux-musl/release/mxtp");
 
 const onPath = (cmd, dirs = process.env.PATH.split(":")) =>
   dirs
@@ -53,7 +52,7 @@ const onPath = (cmd, dirs = process.env.PATH.split(":")) =>
  * What this machine lacks to run the VM journeys for `distros`: `{ ok, problems, message }`,
  * where `message` says how to set it up.
  */
-export function checkVmEnv(distros = DISTROS) {
+function checkVmEnv(distros = DISTROS) {
   const problems = [];
   if (process.platform !== "linux" || process.arch !== "x64")
     problems.push(`the VM images are x86_64 Linux under KVM; this is ${process.platform} on ${process.arch}`);
@@ -104,7 +103,7 @@ export function buildForVms() {
 }
 
 /** The mxtp build the guests get. */
-export const guestMixtaped = () => process.env.MIXTAPE_VM_MIXTAPED ?? MUSL_MIXTAPED;
+const guestMixtaped = () => process.env.MIXTAPE_VM_MIXTAPED ?? MUSL_MIXTAPED;
 
 /**
  * Puts the guests' mxtp where the hub hands builds out (in place of the debug build
@@ -139,17 +138,6 @@ function writeSshWrapper(world) {
     input: `#!/bin/sh\n# The VMs' names, ports and key for ssh run in the world.\nexec ${realSsh()} -F "${sshConfig(world)}" "$@"\n`,
   });
   return dir;
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.listen(0, "127.0.0.1", () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-    s.on("error", reject);
-  });
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -190,7 +178,7 @@ process.on("exit", () => {
 
 // ---------------------------------------------------------------- one VM
 
-export class Vm {
+class Vm {
   constructor(world, { name, distro, hostname = `vm-${name}`, memoryMb = 1536, cpus = 2 }) {
     if (!DISTROS.includes(distro)) throw new Error(`unknown distro ${distro} (${DISTROS.join(", ")})`);
     Object.assign(this, { world, name, distro, hostname, memoryMb, cpus });

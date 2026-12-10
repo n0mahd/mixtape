@@ -7,15 +7,9 @@
 // stolen agent config (one machine's gateway token), an agent or sync rewriting mcp.toml,
 // someone reading the hub's logs or a machine's files.
 
-import fs from "node:fs";
-import http from "node:http";
-import path from "node:path";
-import { execFileSync } from "node:child_process";
-
 import { test, expect, shot } from "../../lib/owner.mjs";
-import { machine, sandboxEnv } from "../../lib/world.mjs";
-import { mxtp, commitFiles, hubCommand, sendWithReview, storeKey } from "../../lib/distribute.mjs";
-import { pairCodeFrom } from "../../lib/screens.mjs";
+import { commitFiles, pairWithGatewayToken, rpc, sendWithReview, storeKey, upstreamMcp } from "../../lib/distribute.mjs";
+import { filesContaining, gitHistory } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "gateway-security" } });
 // Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
@@ -29,28 +23,6 @@ const KEY_B = "test-key-beta-not-real-7732";
 const ARG = "verify-argument-sentinel-5150";
 const RES = "verify-result-sentinel-5151";
 
-/** A stand-in MCP server: records each Authorization and request, answers with RES. */
-function upstream() {
-  const seen = [];
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => {
-      const msg = JSON.parse(body);
-      seen.push({ auth: req.headers.authorization ?? "", method: msg.method, name: msg.params?.name });
-      const result =
-        msg.method === "tools/list"
-          ? { tools: [{ name: "search", inputSchema: { type: "object" } }, { name: "delete", inputSchema: { type: "object" } }] }
-          : { content: [{ type: "text", text: `${RES} for ${msg.params?.name}` }] };
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
-    });
-  });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, seen, port: server.address().port })));
-}
-
-const rpc = (id, method, params) => JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
-
 /** Calls server `name` through the gateway with `token` (or no Authorization). */
 const call = (world, token, name, body) =>
   fetch(`${world.url}/gateway/${name}`, {
@@ -63,40 +35,6 @@ const call = (world, token, name, body) =>
     body,
   });
 
-/** Every file under `dir` holding `needle`. */
-function holding(dir, needle) {
-  const hits = [];
-  const walk = (d) => {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.isFile() && fs.readFileSync(p).includes(needle)) hits.push(path.relative(dir, p));
-    }
-  };
-  walk(dir);
-  return hits;
-}
-
-/** Everything git has ever stored in the knowledge repo, readable. */
-const history = (world) =>
-  execFileSync("git", ["log", "--all", "-p"], { cwd: world.knowledge, env: sandboxEnv(world.home), encoding: "utf8", maxBuffer: 64 << 20 });
-
-const send = sendWithReview;
-
-/** Pairs machine `name` with a code from `mixtape-hub pair-code`; returns its tokens. */
-async function paired(world, name) {
-  const code = await hubCommand(world, "pair-code");
-  expect(code.code, code.out).toBe(0);
-  const m = machine(world, name);
-  const r = await mxtp(m, ["pair", world.url, pairCodeFrom(code.out), "--machine", name]);
-  expect(r.code, r.out).toBe(0);
-  const client = fs.readFileSync(path.join(m.home, ".config/mixtape/client.toml"), "utf8").match(/token = "([0-9a-f]{64})"/)[1];
-  const issued = await fetch(`${world.url}/api/gateway/token`, { method: "POST", headers: { authorization: `Bearer ${client}` } });
-  expect(issued.status).toBe(200);
-  const { token } = await issued.json();
-  return { m, client, token };
-}
-
 let alpha, beta, evil, laptop, box;
 const toml = (alphaUrl, extra = "") =>
   `version = 1\n` +
@@ -105,16 +43,17 @@ const toml = (alphaUrl, extra = "") =>
   extra;
 
 test("setup: two keyed servers, each for one machine, sent in a signed update", async ({ owner, world }) => {
-  [alpha, beta, evil] = await Promise.all([upstream(), upstream(), upstream()]);
+  const mk = () => upstreamMcp({ textFor: (name) => `${RES} for ${name}` });
+  [alpha, beta, evil] = await Promise.all([mk(), mk(), mk()]);
   for (const [name, key] of [["alpha", KEY_A], ["beta", KEY_B]]) {
     const set = await storeKey(world, name, key);
     expect(set.code, set.out).toBe(0);
     expect(set.out, "the key is never echoed").not.toContain(key);
   }
   commitFiles(world, world.knowledge, { "mcp.toml": toml(`http://127.0.0.1:${alpha.port}/mcp`) }, "Two keyed servers");
-  await send(owner);
-  laptop = await paired(world, "laptop");
-  box = await paired(world, "box");
+  await sendWithReview(owner);
+  laptop = await pairWithGatewayToken(world, "laptop");
+  box = await pairWithGatewayToken(world, "box");
 });
 
 test("a machine's token reaches only its own servers and their allowed tools; each key goes only to its server", async ({ world }) => {
@@ -172,11 +111,11 @@ test("the use log holds no arguments or results, and keys are in no file, histor
   const settings = await owner.content();
   for (const s of [ARG, RES]) {
     expect(settings, `the log page shows no ${s === ARG ? "arguments" : "results"}`).not.toContain(s);
-    expect(holding(world.root, s), `no file on the hub or machines holds ${s === ARG ? "an argument" : "a result"}`).toEqual([]);
+    expect(filesContaining(world.root, [s]), `no file on the hub or machines holds ${s === ARG ? "an argument" : "a result"}`).toEqual([]);
   }
   for (const key of [KEY_A, KEY_B]) {
-    expect(holding(world.root, key), "a key is in no file (the keystore holds it encrypted)").toEqual([]);
-    expect(history(world)).not.toContain(key);
+    expect(filesContaining(world.root, [key]), "a key is in no file (the keystore holds it encrypted)").toEqual([]);
+    expect(gitHistory(world)).not.toContain(key);
   }
   for (const p of ["/mcp", "/settings", "/machines"]) {
     await owner.goto(p);

@@ -10,14 +10,13 @@
 // each global update commits.
 
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
-import { git, sandboxEnv } from "../../lib/world.mjs";
+import { git } from "../../lib/world.mjs";
 import { atHead, lastCommit } from "../../lib/catalog.mjs";
-import { githubEnv, serveGitHub } from "../../lib/github.mjs";
-import { expectPushed } from "../../lib/library.mjs";
+import { githubEnv, seedUpstreamRepo, serveGitHub, skillLockRecord, writeSkillFile } from "../../lib/github.mjs";
+import { commitSeed, expectPushed } from "../../lib/library.mjs";
 
 const md = (name, lines) => `---\nname: ${name}\ndescription: ${name} from acme\n---\n${lines.join("\n")}\n`;
 const V1 = {
@@ -36,53 +35,29 @@ const V2 = {
 const LAYOUT_MINE = md("layout", ["ONE (mine)", "two", "three", "four", "five"]);
 const LAYOUT_MERGED = md("layout", ["ONE (mine)", "two", "three", "four", "five (theirs)"]);
 
-function write(file, text, exec = false) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, text);
-  if (exec || file.endsWith(".sh")) fs.chmodSync(file, 0o755);
-}
-
 /** The upstream repo, the installed copies and both locks. */
 function seedUpdates(world) {
-  const run = (cwd, ...args) => execFileSync("git", args, { cwd, env: sandboxEnv(world.home), encoding: "utf8" }).trim();
-  const upstream = path.join(world.root, "upstream/acme-skills");
-  fs.mkdirSync(upstream, { recursive: true });
-  run(upstream, "init", "-q", "-b", "main");
-  for (const [rel, text] of Object.entries(V1)) write(path.join(upstream, rel), text);
-  run(upstream, "add", "-A");
-  run(upstream, "commit", "-q", "-m", "v1");
-  const v1 = run(upstream, "rev-parse", "HEAD");
-  for (const [rel, text] of Object.entries(V2)) write(path.join(upstream, rel), text);
-  run(upstream, "add", "-A");
-  run(upstream, "commit", "-q", "-m", "v2");
+  const { dir: upstream, commits } = seedUpstreamRepo(world, "acme-skills", [V1, V2]);
   world.upstream = upstream;
 
   // Installed at v1, as `npx skills add acme/skills` would have left them.
   for (const rel of ["skills/tone/SKILL.md", "skills/tone/check.sh", "skills/layout/SKILL.md"])
-    write(path.join(world.knowledge, rel), V1[rel]);
-  write(path.join(world.knowledge, "skills/layout/SKILL.md"), LAYOUT_MINE);
-  run(world.knowledge, "add", "-A");
-  run(world.knowledge, "commit", "-q", "-m", "Install tone and layout from acme/skills");
-  run(world.knowledge, "push", "-q");
+    writeSkillFile(path.join(world.knowledge, rel), V1[rel]);
+  writeSkillFile(path.join(world.knowledge, "skills/layout/SKILL.md"), LAYOUT_MINE);
+  commitSeed(world, world.knowledge, "Install tone and layout from acme/skills");
 
-  const record = (name) => ({
-    source: "acme/skills",
-    sourceType: "github",
-    sourceUrl: "https://github.com/acme/skills.git",
-    skillPath: `skills/${name}/SKILL.md`,
-    skillFolderHash: run(upstream, "rev-parse", `${v1}:skills/${name}`),
-    installedAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-  });
   const lock = path.join(world.home, ".local/state/skills/.skill-lock.json");
   world.globalLock = lock;
-  write(lock, JSON.stringify({ version: 3, skills: { tone: record("tone"), layout: record("layout") } }, null, 2));
+  writeSkillFile(
+    lock,
+    JSON.stringify({ version: 3, skills: { tone: skillLockRecord(world, upstream, commits[0], "tone"), layout: skillLockRecord(world, upstream, commits[0], "layout") } }, null, 2),
+  );
 
   const shop = path.join(world.projectsDir, "shop");
   const charts = V1["skills/charts/SKILL.md"];
-  write(path.join(shop, ".agents/skills/charts/SKILL.md"), charts);
+  writeSkillFile(path.join(shop, ".agents/skills/charts/SKILL.md"), charts);
   const computedHash = crypto.createHash("sha256").update("SKILL.md").update(charts).digest("hex");
-  write(
+  writeSkillFile(
     path.join(shop, "skills-lock.json"),
     JSON.stringify(
       { version: 1, skills: { charts: { source: "acme/skills", sourceType: "github", skillPath: "skills/charts/SKILL.md", computedHash } } },
@@ -90,8 +65,7 @@ function seedUpdates(world) {
       2,
     ) + "\n",
   );
-  run(shop, "add", "-A");
-  run(shop, "commit", "-q", "-m", "Install charts from acme/skills");
+  commitSeed(world, shop, "Install charts from acme/skills", false);
 }
 
 test.use({ worldOptions: { tag: "updates", seedWith: seedUpdates, env: githubEnv } });

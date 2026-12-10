@@ -15,15 +15,13 @@ import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
 import { lastCommit } from "../../lib/catalog.mjs";
 import { copy, installHarnesses, mxtp, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
-import { flash, press, remoteHead } from "../../lib/library.mjs";
+import { flash, memoryKey, press, remoteHead } from "../../lib/library.mjs";
 import { noSideScroll, taps } from "../../lib/day.mjs";
 
 test.use({ worldOptions: { tag: "memory-return" } });
 test.describe.configure({ mode: "serial" });
 test.setTimeout(120000);
 
-/** Claude Code's folder name for a repo's memory: every non-alphanumeric becomes '-'. */
-const memoryKey = (dir) => dir.replace(/[^A-Za-z0-9]/g, "-");
 const STAGING = "---\nname: staging\ndescription: Staging resets nightly\n---\nDon't keep data there; it is **gone** by morning.\n";
 const FLAKY = "---\nname: flaky-tests\ndescription: Retry the payment tests once\n---\nThey time out on CI.\n";
 const KEYED = "Deploy with\nOPENAI_API_KEY=sk-proj-0123456789abcdefABCDEF0123456789abcdefABCD\n";

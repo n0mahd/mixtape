@@ -5,16 +5,14 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
-import { atHead, lastCommit } from "../../lib/catalog.mjs";
+import { test, expect, shot, allowConsole, withContext } from "../../lib/owner.mjs";
+import { atHead, lastCommit, section, title } from "../../lib/catalog.mjs";
 import { press, remoteHead } from "../../lib/library.mjs";
 
 test.use({ worldOptions: { tag: "hooks" } });
 test.describe.configure({ mode: "serial" });
 
 const REFUSED = /status of 409 \(Conflict\)/;
-const title = (page) => page.locator("header.masthead h1");
-const section = (page, name) => page.locator("section.section", { has: page.locator("h2", { hasText: name }) });
 const foldToggles = (s) => s.locator(":scope > .section-head [data-fold-toggle]");
 const foldBody = (s) => s.locator(":scope > .section-body");
 
@@ -143,17 +141,13 @@ test("a hand-made agent hook shows outside Mixtape", async ({ owner, world }) =>
 });
 
 test("signed out, a Mixtape hook has no Delete hook", async ({ browser, world }, info) => {
-  const context = await browser.newContext({ ...info.project.use, baseURL: world.url });
-  const page = await context.newPage();
-  try {
+  await withContext(browser, { ...info.project.use, baseURL: world.url }, async ({ page }) => {
     await page.goto("/hooks");
     await expect(title(page)).toHaveText("Hooks");
     await expect(page.locator("details.row", { hasText: "no-rm" })).toHaveCount(1);
     await expect(page.locator("summary", { hasText: "Delete hook" })).toHaveCount(0);
     await expect(page.locator('form[action$="/delete"]')).toHaveCount(0);
-  } finally {
-    await context.close();
-  }
+  });
 });
 
 test("New hook: Preview checks it, a key is refused, Create commits and sends", async ({ owner, world }) => {

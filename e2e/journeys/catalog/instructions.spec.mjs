@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
-import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
+import { atHead, lastCommit, openEditor, saveText, section, title } from "../../lib/catalog.mjs";
 import {
   addProject,
   agentsOnHub,
@@ -36,8 +36,6 @@ const CODEX = "# Codex instructions\n\n- Always use the simplest solution that w
 const SHOP_CLAUDE = "# Shop (Claude)\n\n- The checkout flow lives in web/checkout/.\n";
 const NOTES_CLAUDE = "# Notes app\n\n- Notes are Markdown files under data/.\n";
 
-const title = (page) => page.locator("header.masthead h1");
-const section = (page, name) => page.locator("section.section", { has: page.locator("h2", { hasText: name }) });
 const confirmButton = (page, name) => page.locator("form.instr-confirm").getByRole("button", { name, exact: true });
 const shop = (world) => path.join(world.projectsDir, "shop");
 const notes = (world) => path.join(world.projectsDir, "notes");

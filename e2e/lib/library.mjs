@@ -7,6 +7,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { expect } from "@playwright/test";
 import { git, sandboxEnv } from "./world.mjs";
+import { remoteHead } from "./distribute.mjs";
+
+export { remoteHead };
+
+/** Claude Code's folder name for a repo's memory: every non-alphanumeric becomes '-'. */
+export const memoryKey = (dir) => dir.replace(/[^A-Za-z0-9]/g, "-");
 
 export function write(file, text, mode) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -108,9 +114,6 @@ export const savedStatus = (page) => page.locator("[data-optimistic-status]");
 
 /** The flash line on the page that follows a change. */
 export const flash = (page) => page.locator(".flash");
-
-/** Sends a remote's head: what Knowledge's bare remote has now. */
-export const remoteHead = (world, name) => git(world, path.join(world.remotes, `${name}.git`), "rev-parse", "main");
 
 /** Waits until background sync pushes `sha` to `repo`'s bare remote. */
 export async function expectPushed(world, sha, repo = "Knowledge") {
