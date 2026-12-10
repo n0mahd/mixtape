@@ -130,6 +130,11 @@ impl McpHub {
         let dir = self.state_dir.join("releases");
         fs::read_dir(dir).into_iter().flatten().flatten().count()
     }
+
+    fn gateway_log(&self) -> String {
+        self.state.flush_gateway_log();
+        fs::read_to_string(self.state_dir.join("gateway-log.jsonl")).unwrap()
+    }
 }
 
 #[tokio::test]
@@ -687,7 +692,7 @@ async fn write_tools_commit_with_mcp_trailer_enforce_secrets_and_never_sign_rele
     );
 
     // 9. Audit log records every tool call with server="mixtape" and NEVER leaks arguments/secrets!
-    let log_text = fs::read_to_string(hub.state_dir.join("gateway-log.jsonl")).unwrap();
+    let log_text = hub.gateway_log();
     assert!(log_text.contains("\"server\":\"mixtape\""), "{log_text}");
     assert!(log_text.contains("\"machine\":\"laptop\""), "{log_text}");
     assert!(log_text.contains("\"tool\":\"upsert_skill\""), "{log_text}");
@@ -1228,7 +1233,7 @@ async fn initialize_and_prompts_provide_global_chat_context() {
     }
 
     // Audit log records prompts/* methods only — NEVER prompt names or skill content.
-    let log_text = fs::read_to_string(hub.state_dir.join("gateway-log.jsonl")).unwrap();
+    let log_text = hub.gateway_log();
     assert!(log_text.contains("\"tool\":\"prompts/list\""), "{log_text}");
     assert!(log_text.contains("\"tool\":\"prompts/get\""), "{log_text}");
     for leaked in ["nonexistent", "Reads PDFs", "# PDF"] {
@@ -1329,7 +1334,7 @@ async fn resources_list_read_and_audit_log_enforce_boundaries() {
     }
 
     // 4. Audit log records resources/* methods & verdicts only — NEVER URIs or content!
-    let log_text = fs::read_to_string(hub.state_dir.join("gateway-log.jsonl")).unwrap();
+    let log_text = hub.gateway_log();
     assert!(
         log_text.contains("\"tool\":\"resources/list\""),
         "{log_text}"
