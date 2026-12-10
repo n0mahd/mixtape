@@ -6,22 +6,6 @@
 <title>Download Mixtape — macOS, Linux, iPhone &amp; WSL 2</title>
 <meta name="description" content="One package for macOS and Linux. Paste one line in your terminal to install mxtp — run your private hub on Linux or keep your AI agents' skills, instructions, memory, hooks, and MCP servers in sync across every machine.">
 <meta name="theme-color" content="#0D0C10">
-<script>
-(function(){
-  var s = null;
-  try { s = localStorage.getItem("mxtp-theme"); } catch (e) {}
-  if (s !== "dark" && s !== "light") {
-    try {
-      var q = new URLSearchParams(location.search).get("theme");
-      if (q === "dark" || q === "light") s = q;
-    } catch (e) {}
-  }
-  var t = (s === "light" || s === "dark") ? s : "dark";
-  document.documentElement.dataset.theme = t;
-  var mc = document.querySelector('meta[name="theme-color"]');
-  if (mc) mc.setAttribute("content", t === "dark" ? "#0D0C10" : "#F5F2EB");
-})();
-</script>
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="canonical" href="https://mxtp.dev/download/">
@@ -38,161 +22,34 @@
 <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<script src="/site.js"></script>
+<link rel="stylesheet" href="/site.css">
 <style>
-@font-face { font-family: "Inter"; src: url("/fonts/inter.woff2") format("woff2"); font-weight: 400 900; font-display: swap; }
-@font-face { font-family: "Alfa Slab One"; src: url("/fonts/alfa-slab-one.woff2") format("woff2"); font-weight: 400; font-display: swap; }
-@font-face { font-family: "IBM Plex Mono"; src: url("/fonts/ibm-plex-mono-400.woff2") format("woff2"); font-weight: 400; font-display: swap; }
-
 :root {
-  --ground: #F5F2EB;
-  --grain: rgba(23, 23, 26, .028);
-  --wash: rgba(255, 255, 255, .58);
   --hero-glow: rgba(255, 255, 255, .72);
-  --surface: #FFFFFF;
-  --surface-head: #FAF7F0;
-  --bevel: rgba(255, 255, 255, .92);
-  --plate-top-hi: rgba(255, 255, 255, .72);
-  --plate-shadow: rgba(23, 23, 26, .06);
-  --sheet-shadow: inset 0 1px 0 var(--bevel), 0 2px 8px rgba(23, 23, 26, .06), 0 1px 2px rgba(23, 23, 26, .04);
-  --well: #EAE5DA;
-  --well-shadow: inset 0 1.5px 3px rgba(23, 23, 26, .10), 0 1px 0 rgba(255, 255, 255, .82);
-  --nav-plate: #E8E6E0;
-  --nav-bezel: #BDBAB2;
-  --nav-hover: rgba(23, 23, 26, .055);
-  --ink: #17171A;
-  --heading-ink: #17171A;
-  --brand-ink: #17171A;
-  --brand-glow: none;
-  --ink-soft: #3B3842;
-  --muted: #5C5866;
-  --hair: #E4E0D7;
-  --hair-strong: #C9C4B9;
-  --accent: #1A6F82;
-  --accent-deep: #12505E;
-  --accent-soft: rgba(26, 111, 130, .09);
   --accent-ring: rgba(26, 111, 130, .20);
-  --ok: #1E7E4A;
-  --ok-soft: rgba(30, 126, 74, .10);
-  --warn-ink: #8A5A00;
   --warn-soft: rgba(255, 184, 0, .18);
-  --tape: #0A0A0C;
-  --code-bg: #17171A;
-  --code-fg: #EDEAE4;
   --code-muted: #8E8997;
   --code-border: #2C2A32;
   --inline-code-bg: rgba(23, 23, 26, .065);
-  --cream: #FFF4DC;
-  --red: #FF4436;
-  --orange: #FF8A1F;
-  --amber: #FFB800;
-  --green: #3DBE7A;
-  --cyan: #3EC6E0;
-  --stripes: linear-gradient(90deg, var(--red) 0 20%, var(--orange) 20% 40%, var(--amber) 40% 60%, var(--green) 60% 80%, var(--cyan) 80%);
-  /* tactile hardware keycaps (aligned with mixtape.css) */
-  --cap-bg: linear-gradient(180deg, #F8F7F4, #E5E3DC);
-  --cap-bg-hover: linear-gradient(180deg, #FFFFFF, #ECEAE3);
-  --cap-border: #B5B2AA;
-  --cap-border-hover: #9C988F;
-  --cap-shadow: inset 0 1px 0 rgba(255, 255, 255, .86), 0 2px 0 #9D9A91, 0 3px 5px rgba(0, 0, 0, .10);
-  --cap-active-bg: linear-gradient(180deg, #E2E0D9, #ECEAE3);
-  --cap-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .16);
-  --btn-ink-bg: linear-gradient(180deg, #28272E, #16161A);
-  --btn-ink-hover: linear-gradient(180deg, #35343D, #222128);
-  --btn-ink-border: #121114;
-  --btn-ink-fg: #FFF4DC;
-  --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 2px 0 #070709, 0 3px 5px rgba(0, 0, 0, .18);
-  --btn-ink-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .45);
   --dark-cap-bg: linear-gradient(180deg, #2C2B34, #201F27);
   --dark-cap-bg-hover: linear-gradient(180deg, #373642, #282731);
   --dark-cap-border: #3E3D4A;
   --dark-cap-border-hover: #5A586B;
   --dark-cap-shadow: inset 0 1px 0 rgba(255, 244, 220, .12), 0 2px 0 #0A0A0D, 0 3px 5px rgba(0, 0, 0, .42);
   --dark-cap-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .65);
-  --ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --display: "Alfa Slab One", "Rockwell", Georgia, serif;
-  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  --max: 1040px;
-  --chrome-g: 32px;
-  color-scheme: light;
 }
 
 :root[data-theme="dark"] {
-  --ground: #0D0C10;
-  --grain: rgba(255, 244, 220, .032);
-  --wash: rgba(255, 236, 200, .035);
-  --hero-glow: rgba(255, 236, 200, .065);
-  --surface: #18171D;
-  --surface-head: #1F1E25;
-  --bevel: rgba(255, 244, 220, .085);
-  --plate-top-hi: rgba(255, 244, 220, .07);
-  --plate-shadow: rgba(0, 0, 0, .42);
-  --sheet-shadow: inset 0 1px 0 var(--bevel), 0 6px 18px rgba(0, 0, 0, .48);
-  --well: #09080C;
-  --well-shadow: inset 0 1.5px 4px rgba(0, 0, 0, .70), 0 1px 0 rgba(255, 244, 220, .04);
-  --nav-plate: #19191E;
-  --nav-bezel: #2F2E37;
-  --nav-hover: rgba(255, 244, 220, .06);
-  --ink: #EDEAE4;
-  --heading-ink: #FFF4DC;
-  --brand-ink: #FFF4DC;
-  --brand-glow: 0 0 10px rgba(255, 236, 200, .24);
-  --ink-soft: #CBC6CF;
-  --muted: #A29DAA;
-  --hair: #2B2930;
-  --hair-strong: #3C3943;
-  --accent: #3EC6E0;
-  --accent-deep: #7FD9EA;
-  --accent-soft: rgba(62, 198, 224, .12);
   --accent-ring: rgba(62, 198, 224, .28);
-  --ok: #3DBE7A;
-  --ok-soft: rgba(61, 190, 122, .14);
-  --warn-ink: #FFCB47;
   --warn-soft: rgba(255, 184, 0, .16);
-  --code-bg: #0A0A0C;
-  --code-fg: #EDEAE4;
   --code-muted: #7F7A88;
   --code-border: #2B2930;
   --inline-code-bg: rgba(255, 244, 220, .09);
-  --cap-bg: linear-gradient(180deg, #2A2A32, #1F1F26);
-  --cap-bg-hover: linear-gradient(180deg, #33333D, #25252E);
-  --cap-border: #383742;
-  --cap-border-hover: #4C4B59;
-  --cap-shadow: inset 0 1px 0 rgba(255, 244, 220, .10), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, .45);
-  --cap-active-bg: linear-gradient(180deg, #16161B, #1D1D24);
-  --cap-active-shadow: inset 0 2px 4px rgba(0, 0, 0, .65);
-  --btn-ink-bg: linear-gradient(180deg, #FFF7E6, #EBDDC0);
-  --btn-ink-hover: linear-gradient(180deg, #FFFFFF, #F5E9CE);
-  --btn-ink-border: #FFF4DC;
-  --btn-ink-fg: #0A0A0C;
-  --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, .90), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, .45);
-  --btn-ink-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, .25);
-  color-scheme: dark;
 }
 
-* { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
-
-body {
-  margin: 0;
-  background:
-    radial-gradient(var(--grain) 1px, transparent 0) 0 0 / 4px 4px,
-    linear-gradient(180deg, var(--wash), transparent 520px) no-repeat,
-    var(--ground);
-  color: var(--ink);
-  font-family: var(--ui);
-  font-size: 16px;
-  line-height: 1.55;
-  overflow-x: clip;
-  -webkit-font-smoothing: antialiased;
-}
-
-a { color: inherit; }
-button { font: inherit; color: inherit; }
-[hidden] { display: none !important; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 5px; }
-.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.chrome-wrap, .wrap { max-width: calc(var(--max) + var(--chrome-g) * 2); margin: 0 auto; padding: 0 var(--chrome-g); }
+body { line-height: 1.55; }
+.wrap { max-width: calc(var(--max) + var(--chrome-g) * 2); margin: 0 auto; padding: 0 var(--chrome-g); }
 
 /* inline code tokens across prose */
 .hero-sub code, .qi-caption code, .spot-lead code, .spot-secondary-note code, .card-desc code, .step p code, .dev-body code {
@@ -202,75 +59,7 @@ button { font: inherit; color: inherit; }
 .hero-sub code, .qi-caption code, .spot-lead code, .card-desc code, .step p code {
   white-space: nowrap;
 }
-
-/* shared sticky chrome: 3px five-stripe trim + 58px brushed faceplate (identical to /) */
-.site-head { position: sticky; top: 0; z-index: 35; }
-.stripe-trim { height: 3px; background: var(--stripes); }
-.top {
-  background: var(--nav-plate);
-  border-bottom: 1px solid var(--nav-bezel);
-  box-shadow: inset 0 1px 0 var(--plate-top-hi), 0 1px 4px var(--plate-shadow);
-}
-.bar { display: flex; align-items: center; gap: 16px; height: 58px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; color: var(--brand-ink); flex: none; }
-.brand svg { width: 30px; height: 30px; flex: none; display: block; border-radius: 7px; box-shadow: 0 1px 2px rgba(0, 0, 0, .28); }
-.brand span { font-family: var(--display); font-size: 19px; letter-spacing: .04em; line-height: 1; color: var(--brand-ink); text-shadow: var(--brand-glow); }
-.nav { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-.nav a {
-  display: inline-flex; align-items: center; height: 32px; padding: 0 11px; border-radius: 6px;
-  border: 1px solid transparent; font-size: 13.5px; font-weight: 550; color: var(--ink-soft);
-  text-decoration: none; white-space: nowrap;
-  transition: background-color .12s, color .12s, border-color .12s, box-shadow .12s;
-}
-.nav a:hover { color: var(--ink); background: var(--nav-hover); }
-.nav a[aria-current="page"] {
-  color: var(--ink); font-weight: 650;
-  background: var(--well); border-color: var(--nav-bezel);
-  box-shadow: var(--well-shadow);
-}
-.bar-end { display: flex; align-items: center; gap: 8px; flex: none; }
-.pill {
-  display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 34px; padding: 0 12px;
-  border: 1px solid var(--cap-border); border-radius: 5px; background: var(--cap-bg);
-  box-shadow: var(--cap-shadow); font-size: 13px; font-weight: 600; color: var(--ink);
-  text-decoration: none; white-space: nowrap; flex: none; cursor: pointer;
-  transition: background .1s, border-color .1s, transform .08s, box-shadow .08s;
-}
-.pill:hover { background: var(--cap-bg-hover); border-color: var(--cap-border-hover); color: var(--ink); }
-.pill:active { transform: translateY(1px); background: var(--cap-active-bg); box-shadow: var(--cap-active-shadow); }
-.pill svg { width: 15px; height: 15px; flex: none; }
-.theme-btn { width: 34px; padding: 0; }
-.theme-btn .ic-sun { display: none; }
-.theme-btn .ic-moon { display: block; }
-:root[data-theme="dark"] .theme-btn .ic-sun { display: block; }
-:root[data-theme="dark"] .theme-btn .ic-moon { display: none; }
-
-/* tactile hardware keycap buttons (aligned with mixtape.css .button-ink / .button-plain) */
-.btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 9px;
-  min-height: 44px; padding: 0 18px; border-radius: 6px;
-  font-family: var(--ui); font-weight: 600; font-size: 15px; line-height: 1.2; text-decoration: none;
-  cursor: pointer; border: 1px solid transparent; white-space: nowrap;
-  transition: background .1s, border-color .1s, color .1s, transform .08s, box-shadow .08s;
-}
-.btn svg { width: 17px; height: 17px; flex: none; }
-.btn-primary {
-  background: var(--btn-ink-bg); color: var(--btn-ink-fg);
-  border-color: var(--btn-ink-border); box-shadow: var(--btn-ink-shadow);
-}
-.btn-primary:hover { background: var(--btn-ink-hover); color: var(--btn-ink-fg); }
-.btn-primary:active { transform: translateY(1px); box-shadow: var(--btn-ink-active-shadow); }
-.btn-cap {
-  background: var(--cap-bg); color: var(--ink); border-color: var(--cap-border);
-  box-shadow: var(--cap-shadow);
-}
-.btn-cap:hover { background: var(--cap-bg-hover); border-color: var(--cap-border-hover); color: var(--ink); }
-.btn-cap:active { transform: translateY(1px); background: var(--cap-active-bg); box-shadow: var(--cap-active-shadow); }
 .btn-sm { min-height: 38px; padding: 0 14px; font-size: 14px; }
-
-/* 5-stripe eyebrow markers (shared with overview page) */
-.eyebrow { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
-.eyebrow::before { content: ""; width: 28px; height: 4px; border-radius: 1.5px; background: var(--stripes); flex: none; }
 
 /* hero */
 .hero {
@@ -552,35 +341,11 @@ td code { padding: 1px 5px; border-radius: 4px; background: var(--inline-code-bg
 td a { color: var(--accent); font-weight: 550; text-decoration: none; }
 td a:hover { color: var(--accent-deep); text-decoration: underline; text-underline-offset: 3px; }
 
-/* shared brushed faceplate footer */
-.site-foot {
-  background: var(--nav-plate);
-  border-top: 1px solid var(--nav-bezel);
-  box-shadow: inset 0 1px 0 var(--plate-top-hi);
-  padding: 28px 0 42px;
-}
-.foot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 24px; }
-.foot-links { margin: 0; font-size: 14px; line-height: 1.75; color: var(--muted); }
-.foot-links a { color: var(--ink-soft); text-decoration: none; white-space: nowrap; }
-.foot-links a:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
-
 @media (max-width: 900px) {
-  :root { --chrome-g: 24px; }
   .steps { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 680px) {
-  :root { --chrome-g: 16px; }
-  .bar { gap: 8px; height: 54px; }
-  .brand { gap: 7px; }
-  .brand svg { width: 26px; height: 26px; }
-  .brand span { font-size: 16px; letter-spacing: .03em; }
-  .nav { gap: 2px; }
-  .nav a { font-size: 13px; padding: 0 8px; height: 30px; }
-  .bar-end { gap: 6px; }
-  .pill { height: 32px; padding: 0 9px; gap: 6px; font-size: 12.5px; }
-  .pill svg { width: 14px; height: 14px; }
-  .theme-btn { width: 32px; padding: 0; }
   .hero { padding: 34px 0 36px; }
   .hero-sub { font-size: 15.5px; }
   .qi-bar { padding: 10px 16px; }
@@ -603,22 +368,9 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
   .section { margin-top: 48px; }
 }
 
-@media (max-width: 440px) {
-  :root { --chrome-g: 12px; }
-  .bar { gap: 6px; }
-  .brand { gap: 6px; }
-  .brand svg { width: 22px; height: 22px; }
-  .brand span { font-size: 14px; }
-  .nav { gap: 1px; }
-  .nav a { font-size: 12px; padding: 0 6px; height: 28px; }
-  .bar-end { gap: 5px; }
-  .pill { width: 30px; height: 30px; padding: 0; }
-  .pill .pill-t { display: none; }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .dev-chev, .btn, .pill, .copy-btn, .os-tab { transition: none; }
-  .btn:active, .pill:active, .copy-btn:active { transform: none; }
+  .dev-chev, .copy-btn, .os-tab { transition: none; }
+  .copy-btn:active { transform: none; }
 }
 </style>
 <noscript><style>.switcher-row { display: none; }</style></noscript>
@@ -945,74 +697,6 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
 </footer>
 
 <script>
-/* shared light/dark theme toggle (defaults to dark; localStorage on normal origins, ?theme= link fallback when storage is blocked) */
-(function () {
-  "use strict";
-  var KEY = "mxtp-theme";
-  var INTERNAL = /^(\/|\.\/|\.\.\/|\/download\/|\.\/download\/)(?:\?theme=(?:dark|light))?(#.*)?$/;
-  var root = document.documentElement;
-  var btn = document.getElementById("theme-toggle");
-  var meta = document.querySelector('meta[name="theme-color"]');
-  var canStore = (function () {
-    try { var k = "__mxtp_t__"; localStorage.setItem(k, "1"); localStorage.removeItem(k); return true; }
-    catch (e) { return false; }
-  })();
-
-  function stored() {
-    if (!canStore) return null;
-    try { var v = localStorage.getItem(KEY); return (v === "dark" || v === "light") ? v : null; }
-    catch (e) { return null; }
-  }
-  function fromQuery() {
-    try { var q = new URLSearchParams(location.search).get("theme"); return (q === "dark" || q === "light") ? q : null; }
-    catch (e) { return null; }
-  }
-  function saved() { return stored() || fromQuery(); }
-  function current() { return root.dataset.theme === "light" ? "light" : "dark"; }
-  function syncLinks(theme) {
-    if (canStore) return;
-    var links = document.querySelectorAll("a[href]");
-    for (var i = 0; i < links.length; i++) {
-      var a = links[i], raw = a.getAttribute("href");
-      var m = raw && INTERNAL.exec(raw);
-      if (m) a.setAttribute("href", m[1] + "?theme=" + theme + (m[2] || ""));
-    }
-  }
-  var explicit = !!saved();
-
-  function apply(theme, persist) {
-    root.dataset.theme = theme;
-    if (meta) meta.setAttribute("content", theme === "dark" ? "#0D0C10" : "#F5F2EB");
-    if (btn) {
-      var isDark = theme === "dark";
-      var lbl = isDark ? "Switch to light theme" : "Switch to dark theme";
-      btn.setAttribute("aria-pressed", String(isDark));
-      btn.setAttribute("aria-label", lbl);
-      btn.setAttribute("title", lbl);
-    }
-    if (persist) {
-      explicit = true;
-      if (canStore) { try { localStorage.setItem(KEY, theme); } catch (e) {} }
-    }
-    if (!canStore && explicit) syncLinks(theme);
-  }
-
-  apply(saved() || "dark", false);
-
-  if (btn) {
-    btn.addEventListener("click", function () {
-      apply(current() === "dark" ? "light" : "dark", true);
-    });
-  }
-  if (canStore) {
-    window.addEventListener("storage", function (e) {
-      if (e.key === KEY) apply(stored() || "dark", false);
-    });
-  }
-})();
-</script>
-
-<script>
 (function () {
   "use strict";
   var BASE = "https://github.com/n0mahd/mixtape/releases/latest/download/";
@@ -1190,46 +874,6 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
       if (v && v.architecture) applyArch(v.architecture);
     }).catch(function () {});
   }
-
-  function copyText(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(text);
-    }
-    return new Promise(function (resolve, reject) {
-      var ta = document.createElement("textarea");
-      ta.value = text;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand("copy") ? resolve() : reject(new Error("copy failed"));
-      } catch (err) {
-        reject(err);
-      } finally {
-        document.body.removeChild(ta);
-      }
-    });
-  }
-
-  document.addEventListener("click", function (event) {
-    var btn = event.target.closest("[data-copy]");
-    if (!btn) return;
-    var text = btn.getAttribute("data-copy");
-    var label = btn.querySelector("span") || btn;
-    var orig = btn.getAttribute("data-orig-label") || label.textContent;
-    btn.setAttribute("data-orig-label", orig);
-    copyText(text).then(function () {
-      label.textContent = "Copied";
-      btn.setAttribute("data-copied", "true");
-      clearTimeout(btn._copyTimer);
-      btn._copyTimer = setTimeout(function () {
-        label.textContent = orig;
-        btn.removeAttribute("data-copied");
-      }, 1600);
-    }).catch(function () {});
-  });
 })();
 </script>
 </body>
