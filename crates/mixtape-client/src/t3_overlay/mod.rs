@@ -10,9 +10,10 @@ pub mod api;
 pub mod crypto;
 pub mod onboarding;
 pub mod proxy;
+pub mod session;
 pub mod upstream;
 
-use std::future::IntoFuture as _;
+use std::future::{Future, IntoFuture as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -26,6 +27,7 @@ use zeroize::Zeroizing;
 use crate::config::{DEFAULT_T3_OVERLAY_PORT, Paths};
 
 pub use crypto::OverlayIdentity;
+pub use session::{OverlaySession, OverlaySessionGuard, session_path};
 pub use upstream::UpstreamOrigin;
 
 /// Default loopback port for `mxtp t3-overlay`.
@@ -127,16 +129,52 @@ pub fn app(state: Arc<OverlayState>) -> Router {
     Router::new()
         .route(proxy::DESKTOP_FRONTEND_WATCH_PATH, get(proxy::handle_watch))
         .route(proxy::OVERLAY_SCRIPT_PATH, get(proxy::handle_overlay_js))
+        .route(
+            proxy::OVERLAY_CORE_SCRIPT_PATH,
+            get(proxy::handle_overlay_core_js),
+        )
         .route(proxy::OVERLAY_FONT_PATH, get(proxy::handle_overlay_font))
         .fallback(proxy::handle_proxy)
         .with_state(Arc::clone(&state))
         .nest("/__mixtape__/api", api::router(state))
 }
 
+/// Serves the overlay router on an already-bound loopback `listener`, publishing the private
+/// `0600` `<state_dir>/run/overlay-session.json` before accepting requests and removing it
+/// cleanly when `shutdown` completes (only if still owned by this process/token).
+///
+/// `/__mixtape__/api/*` serves cleanly even when T3 Code is not running (`server-runtime.json`
+/// is absent), enabling standalone loopback clients such as Herdr Desktop Mods.
+///
+/// # Errors
+/// If `overlay-session.json` cannot be published safely or the HTTP server fails.
+pub async fn serve_with_session(
+    listener: tokio::net::TcpListener,
+    state: Arc<OverlayState>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
+    let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    state.port.store(actual_port, Ordering::Relaxed);
+    let mut session_guard =
+        OverlaySessionGuard::publish(&state.paths, actual_port, state.identity.api_token())?;
+    let router = app(Arc::clone(&state));
+    let serve = axum::serve(listener, router.into_make_service()).into_future();
+    let res = tokio::select! {
+        r = serve => r.map_err(|e| e.to_string()),
+        () = shutdown => {
+            let _ = state.shutdown_tx.send(());
+            Ok(())
+        }
+    };
+    let _ = session_guard.cleanup();
+    res
+}
+
 /// Runs `mxtp t3-overlay [--port PORT]` on `127.0.0.1:<port>` until Ctrl-C or SIGTERM.
 ///
 /// # Errors
-/// If the ML-DSA-44 keypair, loopback socket, or Tokio runtime cannot be initialized.
+/// If the ML-DSA-44 keypair, loopback socket, session file, or Tokio runtime cannot be
+/// initialized.
 pub fn run(paths: &Paths, port: u16) -> Result<(), String> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("can't listen on 127.0.0.1:{port}: {e}"))?;
@@ -156,15 +194,7 @@ pub fn run(paths: &Paths, port: u16) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let res = runtime.block_on(async {
         let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-        let router = app(Arc::clone(&state));
-        let serve = axum::serve(listener, router.into_make_service()).into_future();
-        tokio::select! {
-            r = serve => r.map_err(|e| e.to_string()),
-            () = shutdown_signal() => {
-                let _ = state.shutdown_tx.send(());
-                Ok(())
-            }
-        }
+        serve_with_session(listener, Arc::clone(&state), shutdown_signal()).await
     });
     drop(runtime);
     res
@@ -191,6 +221,17 @@ pub fn spawn_in_daemon(paths: Paths, port: u16) {
             Err(e) => {
                 eprintln!("mxtp: t3-overlay couldn't start: {e}");
                 return;
+            }
+        };
+        let _session_guard = match OverlaySessionGuard::publish(
+            &state.paths,
+            actual_port,
+            state.identity.api_token(),
+        ) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("mxtp: t3-overlay couldn't write overlay-session.json: {e}");
+                None
             }
         };
         println!(

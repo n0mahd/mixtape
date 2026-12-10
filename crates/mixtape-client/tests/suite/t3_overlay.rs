@@ -18,9 +18,12 @@ use mixtape_client::t3_overlay::crypto::{
 };
 use mixtape_client::t3_overlay::proxy::{
     DESKTOP_FRONTEND_HEADER, DESKTOP_FRONTEND_KEY, DESKTOP_FRONTEND_PROOF,
-    DESKTOP_FRONTEND_WATCH_PATH, OVERLAY_FONT_PATH, OVERLAY_SCRIPT_PATH,
+    DESKTOP_FRONTEND_WATCH_PATH, OVERLAY_CORE_SCRIPT_PATH, OVERLAY_FONT_PATH, OVERLAY_SCRIPT_PATH,
 };
-use mixtape_client::t3_overlay::{DesktopOpenConfig, OverlayState, UpstreamOrigin, app};
+use mixtape_client::t3_overlay::{
+    DesktopOpenConfig, OverlaySession, OverlayState, UpstreamOrigin, app, serve_with_session,
+    session_path,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
@@ -742,14 +745,12 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         assert!(js_text.contains(color), "missing brand color {color}");
     }
     assert!(js_text.contains(r#"addEventListener("click""#));
+    assert!(js_text.contains(OVERLAY_CORE_SCRIPT_PATH));
     assert!(js_text.contains(OVERLAY_FONT_PATH));
     assert!(js_text.contains("new FontFace("));
     assert!(js_text.contains("mx-reel-spin"));
     assert!(js_text.contains("mixtape-t3-pill-icon"));
     assert!(js_text.contains("Overlay settings"));
-    assert!(js_text.contains("/open-hub"));
-    assert!(js_text.contains("/review/bring-in"));
-    assert!(js_text.contains("/skills/import-github"));
     assert!(!js_text.contains("mx-footer"));
     assert!(!js_text.contains(".innerHTML"));
     assert!(!js_text.contains("POS_KEY"));
@@ -767,6 +768,89 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         ),
         &js_sig
     ));
+
+    // 7a. Signed /__mixtape__/overlay-core.js serves the shared non-DOM ES module with ML-DSA-44
+    //     proof, zero embedded API token, zero DOM/innerHTML usage, and strict access gating.
+    let core_challenge = "cccccccccccccccccccccccccccccccc";
+    let core_resp = h
+        .client
+        .get(h.url(OVERLAY_CORE_SCRIPT_PATH))
+        .header(DESKTOP_FRONTEND_HEADER, core_challenge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(core_resp.status(), StatusCode::OK);
+    let core_ct = hdr(&core_resp, header::CONTENT_TYPE).to_owned();
+    assert_eq!(core_ct, "application/javascript; charset=utf-8");
+    assert_eq!(hdr(&core_resp, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    assert_eq!(
+        hdr(&core_resp, "cross-origin-resource-policy"),
+        "same-origin"
+    );
+    let core_sig = hdr(&core_resp, DESKTOP_FRONTEND_PROOF).to_owned();
+    let core_bytes = core_resp.bytes().await.unwrap();
+    let core_text = std::str::from_utf8(&core_bytes).unwrap();
+    assert!(core_text.contains("export function createOverlayClient"));
+    assert!(core_text.contains("export function createOverlayCache"));
+    assert!(core_text.contains("export function parseOverlaySession"));
+    assert!(core_text.contains("/open-hub"));
+    assert!(core_text.contains("/review/bring-in"));
+    assert!(core_text.contains("/skills/import-github"));
+    assert!(!core_text.contains(h.state.identity.api_token()));
+    assert!(!core_text.contains(".innerHTML"));
+    assert!(!core_text.contains("window."));
+    assert!(!core_text.contains("document."));
+    assert!(verify_proof(
+        &expected_pk,
+        &response_proof_payload(
+            core_challenge,
+            &expected_instance,
+            OVERLAY_CORE_SCRIPT_PATH,
+            200,
+            &core_ct,
+            &sha256_hex(&core_bytes)
+        ),
+        &core_sig
+    ));
+
+    let core_same_origin = h
+        .client
+        .get(h.url(OVERLAY_CORE_SCRIPT_PATH))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(core_same_origin.status(), StatusCode::OK);
+    assert_eq!(
+        h.client
+            .get(h.url(OVERLAY_CORE_SCRIPT_PATH))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(OVERLAY_CORE_SCRIPT_PATH))
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(OVERLAY_CORE_SCRIPT_PATH))
+            .header(header::HOST, "evil.example:47391")
+            .header(DESKTOP_FRONTEND_HEADER, core_challenge)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
 
     // 7b. Signed /__mixtape__/fonts/alfa-slab-one.woff2 serves font/woff2 with ML-DSA-44 proof
     //     and blocks requests lacking challenge + same-origin.
@@ -864,6 +948,7 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         (reqwest::Method::POST, "/"),
         (reqwest::Method::PUT, "/assets/app.js"),
         (reqwest::Method::DELETE, OVERLAY_SCRIPT_PATH),
+        (reqwest::Method::DELETE, OVERLAY_CORE_SCRIPT_PATH),
     ] {
         let r = h.client.request(method, h.url(path)).send().await.unwrap();
         assert!(
@@ -2158,6 +2243,7 @@ async fn power_up_artifacts_subagents_and_mcp_secret_link() {
 #[test]
 fn overlay_js_never_wipes_tab_caches_and_guards_all_list_renderers_for_swr() {
     let js = include_str!("../../assets/t3-overlay/overlay.js");
+    let core = include_str!("../../assets/overlay-core.js");
 
     // 1. No mutation handler may wipe a cached tab list to null (root cause of "No skills yet.").
     for tab in [
@@ -2207,12 +2293,13 @@ fn overlay_js_never_wipes_tab_caches_and_guards_all_list_renderers_for_swr() {
         "overlay.js must not lock all skills with a single global skillBusyKey"
     );
     assert!(
-        js.contains("this.inFlightTabs = new Map()"),
-        "overlay.js must deduplicate in-flight tab loads"
+        core.contains("inFlightTabs = new Map()")
+            && js.contains("this.inFlightTabs = this.cache.inFlightTabs"),
+        "overlay-core.js and overlay.js must deduplicate in-flight tab loads"
     );
     assert!(
-        js.contains("TAB_STALE_MS = 15_000"),
-        "overlay.js must use 15s SWR freshness window"
+        core.contains("TAB_STALE_MS = 15_000"),
+        "overlay-core.js must use 15s SWR freshness window"
     );
     assert!(
         js.contains("onMouseenter: () => this.prefetchTab(t.id)")
@@ -2224,7 +2311,272 @@ fn overlay_js_never_wipes_tab_caches_and_guards_all_list_renderers_for_swr() {
         "prefetchTab must skip firing requests when hub is offline/unreachable"
     );
     assert!(
-        js.contains("this.detailVersions = new Map()") && !js.contains("inFlightDetails"),
-        "overlay.js must guard detail SWR refreshes with detailVersions and drop dead inFlightDetails"
+        core.contains("detailVersions = new Map()")
+            && js.contains("this.detailVersions = this.cache.detailVersions")
+            && !js.contains("inFlightDetails")
+            && !core.contains("inFlightDetails"),
+        "overlay-core.js and overlay.js must guard detail SWR refreshes with detailVersions and drop dead inFlightDetails"
     );
+}
+
+async fn wait_for_session_file(path: &std::path::Path) {
+    for _ in 0..50 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("expected {} to be written on server start", path.display());
+}
+
+async fn assert_headless_api_routes(client: &reqwest::Client, session: &OverlaySession) {
+    let bearer = format!("Bearer {}", session.token);
+
+    let status_resp = client
+        .get(format!("{}/status", session.base_url))
+        .header(header::AUTHORIZATION, &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json: Value = status_resp.json().await.unwrap();
+    assert_eq!(status_json["hub_reachable"], true);
+    assert_eq!(status_json["state"], "synced");
+
+    for (method, path, body) in [
+        (reqwest::Method::GET, "/skills", None),
+        (reqwest::Method::GET, "/skills/private/deploy", None),
+        (
+            reqwest::Method::PUT,
+            "/skills/private/herdr-test",
+            Some(json!({ "content": "# Herdr skill\nWorks headlessly.\n" })),
+        ),
+        (
+            reqwest::Method::POST,
+            "/skills/private/deploy/agents",
+            Some(json!({ "on": true })),
+        ),
+        (
+            reqwest::Method::POST,
+            "/skills/private/deploy/placement",
+            Some(json!({ "only_projects": ["mixtape"] })),
+        ),
+        (reqwest::Method::DELETE, "/skills/private/herdr-test", None),
+        (reqwest::Method::GET, "/instructions", None),
+        (
+            reqwest::Method::PUT,
+            "/instructions/global/AGENTS.md",
+            Some(json!({ "content": "# Global rules\n" })),
+        ),
+        (reqwest::Method::GET, "/memory", None),
+        (
+            reqwest::Method::PUT,
+            "/memory/herdr-note",
+            Some(json!({ "content": "# Note\n" })),
+        ),
+        (reqwest::Method::GET, "/hooks", None),
+        (reqwest::Method::GET, "/mcp", None),
+        (reqwest::Method::GET, "/review", None),
+        (reqwest::Method::GET, "/subagents", None),
+        (
+            reqwest::Method::PUT,
+            "/subagents/reviewer",
+            Some(json!({ "content": "---\nname: reviewer\ndescription: Review\n---\nReview." })),
+        ),
+        (reqwest::Method::DELETE, "/subagents/reviewer", None),
+    ] {
+        let mut req = client
+            .request(method.clone(), format!("{}{path}", session.base_url))
+            .header(header::AUTHORIZATION, &bearer);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "headless loopback {method} {path} failed"
+        );
+    }
+}
+
+async fn assert_headless_security_gates(client: &reqwest::Client, session: &OverlaySession) {
+    let bearer = format!("Bearer {}", session.token);
+    for (label, req, expected) in [
+        (
+            "missing auth",
+            client.get(format!("{}/status", session.base_url)),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "wrong token",
+            client
+                .get(format!("{}/status", session.base_url))
+                .header(header::AUTHORIZATION, "Bearer wrong-token"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "bad host",
+            client
+                .get(format!("{}/status", session.base_url))
+                .header(header::HOST, format!("evil.example:{}", session.port))
+                .header(header::AUTHORIZATION, &bearer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "evil origin",
+            client
+                .get(format!("{}/status", session.base_url))
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::AUTHORIZATION, &bearer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "cross-site sec-fetch",
+            client
+                .get(format!("{}/status", session.base_url))
+                .header("sec-fetch-site", "cross-site")
+                .header(header::AUTHORIZATION, &bearer),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(req.send().await.unwrap().status(), expected, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn overlay_session_file_and_headless_loopback_api_work_without_t3_server_runtime() {
+    let (gw_port, gw_log, gw_handle) = spawn_mock_gateway().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+
+    // Confirm T3 Code is completely absent (no ~/.t3/userdata/server-runtime.json).
+    assert!(!tmp.path().join(".t3/userdata/server-runtime.json").exists());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut state = OverlayState::new(paths.clone(), port).unwrap();
+    state.disable_local_sync = true;
+    state.startup_retry_budget = Duration::ZERO;
+    state.gateway_override = Some((
+        format!("http://127.0.0.1:{gw_port}"),
+        Zeroizing::new("atg_test_gateway_token".to_owned()),
+    ));
+    let state = Arc::new(state);
+    let expected_token = state.identity.api_token().to_owned();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_handle = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            serve_with_session(listener, state, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        }
+    });
+
+    let sess_file = session_path(&paths);
+    wait_for_session_file(&sess_file).await;
+
+    let run_mode = std::fs::symlink_metadata(sess_file.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(run_mode, 0o700);
+    let file_mode = std::fs::symlink_metadata(&sess_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600);
+
+    let session: OverlaySession =
+        serde_json::from_str(&std::fs::read_to_string(&sess_file).unwrap()).unwrap();
+    assert_eq!(session.version, 1);
+    assert_eq!(session.port, port);
+    assert_eq!(
+        session.base_url,
+        format!("http://127.0.0.1:{port}/__mixtape__/api")
+    );
+    assert_eq!(session.token, expected_token);
+    assert_eq!(session.pid, std::process::id());
+
+    let client = no_redirect_client();
+    assert_headless_api_routes(&client, &session).await;
+    assert_headless_security_gates(&client, &session).await;
+    assert!(!gw_log.calls.lock().unwrap().is_empty());
+
+    // Graceful shutdown removes overlay-session.json cleanly.
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap().unwrap();
+    assert!(
+        !sess_file.exists(),
+        "overlay-session.json must be removed on graceful shutdown"
+    );
+
+    gw_handle.abort();
+}
+
+#[tokio::test]
+async fn serve_with_session_refuses_symlinks_and_preserves_replacement_on_shutdown() {
+    // 1. Symlinked run/ directory causes serve_with_session to refuse startup cleanly.
+    let bad_tmp = tempfile::tempdir().unwrap();
+    let bad_paths = Paths::new(bad_tmp.path());
+    let outside = bad_tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let bad_state_dir = bad_paths.state.parent().unwrap();
+    std::fs::create_dir_all(bad_state_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, bad_state_dir.join("run")).unwrap();
+
+    let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_port = bad_listener.local_addr().unwrap().port();
+    let bad_state = Arc::new(OverlayState::new(bad_paths, bad_port).unwrap());
+    let err = serve_with_session(bad_listener, bad_state, async {})
+        .await
+        .unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(!outside.join("overlay-session.json").exists());
+
+    // 2. Stopping an older server never clobbers a restarting replacement's overlay-session.json.
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    let s1 = Arc::new(OverlayState::new(paths.clone(), p1).unwrap());
+    let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+    let h1 = tokio::spawn(serve_with_session(l1, s1, async move {
+        let _ = rx1.await;
+    }));
+    let sess_file = session_path(&paths);
+    wait_for_session_file(&sess_file).await;
+
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p2 = l2.local_addr().unwrap().port();
+    let s2 = Arc::new(OverlayState::new(paths.clone(), p2).unwrap());
+    let tok2 = s2.identity.api_token().to_owned();
+    let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+    let h2 = tokio::spawn(serve_with_session(l2, s2, async move {
+        let _ = rx2.await;
+    }));
+    for _ in 0..50 {
+        if let Ok(raw) = std::fs::read_to_string(&sess_file)
+            && raw.contains(&tok2)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = tx1.send(());
+    h1.await.unwrap().unwrap();
+    let after_old_exit: OverlaySession =
+        serde_json::from_str(&std::fs::read_to_string(&sess_file).unwrap()).unwrap();
+    assert_eq!(after_old_exit.port, p2);
+    assert_eq!(after_old_exit.token, tok2);
+
+    let _ = tx2.send(());
+    h2.await.unwrap().unwrap();
+    assert!(!sess_file.exists());
 }

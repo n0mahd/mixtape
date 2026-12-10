@@ -1,4 +1,11 @@
-//! Loopback JSON API (`/__mixtape__/api/*`) for the T3 Code Shadow-DOM overlay.
+//! Loopback JSON API (`/__mixtape__/api/*`) shared by the T3 Code Shadow-DOM overlay and
+//! non-browser loopback clients (such as Herdr Desktop's `mods/mixtape-overlay/`).
+//!
+//! Headless / overlay-only operation:
+//! - `/__mixtape__/api/*` never reads T3 Code's `~/.t3/userdata/server-runtime.json`, so all
+//!   read and write endpoints work cleanly even when T3 Code is not installed or running.
+//! - Non-browser loopback clients discover the port, base URL, and ephemeral Bearer token from
+//!   the private `0600` `<state_dir>/run/overlay-session.json` written on startup.
 //!
 //! Security boundary:
 //! - `Host` must be `127.0.0.1:<port>` or `localhost:<port>`.
@@ -9,15 +16,15 @@
 //!   only with `Sec-Fetch-Site: same-origin` (no `Access-Control-Allow-Origin` emitted); all other
 //!   values (`cross-site`, `same-site`, `none`) and `OPTIONS` return `403`.
 //! - When both `Origin` and `Sec-Fetch-Site` are absent on a validated loopback `Host`, this
-//!   matches production T3 Code Desktop's `stripDesktopOriginHeaders` (`webRequest` hook on
-//!   `http://*/*`), which strips `Origin` and `Sec-Fetch-*` while Chromium's `t3code://app`
-//!   renderer still enforces CORS. For this path, `OPTIONS` preflight requires
-//!   `Access-Control-Request-Method` and emits `Access-Control-Allow-Origin: t3code://app` (never
-//!   `*`), and non-`OPTIONS` requests still require constant-time 256-bit `Authorization: Bearer`
-//!   auth while emitting `Access-Control-Allow-Origin: t3code://app`. This remains fail-closed
-//!   against browser origins because web JS cannot strip `Origin`/`Sec-Fetch-Site` on cross-origin
-//!   fetches, `ACAO` is pinned strictly to `t3code://app`, and all API handlers require the
-//!   ephemeral Bearer token.
+//!   serves both production T3 Code Desktop's `stripDesktopOriginHeaders` (`webRequest` hook on
+//!   `http://*/*`, where Chromium's `t3code://app` renderer still enforces CORS) and non-browser
+//!   loopback clients (such as Herdr's `QuickJS` `fetch()` using `overlay-session.json`). For this
+//!   path, `OPTIONS` preflight requires `Access-Control-Request-Method` and emits
+//!   `Access-Control-Allow-Origin: t3code://app` (never `*`), and non-`OPTIONS` requests still
+//!   require constant-time 256-bit `Authorization: Bearer` auth while emitting
+//!   `Access-Control-Allow-Origin: t3code://app`. This remains fail-closed against browser origins
+//!   because web JS cannot strip `Origin`/`Sec-Fetch-Site` on cross-origin fetches, `ACAO` is
+//!   pinned strictly to `t3code://app`, and all API handlers require the ephemeral Bearer token.
 //! - `OPTIONS` preflight echoes `Access-Control-Allow-Private-Network: true` when requested
 //!   (Chromium/Electron Private Network Access) and varies on both `Origin` and
 //!   `Access-Control-Request-Private-Network`.

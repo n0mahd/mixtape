@@ -2,6 +2,39 @@
 // Loaded via <script type="module" src="/__mixtape__/overlay.js"></script>.
 // Talks exclusively to the local loopback API with the per-process ephemeral bearer token.
 
+import {
+  ALL_TABS,
+  MEMORY_KINDS,
+  TABS,
+  applyReviewBringInLocally,
+  cleanReviewHow,
+  combineMcpServers,
+  computeAttentionCount,
+  computeStatusState,
+  computeVisibleTabs,
+  createOverlayCache,
+  createOverlayClient,
+  defaultStatus,
+  discoverProjects,
+  encodePath,
+  extractHubPath,
+  formatSize,
+  matchesSearch,
+  normalizeSkillPlacement,
+  parseFrontmatterMeta,
+  removeListItem,
+  resolveAgents,
+  reviewItemHubPath,
+  reviewKindLabel,
+  safeHttpUrl,
+  safeSerialize,
+  skillScopeLabel,
+  statusLabel,
+  summarizeSkillAgents,
+  upsertListItem,
+  utf8ByteLength,
+} from "/__mixtape__/overlay-core.js";
+
 const API_BASE = "__MIXTAPE_API_BASE__";
 const API_TOKEN = "__MIXTAPE_API_TOKEN__";
 
@@ -9,66 +42,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
   globalThis.__MIXTAPE_T3_OVERLAY__ = true;
 
   const PILL_ICON_KEY = "mixtape-t3-pill-icon";
-  const TAB_STALE_MS = 15_000;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
-  const TABS = [
-    { id: "skills", label: "Skills", color: "#FF4436" },
-    { id: "instructions", label: "Instructions", color: "#FF8A1F" },
-    { id: "memory", label: "Memory", color: "#FFB800" },
-    { id: "hooks", label: "Hooks", color: "#3DBE7A" },
-    { id: "mcp", label: "MCP", color: "#3EC6E0" },
-  ];
-
-  const OPTIONAL_TABS = [
-    { id: "subagents", label: "Subagents", color: "#7C6CF0" },
-    { id: "artifacts", label: "Artifacts", color: "#D85AA8" },
-  ];
-
-  const ALL_TABS = [...TABS, ...OPTIONAL_TABS];
-
-  const MEMORY_KINDS = [
-    { id: "all", label: "All" },
-    { id: "user", label: "User" },
-    { id: "feedback", label: "Feedback" },
-    { id: "project", label: "Project" },
-    { id: "reference", label: "Reference" },
-  ];
-
-  const DEFAULT_AGENTS = [
-    { id: "claude-code", name: "Claude Code" },
-    { id: "codex", name: "Codex" },
-    { id: "open-code", name: "OpenCode" },
-    { id: "pi", name: "Pi" },
-    { id: "antigravity", name: "Antigravity" },
-    { id: "amp", name: "Amp" },
-    { id: "muse", name: "Muse" },
-    { id: "grok", name: "Grok Build" },
-    { id: "cursor", name: "Cursor" },
-    { id: "gemini", name: "Gemini CLI" },
-    { id: "copilot", name: "Copilot CLI" },
-    { id: "kiro", name: "Kiro" },
-  ];
-
-  const STATUS_LABELS = { synced: "Synced", syncing: "Syncing", needs_attention: "Attention" };
-
-  const REVIEW_KIND_LABELS = {
-    "skill-outside": "Outside skill",
-    "mcp-outside": "Outside MCP",
-    "mcp-duplicate": "Duplicate MCP",
-    "hook-outside": "Outside hook",
-    "hook-runs-outside": "Hook script",
-    "note-outside": "Outside note",
-    "notes-unknown-project": "Unregistered repo",
-    "subagent-outside": "Outside subagent",
-    proposal: "Proposal",
-    "store-problem": "Store problem",
-    notice: "Hub notice",
-    "machine-fault": "Machine fault",
-    "local-notice": "This machine",
-    "skill-in-two-places": "Duplicate skill",
-    "skill-claude-only": "Claude-only skill",
-  };
+  const client = createOverlayClient({
+    baseUrl: API_BASE,
+    token: API_TOKEN,
+    requestOptions: { mode: "cors", credentials: "omit" },
+  });
+  const api = (path, options) => client.request(path, options);
 
   const CSS = `
     :host {
@@ -821,19 +802,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     );
   }
 
-  function makeTabMap(initial) {
-    const out = {};
-    for (const t of ALL_TABS) out[t.id] = initial;
-    return out;
-  }
-
-  function formatSize(bytes) {
-    const n = Number(bytes || 0);
-    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-    return `${n} B`;
-  }
-
   function cassetteMarkSvg() {
     // Official Mixtape dark-bezel 5-stripe cassette emblem (matches assets/logo/mixtape-icon.svg).
     const stripes = [
@@ -1033,115 +1001,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
 
-  async function api(path, options = {}) {
-    const headers = {
-      Authorization: `Bearer ${API_TOKEN}`,
-      ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
-      ...(options.headers || {}),
-    };
-    const res = await fetch(`${API_BASE}${path}`, { ...options, headers, mode: "cors", credentials: "omit" });
-    const text = await res.text();
-    let data = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = { error: text || `HTTP ${res.status}` };
-    }
-    if (!res.ok) throw new Error((data && data.error) || `Request failed (HTTP ${res.status}).`);
-    return data;
-  }
-
-  function safeHttpUrl(raw) {
-    if (!raw || typeof raw !== "string") return "";
-    try {
-      const u = new URL(raw);
-      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
-    } catch {
-      return "";
-    }
-  }
-
-  const encodePath = (str) => String(str).split("/").map(encodeURIComponent).join("/");
-  const statusLabel = (st) => STATUS_LABELS[st] || "Offline";
-  const reviewKindLabel = (kind) => REVIEW_KIND_LABELS[kind] || (kind ? String(kind).replace(/-/g, " ") : "Notice");
-
-  function extractHubPath(text, hubUrl) {
-    if (!text || typeof text !== "string") return "";
-    const m = /https?:\/\/[^\s)]+/.exec(text);
-    if (!m) return "";
-    try {
-      const u = new URL(m[0]);
-      if (hubUrl && u.origin !== new URL(hubUrl).origin) return "";
-      return `${u.pathname}${u.search}${u.hash}`;
-    } catch {
-      return "";
-    }
-  }
-
-  function reviewItemHubPath(item, hubUrl) {
-    if (item && typeof item.hub_path === "string" && item.hub_path.startsWith("/")) return item.hub_path;
-    const fromHow = extractHubPath(item && item.how, hubUrl);
-    if (fromHow) return fromHow;
-    const kind = String((item && item.kind) || "");
-    for (const [prefix, path] of [
-      ["mcp", "/mcp"],
-      ["hook", "/hooks"],
-      ["skill", "/skills"],
-      ["note", "/memory"],
-    ]) {
-      if (kind.startsWith(prefix)) return path;
-    }
-    return kind === "subagent-outside" ? "/subagents" : "/";
-  }
-
-  function cleanReviewHow(how) {
-    if (!how || typeof how !== "string") return "";
-    return how
-      .replace(/:\s*https?:\/\/[^\s)]+\.?$/i, ".")
-      .replace(/\s*\(https?:\/\/[^\s)]+\)/gi, "")
-      .replace(/^https?:\/\/[^\s)]+$/i, "Open the hub to review this notice.")
-      .trim();
-  }
-
-  function skillScopeLabel(skill) {
-    const scope = (skill && skill.scope) || "private";
-    const only = skill && skill.placement && Array.isArray(skill.placement.only_projects) ? skill.placement.only_projects : null;
-    if ((scope === "private" || scope === "public") && only && only.length > 0) return `Only: ${only.join(", ")}`;
-    return scope === "private" ? "Global" : scope === "public" ? "Public" : scope;
-  }
-
-  function safeSerialize(val) {
-    try { return JSON.stringify(val); } catch { return ""; }
-  }
-
-  function parseFrontmatterMeta(text) {
-    const out = {};
-    const raw = String(text || "").replace(/\r\n/g, "\n");
-    if (!raw.startsWith("---\n")) return out;
-    const end = raw.indexOf("\n---", 4);
-    if (end === -1) return out;
-    for (const line of raw.slice(4, end).split("\n")) {
-      const m = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(line);
-      if (!m) continue;
-      let val = m[2].trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
-      if (val) out[m[1].toLowerCase()] = val;
-    }
-    return out;
-  }
-
-  function utf8ByteLength(text) {
-    return typeof TextEncoder !== "undefined" ? new TextEncoder().encode(String(text || "")).length : String(text || "").length;
-  }
-
   class MixtapeOverlay {
     constructor() {
       this.host = document.createElement("div");
       this.host.id = "mixtape-t3-overlay-host";
       this.shadow = this.host.attachShadow({ mode: "closed" });
 
+      this.cache = createOverlayCache();
       this.state = {
         open: false,
         settingsOpen: false,
@@ -1149,18 +1015,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         search: "",
         memoryKind: "all",
         pillIcon: readPillIconPref(),
-        status: {
-          state: "offline",
-          hub_reachable: false,
-          release: null,
-          hub_url: "",
-          machine: "",
-          review_count: 0,
-          problems: [],
-          artifacts_enabled: null,
-          subagents_enabled: null,
-          agents: DEFAULT_AGENTS,
-        },
+        status: defaultStatus(),
         features: { artifacts: false, subagents: false, probedArtifacts: false, probedSubagents: false },
         review: null,
         reviewLoading: false,
@@ -1175,21 +1030,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         saving: false,
         syncing: false,
         banner: null,
-        tabErrors: {},
-        items: makeTabMap(null),
+        tabErrors: this.cache.tabErrors,
+        items: this.cache.items,
         view: { kind: "list" },
       };
 
-      this.tabFetchedAt = makeTabMap(0);
-      this.tabSerialized = makeTabMap(null);
-      this.tabVersions = makeTabMap(0);
-      this.inFlightTabs = new Map();
-      this.detailCache = new Map();
-      this.detailVersions = new Map();
-      this._detailVersionSeq = 0;
-      this.skillMutationChains = new Map();
-      this.pendingSkillMutations = 0;
-      this._skillMutationAnySucceeded = false;
+      this.tabFetchedAt = this.cache.tabFetchedAt;
+      this.tabSerialized = this.cache.tabSerialized;
+      this.tabVersions = this.cache.tabVersions;
+      this.inFlightTabs = this.cache.inFlightTabs;
+      this.detailCache = this.cache.detailCache;
+      this.detailVersions = this.cache.detailVersions;
+      this.skillMutationChains = this.cache.skillMutationChains;
       this._detailReqSeq = 0;
       this._lastRenderKey = "";
 
@@ -1630,35 +1482,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     getAgents() {
-      const list = this.state.status && Array.isArray(this.state.status.agents) ? this.state.status.agents : null;
-      return list && list.length ? list : DEFAULT_AGENTS;
+      return resolveAgents(this.state.status);
     }
 
     getDiscoveredProjects() {
-      const set = new Set();
-      for (const s of (this.state.items.skills && this.state.items.skills.skills) || []) {
-        if (s.scope && !["private", "public", "global"].includes(s.scope)) set.add(s.scope);
-        for (const p of (s.placement && Array.isArray(s.placement.only_projects) ? s.placement.only_projects : [])) {
-          if (p) set.add(p);
-        }
-      }
-      for (const [tab, key] of [["instructions", "instructions"], ["hooks", "hooks"]]) {
-        for (const item of (this.state.items[tab] && this.state.items[tab][key]) || []) {
-          if (item.scope && item.scope !== "global") set.add(item.scope);
-        }
-      }
-      for (const p of (this.state.view && Array.isArray(this.state.view.selectedProjects) ? this.state.view.selectedProjects : [])) {
-        if (p) set.add(p);
-      }
-      return Array.from(set).sort((a, b) => a.localeCompare(b));
+      return discoverProjects({
+        items: this.state.items,
+        selectedProjects: this.state.view && this.state.view.selectedProjects,
+      });
     }
 
     visibleTabs() {
-      return [
-        ...TABS,
-        ...(this.state.features.subagents ? [OPTIONAL_TABS[0]] : []),
-        ...(this.state.features.artifacts ? [OPTIONAL_TABS[1]] : []),
-      ];
+      return computeVisibleTabs(this.state.features);
     }
 
     renderTabs() {
@@ -1687,37 +1522,27 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     setTabCache(tabId, data) {
-      this.state.items[tabId] = data;
-      this.tabFetchedAt[tabId] = Date.now();
-      this.tabSerialized[tabId] = safeSerialize(data);
-      this.state.tabErrors[tabId] = null;
+      this.cache.setTab(tabId, data);
     }
 
     commitTabPatch(tabId) {
-      this.tabVersions[tabId] = (this.tabVersions[tabId] || 0) + 1;
-      if (this.state.items[tabId] !== null) this.tabSerialized[tabId] = safeSerialize(this.state.items[tabId]);
+      this.cache.commitTabPatch(tabId);
     }
 
     invalidateTabs(tabIds, revalidateCached = false) {
-      for (const t of tabIds) {
-        this.tabFetchedAt[t] = 0;
-        this.tabVersions[t] = (this.tabVersions[t] || 0) + 1;
-        if (revalidateCached && (this.state.items[t] !== null || this.state.tab === t)) {
-          this.loadTab(t, { background: true, force: true });
+      this.cache.invalidateTabs(tabIds);
+      if (revalidateCached) {
+        for (const t of tabIds) {
+          if (this.state.items[t] !== null || this.state.tab === t) {
+            this.loadTab(t, { background: true, force: true });
+          }
         }
       }
     }
 
-    getDetailVersion(cacheKey) { return this.detailVersions.get(cacheKey) || 0; }
-    bumpDetailVersion(cacheKey) {
-      const next = ++this._detailVersionSeq;
-      this.detailVersions.set(cacheKey, next);
-      return next;
-    }
-    setDetailCache(cacheKey, data) {
-      this.bumpDetailVersion(cacheKey);
-      this.detailCache.set(cacheKey, data);
-    }
+    getDetailVersion(cacheKey) { return this.cache.getDetailVersion(cacheKey); }
+    bumpDetailVersion(cacheKey) { return this.cache.bumpDetailVersion(cacheKey); }
+    setDetailCache(cacheKey, data) { this.cache.setDetail(cacheKey, data); }
 
     prefetchTab(tabId) {
       if (!this.state.open || !this.state.status || !this.state.status.hub_reachable) return;
@@ -1762,12 +1587,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     async openHub(path = "", opts = {}) {
       const cleanPath = typeof path === "string" && path.startsWith("/") ? path : "";
-      const preferBrowserIfCold = Boolean(opts && opts.preferBrowserIfCold);
       try {
-        const res = await api("/open-hub", {
-          method: "POST",
-          body: JSON.stringify({ path: cleanPath, ...(preferBrowserIfCold ? { prefer_browser_if_cold: true } : {}) }),
-        });
+        const res = await client.openHub(cleanPath, opts);
         if (res && res.opened === "web" && res.url) {
           const safe = safeHttpUrl(res.url);
           if (safe) window.open(safe, "_blank", "noopener,noreferrer");
@@ -1783,10 +1604,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     attentionCount() {
-      const st = this.state.status || {};
-      const problemsCount = Array.isArray(st.problems) ? st.problems.length : 0;
-      if (this.state.review && Array.isArray(this.state.review.items)) return this.state.review.items.length;
-      return Math.max(Number(st.review_count || 0), problemsCount);
+      return computeAttentionCount(this.state.status, this.state.review);
     }
 
     renderAttentionBar() {
@@ -1829,11 +1647,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     updateStatusUi() {
       const st = this.state.status;
       const attention = this.attentionCount();
-      const stateKey =
-        this.state.syncing || st.state === "syncing" ? "syncing"
-          : !st.hub_reachable ? "offline"
-          : attention > 0 || st.state === "needs_attention" ? "needs_attention"
-          : "synced";
+      const stateKey = computeStatusState(st, { syncing: this.state.syncing, attentionCount: attention });
       const label = statusLabel(stateKey);
 
       this.pill.setAttribute("data-state", stateKey);
@@ -1864,7 +1678,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     async refreshStatus() {
       const prevError = this.state.lastError;
       try {
-        this.state.status = await api("/status");
+        this.state.status = await client.getStatus();
         this.state.lastError = null;
         if (prevError && this.state.banner && this.state.banner.text === prevError) this.setBanner(null, null);
       } catch (err) {
@@ -1891,7 +1705,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.state.reviewLoading = true;
       if (!background) this.renderBody();
       try {
-        const data = await api("/review");
+        const data = await client.getReview();
         this.state.review = data;
         if (typeof data.count === "number") this.state.status = { ...this.state.status, review_count: data.count };
       } catch (err) {
@@ -1911,7 +1725,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.setBanner(null, null);
       this.renderBody();
       try {
-        const res = await api("/review/bring-in", { method: "POST", body: JSON.stringify(all ? { all: true } : { ids }) });
+        const res = await client.bringInReview({ ids, all });
         const broughtList = Array.isArray(res && res.brought_in) ? res.brought_in : Array.isArray(res && res.brought) ? res.brought : [];
         const brought = broughtList.length;
         const left = Array.isArray(res && res.left) ? res.left : [];
@@ -1923,14 +1737,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.setBanner("ok", brought > 1 ? `Brought in ${brought} items · Syncing.` : "Brought in · Syncing to machines.");
         }
 
-        if (this.state.review && Array.isArray(this.state.review.items)) {
-          const broughtSet = new Set(broughtList.map(String));
-          const leftIds = new Set(left.map((item) => String((item && item.id) || "")));
-          this.state.review.items = this.state.review.items.filter(
-            (it) => !it || !it.id || (!broughtSet.has(it.id) && !(all && it.fix === "bring_in" && !leftIds.has(it.id))),
-          );
-          this.state.review.count = this.state.review.items.length;
-        }
+        applyReviewBringInLocally(this.state.review, { broughtList, left, all });
 
         this.invalidateTabs(["skills", "memory", "hooks", "mcp", "subagents"], true);
         await this.loadReview({ background: true });
@@ -2026,7 +1833,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.updateStatusUi();
       this.setBanner(null, null);
       try {
-        const res = await api("/sync", { method: "POST" });
+        const res = await client.triggerSync();
         if (res && res.status) this.state.status = res.status;
         this.invalidateTabs(Object.keys(this.tabFetchedAt), false);
         this.setBanner("ok", "Sync triggered.");
@@ -2125,10 +1932,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const background = options.background !== undefined ? Boolean(options.background) : hasCached;
       const silent = Boolean(options.silent);
       const skipRender = Boolean(options.skipRender);
-      const isFresh = hasCached && Date.now() - (this.tabFetchedAt[tabId] || 0) < TAB_STALE_MS;
+      const isFresh = this.cache.isTabFresh(tabId);
       const isActiveList = () => this.state.open && this.state.view.kind === "list" && this.state.tab === tabId;
 
-      if (tabId === "skills" && this.pendingSkillMutations > 0 && !force && hasCached) return this.state.items.skills;
+      if (tabId === "skills" && this.cache.pendingSkillMutations > 0 && !force && hasCached) return this.state.items.skills;
 
       if (!force && hasCached) {
         if (!background && !silent && !skipRender && isActiveList()) this.renderBody();
@@ -2149,22 +1956,22 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       const promise = (async () => {
         try {
-          const data = await api(`/${tabId}`);
+          const data = await client.listTab(tabId);
           clearEntry();
-          if ((this.tabVersions[tabId] || 0) !== startVersion || (tabId === "skills" && this.pendingSkillMutations > 0)) {
+          if ((this.tabVersions[tabId] || 0) !== startVersion || (tabId === "skills" && this.cache.pendingSkillMutations > 0)) {
             return this.state.items[tabId];
           }
           const serialized = safeSerialize(data);
           const changed = this.state.items[tabId] === null || serialized !== this.tabSerialized[tabId];
           this.setTabCache(tabId, data);
 
-          if (tabId === "skills" && this.pendingSkillMutations === 0 && this.state.view.kind === "detail" && this.state.view.resource === "skill") {
+          if (tabId === "skills" && this.cache.pendingSkillMutations === 0 && this.state.view.kind === "detail" && this.state.view.resource === "skill") {
             const v = this.state.view;
             const summary = this.findSkillSummary(v.scope, v.name);
             if (summary) {
-              const placement = summary.placement || { agents_off: [], only_projects: null };
-              const nextOff = Array.isArray(placement.agents_off) ? [...placement.agents_off] : [];
-              const nextOnly = Array.isArray(placement.only_projects) ? [...placement.only_projects] : null;
+              const placement = normalizeSkillPlacement(summary.placement);
+              const nextOff = placement.agents_off;
+              const nextOnly = placement.only_projects;
               const offChanged = safeSerialize(nextOff) !== safeSerialize(v.agentsOff || []);
               const onlyChanged = safeSerialize(nextOnly) !== safeSerialize(v.onlyProjects || null);
               if (offChanged || onlyChanged) {
@@ -2265,8 +2072,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     matchesSearch(...fields) {
-      const q = this.state.search.trim().toLowerCase();
-      return !q || fields.some((f) => String(f || "").toLowerCase().includes(q));
+      return matchesSearch(this.state.search, ...fields);
     }
 
     appendFilteredList(list, filterFn, emptyText, noMatchText, renderRow) {
@@ -2289,11 +2095,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     enqueueSkillMutation(key, fn) {
-      const prev = this.skillMutationChains.get(key) || Promise.resolve();
-      const next = prev.catch(() => {}).then(fn);
-      this.skillMutationChains.set(key, next);
-      next.finally(() => { if (this.skillMutationChains.get(key) === next) this.skillMutationChains.delete(key); });
-      return next;
+      return this.cache.enqueueSkillMutation(key, fn);
     }
 
     isSkillMasterBusy(key) {
@@ -2313,11 +2115,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     finishSkillMutation(succeeded) {
-      if (succeeded) this._skillMutationAnySucceeded = true;
-      this.pendingSkillMutations = Math.max(0, this.pendingSkillMutations - 1);
-      if (this.pendingSkillMutations === 0 && this._skillMutationAnySucceeded) {
-        this._skillMutationAnySucceeded = false;
-        this.tabVersions.skills = (this.tabVersions.skills || 0) + 1;
+      if (this.cache.finishSkillMutation(succeeded)) {
         this.loadTab("skills", { background: true, force: true });
         this.refreshStatus();
       }
@@ -2328,7 +2126,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       busySet.add(busyKey);
       apply();
       this.commitTabPatch("skills");
-      this.pendingSkillMutations++;
+      this.cache.beginSkillMutation();
       this.setBanner(null, null);
       this.renderBody();
 
@@ -2389,10 +2187,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         "No matching skills.",
         (s) => {
           const scope = s.scope || "private";
-          const rawOff = s.placement && Array.isArray(s.placement.agents_off) ? s.placement.agents_off : [];
-          const agentsOff = Array.from(new Set(rawOff));
-          const isAllOff = agents.length > 0 && agentsOff.length >= agents.length;
-          const isPartialOff = !isAllOff && agentsOff.length > 0;
+          const { agentsOff, isAllOff, isPartialOff } = summarizeSkillAgents(s, agents);
           const key = `${scope}:${s.name}`;
           const chips = [chip(skillScopeLabel(s))];
           if (isAllOff) chips.push(chip("Off", "muted"));
@@ -2510,7 +2305,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         const payload = keyName
           ? { key_name: keyName, note: "Opened from T3 Code overlay" }
           : { oauth_server: oauthServer, note: "Opened from T3 Code overlay" };
-        const res = await api("/mcp/secret-link", { method: "POST", body: JSON.stringify(payload) });
+        const res = await client.requestMcpSecretLink(payload);
         const connectUrl = safeHttpUrl(res && res.connect_url);
         const relPath = extractHubPath(connectUrl, (this.state.status && this.state.status.hub_url) || "");
         if (relPath) await this.openHub(relPath, { preferBrowserIfCold: true });
@@ -2533,7 +2328,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const hubUrl = safeHttpUrl((data && data.hub_url) || (this.state.status.hub_url ? `${this.state.status.hub_url}/mcp` : ""));
       this.body.appendChild(this.readonlyHubNote("MCP servers and secrets are managed with your passkey in the hub.", "/mcp", hubUrl));
 
-      const combined = [...(data.builtin ? [data.builtin] : []), ...(data.gateway || []), ...(data.local || [])];
+      const combined = combineMcpServers(data);
       const keystoreSet = new Set(Array.isArray(data.keystore_key_names) ? data.keystore_key_names : []);
       this.appendFilteredList(
         combined,
@@ -2635,21 +2430,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     async openDetail({ cacheKey, aliasKeyOf, path, buildView, matchView, updateInPlace, extraLoad, preserveBanner = false }) {
       if (!preserveBanner) this.setBanner(null, null);
       const reqSeq = ++this._detailReqSeq;
-      const cached = this.detailCache.get(cacheKey);
+      const cached = this.cache.getDetail(cacheKey);
 
       const isStale = (startSeq, aliasKey) =>
         this.getDetailVersion(cacheKey) > startSeq || (aliasKey && this.getDetailVersion(aliasKey) > startSeq);
-      const storeCache = (data, aliasKey) => {
-        this.detailCache.set(cacheKey, data);
-        if (aliasKey && aliasKey !== cacheKey) this.detailCache.set(aliasKey, data);
-      };
+      const storeCache = (data, aliasKey) => this.cache.storeDetailRaw(cacheKey, data, aliasKey);
 
       if (cached) {
         this.state.detailLoading = false;
         this.state.view = buildView(cached);
         this.renderBody();
         if (extraLoad) extraLoad();
-        const startSeq = this._detailVersionSeq;
+        const startSeq = this.cache.getDetailVersionSeq();
         api(path)
           .then((fresh) => {
             const aliasKey = aliasKeyOf ? aliasKeyOf(fresh) : null;
@@ -2675,7 +2467,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.state.detailLoading = true;
       this.renderBody();
-      const startSeq = this._detailVersionSeq;
+      const startSeq = this.cache.getDetailVersionSeq();
       try {
         const [data] = await Promise.all([api(path), extraLoad ? extraLoad().catch(() => null) : Promise.resolve()]);
         const aliasKey = aliasKeyOf ? aliasKeyOf(data) : null;
@@ -2738,7 +2530,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.setBanner(null, null);
       this.renderBody();
       try {
-        const res = await api(`/artifacts/${encodeURIComponent(slug)}/promote`, { method: "POST", body: JSON.stringify({ version }) });
+        const res = await client.promoteArtifact(slug, version);
         const updatedArt = (res && res.artifact) || null;
         const mergeArt = (prev) => updatedArt ? { ...(prev || {}), ...updatedArt } : { ...(prev || {}), live: version };
         if (this.state.items.artifacts && Array.isArray(this.state.items.artifacts.artifacts)) {
@@ -2768,9 +2560,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const resolvedScope = (data && data.scope) || scope;
       const resolvedName = (data && data.name) || name;
       const summary = this.findSkillSummary(resolvedScope, resolvedName);
-      const placement = (summary && summary.placement) || { agents_off: [], only_projects: null };
-      const agentsOff = Array.isArray(placement.agents_off) ? [...placement.agents_off] : [];
-      const onlyProjects = Array.isArray(placement.only_projects) ? [...placement.only_projects] : null;
+      const placement = normalizeSkillPlacement(summary && summary.placement);
+      const agentsOff = placement.agents_off;
+      const onlyProjects = placement.only_projects;
       return {
         kind: "detail", resource: "skill", scope: resolvedScope, name: resolvedName, title: resolvedName,
         badge: skillScopeLabel({ scope: resolvedScope, placement }), agentsOff, onlyProjects,
@@ -3085,12 +2877,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     upsertCachedListItem(tabId, listKey, matchFn, updateFn, createFn) {
-      const container = this.state.items[tabId];
-      if (!container || !Array.isArray(container[listKey])) return;
-      const existing = container[listKey].find(matchFn);
-      if (existing) updateFn(existing);
-      else if (createFn) container[listKey].push(createFn());
-      container.count = container[listKey].length;
+      upsertListItem(this.state.items[tabId], listKey, matchFn, updateFn, createFn);
     }
 
     async submitGithubImport() {
@@ -3111,7 +2898,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.setBanner(null, null);
       this.renderBody();
       try {
-        const res = await api("/skills/import-github", { method: "POST", body: JSON.stringify(payload) });
+        const res = await client.importSkillFromGithub(payload);
         const imported = Array.isArray(res && res.files) ? res.files : Array.isArray(res && res.skills) ? res.skills : [];
         const resolvedScope = (res && res.target) || target || "private";
         for (const rawName of imported) {
@@ -3507,16 +3294,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.renderBody();
       try {
         await api(path, { method: "DELETE" });
-        const container = this.state.items[tabId];
-        if (container && Array.isArray(container[tabId])) {
-          container[tabId] = container[tabId].filter((it) =>
-            isSkill ? !((it.scope || "private") === v.scope && it.name === v.name) : it.name !== v.name,
-          );
-          container.count = container[tabId].length;
-        }
+        removeListItem(this.state.items[tabId], tabId, (it) =>
+          isSkill ? (it.scope || "private") === v.scope && it.name === v.name : it.name === v.name,
+        );
         this.commitTabPatch(tabId);
-        this.bumpDetailVersion(cacheKey);
-        this.detailCache.delete(cacheKey);
+        this.cache.deleteDetail(cacheKey);
         this.state.view = { kind: "list" };
         this.setBanner("ok", isSkill ? `Deleted "${v.name}".` : `Deleted subagent "${v.name}".`);
         this.loadTab(tabId, { background: true, force: true });

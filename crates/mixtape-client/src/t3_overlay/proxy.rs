@@ -4,6 +4,9 @@
 //! - `GET /__mixtape__/overlay.js`: Host + T3-challenge/`Sec-Fetch-Site: same-origin` gated
 //!   Shadow-DOM overlay bundle carrying the per-process ephemeral API bearer token in memory
 //!   only, with `Cross-Origin-Resource-Policy: same-origin` and `nosniff`.
+//! - `GET /__mixtape__/overlay-core.js`: Host + T3-challenge/`Sec-Fetch-Site: same-origin` gated
+//!   shared non-DOM ES module imported by `overlay.js` (zero embedded secrets, ML-DSA-44 signed
+//!   when challenged).
 //! - `GET /__mixtape__/fonts/alfa-slab-one.woff2`: Host + T3-challenge/`Sec-Fetch-Site: same-origin`
 //!   gated subsetted Alfa Slab One display webfont (`font/woff2`), ML-DSA-44 signed when challenged.
 //! - `GET /*`: proxies stock T3 UI assets from `server-runtime.json`'s `origin` with strict
@@ -42,12 +45,15 @@ pub const DEFAULT_STARTUP_RETRY_BUDGET: Duration = Duration::from_secs(4);
 pub const DESKTOP_FRONTEND_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Overlay script path injected into T3's `index.html`.
 pub const OVERLAY_SCRIPT_PATH: &str = "/__mixtape__/overlay.js";
+/// Shared non-DOM ES module imported by `/__mixtape__/overlay.js`.
+pub const OVERLAY_CORE_SCRIPT_PATH: &str = "/__mixtape__/overlay-core.js";
 /// Subsetted Alfa Slab One webfont served for the drawer's `MIXTAPE` wordmark.
 pub const OVERLAY_FONT_PATH: &str = "/__mixtape__/fonts/alfa-slab-one.woff2";
 
 const OVERLAY_SCRIPT_TAG: &str =
     "<script type=\"module\" src=\"/__mixtape__/overlay.js\"></script>";
 const OVERLAY_JS_TEMPLATE: &str = include_str!("../../assets/t3-overlay/overlay.js");
+const OVERLAY_CORE_JS: &str = include_str!("../../assets/overlay-core.js");
 const ALFA_SLAB_ONE_WOFF2: &[u8] = include_bytes!("../../assets/t3-overlay/alfa-slab-one.woff2");
 
 /// Prefixes T3 Desktop routes directly to its backend (`DEV_PROXIED_PATH_PREFIXES` in `devProxy.ts`).
@@ -236,6 +242,34 @@ pub(crate) async fn handle_watch(
     res
 }
 
+/// Enforces loopback `Host`, `GET`-only method, and either T3 Desktop's 32-hex
+/// `x-t3code-desktop-frontend` challenge header or `Sec-Fetch-Site: same-origin` on built-in
+/// overlay assets (`overlay.js`, `overlay-core.js`, fonts).
+fn gate_overlay_asset(
+    state: &OverlayState,
+    req: &Request,
+    default_path: &str,
+) -> Result<(Option<String>, String), Box<Response>> {
+    if !host_allowed(req.headers(), state.port()) {
+        return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
+    }
+    if *req.method() != Method::GET {
+        return Err(Box::new(method_rejected(req.headers())));
+    }
+    let challenge = extract_challenge(req.headers());
+    if challenge.is_none() && !is_same_origin_fetch(req.headers()) {
+        let mut res = (StatusCode::FORBIDDEN, "Forbidden.\n").into_response();
+        apply_security_headers(res.headers_mut());
+        return Err(Box::new(res));
+    }
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or(default_path, |pq| pq.as_str())
+        .to_owned();
+    Ok((challenge, path_and_query))
+}
+
 /// Handles `GET /__mixtape__/overlay.js`: serves the Shadow-DOM overlay JS with the ephemeral
 /// per-process API bearer token and exact loopback API base injected in memory only.
 ///
@@ -246,23 +280,10 @@ pub(crate) async fn handle_overlay_js(
     State(state): State<Arc<OverlayState>>,
     req: Request,
 ) -> Response {
-    if !host_allowed(req.headers(), state.port()) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if *req.method() != Method::GET {
-        return method_rejected(req.headers());
-    }
-    let challenge = extract_challenge(req.headers());
-    if challenge.is_none() && !is_same_origin_fetch(req.headers()) {
-        let mut res = (StatusCode::FORBIDDEN, "Forbidden.\n").into_response();
-        apply_security_headers(res.headers_mut());
-        return res;
-    }
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or(OVERLAY_SCRIPT_PATH, |pq| pq.as_str())
-        .to_owned();
+    let (challenge, path_and_query) = match gate_overlay_asset(&state, &req, OVERLAY_SCRIPT_PATH) {
+        Ok(ok) => ok,
+        Err(res) => return *res,
+    };
     let api_base = format!("http://127.0.0.1:{}/__mixtape__/api", state.port());
     let script = OVERLAY_JS_TEMPLATE
         .replace("__MIXTAPE_API_BASE__", &api_base)
@@ -278,6 +299,27 @@ pub(crate) async fn handle_overlay_js(
     )
 }
 
+/// Handles `GET /__mixtape__/overlay-core.js`: serves the shared non-DOM ES module imported by
+/// `/__mixtape__/overlay.js` (and reused by Herdr Desktop's `QuickJS` overlay mod).
+pub(crate) async fn handle_overlay_core_js(
+    State(state): State<Arc<OverlayState>>,
+    req: Request,
+) -> Response {
+    let (challenge, path_and_query) =
+        match gate_overlay_asset(&state, &req, OVERLAY_CORE_SCRIPT_PATH) {
+            Ok(ok) => ok,
+            Err(res) => return *res,
+        };
+    signed_response(
+        &state,
+        challenge.as_deref(),
+        &path_and_query,
+        StatusCode::OK,
+        "application/javascript; charset=utf-8",
+        OVERLAY_CORE_JS.as_bytes().to_vec(),
+    )
+}
+
 /// Handles `GET /__mixtape__/fonts/alfa-slab-one.woff2`: serves the subsetted Alfa Slab One
 /// webfont (`font/woff2`) for the Shadow-DOM drawer wordmark.
 ///
@@ -288,23 +330,10 @@ pub(crate) async fn handle_overlay_font(
     State(state): State<Arc<OverlayState>>,
     req: Request,
 ) -> Response {
-    if !host_allowed(req.headers(), state.port()) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if *req.method() != Method::GET {
-        return method_rejected(req.headers());
-    }
-    let challenge = extract_challenge(req.headers());
-    if challenge.is_none() && !is_same_origin_fetch(req.headers()) {
-        let mut res = (StatusCode::FORBIDDEN, "Forbidden.\n").into_response();
-        apply_security_headers(res.headers_mut());
-        return res;
-    }
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or(OVERLAY_FONT_PATH, |pq| pq.as_str())
-        .to_owned();
+    let (challenge, path_and_query) = match gate_overlay_asset(&state, &req, OVERLAY_FONT_PATH) {
+        Ok(ok) => ok,
+        Err(res) => return *res,
+    };
     signed_response(
         &state,
         challenge.as_deref(),
