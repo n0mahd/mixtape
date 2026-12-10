@@ -430,20 +430,6 @@ pub(crate) async fn create(
 
 // ---------------------------------------------------------------- edit and delete
 
-#[derive(Template)]
-#[template(path = "edit.html")]
-struct EditPage {
-    page: Page,
-    shown: String,
-    text: String,
-    base: String,
-    back: String,
-    error: String,
-    note: String,
-    send_on_save: bool,
-    preview: bool,
-}
-
 const EDIT_NOTE: &str = "The frontmatter needs the file's name and a one-line description: Claude Code reads them to decide when to use the subagent. Other keys (tools, model, color) are kept as written.";
 
 async fn edit_page(
@@ -473,7 +459,7 @@ async fn edit_page(
     Ok((
         status,
         Html(
-            EditPage {
+            crate::edit::EditPage {
                 page,
                 shown: subagents::rel(name),
                 text,
@@ -623,13 +609,6 @@ pub(crate) struct CompareQuery {
     key: String,
 }
 
-#[derive(Template)]
-#[template(path = "compare.html")]
-struct ComparePage {
-    page: Page,
-    v: Compare,
-}
-
 /// GET /import/subagent/compare: Mixtape's definition beside this machine's.
 pub(crate) async fn compare(
     State(s): State<AppState>,
@@ -671,5 +650,5 @@ pub(crate) async fn compare(
         take: "/import/subagent".to_owned(),
         back: LIST.to_owned(),
     };
-    Ok(Html(ComparePage { page, v }.render()?))
+    Ok(Html(crate::import::ComparePage { page, v }.render()?))
 }

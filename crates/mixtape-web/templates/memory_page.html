@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_confirm_remove.html" as confirm %}
 {% block content %}
 <div class="split">
   <article class="prose">
@@ -58,16 +59,7 @@
     <ul class="list-plain">{% for b in v.backlinks %}<li><a href="/memory/{{ b }}">{{ b }}</a></li>{% endfor %}</ul>
     {% endif %}
     {% if page.signed_in && v.can_delete %}
-    <details class="confirm-remove aside-remove">
-      <summary class="button-plain button-small warn-btn">Delete note</summary>
-      <form method="post" action="/memory/{{ v.name }}/delete" class="confirm-box" data-send-on-save>
-        <input type="hidden" name="csrf" value="{{ page.csrf }}">
-        <input type="hidden" name="file" value="{{ v.file }}">
-        <span class="confirm-text">Delete <strong>{{ v.name }}</strong>? Git keeps history.</span>
-        <button class="button-ink button-small danger" type="submit">Delete</button>
-        <p class="marginalia warn-note" data-error hidden role="alert"></p>
-      </form>
-    </details>
+    {{ confirm::send_remove("Delete note", format!("/memory/{}/delete", self.v.name), page.csrf, "Delete ", v.name, "? Git keeps history.", "Delete", details_cls = "aside-remove", extra_name = "file", extra_val = v.file) }}
     {% endif %}
     <a class="link-cap" href="/memory">All memory</a>
   </aside>

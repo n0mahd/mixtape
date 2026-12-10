@@ -1,0 +1,23 @@
+{% macro send_remove(summary, action, csrf, prefix, name, suffix, submit, details_cls = "", extra_name = "", extra_val = "") %}
+<details class="confirm-remove{% if !details_cls.is_empty() %} {{ details_cls }}{% endif %}">
+  <summary class="button-plain button-small warn-btn">{{ summary }}</summary>
+  <form method="post" action="{{ action }}" class="confirm-box" data-send-on-save>
+    <input type="hidden" name="csrf" value="{{ csrf }}">{% if !extra_name.is_empty() %}<input type="hidden" name="{{ extra_name }}" value="{{ extra_val }}">{% endif %}
+    <span class="confirm-text">{{ prefix }}<strong>{{ name }}</strong>{{ suffix }}</span>
+    <button class="button-ink button-small danger" type="submit">{{ submit }}</button>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+</details>
+{% endmacro %}
+{% macro confirm_cancel(key, summary, action, csrf, prefix, name, suffix, submit, summary_cls = "button-plain button-small warn-btn", summary_title = "", summary_aria = "", confirm_attr = "", btn_size = "button-small", submit_cls = "button-ink button-small danger", submit_aria = "", with_error = false) %}
+<details class="confirm-remove" data-key="{{ key }}">
+  <summary class="{{ summary_cls }}"{% if !summary_title.is_empty() %} title="{{ summary_title }}"{% endif %}{% if !summary_aria.is_empty() %} aria-label="{{ summary_aria }}"{% endif %}>{{ summary }}</summary>
+  <form method="post" action="{{ action }}" class="confirm-box"{% if !confirm_attr.is_empty() %} data-confirm="{{ confirm_attr }}"{% endif %}>
+    <input type="hidden" name="csrf" value="{{ csrf }}">{% if !confirm_attr.is_empty() %}<input type="hidden" name="grant" value="">{% endif %}
+    <span class="confirm-text">{{ prefix }}{% if !name.is_empty() %}<strong>{{ name }}</strong>{% endif %}{{ suffix }}</span>
+    <button class="button-plain {{ btn_size }}" type="button" data-close-details>Cancel</button>
+    <button class="{{ submit_cls }}" type="submit"{% if !submit_aria.is_empty() %} aria-label="{{ submit_aria }}"{% endif %}>{{ submit }}</button>{% if with_error %}
+    <p class="warn-note" data-error hidden role="alert"></p>{% endif %}
+  </form>
+</details>
+{% endmacro %}

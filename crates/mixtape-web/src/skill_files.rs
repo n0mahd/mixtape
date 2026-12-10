@@ -140,20 +140,6 @@ fn notes(s: &AppState, at: &At, rel: &str) -> (String, bool, Vec<String>) {
 
 // ---------------------------------------------------------------- editor
 
-#[derive(Template)]
-#[template(path = "edit.html")]
-struct EditPage {
-    page: Page,
-    shown: String,
-    text: String,
-    base: String,
-    back: String,
-    error: String,
-    note: String,
-    send_on_save: bool,
-    preview: bool,
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn render_editor(
     s: &AppState,
@@ -188,7 +174,7 @@ async fn render_editor(
     let preview = std::path::Path::new(rel)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
-    let html = EditPage {
+    let html = crate::edit::EditPage {
         page,
         shown: format!("{}/{rel}", at.shown),
         text: text.to_owned(),

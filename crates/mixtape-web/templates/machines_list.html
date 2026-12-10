@@ -1,5 +1,6 @@
 {#- The machine ledgers, on the Machines page and alone from /machines/list, which the
     page polls so a newly paired machine shows up without a reload. -#}
+{% import "_confirm_remove.html" as confirm %}
 <div id="machine-list" class="machine-list" data-poll="/machines/list">
   {% for m in machines %}
   <section class="ledger{% if !m.hub && m.clients.is_empty() %} unpaired{% endif %}">
@@ -42,15 +43,7 @@
         <button class="button-plain button-sm" type="button" data-copy="mxtp run" data-js-only title="Copy mxtp run to trigger an immediate sync pass on {{ m.name }}" aria-label="Copy sync command for {{ m.name }}">Copy sync command</button>
         {% endif %}
         {% if page.signed_in %}
-        <details class="confirm-remove" data-key="unpair/{{ c.id }}">
-          <summary class="button-plain button-sm" title="Unpair {{ c.user }} on {{ m.name }}" aria-label="Unpair {{ c.user }} on {{ m.name }}">Unpair</summary>
-          <form method="post" action="/machines/{{ c.id }}/remove" class="confirm-box">
-            <input type="hidden" name="csrf" value="{{ page.csrf }}">
-            <span class="confirm-text">Unpair <strong>{{ c.user }}</strong>? Its token stops working; files stay.</span>
-            <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
-            <button class="button-plain button-sm warn-btn" type="submit">Unpair</button>
-          </form>
-        </details>
+        {{ confirm::confirm_cancel(format!("unpair/{}", c.id), "Unpair", format!("/machines/{}/remove", c.id), page.csrf, "Unpair ", c.user, "? Its token stops working; files stay.", "Unpair", summary_cls = "button-plain button-sm", summary_title = format!("Unpair {} on {}", c.user, m.name), summary_aria = format!("Unpair {} on {}", c.user, m.name), btn_size = "button-sm", submit_cls = "button-plain button-sm warn-btn") }}
         {% endif %}
       </div>
       {% endif %}
@@ -58,15 +51,7 @@
     <div class="row static gateway-row">
       <span class="row-main"><span class="row-desc">{{ c.gateway }}</span></span>
       {% if page.signed_in && c.gateway_live %}
-      <details class="confirm-remove" data-key="revoke/{{ c.id }}">
-        <summary class="button-plain button-sm" aria-label="Revoke the gateway token of {{ c.user }} on {{ m.name }}">Revoke</summary>
-        <form method="post" action="/machines/{{ c.id }}/gateway/revoke" class="confirm-box" data-confirm="revoke_gateway:{{ c.id }}">
-          <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value="">
-          <span class="confirm-text">Revoke? Its agents lose hub MCP servers.</span>
-          <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
-          <button class="button-plain button-sm warn-btn" type="submit">Revoke</button>
-        </form>
-      </details>
+      {{ confirm::confirm_cancel(format!("revoke/{}", c.id), "Revoke", format!("/machines/{}/gateway/revoke", c.id), page.csrf, "Revoke? Its agents lose hub MCP servers.", "", "", "Revoke", summary_cls = "button-plain button-sm", summary_aria = format!("Revoke the gateway token of {} on {}", c.user, m.name), confirm_attr = format!("revoke_gateway:{}", c.id), btn_size = "button-sm", submit_cls = "button-plain button-sm warn-btn") }}
       {% endif %}
     </div>
     {% endfor %}
