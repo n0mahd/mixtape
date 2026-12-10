@@ -14,16 +14,37 @@ Mixtape takes about five minutes to set up. You install the hub once on a Linux 
 - **Browser:** any current browser that supports WebAuthn passkeys (Touch ID, Face ID, security key, or password manager).
 - **Optional:** `bubblewrap` (`bwrap`) on the hub machine if you want to run sandboxed `hub` MCP servers, and a private git remote (such as GitHub) as an off-machine backup for your knowledge repo.
 
-## 1. Install the hub
+## 1. Install `mxtp` and start your hub
 
-On your Linux hub machine, pick its Tailscale hostname and a port (for example `https://hub.example.ts.net:7443`) and run:
+One single `mxtp` binary works on macOS and Linux — and on Linux, the same binary runs both your private hub (`mxtp hub init`) and the client (`mxtp pair`).
+
+### Option A: Universal one-line installer (macOS & Linux)
+
+Install `mxtp` on any Mac or Linux machine (auto-detects OS and CPU, verifies `SHA256SUMS`, installs `~/.local/bin/mxtp`):
+
+```sh
+curl -fsSL https://mxtp.dev/install.sh | sh
+```
+
+Then on your Linux hub machine, initialize and start a standalone passkey hub (behind a reverse proxy, Cloudflare Tunnel, `mxtp relay`, or `--local` for local testing):
+
+```sh
+mxtp hub init --public-url https://hub.example.com
+mxtp hub
+```
+
+See [Standalone passkey mode](/install-hub/#standalone-passkey-mode-without-tailscale) for tunnel and systemd options.
+
+### Option B: Guided Tailscale hub service (Linux)
+
+If you want the installer to also create the systemd user service, configure `tailscale serve`, and download all four client builds into `dist/` in one step, pick your hub's Tailscale hostname and port (for example `https://hub.example.ts.net:7443`) and run:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh \
   | sh -s -- https://hub.example.ts.net:7443
 ```
 
-The installer:
+The guided Tailscale installer:
 
 1. Downloads the latest GitHub release of `mxtp` for all four targets (`mxtp-linux-x86_64`, `mxtp-linux-aarch64`, `mxtp-macos-x86_64`, `mxtp-macos-aarch64`), verifies each against `SHA256SUMS`, and installs `~/.local/bin/mxtp`.
 2. Creates a starter knowledge repo at `~/Knowledge` if one does not exist.

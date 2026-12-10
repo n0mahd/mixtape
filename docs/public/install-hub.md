@@ -35,7 +35,19 @@ Any of these paths can be absent. If `~/Knowledge` does not exist, the install s
 
 ## Installing from a prebuilt release
 
-Run on the hub machine with its Tailscale address and chosen port:
+### Universal `mxtp` installer (standalone passkey or manual systemd)
+
+To install the single `mxtp` binary on Linux (auto-detects `x86_64` / `aarch64`, verifies `SHA256SUMS`, and atomically installs `~/.local/bin/mxtp`):
+
+```sh
+curl -fsSL https://mxtp.dev/install.sh | sh
+```
+
+From there, run `mxtp hub init` to configure standalone passkey mode (see [Standalone passkey mode](#standalone-passkey-mode-without-tailscale) below) or pair the machine as a client with `mxtp pair <hub-url> <code>`.
+
+### Guided Tailscale + systemd hub bootstrap
+
+To install `mxtp`, stage all four platform builds in `dist/`, enable the systemd user service, and expose it over `tailscale serve` in one step, run on the hub machine with its Tailscale address and chosen port:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh \

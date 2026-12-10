@@ -214,4 +214,5 @@ Run on a public Linux host behind TLS termination (Caddy, nginx, or Cloudflare) 
 | `MIXTAPE_HUB_BWRAP` | `mxtp hub` | Override path to root-owned `bwrap` binary (default `/usr/bin/bwrap` or `/bin/bwrap`). |
 | `MIXTAPE_CLOUDFLARED` | `mxtp hub` | Override path to the `cloudflared` binary when `[tunnel] provider = "cloudflare"` is enabled. |
 | `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` | `mxtp` | Skip Linux `timedatectl` clock-sync verification before accepting delegated updates (for machines whose clock sync is not reported to systemd). |
-| `MIXTAPE_RELEASE_URL` | `deploy/get.sh` | Override the HTTPS base URL used to download release artifacts. |
+| `MIXTAPE_RELEASE_URL` | `mxtp.dev/install.sh`, `deploy/get.sh` | Override the HTTPS base URL used to download release artifacts. |
+| `MIXTAPE_INSTALL_DIR` | `mxtp.dev/install.sh` | Override the installation directory for the `mxtp` binary (default `~/.local/bin`). |

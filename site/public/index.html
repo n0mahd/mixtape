@@ -560,7 +560,8 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
 .core-stage { margin: 0; min-height: 1.5em; font: 12px var(--mono); color: var(--muted); white-space: nowrap; }
 .core-stage b { font-weight: 600; color: var(--heading-ink); }
 .core-r { justify-self: end; text-align: right; display: flex; flex-direction: column; align-items: flex-end; gap: 12px; }
-.core-cta-note { margin: 0; max-width: 22em; font-size: 14px; color: var(--muted); text-wrap: pretty; }
+.core-cta-note { margin: 0; max-width: 28em; font-size: 14px; color: var(--muted); text-wrap: pretty; }
+.core-cmd { display: inline-block; margin-top: 6px; padding: 3px 8px; border: 1px solid var(--hair-strong); border-radius: 5px; background: var(--surface-head); font-family: var(--mono); font-size: 11.5px; color: var(--ink); max-width: 100%; overflow-wrap: anywhere; }
 .hub-more { margin: 14px 0 0; max-width: 36em; font-size: 15px; line-height: 1.55; color: var(--muted); text-wrap: pretty; }
 .hub-more a { color: var(--accent); font-weight: 500; text-underline-offset: 3px; }
 .hub-more a:hover { color: var(--accent-deep); }
@@ -990,7 +991,7 @@ h2 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spa
     </figure>
     <div class="core-r">
       <a class="btn btn-primary" href="/download/"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Get Mixtape</a>
-      <p class="core-cta-note">Self-host on Linux in five minutes. Sync macOS, Linux &amp; WSL 2.</p>
+      <p class="core-cta-note">One package for macOS &amp; Linux.<br><code class="core-cmd">curl -fsSL https://mxtp.dev/install.sh | sh</code></p>
     </div>
   </div>
 </section>
