@@ -13,6 +13,10 @@ Kind
 Alluserfeedbackprojectreferenceuntyped
 Select
 <button type="submit">Apply</button>
+Dreaming
+Off
+DreamingOff
+Reviews recent sessions in the background to merge notes, fix contradictions, prune stale facts, and propose instruction upgrades.
 In Mixtape
 3
 disk

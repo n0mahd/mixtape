@@ -1260,6 +1260,7 @@ form.row.static { margin: 0; }
 }
 @media (max-width: 720px) {
   .frame { flex-direction: column; }
+  html.js { scrollbar-gutter: stable; }
   html.js .mobile-bar {
     display: flex; align-items: center; gap: 10px;
     position: sticky; top: 3px; z-index: 30;

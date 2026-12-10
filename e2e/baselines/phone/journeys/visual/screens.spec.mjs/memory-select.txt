@@ -16,6 +16,10 @@ Done
 Select all
 0 selected
 Delete
+Dreaming
+Off
+DreamingOff
+Reviews recent sessions in the background to merge notes, fix contradictions, prune stale facts, and propose instruction upgrades.
 In Mixtape
 3
 Choose disk

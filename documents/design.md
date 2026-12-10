@@ -19,13 +19,6 @@ Refinement (2026-12-06): **Left side banner and shifted stripes**. As optional s
 left side banner (`204px`, brushed warm faceplate in light mode, dark studio plate in dark
 mode) with full-width hardware keycaps.
 
-Refinement (2026-12-09): **Collapsible left navigation drawer on phones (`<= 720px`)**. Rather
-than cramming icon-only nav links into a tight horizontal top bar, phones show an airy 48px
-mobile top bar (tactile menu toggle, cassette emblem + `MIXTAPE` wordmark, and optional compact
-Sync LED pill or Sign-in link) that slides open the full Tactile Studio left rail (`256px`,
-`max-width: 82vw`) over a translucent scrim backdrop with every section's stripe lamp, full
-readable label, Sync / Settings / Sign out controls, and the 3-way System / Light / Dark switch.
-
 Refinement (2026-12-08): **Distinct spectral stripes and opt-in Subagents**. Every primary
 section wears its own distinct stripe colour in clean spectral order (zero duplicate red
 lamps), while the 3px top cassette trim and emblem keep strictly the five brand cassette
@@ -39,6 +32,13 @@ Top-level section mastheads keep uppercase `Alfa Slab One`, while item detail pa
 slugs scan naturally without shouting. Show provenance and state with icons plus terse
 labels and one-word actions (`Import`, `Edit`, `Delete`, `Pair`) rather than explanatory
 prose about internal storage mechanics; any extra context lives behind an `(i)` popover.
+
+Refinement (2026-12-09): **Collapsible left navigation drawer on phones (`<= 720px`)**. Rather
+than cramming icon-only nav links into a tight horizontal top bar, phones show an airy 48px
+mobile top bar (tactile menu toggle, cassette emblem + `MIXTAPE` wordmark, and optional compact
+Sync LED pill or Sign-in link) that slides open the full Tactile Studio left rail (`256px`,
+`max-width: 82vw`) over a translucent scrim backdrop with every section's stripe lamp, full
+readable label, Sync / Settings / Sign out controls, and the 3-way System / Light / Dark switch.
 
 ## The five brand stripes and nav section colours
 

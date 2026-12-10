@@ -93,10 +93,18 @@
   function syncNavInert() {
     var rail = document.getElementById("nav-rail");
     if (!rail) return;
-    var hidden = isMobileNav() && !navIsOpen();
+    var mobile = isMobileNav();
+    var open = navIsOpen();
+    var hidden = mobile && !open;
     rail.inert = hidden;
     if (hidden) rail.setAttribute("aria-hidden", "true");
     else rail.removeAttribute("aria-hidden");
+    var bgInert = mobile && open;
+    document.querySelectorAll(".skip, .mobile-bar, #main").forEach(function (el) {
+      el.inert = bgInert;
+      if (bgInert) el.setAttribute("aria-hidden", "true");
+      else el.removeAttribute("aria-hidden");
+    });
   }
   function setNavOpen(open, restoreFocus) {
     var shouldOpen = !!open && isMobileNav();
@@ -109,8 +117,9 @@
     if (shouldOpen && !wasOpen) {
       var closeBtn = document.querySelector(".rail-close");
       if (closeBtn) closeBtn.focus();
-    } else if (!shouldOpen && wasOpen && restoreFocus && toggle) {
-      toggle.focus();
+    } else if (!shouldOpen && wasOpen) {
+      if (restoreFocus && toggle) toggle.focus();
+      document.dispatchEvent(new CustomEvent("mixtape:nav-close"));
     }
   }
   if (mobileNavMQ) {
@@ -420,6 +429,30 @@
             event.preventDefault();
             next.focus();
             switchEditorTab(next);
+          }
+        }
+      }
+      return;
+    }
+    if (event.key === "Tab" && navIsOpen()) {
+      var rail = document.getElementById("nav-rail");
+      if (rail) {
+        var focusables = Array.prototype.filter.call(
+          rail.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'),
+          function (el) { return el.offsetParent !== null; }
+        );
+        if (focusables.length > 0) {
+          var first = focusables[0];
+          var last = focusables[focusables.length - 1];
+          var cur = document.activeElement;
+          if (event.shiftKey) {
+            if (!rail.contains(cur) || cur === first) {
+              event.preventDefault();
+              last.focus();
+            }
+          } else if (!rail.contains(cur) || cur === last) {
+            event.preventDefault();
+            first.focus();
           }
         }
       }
@@ -1406,6 +1439,22 @@
       window.setTimeout(function () {
         if (pendingRefresh && !isBlocked()) scheduleRefresh();
       }, 0);
+    });
+
+    // If a refresh waited while the mobile navigation drawer was open, resume once any
+    // closing click interaction guard has elapsed.
+    document.addEventListener("mixtape:nav-close", function () {
+      if (!pendingRefresh || dirty || navigating || document.hidden) return;
+      var wait = interactionUntil - Date.now();
+      if (wait > 0) {
+        cancelReload();
+        reloadTimer = window.setTimeout(function () {
+          reloadTimer = 0;
+          if (pendingRefresh && !isBlocked()) scheduleRefresh();
+        }, wait + 20);
+      } else if (!isBlocked()) {
+        scheduleRefresh();
+      }
     });
 
     window.addEventListener("blur", function () {

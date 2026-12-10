@@ -92,7 +92,9 @@ for (const width of [412, 390, 360, 320]) {
       // 2. Tap toggle: left drawer opens smoothly with full labels, stripe lamps, footer & theme switch.
       await toggle.click();
       await expect(owner.locator("html")).toHaveAttribute("data-nav-open", "true");
-      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await expect(owner.locator(".rail-toggle")).toHaveAttribute("aria-expanded", "true");
+      await expect(mobileBar).toHaveJSProperty("inert", true);
+      await expect(mobileBar).toHaveAttribute("aria-hidden", "true");
       const rail = owner.locator("#nav-rail");
       const backdrop = owner.locator(".rail-backdrop");
       await expect(rail).toBeVisible();
@@ -129,7 +131,8 @@ for (const width of [412, 390, 360, 320]) {
       await toggle.click();
       await expect(rail).toBeVisible();
       await expect.poll(() => rail.evaluate((el) => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(-1);
-      await backdrop.click({ position: { x: width - 12, y: 200 } });
+      const backdropBox = await backdrop.boundingBox();
+      await backdrop.click({ position: { x: Math.floor(backdropBox.width) - 12, y: 200 } });
       await expect(rail).toBeHidden();
 
       // 5. Navigating via a drawer section link lands on that page with the drawer closed.
