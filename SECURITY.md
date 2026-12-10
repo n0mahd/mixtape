@@ -16,7 +16,7 @@ issue for it. You'll get a reply there, and a fix and an advisory once it's unde
   `deploy/get.sh`.
 
 Out of scope: Tailscale, GitHub and the agents themselves, and anyone who already controls
-the hub's machine or account (see the [security guide](documents/guide/security.md)).
+the hub's machine or account (see the [security guide](https://docs.mxtp.dev/security/)).
 
 ## Maturity
 
