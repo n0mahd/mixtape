@@ -81,6 +81,16 @@ const LOCAL_HUB_WATCH_MAX: Duration = Duration::from_mins(30);
 const POST_PAIR_DELEGATION_GRACE: Duration = Duration::from_secs(10);
 /// Upper bound to wait for an in-flight passkey ceremony or PIN modal before refreshing `"hub"`.
 const POST_PAIR_PROMPT_MAX_WAIT: Duration = Duration::from_secs(120);
+/// Post-ceremony window to wait for `passkey.js` to finish `POST /signin/finish` and write
+/// `delegation.json` after `PasskeyCeremonyGuard` drops.
+const POST_CEREMONY_DELEGATION_WAIT: Duration = Duration::from_secs(8);
+/// Settle delay after `delegation.json` appears or a ceremony completes so session cookies
+/// and redirects commit cleanly before `"hub"` refreshes its `User-Agent`.
+const POST_CEREMONY_SETTLE: Duration = Duration::from_millis(1500);
+/// Poll interval during grace and ceremony waits.
+const POST_PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Poll interval during the post-ceremony `delegation.json` wait.
+const POST_CEREMONY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum transient local-hub auto-pair retries before the watcher stops.
 const LOCAL_HUB_WATCH_MAX_ATTEMPTS: usize = 3;
 /// The event the window listens for to fetch the status again.
@@ -160,6 +170,7 @@ pub struct Shared {
     syncing: AtomicBool,
     local_hub_watcher_active: AtomicBool,
     local_hub_heal_active: AtomicBool,
+    local_hub_refresh_active: AtomicBool,
     local_hub_pairing: AtomicBool,
     passkey_ceremonies: AtomicUsize,
     passkeys: Mutex<Option<Arc<PasskeyStore>>>,
@@ -176,6 +187,7 @@ impl Shared {
             syncing: AtomicBool::new(false),
             local_hub_watcher_active: AtomicBool::new(false),
             local_hub_heal_active: AtomicBool::new(false),
+            local_hub_refresh_active: AtomicBool::new(false),
             local_hub_pairing: AtomicBool::new(false),
             passkey_ceremonies: AtomicUsize::new(0),
             passkeys: Mutex::new(None),
@@ -203,7 +215,7 @@ impl Shared {
         };
         let has_passkey = local_hub
             .as_ref()
-            .is_some_and(|info| setup::local_hub_has_passkey(&info.state_dir));
+            .is_some_and(|info| setup::local_hub_has_passkey(&info.state_root, &info.state_dir));
         plan_startup_state(paired_origin, paired_client_id, local_hub, has_passkey)
     }
 
@@ -769,7 +781,7 @@ async fn connect_local_hub(
     let status = blocking(move || {
         let info = setup::local_hub_info(&s.home)
             .ok_or_else(|| "No local hub is configured on this machine.".to_owned())?;
-        if !setup::local_hub_has_passkey(&info.state_dir) {
+        if !setup::local_hub_has_passkey(&info.state_root, &info.state_dir) {
             return Err(
                 "Enroll your first passkey on the hub before connecting this machine.".to_owned(),
             );
@@ -1306,34 +1318,114 @@ fn open_hub_target(
     }
 }
 
-/// Waits safely after auto-pairing a local Hub so an immediate `SignInSync` passkey prompt
-/// is never interrupted, then refreshes `"hub"` with the new `MixtapeClient/<id>` User-Agent
-/// once `delegation.json` appears (or the grace period ends with no passkey prompt active).
-fn wait_and_refresh_hub_after_local_pair(
-    app: &AppHandle,
-    shared: &Shared,
-    state_dir: &std::path::Path,
-) {
-    let grace_deadline = Instant::now() + POST_PAIR_DELEGATION_GRACE;
+#[derive(Clone, Copy)]
+struct PostPairWaitConfig {
+    grace: Duration,
+    prompt_max: Duration,
+    post_ceremony_wait: Duration,
+    grace_poll: Duration,
+    post_poll: Duration,
+    settle: Duration,
+}
+
+const DEFAULT_POST_PAIR_WAIT: PostPairWaitConfig = PostPairWaitConfig {
+    grace: POST_PAIR_DELEGATION_GRACE,
+    prompt_max: POST_PAIR_PROMPT_MAX_WAIT,
+    post_ceremony_wait: POST_CEREMONY_DELEGATION_WAIT,
+    grace_poll: POST_PAIR_POLL_INTERVAL,
+    post_poll: POST_CEREMONY_POLL_INTERVAL,
+    settle: POST_CEREMONY_SETTLE,
+};
+
+/// Waits for `SignInSync` (`delegation.json`) and any in-flight passkey ceremony +
+/// `POST /signin/finish` round-trip to finish cleanly. Returns `true` when it is safe to
+/// schedule a `"hub"` refresh, or `false` if a passkey ceremony is still active.
+fn wait_for_post_pair_settlement<D, B, S>(
+    cfg: PostPairWaitConfig,
+    mut has_delegation: D,
+    mut is_busy: B,
+    mut sleep: S,
+) -> bool
+where
+    D: FnMut() -> bool,
+    B: FnMut() -> bool,
+    S: FnMut(Duration),
+{
     let mut delegation_seen = false;
-    while Instant::now() < grace_deadline {
-        if setup::local_hub_has_delegation(state_dir) {
+    let mut waited_on_ceremony = false;
+    let mut grace_elapsed = Duration::ZERO;
+    while grace_elapsed < cfg.grace {
+        if is_busy() {
+            waited_on_ceremony = true;
+        }
+        if has_delegation() {
             delegation_seen = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        sleep(cfg.grace_poll);
+        grace_elapsed += cfg.grace_poll;
     }
 
-    let prompt_deadline = Instant::now() + POST_PAIR_PROMPT_MAX_WAIT;
-    while shared.is_passkey_busy() && Instant::now() < prompt_deadline {
-        std::thread::sleep(Duration::from_millis(500));
+    let mut prompt_elapsed = Duration::ZERO;
+    while is_busy() && prompt_elapsed < cfg.prompt_max {
+        waited_on_ceremony = true;
+        sleep(cfg.grace_poll);
+        prompt_elapsed += cfg.grace_poll;
+    }
+    if is_busy() {
+        return false;
     }
 
-    if delegation_seen {
-        // Brief settle so the hub's post-SignInSync session cookie & redirect commit cleanly.
-        std::thread::sleep(Duration::from_millis(500));
+    if waited_on_ceremony && !delegation_seen {
+        // `PasskeyCeremonyGuard` drops when `store.get()` returns to `passkey.js`, BEFORE
+        // `POST /signin/finish` completes and the Hub writes `delegation.json`. Poll for a
+        // post-ceremony window, pausing if another ceremony begins.
+        let mut post_elapsed = Duration::ZERO;
+        while post_elapsed < cfg.post_ceremony_wait {
+            if is_busy() {
+                while is_busy() && prompt_elapsed < cfg.prompt_max {
+                    sleep(cfg.grace_poll);
+                    prompt_elapsed += cfg.grace_poll;
+                }
+                if is_busy() {
+                    return false;
+                }
+                post_elapsed = Duration::ZERO;
+                continue;
+            }
+            if has_delegation() {
+                delegation_seen = true;
+                break;
+            }
+            sleep(cfg.post_poll);
+            post_elapsed += cfg.post_poll;
+        }
     }
-    if shared.is_passkey_busy() {
+
+    if delegation_seen || waited_on_ceremony {
+        // Settle sleep so `POST /signin/finish`, session cookie persistence, and redirect
+        // commit cleanly before `"hub"` refreshes its User-Agent.
+        sleep(cfg.settle);
+    }
+    !is_busy()
+}
+
+/// Waits safely after auto-pairing a local Hub so an immediate `SignInSync` passkey prompt
+/// or `POST /signin/finish` request is never interrupted, then refreshes `"hub"` with the
+/// new `MixtapeClient/<id>` User-Agent once settled.
+fn wait_and_refresh_hub_after_local_pair(
+    app: &AppHandle,
+    shared: &Shared,
+    state_root: &std::path::Path,
+    state_dir: &std::path::Path,
+) {
+    let safe_to_refresh = wait_for_post_pair_settlement(
+        DEFAULT_POST_PAIR_WAIT,
+        || setup::local_hub_has_delegation(state_root, state_dir),
+        || shared.is_passkey_busy(),
+        std::thread::sleep,
+    );
+    if !safe_to_refresh {
         return;
     }
 
@@ -1344,6 +1436,11 @@ fn wait_and_refresh_hub_after_local_pair(
     let client_id = snap.client_id().map(str::to_owned);
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
+        // Re-check on the main thread right before recreating `"hub"` so a ceremony started
+        // after the background wait is never interrupted.
+        if app_ui.state::<Handles>().is_passkey_busy() {
+            return;
+        }
         if app_ui.get_webview(hub_window::LABEL).is_none() {
             return;
         }
@@ -1361,6 +1458,27 @@ fn wait_and_refresh_hub_after_local_pair(
             hub_window::reset(&app_ui);
         }
     });
+}
+
+/// Spawns a deduplicated background thread that waits for any active passkey ceremony and
+/// `POST /signin/finish` to settle before upgrading `"hub"`'s `User-Agent`.
+fn spawn_deferred_hub_refresh(app: AppHandle, state_root: PathBuf, state_dir: PathBuf) {
+    let shared = app.state::<Handles>().inner().clone();
+    if shared.local_hub_refresh_active.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let shared_reset = Arc::clone(&shared);
+    let spawned = std::thread::Builder::new()
+        .name("local-hub-refresh".to_owned())
+        .spawn(move || {
+            let _guard = AtomicFlagGuard(&shared.local_hub_refresh_active);
+            wait_and_refresh_hub_after_local_pair(&app, &shared, &state_root, &state_dir);
+        });
+    if spawned.is_err() {
+        shared_reset
+            .local_hub_refresh_active
+            .store(false, Ordering::SeqCst);
+    }
 }
 
 /// Spawns a deduplicated, bounded-lifetime background watcher during local Hub first-run
@@ -1389,7 +1507,7 @@ fn spawn_local_hub_auto_pair_watcher(app: AppHandle) {
                 let Some(info) = setup::local_hub_info(&shared.home) else {
                     return;
                 };
-                if setup::local_hub_has_passkey(&info.state_dir) {
+                if setup::local_hub_has_passkey(&info.state_root, &info.state_dir) {
                     if shared.local_hub_pairing.swap(true, Ordering::SeqCst) {
                         std::thread::sleep(LOCAL_HUB_WATCH_POLL);
                         continue;
@@ -1408,7 +1526,7 @@ fn spawn_local_hub_auto_pair_watcher(app: AppHandle) {
                         Ok(()) => {
                             shared.set_local_setup_origin(None);
                             changed(&app);
-                            wait_and_refresh_hub_after_local_pair(&app, &shared, &info.state_dir);
+                            spawn_deferred_hub_refresh(app, info.state_root, info.state_dir);
                             return;
                         }
                         Err(err) => {
@@ -1445,6 +1563,7 @@ fn heal_local_hub_ready_to_pair(
         std::thread::sleep(Duration::from_millis(200));
     }
 
+    let mut paired_mxtp: Option<PathBuf> = None;
     if !shared.pairing_snapshot().paired() && !shared.local_hub_pairing.swap(true, Ordering::SeqCst)
     {
         let _pair_guard = AtomicFlagGuard(&shared.local_hub_pairing);
@@ -1453,8 +1572,11 @@ fn heal_local_hub_ready_to_pair(
             {
                 eprintln!("mixtape: couldn't start local hub service: {err}");
             }
-            match setup::pair_local_hub(&shared.home, &mxtp) {
-                Ok(()) => shared.set_local_setup_origin(None),
+            match setup::pair_local_hub_without_first_run(&shared.home, &mxtp) {
+                Ok(()) => {
+                    shared.set_local_setup_origin(None);
+                    paired_mxtp = Some(mxtp);
+                }
                 Err(err) => {
                     eprintln!("mixtape: local hub auto-pair failed: {err}");
                     shared.set_local_setup_origin(Some(info.origin.clone()));
@@ -1475,18 +1597,60 @@ fn heal_local_hub_ready_to_pair(
         (info.origin.clone(), None)
     };
 
-    let app_ui = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if !open_hub_target(&app_ui, &origin, client_id.as_deref(), &target) {
-            let focus_cookies = matches!(
-                target,
-                HubTarget::ThisMachine {
-                    focus_cookies: true
+    if app.get_webview(hub_window::LABEL).is_some() && shared.is_passkey_busy() {
+        // Never reset/recreate `"hub"` mid-ceremony: focus the existing view and defer the
+        // `MixtapeClient/<id>` UA refresh until the ceremony and `POST /signin/finish` settle.
+        let app_ui = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !hub_window::present_existing(&app_ui) {
+                let _ = present_shell(&app_ui);
+            }
+        });
+        spawn_deferred_hub_refresh(app.clone(), info.state_root.clone(), info.state_dir.clone());
+    } else {
+        let app_ui = app.clone();
+        let state_root_defer = info.state_root.clone();
+        let state_dir_defer = info.state_dir.clone();
+        let _ = app.run_on_main_thread(move || {
+            if app_ui.get_webview(hub_window::LABEL).is_some()
+                && app_ui.state::<Handles>().is_passkey_busy()
+            {
+                if !hub_window::present_existing(&app_ui) {
+                    let _ = present_shell(&app_ui);
                 }
-            );
-            show_main_full(&app_ui, focus_cookies);
-        }
-    });
+                spawn_deferred_hub_refresh(app_ui, state_root_defer, state_dir_defer);
+                return;
+            }
+            if !open_hub_target(&app_ui, &origin, client_id.as_deref(), &target) {
+                let focus_cookies = matches!(
+                    target,
+                    HubTarget::ThisMachine {
+                        focus_cookies: true
+                    }
+                );
+                show_main_full(&app_ui, focus_cookies);
+            }
+        });
+    }
+
+    // Run the best-effort initial `mxtp run --summary` asynchronously after pairing & opening
+    // `"hub"` so startup never blocks the blank `"shell"` window for up to 60 seconds.
+    if let Some(mxtp) = paired_mxtp {
+        let app_sync = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("local-hub-first-run".to_owned())
+            .spawn(move || {
+                let shared_sync = app_sync.state::<Handles>().inner().clone();
+                if shared_sync.syncing.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                {
+                    let _sync_guard = AtomicFlagGuard(&shared_sync.syncing);
+                    setup::run_best_effort_initial_sync(&mxtp);
+                }
+                changed(&app_sync);
+            });
+    }
 }
 
 fn heal_local_hub_needs_passkey(app: AppHandle, shared: &Shared, info: &setup::LocalHubInfo) {
@@ -1501,6 +1665,12 @@ fn heal_local_hub_needs_passkey(app: AppHandle, shared: &Shared, info: &setup::L
             changed(&app);
             let app_ui = app.clone();
             let _ = app.run_on_main_thread(move || {
+                if hub_window::hub_is_on_setup_page(&app_ui, &origin)
+                    || app_ui.state::<Handles>().is_passkey_busy()
+                {
+                    let _ = hub_window::present_existing(&app_ui);
+                    return;
+                }
                 if hub_window::show_path(&app_ui, &origin, None, &setup_path).is_err() {
                     let _ = browser::open(&format!("{origin}{setup_path}"));
                 }
@@ -1514,6 +1684,12 @@ fn heal_local_hub_needs_passkey(app: AppHandle, shared: &Shared, info: &setup::L
             let origin = info.origin.clone();
             let app_ui = app.clone();
             let _ = app.run_on_main_thread(move || {
+                if hub_window::hub_is_on_setup_page(&app_ui, &origin)
+                    || app_ui.state::<Handles>().is_passkey_busy()
+                {
+                    let _ = hub_window::present_existing(&app_ui);
+                    return;
+                }
                 if hub_window::show(&app_ui, &origin, None).is_err() {
                     show_main_full(&app_ui, false);
                 }
@@ -1534,8 +1710,21 @@ fn spawn_local_hub_heal(
     target: HubTarget,
 ) {
     let shared = app.state::<Handles>().inner().clone();
+    // Never abort an active `/setup/<token>` enrollment or passkey prompt on Dock reopen or
+    // tray click by minting a fresh setup token and navigating `"hub"` away.
+    if !has_passkey
+        && (hub_window::hub_is_on_setup_page(&app, &info.origin) || shared.is_passkey_busy())
+    {
+        if !hub_window::present_existing(&app) {
+            let _ = present_shell(&app);
+        }
+        spawn_local_hub_auto_pair_watcher(app);
+        return;
+    }
     if shared.local_hub_heal_active.swap(true, Ordering::SeqCst) {
-        let _ = present_shell(&app);
+        if !hub_window::present_existing(&app) {
+            let _ = present_shell(&app);
+        }
         return;
     }
     let _ = present_shell(&app);
@@ -1654,8 +1843,15 @@ fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
 /// Shows the `hub` child webview (or starts local-Hub auto-heal when a local Hub exists);
 /// returns `false` only when there is neither a paired hub nor a local Hub to show.
 fn show_hub(app: &AppHandle) -> bool {
-    match app.state::<Handles>().startup_plan() {
+    let shared = app.state::<Handles>();
+    match shared.startup_plan() {
         StartupPlan::Paired { origin, client_id } => {
+            if app.get_webview(hub_window::LABEL).is_some() && shared.is_passkey_busy() {
+                if !hub_window::present_existing(app) {
+                    let _ = present_shell(app);
+                }
+                return true;
+            }
             if let Err(e) = hub_window::show(app, &origin, client_id.as_deref()) {
                 eprintln!("mixtape: couldn't open the hub view: {e}");
                 return false;
@@ -2042,9 +2238,10 @@ mod tests {
     use tauri::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Rect, Theme};
 
     use super::{
-        DARK_GROUND, LIGHT_GROUND, StartupPlan, app_context, friendly_themes_output,
-        plan_startup_state, resolve_ground_color, room_logical_size_from_bounds, should_reset_hub,
-        validate_app_theme_app, validate_app_theme_mode,
+        DARK_GROUND, DEFAULT_POST_PAIR_WAIT, LIGHT_GROUND, PostPairWaitConfig, StartupPlan,
+        app_context, friendly_themes_output, plan_startup_state, resolve_ground_color,
+        room_logical_size_from_bounds, should_reset_hub, validate_app_theme_app,
+        validate_app_theme_mode, wait_for_post_pair_settlement,
     };
     use crate::process::RunOutput;
     use crate::setup::LocalHubInfo;
@@ -2172,6 +2369,8 @@ mod tests {
     fn startup_planner_distinguishes_paired_local_hub_and_unpaired_states() {
         let local = LocalHubInfo {
             origin: "http://localhost:7443".to_owned(),
+            config_path: PathBuf::from("/home/alice/.config/mixtape/hub.toml"),
+            state_root: PathBuf::from("/home/alice"),
             state_dir: PathBuf::from("/home/alice/.local/state/mixtape-hub"),
             listen_port: 7443,
         };
@@ -2211,6 +2410,85 @@ mod tests {
             plan_startup_state(None, None, None, true),
             StartupPlan::UnpairedNoHub
         );
+    }
+
+    #[test]
+    fn post_pair_settlement_protects_long_ceremony_and_signin_finish() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        // 1. User starts SignInSync during 10s grace and takes 15s on Touch ID; after
+        //    PasskeyCeremonyGuard drops at t=15s, POST /signin/finish writes delegation.json
+        //    at t=17s. Settlement must wait through the post-ceremony poll AND the 1.5s settle.
+        let now = Cell::new(Duration::ZERO);
+        let mut sleeps = Vec::new();
+        let ok = wait_for_post_pair_settlement(
+            DEFAULT_POST_PAIR_WAIT,
+            || now.get() >= Duration::from_secs(17),
+            || now.get() >= Duration::from_secs(2) && now.get() < Duration::from_secs(15),
+            |d| {
+                sleeps.push(d);
+                now.set(now.get() + d);
+            },
+        );
+        assert!(ok);
+        assert!(
+            now.get() >= Duration::from_millis(18_500),
+            "expected post-ceremony poll + 1.5s settle, total waited {:?}",
+            now.get()
+        );
+        assert_eq!(sleeps.last().copied(), Some(Duration::from_millis(1500)));
+
+        // 2. A second ceremony starts during the post-ceremony window: must pause for it,
+        //    then observe delegation.json and settle cleanly.
+        let now2 = Cell::new(Duration::ZERO);
+        let mut sleeps2 = Vec::new();
+        let ok2 = wait_for_post_pair_settlement(
+            DEFAULT_POST_PAIR_WAIT,
+            || now2.get() >= Duration::from_secs(20),
+            || {
+                let t = now2.get();
+                (t >= Duration::from_secs(1) && t < Duration::from_secs(12))
+                    || (t >= Duration::from_secs(13) && t < Duration::from_secs(18))
+            },
+            |d| {
+                sleeps2.push(d);
+                now2.set(now2.get() + d);
+            },
+        );
+        assert!(ok2);
+        assert!(
+            now2.get() >= Duration::from_millis(21_500),
+            "waited {:?}",
+            now2.get()
+        );
+        assert_eq!(sleeps2.last().copied(), Some(Duration::from_millis(1500)));
+
+        // 3. Ceremony still active past prompt_max -> aborts safely (false).
+        let cfg = PostPairWaitConfig {
+            grace: Duration::from_secs(2),
+            prompt_max: Duration::from_secs(3),
+            post_ceremony_wait: Duration::from_secs(2),
+            grace_poll: Duration::from_millis(500),
+            post_poll: Duration::from_millis(250),
+            settle: Duration::from_millis(500),
+        };
+        assert!(!wait_for_post_pair_settlement(
+            cfg,
+            || false,
+            || true,
+            |_| {}
+        ));
+
+        // 4. New ceremony starts during the final settle sleep -> aborts safely (false).
+        let now4 = Cell::new(Duration::ZERO);
+        let ok4 = wait_for_post_pair_settlement(
+            cfg,
+            || true,
+            || now4.get() >= Duration::from_millis(500),
+            |d| now4.set(now4.get() + d),
+        );
+        assert!(!ok4);
     }
 
     #[cfg(target_os = "linux")]

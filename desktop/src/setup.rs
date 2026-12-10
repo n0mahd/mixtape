@@ -42,6 +42,8 @@ const LOCAL_FIRST_RUN_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalHubInfo {
     pub origin: String,
+    pub config_path: PathBuf,
+    pub state_root: PathBuf,
     pub state_dir: PathBuf,
     pub listen_port: u16,
 }
@@ -200,7 +202,51 @@ fn is_non_symlink_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
 }
 
+fn is_clean_absolute_path(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Verifies that `target` is lexically contained within `root` (no `..` traversal) and that
+/// no existing path component from `root` through `target` (inclusive) is a symlink.
+///
+/// Does not inspect ancestors above `root`, so OS-managed parent symlinks (such as
+/// `/var -> /private/var` on macOS) do not cause false rejections.
+fn verify_no_symlinks_between(root: &Path, target: &Path) -> bool {
+    if !is_clean_absolute_path(root) || !is_clean_absolute_path(target) {
+        return false;
+    }
+    let Ok(rel) = target.strip_prefix(root) else {
+        return false;
+    };
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => return false,
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => return false,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+                    Err(_) => return false,
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
 fn expand_state_dir(home: &Path, raw: &str) -> Option<PathBuf> {
+    if !is_clean_absolute_path(home) {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -214,32 +260,49 @@ fn expand_state_dir(home: &Path, raw: &str) -> Option<PathBuf> {
     } else {
         PathBuf::from(trimmed)
     };
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if !is_clean_absolute_path(&path) || path.strip_prefix(home).is_err() {
         return None;
     }
     Some(path)
 }
 
-fn default_hub_state_dir(home: &Path) -> PathBuf {
-    if std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home) {
-        if let Some(dir) = std::env::var_os("STATE_DIRECTORY")
+fn default_hub_state_dir_with(
+    home: &Path,
+    home_env: Option<&std::ffi::OsStr>,
+    state_directory_env: Option<&std::ffi::OsStr>,
+    xdg_state_home_env: Option<&std::ffi::OsStr>,
+) -> (PathBuf, PathBuf) {
+    if home_env.is_some_and(|h| Path::new(h) == home) {
+        if let Some(dir) = state_directory_env
             .and_then(|v| {
                 v.to_str()
                     .and_then(|s| s.split(':').next())
                     .map(PathBuf::from)
             })
-            .filter(|p| p.is_absolute())
+            .filter(|p| is_clean_absolute_path(p))
         {
-            return dir;
+            return (dir.clone(), dir);
         }
-        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        if let Some(xdg) = xdg_state_home_env
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+            .filter(|p| is_clean_absolute_path(p))
         {
-            return xdg.join("mixtape-hub");
+            return (xdg.clone(), xdg.join("mixtape-hub"));
         }
     }
-    home.join(".local/state/mixtape-hub")
+    (home.to_path_buf(), home.join(".local/state/mixtape-hub"))
+}
+
+fn default_hub_state_dir(home: &Path) -> (PathBuf, PathBuf) {
+    let home_env = std::env::var_os("HOME");
+    let state_directory_env = std::env::var_os("STATE_DIRECTORY");
+    let xdg_state_home_env = std::env::var_os("XDG_STATE_HOME");
+    default_hub_state_dir_with(
+        home,
+        home_env.as_deref(),
+        state_directory_env.as_deref(),
+        xdg_state_home_env.as_deref(),
+    )
 }
 
 fn resolve_listen_port(bind: Option<&str>, origin: &str) -> u16 {
@@ -259,18 +322,21 @@ fn resolve_listen_port(bind: Option<&str>, origin: &str) -> u16 {
 }
 
 /// Inspects `~/.config/mixtape/hub.toml` (refusing symlinks, bounded read) and returns the
-/// local Hub's validated origin, state directory, and loopback listen port.
+/// local Hub's validated origin, config path, state directory, and loopback listen port.
 #[must_use]
 pub fn local_hub_info(home: &Path) -> Option<LocalHubInfo> {
-    if !home.is_absolute() {
+    if !is_clean_absolute_path(home) {
         return None;
     }
     let config_root = home.join(".config");
     let mixtape_dir = config_root.join("mixtape");
-    if !is_non_symlink_dir(&config_root) || !is_non_symlink_dir(&mixtape_dir) {
+    let hub_config = mixtape_dir.join("hub.toml");
+    if !verify_no_symlinks_between(home, &hub_config)
+        || !is_non_symlink_dir(&config_root)
+        || !is_non_symlink_dir(&mixtape_dir)
+    {
         return None;
     }
-    let hub_config = mixtape_dir.join("hub.toml");
     let bytes = fs_util::read_bounded_regular_file(&hub_config, MAX_HUB_CONFIG_BYTES)?;
     let text = String::from_utf8(bytes).ok()?;
     let parsed = toml::from_str::<HubToml>(&text).ok()?;
@@ -278,10 +344,13 @@ pub fn local_hub_info(home: &Path) -> Option<LocalHubInfo> {
         .public_url
         .as_deref()
         .and_then(|u| hub_origin(u).ok())?;
-    let state_dir = match parsed.state_dir.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => expand_state_dir(home, raw)?,
+    let (state_root, state_dir) = match parsed.state_dir.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => (home.to_path_buf(), expand_state_dir(home, raw)?),
         _ => default_hub_state_dir(home),
     };
+    if !verify_no_symlinks_between(&state_root, &state_dir) {
+        return None;
+    }
     if let Ok(meta) = fs::symlink_metadata(&state_dir)
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
@@ -290,19 +359,22 @@ pub fn local_hub_info(home: &Path) -> Option<LocalHubInfo> {
     let listen_port = resolve_listen_port(parsed.bind.as_deref(), &origin);
     Some(LocalHubInfo {
         origin,
+        config_path: hub_config,
+        state_root,
         state_dir,
         listen_port,
     })
 }
 
 /// Checks whether `<state_dir>/passkeys.json` (matching `mixtape-signer`'s `StoreFile`
-/// schema) exists as a regular, non-symlink file with at least one enrolled owner passkey.
+/// schema) exists as a regular, non-symlink file with at least one enrolled owner passkey,
+/// verifying no intermediate symlink exists between `state_root` and `passkeys.json`.
 #[must_use]
-pub fn local_hub_has_passkey(state_dir: &Path) -> bool {
-    if !is_non_symlink_dir(state_dir) {
+pub fn local_hub_has_passkey(state_root: &Path, state_dir: &Path) -> bool {
+    let path = state_dir.join("passkeys.json");
+    if !verify_no_symlinks_between(state_root, &path) || !is_non_symlink_dir(state_dir) {
         return false;
     }
-    let path = state_dir.join("passkeys.json");
     let Some(bytes) = fs_util::read_bounded_regular_file(&path, MAX_PASSKEYS_BYTES) else {
         return false;
     };
@@ -313,13 +385,14 @@ pub fn local_hub_has_passkey(state_dir: &Path) -> bool {
 }
 
 /// Checks whether `<state_dir>/delegation.json` exists as a non-empty regular non-symlink
-/// file, indicating background-sync delegation (`SignInSync`) completed on the local Hub.
+/// file, verifying no intermediate symlink exists between `state_root` and `delegation.json`.
 #[must_use]
-pub fn local_hub_has_delegation(state_dir: &Path) -> bool {
-    if !is_non_symlink_dir(state_dir) {
+pub fn local_hub_has_delegation(state_root: &Path, state_dir: &Path) -> bool {
+    let path = state_dir.join("delegation.json");
+    if !verify_no_symlinks_between(state_root, &path) || !is_non_symlink_dir(state_dir) {
         return false;
     }
-    fs_util::is_non_empty_regular_file(&state_dir.join("delegation.json"))
+    fs_util::is_non_empty_regular_file(&path)
 }
 
 /// Returns whether the local loopback TCP port is currently accepting connections.
@@ -342,22 +415,53 @@ pub fn is_local_port_listening(port: u16) -> bool {
 /// Returns a plain-English error if no local Hub is configured, no passkey is enrolled yet,
 /// or `mxtp hub pair-local` fails.
 pub fn pair_local_hub(home: &Path, mxtp: &Path) -> Result<(), String> {
-    pair_local_hub_with(home, mxtp, crate::install::enable_background_sync)
+    pair_local_hub_with(home, mxtp, true, crate::install::enable_background_sync)
 }
 
-fn pair_local_hub_with<F>(home: &Path, mxtp: &Path, enable_bg: F) -> Result<(), String>
+/// Pairs this machine with its own local Hub via `mxtp hub pair-local` and enables
+/// background sync services without blocking on the best-effort initial `mxtp run --summary`
+/// pass. Callers that need to reveal `"hub"` immediately should run
+/// [`run_best_effort_initial_sync`] asynchronously afterward.
+///
+/// # Errors
+/// Returns a plain-English error if no local Hub is configured, no passkey is enrolled yet,
+/// or `mxtp hub pair-local` fails.
+pub fn pair_local_hub_without_first_run(home: &Path, mxtp: &Path) -> Result<(), String> {
+    pair_local_hub_with(home, mxtp, false, crate::install::enable_background_sync)
+}
+
+/// Runs a best-effort initial `mxtp run --summary` pass after local Hub pairing.
+pub fn run_best_effort_initial_sync(mxtp: &Path) {
+    let _ = process::run(mxtp, &["run", "--summary"], LOCAL_FIRST_RUN_TIMEOUT, &[]);
+}
+
+fn pair_local_hub_with<F>(
+    home: &Path,
+    mxtp: &Path,
+    run_initial_sync: bool,
+    enable_bg: F,
+) -> Result<(), String>
 where
     F: FnOnce(&Path, &Path) -> process::RunOutput,
 {
     let info = local_hub_info(home)
         .ok_or_else(|| "No local hub is configured on this machine.".to_owned())?;
-    if !local_hub_has_passkey(&info.state_dir) {
+    if !local_hub_has_passkey(&info.state_root, &info.state_dir) {
         return Err(
             "Enroll your first passkey on the hub before connecting this machine.".to_owned(),
         );
     }
+    let config_arg = info
+        .config_path
+        .to_str()
+        .ok_or_else(|| "The local hub config path isn't valid UTF-8.".to_owned())?;
 
-    let out = process::run(mxtp, &["hub", "pair-local"], LOCAL_PAIR_TIMEOUT, &[]);
+    let out = process::run(
+        mxtp,
+        &["hub", "pair-local", "--config", config_arg],
+        LOCAL_PAIR_TIMEOUT,
+        &[],
+    );
     if !out.ok {
         let token = PairingSnapshot::read(&Files::new(home))
             .token()
@@ -388,8 +492,10 @@ where
         );
     }
 
-    // Best-effort initial pass: harmless if Update #1 isn't signed yet (`mxtp wake` applies it).
-    let _ = process::run(mxtp, &["run", "--summary"], LOCAL_FIRST_RUN_TIMEOUT, &[]);
+    if run_initial_sync {
+        // Best-effort initial pass: harmless if Update #1 isn't signed yet (`mxtp wake` applies it).
+        run_best_effort_initial_sync(mxtp);
+    }
     Ok(())
 }
 
@@ -1052,12 +1158,14 @@ mod tests {
             local_hub_info(home.path()),
             Some(LocalHubInfo {
                 origin: "https://hub.example.com".to_owned(),
+                config_path: hub_toml.clone(),
+                state_root: home.path().to_path_buf(),
                 state_dir: home.path().join(".local/state/mixtape-hub"),
                 listen_port: DEFAULT_PORT,
             })
         );
 
-        // 2. Custom state_dir and bind port are parsed cleanly.
+        // 2. Custom state_dir inside $HOME (tilde or absolute) and bind port are parsed cleanly.
         fs::write(
             &hub_toml,
             "auth = \"passkey\"\npublic_url = \"http://localhost:8443\"\nbind = \"127.0.0.1:9443\"\nstate_dir = \"~/custom-state\"\n",
@@ -1067,9 +1175,24 @@ mod tests {
             local_hub_info(home.path()),
             Some(LocalHubInfo {
                 origin: "http://localhost:8443".to_owned(),
+                config_path: hub_toml.clone(),
+                state_root: home.path().to_path_buf(),
                 state_dir: home.path().join("custom-state"),
                 listen_port: 9443,
             })
+        );
+        let abs_in_home = home.path().join(".local/state/mixtape-hub");
+        fs::write(
+            &hub_toml,
+            format!(
+                "public_url = \"http://localhost:7443\"\nstate_dir = \"{}\"\n",
+                abs_in_home.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            local_hub_info(home.path()).map(|i| i.state_dir),
+            Some(abs_in_home)
         );
 
         // 3. Localhost URL port is used when bind is omitted.
@@ -1079,23 +1202,45 @@ mod tests {
             Some(8123)
         );
 
-        // 4. Invalid public_url or traversal state_dir is rejected.
+        // 4. Invalid public_url, traversal, or escaped state_dir outside $HOME is rejected.
         fs::write(&hub_toml, "public_url = \"http://evil.example\"\n").unwrap();
         assert_eq!(local_hub_info(home.path()), None);
-        fs::write(
-            &hub_toml,
-            "public_url = \"http://localhost:7443\"\nstate_dir = \"~/../escape\"\n",
-        )
-        .unwrap();
-        assert_eq!(local_hub_info(home.path()), None);
+        for bad_state_dir in [
+            "~/../escape",
+            "/etc",
+            "/tmp/escape",
+            &format!("{}-other/state", home.path().display()),
+        ] {
+            fs::write(
+                &hub_toml,
+                format!(
+                    "public_url = \"http://localhost:7443\"\nstate_dir = \"{bad_state_dir}\"\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                local_hub_info(home.path()),
+                None,
+                "accepted escaped state_dir {bad_state_dir:?}"
+            );
+        }
 
-        // 5. Symlinked state_dir is rejected.
+        // 5. Symlinked state_dir AND intermediate symlink in state_dir path are rejected.
         let outside = tempfile::tempdir().unwrap();
         let sym_state = home.path().join("sym-state");
         symlink(outside.path(), &sym_state).unwrap();
         fs::write(
             &hub_toml,
             "public_url = \"http://localhost:7443\"\nstate_dir = \"~/sym-state\"\n",
+        )
+        .unwrap();
+        assert_eq!(local_hub_info(home.path()), None);
+
+        let nested_in_sym = outside.path().join("nested/mixtape-hub");
+        fs::create_dir_all(&nested_in_sym).unwrap();
+        fs::write(
+            &hub_toml,
+            "public_url = \"http://localhost:7443\"\nstate_dir = \"~/sym-state/nested/mixtape-hub\"\n",
         )
         .unwrap();
         assert_eq!(local_hub_info(home.path()), None);
@@ -1108,18 +1253,73 @@ mod tests {
         assert_eq!(local_hub_info(home.path()), None);
     }
 
+    #[test]
+    fn default_hub_state_dir_rejects_parent_dir_traversal_in_env_vars() {
+        use std::ffi::OsStr;
+
+        let home = Path::new("/home/alice");
+        let home_env = Some(OsStr::new("/home/alice"));
+
+        // `..` in STATE_DIRECTORY is rejected and falls back cleanly.
+        assert_eq!(
+            default_hub_state_dir_with(home, home_env, Some(OsStr::new("/var/lib/../etc")), None,),
+            (
+                PathBuf::from("/home/alice"),
+                PathBuf::from("/home/alice/.local/state/mixtape-hub"),
+            )
+        );
+        // `..` in XDG_STATE_HOME is rejected and falls back cleanly.
+        assert_eq!(
+            default_hub_state_dir_with(
+                home,
+                home_env,
+                None,
+                Some(OsStr::new("/home/alice/.state/../escape")),
+            ),
+            (
+                PathBuf::from("/home/alice"),
+                PathBuf::from("/home/alice/.local/state/mixtape-hub"),
+            )
+        );
+        // Clean absolute STATE_DIRECTORY and XDG_STATE_HOME are accepted with their own roots.
+        assert_eq!(
+            default_hub_state_dir_with(
+                home,
+                home_env,
+                Some(OsStr::new("/var/lib/mixtape-hub:/other")),
+                Some(OsStr::new("/home/alice/.xdg-state")),
+            ),
+            (
+                PathBuf::from("/var/lib/mixtape-hub"),
+                PathBuf::from("/var/lib/mixtape-hub"),
+            )
+        );
+        assert_eq!(
+            default_hub_state_dir_with(
+                home,
+                home_env,
+                None,
+                Some(OsStr::new("/home/alice/.xdg-state")),
+            ),
+            (
+                PathBuf::from("/home/alice/.xdg-state"),
+                PathBuf::from("/home/alice/.xdg-state/mixtape-hub"),
+            )
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_hub_has_passkey_matches_signer_schema_and_refuses_symlinks_and_malformed() {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("state");
+        let state = tmp.path().join(".local/state/mixtape-hub");
 
         // Missing state dir / missing passkeys.json.
-        assert!(!local_hub_has_passkey(&state));
+        assert!(!local_hub_has_passkey(tmp.path(), &state));
         fs::create_dir_all(&state).unwrap();
-        assert!(!local_hub_has_passkey(&state));
+        assert!(!local_hub_has_passkey(tmp.path(), &state));
 
         // Empty passkeys list (real mixtape-signer StoreFile shape).
         let passkeys = state.join("passkeys.json");
@@ -1128,17 +1328,17 @@ mod tests {
             r#"{"user_id":"00000000-0000-4000-8000-000000000001","keys":[]}"#,
         )
         .unwrap();
-        assert!(!local_hub_has_passkey(&state));
+        assert!(!local_hub_has_passkey(tmp.path(), &state));
 
         // Malformed JSON or entry lacking a passkey object.
         fs::write(&passkeys, "not json at all").unwrap();
-        assert!(!local_hub_has_passkey(&state));
+        assert!(!local_hub_has_passkey(tmp.path(), &state));
         fs::write(
             &passkeys,
             r#"{"user_id":"00000000-0000-4000-8000-000000000001","keys":[{"name":"x","passkey":null}]}"#,
         )
         .unwrap();
-        assert!(!local_hub_has_passkey(&state));
+        assert!(!local_hub_has_passkey(tmp.path(), &state));
 
         // Real enrolled owner passkey entry (exact mixtape-signer schema).
         fs::write(
@@ -1146,7 +1346,7 @@ mod tests {
             r#"{"user_id":"00000000-0000-4000-8000-000000000001","keys":[{"name":"MacBook","added":1764900000,"last_used":null,"added_by":"setup link","announced":true,"sign_count":0,"passkey":{"cred":{"cred_id":"abc"}}}]}"#,
         )
         .unwrap();
-        assert!(local_hub_has_passkey(&state));
+        assert!(local_hub_has_passkey(tmp.path(), &state));
 
         // Symlinked passkeys.json is refused even when target is valid.
         let outside = tempfile::tempdir().unwrap();
@@ -1154,7 +1354,7 @@ mod tests {
         fs::copy(&passkeys, &real_passkeys).unwrap();
         fs::remove_file(&passkeys).unwrap();
         symlink(&real_passkeys, &passkeys).unwrap();
-        assert!(!local_hub_has_passkey(&state));
+        assert!(!local_hub_has_passkey(tmp.path(), &state));
 
         // Symlinked state_dir is also refused.
         let sym_state = tmp.path().join("sym-state");
@@ -1164,7 +1364,17 @@ mod tests {
         )
         .unwrap();
         symlink(outside.path(), &sym_state).unwrap();
-        assert!(!local_hub_has_passkey(&sym_state));
+        assert!(!local_hub_has_passkey(tmp.path(), &sym_state));
+
+        // Intermediate symlink between state_root and state_dir is also refused.
+        let nested_outside = outside.path().join("inner");
+        fs::create_dir_all(&nested_outside).unwrap();
+        fs::write(
+            nested_outside.join("passkeys.json"),
+            fs::read(&real_passkeys).unwrap(),
+        )
+        .unwrap();
+        assert!(!local_hub_has_passkey(tmp.path(), &sym_state.join("inner")));
     }
 
     #[cfg(unix)]
@@ -1173,22 +1383,33 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("state");
+        let state = tmp.path().join(".local/state/mixtape-hub");
         fs::create_dir_all(&state).unwrap();
         let del = state.join("delegation.json");
 
-        assert!(!local_hub_has_delegation(&state));
+        assert!(!local_hub_has_delegation(tmp.path(), &state));
         fs::write(&del, "").unwrap();
-        assert!(!local_hub_has_delegation(&state));
+        assert!(!local_hub_has_delegation(tmp.path(), &state));
         fs::write(&del, r#"{"delegation":{}}"#).unwrap();
-        assert!(local_hub_has_delegation(&state));
+        assert!(local_hub_has_delegation(tmp.path(), &state));
 
         let outside = tempfile::tempdir().unwrap();
         let real = outside.path().join("delegation.json");
         fs::write(&real, r#"{"delegation":{}}"#).unwrap();
         fs::remove_file(&del).unwrap();
         symlink(&real, &del).unwrap();
-        assert!(!local_hub_has_delegation(&state));
+        assert!(!local_hub_has_delegation(tmp.path(), &state));
+
+        // Intermediate symlink between root and state_dir is refused.
+        let sym_parent = tmp.path().join("sym-parent");
+        let nested = outside.path().join("hub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("delegation.json"), r#"{"delegation":{}}"#).unwrap();
+        symlink(outside.path(), &sym_parent).unwrap();
+        assert!(!local_hub_has_delegation(
+            tmp.path(),
+            &sym_parent.join("hub")
+        ));
     }
 
     #[cfg(unix)]
@@ -1211,15 +1432,16 @@ mod tests {
 
         // 1. No hub.toml -> fails closed without running mxtp or background sync setup.
         let mut bg_calls = 0_usize;
-        let err = pair_local_hub_with(home.path(), &fake_mxtp, |_, _| {
-            bg_calls += 1;
+        let ok_bg = |calls: &mut usize| {
+            *calls += 1;
             process::RunOutput {
                 ok: true,
                 code: Some(0),
-                text: String::new(),
+                text: "ok".to_owned(),
             }
-        })
-        .unwrap_err();
+        };
+        let err = pair_local_hub_with(home.path(), &fake_mxtp, true, |_, _| ok_bg(&mut bg_calls))
+            .unwrap_err();
         assert_eq!(err, "No local hub is configured on this machine.");
         assert_eq!(bg_calls, 0);
         assert!(!log_file.exists());
@@ -1227,20 +1449,14 @@ mod tests {
         // 2. hub.toml exists, but no passkey enrolled -> fails closed (never bypasses passkey).
         let cfg_dir = home.path().join(".config/mixtape");
         fs::create_dir_all(&cfg_dir).unwrap();
+        let hub_toml = cfg_dir.join("hub.toml");
         fs::write(
-            cfg_dir.join("hub.toml"),
+            &hub_toml,
             "auth = \"passkey\"\npublic_url = \"http://localhost:7443\"\n",
         )
         .unwrap();
-        let err = pair_local_hub_with(home.path(), &fake_mxtp, |_, _| {
-            bg_calls += 1;
-            process::RunOutput {
-                ok: true,
-                code: Some(0),
-                text: String::new(),
-            }
-        })
-        .unwrap_err();
+        let err = pair_local_hub_with(home.path(), &fake_mxtp, true, |_, _| ok_bg(&mut bg_calls))
+            .unwrap_err();
         assert_eq!(
             err,
             "Enroll your first passkey on the hub before connecting this machine."
@@ -1248,7 +1464,8 @@ mod tests {
         assert_eq!(bg_calls, 0);
         assert!(!log_file.exists());
 
-        // 3. Enrolled passkey present -> runs `hub pair-local`, background sync setup, and best-effort `run --summary`.
+        // 3. Enrolled passkey present -> passes explicit `--config <hub.toml>` to `hub pair-local`,
+        //    runs background sync setup, and (when requested) best-effort `run --summary`.
         let state = home.path().join(".local/state/mixtape-hub");
         fs::create_dir_all(&state).unwrap();
         fs::write(
@@ -1256,19 +1473,26 @@ mod tests {
             r#"{"user_id":"00000000-0000-4000-8000-000000000001","keys":[{"name":"Laptop","added":1,"last_used":null,"passkey":{"cred":{}}}]}"#,
         )
         .unwrap();
-        pair_local_hub_with(home.path(), &fake_mxtp, |_, _| {
-            bg_calls += 1;
-            process::RunOutput {
-                ok: true,
-                code: Some(0),
-                text: "ok".to_owned(),
-            }
-        })
-        .unwrap();
+        pair_local_hub_with(home.path(), &fake_mxtp, true, |_, _| ok_bg(&mut bg_calls)).unwrap();
         assert_eq!(bg_calls, 1);
         let logged = fs::read_to_string(&log_file).unwrap();
-        assert!(logged.contains("hub pair-local"), "{logged}");
+        let expected_pair_cmd = format!("hub pair-local --config {}", hub_toml.display());
+        assert!(logged.contains(&expected_pair_cmd), "{logged}");
         assert!(logged.contains("run --summary"), "{logged}");
+
+        // 3b. When `run_initial_sync` is false (startup auto-heal), skips blocking `run --summary`.
+        fs::write(&log_file, "").unwrap();
+        pair_local_hub_with(home.path(), &fake_mxtp, false, |_, _| ok_bg(&mut bg_calls)).unwrap();
+        assert_eq!(bg_calls, 2);
+        let logged_no_sync = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            logged_no_sync.contains(&expected_pair_cmd),
+            "{logged_no_sync}"
+        );
+        assert!(
+            !logged_no_sync.contains("run --summary"),
+            "{logged_no_sync}"
+        );
 
         // 4. Older mxtp lacking `pair-local` produces a friendly plain-English error without enabling background sync.
         let old_mxtp = home.path().join("old-mxtp");
@@ -1278,16 +1502,10 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&old_mxtp, fs::Permissions::from_mode(0o755)).unwrap();
-        let old_err = pair_local_hub_with(home.path(), &old_mxtp, |_, _| {
-            bg_calls += 1;
-            process::RunOutput {
-                ok: true,
-                code: Some(0),
-                text: String::new(),
-            }
-        })
-        .unwrap_err();
+        let old_err =
+            pair_local_hub_with(home.path(), &old_mxtp, true, |_, _| ok_bg(&mut bg_calls))
+                .unwrap_err();
         assert!(old_err.contains("too old"), "{old_err}");
-        assert_eq!(bg_calls, 1);
+        assert_eq!(bg_calls, 2);
     }
 }

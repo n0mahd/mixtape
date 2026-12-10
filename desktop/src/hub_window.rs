@@ -105,6 +105,35 @@ pub fn is_this_machine(url: &Url, origin: &str) -> bool {
     on_hub(url, origin) && url.path() == THIS_MACHINE_PATH
 }
 
+/// Whether `url` is a first-run passkey setup page (`<origin>/setup/<token>`) on `origin`.
+#[must_use]
+pub fn is_setup_page(url: &Url, origin: &str) -> bool {
+    on_hub(url, origin) && url.path().starts_with("/setup/") && url.path().len() > "/setup/".len()
+}
+
+/// Whether the `"hub"` child webview already exists and is currently showing a first-run
+/// passkey setup page (`/setup/...`) on `origin`.
+#[must_use]
+pub fn hub_is_on_setup_page(app: &AppHandle, origin: &str) -> bool {
+    app.get_webview(LABEL)
+        .and_then(|wv| wv.url().ok())
+        .is_some_and(|url| is_setup_page(&url, origin))
+}
+
+/// Brings `"shell"` and an already-open `"hub"` child webview to the front without
+/// navigating, recreating, or resetting `"hub"`. Returns `true` if `"hub"` existed.
+#[must_use]
+pub fn present_existing(app: &AppHandle) -> bool {
+    let Some(shell) = crate::app::present_shell(app) else {
+        return false;
+    };
+    let Some(wv) = app.get_webview(LABEL) else {
+        return false;
+    };
+    let _ = show_existing_hub(app, &shell, &wv, None);
+    true
+}
+
 /// Pure origin and window-label gate for passkey IPC commands.
 ///
 /// Fails closed unless `label == "hub"` AND `url` matches the exact paired
@@ -832,6 +861,34 @@ mod tests {
             &at("https://evil.example/_desktop/this-machine"),
             hub
         ));
+    }
+
+    #[test]
+    fn setup_page_detection_matches_only_hub_origin_and_non_empty_setup_token() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+        assert!(is_setup_page(
+            &at("https://hub.example.ts.net:7443/setup/0a1b2c3d"),
+            hub
+        ));
+        assert!(is_setup_page(
+            &at("https://hub.example.ts.net:7443/setup/deadbeef?step=1"),
+            hub
+        ));
+        for non_setup in [
+            "https://hub.example.ts.net:7443/",
+            "https://hub.example.ts.net:7443/setup",
+            "https://hub.example.ts.net:7443/setup/",
+            "https://hub.example.ts.net:7443/settings",
+            "https://evil.example/setup/0a1b2c3d",
+            "http://hub.example.ts.net:7443/setup/0a1b2c3d",
+            "https://hub.example.ts.net/setup/0a1b2c3d",
+        ] {
+            assert!(
+                !is_setup_page(&at(non_setup), hub),
+                "matched non-setup URL {non_setup}"
+            );
+        }
     }
 
     #[test]
