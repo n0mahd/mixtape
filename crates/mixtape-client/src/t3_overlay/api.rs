@@ -1751,7 +1751,7 @@ fn spawn_reaped(mut cmd: Command) -> bool {
     true
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
@@ -1782,13 +1782,10 @@ fn default_desktop_open_config(home: &Path) -> DesktopOpenConfig {
     );
 
     #[cfg(target_os = "macos")]
-    let (binary_candidates, search_path) = (
-        vec![
-            home.join("Applications").join("Mixtape.app"),
-            PathBuf::from("/Applications/Mixtape.app"),
-        ],
-        false,
-    );
+    let binary_candidates = vec![
+        home.join("Applications").join("Mixtape.app"),
+        PathBuf::from("/Applications/Mixtape.app"),
+    ];
 
     #[cfg(not(target_os = "macos"))]
     let (binary_candidates, search_path) = (
@@ -1803,10 +1800,12 @@ fn default_desktop_open_config(home: &Path) -> DesktopOpenConfig {
     DesktopOpenConfig {
         socket_candidates,
         binary_candidates,
+        #[cfg(not(target_os = "macos"))]
         search_path,
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn find_desktop_binary(cfg: &DesktopOpenConfig) -> Option<PathBuf> {
     for candidate in &cfg.binary_candidates {
         if is_executable_file(candidate) {

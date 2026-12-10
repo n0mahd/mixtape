@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
-import { commitSeed, commitsSince, press, remoteHead, write } from "../../lib/library.mjs";
+import { commitSeed, commitsSince, expectPushed, press, write } from "../../lib/library.mjs";
 
 test.describe.configure({ mode: "serial" });
 
@@ -192,7 +192,7 @@ test("Delete note, bulk Select + confirm page, and Cancel on confirm", async ({ 
   expect(commit.subject).toBe("Delete memory scratch-a in Mixtape");
   expect(commit.files).toEqual(["memory/scratch-a.md"]);
   expect(noteOnDisk(world, "scratch-a")).toBe(false);
-  expect(remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   expect((await owner.request.get("/memory/scratch-a")).status()).toBe(404);
 
   // 2. Select mode: Select all / Clear, then pick two and confirm.
@@ -235,7 +235,7 @@ test("Delete note, bulk Select + confirm page, and Cancel on confirm", async ({ 
   expect(noteOnDisk(world, "scratch-c")).toBe(false);
   for (const kept of ["scratch-d", "user-tz", "verify-outcomes"]) expect(noteOnDisk(world, kept), `${kept} kept`).toBe(true);
   expect(fs.existsSync(path.join(world.knowledge, "memory/hosts/laptop/disk.md")), "disk kept").toBe(true);
-  expect(remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   await expect.poll(async () => (await mixtapeNames(owner).allInnerTexts()).sort()).toEqual([
     "disk",
     "disk-backup",

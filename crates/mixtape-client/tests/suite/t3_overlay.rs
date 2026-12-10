@@ -2201,6 +2201,7 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
     state.desktop_open_override = Some(DesktopOpenConfig {
         socket_candidates: vec![tmp.path().join("missing.sock")],
         binary_candidates: vec![tmp.path().join("missing-bin")],
+        #[cfg(not(target_os = "macos"))]
         search_path: false,
     });
     let overlay_router = app(Arc::new(state));
@@ -2291,6 +2292,7 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
     state_unsafe.desktop_open_override = Some(DesktopOpenConfig {
         socket_candidates: vec![unsafe_sock, symlink_sock],
         binary_candidates: vec![],
+        #[cfg(not(target_os = "macos"))]
         search_path: false,
     });
     let _handle_unsafe = tokio::spawn(async move {
@@ -2334,6 +2336,7 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
     state_cold.desktop_open_override = Some(DesktopOpenConfig {
         socket_candidates: vec![],
         binary_candidates: vec![fake_bin],
+        #[cfg(not(target_os = "macos"))]
         search_path: false,
     });
     let _handle_cold = tokio::spawn(async move {
@@ -2408,6 +2411,7 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
     state2.desktop_open_override = Some(DesktopOpenConfig {
         socket_candidates: vec![sock_path],
         binary_candidates: vec![],
+        #[cfg(not(target_os = "macos"))]
         search_path: false,
     });
     let overlay_router2 = app(Arc::new(state2));

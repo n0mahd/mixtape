@@ -13,15 +13,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
-import { SNAPSHOT_TTL_MS, atHead, lastCommit } from "../../lib/catalog.mjs";
+import { atHead, lastCommit } from "../../lib/catalog.mjs";
 import {
   agentsOnHub,
   clean,
   commitSeed,
   commitsSince,
+  expectPushed,
   placements,
   press,
-  remoteHead,
   skillMd,
   tomlTable,
   write,
@@ -98,7 +98,7 @@ test("Outside Mixtape lists what agents have that Mixtape doesn't; Import copies
   expect(commit.subject).toBe("Bring pr-review into Mixtape from ~/.claude/skills/pr-review");
   expect(commit.files).toEqual(["skills/pr-review/SKILL.md"]);
   expect(atHead(world, world.knowledge, "skills/pr-review/SKILL.md")).toBe(PR_REVIEW.trimEnd());
-  expect(remoteHead(world, "Knowledge"), "sent").toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   // The original stays on this machine until mxtp swaps it for Mixtape's link.
   expect(read(path.join(world.home, ".claude/skills/pr-review/SKILL.md"))).toBe(PR_REVIEW);
   await expect(outsideRow(owner, "pr-review")).toHaveCount(0);
@@ -130,7 +130,7 @@ test("Compare shows both copies; Keep Mixtape's changes nothing, Take this machi
   expect(commit.files).toEqual(["skills/pdf-tools/SKILL.md"]);
   expect(atHead(world, world.knowledge, "skills/pdf-tools/SKILL.md")).toBe(PDF_THEIRS.trimEnd());
   expect(atHead(world, world.knowledge, "skills/pdf-tools/SKILL.md")).not.toBe(mixtapeCopy.trimEnd());
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
 });
 
 test("Leave it outside records the item in [keep] and stops offering it", async ({ owner, world }) => {
@@ -179,7 +179,7 @@ test("a note, then all notes, come into memory/projects byte for byte", async ({
   commit = lastCommit(world, world.knowledge);
   expect(read(path.join(store, "test-cards.md"))).toBe(CARDS);
   expect(read(path.join(store, "MEMORY.md"))).toBe(read(path.join(world.claudeMemory, "MEMORY.md")));
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   await expect(owner.locator("section#outside").getByRole("button", { name: /^Import (?!all)/ })).toHaveCount(0);
 });
 
@@ -210,7 +210,12 @@ test("bringing one hook in commits it as hook.toml and run.sh and syncs it", asy
   const json = JSON.parse(read(settings));
   json.hooks.PostToolUse = [{ matcher: "Edit|Write", hooks: [{ type: "command", command: HOOK_CMD, timeout: 30 }] }];
   write(settings, JSON.stringify(json, null, 2) + "\n");
-  await owner.waitForTimeout(SNAPSHOT_TTL_MS);
+  await expect
+    .poll(async () => (await (await owner.request.get("/hooks")).text()).includes(HOOK_CMD), {
+      timeout: 10_000,
+      intervals: [100, 200, 500],
+    })
+    .toBe(true);
   const updates = signed(world);
 
   await owner.goto("/hooks");
@@ -232,7 +237,7 @@ test("bringing one hook in commits it as hook.toml and run.sh and syncs it", asy
   expect(atHead(world, world.knowledge, "hooks/fmt/run.sh")).toBe(`#!/bin/sh\n# Brought into Mixtape from ~/.claude/settings.json (PostToolUse).\n${HOOK_CMD}`);
   expect(git(world, world.knowledge, "ls-files", "-s", "hooks/fmt/run.sh")).toMatch(/^100755 /);
   // Background sync pushes and signs it with no tap (decision 0108).
-  await expect.poll(() => remoteHead(world, "Knowledge"), "pushed by background sync").toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   await expect.poll(() => signed(world), "one update, signed by background sync").toBe(updates + 1);
   await shot(owner, "hook synced");
 });
@@ -253,7 +258,15 @@ test("Tidy up plans each change, compares copies, and runs as one commit per rep
   write(path.join(shop(world), ".claude/skills/test-data/SKILL.md"), skillMd("test-data", "Make realistic test orders"));
   commitSeed(world, shop(world), "Add review and test-data", false);
   write(path.join(world.home, ".claude/skills/late-skill/SKILL.md"), skillMd("late-skill", "Arrived after the rest"));
-  await owner.waitForTimeout(SNAPSHOT_TTL_MS);
+  await expect
+    .poll(
+      async () => {
+        const html = await (await owner.request.get("/skills/tidy")).text();
+        return html.includes("late-skill") && html.includes("review") && html.includes("test-data");
+      },
+      { timeout: 10_000, intervals: [100, 200, 500] },
+    )
+    .toBe(true);
 
   await owner.goto("/skills");
   await owner.locator(".tidy-offer").getByRole("link", { name: "Tidy up" }).click();

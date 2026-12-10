@@ -19,12 +19,12 @@ import {
   agentsOnHub,
   commitSeed,
   commitsSince,
+  expectPushed,
   filesOf,
   flash,
   flip,
   placements,
   press,
-  remoteHead,
   skillMd,
   tomlTable,
   write,
@@ -91,7 +91,7 @@ test("New skill in Global commits it to Knowledge and sends it", async ({ owner,
   expect(commit.subject).toBe("Create skill weekly-report in Mixtape");
   expect(commit.files).toEqual(["skills/weekly-report/SKILL.md"]);
   expect(atHead(world, world.knowledge, "skills/weekly-report/SKILL.md")).toMatch(/^---\nname: weekly-report\ndescription: "?Summarise the week's merged work"?\n---\n/);
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
 });
 
 test("New skill in a project commits it to the project's .agents/skills", async ({ owner, world }) => {
@@ -157,7 +157,7 @@ test("a skill's other files can be added, edited, renamed and deleted, one commi
   expect(commit.subject).toBe("Add files-kit/references/usage.md in Mixtape");
   expect(commit.files).toEqual([`${KIT}/references/usage.md`]);
   expect(atHead(world, world.knowledge, `${KIT}/references/usage.md`)).toBe("# Usage\n\nRun it once.");
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
 
   // Edit it from its page.
   await owner.locator('.file-tree a[title="references/usage.md"]').click();
@@ -233,7 +233,7 @@ test("Delete… asks first, then removes the folder in one commit", async ({ own
   expect(commit.subject).toBe("Delete weekly-report in Mixtape");
   expect(commit.files).toEqual(["skills/weekly-report/SKILL.md"]);
   expect(fs.existsSync(path.join(world.knowledge, "skills/weekly-report"))).toBe(false);
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   expect((await owner.request.get("/skills/private/weekly-report")).status()).toBe(404);
 });
 
@@ -318,7 +318,7 @@ test("Select: deleting skills asks first and removes them in one commit", async 
   expect(commit.files.sort()).toEqual(["skills/alpha/SKILL.md", "skills/delta/SKILL.md"]);
   for (const n of ["alpha", "delta"]) expect(fs.existsSync(path.join(world.knowledge, `skills/${n}`))).toBe(false);
   expect(fs.existsSync(path.join(world.knowledge, "skills/beta/SKILL.md"))).toBe(true);
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
 });
 
 test("Select with nothing chosen is refused in place", async ({ owner, world }) => {
@@ -363,7 +363,7 @@ test("per-agent, every-agent, list-row and drawer switches toggle optimistically
   expect(commit.subject).toBe("Turn pdf-tools off for Codex in Mixtape");
   expect(commit.files).toEqual(["mixtape/placements.toml"]);
   expect(tomlTable(placements(world), "global.pdf-tools")).toMatch(/^off = \["codex"\]$/m);
-  expect(remoteHead(world, "Knowledge"), "the change was sent").toBe(commit.sha);
+  await expectPushed(world, commit.sha);
 
   await flip(owner, sw(owner, "Codex", "pdf-tools"));
   await expect(sw(owner, "Codex", "pdf-tools")).toHaveAttribute("aria-checked", "true");
@@ -399,7 +399,7 @@ test("per-agent, every-agent, list-row and drawer switches toggle optimistically
   expect(commit.sha).not.toBe(before);
   expect(commit.subject).toBe("Turn pdf-tools off for every agent in Mixtape");
   for (const id of ["claude-code", "codex", "pi"]) expect(tomlTable(placements(world), "global.pdf-tools")).toContain(`"${id}"`);
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
 
   await flip(owner, rowSwitch("pdf-tools"));
   await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "true");

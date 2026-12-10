@@ -246,7 +246,12 @@ test("a refused change goes back and says why", async ({ owner, world }) => {
   allowConsole(owner, /status of 404/);
   git(world, world.knowledge, "rm", "-q", "-r", "skills/deploy");
   git(world, world.knowledge, "commit", "-q", "-m", "Remove deploy by hand");
-  await owner.waitForTimeout(3100); // the hub's shared read of the store lasts 3 seconds
+  await expect
+    .poll(async () => (await owner.request.get("/skills/private/deploy")).status(), {
+      timeout: 10_000,
+      intervals: [100, 200, 500],
+    })
+    .toBe(404);
   // Every state the switch shows, from the click on.
   await sw(owner, "Codex", "deploy").evaluate((el) => {
     window.__shown = [];

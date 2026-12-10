@@ -441,17 +441,6 @@ grep -q ' ${this.hostname}$' /etc/hosts || echo '127.0.1.1 ${this.hostname}' >> 
   }
 }
 
-/** Starts a VM in `world` (see Vm); stop it with `vm.stop()`, or let `fleet` do it. */
-export async function startVm(world, opts) {
-  const vm = new Vm(world, opts);
-  try {
-    return await vm.boot();
-  } catch (e) {
-    await vm.stop().catch(() => {});
-    throw e;
-  }
-}
-
 /**
  * The owner's test (lib/owner.mjs) plus `fleet`: `fleet.start({ name, distro, … })` boots
  * a VM in the worker's world, and every VM it started is stopped at teardown, before the

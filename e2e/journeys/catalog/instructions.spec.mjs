@@ -13,10 +13,10 @@ import {
   clean,
   commitSeed,
   commitsSince,
+  expectPushed,
   filesOf,
   placements,
   press,
-  remoteHead,
   tomlTable,
   tracked,
   write,
@@ -101,7 +101,7 @@ test("saving the global file commits it to Knowledge and sends it", async ({ own
   expect(commit.subject).toBe("Edit global AGENTS.md in Mixtape");
   expect(commit.files).toEqual(["AGENTS.md"]);
   expect(atHead(world, world.knowledge, "AGENTS.md")).toContain("Read the strategy first.");
-  expect(git(world, path.join(world.remotes, "Knowledge.git"), "rev-parse", "main")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
 });
 
 test("saving a project's file commits it to the project's main", async ({ owner, world }) => {
@@ -193,7 +193,7 @@ test("Use Global instead adds an agent's own file to Global, once", async ({ own
   const global = atHead(world, world.knowledge, "AGENTS.md");
   expect(global).toContain("<!-- mixtape: from ~/.codex/AGENTS.md -->\n\n# Codex instructions");
   expect(global).toContain("- Use rg instead of grep.");
-  expect(remoteHead(world, "Knowledge"), "sent").toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   await owner.goto("/instructions/global/codex/use-global");
   await expect(owner.locator("form.instr-confirm")).toContainText("Every line of ~/.codex/AGENTS.md is already in Global, so Global stays as it is.");
   expect(read(path.join(world.home, ".codex/AGENTS.md"))).toBe(CODEX);
@@ -256,7 +256,7 @@ test("Move to Global, Copy to this project, New CLAUDE.local.md, and Claude Code
   expect(global).toContain("Run the tests before committing.");
   expect(tracked(world, shop(world), "AGENTS.md")).toBe(false);
   expect(Number(git(world, world.knowledge, "log", "-1", "--format=%ct"))).toBeLessThanOrEqual(Number(git(world, shop(world), "log", "-1", "--format=%ct")));
-  expect(remoteHead(world, "Knowledge")).toBe(lastCommit(world, world.knowledge).sha);
+  await expectPushed(world, lastCommit(world, world.knowledge).sha);
 
   const globalBefore = atHead(world, world.knowledge, "AGENTS.md");
   await owner.goto("/instructions?scope=shop");
@@ -303,5 +303,5 @@ test("Move to Global, Copy to this project, New CLAUDE.local.md, and Claude Code
   expect(commit.subject).toBe("Claude Code reads AGENTS.md: alongside");
   expect(commit.files).toEqual(["mixtape/placements.toml"]);
   expect(tomlTable(placements(world), "instructions")).toMatch(/^claude-reads-agents-md = "alongside"$/m);
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
 });

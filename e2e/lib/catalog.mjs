@@ -9,8 +9,6 @@ import { git } from "./world.mjs";
 /** The hub's read of the store is shared for 3 seconds; changes made by hand show after it. */
 export const SNAPSHOT_TTL_MS = 3200;
 
-export const isPhone = (testInfo) => testInfo.project.name === "phone";
-
 /** Writes a file in a repo the way the owner would with an editor (no commit). */
 export function handEdit(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });

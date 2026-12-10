@@ -6,7 +6,6 @@ import path from "node:path";
 import { test, expect, shot, allowConsole, openNav, closeNav } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import {
-  SNAPSHOT_TTL_MS,
   atHead,
   handCommit,
   handEdit,
@@ -283,7 +282,12 @@ test("markdown in a skill renders inert: no script, handler or javascript: link"
     dialogs.push(d.message());
     d.dismiss();
   });
-  await owner.waitForTimeout(SNAPSHOT_TTL_MS);
+  await expect
+    .poll(async () => (await owner.request.get("/skills/private/untrusted")).status(), {
+      timeout: 10_000,
+      intervals: [100, 200, 500],
+    })
+    .toBe(200);
   await owner.goto("/skills/private/untrusted");
   const prose = owner.locator("article.prose");
   await expect(prose).toContainText("Safe text before.");

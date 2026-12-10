@@ -39,6 +39,7 @@ pub struct DesktopOpenConfig {
     /// Binary paths (Linux) or `.app` bundle paths (macOS) to try launching.
     pub binary_candidates: Vec<PathBuf>,
     /// Whether to also search `$PATH` for `mixtape-desktop` on Linux.
+    #[cfg(not(target_os = "macos"))]
     pub search_path: bool,
 }
 

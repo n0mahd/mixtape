@@ -112,4 +112,9 @@ export const flash = (page) => page.locator(".flash");
 /** Sends a remote's head: what Knowledge's bare remote has now. */
 export const remoteHead = (world, name) => git(world, path.join(world.remotes, `${name}.git`), "rev-parse", "main");
 
+/** Waits until background sync pushes `sha` to `repo`'s bare remote. */
+export async function expectPushed(world, sha, repo = "Knowledge") {
+  await expect.poll(() => remoteHead(world, repo), { timeout: 15_000 }).toBe(sha);
+}
+
 export { expect };
