@@ -1289,186 +1289,26 @@ pub(crate) async fn send_finish(
     Ok(Json(Done { next }).into_response())
 }
 
-/// Outcome of attempting to auto-release routine changes under an active
-/// passkey delegation.
+/// Outcome of attempting to auto-release changes under an active passkey delegation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AutoReleaseOutcome {
-    /// No active unexpired delegation, or no prior owner-signed release exists yet.
+    /// No active unexpired delegation.
     NotDelegated,
     /// Everything in the store is already pinned in the latest release.
     UpToDate,
-    /// Changes exceed routine-only scope and remain queued for an owner passkey tap.
+    /// Changes cross a passkey boundary (trusted passkeys changed) and wait for an owner
+    /// passkey tap.
     NeedsPasskey(Vec<String>),
-    /// Strictly routine changes were signed, verified, pushed (if configured), and stored
-    /// as update `u64`.
+    /// Changes were signed, verified, pushed (if configured), and stored as update `u64`.
     Released(u64),
     /// An operational error prevented auto-release (e.g. push failure).
     Failed(String),
 }
 
-/// Verifies every commit between `prev_src` and `src` was written by the hub UI
-/// (`Mixtape-Change: hub`), the owner's CLI token (`Mixtape-Change: cli`) or clean skill
-/// auto-update (`Mixtape-Change: auto-update`). Agent MCP commits (`mcp`), proposals and
-/// outside git commits must never ride along.
-fn check_commit_provenance(
-    repo: &mixtape_git::Repo,
-    prev_src: &mixtape_core::release::Source,
-    src: &mixtape_core::release::Source,
-    reasons: &mut Vec<String>,
-) -> bool {
-    match repo.commit_change_trailers(prev_src.commit.as_str(), src.commit.as_str(), 128) {
-        Err(e) => {
-            reasons.push(format!(
-                "could not verify commit provenance for {} ({e}; requires a passkey tap)",
-                release::label(&src.id)
-            ));
-            false
-        }
-        Ok(commits) => {
-            if commits.is_empty() && prev_src.tree != src.tree {
-                reasons.push(format!(
-                    "{} tree changed without traceable commits (requires a passkey tap)",
-                    release::label(&src.id)
-                ));
-                return false;
-            }
-            let untrusted = commits.iter().any(|(_, trailers)| {
-                trailers.is_empty()
-                    || !trailers
-                        .iter()
-                        .all(|t| t == "hub" || t == "cli" || t == "auto-update")
-            });
-            if untrusted {
-                reasons.push(format!(
-                    "{} contains MCP or outside commits (requires a passkey tap)",
-                    release::label(&src.id)
-                ));
-                return false;
-            }
-            true
-        }
-    }
-}
-
-/// Evaluates whether the diff between `previous` and `candidate` is strictly routine.
-fn auto_release_reasons(
-    sources: &mixtape_fs::Sources,
-    read: &[release::SourceRepo],
-    previous: &Manifest,
-    candidate: &Manifest,
-) -> Result<Vec<String>, String> {
-    let mut reasons = Vec::new();
-    let open = reader(sources, read);
-    // The public skills repo's trees, for a placements change that turns a global skill on.
-    let public_repo = sources.public_skills.as_deref().and_then(&open);
-    let public = match (
-        previous.source(&SourceId::PublicSkills),
-        candidate.source(&SourceId::PublicSkills),
-        public_repo.as_ref(),
-    ) {
-        (_, None, _) => mixtape_fs::review::PublicSkillsTrees::NotInUpdate,
-        (Some(old), Some(new), Some(repo)) => mixtape_fs::review::PublicSkillsTrees::Trees {
-            repo,
-            old_tree: old.tree.as_str(),
-            new_tree: new.tree.as_str(),
-        },
-        _ => mixtape_fs::review::PublicSkillsTrees::Unknown,
-    };
-    if candidate.owner_keys != previous.owner_keys {
-        reasons.push("trusted owner passkeys changed (requires a passkey tap)".to_owned());
-    }
-    if candidate.projects != previous.projects {
-        reasons.push(
-            "registered projects or their remotes changed (requires a passkey tap)".to_owned(),
-        );
-    }
-    if candidate.sources.len() != previous.sources.len() {
-        reasons.push("source repositories changed (requires a passkey tap)".to_owned());
-    }
-    for src in &candidate.sources {
-        let Some(prev_src) = previous.source(&src.id) else {
-            reasons.push(format!(
-                "new source {} added (requires a passkey tap)",
-                release::label(&src.id)
-            ));
-            continue;
-        };
-        if !src.same_identity(prev_src) {
-            reasons.push(format!(
-                "source {} remote or metadata changed (requires a passkey tap)",
-                release::label(&src.id)
-            ));
-            continue;
-        }
-        if prev_src.commit == src.commit && prev_src.tree == src.tree {
-            continue;
-        }
-        let repo_root = match &src.id {
-            SourceId::Knowledge => Some(sources.knowledge.as_path()),
-            SourceId::PublicSkills => sources.public_skills.as_deref(),
-            SourceId::Project(slug) => sources
-                .projects
-                .iter()
-                .find(|p| p.name == *slug)
-                .map(|p| p.root.as_path()),
-        };
-        let Some(root) = repo_root else {
-            reasons.push(format!(
-                "source {} changed (requires a passkey tap)",
-                release::label(&src.id)
-            ));
-            continue;
-        };
-        let repo = open(root).ok_or_else(|| format!("{} isn't a git repo", root.display()))?;
-        if !check_commit_provenance(&repo, prev_src, src, &mut reasons) {
-            continue;
-        }
-        if prev_src.tree == src.tree {
-            continue;
-        }
-        reasons.extend(mixtape_fs::review::routine_diff_reasons(
-            &repo,
-            &src.id,
-            prev_src.tree.as_str(),
-            src.tree.as_str(),
-            public,
-        )?);
-    }
-
-    if !reasons.is_empty() {
-        return Ok(reasons);
-    }
-    // Belt-and-suspenders: also confirm the hub's full review sees no hooks/MCP/keys/flags.
-    let review = crate::review::review_with(sources, Some(previous), candidate, &open);
-    if review.needs_look() {
-        if !review.hooks.is_empty() {
-            reasons.push("hooks changed (requires a passkey tap)".to_owned());
-        }
-        if !review.mcp.is_empty() {
-            reasons.push("MCP servers changed (requires a passkey tap)".to_owned());
-        }
-        if !review.keys.is_empty() {
-            reasons.push("trusted passkeys changed (requires a passkey tap)".to_owned());
-        }
-        if !review.flagged.is_empty() {
-            reasons.push(
-                "content scanner flagged a new or changed file (requires a passkey tap)".to_owned(),
-            );
-        }
-    }
-    Ok(reasons)
-}
-
-/// The hub holds at least one update signed with the owner's passkey. Until then nothing
-/// can sync on its own: machines learn the owner's keys from that first signed update.
-pub(crate) fn has_owner_release(writer: &Writer) -> bool {
-    writer.releases.latest_owner().is_some()
-}
-
-/// Sends strictly routine saved changes with the active passkey delegation and waits until
-/// the update is stored (or settles without one). Leaves non-routine changes queued for a
-/// passkey tap. A save's own answer uses [`worker::after_save`] instead, which doesn't
-/// wait for the push.
+/// Sends saved changes with the active passkey delegation and waits until the update is
+/// stored (or settles without one). Leaves passkey-boundary changes queued for a passkey
+/// tap. A save's own answer uses [`worker::after_save`] instead, which doesn't wait for
+/// the push.
 pub(crate) async fn try_auto_release(s: &AppState) -> AutoReleaseOutcome {
     worker::flush(s).await
 }

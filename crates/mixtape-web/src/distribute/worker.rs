@@ -11,14 +11,10 @@
 //!
 //! 1. **Check and sign, under the git lock.** Take the time *after* the lock (an expired or
 //!    revoked delegation can never sign), note which requests the round covers, pin the
-//!    exact commit `C`, and check what the delegation's scope allows. Under the full scope
-//!    of seamless background sync (decision 0108) that is everything but a change to the
-//!    trusted passkeys (the builds machines run are carried forward unchanged, and a key
-//!    in `mcp.toml` is never pushed). Under a routine-only delegation from before, every
-//!    commit since the last update is checked for provenance and the whole range for
-//!    routine scope (an agent's `mcp` commit, an outside commit, or a hook, MCP server,
-//!    script or build anywhere in it stops the whole batch for the owner's tap). Then
-//!    sign and verify the update in memory, as a machine will.
+//!    exact commit `C`, and check what background sync allows: everything except a change to
+//!    the trusted passkeys (the builds machines run are carried forward unchanged, and a key
+//!    in `mcp.toml` is never pushed). Then sign and verify the update in memory, as a
+//!    machine will.
 //! 2. **Push, outside the lock.** Only `C`, by id (`C:refs/heads/<branch>`, never `HEAD`).
 //! 3. **Store, under the lock again.** With a fresh time: the delegation must still be
 //!    active and still verify the signature, and no other update may have been stored
@@ -36,11 +32,11 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use mixtape_core::release::{DelegationScope, Manifest, SignedRelease, SourceId};
+use mixtape_core::release::{Manifest, SignedRelease, SourceId};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
-use super::{AutoReleaseOutcome, decode_manifest, has_owner_release};
+use super::{AutoReleaseOutcome, decode_manifest};
 use crate::edit::Writer;
 use crate::{AppState, release};
 
@@ -429,12 +425,11 @@ fn check_and_sign(writer: &Writer, sources: &mixtape_fs::Sources) -> (u64, Check
 
 fn check(writer: &Writer, sources: &mixtape_fs::Sources, now: u64) -> Checked {
     let settled = Checked::Settled;
-    let Some(scope) = writer.delegation.scope(now) else {
+    if writer.delegation.scope(now).is_none() {
         return settled(AutoReleaseOutcome::NotDelegated);
-    };
+    }
     let latest_signed = writer.releases.latest();
-    // Under a full delegation the hub signs Update 1 too (decision 0108); a routine-only
-    // one needs an update the owner's passkey signed first.
+    // Under full delegation (decision 0108) the hub signs Update 1 too.
     let previous = match latest_signed.as_ref().map(decode_manifest) {
         Some(Some(previous)) => Some(previous),
         Some(None) => {
@@ -442,17 +437,13 @@ fn check(writer: &Writer, sources: &mixtape_fs::Sources, now: u64) -> Checked {
                 "Latest release manifest could not be read.".to_owned(),
             ));
         }
-        None if scope == DelegationScope::Full => None,
-        None => return settled(AutoReleaseOutcome::NotDelegated),
+        None => None,
     };
-    if scope == DelegationScope::RoutineOnly && !has_owner_release(writer) {
-        return settled(AutoReleaseOutcome::NotDelegated);
-    }
     let current_keys = writer.signer.owner_keys();
     if current_keys.is_empty() {
         return settled(AutoReleaseOutcome::NotDelegated);
     }
-    // Every scope: machines take a new passkey list only from the owner's own signature.
+    // Machines take a new passkey list only from the owner's own signature.
     if previous
         .as_ref()
         .is_some_and(|p| p.owner_keys != current_keys)
@@ -465,10 +456,7 @@ fn check(writer: &Writer, sources: &mixtape_fs::Sources, now: u64) -> Checked {
     let read = release::read_sources(sources, &open);
     // Nothing with a key in mcp.toml leaves the hub, whoever signs.
     if let Err(e) = super::check_knowledge_keys(&read) {
-        return settled(match scope {
-            DelegationScope::Full => AutoReleaseOutcome::Failed(e),
-            DelegationScope::RoutineOnly => AutoReleaseOutcome::NeedsPasskey(vec![e]),
-        });
+        return settled(AutoReleaseOutcome::Failed(e));
     }
     let previous_number = latest_signed.as_ref().map(|r| r.number);
     let number = previous_number.map_or(1, |n| n + 1);
@@ -482,12 +470,7 @@ fn check(writer: &Writer, sources: &mixtape_fs::Sources, now: u64) -> Checked {
         now,
     ) {
         Ok(built) => built,
-        Err(e) => {
-            return settled(match scope {
-                DelegationScope::Full => AutoReleaseOutcome::Failed(e),
-                DelegationScope::RoutineOnly => AutoReleaseOutcome::NeedsPasskey(vec![e]),
-            });
-        }
+        Err(e) => return settled(AutoReleaseOutcome::Failed(e)),
     };
     // The revocation epoch only moves forward: after Pause and Resume, the first update
     // the new delegation signs ends the old one on every machine.
@@ -508,26 +491,12 @@ fn check(writer: &Writer, sources: &mixtape_fs::Sources, now: u64) -> Checked {
     if candidate.sources.is_empty() {
         return settled(AutoReleaseOutcome::UpToDate);
     }
-    if let Some(previous) = &previous {
-        if candidate.sources == previous.sources
-            && candidate.owner_keys == previous.owner_keys
-            && candidate.projects == previous.projects
-        {
-            return settled(AutoReleaseOutcome::UpToDate);
-        }
-        if scope == DelegationScope::RoutineOnly {
-            if candidate.projects != previous.projects {
-                return settled(AutoReleaseOutcome::NeedsPasskey(vec![
-                    "registered projects or their remotes changed (requires a passkey tap)"
-                        .to_owned(),
-                ]));
-            }
-            match super::auto_release_reasons(sources, &read, previous, &candidate) {
-                Ok(reasons) if reasons.is_empty() => {}
-                Ok(reasons) => return settled(AutoReleaseOutcome::NeedsPasskey(reasons)),
-                Err(e) => return settled(AutoReleaseOutcome::Failed(e)),
-            }
-        }
+    if let Some(previous) = &previous
+        && candidate.sources == previous.sources
+        && candidate.owner_keys == previous.owner_keys
+        && candidate.projects == previous.projects
+    {
+        return settled(AutoReleaseOutcome::UpToDate);
     }
     match sign(writer, &candidate, previous_number, now) {
         Ok(release) => Checked::Signed(Box::new(Signed {

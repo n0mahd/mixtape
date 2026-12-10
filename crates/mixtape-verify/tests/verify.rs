@@ -805,7 +805,7 @@ fn valid_delegation_and_delegated_release_verify() {
         delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + MAX_DELEGATION_TTL),
-        scope: DelegationScope::RoutineOnly,
+        scope: DelegationScope::Full,
     };
     let signed_del = sign_delegation(&owner, &del);
     let keys = [owner.key()];
@@ -821,7 +821,7 @@ fn valid_delegation_and_delegated_release_verify() {
         verified.trust_level(),
         TrustLevel::Delegated {
             expires_at: del.expires_at,
-            scope: DelegationScope::RoutineOnly,
+            scope: DelegationScope::Full,
         }
     );
 
@@ -848,7 +848,7 @@ fn delegation_rejects_expiry_ttl_skew_wrong_hub_and_forged_key() {
         delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
-        scope: DelegationScope::RoutineOnly,
+        scope: DelegationScope::Full,
     };
 
     // Expired at exact boundary (now == expires_at) and past it.
@@ -918,7 +918,7 @@ fn delegation_rejects_expiry_ttl_skew_wrong_hub_and_forged_key() {
 }
 
 #[test]
-fn delegated_release_refuses_first_release_key_rotation_ambiguous_and_expired_creation() {
+fn delegated_release_refuses_key_rotation_ambiguous_and_expired_creation() {
     let owner = Owner::es256(1);
     let extra = Owner::es256(2);
     let delegate = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
@@ -932,16 +932,8 @@ fn delegated_release_refuses_first_release_key_rotation_ambiguous_and_expired_cr
         delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
-        scope: DelegationScope::RoutineOnly,
+        scope: DelegationScope::Full,
     };
-
-    // First release on a newly paired machine (last_applied == None) MUST be owner-signed.
-    let m1 = manifest_with_keys(1, now + 10, keys.to_vec());
-    let first_del = make_delegated_release(&owner, &delegate, &del, &m1, 1);
-    assert_eq!(
-        verify_release_at(&first_del, ORIGIN, &keys, None, now + 10, None).unwrap_err(),
-        ReleaseRefused::DelegatedFirstRelease
-    );
 
     // Key rotation (adding or changing keys) in delegated release is refused.
     let m_rotate = manifest_with_keys(2, now + 10, vec![owner.key(), extra.key()]);
@@ -1001,7 +993,7 @@ fn l7_domain_separation_rejects_bare_sha256_and_unknown_delegation_fields() {
         delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
-        scope: DelegationScope::RoutineOnly,
+        scope: DelegationScope::Full,
     };
     let bytes = serde_json::to_vec(&del).unwrap();
 
@@ -1023,7 +1015,7 @@ fn l7_domain_separation_rejects_bare_sha256_and_unknown_delegation_fields() {
 
     // Unknown field inside signed delegation payload MUST fail (`deny_unknown_fields`).
     let extra_bytes = format!(
-        r#"{{"format":1,"hub":"{ORIGIN}","delegate_public_key":"{}","issued_at":{now},"expires_at":{},"scope":"routine-only","admin":true}}"#,
+        r#"{{"format":1,"hub":"{ORIGIN}","delegate_public_key":"{}","issued_at":{now},"expires_at":{},"scope":"full","admin":true}}"#,
         encode(delegate.verifying_key().as_bytes()),
         now + 3600
     )
@@ -1057,7 +1049,7 @@ fn m4_revocation_epoch_rejects_earlier_delegations() {
         delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
-        scope: DelegationScope::RoutineOnly,
+        scope: DelegationScope::Full,
     };
     let m2 = manifest_with_keys(2, now + 10, keys.to_vec());
     let rel = make_delegated_release(&owner, &delegate, &del, &m2, 2);
@@ -1084,7 +1076,7 @@ fn l1_already_applied_preserves_real_trust_level_and_m5_verify_stored_allows_exp
         delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 3600),
-        scope: DelegationScope::RoutineOnly,
+        scope: DelegationScope::Full,
     };
     let m2 = manifest_with_keys(2, now + 10, keys.to_vec());
     let del_rel = make_delegated_release(&owner, &delegate, &del, &m2, 2);
@@ -1096,7 +1088,7 @@ fn l1_already_applied_preserves_real_trust_level_and_m5_verify_stored_allows_exp
         reapplied.trust_level(),
         TrustLevel::Delegated {
             expires_at: del.expires_at,
-            scope: DelegationScope::RoutineOnly,
+            scope: DelegationScope::Full,
         }
     );
 
@@ -1137,7 +1129,7 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
             delegate_alg: None,
             issued_at: now,
             expires_at: lifetime.ttl_secs().map(|t| now + t),
-            scope: DelegationScope::RoutineOnly,
+            scope: DelegationScope::Full,
         };
         let signed = sign_delegation(&owner, &del);
         assert_eq!(
@@ -1152,7 +1144,7 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
             verified.trust_level(),
             TrustLevel::Delegated {
                 expires_at: del.expires_at,
-                scope: DelegationScope::RoutineOnly,
+                scope: DelegationScope::Full,
             }
         );
         let applied = already_applied(rel, 2, &verified.digest_hex()).unwrap();
@@ -1168,7 +1160,7 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
         delegate_alg: None,
         issued_at: now,
         expires_at: Some(now + 400 * 86_400),
-        scope: DelegationScope::RoutineOnly,
+        scope: DelegationScope::Full,
     };
     assert!(matches!(
         verify_delegation(&sign_delegation(&owner, &too_long), ORIGIN, &keys, now).unwrap_err(),
@@ -1212,7 +1204,7 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
 
     // An explicit `null` reads as no expiry too, but only because the owner signed it.
     let null_bytes = format!(
-        r#"{{"format":1,"hub":"{ORIGIN}","delegate_public_key":"{}","issued_at":{now},"expires_at":null,"scope":"routine-only"}}"#,
+        r#"{{"format":1,"hub":"{ORIGIN}","delegate_public_key":"{}","issued_at":{now},"expires_at":null,"scope":"full"}}"#,
         encode(delegate.verifying_key().as_bytes()),
     )
     .into_bytes();
@@ -1236,6 +1228,7 @@ fn every_lifetime_preset_verifies_and_never_expiring_delegations_end_only_by_rev
 /// first update, but never a change to the owner keys, and Pause's revocation epoch ends it.
 #[test]
 fn a_full_delegation_signs_the_first_update_but_never_a_key_change() {
+    use ed25519_dalek::Signer as _;
     let owner = Owner::es256(1);
     let extra = Owner::es256(2);
     let delegate = ed25519_dalek::SigningKey::from_bytes(&[41u8; 32]);
@@ -1269,15 +1262,40 @@ fn a_full_delegation_signs_the_first_update_but_never_a_key_change() {
     let applied = already_applied(first, 1, &verified.digest_hex()).unwrap();
     assert_eq!(applied.trust_level(), verified.trust_level());
 
-    // A routine-only delegation still can't carry a first update.
-    let routine = Delegation {
-        scope: DelegationScope::RoutineOnly,
-        ..full.clone()
+    // Legacy pre-0108 routine-only delegations are retired and refused cleanly.
+    let legacy_bytes = format!(
+        r#"{{"format":1,"hub":"{ORIGIN}","delegate_public_key":"{}","issued_at":{now},"expires_at":null,"scope":"routine-only"}}"#,
+        encode(delegate.verifying_key().as_bytes()),
+    )
+    .into_bytes();
+    let legacy_digest = mixtape_verify::delegation_challenge(&legacy_bytes);
+    let legacy_signed = SignedDelegation {
+        bytes: legacy_bytes,
+        signature: owner.assert_with(
+            RP,
+            UP_UV,
+            &client_data("webauthn.get", &legacy_digest, ORIGIN, ""),
+        ),
     };
-    let routine_first = make_delegated_release(&owner, &delegate, &routine, &m1, 1);
     assert_eq!(
-        verify_release_at(&routine_first, ORIGIN, &keys, None, now + 10, None).unwrap_err(),
-        ReleaseRefused::DelegatedFirstRelease
+        verify_delegation(&legacy_signed, ORIGIN, &keys, now + 5).unwrap_err(),
+        VerifyError::DelegationInvalid(
+            "retired routine-only scope; resume background sync with your passkey"
+        )
+    );
+    let legacy_rel = SignedRelease::delegated(
+        1,
+        encode(&m1),
+        DelegatedSignature {
+            delegation: legacy_signed,
+            signature: encode(&delegate.sign(&Sha256::digest(&m1)).to_bytes()),
+        },
+    );
+    assert_eq!(
+        verify_release_at(&legacy_rel, ORIGIN, &keys, None, now + 10, None).unwrap_err(),
+        ReleaseRefused::Signature(VerifyError::DelegationInvalid(
+            "retired routine-only scope; resume background sync with your passkey"
+        ))
     );
 
     // Adding a passkey (or removing one) always needs the owner's own signature, first

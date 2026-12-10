@@ -467,7 +467,6 @@ mod tests {
             state,
             problem: problem.map(str::to_owned),
             needs_tap: needs_tap.map(str::to_owned),
-            routine_only: false,
         };
         let on = view(SyncState::Synced, None, None);
         assert_eq!(

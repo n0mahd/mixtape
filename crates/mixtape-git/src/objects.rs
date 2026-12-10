@@ -273,13 +273,11 @@ fn guard(mut child: Child, watch: &(Mutex<Watch>, Condvar), timeout: Duration) {
 /// One recursive listing of a tree: `(mode, oid, path)` per entry.
 pub(crate) type Listing = Arc<Vec<(String, String, String)>>;
 
-/// The commits of one range, newest first, from a single `git log --boundary`.
+/// The commits of one range, newest first, from a single `git log`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RangeLog {
     /// `(id, Mixtape-Change trailer values, subject)` for each commit in the range.
     pub commits: Vec<(String, Vec<String>, String)>,
-    /// Commits just outside the range whose children are in it.
-    pub boundary: Vec<String>,
 }
 
 /// What [`Repo::with_objects`] attaches: the sessions (started on first use) and the

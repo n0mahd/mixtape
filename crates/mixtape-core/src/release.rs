@@ -122,11 +122,6 @@ pub const HYBRID_ML_DSA_87_SIGNATURE_LEN: usize = ED25519_SIGNATURE_LEN + ML_DSA
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DelegationScope {
-    /// Routine background updates only: skills, instructions, memory, placements, and
-    /// non-executing commands/subagents. Never hooks, MCP servers, key changes, project
-    /// remote changes, executable scripts, symlinks, or scanner-flagged content. Kept so
-    /// delegations signed before decision 0108 keep their meaning.
-    RoutineOnly,
     /// Seamless background sync (decision 0108): every content and config change (skills,
     /// instructions, memory, hooks, MCP servers, scripts, projects, sources), including
     /// the first update a newly paired machine takes. Never a change to the trusted owner
@@ -306,22 +301,6 @@ pub struct Source {
     pub remote: Option<String>,
     pub commit: CommitId,
     pub tree: TreeHash,
-}
-
-impl Source {
-    /// Whether `self` and `other` describe the exact same source repository and metadata
-    /// (every field other than `commit` and `tree`). Used to freeze source identities
-    /// across delegated updates.
-    #[must_use]
-    pub fn same_identity(&self, other: &Self) -> bool {
-        let Self {
-            id,
-            remote,
-            commit: _,
-            tree: _,
-        } = self;
-        id == &other.id && remote == &other.remote
-    }
 }
 
 /// An owner passkey's public key, so clients can check later releases. A release can add
@@ -617,7 +596,7 @@ pub struct SignedRelease {
     /// Owner passkey WebAuthn assertion over `SHA-256(manifest_bytes)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<Signature>,
-    /// Timed routine-only delegation and Ed25519 signature over `SHA-256(manifest_bytes)`.
+    /// Owner-authorised delegation and ephemeral signature over `SHA-256(manifest_bytes)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated: Option<DelegatedSignature>,
 }
@@ -888,7 +867,7 @@ mod tests {
             delegate_alg: None,
             issued_at: 1000,
             expires_at: Some(1000 + MAX_DELEGATION_TTL),
-            scope: DelegationScope::RoutineOnly,
+            scope: DelegationScope::Full,
         };
         let del_json = serde_json::to_string(&delegation).unwrap();
         // A bounded expiry keeps the plain-integer bytes older clients read, and `delegate_alg`
@@ -899,7 +878,7 @@ mod tests {
             del_json.contains(&format!(r#""expires_at":{},"#, 1000 + MAX_DELEGATION_TTL)),
             "{del_json}"
         );
-        assert!(del_json.contains(r#""scope":"routine-only""#), "{del_json}");
+        assert!(del_json.contains(r#""scope":"full""#), "{del_json}");
         assert_eq!(
             serde_json::from_str::<Delegation>(&del_json).unwrap(),
             delegation
@@ -926,12 +905,22 @@ mod tests {
 
         // L7: Unknown fields in Delegation JSON must be rejected.
         let with_extra = format!(
-            r#"{{"format":1,"hub":"https://hub.example","delegate_public_key":"pk","issued_at":1000,"expires_at":{},"scope":"routine-only","extra":"nope"}}"#,
+            r#"{{"format":1,"hub":"https://hub.example","delegate_public_key":"pk","issued_at":1000,"expires_at":{},"scope":"full","extra":"nope"}}"#,
             1000 + MAX_DELEGATION_TTL
         );
         assert!(
             serde_json::from_str::<Delegation>(&with_extra).is_err(),
             "Delegation must reject unknown fields"
+        );
+
+        // Legacy pre-0108 routine-only delegations are retired and rejected cleanly.
+        let legacy_routine = format!(
+            r#"{{"format":1,"hub":"https://hub.example","delegate_public_key":"pk","issued_at":1000,"expires_at":{},"scope":"routine-only"}}"#,
+            1000 + MAX_DELEGATION_TTL
+        );
+        assert!(
+            serde_json::from_str::<Delegation>(&legacy_routine).is_err(),
+            "Delegation must reject retired routine-only scope"
         );
 
         // A delegation that never expires leaves the field out entirely.
@@ -941,22 +930,10 @@ mod tests {
         };
         let never_json = serde_json::to_string(&never).unwrap();
         assert!(!never_json.contains("expires_at"), "{never_json}");
+        assert!(never_json.contains(r#""scope":"full""#), "{never_json}");
         assert_eq!(
             serde_json::from_str::<Delegation>(&never_json).unwrap(),
             never
-        );
-
-        // Decision 0108: a full-scope delegation names its scope "full", and a routine-only
-        // one keeps the bytes it always had.
-        let full = Delegation {
-            scope: DelegationScope::Full,
-            ..never.clone()
-        };
-        let full_json = serde_json::to_string(&full).unwrap();
-        assert!(full_json.contains(r#""scope":"full""#), "{full_json}");
-        assert_eq!(
-            serde_json::from_str::<Delegation>(&full_json).unwrap(),
-            full
         );
 
         // M4: delegations_not_before is omitted when None and round-trips when Some.

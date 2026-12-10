@@ -26,28 +26,16 @@ use serde::Serialize;
 use crate::AppState;
 use crate::edit::Writer;
 
-/// A delegated stored release checked against the hub's passkeys and origin: `Some` when
-/// its delegation has the full scope of background sync (so it may carry `mcp.toml`),
-/// `None` for an older routine-only delegation.
-fn verify_delegated(
-    w: &Writer,
-    release: &SignedRelease,
-) -> Result<Option<VerifiedRelease>, String> {
+/// A delegated stored release checked against the hub's passkeys and origin.
+fn verify_delegated(w: &Writer, release: &SignedRelease) -> Result<VerifiedRelease, String> {
     let previous = release.number.checked_sub(1).filter(|n| *n > 0);
-    let verified = crate::distribute::verify_stored_delegated(
+    crate::distribute::verify_stored_delegated(
         release,
         w.origin(),
         &w.signer.owner_keys(),
         previous,
     )
-    .map_err(|e| format!("its delegation doesn't check out against this hub's passkeys ({e})"))?;
-    Ok(match verified.trust_level() {
-        mixtape_verify::TrustLevel::Delegated {
-            scope: mixtape_core::release::DelegationScope::Full,
-            ..
-        } => Some(verified),
-        _ => None,
-    })
+    .map_err(|e| format!("its delegation doesn't check out against this hub's passkeys ({e})"))
 }
 
 /// The largest `mcp.toml` the hub reads.
@@ -76,11 +64,9 @@ fn verify_stored(w: &Writer, release: SignedRelease) -> Result<VerifiedRelease, 
 /// The gateway's servers from the latest signed update, and a sentence per problem.
 /// An owner-signed latest update is checked against the hub's passkeys. A delegated one
 /// signed under background sync's full scope (decision 0108) may change `mcp.toml`, so it
-/// is used once its delegation checks out against those passkeys and this hub. A delegated
-/// one of the older routine-only scope could not change `mcp.toml`, so the hub reads it
-/// from the latest owner-signed update instead (and still refuses if the latest update
-/// itself is a forged owner-signed update). No update, or one that fails a check, means no
-/// servers.
+/// is used once its delegation checks out against those passkeys and this hub (falling back
+/// to the latest owner-signed update if the delegation no longer verifies, e.g. a retired
+/// pre-0108 routine-only update). No update, or one that fails a check, means no servers.
 pub(crate) fn signed_servers(
     w: &Writer,
     knowledge: &std::path::Path,
@@ -96,17 +82,7 @@ pub(crate) fn signed_servers(
     };
     let verified = if latest.delegated.is_some() {
         match verify_delegated(w, &latest) {
-            Ok(Some(full)) => full,
-            Ok(None) => {
-                let Some(owner_rel) = w.releases.latest_owner() else {
-                    return refuse_for(latest.number, "no owner-signed update exists".to_owned());
-                };
-                let number = owner_rel.number;
-                match verify_stored(w, owner_rel) {
-                    Ok(v) => v,
-                    Err(e) => return refuse_for(number, e),
-                }
-            }
+            Ok(full) => full,
             Err(e) => {
                 tracing::warn!(
                     "update {} delegation no longer checks out ({e}); falling back to latest owner-signed update",

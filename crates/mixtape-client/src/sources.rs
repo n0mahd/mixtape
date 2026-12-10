@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use mixtape_core::release::{Source, SourceId};
 use mixtape_fs::library::{MAX_BYTES, read_tree};
 use mixtape_git::{Content, LocalChange, MAX_PACK_BYTES, Recovered, Repo, TreeLimits};
-use mixtape_verify::{ApplicableRelease, TrustLevel};
+use mixtape_verify::ApplicableRelease;
 
 use crate::display;
 use crate::keep::Keeper;
@@ -547,27 +547,6 @@ pub fn sync_with(
         copies.refused = Some(e);
         return copies;
     }
-    // Cryptographic routine-only scope enforcement BEFORE touching any working tree,
-    // sealing any copy, or updating refs/mixtape/applied. An update applied here before
-    // passed it then, against the same trees.
-    if !applied_before
-        && matches!(release.trust_level(), TrustLevel::Delegated { scope, .. } if crate::scope::checks_trees(scope))
-    {
-        let public_copy = ready
-            .iter()
-            .find(|(s, ..)| s.id == SourceId::PublicSkills)
-            .map(|(_, r, ..)| r);
-        let applied = public_copy.and_then(|r| r.applied_tree().ok().flatten());
-        let public = crate::scope::public_trees(manifest, public_copy.zip(applied.as_deref()));
-        for (source, repo, _, _, _) in &ready {
-            if let Err(reason) = crate::scope::check_source_tree(repo, source, public) {
-                drop_packs(&ready);
-                copies.dirs.clear();
-                copies.refused = Some(reason);
-                return copies;
-            }
-        }
-    }
     for (source, repo, commit, dir, _) in ready {
         let k = key(&source.id);
         let before = warm.before_check(&dir);
@@ -638,21 +617,7 @@ pub fn existing(
             ));
             continue;
         }
-        let fetched = fetch_and_check(source, &dir, hub).and_then(|(repo, commit, pack)| {
-            if matches!(release.trust_level(), TrustLevel::Delegated { scope, .. } if crate::scope::checks_trees(scope))
-                // A dry run fetches one copy at a time, so the public skills repo can't be
-                // read alongside: no global skill may be turned on through this one.
-                && let Err(reason) = crate::scope::check_source_tree(
-                    &repo,
-                    source,
-                    mixtape_fs::review::PublicSkillsTrees::Unknown,
-                )
-            {
-                if let Some(p) = pack {
-                    let _ = repo.drop_pack(&p);
-                }
-                return Err(reason);
-            }
+        let fetched = fetch_and_check(source, &dir, hub).and_then(|(repo, commit, _pack)| {
             check_out(source, &repo, &commit, &dir, keeper, &mut copies.kept)
         });
         match fetched {

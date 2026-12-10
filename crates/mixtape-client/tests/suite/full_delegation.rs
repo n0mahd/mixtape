@@ -4,8 +4,7 @@
 //! A full delegation carries a newly paired machine's first update and every content and
 //! config change (hooks, MCP servers, scripts, links, projects, sources) with no further
 //! tap. It never carries a change to the trusted owner passkeys or to the mxtp builds,
-//! and Pause sync's revocation epoch ends it. Routine-only delegations keep their strict
-//! scope (`tests/delegation.rs`).
+//! and Pause sync's revocation epoch ends it.
 
 use std::path::Path;
 
@@ -140,22 +139,6 @@ fn hooks_mcp_servers_scripts_links_projects_and_sources_sync_under_a_full_delega
     assert!(w.copy("knowledge").join("hooks/second/run.sh").exists());
     assert!(w.copy("knowledge").join("mcp.toml").exists());
     assert!(w.home().join(".claude/skills/beta").exists());
-
-    // The same content under a routine-only delegation is still refused.
-    let mut strict = World::new(&owner);
-    let o1 = signed(&manifest(&strict, 1, &[&owner], NOW), &owner);
-    assert!(!run_at(&mut strict, &o1, NOW).failed);
-    let sk = strict.knowledge_remote();
-    commit(&sk, "hooks/second/hook.toml", HOOK, 0o644);
-    repin_knowledge(&mut strict);
-    let r2 = sign_scoped(
-        &manifest(&strict, 2, &[&owner], NOW + 60),
-        &owner,
-        &delegate,
-        NOW,
-        DelegationScope::RoutineOnly,
-    );
-    refused(&mut strict, &r2, NOW + 60, "hooks");
 }
 
 #[test]

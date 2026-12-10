@@ -119,16 +119,6 @@ fn a_handle_with_a_session_reads_exactly_what_one_without_does() {
             .unwrap();
         assert_eq!(read.files.len(), 1);
         assert_eq!(read.skipped, vec!["big.md".to_owned()]);
-        let trailers = repo.commit_change_trailers(&base, &head, 8).unwrap();
-        assert_eq!(trailers, vec![(head.clone(), vec!["hub".to_owned()])]);
-        assert!(
-            repo.commit_change_trailers(&head, &base, 8).is_err(),
-            "head isn't an ancestor of base"
-        );
-        assert_eq!(
-            repo.commit_change_trailers(&head, &head, 8).unwrap(),
-            vec![]
-        );
         assert_eq!(repo.commits_between(&base, &head).unwrap().len(), 1);
     }
 }

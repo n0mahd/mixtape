@@ -46,19 +46,16 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   full check, keeping first. Enforced by `crates/mixtape-client/tests/suite/run.rs`,
   `nothing_lost.rs` and `warm.rs`.
 - An update is applied only if the owner's passkey signed it — or an active, unexpired
-  (or never-expiring) and unrevoked owner-signed delegation signed it within its scope,
-  as mxtp checks for itself (`crates/mixtape-client/src/scope.rs`). A full-scope
-  delegation (background sync, decision 0108) never changes the trusted owner passkeys or
-  the mxtp builds; it may carry a machine's first update and every content and config
-  change. A routine-only delegation (signed before 0108) also keeps every changed path
-  within routine scope (for `placements.toml` that is switching a global skill on or off,
-  or choosing its projects, only when the skill was in the last applied update and is
-  plain, clean text in it — `crates/mixtape-fs/src/review/turn_on.rs`) — its
-  number is higher than the last one applied and its content matches the signed tree hash,
-  whether it came from the hub or a remote. Enforced by the tests in
-  `crates/mixtape-verify/tests/` and `crates/mixtape-client/tests/`, and by the type
-  system: the hub's store takes only a `VerifiedRelease`, and the apply path only one of
-  those or the update already applied.
+  (or never-expiring) and unrevoked owner-signed full-scope delegation signed it within
+  its scope, as mxtp checks for itself (`crates/mixtape-client/src/scope.rs`). A
+  full-scope delegation (background sync, decision 0108) never changes the trusted owner
+  passkeys or the mxtp builds; it may carry a machine's first update and every content and
+  config change. Legacy pre-0108 routine-only delegations are retired and refused cleanly.
+  Every update's number must be higher than the last one applied and its content must
+  match the signed tree hash, whether it came from the hub or a remote. Enforced by the
+  tests in `crates/mixtape-verify/tests/` and `crates/mixtape-client/tests/`, and by the
+  type system: the hub's store takes only a `VerifiedRelease`, and the apply path only one
+  of those or the update already applied.
 - Background sync signs only with the time taken after the git lock, pushes only the
   exact commit it checked and signed (never `HEAD`), and stores the update only after the
   push, under the lock again, with the delegation still active and no other update stored

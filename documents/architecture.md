@@ -13,7 +13,7 @@ when this page and the code disagree about which crates exist or which paths it 
 | A page or form in the hub | `crates/mixtape-web/src/lib.rs` (routes), then the handler's module and `crates/mixtape-web/templates/` |
 | Saving an edit as a commit | `crates/mixtape-web/src/edit.rs` (locates the file, then the one pipeline), `crates/mixtape-fs/src/change.rs`, `crates/mixtape-git/src/lib.rs` |
 | Sign-in, sessions, passkeys | `crates/mixtape-web/src/auth.rs`, `crates/mixtape-signer/src/lib.rs`, the desktop app's browser hand-off in `crates/mixtape-web/src/app_signin.rs`; who a request is from: `crates/mixtape-tailscale/src/lib.rs` |
-| Sending an update | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/distribute/worker.rs` (background sync's rounds: check and sign under the lock, push, store; the watcher for outside commits), `crates/mixtape-web/src/delegation.rs` (background sync's full-scope delegation, pause and resume, the sync key's state), `crates/mixtape-web/src/release.rs`, `crates/mixtape-core/src/release.rs`, `crates/mixtape-fs/src/review.rs` (what an update changes, for the check before sending, routine delegation scope, and Local Mixtape), `crates/mixtape-fs/src/review/turn_on.rs` (when background sync may turn a skill on) |
+| Sending an update | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/distribute/worker.rs` (background sync's rounds: check and sign under the lock, push, store; the watcher for outside commits), `crates/mixtape-web/src/delegation.rs` (background sync's full-scope delegation, pause and resume, the sync key's state), `crates/mixtape-web/src/release.rs`, `crates/mixtape-core/src/release.rs`, `crates/mixtape-fs/src/review.rs` (what an update changes, for the check before sending and Local Mixtape) |
 | Pairing and installing on a machine | `crates/mixtape-web/src/distribute.rs`, `crates/mixtape-web/src/qr.rs` (inline SVG pairing QR code for iPhone), `crates/mixtape-web/src/clients.rs` (who a paired machine is), `crates/mixtape-web/src/install.rs`, `crates/mixtape-client/src/ssh.rs` (`mxtp machines add`) |
 | What mxtp does on a machine | `crates/mixtape-client/src/pass.rs` (one run), `crates/mixtape-client/src/self_update.rs` (swapping in the mxtp build the owner signed, with rollback), `crates/mixtape-client/src/scope.rs` (what a delegation's scope lets an update change), `crates/mixtape-client/src/clock.rs` (whether the clock can judge a delegation's expiry), `crates/mixtape-client/src/plan.rs`, `crates/mixtape-client/src/apply.rs`, `crates/mixtape-client/src/warm.rs` (what a long-lived mxtp remembers between passes, in memory only), `crates/mixtape-client/src/daemon.rs` (`mxtp daemon`: one pass at a time, every minute and when poked), `deploy/mxtp-daemon.service` (opt-in) |
 | How a machine hears of a new update at once | `crates/mixtape-web/src/events.rs` (`GET /api/events`: the newest number only), `crates/mixtape-client/src/wake.rs` (`mxtp wake`, which pokes the daemon's socket or starts a pass with a fixed command), `deploy/mxtp-wake.service` |
@@ -240,16 +240,13 @@ cross-machine memory return"). A machine never commits.
   Every client machine (`crates/mixtape-client/src/scope.rs`) cryptographically verifies
   the delegation (enforcing any signed expiry on its local clock and the owner-signed
   revocation epoch, which is the only end of a never-expiring one) and refuses a
-  delegated update that changes `owner_keys` or `client_builds`. Delegations signed before
-  0108 have the routine-only scope, which machines still enforce in full: frozen
-  `owner_keys`, `projects` and `Source` identities (failing closed if `last_sources` is
-  empty), and a diff of the new tree against `refs/mixtape/applied^{tree}` against a
-  strict path, mode (`100644`), UTF-8/NUL, shebang, extension, case-collision,
-  hook-reference, frontmatter/YAML, `placements.toml`, 1 MiB and zero-scanner-flag
-  allow-list. Any violation is refused without modifying any copy or harness. A machine
-  that refuses a delegated update waits for one the passkey signs: Machines says so, and
-  Send signs the newest content again when only the delegation signed it (decision "Send
-  signs again after an update the delegation signed").
+  delegated update that changes `owner_keys` or `client_builds`. Legacy pre-0108
+  routine-only delegations are retired: `mixtape-verify` refuses them with an actionable
+  error and the hub discards any legacy `delegation.json` on startup so the next sign-in
+  mints a fresh full-scope delegation. Any violation is refused without modifying any copy
+  or harness. A machine that refuses a delegated update waits for one the passkey signs:
+  Machines says so, and Send signs the newest content again when only the delegation
+  signed it (decision "Send signs again after an update the delegation signed").
 - The limit of that promise: the hub serves the page that asks for the tap, so a hub
   machine or account that has itself been taken over can misuse the owner's next tap.
   The passkey protects against everyone who cannot get the owner to tap; it does not
@@ -364,7 +361,7 @@ trailer it carries. `Owner` is a passkey session with its CSRF token (`Mixtape-C
 hub`); `Cli` holds a `CliAuth` (`crates/mixtape-web/src/tokens.rs`), which only
 `CliTokens::check` makes from a live token (`Mixtape-Change: cli`, plus the token's id);
 `Agent` is a built-in MCP call (`Mixtape-Change: mcp`; sent by background sync like any
-save since decision 0108, and held by a routine-only delegation).
+save since decision 0108).
 Every operation the pages and the CLI API share takes one, so the two can't drift.
 
 `Publisher` (`crates/mixtape-core/src/artifacts/mod.rs`): who is changing an artifact,
