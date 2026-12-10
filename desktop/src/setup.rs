@@ -166,26 +166,46 @@ pub fn read_public_url(text: &str) -> Option<String> {
         .and_then(|u| hub_origin(&u).ok())
 }
 
-/// Locates the `tailscale` CLI on `$PATH`, plus well-known macOS bundle/Homebrew paths
-/// when Mixtape Desktop is launched from Finder/Dock with a minimal `$PATH`.
-fn find_tailscale() -> Option<PathBuf> {
-    if let Some(bin) = process::find_on_path("tailscale") {
-        return Some(bin);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for candidate in [
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale",
-        ] {
-            let p = Path::new(candidate);
-            if fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
-                return Some(p.to_path_buf());
-            }
+#[cfg(target_os = "macos")]
+const TRUSTED_TAILSCALE_PATHS: &[&str] = &[
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+];
+
+#[cfg(target_os = "linux")]
+const TRUSTED_TAILSCALE_PATHS: &[&str] = &[
+    "/usr/bin/tailscale",
+    "/usr/local/bin/tailscale",
+    "/bin/tailscale",
+    "/usr/sbin/tailscale",
+    "/sbin/tailscale",
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const TRUSTED_TAILSCALE_PATHS: &[&str] = &[];
+
+/// Resolves `tailscale` from fixed trusted paths first, falling back to a hardened `$PATH`
+/// lookup only when no trusted path matches.
+fn find_tailscale_with<P: AsRef<Path>>(
+    trusted: &[P],
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    for candidate in trusted {
+        let p = candidate.as_ref();
+        if process::is_safe_executable(p) {
+            return Some(p.to_path_buf());
         }
     }
-    None
+    path_env.and_then(|p| process::find_in_path_var(p, "tailscale"))
+}
+
+/// Locates the `tailscale` CLI by checking fixed trusted OS locations first (macOS bundle /
+/// Homebrew paths or standard Linux system binary paths), falling back to hardened `$PATH`
+/// lookup only if none match.
+fn find_tailscale() -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    find_tailscale_with(TRUSTED_TAILSCALE_PATHS, path_env.as_deref())
 }
 
 /// Looks at this machine.
@@ -747,5 +767,64 @@ mod tests {
         );
         assert_eq!(setup_info.hub_service, ServiceState::Missing);
         assert!(!setup_info.hub_configured);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_tailscale_prefers_trusted_paths_and_refuses_unsafe_path_entries() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let trusted_dir = root.path().join("trusted");
+        let cellar_dir = root.path().join("cellar");
+        let path_safe_dir = root.path().join("path-safe");
+        let path_world_dir = root.path().join("path-world");
+        for d in [&trusted_dir, &cellar_dir, &path_safe_dir, &path_world_dir] {
+            fs::create_dir(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::set_permissions(&path_world_dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let make_bin = |path: &Path, mode: u32| {
+            fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        let path_safe_bin = path_safe_dir.join("tailscale");
+        make_bin(&path_safe_bin, 0o755);
+        make_bin(&path_world_dir.join("tailscale"), 0o755);
+
+        // 1. Trusted path (including a Homebrew-style symlink) wins over any $PATH entry.
+        let cellar_bin = cellar_dir.join("tailscale");
+        make_bin(&cellar_bin, 0o755);
+        let trusted_link = trusted_dir.join("tailscale");
+        symlink(&cellar_bin, &trusted_link).unwrap();
+
+        let path_with_safe = std::env::join_paths([&path_safe_dir]).unwrap();
+        assert_eq!(
+            find_tailscale_with(&[trusted_link.as_path()], Some(path_with_safe.as_os_str())),
+            Some(trusted_link.clone())
+        );
+
+        // 2. World-writable trusted binary is refused and falls back to safe $PATH entry.
+        fs::set_permissions(&cellar_bin, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            find_tailscale_with(&[trusted_link.as_path()], Some(path_with_safe.as_os_str())),
+            Some(path_safe_bin)
+        );
+
+        // 3. When no trusted path matches, relative and world-writable $PATH entries are refused.
+        let unsafe_path = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("relative/tailscale-dir"),
+            &path_world_dir,
+        ])
+        .unwrap();
+        let missing = root.path().join("missing/tailscale");
+        assert_eq!(
+            find_tailscale_with(&[missing.as_path()], Some(unsafe_path.as_os_str())),
+            None
+        );
     }
 }

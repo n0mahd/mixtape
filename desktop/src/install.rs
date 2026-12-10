@@ -1213,11 +1213,12 @@ pub fn render_macos_hub_plist(
 }
 
 /// Atomically writes `~/Library/LaunchAgents/dev.mxtp.hub.plist` with mode `0600`,
-/// refusing symlinks along `~/Library`, `~/Library/LaunchAgents`, `~/Library/Logs`, and
-/// the plist destination itself.
+/// refusing symlinks along `~/Library`, `~/Library/LaunchAgents`, `~/Library/Logs`,
+/// `~/Library/Logs/mixtape-hub.log`, and the plist destination itself.
 ///
 /// # Errors
-/// Returns an error if any path is invalid, a symlink is encountered, or writing fails.
+/// Returns an error if any path is invalid, a symlink or non-regular file is encountered,
+/// or writing fails.
 #[cfg(unix)]
 pub fn write_macos_hub_plist(
     home: &Path,
@@ -1232,14 +1233,32 @@ pub fn write_macos_hub_plist(
     ensure_real_dir(&agents, 0o755)?;
     ensure_real_dir(&logs, 0o755)?;
 
+    let log_path = logs.join("mixtape-hub.log");
+    match fs::symlink_metadata(&log_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "Refusing to use symlink or non-regular file for hub log {}.",
+                    log_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Couldn't inspect {}: {e}", log_path.display())),
+    }
+
     let plist_path = macos_hub_plist_path(home);
-    if let Ok(meta) = fs::symlink_metadata(&plist_path)
-        && (meta.file_type().is_symlink() || meta.is_dir())
-    {
-        return Err(format!(
-            "Refusing to overwrite symlink or directory {}.",
-            plist_path.display()
-        ));
+    match fs::symlink_metadata(&plist_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "Refusing to overwrite symlink or non-regular file {}.",
+                    plist_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Couldn't inspect {}: {e}", plist_path.display())),
     }
     let tmp = random_tmp_path(&agents);
     let mut file = OpenOptions::new()
@@ -1272,18 +1291,30 @@ pub fn write_macos_hub_plist(
     Ok(plist_path)
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_LAUNCHCTL: &str = "/bin/launchctl";
+#[cfg(target_os = "macos")]
+const MACOS_ID: &str = "/usr/bin/id";
+
 /// Installs and starts `dev.mxtp.hub` via `launchctl` on macOS.
 ///
 /// # Errors
-/// Returns an error if the plist cannot be written or `launchctl` fails to load it.
+/// Returns an error if the plist cannot be written or `launchctl` fails to load or start it.
 #[cfg(target_os = "macos")]
 pub fn enable_macos_hub_service(home: &Path, mxtp: &Path) -> Result<String, String> {
-    let Some(launchctl) = process::find_on_path("launchctl") else {
-        return Err("launchctl isn't available on this Mac.".to_owned());
-    };
-    let Some(uid) = process::output("id", &["-u"]).map(|s| s.trim().to_owned()) else {
+    let launchctl = Path::new(MACOS_LAUNCHCTL);
+    if !process::is_safe_executable(launchctl) {
+        return Err(format!("{MACOS_LAUNCHCTL} isn't available on this Mac."));
+    }
+    let id_bin = Path::new(MACOS_ID);
+    if !process::is_safe_executable(id_bin) {
+        return Err(format!("{MACOS_ID} isn't available on this Mac."));
+    }
+    let uid_out = process::run(id_bin, &["-u"], Duration::from_secs(5), &[]);
+    if !uid_out.ok {
         return Err("Couldn't determine your user ID for launchd.".to_owned());
-    };
+    }
+    let uid = uid_out.text.trim();
     if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("Unexpected user ID for launchd: {uid:?}."));
     }
@@ -1297,20 +1328,20 @@ pub fn enable_macos_hub_service(home: &Path, mxtp: &Path) -> Result<String, Stri
     let gui_domain = format!("gui/{uid}");
     let user_domain = format!("user/{uid}");
     let _ = process::run(
-        &launchctl,
+        launchctl,
         &["bootout", &format!("{gui_domain}/{label}")],
         Duration::from_secs(10),
         &[],
     );
     let _ = process::run(
-        &launchctl,
+        launchctl,
         &["bootout", &format!("{user_domain}/{label}")],
         Duration::from_secs(10),
         &[],
     );
 
     let gui_boot = process::run(
-        &launchctl,
+        launchctl,
         &["bootstrap", &gui_domain, plist_str],
         Duration::from_secs(10),
         &[],
@@ -1319,7 +1350,7 @@ pub fn enable_macos_hub_service(home: &Path, mxtp: &Path) -> Result<String, Stri
         gui_domain
     } else {
         let user_boot = process::run(
-            &launchctl,
+            launchctl,
             &["bootstrap", &user_domain, plist_str],
             Duration::from_secs(10),
             &[],
@@ -1340,12 +1371,20 @@ pub fn enable_macos_hub_service(home: &Path, mxtp: &Path) -> Result<String, Stri
     };
 
     let target = format!("{domain}/{label}");
-    let _ = process::run(
-        &launchctl,
-        &["kickstart", "-k", &target],
+    let kick = process::run(
+        launchctl,
+        &["kickstart", &target],
         Duration::from_secs(10),
         &[],
     );
+    if !kick.ok {
+        let detail = kick.text.trim();
+        return Err(if detail.is_empty() {
+            format!("Couldn't start {label} with launchctl.")
+        } else {
+            format!("Couldn't start {label} with launchctl: {detail}")
+        });
+    }
     Ok(format!("Started {label} launchd service."))
 }
 
@@ -1844,5 +1883,27 @@ mod tests {
         symlink(outside.path(), home3.path().join("Library")).unwrap();
         let err3 = write_macos_hub_plist(home3.path(), &mxtp, &cfg).unwrap_err();
         assert!(err3.contains("symlink"), "{err3}");
+
+        // Existing regular ~/Library/Logs/mixtape-hub.log is allowed.
+        let home4 = tempfile::tempdir().unwrap();
+        let logs4 = home4.path().join("Library/Logs");
+        fs::create_dir_all(&logs4).unwrap();
+        fs::write(logs4.join("mixtape-hub.log"), "existing log\n").unwrap();
+        assert!(write_macos_hub_plist(home4.path(), &mxtp, &cfg).is_ok());
+
+        // Symlink at ~/Library/Logs/mixtape-hub.log is refused.
+        let log_victim = outside.path().join("log-victim");
+        fs::write(&log_victim, "do-not-touch").unwrap();
+        fs::remove_file(logs4.join("mixtape-hub.log")).unwrap();
+        symlink(&log_victim, logs4.join("mixtape-hub.log")).unwrap();
+        let err4 = write_macos_hub_plist(home4.path(), &mxtp, &cfg).unwrap_err();
+        assert!(err4.contains("symlink"), "{err4}");
+        assert_eq!(fs::read_to_string(&log_victim).unwrap(), "do-not-touch");
+
+        // Non-regular file (directory) at ~/Library/Logs/mixtape-hub.log is refused.
+        fs::remove_file(logs4.join("mixtape-hub.log")).unwrap();
+        fs::create_dir(logs4.join("mixtape-hub.log")).unwrap();
+        let err5 = write_macos_hub_plist(home4.path(), &mxtp, &cfg).unwrap_err();
+        assert!(err5.contains("non-regular"), "{err5}");
     }
 }
