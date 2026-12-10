@@ -5,6 +5,12 @@ cassette emblem and slab wordmark kept for Home) at desktop and phone width, in 
 theme (warm paper) and the dark theme (near black), and the System / Light / Dark switch in
 the rail picks between them.
 
+For non-Hub visual gates (all equally mandatory before marking a PR Ready or merging), see:
+- [Mixtape Desktop](./desktop.md) (`desktop/` — real-display window captures + zoomed seam crops)
+- [T3 Code Overlay](./t3-overlay.md) (`t3_overlay/` — real T3 Code `t3code://app` pill & drawer captures)
+- [Public site](./site.md) (`site/` — `mxtp.dev` Light & Dark desktop/phone captures)
+- [Public docs](./docs.md) (`docs/` — `docs.mxtp.dev` `node docs/verify.mjs` captures)
+
 ## Routes
 - `GET /`
 - `GET /skills`
