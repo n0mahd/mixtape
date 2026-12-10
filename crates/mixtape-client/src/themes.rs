@@ -876,6 +876,9 @@ fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
         mod_mixtape_dir.join("mod.json"),
         mod_mixtape_dir.join("main.js"),
         mod_mixtape_dir.join("preview.svg"),
+        // Herdr 0.1.21 auto-generates these editor-typing files inside loaded mod folders.
+        mod_mixtape_dir.join("gpui-kit.d.ts"),
+        mod_mixtape_dir.join("jsconfig.json"),
         themes_dir.join(format!("{HERDR_LIGHT_SLUG}.json")),
         themes_dir.join(format!("{HERDR_DARK_SLUG}.json")),
     ];
@@ -2024,6 +2027,68 @@ mod tests {
         assert!(!rem2.settings_updated);
         assert_eq!(read_json(&settings)["theme"]["dark"], "catppuccin-mocha");
         assert_eq!(read_json(&shared)["layout"], "terminals");
+    }
+
+    #[test]
+    fn herdr_look_title_and_remove_cleans_herdr_generated_mod_typings() {
+        use std::os::unix::fs::symlink;
+
+        let layout: Value = serde_json::from_str(HERDR_LAYOUT_JSON).expect("valid layout JSON");
+        assert_eq!(layout["title"], "Mixtape");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = ThemeEnv::isolated(home);
+        let mod_dir = env.herdr_app_home.join("mods/mixtape");
+        let gpui_dts = mod_dir.join("gpui-kit.d.ts");
+        let jsconfig = mod_dir.join("jsconfig.json");
+
+        // Auto-generated Herdr 0.1.21 mod typing files and mods/mixtape/ dir are removed.
+        apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap();
+        fs::write(&gpui_dts, "// generated\n").unwrap();
+        fs::write(&jsconfig, "{}\n").unwrap();
+
+        let rem = remove_app(&env, ThemeApp::HerdrDesktop).unwrap();
+        assert!(rem.files_removed.contains(&gpui_dts));
+        assert!(rem.files_removed.contains(&jsconfig));
+        assert!(!gpui_dts.exists() && !jsconfig.exists());
+        assert!(
+            !mod_dir.exists(),
+            "mods/mixtape/ must be removed once Herdr-generated typing files are cleaned"
+        );
+
+        // Symlinked gpui-kit.d.ts or jsconfig.json must be refused before deleting anything.
+        let outside = home.join("outside.txt");
+        fs::write(&outside, "keep\n").unwrap();
+        for name in ["gpui-kit.d.ts", "jsconfig.json"] {
+            apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap();
+            let link = mod_dir.join(name);
+            symlink(&outside, &link).unwrap();
+            let err = remove_app(&env, ThemeApp::HerdrDesktop).unwrap_err();
+            assert!(err.contains("symlink"), "{name} remove: {err}");
+            assert!(
+                outside.is_file(),
+                "{name} symlink target must remain untouched"
+            );
+            assert!(
+                mod_dir.join("mod.json").is_file(),
+                "{name} pre-flight refusal must not remove managed files"
+            );
+            fs::remove_file(&link).unwrap();
+        }
+
+        // Unknown user files in mods/mixtape/ stay untouched (keeping the non-empty directory).
+        let user_note = mod_dir.join("notes.txt");
+        fs::write(&gpui_dts, "// generated\n").unwrap();
+        fs::write(&jsconfig, "{}\n").unwrap();
+        fs::write(&user_note, "my note\n").unwrap();
+        let rem2 = remove_app(&env, ThemeApp::HerdrDesktop).unwrap();
+        assert!(rem2.files_removed.contains(&gpui_dts));
+        assert!(rem2.files_removed.contains(&jsconfig));
+        assert!(!gpui_dts.exists() && !jsconfig.exists());
+        assert!(!mod_dir.join("mod.json").exists());
+        assert_eq!(fs::read_to_string(&user_note).unwrap(), "my note\n");
+        assert!(mod_dir.is_dir());
     }
 
     #[test]

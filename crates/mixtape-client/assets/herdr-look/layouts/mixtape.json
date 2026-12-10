@@ -1,5 +1,6 @@
 {
   "id": "root",
+  "title": "Mixtape",
   "type": "column",
   "resizable": false,
   "options": {
