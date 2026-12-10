@@ -11,6 +11,8 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(unix)]
+use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::PermissionsExt as _;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions, Permissions as CapPermissions};
 
@@ -142,13 +144,19 @@ pub fn write_in_dir(
     ));
     let mut opts = CapOpenOptions::new();
     opts.write(true).create_new(true);
+    #[cfg(unix)]
+    #[allow(
+        clippy::verbose_bit_mask,
+        reason = "octal permission mask 0o077 is clearer than trailing_zeros"
+    )]
+    if mode.is_some_and(|m| m & 0o077 == 0) {
+        // Create owner-only at open() time so private content never has a world-readable
+        // creation window; apply final mode (e.g. 0400 or 0444) after writing so write_all
+        // always succeeds.
+        opts.mode(0o600);
+    }
     let result = (|| {
         let mut f = dir.open_with(&tmp, &opts)?;
-        // Tighten to owner-only before writing private content; apply final mode (e.g.
-        // 0444 read-only blobs) after writing so write_all always succeeds.
-        if mode.is_some_and(|m| m.trailing_zeros() >= 6) {
-            f.set_permissions(CapPermissions::from_mode(0o600))?;
-        }
         f.write_all(bytes)?;
         if let Some(m) = mode {
             f.set_permissions(CapPermissions::from_mode(m))?;
@@ -334,5 +342,13 @@ mod tests {
             0o444
         );
         assert_eq!(read_capped(&blob, 8).unwrap(), b"readonly");
+
+        write_in_dir(&dir, "owner-ro.bin", b"private-ro", Some(0o400)).unwrap();
+        let owner_ro = sub.join("owner-ro.bin");
+        assert_eq!(
+            fs::metadata(&owner_ro).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(read_capped(&owner_ro, 10).unwrap(), b"private-ro");
     }
 }

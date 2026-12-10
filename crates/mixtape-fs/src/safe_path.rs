@@ -10,6 +10,58 @@ use serde_json::{Map, Value};
 
 use crate::atomic::{read_capped_from, write_atomic};
 
+fn validate_relative_components<'a>(
+    anchor: &Path,
+    target: &'a Path,
+    expect_dir: bool,
+) -> io::Result<Vec<&'a std::ffi::OsStr>> {
+    let rel = target.strip_prefix(anchor).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "internal path error: {} is outside {}",
+                target.display(),
+                anchor.display()
+            ),
+        )
+    })?;
+    let mut comps = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => comps.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "internal path error: {} contains parent traversal",
+                        target.display()
+                    ),
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "internal path error: {} contains root or prefix component",
+                        target.display()
+                    ),
+                ));
+            }
+        }
+    }
+    if comps.is_empty() && !expect_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a directory, not a regular file; refusing to modify it",
+                anchor.display()
+            ),
+        ));
+    }
+    Ok(comps)
+}
+
 /// Verifies that `target` lies inside `anchor` and that neither `anchor` nor any existing
 /// component along `anchor..=target` is a symlink or wrong file type.
 ///
@@ -21,16 +73,11 @@ use crate::atomic::{read_capped_from, write_atomic};
 /// `target` is outside `anchor`, a component along the path is a symlink or has the wrong
 /// file type, or `symlink_metadata` fails with an error other than `NotFound`.
 pub fn check_no_symlinks_along(anchor: &Path, target: &Path, expect_dir: bool) -> io::Result<bool> {
-    let rel = target.strip_prefix(anchor).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "internal path error: {} is outside {}",
-                target.display(),
-                anchor.display()
-            ),
-        )
-    })?;
+    // Validate every component of `rel` up front before touching the filesystem so a
+    // missing anchor or non-existent intermediate directory can never short-circuit past
+    // `..` traversal or root/prefix components.
+    let comps = validate_relative_components(anchor, target, expect_dir)?;
+
     let mut cur = anchor.to_path_buf();
     match fs::symlink_metadata(&cur) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -53,26 +100,7 @@ pub fn check_no_symlinks_along(anchor: &Path, target: &Path, expect_dir: bool) -
         Err(e) => return Err(e),
     }
 
-    let comps: Vec<_> = rel.components().collect();
-    if comps.is_empty() && !expect_dir {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{} is a directory, not a regular file; refusing to modify it",
-                cur.display()
-            ),
-        ));
-    }
     for (idx, comp) in comps.iter().enumerate() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "internal path error: {} contains parent traversal",
-                    target.display()
-                ),
-            ));
-        }
         cur.push(comp);
         let is_last = idx + 1 == comps.len();
         match fs::symlink_metadata(&cur) {
@@ -296,5 +324,85 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
         assert_eq!(parsed["theme"], "mixtape");
         assert_eq!(parsed["mode"], "dark");
+    }
+
+    #[test]
+    fn check_no_symlinks_along_rejects_traversal_past_missing_dirs_and_missing_anchor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let anchor = tmp.path().join("anchor");
+        fs::create_dir_all(&anchor).unwrap();
+
+        // Missing intermediate component before `..` must still be rejected.
+        assert_eq!(
+            check_no_symlinks_along(&anchor, &anchor.join("missing/../../escape.json"), false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            check_no_symlinks_along(&anchor, &anchor.join("missing/../../escape"), true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Missing anchor itself must still reject `..` traversal and empty non-dir target.
+        let missing_anchor = tmp.path().join("does-not-exist");
+        assert_eq!(
+            check_no_symlinks_along(
+                &missing_anchor,
+                &missing_anchor.join("../escape.json"),
+                false
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            check_no_symlinks_along(
+                &missing_anchor,
+                &missing_anchor.join("sub/../../escape.json"),
+                false
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            check_no_symlinks_along(&missing_anchor, &missing_anchor, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!check_no_symlinks_along(&missing_anchor, &missing_anchor, true).unwrap());
+    }
+
+    #[test]
+    fn patch_json_object_atomic_refuses_to_create_directories_outside_anchor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let anchor = tmp.path().join("anchor");
+        fs::create_dir_all(&anchor).unwrap();
+
+        let outside_dir = tmp.path().join("escaped_dir");
+        let escape_via_missing = anchor.join("missing/../../escaped_dir/escape.json");
+        let err = patch_json_object_atomic(&anchor, &escape_via_missing, 4096, |map| {
+            map.insert("pwned".into(), Value::Bool(true));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside_dir.exists());
+
+        let missing_anchor = tmp.path().join("missing_anchor");
+        let escape_from_missing_anchor = missing_anchor.join("../escaped_dir/escape.json");
+        let err =
+            patch_json_object_atomic(&missing_anchor, &escape_from_missing_anchor, 4096, |map| {
+                map.insert("pwned".into(), Value::Bool(true));
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside_dir.exists());
+        assert!(!missing_anchor.exists());
     }
 }
