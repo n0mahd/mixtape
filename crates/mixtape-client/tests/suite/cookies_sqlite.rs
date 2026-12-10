@@ -4,41 +4,10 @@
 //! rows after `ALTER TABLE ADD COLUMN`, `INTEGER PRIMARY KEY` as the rowid, and Firefox's
 //! `moz_cookies` read through `firefox::read`. Values are made-up stand-ins.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
+use crate::common::sqlite;
 use mixtape_client::cookies::sqlite::{Db, SqlError, Value, wal_path};
-
-/// Runs `sql` (and dot-commands, one per line) in the `sqlite3` CLI on `db`, or None
-/// when the CLI isn't installed.
-fn sqlite(db: &Path, sql: &str) -> Option<()> {
-    use std::io::Write as _;
-    let script: String = sql.lines().flat_map(|l| [l.trim(), "\n"]).collect();
-    let child = Command::new("sqlite3")
-        .arg("-bail")
-        .arg(db)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-    let out = match child.and_then(|mut c| {
-        c.stdin.take().unwrap().write_all(script.as_bytes())?;
-        c.wait_with_output()
-    }) {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("note: sqlite3 isn't installed; this test is skipped");
-            return None;
-        }
-        Err(e) => panic!("sqlite3: {e}"),
-    };
-    assert!(
-        out.status.success(),
-        "sqlite3 failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Some(())
-}
 
 const MOZ: &str = "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0, sameSite INTEGER DEFAULT 0, rawSameSite INTEGER DEFAULT 0, schemeMap INTEGER DEFAULT 0, CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes));";
 

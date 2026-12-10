@@ -557,6 +557,7 @@ pub fn process_request_owned(
 
 /// Executes one helper request against an explicit `vault_path` (`0600` file in existing
 /// `0700` dir, `O_NOFOLLOW`), re-validating origin & RP-ID inside the helper boundary.
+#[cfg(not(unix))]
 #[must_use]
 pub fn process_request(vault_path: &Path, req: &HelperRequest) -> HelperResponse {
     match process_request_inner(vault_path, None, req) {

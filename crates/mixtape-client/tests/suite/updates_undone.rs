@@ -13,126 +13,21 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::common::{Key, World, git, signed};
-use mixtape_client::pass::{self, Fetched};
-
-fn kept_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            let m = fs::symlink_metadata(&p).unwrap();
-            if m.is_dir() {
-                stack.push(p);
-            } else if m.is_file()
-                && m.len() == needle.len() as u64
-                && fs::read(&p).is_ok_and(|b| b == needle)
-            {
-                out.push(p);
-            }
-        }
-    }
-    out
-}
-
-fn writable(path: &Path) {
-    let mode = fs::metadata(path).unwrap().permissions().mode();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
-}
-
-fn said(pass: &pass::Pass) -> String {
-    [&pass.lines, &pass.problems, &pass.summary]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn bump(w: &mut World, n: u64) {
-    w.change_knowledge(&[(
-        "skills/alpha/SKILL.md",
-        Some(&format!("---\nname: alpha\n---\nv{n}\n")),
-    )]);
-}
+use crate::common::{Key, World, arm_git_step, git, kept_holding, said, signed, writable};
+use mixtape_client::pass;
 
 fn readable(w: &World, skill: &str) -> bool {
     fs::read(w.home().join(format!(".claude/skills/{skill}/SKILL.md"))).is_ok()
 }
 
-fn offline(w: &World) -> pass::Pass {
-    pass::run(
-        &w.paths,
-        &w.config,
-        &w.state,
-        Fetched::Unreachable("offline".into()),
-        &mixtape_client::sources::NoHub,
-        false,
-        1,
-    )
-}
-
 // ------------------------------------------------------------ in a child process
 
-/// Runs the ignored test `name` of this binary again in a child process whose `git` runs
-/// `$MIXTAPE_STEP_DIR/hook` once, before the first git command naming one of the words in
-/// `$MIXTAPE_STEP_DIR/on`, after the child writes `$MIXTAPE_STEP_DIR/arm`.
 fn at_git_step(name: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let real = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
-    let bin = dir.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let wrapper = format!(
-        "#!/bin/sh\nd=\"$MIXTAPE_STEP_DIR\"\nif [ -e \"$d/arm\" ]; then\n  for a in \"$@\"; do\n    \
-         if grep -qxF -- \"$a\" \"$d/on\"; then rm -f \"$d/arm\"; sh \"$d/hook\" >&2; break; fi\n  \
-         done\nfi\nexec {} \"$@\"\n",
-        real.trim()
-    );
-    fs::write(bin.join("git"), wrapper).unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let exact = format!("suite::updates_undone::{name}");
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args([
-            exact.as_str(),
-            "--exact",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("PATH", path)
-        .env("MIXTAPE_STEP_DIR", dir.path())
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success() && text.contains("1 passed"), "{text}");
-    assert!(
-        !dir.path().join("arm").exists(),
-        "the step never came: {text}"
-    );
+    common::at_git_step("updates_undone", name);
 }
 
 fn arm(on: &[&str], hook: &str) -> bool {
-    let Some(dir) = std::env::var_os("MIXTAPE_STEP_DIR").map(PathBuf::from) else {
-        return false;
-    };
-    fs::write(dir.join("on"), on.join("\n") + "\n").unwrap();
-    fs::write(dir.join("hook"), hook).unwrap();
-    fs::write(dir.join("arm"), "").unwrap();
-    true
+    arm_git_step(on, hook, false).is_some()
 }
 
 /// Item 1: a save into the new tree of a checkout that then fails is kept.
@@ -147,7 +42,7 @@ fn in_child_a_save_in_a_failed_checkouts_new_tree() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);
-    bump(&mut w, 2);
+    w.bump(2);
     let target = w.home().join(".claude/skills/gamma/agent-notes.md");
     let lock = w.copy("knowledge/.git/refs/mixtape/applied.lock");
     // After the new tree's files are written: a save into it, and recording the commit fails.
@@ -273,9 +168,9 @@ fn a_checkout_killed_before_it_began_is_undone_offline() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);
-    bump(&mut w, 2);
+    w.bump(2);
     killed_before_the_checkout(&w);
-    let pass = offline(&w);
+    let pass = w.offline();
     assert!(
         readable(&w, "alpha") && readable(&w, "gamma"),
         "{}",
@@ -292,7 +187,7 @@ fn a_checkout_killed_before_its_commit_was_recorded_is_undone() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);
-    bump(&mut w, 2);
+    w.bump(2);
     let copy = killed_before_the_checkout(&w);
     let commit = w.sources[0].commit.as_str().to_owned();
     git(
@@ -305,7 +200,7 @@ fn a_checkout_killed_before_its_commit_was_recorded_is_undone() {
         ],
     );
     git(&copy, &["checkout", "-q", "--force", "--detach", &commit]);
-    let pass = offline(&w);
+    let pass = w.offline();
     assert!(readable(&w, "alpha"), "{}", said(&pass));
     let online = w.apply(2, &key);
     assert_eq!(online.report.kept, [], "{}", said(&online));
@@ -376,7 +271,7 @@ fn an_older_copys_baseline_is_mxtps_own_checkout_not_a_branch() {
     git(&link, &["commit", "-qam", "mine"]);
     git(&link, &["checkout", "-q", "--detach", "HEAD~1"]);
     git(&link, &["checkout", "-q", "mine"]);
-    bump(&mut w, 2);
+    w.bump(2);
     let pass = w.run(&signed(&w.manifest(2, &[&key]), &key), false);
     assert_eq!(
         kept_holding(&w.paths.replaced, b"MY BRANCH COMMIT\n").len(),
@@ -401,7 +296,7 @@ fn an_older_copy_with_an_expired_reflog_is_compared_with_the_merge_base() {
     writable(&skill);
     fs::write(&skill, "EXPIRED REFLOG COMMIT\n").unwrap();
     git(&link, &["commit", "-qam", "mine"]);
-    bump(&mut w, 2);
+    w.bump(2);
     let pass = w.run(&signed(&w.manifest(2, &[&key]), &key), false);
     assert_eq!(
         kept_holding(&w.paths.replaced, b"EXPIRED REFLOG COMMIT\n").len(),

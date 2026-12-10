@@ -5,16 +5,9 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use crate::common::{Key, World, exists, link};
-use mixtape_client::{desired, plan};
 use mixtape_core::kernel::HarnessKind;
 
 const OFF_FOR_OPENCODE: &str = "[global.alpha]\noff = [\"open-code\"]\n";
-
-/// The plan for the world's local copies as they stand.
-fn plan_now(w: &World) -> plan::Plan {
-    let d = desired::read(Some(&w.copy("knowledge")), Some(&w.copy("public-skills")));
-    plan::plan(w.home(), &d, std::slice::from_ref(&w.paths.sources))
-}
 
 #[test]
 fn a_skill_off_for_opencode_goes_in_codexs_own_folder_and_comes_back() {
@@ -37,7 +30,7 @@ fn a_skill_off_for_opencode_goes_in_codexs_own_folder_and_comes_back() {
         w.copy("knowledge/skills/gamma"),
         "skills that aren't off stay where they were"
     );
-    assert!(plan_now(&w).switches.is_empty(), "nobody to switch off");
+    assert!(w.plan_now().switches.is_empty(), "nobody to switch off");
 
     // On again: back in the shared folder, and gone from Codex's own.
     w.change_knowledge(&[("mixtape/placements.toml", None)]);
@@ -65,7 +58,7 @@ fn an_unwanted_reader_with_a_setting_is_switched_off() {
     assert!(exists(&h.join(".claude/skills/alpha")));
     assert!(exists(&h.join(".codex/skills/alpha")));
     assert!(!exists(&h.join(".agents/skills/alpha")));
-    let switches = plan_now(&w).switches;
+    let switches = w.plan_now().switches;
     assert_eq!(switches.len(), 1, "{switches:?}");
     assert_eq!(switches[0].kind, HarnessKind::OpenCode);
     let file = h.join(".config/opencode/opencode.jsonc");

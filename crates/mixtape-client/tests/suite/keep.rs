@@ -252,13 +252,6 @@ fn a_settings_file_in_its_own_layout_is_kept_before_mixtape_lays_it_out() {
     );
 }
 
-/// The plan for the world's local copies as they stand.
-fn plan_now(w: &World) -> mixtape_client::plan::Plan {
-    let d =
-        mixtape_client::desired::read(Some(&w.copy("knowledge")), Some(&w.copy("public-skills")));
-    mixtape_client::plan::plan(w.home(), &d, std::slice::from_ref(&w.paths.sources))
-}
-
 fn apply_now(w: &World, plan: &mixtape_client::plan::Plan) -> Vec<String> {
     let keeper = mixtape_client::keep::Keeper::new(&w.paths.replaced, w.home(), 1);
     mixtape_client::apply::apply(plan, w.home(), &keeper).failed
@@ -396,7 +389,7 @@ fn a_hook_file_changed_after_planning_its_removal_stays() {
         &keeper,
     );
     assert_eq!(synced.refused, None);
-    let plan = plan_now(&w);
+    let plan = w.plan_now();
     assert!(
         plan.actions.iter().any(|a| matches!(
             a,
@@ -437,7 +430,7 @@ fn an_adopted_folder_keeps_a_copy_only_as_planned() {
     let alpha = w.home().join(".claude/skills/alpha");
     fs::remove_file(&alpha).unwrap();
     write(&alpha.join("SKILL.md"), "---\nname: alpha\n---\n");
-    let plan = plan_now(&w);
+    let plan = w.plan_now();
     let adopt = plan
         .actions
         .iter()

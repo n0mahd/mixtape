@@ -545,12 +545,6 @@ impl Db {
             .map_or(0, |v| i64::from(v.cast_signed()))
     }
 
-    /// Whether the database has a table called `name`.
-    #[must_use]
-    pub fn has_table(&self, name: &str) -> bool {
-        self.table(name).is_ok()
-    }
-
     /// Every row of `table`.
     ///
     /// # Errors

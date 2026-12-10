@@ -5,10 +5,9 @@
 use crate::common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::common::{Key, World, harness_files, snapshot, write};
+use crate::common::{Key, World, harness_files, snapshot, writable as make_writable, write};
 use mixtape_client::keep::Keeper;
 use mixtape_client::plan::Action;
 use mixtape_client::{apply, desired, plan};
@@ -18,13 +17,6 @@ fn expand(w: &World, shown: &str) -> PathBuf {
     shown
         .strip_prefix("~/")
         .map_or_else(|| PathBuf::from(shown), |rest| w.home().join(rest))
-}
-
-/// Gives the file (through a link too) its owner's write bit, as a copy made by an older
-/// mxtp had.
-fn make_writable(path: &Path) {
-    let mode = fs::metadata(path).unwrap().permissions().mode();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
 }
 
 #[test]

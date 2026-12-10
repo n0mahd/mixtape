@@ -633,6 +633,7 @@ fn utc_date_ymd(unix_secs: u64) -> String {
 }
 
 /// Builds the prompt handed to the headless agent for one dreaming pass.
+#[cfg(test)]
 #[must_use]
 pub fn build_prompt(mode: DreamMode, sessions_scanned: u32) -> String {
     build_prompt_with_context(mode, sessions_scanned, None, None)
