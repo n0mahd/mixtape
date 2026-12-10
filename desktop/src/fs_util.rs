@@ -2,7 +2,7 @@
 //! file writers for Mixtape Desktop.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -170,4 +170,52 @@ pub(crate) fn write_atomic_file(
         return Err(format!("Couldn't write {}: {e}", path.display()));
     }
     Ok(())
+}
+
+/// Reads a regular, non-symlink file up to `max_bytes` bytes (using `O_NOFOLLOW` on Unix
+/// to prevent symlink races). Returns `None` if the file is missing, a symlink,
+/// non-regular, larger than `max_bytes`, or unreadable.
+#[must_use]
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() || lmeta.len() > max_bytes {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+/// Returns `true` iff `path` is an existing, regular, non-symlink, non-empty file.
+#[must_use]
+pub(crate) fn is_non_empty_regular_file(path: &Path) -> bool {
+    let Ok(lmeta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() || lmeta.len() == 0 {
+        return false;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let Ok(file) = opts.open(path) else {
+        return false;
+    };
+    file.metadata()
+        .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
 }

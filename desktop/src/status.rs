@@ -358,6 +358,7 @@ project_roots = ["~/Projects"]
                 "allow-set-t3-overlay",
                 "allow-apply-app-theme",
                 "allow-remove-app-theme",
+                "allow-connect-local-hub",
             ]
         );
         for forbidden in [

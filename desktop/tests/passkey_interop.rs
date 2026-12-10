@@ -526,7 +526,8 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
             "allow-launch-cookie-browser",
             "allow-set-t3-overlay",
             "allow-apply-app-theme",
-            "allow-remove-app-theme"
+            "allow-remove-app-theme",
+            "allow-connect-local-hub"
         ])
     );
     let remote_urls = hub_cap["remote"]["urls"].as_array().unwrap();

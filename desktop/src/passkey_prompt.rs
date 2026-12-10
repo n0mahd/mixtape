@@ -184,6 +184,15 @@ pub fn cancel_if_id(prompt_id: u64, reason: &str) -> bool {
     )
 }
 
+/// Returns whether a native passkey PIN prompt modal is currently active.
+#[must_use]
+pub fn is_active() -> bool {
+    ACTIVE_PROMPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
 /// Returns the active prompt's non-secret metadata for the local `passkey-prompt` window.
 ///
 /// # Errors
