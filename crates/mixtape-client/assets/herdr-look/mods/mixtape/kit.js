@@ -181,7 +181,7 @@ export function palette(t) {
     dangerHover: "#C93227",
     dangerFg: "#FFFFFF",
     laneCyan: "#1A6F82",
-    laneAmber: "#B87500",
+    laneAmber: "#855300",
     laneGreen: "#1F7546",
     laneRed: "#BA2A20",
     tintCyan: "#1A6F821A",

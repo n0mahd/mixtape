@@ -353,7 +353,7 @@ export class MixtapeTabs {
     const cardGaps = (layoutOptions().pane_gaps ?? "8") !== "off";
     const needLeftMargin = Boolean(sidebar?.hidden) || cardGaps;
     const leftMargin = findNode(root, "sheet-left-margin");
-    if (leftMargin && Boolean(leftMargin.hidden) === needLeftMargin) {
+    if (!checking() && leftMargin && Boolean(leftMargin.hidden) === needLeftMargin) {
       run(needLeftMargin ? "layout.show" : "layout.hide", { id: "sheet-left-margin" });
     }
 
@@ -539,6 +539,7 @@ export class MixtapeTabs {
               .accessibility_label("Close tab")
               .tooltip("Close tab")
               .on_mouse_down("left", stop)
+              .on_mouse_up("left", stop)
               .on_click((_e, cx) => {
                 cx.stop_propagation();
                 run("tab.close", { id: c.id });

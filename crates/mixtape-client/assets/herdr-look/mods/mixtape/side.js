@@ -1106,7 +1106,7 @@ function labelsFor(list) {
       leads.set(pane.tab, pane);
     }
   }
-  const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
+  const tabs = new Map(spaces().flatMap((s) => s.tabs ?? []).map((tab) => [tab.id, tab]));
   const counts = new Map();
   for (const a of list) counts.set(a.tab, (counts.get(a.tab) ?? 0) + 1);
   const labels = new Map();
@@ -1313,14 +1313,14 @@ class AgentList {
     for (const a of list) {
       const status = a.status === "done" ? "idle" : a.status;
       const previous = this.changed[a.address];
-      if ((previous?.s ?? previous?.status) === status) continue;
+      if (previous && typeof previous.at === "number" && (previous.s ?? previous.status) === status) continue;
       this.changed[a.address] = { s: status, at: now };
       dirty = true;
     }
     if (!dirty) return;
     const addresses = new Set(list.map((a) => a.address));
     for (const [address, entry] of Object.entries(this.changed)) {
-      if (!addresses.has(address) && now - entry.at > 30 * 86400000) {
+      if (!addresses.has(address) && (typeof entry?.at !== "number" || now - entry.at > 30 * 86400000)) {
         delete this.changed[address];
       }
     }
@@ -1341,7 +1341,7 @@ class AgentList {
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
       cx.notify();
     };
-    const duration = age(now - this.changed[a.address].at);
+    const duration = age(now - (this.changed[a.address]?.at ?? now));
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
     const pic = appIcon(a.program, 15, P);
     const full = byPriority || a.pinned;
@@ -1571,7 +1571,7 @@ class AgentList {
       top.sort(
         (a, b) =>
           urgency(b.state) - urgency(a.state) ||
-          this.changed[b.agent.address].at - this.changed[a.agent.address].at ||
+          (this.changed[b.agent.address]?.at ?? now) - (this.changed[a.agent.address]?.at ?? now) ||
           b.agent.seq - a.agent.seq,
       );
     }
@@ -2160,9 +2160,9 @@ export class MixtapeSide {
         height: 326,
         props: { part: "menu", menu: "machines" },
       });
-    const { app, mode } = updates();
+    const { app, mode } = updates() ?? {};
     const hasUpdate = Boolean(
-      app.ready || (app.available && !(mode === "auto" && app.downloading)),
+      app?.ready || (app?.available && !(mode === "auto" && app?.downloading)),
     );
     const settingsBtn = keycap(
       P,

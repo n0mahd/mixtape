@@ -977,7 +977,7 @@ fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
     if let Some(mut main_state) = loaded_main_state
         && clear_herdr_mixtape_theme(&mut main_state.map)
     {
-        let _ = write_settings_if_changed(
+        settings_updated |= write_settings_if_changed(
             anchor,
             &main_state_path,
             &main_state.map,
@@ -2159,6 +2159,20 @@ mod tests {
         assert!(!rem2.settings_updated);
         assert_eq!(read_json(&settings)["theme"]["dark"], "catppuccin-mocha");
         assert_eq!(read_json(&shared)["layout"], "terminals");
+
+        // Clearing ONLY a legacy Mixtape theme from layouts/.state/main.json still reports
+        // settings_updated = true while preserving unrelated state keys.
+        fs::write(
+            &main_state,
+            "{\n  \"theme\": \"mixtape-dark\",\n  \"file\": { \"id\": \"root\" }\n}\n",
+        )
+        .unwrap();
+        let rem3 = remove_app(&env, ThemeApp::HerdrDesktop).unwrap();
+        assert_eq!(rem3.files_removed, Vec::<PathBuf>::new());
+        assert!(rem3.settings_updated);
+        let main_state_rem3 = read_json(&main_state);
+        assert!(main_state_rem3.get("theme").is_none());
+        assert_eq!(main_state_rem3["file"]["id"], "root");
     }
 
     #[test]
