@@ -291,7 +291,7 @@ fn inside_code_fence(line: &str, fence: &mut Option<Fence>) -> bool {
         if depth == open.quote_depth {
             if let Some(trimmed) = strip_up_to_3_spaces(cursor) {
                 let run = trimmed.bytes().take_while(|&b| b == open.ch).count();
-                if run >= open.len && trimmed[run..].trim().is_empty() {
+                if run >= open.len && trimmed[run..].bytes().all(|b| matches!(b, b' ' | b'\t')) {
                     *fence = None;
                 }
             }
@@ -1251,6 +1251,15 @@ mod tests {
         clean("> ```markdown\n>\t  ```\n> <script>inside</script>\n> ``` ");
         clean("> ```markdown\n   >\t ```\n> <script>inside</script>\n> ``` ");
         clean("```markdown\n\t```\n<script>inside</script>\n```\n");
+        // CommonMark §4.5: closing fences allow ONLY ASCII spaces/tabs after them; Unicode
+        // whitespace (e.g. U+00A0, U+3000, U+000C) must NOT close a fence and flip polarity.
+        for nbsp_bypass in [
+            "```html\n```\u{00A0}\n```\n<script>alert(1)</script>",
+            "```html\n```\u{3000}\n```\n<script>alert(1)</script>",
+            "```html\n```\u{000C}\n```\n<script>alert(1)</script>",
+        ] {
+            assert_eq!(md(nbsp_bypass), vec![MARKUP], "{nbsp_bypass:?}");
+        }
         // Valid blockquoted fences (including <= 3 columns after tab expansion) stay clean.
         clean("> ```html\n> <script>safe</script>\n> ``` ");
         clean(">\t```html\n> <script>safe</script>\n> ``` ");
