@@ -1963,6 +1963,20 @@ mod tests {
     }
 
     #[test]
+    fn herdr_tabs_renders_multicolor_mixtape_mark_via_image() {
+        assert!(
+            HERDR_MOD_TABS_JS.contains(
+                "panelSegment(\"mixtape\", \"Mixtape\", \"mods/mixtape/mark.svg\", true)"
+            ),
+            "tabs.js must render the multi-color Mixtape panel icon via image()"
+        );
+        assert!(
+            HERDR_MOD_TABS_JS.contains("image(iconPath).w(14).h(14).flex_none()"),
+            "tabs.js panelSegment must use image() for multi-color icons"
+        );
+    }
+
+    #[test]
     fn utc_millis_formatter_produces_valid_rfc3339_timestamps() {
         assert_eq!(
             format_utc_millis(Duration::ZERO),

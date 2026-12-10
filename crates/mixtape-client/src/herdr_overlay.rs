@@ -464,6 +464,16 @@ mod tests {
             HERDR_OVERLAY_CORE_JS,
             include_str!("../assets/overlay-core.js")
         );
+
+        // Multi-color cassette mark must render via GPUI `image()` rather than monochrome `svg()`.
+        assert!(
+            !HERDR_OVERLAY_MAIN_JS.contains("svg(\"mods/mixtape-overlay/mark.svg\")"),
+            "main.js must not render multi-color mark.svg with monochrome svg()"
+        );
+        assert!(
+            HERDR_OVERLAY_MAIN_JS.contains("image(\"mods/mixtape-overlay/mark.svg\")"),
+            "main.js must render mark.svg with image()"
+        );
     }
 
     #[test]

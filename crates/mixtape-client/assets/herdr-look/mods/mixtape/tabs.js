@@ -645,7 +645,7 @@ export class MixtapeTabs {
     const showChanges = panelIcons && enabled.includes("changes");
     const showMixtape = panelIcons && hasMixtapePanel;
 
-    const panelSegment = (id, textLabel, iconPath) => {
+    const panelSegment = (id, textLabel, iconPath, multiColor = false) => {
       const on = Boolean(panel && !panel.hidden && body?.active === id);
       return h_flex()
         .id(`panel-${id}`)
@@ -682,7 +682,11 @@ export class MixtapeTabs {
         )
         .on_mouse_down("left", stop)
         .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx))
-        .child(svg(iconPath).size(13).flex_none())
+        .child(
+          multiColor
+            ? image(iconPath).w(14).h(14).flex_none()
+            : svg(iconPath).size(13).flex_none(),
+        )
         .when(panelLabels, (el) => el.child(div().relative().child(textLabel)));
     };
 
@@ -796,7 +800,7 @@ export class MixtapeTabs {
                     g.child(panelSegment("changes", "Changes", "mods/changes/changes.svg")),
                   )
                   .when(showMixtape, (g) =>
-                    g.child(panelSegment("mixtape", "Mixtape", "mods/mixtape/mark.svg")),
+                    g.child(panelSegment("mixtape", "Mixtape", "mods/mixtape/mark.svg", true)),
                   ),
                 { h: 30, px: 3, rounded: 7 },
               ),

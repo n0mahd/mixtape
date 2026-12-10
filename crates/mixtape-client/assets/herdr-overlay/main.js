@@ -4,7 +4,7 @@
 // running local overlay daemon via `<home>/.local/state/mixtape-client/run/overlay-session.json`.
 // Zero `globalThis` top-level side effects so Herdr hot-reloads cleanly on save.
 
-import { View, div, svg, PathBuilder, Background } from "gpui-kit";
+import { View, div, image, PathBuilder, Background } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle, Input, InputState, TextView } from "gpui-base";
 import {
   checking,
@@ -262,7 +262,7 @@ function well(P, child, opts = {}) {
     .child(child);
 }
 
-function chip(P, text, tone = "muted") {
+function chip(P, text, tone = "muted", opts = {}) {
   let bg = P.well;
   let border = P.wellBorder;
   let fg = P.muted;
@@ -285,6 +285,8 @@ function chip(P, text, tone = "muted") {
   }
   return h_flex()
     .flex_none()
+    .min_w(0)
+    .overflow_hidden()
     .h(18)
     .px(6)
     .items_center()
@@ -295,7 +297,13 @@ function chip(P, text, tone = "muted") {
     .text_size(10.5)
     .font_medium()
     .text_color(fg)
-    .child(String(text));
+    .child(
+      div()
+        .min_w(0)
+        .max_w(opts.maxW ?? 140)
+        .truncate()
+        .child(String(text)),
+    );
 }
 
 function toggleSwitch(P, id, checked, disabled, onClick) {
@@ -1068,10 +1076,12 @@ export default class MixtapeOverlayMod extends View {
 
     return h_flex()
       .w_full()
-      .h(42)
+      .min_w(0)
       .px(10)
+      .py(7)
       .gap(6)
       .flex_none()
+      .flex_wrap()
       .items_center()
       .justify_between()
       .bg(P.surfaceHead)
@@ -1080,11 +1090,13 @@ export default class MixtapeOverlayMod extends View {
       .child(
         h_flex()
           .items_center()
-          .gap(7)
+          .gap(6)
           .min_w(0)
-          .child(svg("mods/mixtape-overlay/mark.svg").size(18).flex_none())
+          .overflow_hidden()
+          .child(image("mods/mixtape-overlay/mark.svg").w(18).h(18).flex_none())
           .child(
             div()
+              .flex_none()
               .text_size(12.5)
               .font_bold()
               .text_color(P.ink)
@@ -1094,9 +1106,11 @@ export default class MixtapeOverlayMod extends View {
             h_flex()
               .id("mx-status-pill")
               .h(20)
-              .px(7)
-              .gap(5)
+              .px(6)
+              .gap(4)
               .flex_none()
+              .min_w(0)
+              .overflow_hidden()
               .items_center()
               .rounded(10)
               .bg(attention > 0 ? P.warnBg : P.well)
@@ -1104,9 +1118,12 @@ export default class MixtapeOverlayMod extends View {
               .border_color(attention > 0 ? P.warnBorder : P.wellBorder)
               .cursor_pointer()
               .on_click((_e, clickCx) => this.selectTab(clickCx, "review"))
-              .child(div().size(6).rounded(3).bg(ledColor(P, stateKey)))
+              .child(div().size(6).rounded(3).flex_none().bg(ledColor(P, stateKey)))
               .child(
                 div()
+                  .min_w(0)
+                  .max_w(130)
+                  .truncate()
                   .text_size(10.5)
                   .font_semibold()
                   .text_color(attention > 0 ? P.warn : P.muted)
@@ -1119,11 +1136,12 @@ export default class MixtapeOverlayMod extends View {
           .items_center()
           .gap(5)
           .flex_none()
+          .flex_wrap()
           .when(this.connected, (el) =>
             el.child(
               keycap(P, "mx-sync", this.syncing ? "Syncing…" : "Sync", {
                 h: 24,
-                px: 8,
+                px: 7,
                 textSize: 11,
                 disabled: this.syncing,
                 onClick: (_e, c) => this.triggerSync(c),
@@ -1134,7 +1152,7 @@ export default class MixtapeOverlayMod extends View {
             el.child(
               keycap(P, "mx-hub", "Hub ↗", {
                 h: 24,
-                px: 8,
+                px: 7,
                 textSize: 11,
                 onClick: (_e, c) => this.openHub(c, this.contextualHubPath()),
               }),
@@ -1160,8 +1178,9 @@ export default class MixtapeOverlayMod extends View {
     const attention = computeAttentionCount(this.status, this.review);
     return div()
       .w_full()
+      .min_w(0)
       .px(10)
-      .pt(8)
+      .pt(7)
       .pb(6)
       .flex_none()
       .border_b_1()
@@ -1171,21 +1190,23 @@ export default class MixtapeOverlayMod extends View {
           P,
           h_flex()
             .relative()
+            .flex_1()
+            .min_w(0)
             .w_full()
             .p(2)
             .gap(2)
             .items_center()
+            .flex_wrap()
             .children(
               tabs.map((t) => {
                 const active = this.tab === t.id;
                 const badge = t.id === "review" && attention > 0 ? ` ${attention}` : "";
                 return v_flex()
                   .id(`mx-tab-${t.id}`)
-                  .flex_1()
-                  .min_w(0)
-                  .py(5)
-                  .px(4)
-                  .gap(3)
+                  .flex_none()
+                  .py(4)
+                  .px(6)
+                  .gap(2.5)
                   .items_center()
                   .justify_center()
                   .rounded(5)
@@ -1216,8 +1237,8 @@ export default class MixtapeOverlayMod extends View {
                   )
                   .child(
                     div()
+                      .flex_none()
                       .text_size(10.5)
-                      .truncate()
                       .child(`${t.label}${badge}`),
                   );
               }),
@@ -1232,6 +1253,7 @@ export default class MixtapeOverlayMod extends View {
     const isReview = this.tab === "review";
     return h_flex()
       .w_full()
+      .min_w(0)
       .px(10)
       .pt(8)
       .pb(4)
@@ -1244,7 +1266,10 @@ export default class MixtapeOverlayMod extends View {
             P,
             h_flex()
               .relative()
+              .flex_1()
+              .min_w(0)
               .w_full()
+              .overflow_hidden()
               .items_center()
               .px(6)
               .gap(4)
@@ -1260,6 +1285,7 @@ export default class MixtapeOverlayMod extends View {
                 clearEl.child(
                   div()
                     .id("mx-clear-search")
+                    .flex_none()
                     .px(4)
                     .text_size(12)
                     .text_color(P.muted)
@@ -1285,6 +1311,9 @@ export default class MixtapeOverlayMod extends View {
         el.child(
           div()
             .flex_1()
+            .min_w(0)
+            .overflow_hidden()
+            .truncate()
             .text_size(11.5)
             .font_semibold()
             .text_color(P.muted)
@@ -1294,7 +1323,7 @@ export default class MixtapeOverlayMod extends View {
       .child(
         keycap(P, "mx-refresh", "Refresh", {
           h: 28,
-          px: 9,
+          px: 8,
           textSize: 11,
           onClick: (_e, c) => {
             this.refreshStatus(c);
@@ -1312,6 +1341,7 @@ export default class MixtapeOverlayMod extends View {
     const border = tone === "err" ? P.errBorder : tone === "warn" ? P.warnBorder : P.okBorder;
     const fg = tone === "err" ? P.err : tone === "warn" ? P.warn : P.ok;
     return h_flex()
+      .min_w(0)
       .mx(10)
       .mt(6)
       .px(9)
@@ -1324,10 +1354,11 @@ export default class MixtapeOverlayMod extends View {
       .bg(bg)
       .border_1()
       .border_color(border)
-      .child(div().flex_1().min_w(0).text_size(11.5).text_color(fg).child(this.banner.text))
+      .child(div().flex_1().min_w(0).overflow_hidden().text_size(11.5).text_color(fg).child(this.banner.text))
       .child(
         div()
           .id("mx-banner-dismiss")
+          .flex_none()
           .px(4)
           .text_size(12)
           .font_bold()
@@ -1342,11 +1373,12 @@ export default class MixtapeOverlayMod extends View {
     return v_flex()
       .flex_1()
       .w_full()
+      .min_w(0)
       .p(16)
       .gap(12)
       .items_center()
       .justify_center()
-      .child(svg("mods/mixtape-overlay/mark.svg").size(32))
+      .child(image("mods/mixtape-overlay/mark.svg").w(32).h(32).flex_none())
       .child(
         div()
           .text_size(14)
@@ -1356,14 +1388,20 @@ export default class MixtapeOverlayMod extends View {
       )
       .child(
         div()
+          .w_full()
+          .min_w(0)
           .text_size(12)
           .text_color(P.muted)
           .child(this.offlineReason || "Start the local Mixtape overlay service to browse and toggle items."),
       )
       .child(
         h_flex()
+          .w_full()
+          .min_w(0)
           .gap(8)
+          .flex_wrap()
           .items_center()
+          .justify_center()
           .child(
             keycap(P, "mx-start-overlay", this.starting ? "Starting…" : "Start Mixtape overlay", {
               primary: true,
@@ -1389,6 +1427,7 @@ export default class MixtapeOverlayMod extends View {
       .id(id)
       .relative()
       .w_full()
+      .min_w(0)
       .overflow_hidden()
       .rounded(8)
       .bg(P.surface)
@@ -1408,6 +1447,7 @@ export default class MixtapeOverlayMod extends View {
         v_flex()
           .flex_1()
           .min_w(0)
+          .overflow_hidden()
           .px(10)
           .py(8)
           .gap(4)
@@ -1455,6 +1495,8 @@ export default class MixtapeOverlayMod extends View {
     const agents = resolveAgents(this.status);
     return v_flex()
       .w_full()
+      .min_w(0)
+      .overflow_hidden()
       .gap(6)
       .children(
         list.map((s) => {
@@ -1468,6 +1510,7 @@ export default class MixtapeOverlayMod extends View {
             "#FF4436",
             h_flex()
               .w_full()
+              .min_w(0)
               .gap(8)
               .items_center()
               .justify_between()
@@ -1475,30 +1518,45 @@ export default class MixtapeOverlayMod extends View {
                 v_flex()
                   .flex_1()
                   .min_w(0)
+                  .overflow_hidden()
                   .gap(3)
                   .child(
                     h_flex()
                       .w_full()
-                      .gap(6)
+                      .min_w(0)
+                      .gap(5)
                       .items_center()
                       .child(
                         div()
                           .flex_1()
                           .min_w(0)
+                          .overflow_hidden()
                           .truncate()
                           .text_size(12.5)
                           .font_semibold()
                           .text_color(P.ink)
                           .child(s.name),
                       )
-                      .child(chip(P, skillScopeLabel(s))),
+                      .child(chip(P, skillScopeLabel(s), "muted", { maxW: 96 })),
                   )
                   .when(Boolean(s.description), (d) =>
-                    d.child(div().text_size(11.5).text_color(P.muted).truncate().child(s.description)),
+                    d.child(
+                      div()
+                        .w_full()
+                        .min_w(0)
+                        .overflow_hidden()
+                        .truncate()
+                        .text_size(11.5)
+                        .text_color(P.muted)
+                        .child(s.description),
+                    ),
                   )
                   .when(isAllOff || isPartialOff, (d) =>
                     d.child(
                       h_flex()
+                        .w_full()
+                        .min_w(0)
+                        .flex_wrap()
                         .gap(4)
                         .child(
                           isAllOff
@@ -1529,6 +1587,8 @@ export default class MixtapeOverlayMod extends View {
     }
     return v_flex()
       .w_full()
+      .min_w(0)
+      .overflow_hidden()
       .gap(6)
       .children(
         list.map((item) => {
@@ -1540,10 +1600,12 @@ export default class MixtapeOverlayMod extends View {
             "#FF8A1F",
             v_flex()
               .w_full()
+              .min_w(0)
               .gap(3)
               .child(
                 h_flex()
                   .w_full()
+                  .min_w(0)
                   .gap(6)
                   .items_center()
                   .justify_between()
@@ -1551,6 +1613,7 @@ export default class MixtapeOverlayMod extends View {
                     div()
                       .flex_1()
                       .min_w(0)
+                      .overflow_hidden()
                       .truncate()
                       .text_size(12.5)
                       .font_semibold()
@@ -1576,6 +1639,7 @@ export default class MixtapeOverlayMod extends View {
 
     const pills = h_flex()
       .w_full()
+      .min_w(0)
       .gap(4)
       .pb(4)
       .flex_wrap()
@@ -1584,6 +1648,7 @@ export default class MixtapeOverlayMod extends View {
           const on = this.memoryKind === k.id;
           return h_flex()
             .id(`mx-mem-kind-${k.id}`)
+            .flex_none()
             .h(22)
             .px(8)
             .items_center()
@@ -1605,6 +1670,8 @@ export default class MixtapeOverlayMod extends View {
 
     return v_flex()
       .w_full()
+      .min_w(0)
+      .overflow_hidden()
       .gap(6)
       .child(pills)
       .child(
@@ -1612,6 +1679,8 @@ export default class MixtapeOverlayMod extends View {
           ? this.emptyState(P, raw.length ? "No matching notes." : "No memory notes yet.")
           : v_flex()
               .w_full()
+              .min_w(0)
+              .overflow_hidden()
               .gap(6)
               .children(
                 list.map((m) =>
@@ -1621,10 +1690,12 @@ export default class MixtapeOverlayMod extends View {
                     "#FFB800",
                     v_flex()
                       .w_full()
+                      .min_w(0)
                       .gap(3)
                       .child(
                         h_flex()
                           .w_full()
+                          .min_w(0)
                           .gap(6)
                           .items_center()
                           .justify_between()
@@ -1632,6 +1703,7 @@ export default class MixtapeOverlayMod extends View {
                             div()
                               .flex_1()
                               .min_w(0)
+                              .overflow_hidden()
                               .truncate()
                               .text_size(12.5)
                               .font_semibold()
@@ -1641,7 +1713,16 @@ export default class MixtapeOverlayMod extends View {
                           .when(Boolean(m.kind), (el) => el.child(chip(P, m.kind))),
                       )
                       .when(Boolean(m.description), (d) =>
-                        d.child(div().text_size(11.5).text_color(P.muted).truncate().child(m.description)),
+                        d.child(
+                          div()
+                            .w_full()
+                            .min_w(0)
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(11.5)
+                            .text_color(P.muted)
+                            .child(m.description),
+                        ),
                       ),
                     { onClick: (_e, c) => this.openMemory(c, m) },
                   ),
@@ -1660,6 +1741,8 @@ export default class MixtapeOverlayMod extends View {
     }
     return v_flex()
       .w_full()
+      .min_w(0)
+      .overflow_hidden()
       .gap(6)
       .children(
         list.map((h) => {
@@ -1670,10 +1753,12 @@ export default class MixtapeOverlayMod extends View {
             "#3DBE7A",
             v_flex()
               .w_full()
+              .min_w(0)
               .gap(4)
               .child(
                 h_flex()
                   .w_full()
+                  .min_w(0)
                   .gap(6)
                   .items_center()
                   .justify_between()
@@ -1681,6 +1766,7 @@ export default class MixtapeOverlayMod extends View {
                     div()
                       .flex_1()
                       .min_w(0)
+                      .overflow_hidden()
                       .truncate()
                       .text_size(12.5)
                       .font_semibold()
@@ -1689,24 +1775,39 @@ export default class MixtapeOverlayMod extends View {
                   )
                   .child(
                     h_flex()
+                      .flex_none()
                       .gap(4)
                       .child(chip(P, paused ? "Paused" : "Active", paused ? "warn" : "ok"))
-                      .child(chip(P, h.event || "hook")),
+                      .child(chip(P, h.event || "hook", "muted", { maxW: 96 })),
                   ),
               )
               .when(Boolean(h.description), (d) =>
-                d.child(div().text_size(11.5).text_color(P.muted).truncate().child(h.description)),
+                d.child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(11.5)
+                    .text_color(P.muted)
+                    .child(h.description),
+                ),
               )
               .child(
                 h_flex()
+                  .w_full()
+                  .min_w(0)
                   .gap(5)
+                  .flex_wrap()
                   .items_center()
                   .justify_between()
                   .child(
                     h_flex()
+                      .min_w(0)
+                      .flex_wrap()
                       .gap(4)
                       .child(chip(P, h.scope || "global"))
-                      .when(Boolean(h.matcher), (m) => m.child(chip(P, h.matcher))),
+                      .when(Boolean(h.matcher), (m) => m.child(chip(P, h.matcher, "muted", { maxW: 110 }))),
                   )
                   .child(
                     keycap(P, `mx-hook-hub-${h.scope || "global"}-${h.name}`, "Manage ↗", {
@@ -1733,6 +1834,8 @@ export default class MixtapeOverlayMod extends View {
 
     return v_flex()
       .w_full()
+      .min_w(0)
+      .overflow_hidden()
       .gap(6)
       .children(
         list.map((s) => {
@@ -1744,10 +1847,12 @@ export default class MixtapeOverlayMod extends View {
             "#3EC6E0",
             v_flex()
               .w_full()
+              .min_w(0)
               .gap(4)
               .child(
                 h_flex()
                   .w_full()
+                  .min_w(0)
                   .gap(6)
                   .items_center()
                   .justify_between()
@@ -1755,6 +1860,7 @@ export default class MixtapeOverlayMod extends View {
                     div()
                       .flex_1()
                       .min_w(0)
+                      .overflow_hidden()
                       .truncate()
                       .text_size(12.5)
                       .font_semibold()
@@ -1763,16 +1869,28 @@ export default class MixtapeOverlayMod extends View {
                   )
                   .child(
                     h_flex()
+                      .flex_none()
                       .gap(4)
                       .when(isOauth, (el) => el.child(chip(P, "OAuth", "ok")))
                       .child(chip(P, s.kind || "mcp")),
                   ),
               )
               .when(Boolean(s.description), (d) =>
-                d.child(div().text_size(11.5).text_color(P.muted).truncate().child(s.description)),
+                d.child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(11.5)
+                    .text_color(P.muted)
+                    .child(s.description),
+                ),
               )
               .child(
                 h_flex()
+                  .w_full()
+                  .min_w(0)
                   .gap(4)
                   .flex_wrap()
                   .children(
@@ -1784,6 +1902,8 @@ export default class MixtapeOverlayMod extends View {
               .when(isOauth || keys.length > 0, (el) =>
                 el.child(
                   h_flex()
+                    .w_full()
+                    .min_w(0)
                     .gap(5)
                     .pt(2)
                     .flex_wrap()
@@ -1831,6 +1951,8 @@ export default class MixtapeOverlayMod extends View {
     if (!list.length) return this.emptyState(P, raw.length ? "No matching subagents." : "No subagents yet.");
     return v_flex()
       .w_full()
+      .min_w(0)
+      .overflow_hidden()
       .gap(6)
       .children(
         list.map((d) =>
@@ -1840,18 +1962,39 @@ export default class MixtapeOverlayMod extends View {
             "#7C6CF0",
             v_flex()
               .w_full()
+              .min_w(0)
               .gap(3)
               .child(
                 h_flex()
                   .w_full()
+                  .min_w(0)
                   .gap(6)
                   .items_center()
                   .justify_between()
-                  .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(P.ink).child(d.name))
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .overflow_hidden()
+                      .truncate()
+                      .text_size(12.5)
+                      .font_semibold()
+                      .text_color(P.ink)
+                      .child(d.name),
+                  )
                   .child(chip(P, d.problem ? "Needs fix" : "Subagent", d.problem ? "warn" : "muted")),
               )
               .when(Boolean(d.description), (el) =>
-                el.child(div().text_size(11.5).text_color(P.muted).truncate().child(d.description)),
+                el.child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(11.5)
+                    .text_color(P.muted)
+                    .child(d.description),
+                ),
               ),
             { onClick: (_e, c) => this.openSubagent(c, d) },
           ),
@@ -1867,6 +2010,8 @@ export default class MixtapeOverlayMod extends View {
     if (!list.length) return this.emptyState(P, raw.length ? "No matching artifacts." : "No artifacts yet.");
     return v_flex()
       .w_full()
+      .min_w(0)
+      .overflow_hidden()
       .gap(6)
       .children(
         list.map((a) =>
@@ -1876,22 +2021,44 @@ export default class MixtapeOverlayMod extends View {
             "#D85AA8",
             v_flex()
               .w_full()
+              .min_w(0)
               .gap(3)
               .child(
                 h_flex()
                   .w_full()
+                  .min_w(0)
                   .gap(6)
                   .items_center()
                   .justify_between()
-                  .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(P.ink).child(a.title || a.slug))
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .overflow_hidden()
+                      .truncate()
+                      .text_size(12.5)
+                      .font_semibold()
+                      .text_color(P.ink)
+                      .child(a.title || a.slug),
+                  )
                   .child(
                     h_flex()
+                      .flex_none()
                       .gap(4)
                       .when(Boolean(a.live), (el) => el.child(chip(P, `v${a.live}`, "ok")))
                       .when(Boolean(a.preview && a.preview !== a.live), (el) => el.child(chip(P, `preview v${a.preview}`, "warn"))),
                   ),
               )
-              .child(div().text_size(11).text_color(P.muted).truncate().child(a.slug)),
+              .child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .overflow_hidden()
+                  .truncate()
+                  .text_size(11)
+                  .text_color(P.muted)
+                  .child(a.slug),
+              ),
             { onClick: (_e, c) => this.openArtifact(c, a) },
           ),
         ),
@@ -1912,11 +2079,14 @@ export default class MixtapeOverlayMod extends View {
 
     return v_flex()
       .w_full()
+      .min_w(0)
+      .overflow_hidden()
       .gap(6)
       .when(canBringIn > 0, (el) =>
         el.child(
           h_flex()
             .w_full()
+            .min_w(0)
             .justify_end()
             .pb(2)
             .child(
@@ -1942,10 +2112,12 @@ export default class MixtapeOverlayMod extends View {
             canBring ? "#3DBE7A" : "#FFB800",
             v_flex()
               .w_full()
+              .min_w(0)
               .gap(4)
               .child(
                 h_flex()
                   .w_full()
+                  .min_w(0)
                   .gap(6)
                   .items_center()
                   .justify_between()
@@ -1953,6 +2125,7 @@ export default class MixtapeOverlayMod extends View {
                     div()
                       .flex_1()
                       .min_w(0)
+                      .overflow_hidden()
                       .text_size(12.5)
                       .font_semibold()
                       .text_color(P.ink)
@@ -1961,41 +2134,53 @@ export default class MixtapeOverlayMod extends View {
                   .child(chip(P, reviewKindLabel(item.kind), canBring ? "ok" : "warn")),
               )
               .when(Boolean(guidance), (d) =>
-                d.child(div().text_size(11.5).text_color(P.muted).child(guidance)),
+                d.child(div().w_full().min_w(0).text_size(11.5).text_color(P.muted).child(guidance)),
               )
               .child(
                 h_flex()
                   .w_full()
+                  .min_w(0)
                   .pt(2)
                   .gap(6)
+                  .flex_wrap()
                   .items_center()
-                  .justify_end()
-                  .when(Boolean(item.machine), (m) => m.child(chip(P, item.machine)))
-                  .child(div().flex_1())
-                  .when(canBring, (b) =>
-                    b.child(
-                      keycap(P, `mx-import-${item.id}`, this.reviewBusyId === item.id ? "Importing…" : "Import", {
-                        primary: true,
-                        h: 22,
-                        px: 9,
-                        textSize: 10.5,
-                        disabled: Boolean(this.reviewBusyId),
-                        onClick: (_e, c) => this.bringInReview(c, [item.id], false),
-                      }),
-                    ),
+                  .justify_between()
+                  .child(
+                    h_flex()
+                      .min_w(0)
+                      .items_center()
+                      .when(Boolean(item.machine), (m) => m.child(chip(P, item.machine))),
                   )
-                  .when(!canBring && Boolean(safeHttpUrl(hubUrl)), (b) =>
-                    b.child(
-                      keycap(P, `mx-rev-hub-${idx}`, "Open in Hub ↗", {
-                        h: 22,
-                        px: 8,
-                        textSize: 10.5,
-                        onClick: (_e, c) =>
-                          this.openHub(c, hubPath, {
-                            preferBrowserIfCold: hubPath.includes("?") || hubPath.startsWith("/mcp/bring-in/"),
+                  .child(
+                    h_flex()
+                      .flex_none()
+                      .items_center()
+                      .gap(5)
+                      .when(canBring, (b) =>
+                        b.child(
+                          keycap(P, `mx-import-${item.id}`, this.reviewBusyId === item.id ? "Importing…" : "Import", {
+                            primary: true,
+                            h: 22,
+                            px: 9,
+                            textSize: 10.5,
+                            disabled: Boolean(this.reviewBusyId),
+                            onClick: (_e, c) => this.bringInReview(c, [item.id], false),
                           }),
-                      }),
-                    ),
+                        ),
+                      )
+                      .when(!canBring && Boolean(safeHttpUrl(hubUrl)), (b) =>
+                        b.child(
+                          keycap(P, `mx-rev-hub-${idx}`, "Open in Hub ↗", {
+                            h: 22,
+                            px: 8,
+                            textSize: 10.5,
+                            onClick: (_e, c) =>
+                              this.openHub(c, hubPath, {
+                                preferBrowserIfCold: hubPath.includes("?") || hubPath.startsWith("/mcp/bring-in/"),
+                              }),
+                          }),
+                        ),
+                      ),
                   ),
               ),
           );
@@ -2019,10 +2204,12 @@ export default class MixtapeOverlayMod extends View {
 
     return v_flex()
       .w_full()
+      .min_w(0)
       .gap(8)
       .child(
         v_flex()
           .w_full()
+          .min_w(0)
           .p(9)
           .gap(6)
           .rounded(8)
@@ -2031,11 +2218,14 @@ export default class MixtapeOverlayMod extends View {
           .border_color(P.hair)
           .child(
             h_flex()
+              .w_full()
+              .min_w(0)
               .items_center()
               .justify_between()
               .child(div().text_size(11.5).font_semibold().text_color(P.ink).child("Agents"))
               .child(
                 div()
+                  .flex_none()
                   .text_size(10.5)
                   .text_color(P.muted)
                   .child(`${enabledCount}/${agents.length} on`),
@@ -2044,6 +2234,7 @@ export default class MixtapeOverlayMod extends View {
           .child(
             h_flex()
               .w_full()
+              .min_w(0)
               .gap(4)
               .flex_wrap()
               .children(
@@ -2052,6 +2243,7 @@ export default class MixtapeOverlayMod extends View {
                   const busy = this.busyControls.has(`agent:${key}:${a.id}`);
                   return h_flex()
                     .id(`mx-ag-${key}-${a.id}`)
+                    .flex_none()
                     .h(22)
                     .px(7)
                     .gap(5)
@@ -2067,7 +2259,7 @@ export default class MixtapeOverlayMod extends View {
                     .when(!busy, (d) =>
                       d.cursor_pointer().on_click((_e, c) => this.toggleSkillAgent(c, scope, v.name, a.id, !on)),
                     )
-                    .child(div().size(5).rounded(2.5).bg(on ? "#3DBE7A" : P.dim))
+                    .child(div().size(5).rounded(2.5).flex_none().bg(on ? "#3DBE7A" : P.dim))
                     .child(a.name);
                 }),
               ),
@@ -2077,6 +2269,7 @@ export default class MixtapeOverlayMod extends View {
         el.child(
           v_flex()
             .w_full()
+            .min_w(0)
             .p(9)
             .gap(6)
             .rounded(8)
@@ -2085,6 +2278,10 @@ export default class MixtapeOverlayMod extends View {
             .border_color(P.hair)
             .child(
               h_flex()
+                .w_full()
+                .min_w(0)
+                .gap(6)
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .child(div().text_size(11.5).font_semibold().text_color(P.ink).child("Projects"))
@@ -2102,6 +2299,7 @@ export default class MixtapeOverlayMod extends View {
               projEl.child(
                 h_flex()
                   .w_full()
+                  .min_w(0)
                   .gap(4)
                   .flex_wrap()
                   .children(
@@ -2110,6 +2308,7 @@ export default class MixtapeOverlayMod extends View {
                       const busy = this.busyControls.has(`place:${key}`);
                       return h_flex()
                         .id(`mx-proj-${key}-${proj}`)
+                        .flex_none()
                         .h(22)
                         .px(8)
                         .items_center()
@@ -2153,10 +2352,12 @@ export default class MixtapeOverlayMod extends View {
     return v_flex()
       .flex_1()
       .w_full()
+      .min_w(0)
       .min_h(0)
       .child(
         v_flex()
           .w_full()
+          .min_w(0)
           .px(10)
           .py(8)
           .gap(6)
@@ -2166,7 +2367,9 @@ export default class MixtapeOverlayMod extends View {
           .child(
             h_flex()
               .w_full()
+              .min_w(0)
               .gap(6)
+              .flex_wrap()
               .items_center()
               .justify_between()
               .child(
@@ -2184,6 +2387,8 @@ export default class MixtapeOverlayMod extends View {
               )
               .child(
                 h_flex()
+                  .flex_none()
+                  .flex_wrap()
                   .gap(5)
                   .when(canPromote, (el) =>
                     el.child(
@@ -2212,12 +2417,14 @@ export default class MixtapeOverlayMod extends View {
           .child(
             h_flex()
               .w_full()
+              .min_w(0)
               .gap(6)
               .items_center()
               .child(
                 div()
                   .flex_1()
                   .min_w(0)
+                  .overflow_hidden()
                   .truncate()
                   .text_size(15)
                   .font_bold()
@@ -2225,7 +2432,7 @@ export default class MixtapeOverlayMod extends View {
                   .child(v.title || ""),
               )
               .when(v.resource === "skill", (el) =>
-                el.child(chip(P, skillScopeLabel({ scope: v.scope, placement: v.placement }))),
+                el.child(chip(P, skillScopeLabel({ scope: v.scope, placement: v.placement }), "muted", { maxW: 110 })),
               )
               .when(v.resource === "hook", (el) =>
                 el.child(chip(P, v.enabled ? "Active" : "Paused", v.enabled ? "ok" : "warn")),
@@ -2238,6 +2445,7 @@ export default class MixtapeOverlayMod extends View {
           .id("mx-detail-scroll")
           .flex_1()
           .min_h(0)
+          .min_w(0)
           .w_full()
           .p(10)
           .gap(10)
@@ -2252,6 +2460,8 @@ export default class MixtapeOverlayMod extends View {
             el.child(
               div()
                 .w_full()
+                .min_w(0)
+                .overflow_hidden()
                 .p(12)
                 .rounded(8)
                 .bg(P.surface)
@@ -2287,6 +2497,7 @@ export default class MixtapeOverlayMod extends View {
       .id("mx-body-scroll")
       .flex_1()
       .min_h(0)
+      .min_w(0)
       .w_full()
       .px(10)
       .py(8)
