@@ -204,7 +204,10 @@ fn strip_up_to_3_spaces(s: &str) -> &str {
 }
 
 /// Strips at most `max_depth` `CommonMark` blockquote `>` markers from `line`
-/// (each with up to 3 leading spaces, `>`, and an optional single space or tab).
+/// (each with up to 3 leading spaces, `>`, and an optional single ASCII space).
+/// A tab after `>` is left in place so `strip_up_to_3_spaces` fails closed rather
+/// than opening a fence when `CommonMark` would expand the tab into an indented
+/// code block.
 /// Returns `(markers_stripped, remaining_line)`.
 fn strip_blockquote_prefix(mut line: &str, max_depth: usize) -> (usize, &str) {
     let mut depth = 0;
@@ -213,10 +216,7 @@ fn strip_blockquote_prefix(mut line: &str, max_depth: usize) -> (usize, &str) {
         let Some(rest) = after_indent.strip_prefix('>') else {
             break;
         };
-        line = rest
-            .strip_prefix(' ')
-            .or_else(|| rest.strip_prefix('\t'))
-            .unwrap_or(rest);
+        line = rest.strip_prefix(' ').unwrap_or(rest);
         depth += 1;
     }
     (depth, line)
@@ -1139,6 +1139,25 @@ mod tests {
         // 4-space indented fence is an indented code block in CommonMark, not a fence opener/closer.
         assert_eq!(md("    ```html\n<script>alert(1)</script>\n"), vec![MARKUP]);
         clean("```markdown\n    ```\n<script>still inside</script>\n```\n");
+        // Tab after `>` can expand into an indented code block in CommonMark: fail closed
+        // (do not open a fenced code block) while keeping normal `> ```html` clean.
+        assert_eq!(
+            md(">\t  ```html\n> <script>alert(1)</script>"),
+            vec![MARKUP]
+        );
+        assert_eq!(
+            md("   >\t ```html\n> <script>alert(1)</script>"),
+            vec![MARKUP]
+        );
+        assert_eq!(
+            md(" >\t   ```html\n> <script>alert(1)</script>"),
+            vec![MARKUP]
+        );
+        assert_eq!(
+            md("   >\t > ```html\n> > <script>alert(1)</script>"),
+            vec![MARKUP]
+        );
+        clean("> ```html\n> <script>safe</script>\n> ``` ");
         // Unbackticked <script> in prose or blockquote and 4-backtick inline spans still flag.
         assert_eq!(md("> <script>alert(1)</script>"), vec![MARKUP]);
         assert_eq!(md("````x```` <script>alert(1)</script>"), vec![MARKUP]);
