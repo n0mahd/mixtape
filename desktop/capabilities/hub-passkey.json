@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "hub-passkey",
-  "description": "Scoped native WebAuthn passkey and theme-sync IPC for the remote hub child webview only. Scoped strictly to webview 'hub' (never window 'shell' or webview 'main'). Zero core, shell, fs, opener, or dashboard permissions.",
+  "description": "Scoped native WebAuthn passkey and /_desktop/this-machine dashboard IPC for the remote hub child webview only. Scoped strictly to webview 'hub' (never window 'shell' or webview 'main'). Zero core:*, shell, fs, opener, or onboarding/pairing permissions; Rust fails closed on exact paired hub origin and path.",
   "local": false,
   "webviews": ["hub"],
   "remote": {
@@ -12,6 +12,14 @@
     "allow-passkey-create",
     "allow-passkey-get",
     "allow-install-linux-passkey-helper",
-    "allow-sync-hub-theme"
+    "allow-get-status",
+    "allow-sync-now",
+    "allow-cli-status",
+    "allow-set-cookie-consent",
+    "allow-sync-cookies-now",
+    "allow-launch-cookie-browser",
+    "allow-set-t3-overlay",
+    "allow-apply-app-theme",
+    "allow-remove-app-theme"
   ]
 }

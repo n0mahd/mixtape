@@ -518,7 +518,15 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
             "allow-passkey-create",
             "allow-passkey-get",
             "allow-install-linux-passkey-helper",
-            "allow-sync-hub-theme"
+            "allow-get-status",
+            "allow-sync-now",
+            "allow-cli-status",
+            "allow-set-cookie-consent",
+            "allow-sync-cookies-now",
+            "allow-launch-cookie-browser",
+            "allow-set-t3-overlay",
+            "allow-apply-app-theme",
+            "allow-remove-app-theme"
         ])
     );
     let remote_urls = hub_cap["remote"]["urls"].as_array().unwrap();
@@ -550,6 +558,44 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
         hub_window::verify_ipc_origin(
             "hub",
             &Url::parse("https://evil.example/send").unwrap(),
+            Some(HUB_ORIGIN),
+        )
+        .is_err()
+    );
+    for artifact in [
+        "https://hub.example.ts.net:7443/a",
+        "https://hub.example.ts.net:7443/a/demo/index.html",
+        "https://hub.example.ts.net:7443/s",
+        "https://hub.example.ts.net:7443/s/share-token/index.html",
+    ] {
+        assert!(
+            hub_window::verify_ipc_origin("hub", &Url::parse(artifact).unwrap(), Some(HUB_ORIGIN))
+                .is_err(),
+            "artifact path must not pass passkey IPC origin check: {artifact}"
+        );
+    }
+
+    // Strictly path-gated `/_desktop/this-machine` IPC rejects other hub paths & foreign origins.
+    assert!(
+        hub_window::verify_this_machine_origin(
+            "hub",
+            &Url::parse("https://hub.example.ts.net:7443/_desktop/this-machine").unwrap(),
+            Some(HUB_ORIGIN),
+        )
+        .is_ok()
+    );
+    assert!(
+        hub_window::verify_this_machine_origin(
+            "hub",
+            &Url::parse("https://hub.example.ts.net:7443/skills").unwrap(),
+            Some(HUB_ORIGIN),
+        )
+        .is_err()
+    );
+    assert!(
+        hub_window::verify_this_machine_origin(
+            "hub",
+            &Url::parse("https://evil.example/_desktop/this-machine").unwrap(),
             Some(HUB_ORIGIN),
         )
         .is_err()

@@ -8,7 +8,7 @@ or in a log line.
 
 ## Routes
 - `GET /cookies`
-- `GET /_desktop/this-machine` (fallback page when not intercepted by `MixtapeDesktop/2+`)
+- `GET /_desktop/this-machine` (native "This machine" tab in `MixtapeDesktop/2+` with `window.__MIXTAPE_DESKTOP__` bridge; plain-English fallback in regular browsers)
 - `GET /cookies/d/{domain}/drawer` (alias: `GET /browser-signins/d/{domain}/drawer`)
 - `POST /settings/cookies` (alias: `POST /settings/browser-signins`)
 - `POST /cookies/keep` (alias: `POST /browser-signins/keep`)

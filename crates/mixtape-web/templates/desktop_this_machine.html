@@ -1,16 +1,22 @@
 {% extends "base.html" %}
-{% block masthead %}{% if !in_desktop_app %}
-<header class="masthead">
-  <div class="title-row"><h1>{{ page.title }}</h1></div>
-</header>
+{% block scripts %}{% if in_desktop_app %}<script src="{{ crate::assets::url("this-machine.js")|safe }}" defer></script>
 {% endif %}{% endblock %}
-{% block content %}{% if !in_desktop_app %}
-<section class="section" aria-labelledby="this-machine-fallback">
+{% block masthead %}
+<header class="masthead" id="tm-masthead">
+  <div class="title-row">
+    {% if in_desktop_app %}<a class="icon-button back-button" id="tm-back-cookies" href="/cookies" title="Back to Cookies" aria-label="Back to Cookies" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a>{% endif %}
+    <h1 id="tm-title">{{ page.title }}</h1>
+    {% if in_desktop_app %}<span class="title-totals" id="tm-sub"></span><span class="count sync-pill tm-status-pill" id="tm-status-pill" hidden><span class="led" id="tm-status-led" aria-hidden="true"></span><span id="tm-status-word">Synced</span></span>{% endif %}
+  </div>
+</header>
+{% endblock %}
+{% block content %}
+<section class="section" id="tm-fallback" aria-labelledby="this-machine-fallback"{% if in_desktop_app %} hidden{% endif %}>
   <div class="section-head"><h2 id="this-machine-fallback">Open This machine</h2></div>
   <div class="setting-row">
     <span class="row-main">
       <span class="row-name plain">Browser sign-in controls live in Mixtape Desktop</span>
-      <span class="row-desc">Click the <strong>Mixtape</strong> icon in your system tray or menu bar and choose <strong>This machine</strong> to approve sharing browser sign-ins or open a synced browser. (Update Mixtape Desktop if this button didn't open it directly.)</span>
+      <span class="row-desc">Click the <strong>Mixtape</strong> icon in your system tray or menu bar and choose <strong>This machine</strong> to approve sharing browser sign-ins, apply Mixtape themes to installed apps, or open a synced browser. (Update Mixtape Desktop if this page didn't load local controls directly.)</span>
     </span>
     <a class="button-plain" href="/cookies">Back to Cookies</a>
   </div>
@@ -30,7 +36,177 @@
         <pre class="ink-block wrap">mxtp cookies launch</pre>
         <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies launch">Copy</button>
       </div>
+      <p class="editor-note">Apply Mixtape Light &amp; Dark themes to Herdr Desktop or T3 Code:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp themes apply herdr-desktop</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp themes apply herdr-desktop">Copy</button>
+      </div>
     </div>
   </details>
 </section>
-{% endif %}{% endblock %}
+{% if in_desktop_app %}
+<div class="sections tm-page" id="tm-app" hidden>
+  <p class="marginalia warn-note" id="tm-toast" role="alert" hidden></p>
+
+  <div class="marginalia tm-focus-bar" id="tm-focus-bar" hidden>
+    <span>Managing local browser sign-in controls for this computer.</span>
+    <a class="link-cap" href="/cookies">Back to Cookies</a>
+  </div>
+
+  <section class="section" id="tm-attention" aria-labelledby="tm-attention-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-attention-head">Attention</h2>
+      <span class="count" id="tm-attention-count">0</span>
+    </div>
+    <ul class="rows" id="tm-problems"></ul>
+  </section>
+
+  <section class="section" id="browser-signins" aria-labelledby="tm-cookies-head">
+    <div class="section-head">
+      <h2 id="tm-cookies-head">Browser sign-ins</h2>
+      <span class="badge" id="tm-cookies-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">Share this browser's sign-ins</span>
+        <span class="row-desc">Lets Mixtape read your kept sites from this computer's browser and sync them encrypted to your Hub.</span>
+      </span>
+      <button type="button" class="toggle" id="tm-cookie-toggle" role="switch" aria-checked="false" aria-label="Share this browser's sign-ins">
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="toggle-state" id="tm-cookie-state">Off</span>
+      </button>
+    </div>
+    <p class="marginalia" id="tm-cookies-feedback" role="status" hidden></p>
+    <div class="setting-row tm-actions-row">
+      <button type="button" class="button-ink" id="tm-cookies-launch">Open synced browser</button>
+      <button type="button" class="button-plain" id="tm-cookies-sync">Sync sign-ins</button>
+      <a class="button-plain" href="/cookies">Manage sites</a>
+      <details class="cli-disclosure">
+        <summary>CLI</summary>
+        <span class="cli-disclosure-body">
+          <code class="mono">mxtp cookies enable --source &amp;&amp; mxtp cookies launch</code>
+          <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies enable --source && mxtp cookies launch">Copy</button>
+        </span>
+      </details>
+    </div>
+    <details class="row" id="tm-cookies-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-cookies-output-summary">Details</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-cookies-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="app-themes" aria-labelledby="tm-themes-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-themes-head">App themes</h2>
+    </div>
+    <p class="section-note">Give your installed apps Mixtape's Light &amp; Dark themes — updates live without restarting.</p>
+    <p class="marginalia" id="tm-themes-feedback" role="status" hidden></p>
+    <ul class="rows" id="tm-themes-list"></ul>
+    <div class="setting-row tm-cli-row">
+      <details class="cli-disclosure">
+        <summary>CLI</summary>
+        <span class="cli-disclosure-body" id="tm-themes-cli-body"></span>
+      </details>
+    </div>
+  </section>
+
+  <section class="section" id="t3-overlay" aria-labelledby="tm-t3-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-t3-head">T3 Code overlay</h2>
+      <span class="badge" id="tm-t3-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name" id="tm-t3-row-title">Add Mixtape to T3 Code</span>
+        <span class="row-desc" id="tm-t3-desc">T3 Code is installed — add Mixtape's sidebar directly inside T3 Code in one click.</span>
+      </span>
+      <button type="button" class="button-ink" id="tm-t3-toggle">Add Mixtape to T3 Code</button>
+    </div>
+    <div class="setting-row" id="tm-t3-facts" hidden>
+      <dl class="facts tm-facts">
+        <dt>Service</dt><dd id="tm-t3-service">—</dd>
+        <dt>Fingerprint</dt><dd class="mono" id="tm-t3-fingerprint">—</dd>
+      </dl>
+    </div>
+    <p class="marginalia" id="tm-t3-hint" role="status" hidden>Reload T3 Code to see the Mixtape pill.</p>
+    <details class="row" id="tm-t3-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-t3-output-summary">T3 Code overlay</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-t3-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="linux-helper" aria-labelledby="tm-linux-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-linux-head">Fingerprint / Touch ID</h2>
+      <span class="badge" id="tm-linux-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">Desktop passkey unlock</span>
+        <span class="row-desc" id="tm-linux-desc">Use Fingerprint / Touch ID or your Linux desktop prompt for Mixtape Desktop passkeys instead of a PIN.</span>
+      </span>
+      <button type="button" class="button-ink" id="tm-linux-enable" hidden>Enable Fingerprint / Touch ID</button>
+    </div>
+    <p class="marginalia warn-note" id="tm-linux-error" role="alert" hidden></p>
+  </section>
+
+  <section class="section" id="sync" aria-labelledby="tm-sync-head">
+    <div class="section-head">
+      <h2 id="tm-sync-head">Sync</h2>
+      <span class="count" id="tm-sync-update">—</span>
+    </div>
+    <div class="setting-row">
+      <dl class="facts tm-facts">
+        <dt>Hub</dt><dd class="mono" id="tm-sync-hub">—</dd>
+        <dt>Last reached the hub</dt><dd id="tm-sync-last-ok">—</dd>
+        <dt>Last change here</dt><dd id="tm-sync-last-change">—</dd>
+        <dt>Background sync</dt><dd id="tm-sync-timer">—</dd>
+        <dt>Instant updates</dt><dd id="tm-sync-wake">—</dd>
+        <dt>mxtp</dt><dd class="mono" id="tm-sync-version">—</dd>
+      </dl>
+    </div>
+    <div class="setting-row tm-actions-row">
+      <button type="button" class="button-ink" id="tm-sync-now">Sync now</button>
+      <button type="button" class="button-plain" id="tm-cli-status">CLI status</button>
+    </div>
+    <details class="row" id="tm-sync-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-sync-output-summary">Last sync</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-sync-output"></pre>
+      </div>
+    </details>
+    <details class="row" id="tm-cli-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name">mxtp status</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-cli-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="agents" aria-labelledby="tm-agents-head">
+    <div class="section-head">
+      <h2 id="tm-agents-head">Detected agents</h2>
+      <span class="count" id="tm-agents-count">0</span>
+    </div>
+    <ul class="rows" id="tm-agents-list"></ul>
+    <p class="empty" id="tm-agents-empty" hidden>No agents found in this login's home folder yet.</p>
+  </section>
+</div>
+{% endif %}
+{% endblock %}

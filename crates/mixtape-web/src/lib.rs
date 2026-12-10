@@ -2027,8 +2027,9 @@ fn is_desktop_v2(headers: &HeaderMap) -> bool {
         })
 }
 
-/// Active-rail empty canvas for `MixtapeDesktop/2+` (where the local `"main"` webview docks
-/// over the content pane), or plain-English fallback instructions for regular browsers.
+/// Native "This machine" page for `MixtapeDesktop/2+` (populated via the path-scoped
+/// `window.__MIXTAPE_DESKTOP__` bridge in `/static/this-machine.js`), or plain-English
+/// fallback instructions for regular browsers and older desktop builds.
 async fn desktop_this_machine(
     State(s): State<AppState>,
     headers: HeaderMap,

@@ -55,7 +55,7 @@ when this page and the code disagree about which crates exist or which paths it 
 | The built-in `mixtape` skill on machines | `crates/mixtape-client/assets/mixtape-skill/SKILL.md`, `crates/mixtape-client/src/builtin.rs` (written read-only, added to the plan unless the owner has one) |
 | Zero-fork T3 Code MCP, app themes (Herdr Desktop & T3 Code), keybindings, and overlay | `crates/mixtape-harness/src/mcp/t3.rs` (T3 `mcpServers` format, zero foreign keys, `Known` fingerprints), `crates/mixtape-harness/src/t3.rs` (theme & keybindings schema validators), `crates/mixtape-client/src/builtin_t3.rs` and `crates/mixtape-client/assets/t3-themes/` (built-in dual-mode Mixtape, Mixtape Light & Dark themes), `crates/mixtape-client/src/plan/t3.rs` (regular-file T3 theme sync with `O_NOFOLLOW`-safe atomic writes and legacy symlink replacement), `crates/mixtape-client/src/themes.rs` and `crates/mixtape-client/assets/herdr-themes/` (`mxtp themes status\|apply\|remove` for Herdr Desktop & T3 Code), `crates/mixtape-client/src/t3_overlay/` (`mxtp t3-overlay`: `enable`/`disable`/`status` onboarding, user service & `desktop-settings.json` setup, persistent ML-DSA-44 signed reverse proxy over `server-runtime.json`, strict Host/Origin/Bearer loopback API bridged to `/gateway/mixtape`) and `crates/mixtape-client/assets/t3-overlay/overlay.js` (closed Shadow-DOM pill & slide-over drawer) |
 | Local Mixtape (`mxtp ui`) | `documents/local-mixtape.md`, `crates/mixtape-client/src/ui/mod.rs` (server), `crates/mixtape-client/src/ui/gate.rs` (who may reach it), `crates/mixtape-client/templates/ui/` |
-| The desktop app (the hub in its window, tray, first-run pairing, machine dashboard) | "Mixtape desktop" below, `desktop/src/hub_window.rs` (the hub's own pages, kept on its origin), `desktop/src/app.rs` (commands, tray, close to tray), `desktop/src/status.rs` (what it reads, never the token), `desktop/src/pairing.rs` (the pasted install command), `desktop/tauri.conf.json` (CSP), `desktop/capabilities/default.json`, `desktop/ui/` |
+| The desktop app (the hub in its window, native This machine tab, tray, first-run pairing) | "Mixtape desktop" below, `desktop/src/hub_window.rs` (the hub's own pages and strictly origin/path-scoped IPC bridge for `/_desktop/this-machine`), `desktop/src/app.rs` (commands, tray, close to tray), `desktop/src/status.rs` (what it reads, never the token), `desktop/src/pairing.rs` (the pasted install command), `desktop/tauri.conf.json` (CSP), `desktop/capabilities/hub-passkey.json`, `desktop/capabilities/default.json`, `crates/mixtape-web/templates/desktop_this_machine.html`, `crates/mixtape-web/static/this-machine.js`, `desktop/ui/` (unpaired onboarding & offline fallback) |
 | Cookie sync (decision 0110) | `crates/mixtape-core/src/cookies.rs` (pure rules: browsers, metadata, `SourceStatus`/`KeyringIssue`, the policy and hard blocks; never a value), `crates/mixtape-keystore/src/vault.rs` (encrypted per-domain entries), `crates/mixtape-web/src/cookies/` (hub: `store.rs` operations with no axum types, `seal.rs` and `wire.rs`, the only files that read a value, `api.rs` for machines, `admin.rs` for the CLI, `pages.rs` for `/cookies`, readiness hints, and the Settings switch), `crates/mixtape-client/src/cookies/` (mxtp: `sqlite.rs` read-only SQLite + WAL, `chromium.rs`, `firefox.rs`, `keyring.rs` Secret Service + KWallet + macOS Keychain, `launch.rs` dedicated Chromium sink launcher, `ws.rs` + `cdp.rs` + `owner.rs` for UID-checked DevTools on `127.0.0.1`, `sink_state.rs`, `cli.rs`) |
 | Artifacts (decision 0111) | `crates/mixtape-core/src/artifacts/` (pure: names, manifests, `config.rs`, `route.rs`, `dns.rs`, `policy.rs`, and `port.rs`, the `ArtifactStore` port), `crates/mixtape-fs/src/artifacts/` (`store.rs` on disk, `zip.rs` behind the `zip` feature), `crates/mixtape-web/src/artifacts/` (`pages.rs`, `serve.rs`, `gate.rs` headers and fetch-metadata gate, `public.rs` listener, `share.rs`, `domains.rs`, `settings.rs`), `crates/mixtape-web/src/artifacts_api.rs` (machines and the CLI), `crates/mixtape-web/src/core_mcp/artifacts.rs` (MCP tools), `crates/mixtape-client/src/cli/artifacts.rs` (`mxtp artifacts`), `crates/mixtape-client/src/builtin_artifacts.rs` (built-in skill and nudge hook), `crates/mixtape-client/src/artifacts/` and `crates/mixtape-fs/src/artifact_mirror.rs` (the read-only mirror) |
 | Standalone passkey setup, outbound tunnels & relay | `crates/mixtape-hub/src/init.rs` (`mxtp hub init`), `crates/mixtape-hub/src/tunnel.rs` (Cloudflare & relay outbound adapters), `crates/mixtape-hub/src/tunnel_ws.rs` (RFC 6455 multiplexed framing), `crates/mixtape-hub/src/relay.rs` (`mxtp relay` server) |
@@ -454,16 +454,21 @@ Built (Linux; macOS compiles from the same code but is not yet packaged):
 - No Mixtape logic of its own. Everything that changes something runs the real mxtp
   (`desktop/src/process.rs`: no shell, fixed arguments, a time limit, the token blanked
   out and terminal codes dropped from what it prints): `pair`, `run --summary`, `status`,
-  `cookies enable|disable --source|--sink`, `cookies sync`, `cookies launch`, `--version`. What it shows it
+  `cookies enable|disable --source|--sink`, `cookies sync`, `cookies launch`,
+  `themes status --json`, `themes apply|remove <herdr-desktop|t3>`, `t3-overlay`, `--version`. What it shows it
   reads from `client.toml`, `state.json` and `last-update.json` (`desktop/src/status.rs`);
-  the `Status` the window gets carries local cookie consent flags (`Status.cookies`) and has
-  no field that could hold the token.
-- The main window, once paired, is the hub itself (`desktop/src/hub_window.rs`, decision
-  "The desktop app shows the hub itself and signs in through the browser"): the hub's
-  address from `client.toml`, no Tauri capability for the page, navigation kept on the
-  hub's origin, and other links and new windows sent to the system browser. Its user agent
-  carries `MixtapeDesktop/`, so the hub's `passkey.js` signs it in through the browser
-  hand-off (`crates/mixtape-web/src/app_signin.rs`) and opens pages that need a tap there.
+  the `Status` the window gets carries local cookie consent flags (`Status.cookies`) and
+  detected App themes (`Status.app_themes`) and has no field that could hold the token.
+- Once paired, **only the single `"hub"` webview** is shown (`desktop/src/hub_window.rs`),
+  hosting both the Hub's own pages and the native **This machine** tab
+  (`/_desktop/this-machine`, rendered from `crates/mixtape-web/templates/desktop_this_machine.html`
+  with `crates/mixtape-web/static/this-machine.js`). The `"hub"` webview receives only the
+  scoped `desktop/capabilities/hub-passkey.json` capability (`"webviews": ["hub"]`, zero
+  `core:*`, shell, fs, opener, or onboarding permissions), and Rust fails closed on exact
+  paired origin (and exact `/_desktop/this-machine` path for dashboard IPC). Navigation
+  stays on the hub's origin, and other links and new windows open in the system browser.
+  `"main"` (`desktop/ui/`) is used strictly full-window for unpaired onboarding and offline
+  fallback when no paired hub exists or `"hub"` cannot open.
 - The tray: a status line ("Synced · Update 14", "Not paired", "Attention · …"), Open
   Mixtape (the hub window, or pairing when not paired), This machine, Open Mixtape in
   browser, Sync now, Quit. It rereads the files every 15 seconds;

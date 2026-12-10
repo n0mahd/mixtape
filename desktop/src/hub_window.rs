@@ -4,11 +4,13 @@
 //! Security boundary:
 //! - The `hub` child webview receives ONLY the scoped `hub-passkey` Tauri v2 capability
 //!   (`desktop/capabilities/hub-passkey.json`, targeted strictly via `"webviews": ["hub"]`
-//!   with NO `"windows"` entry: `passkey_status`, `passkey_create`, `passkey_get`,
-//!   `install_linux_passkey_helper`, `sync_hub_theme` — zero `core:*`, shell, fs, opener,
-//!   or dashboard permissions).
+//!   with NO `"windows"` entry: passkey IPC + strictly path-gated `/_desktop/this-machine`
+//!   dashboard commands — zero `core:*`, shell, fs, opener, or onboarding permissions).
 //! - Every passkey IPC call fails closed in Rust unless `webview.label() == "hub"` AND
 //!   `webview.url()` matches the exact paired hub origin (`scheme + host + port`).
+//! - Every `this-machine` dashboard IPC call fails closed in Rust unless
+//!   `webview.label() == "main"` (unpaired/offline fallback) OR `webview.label() == "hub"`
+//!   on the exact paired hub origin AND `url.path() == "/_desktop/this-machine"`.
 //! - The webview stays on the paired hub's origin: any link elsewhere, or one opening a
 //!   new window, goes to the system browser instead.
 //! - Native WebAuthn passkeys run through the scoped Tauri IPC shim injected into the
@@ -17,7 +19,7 @@
 
 use std::sync::Mutex;
 
-use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::webview::{NewWindowResponse, WebviewBuilder};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
 
 use crate::browser;
@@ -30,8 +32,8 @@ pub const LABEL: &str = "hub";
 pub const USER_AGENT: &str =
     "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2";
 
-/// Same-origin link rendered only inside this window (`html.in-desktop-app`) to bring up
-/// the local "This machine" dashboard without granting the hub page any dashboard capability.
+/// Same-origin route rendered natively inside the `"hub"` webview (`html.in-desktop-app`)
+/// for local sync, browser sign-ins, App themes, and integrations.
 pub const THIS_MACHINE_PATH: &str = "/_desktop/this-machine";
 
 /// Maximum length accepted for a paired `client_id` in the User-Agent token. Real hub
@@ -42,10 +44,6 @@ const MAX_CLIENT_ID_LEN: usize = 32;
 /// Exact paired hub origin (`scheme://host[:port]`) currently bound to the `hub` window.
 /// Cleared on [`reset`].
 static ACTIVE_HUB_ORIGIN: Mutex<Option<String>> = Mutex::new(None);
-
-/// Most recent non-`this-machine` hub URL visited in `"hub"`, so clicking `"Done · Back to Hub"`
-/// or `"Open Mixtape"` returns cleanly to the page the owner came from instead of an empty canvas.
-static LAST_HUB_URL: Mutex<Option<Url>> = Mutex::new(None);
 
 /// Validates a non-secret paired `client_id` for inclusion in a User-Agent product token.
 #[must_use]
@@ -131,7 +129,18 @@ pub fn verify_ipc_origin(
             "Webview origin does not match the paired hub.".to_owned(),
         ));
     }
+    if is_untrusted_artifact_path(url.path()) {
+        return Err(PasskeyError::Security(
+            "Passkey IPC is disabled on artifact pages.".to_owned(),
+        ));
+    }
     Ok(expected.to_owned())
+}
+
+/// Returns true for user/agent-authored artifact serving paths (`/a`, `/a/...`,
+/// `/s`, `/s/...`) that must never be allowed to invoke Desktop passkey IPC.
+fn is_untrusted_artifact_path(path: &str) -> bool {
+    path == "/a" || path.starts_with("/a/") || path == "/s" || path.starts_with("/s/")
 }
 
 /// Verifies a live Tauri [`Webview`] before servicing any `passkey_*` IPC command.
@@ -148,6 +157,88 @@ pub fn verify_hub_ipc(webview: &Webview) -> Result<String, PasskeyError> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     verify_ipc_origin(webview.label(), &url, expected.as_deref())
+}
+
+/// Pure origin, path, and webview-label gate for `/_desktop/this-machine` dashboard IPC.
+///
+/// Fails closed unless:
+/// 1. `label == "main"` (unpaired/offline local webview), OR
+/// 2. `label == "hub"` AND `url` matches the exact paired `expected_origin` AND
+///    `url.path() == "/_desktop/this-machine"`.
+///
+/// # Errors
+/// Returns [`PasskeyError::Security`] for any other webview, origin, or hub path.
+pub fn verify_this_machine_origin(
+    label: &str,
+    url: &Url,
+    expected_origin: Option<&str>,
+) -> Result<(), PasskeyError> {
+    if label == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let expected = verify_ipc_origin(label, url, expected_origin)?;
+    if !is_this_machine(url, &expected) {
+        return Err(PasskeyError::Security(
+            "This machine IPC is restricted to /_desktop/this-machine.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies a live Tauri [`Webview`] before servicing any `this-machine` dashboard IPC command.
+///
+/// # Errors
+/// Fails closed with [`PasskeyError::Security`] unless called from `"main"` or from `"hub"`
+/// on the exact paired hub origin at `/_desktop/this-machine`.
+pub fn verify_this_machine_ipc(webview: &Webview) -> Result<(), PasskeyError> {
+    if webview.label() == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let url = webview.url().map_err(|_| {
+        PasskeyError::Security("Couldn't verify the webview's current origin.".to_owned())
+    })?;
+    let expected = active_origin();
+    verify_this_machine_origin(webview.label(), &url, expected.as_deref())
+}
+
+/// Pure origin, path, and webview-label gate for `install_linux_passkey_helper`: allowed
+/// from `"main"`, or from `"hub"` on the exact paired origin at `/_desktop/this-machine`
+/// or `/settings`.
+///
+/// # Errors
+/// Returns [`PasskeyError::Security`] for any other webview, origin, or path.
+pub fn verify_linux_helper_origin(
+    label: &str,
+    url: &Url,
+    expected_origin: Option<&str>,
+) -> Result<Option<String>, PasskeyError> {
+    if label == crate::app::MAIN_LABEL {
+        return Ok(None);
+    }
+    let expected = verify_ipc_origin(label, url, expected_origin)?;
+    if url.path() != THIS_MACHINE_PATH && url.path() != "/settings" {
+        return Err(PasskeyError::Security(
+            "Linux passkey helper IPC is restricted to /_desktop/this-machine and /settings."
+                .to_owned(),
+        ));
+    }
+    Ok(Some(expected))
+}
+
+/// Verifies a live Tauri [`Webview`] before servicing `install_linux_passkey_helper`.
+///
+/// # Errors
+/// Fails closed with [`PasskeyError::Security`] unless called from `"main"` or from `"hub"`
+/// on the exact paired hub origin at `/_desktop/this-machine` or `/settings`.
+pub fn verify_linux_helper_ipc(webview: &Webview) -> Result<Option<String>, PasskeyError> {
+    if webview.label() == crate::app::MAIN_LABEL {
+        return Ok(None);
+    }
+    let url = webview.url().map_err(|_| {
+        PasskeyError::Security("Couldn't verify the webview's current origin.".to_owned())
+    })?;
+    let expected = active_origin();
+    verify_linux_helper_origin(webview.label(), &url, expected.as_deref())
 }
 
 /// Returns the active paired hub origin bound to the `hub` window, if any.
@@ -169,21 +260,6 @@ fn set_active_origin(origin: Option<String>) {
     drop(old);
 }
 
-fn set_last_hub_url(url: Option<Url>) {
-    let mut guard = LAST_HUB_URL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = url;
-}
-
-fn last_hub_url_for(origin: &str) -> Option<Url> {
-    LAST_HUB_URL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .filter(|u| on_hub(u, origin) && !is_this_machine(u, origin))
-}
-
 /// Opens `url` in the system browser when it may be opened from here.
 fn elsewhere(url: &Url) {
     if let Err(e) = browser::open(url.as_str()) {
@@ -198,7 +274,6 @@ fn elsewhere(url: &Url) {
 /// and clears the bound hub origin so the next [`show`] opens fresh inside `"shell"`.
 pub fn reset(app: &AppHandle) {
     set_active_origin(None);
-    set_last_hub_url(None);
     if let Some(wv) = app.get_webview(LABEL) {
         let _ = wv.close();
     }
@@ -210,7 +285,7 @@ pub fn reset(app: &AppHandle) {
 /// # Errors
 /// When the child webview can't be created or shown.
 pub fn show(app: &AppHandle, origin: &str, client_id: Option<&str>) -> tauri::Result<()> {
-    show_url(app, origin, client_id, None, false)
+    show_url(app, origin, client_id, None)
 }
 
 /// Navigates the `hub` child webview to a validated same-origin `path` (such as `/cookies`)
@@ -225,113 +300,42 @@ pub fn show_path(
     path: &str,
 ) -> Result<(), String> {
     let url = hub_path_url(origin, path)?;
-    let keep_main = is_this_machine(&url, origin);
-    show_url(app, origin, client_id, Some(url), keep_main)
+    show_url(app, origin, client_id, Some(url))
         .map_err(|e| format!("Couldn't open the hub view: {e}"))
 }
 
-/// Ensures `"hub"` is live and navigated to `/_desktop/this-machine` so its single real
-/// sidebar stays visible with `This machine` active behind the docked `"main"` webview.
+/// Navigates the `"hub"` child webview to `/_desktop/this-machine` (or
+/// `/_desktop/this-machine#browser-signins` when `focus_cookies` is set) inside `"shell"`.
 ///
 /// # Errors
 /// When the hub webview cannot be created or navigated.
-pub fn ensure_on_this_machine(
+pub fn show_this_machine(
     app: &AppHandle,
     origin: &str,
     client_id: Option<&str>,
+    focus_cookies: bool,
 ) -> Result<(), String> {
-    let url = hub_path_url(origin, THIS_MACHINE_PATH)?;
-    show_url(app, origin, client_id, Some(url), true)
-        .map_err(|e| format!("Couldn't open the hub view: {e}"))
-}
-
-/// Action for revealing an existing `"hub"` child webview when `"main"` is not meant to
-/// remain visible (`keep_main_visible == false`).
-#[derive(Debug, PartialEq, Eq)]
-enum ExistingHubAction {
-    /// Hide `"main"` immediately and focus `"hub"` (no navigation needed).
-    HideMainAndFocus,
-    /// `"main"` is already hidden: enforce hide immediately, navigate `"hub"`, and focus it.
-    HideMainAndNavigate(Url),
-    /// `"main"` is currently visible: keep it visible until `url` finishes loading (zero-flash).
-    ScheduleHideAndNavigate(Url),
-}
-
-fn plan_existing_hub_action(
-    cur_url: Option<&Url>,
-    target: Option<Url>,
-    last_hub_url: Option<Url>,
-    parsed_origin: Url,
-    canonical_origin: &str,
-    main_visible: bool,
-) -> ExistingHubAction {
-    let dest = match target {
-        Some(url) => Some(url),
-        None if cur_url.is_some_and(|u| is_this_machine(u, canonical_origin)) => {
-            Some(last_hub_url.unwrap_or(parsed_origin))
-        }
-        None => None,
-    };
-
-    if let Some(url) = dest {
-        if cur_url == Some(&url) {
-            return ExistingHubAction::HideMainAndFocus;
-        }
-        if main_visible {
-            return ExistingHubAction::ScheduleHideAndNavigate(url);
-        }
-        return ExistingHubAction::HideMainAndNavigate(url);
+    let mut url = hub_path_url(origin, THIS_MACHINE_PATH)?;
+    if focus_cookies {
+        url.set_fragment(Some("browser-signins"));
     }
-
-    ExistingHubAction::HideMainAndFocus
+    show_url(app, origin, client_id, Some(url))
+        .map_err(|e| format!("Couldn't open the hub view: {e}"))
 }
 
 fn show_existing_hub(
     app: &AppHandle,
     shell: &tauri::Window,
     wv: &Webview,
-    canonical_origin: &str,
-    parsed_origin: Url,
     target: Option<Url>,
-    keep_main_visible: bool,
 ) -> tauri::Result<()> {
     crate::app::sync_webview_to_shell(shell, wv);
-    wv.show()?;
-    if keep_main_visible {
-        if let Some(url) = target
-            && !wv
-                .url()
-                .is_ok_and(|cur| is_this_machine(&cur, canonical_origin))
-        {
-            wv.navigate(url)?;
-        }
-        return Ok(());
+    crate::app::hide_main_webview(app);
+    crate::app::show_child_webview_widget(wv);
+    if let Some(url) = target {
+        wv.navigate(url)?;
     }
-
-    let cur_url = wv.url().ok();
-    let main_visible = crate::app::is_main_visible(app);
-    match plan_existing_hub_action(
-        cur_url.as_ref(),
-        target,
-        last_hub_url_for(canonical_origin),
-        parsed_origin,
-        canonical_origin,
-        main_visible,
-    ) {
-        ExistingHubAction::HideMainAndFocus => {
-            crate::app::hide_main_webview(app);
-            wv.set_focus()
-        }
-        ExistingHubAction::HideMainAndNavigate(url) => {
-            crate::app::hide_main_webview(app);
-            wv.navigate(url)?;
-            wv.set_focus()
-        }
-        ExistingHubAction::ScheduleHideAndNavigate(url) => {
-            crate::app::schedule_hide_main_on_hub_load(app);
-            wv.navigate(url)
-        }
-    }
+    wv.set_focus()
 }
 
 fn build_hub_webview(
@@ -343,10 +347,7 @@ fn build_hub_webview(
     url: Url,
 ) -> tauri::Result<Webview> {
     let stay = canonical_origin.to_owned();
-    let stay_load = stay.clone();
     let stay_new = stay.clone();
-    let app_nav = app.clone();
-    let app_load = app.clone();
     let app_new = app.clone();
     let ua = user_agent(client_id);
 
@@ -364,35 +365,14 @@ fn build_hub_webview(
         .user_agent(&ua)
         .initialization_script(init_script)
         .on_navigation(move |url| {
-            if is_this_machine(url, &stay) {
-                crate::app::dock_main_over_hub(&app_nav, url.fragment() == Some("browser-signins"));
-                // Allow `"hub"` to navigate to `/_desktop/this-machine` so its single real
-                // sidebar highlights `This machine` active and paints a clean empty canvas.
-                return true;
-            }
-            if on_hub(url, &stay) {
-                set_last_hub_url(Some(url.clone()));
-                crate::app::schedule_hide_main_on_hub_load(&app_nav);
-                return true;
-            }
-            if url.scheme() == "about" {
+            if on_hub(url, &stay) || url.scheme() == "about" {
                 return true;
             }
             elsewhere(url);
             false
         })
-        .on_page_load(move |webview, payload| {
-            if payload.event() == PageLoadEvent::Finished
-                && on_hub(payload.url(), &stay_load)
-                && !is_this_machine(payload.url(), &stay_load)
-                && crate::app::finish_pending_hide_main(&app_load)
-            {
-                let _ = webview.set_focus();
-            }
-        })
         .on_new_window(move |url, _| {
             if is_this_machine(&url, &stay_new) {
-                crate::app::dock_main_over_hub(&app_new, url.fragment() == Some("browser-signins"));
                 if let Some(hub_wv) = app_new.get_webview(LABEL) {
                     let _ = hub_wv.navigate(url);
                 }
@@ -414,7 +394,6 @@ fn show_url(
     origin: &str,
     client_id: Option<&str>,
     target: Option<Url>,
-    keep_main_visible: bool,
 ) -> tauri::Result<()> {
     let parsed_origin = Url::parse(origin).map_err(tauri::Error::InvalidUrl)?;
     let canonical_origin = parsed_origin.origin().ascii_serialization();
@@ -425,24 +404,13 @@ fn show_url(
 
     if let Some(wv) = app.get_webview(LABEL) {
         if active_origin().as_deref() == Some(canonical_origin.as_str()) {
-            return show_existing_hub(
-                app,
-                &shell,
-                &wv,
-                &canonical_origin,
-                parsed_origin,
-                target,
-                keep_main_visible,
-            );
+            return show_existing_hub(app, &shell, &wv, target);
         }
         // Origin changed externally (for example, re-pairing from CLI): reset so the
         // child webview and its init script bind cleanly to the new hub origin.
         reset(app);
     }
     let url = target.unwrap_or(parsed_origin);
-    if !is_this_machine(&url, &canonical_origin) {
-        set_last_hub_url(Some(url.clone()));
-    }
 
     set_active_origin(Some(canonical_origin.clone()));
     let webview = match build_hub_webview(app, &shell, &canonical_origin, &rp_id, client_id, url) {
@@ -452,15 +420,9 @@ fn show_url(
             return Err(e);
         }
     };
-    crate::app::record_hub_created(app);
+    crate::app::hide_main_webview(app);
     let _ = webview.show();
-    if keep_main_visible {
-        crate::app::ensure_main_above_hub(app, &shell);
-        Ok(())
-    } else {
-        crate::app::hide_main_webview(app);
-        webview.set_focus()
-    }
+    webview.set_focus()
 }
 
 const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
@@ -545,39 +507,52 @@ const PASSKEY_INIT_SCRIPT_BODY: &str = r#"
     });
   }
 
-  var lastSyncedTheme = null;
-  function syncDesktopTheme(mode) {
-    var clean = (mode === "light" || mode === "dark" || mode === "system") ? mode : "system";
-    if (clean === lastSyncedTheme) return;
-    lastSyncedTheme = clean;
-    try {
-      tauriInvoke("sync_hub_theme", { mode: clean }).catch(function () {});
-    } catch (_) {}
-  }
-  try {
-    ObjectDefineProperty(window, "__MIXTAPE_DESKTOP_THEME__", {
-      value: syncDesktopTheme,
-      writable: false,
-      configurable: false,
-      enumerable: false
+  function callDesktopIpc(cmd, args) {
+    return tauriInvoke(cmd, args || {}).catch(function (err) {
+      var msg = typeof err === "string"
+        ? err
+        : (err && (err.error || err.message)) || "Desktop action failed.";
+      throw new ErrorCtor(msg);
     });
-  } catch (_) {
-    window.__MIXTAPE_DESKTOP_THEME__ = syncDesktopTheme;
   }
-  function readDomTheme() {
-    var attr = document.documentElement && document.documentElement.getAttribute("data-theme");
-    return (attr === "light" || attr === "dark") ? attr : "system";
-  }
-  document.addEventListener("DOMContentLoaded", function () {
-    syncDesktopTheme(readDomTheme());
-    if (typeof window.MutationObserver === "function" && document.documentElement) {
-      try {
-        new window.MutationObserver(function () {
-          syncDesktopTheme(readDomTheme());
-        }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-      } catch (_) {}
+
+  // Expose the strictly path-scoped desktop bridge ONLY on `/_desktop/this-machine`.
+  if (window.location.pathname === "/_desktop/this-machine" && !window.__MIXTAPE_DESKTOP__) {
+    var desktopApi = ObjectFreeze({
+      getStatus: function () { return callDesktopIpc("get_status", {}); },
+      syncNow: function () { return callDesktopIpc("sync_now", {}); },
+      cliStatus: function () { return callDesktopIpc("cli_status", {}); },
+      setCookieConsent: function (role, enabled) {
+        return callDesktopIpc("set_cookie_consent", { role: role, enabled: !!enabled });
+      },
+      syncCookiesNow: function () { return callDesktopIpc("sync_cookies_now", {}); },
+      launchCookieBrowser: function () { return callDesktopIpc("launch_cookie_browser", {}); },
+      setT3Overlay: function (enabled) {
+        return callDesktopIpc("set_t3_overlay", { enabled: !!enabled });
+      },
+      applyAppTheme: function (appId, mode, installOnly) {
+        return callDesktopIpc("apply_app_theme", {
+          appId: appId,
+          mode: mode,
+          installOnly: !!installOnly
+        });
+      },
+      removeAppTheme: function (appId) {
+        return callDesktopIpc("remove_app_theme", { appId: appId });
+      },
+      installLinuxHelper: function () { return callIpc("install_linux_passkey_helper", {}); }
+    });
+    try {
+      ObjectDefineProperty(window, "__MIXTAPE_DESKTOP__", {
+        value: desktopApi,
+        writable: false,
+        configurable: false,
+        enumerable: false
+      });
+    } catch (_) {
+      window.__MIXTAPE_DESKTOP__ = desktopApi;
     }
-  });
+  }
 
   function nativeStatus(allowIds) {
     var args = ArrayIsArray(allowIds) ? { allowIds: allowIds.map(toB64) } : {};
@@ -850,6 +825,147 @@ mod tests {
                 "accepted {bad}"
             );
         }
+        // User/agent-authored artifact paths (`/a`, `/a/...`, `/s`, `/s/...`) must fail closed.
+        for artifact in [
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/s",
+            "https://hub.example.ts.net:7443/s/token/index.html",
+        ] {
+            assert!(
+                matches!(
+                    verify_ipc_origin("hub", &at(artifact), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted artifact path {artifact}"
+            );
+        }
+        // Hub's own `/artifacts` management UI remains allowed.
+        assert_eq!(
+            verify_ipc_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/artifacts"),
+                Some(hub)
+            ),
+            Ok(hub.to_owned())
+        );
+    }
+
+    #[test]
+    fn verify_this_machine_origin_gates_to_main_or_exact_hub_this_machine_path() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        // Local fallback webview `"main"` is allowed.
+        assert_eq!(
+            verify_this_machine_origin("main", &at("tauri://localhost/index.html"), None),
+            Ok(())
+        );
+        // `"hub"` on exact paired origin + `/_desktop/this-machine` (with or without fragment) is allowed.
+        assert_eq!(
+            verify_this_machine_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/_desktop/this-machine"),
+                Some(hub)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_this_machine_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/_desktop/this-machine#browser-signins"),
+                Some(hub)
+            ),
+            Ok(())
+        );
+        // Any other hub path is rejected.
+        for other_path in [
+            "https://hub.example.ts.net:7443/",
+            "https://hub.example.ts.net:7443/skills",
+            "https://hub.example.ts.net:7443/cookies",
+            "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/_desktop/this-machine/",
+            "https://hub.example.ts.net:7443/_desktop/this-machine/extra",
+        ] {
+            assert!(
+                matches!(
+                    verify_this_machine_origin("hub", &at(other_path), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted hub path {other_path}"
+            );
+        }
+        // Foreign origins, wrong port/scheme, missing active origin, or prompt window are rejected.
+        for bad in [
+            "https://evil.example/_desktop/this-machine",
+            "https://hub.example.ts.net/_desktop/this-machine",
+            "http://hub.example.ts.net:7443/_desktop/this-machine",
+        ] {
+            assert!(
+                matches!(
+                    verify_this_machine_origin("hub", &at(bad), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted foreign {bad}"
+            );
+        }
+        assert!(matches!(
+            verify_this_machine_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/_desktop/this-machine"),
+                None
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_this_machine_origin(
+                "passkey-prompt",
+                &at("https://hub.example.ts.net:7443/_desktop/this-machine"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn verify_linux_helper_origin_allows_main_this_machine_and_settings_only() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        assert_eq!(
+            verify_linux_helper_origin("main", &at("tauri://localhost/index.html"), None),
+            Ok(None)
+        );
+        assert_eq!(
+            verify_linux_helper_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/_desktop/this-machine"),
+                Some(hub)
+            ),
+            Ok(Some(hub.to_owned()))
+        );
+        assert_eq!(
+            verify_linux_helper_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/settings"),
+                Some(hub)
+            ),
+            Ok(Some(hub.to_owned()))
+        );
+        for bad in [
+            "https://hub.example.ts.net:7443/skills",
+            "https://hub.example.ts.net:7443/cookies",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://evil.example/settings",
+        ] {
+            assert!(
+                matches!(
+                    verify_linux_helper_origin("hub", &at(bad), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted {bad}"
+            );
+        }
     }
 
     #[test]
@@ -867,8 +983,12 @@ mod tests {
         assert!(script.contains("passkey_create"));
         assert!(script.contains("passkey_get"));
         assert!(script.contains("install_linux_passkey_helper"));
-        assert!(script.contains("sync_hub_theme"));
-        assert!(script.contains("__MIXTAPE_DESKTOP_THEME__"));
+        assert!(script.contains("window.location.pathname === \"/_desktop/this-machine\""));
+        assert!(script.contains("__MIXTAPE_DESKTOP__"));
+        assert!(script.contains("apply_app_theme"));
+        assert!(script.contains("remove_app_theme"));
+        assert!(!script.contains("sync_hub_theme"));
+        assert!(!script.contains("__MIXTAPE_DESKTOP_THEME__"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));
         assert!(script.contains("isUserVerifyingPlatformAuthenticatorAvailable"));
         assert!(!script.contains("127.0.0.1"));
@@ -948,95 +1068,5 @@ mod tests {
             &at("https://evil.example/_desktop/this-machine"),
             hub
         ));
-    }
-
-    #[test]
-    fn plan_existing_hub_action_hides_immediately_when_main_hidden_and_schedules_when_visible() {
-        let hub = "https://hub.example.ts.net:7443";
-        let origin = Url::parse(hub).unwrap();
-        let skills = Url::parse("https://hub.example.ts.net:7443/skills").unwrap();
-        let settings = Url::parse("https://hub.example.ts.net:7443/settings").unwrap();
-        let this_machine =
-            Url::parse("https://hub.example.ts.net:7443/_desktop/this-machine").unwrap();
-
-        // Navigating to a different hub URL: hide immediately when main is already hidden,
-        // schedule zero-flash hide when main is visible.
-        assert_eq!(
-            plan_existing_hub_action(
-                Some(&skills),
-                Some(settings.clone()),
-                None,
-                origin.clone(),
-                hub,
-                false,
-            ),
-            ExistingHubAction::HideMainAndNavigate(settings.clone())
-        );
-        assert_eq!(
-            plan_existing_hub_action(
-                Some(&skills),
-                Some(settings.clone()),
-                None,
-                origin.clone(),
-                hub,
-                true,
-            ),
-            ExistingHubAction::ScheduleHideAndNavigate(settings.clone())
-        );
-
-        // Already at target URL: hide immediately and focus regardless of main_visible.
-        for visible in [false, true] {
-            assert_eq!(
-                plan_existing_hub_action(
-                    Some(&skills),
-                    Some(skills.clone()),
-                    None,
-                    origin.clone(),
-                    hub,
-                    visible,
-                ),
-                ExistingHubAction::HideMainAndFocus
-            );
-        }
-
-        // No explicit target while hub is parked on `/_desktop/this-machine`: return to
-        // last_hub_url (or origin) and respect main_visible for immediate vs scheduled hide.
-        assert_eq!(
-            plan_existing_hub_action(
-                Some(&this_machine),
-                None,
-                Some(skills.clone()),
-                origin.clone(),
-                hub,
-                true,
-            ),
-            ExistingHubAction::ScheduleHideAndNavigate(skills.clone())
-        );
-        assert_eq!(
-            plan_existing_hub_action(
-                Some(&this_machine),
-                None,
-                Some(skills.clone()),
-                origin.clone(),
-                hub,
-                false,
-            ),
-            ExistingHubAction::HideMainAndNavigate(skills.clone())
-        );
-        assert_eq!(
-            plan_existing_hub_action(Some(&this_machine), None, None, origin.clone(), hub, false,),
-            ExistingHubAction::HideMainAndNavigate(origin.clone())
-        );
-
-        // No explicit target while hub is already on a real hub page (or unknown URL):
-        // just hide main and focus hub.
-        assert_eq!(
-            plan_existing_hub_action(Some(&skills), None, None, origin.clone(), hub, false),
-            ExistingHubAction::HideMainAndFocus
-        );
-        assert_eq!(
-            plan_existing_hub_action(None, None, None, origin, hub, true),
-            ExistingHubAction::HideMainAndFocus
-        );
     }
 }

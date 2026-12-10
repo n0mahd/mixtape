@@ -3,6 +3,7 @@
 //! `last-update.json`). Read only, never written, and never the machine's token: the
 //! [`Status`] the window gets has no field that could hold it.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -261,6 +262,92 @@ pub struct LinuxPasskeyHelperStatus {
     pub can_install: bool,
 }
 
+/// Status of one external host app's Mixtape themes on this machine, matching
+/// `mxtp themes status --json` (read-only, never holds any secret).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppThemeStatus {
+    pub detected: bool,
+    pub installed: bool,
+    pub active: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// Combined status of external host apps supported by `mxtp themes` (Herdr Desktop and T3 Code).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppThemesStatus {
+    pub herdr_desktop: AppThemeStatus,
+    pub t3: AppThemeStatus,
+}
+
+fn path_exists_readonly(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn env_dir_exists(val: Option<&OsStr>, suffix: Option<&str>) -> bool {
+    let Some(raw) = val.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let base = PathBuf::from(raw);
+    let target = suffix.map_or(base.clone(), |s| base.join(s));
+    path_exists_readonly(&target)
+}
+
+impl AppThemesStatus {
+    /// Strictly read-only local fallback detection when `mxtp` is missing or older than
+    /// `mxtp themes status --json`. Never creates directories or writes files.
+    #[must_use]
+    pub fn fallback_detect(home: &Path) -> Self {
+        let herdr_home = std::env::var_os("HERDR_APP_HOME");
+        let t3_home = std::env::var_os("T3CODE_HOME");
+        let herdr_on_path = crate::process::find_on_path("herdr-app").is_some();
+        let mac_bundles = [
+            PathBuf::from("/Applications/Herdr.app"),
+            home.join("Applications/Herdr.app"),
+        ];
+        Self::fallback_detect_with(
+            home,
+            herdr_home.as_deref(),
+            t3_home.as_deref(),
+            herdr_on_path,
+            &mac_bundles,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn fallback_detect_with(
+        home: &Path,
+        herdr_app_home: Option<&OsStr>,
+        t3code_home: Option<&OsStr>,
+        herdr_on_path: bool,
+        mac_app_bundles: &[PathBuf],
+    ) -> Self {
+        let herdr_detected = herdr_on_path
+            || env_dir_exists(herdr_app_home, None)
+            || path_exists_readonly(&home.join(".config/herdr-app"))
+            || path_exists_readonly(&home.join(".local/share/herdr-app"))
+            || path_exists_readonly(&home.join(".local/bin/herdr-app"))
+            || mac_app_bundles.iter().any(|p| path_exists_readonly(p));
+        let t3_detected = env_dir_exists(t3code_home, Some("userdata"))
+            || path_exists_readonly(&home.join(".t3/userdata"))
+            || path_exists_readonly(&home.join(".t3"));
+        Self {
+            herdr_desktop: AppThemeStatus {
+                detected: herdr_detected,
+                installed: false,
+                active: false,
+                mode: None,
+            },
+            t3: AppThemeStatus {
+                detected: t3_detected,
+                installed: false,
+                active: false,
+                mode: None,
+            },
+        }
+    }
+}
+
 /// Everything the window shows. Built only from the fields above: there is deliberately
 /// no way to put the token in it.
 #[derive(Clone, Debug, Serialize)]
@@ -286,6 +373,8 @@ pub struct Status {
     pub cookies: CookiesConsent,
     /// Present only when T3 Code (`~/.t3/userdata`) is detected on this machine.
     pub t3_overlay: Option<T3OverlayStatus>,
+    /// Status of Mixtape Light & Dark themes for detected host apps (Herdr Desktop, T3 Code).
+    pub app_themes: Option<AppThemesStatus>,
     /// Present only on Linux when the Polkit Fingerprint passkey helper is installed or
     /// staged and ready for 1-click GUI installation.
     pub linux_passkey_helper: Option<LinuxPasskeyHelperStatus>,
@@ -294,6 +383,13 @@ pub struct Status {
 }
 
 impl Status {
+    /// Attaches detected App themes status.
+    #[must_use]
+    pub fn with_app_themes(mut self, themes: Option<AppThemesStatus>) -> Self {
+        self.app_themes = themes;
+        self
+    }
+
     /// Attaches Linux Polkit passkey helper status when applicable.
     #[must_use]
     pub const fn with_linux_passkey_helper(
@@ -478,6 +574,7 @@ impl Snapshot {
                 .as_ref()
                 .map_or_default(|p| CookiesConsent::from(&p.cookies)),
             t3_overlay,
+            app_themes: None,
             linux_passkey_helper: None,
             read_error: self.read_error.clone(),
         }
@@ -613,32 +710,33 @@ project_roots = ["~/Projects"]
         assert!(!json.contains("\"cdp-port\""), "{json}");
     }
 
+    fn load_capability(root: &Path, name: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let cap_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("capabilities").join(name)).unwrap(),
+        )
+        .unwrap();
+        let list = |key: &str| -> Vec<String> {
+            cap_json
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .map_or_default(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+        };
+        (list("windows"), list("webviews"), list("permissions"))
+    }
+
     #[test]
     fn every_command_is_registered_in_build_rs_and_capabilities() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let app_rs = std::fs::read_to_string(root.join("src/app.rs")).unwrap();
         let build_rs = std::fs::read_to_string(root.join("build.rs")).unwrap();
-        let load_cap = |name: &str| -> (Vec<String>, Vec<String>, Vec<String>) {
-            let cap_json: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(root.join("capabilities").join(name)).unwrap(),
-            )
-            .unwrap();
-            let list = |key: &str| -> Vec<String> {
-                cap_json
-                    .get(key)
-                    .and_then(serde_json::Value::as_array)
-                    .map_or_default(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-            };
-            (list("windows"), list("webviews"), list("permissions"))
-        };
 
-        let (main_wins, main_wvs, main_perms) = load_cap("default.json");
-        let (hub_wins, hub_wvs, hub_perms) = load_cap("hub-passkey.json");
-        let (prompt_wins, prompt_wvs, prompt_perms) = load_cap("passkey-prompt.json");
+        let (main_wins, main_wvs, main_perms) = load_capability(root, "default.json");
+        let (hub_wins, hub_wvs, hub_perms) = load_capability(root, "hub-passkey.json");
+        let (prompt_wins, prompt_wvs, prompt_perms) = load_capability(root, "passkey-prompt.json");
 
         // Multi-webview single OS window (`"shell"`): capabilities MUST target exact child
         // webview labels via `"webviews"` and omit `"windows"` so `"hub"` can NEVER inherit
@@ -656,7 +754,8 @@ project_roots = ["~/Projects"]
         assert_eq!(prompt_wins, vec!["passkey-prompt"]);
         assert_eq!(prompt_wvs, Vec::<String>::new());
 
-        // Strict cross-window isolation: hub receives ONLY passkey IPC + zero-privilege theme sync.
+        // Strict cross-window isolation: hub receives ONLY passkey IPC + strictly path-gated
+        // `/_desktop/this-machine` dashboard commands (zero core:*, shell, fs, opener, or onboarding).
         assert_eq!(
             hub_perms,
             vec![
@@ -664,8 +763,35 @@ project_roots = ["~/Projects"]
                 "allow-passkey-create",
                 "allow-passkey-get",
                 "allow-install-linux-passkey-helper",
-                "allow-sync-hub-theme",
+                "allow-get-status",
+                "allow-sync-now",
+                "allow-cli-status",
+                "allow-set-cookie-consent",
+                "allow-sync-cookies-now",
+                "allow-launch-cookie-browser",
+                "allow-set-t3-overlay",
+                "allow-apply-app-theme",
+                "allow-remove-app-theme",
             ]
+        );
+        for forbidden in [
+            "allow-pair-machine",
+            "allow-setup-local-hub",
+            "allow-hub-setup-checks",
+            "allow-open-hub-first-run",
+            "allow-parse-pair-input",
+            "allow-take-pending-pair",
+            "allow-open-hub",
+            "allow-open-hub-path",
+        ] {
+            assert!(
+                !hub_perms.contains(&forbidden.to_owned()),
+                "hub capability must never hold onboarding command `{forbidden}`"
+            );
+        }
+        assert!(
+            hub_perms.iter().all(|p| !p.starts_with("core:")),
+            "hub capability must never hold core:* permissions"
         );
         assert!(
             main_perms.iter().all(|p| !p.starts_with("allow-passkey-")),
@@ -962,5 +1088,78 @@ project_roots = ["~/Projects"]
         assert!(fallback.enabled);
         assert_eq!(fallback.port, DEFAULT_T3_OVERLAY_PORT);
         assert_eq!(fallback.service, "stopped");
+    }
+
+    #[test]
+    fn app_themes_status_parses_cli_json_and_fallback_detection_is_readonly() {
+        let parsed: AppThemesStatus = serde_json::from_str(
+            r#"{
+                "herdr_desktop": {"detected": true, "installed": true, "active": true, "mode": "auto"},
+                "t3": {"detected": true, "installed": false, "active": false, "mode": null}
+            }"#,
+        )
+        .unwrap();
+        assert!(parsed.herdr_desktop.detected);
+        assert!(parsed.herdr_desktop.installed);
+        assert!(parsed.herdr_desktop.active);
+        assert_eq!(parsed.herdr_desktop.mode.as_deref(), Some("auto"));
+        assert!(parsed.t3.detected);
+        assert!(!parsed.t3.installed);
+        assert!(!parsed.t3.active);
+        assert_eq!(parsed.t3.mode, None);
+
+        // Empty home: neither app detected, and zero directories are created.
+        let empty_home = tempfile::tempdir().unwrap();
+        let empty_status = AppThemesStatus::fallback_detect_with(
+            empty_home.path(),
+            None,
+            None,
+            false,
+            &[empty_home.path().join("Applications/Herdr.app")],
+        );
+        assert!(!empty_status.herdr_desktop.detected);
+        assert!(!empty_status.t3.detected);
+        assert!(!empty_home.path().join(".config/herdr-app").exists());
+        assert!(!empty_home.path().join(".local/share/herdr-app").exists());
+        assert!(!empty_home.path().join(".t3").exists());
+
+        // Herdr detected via ~/.config/herdr-app and T3 via T3CODE_HOME/userdata.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".config/herdr-app")).unwrap();
+        let custom_t3 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(custom_t3.path().join("userdata")).unwrap();
+        let detected = AppThemesStatus::fallback_detect_with(
+            home.path(),
+            None,
+            Some(custom_t3.path().as_os_str()),
+            false,
+            &[],
+        );
+        assert!(detected.herdr_desktop.detected);
+        assert!(!detected.herdr_desktop.active);
+        assert!(detected.t3.detected);
+        assert!(!detected.t3.installed);
+
+        // Herdr detected via HERDR_APP_HOME, PATH, or macOS app bundle; T3 via ~/.t3.
+        let herdr_env = tempfile::tempdir().unwrap();
+        let mac_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(mac_home.path().join(".t3")).unwrap();
+        let bundle = mac_home.path().join("Applications/Herdr.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let via_env = AppThemesStatus::fallback_detect_with(
+            empty_home.path(),
+            Some(herdr_env.path().as_os_str()),
+            None,
+            false,
+            &[],
+        );
+        assert!(via_env.herdr_desktop.detected);
+        let via_path =
+            AppThemesStatus::fallback_detect_with(empty_home.path(), None, None, true, &[]);
+        assert!(via_path.herdr_desktop.detected);
+        let via_bundle =
+            AppThemesStatus::fallback_detect_with(mac_home.path(), None, None, false, &[bundle]);
+        assert!(via_bundle.herdr_desktop.detected);
+        assert!(via_bundle.t3.detected);
     }
 }

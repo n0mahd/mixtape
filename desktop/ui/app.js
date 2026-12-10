@@ -9,8 +9,6 @@
 
   var POLL_MS = 15000;
   var status = null;
-  var docked = false;
-  var dockLayout = "full";
   var onboardingForced = false;
   var cookiesFocused = window.location.hash === "#browser-signins";
   var pairBusy = false;
@@ -104,16 +102,6 @@
     el.title = s.headline;
   }
 
-  function applyShellState(state) {
-    if (!state) return;
-    docked = !!state.docked;
-    dockLayout = state.layout || (docked ? "wide" : "full");
-    document.body.setAttribute("data-docked", docked ? "true" : "false");
-    document.body.setAttribute("data-dock-layout", dockLayout);
-    if (state.theme) applyTheme(state.theme);
-    if (status) render(status);
-  }
-
   function render(s) {
     status = s;
     var subText = s.paired && s.machine_name
@@ -127,8 +115,8 @@
     text($("dash-sub"), s.paired && s.machine_name ? subText : "");
 
     var onboarding = !s.paired || onboardingForced;
-    var showRail = !docked && !onboarding && !!s.hub_url;
-    var showOnboardingTop = !docked && !showRail;
+    var showRail = !onboarding && !!s.hub_url;
+    var showOnboardingTop = !showRail;
     document.body.classList.toggle("is-onboarding", onboarding);
     show($("app-rail"), showRail);
     show($("onboarding-top"), showOnboardingTop);
@@ -914,12 +902,6 @@
     });
 
     listen("status-changed", refresh);
-    listen("dock-state", function (event) {
-      applyShellState(event.payload);
-    });
-    listen("hub-theme", function (event) {
-      if (typeof event.payload === "string") applyTheme(event.payload);
-    });
     listen("pair-step", function (event) {
       var p = event.payload;
       if (p && p.step) stepState("pair-progress", p.step, p.state);
@@ -955,7 +937,6 @@
     });
     window.addEventListener("focus", refresh);
 
-    invoke("get_shell_state").then(applyShellState, function () { /* ignore */ });
     refresh().then(function () {
       return invoke("take_pending_pair").then(function (pending) {
         if (pending) applyPrefillPair(pending);

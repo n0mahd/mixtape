@@ -5,7 +5,6 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "get_status",
-            "get_shell_state",
             "take_pending_pair",
             "parse_pair_input",
             "pair_machine",
@@ -17,6 +16,8 @@ fn main() {
             "sync_cookies_now",
             "launch_cookie_browser",
             "set_t3_overlay",
+            "apply_app_theme",
+            "remove_app_theme",
             "hub_setup_checks",
             "open_hub_first_run",
             "setup_local_hub",
@@ -24,7 +25,6 @@ fn main() {
             "passkey_create",
             "passkey_get",
             "install_linux_passkey_helper",
-            "sync_hub_theme",
             "passkey_prompt_info",
             "passkey_prompt_submit",
             "passkey_prompt_cancel",

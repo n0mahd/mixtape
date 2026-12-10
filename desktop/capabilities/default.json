@@ -1,13 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The local 'This machine' child webview: its own status and pairing commands and listening for status changes. Scoped strictly to webview 'main' (never window 'shell' or webview 'hub'). Nothing else: no shell, no file system, no opener (URLs are opened by the Rust side after it checks them).",
+  "description": "The local unpaired onboarding and offline fallback child webview: its own status and pairing commands and listening for status changes. Scoped strictly to webview 'main' (never window 'shell' or webview 'hub'). Nothing else: no shell, no file system, no opener (URLs are opened by the Rust side after it checks them).",
   "webviews": ["main"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-get-status",
-    "allow-get-shell-state",
     "allow-take-pending-pair",
     "allow-parse-pair-input",
     "allow-pair-machine",
@@ -19,6 +18,8 @@
     "allow-sync-cookies-now",
     "allow-launch-cookie-browser",
     "allow-set-t3-overlay",
+    "allow-apply-app-theme",
+    "allow-remove-app-theme",
     "allow-hub-setup-checks",
     "allow-open-hub-first-run",
     "allow-setup-local-hub",
