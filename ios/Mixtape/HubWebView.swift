@@ -18,7 +18,6 @@ struct HubWebView: View {
                     controller: controller
                 )
                 .id(pairedOrigin)
-                .ignoresSafeArea(edges: .bottom)
             } else {
                 VStack(spacing: 10) {
                     Text("Hub address unavailable")
@@ -165,17 +164,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
 
         // target="_blank" links: open inside in-app SFSafariViewController (never spawn a popup WKWebView).
         if navigationAction.targetFrame == nil {
-            if navigationAction.navigationType == .other {
-                if PasskeySecurityGate.shouldAllowProgrammaticPopup(
-                    url: url,
-                    sourceIsMainFrame: navigationAction.sourceFrame.isMainFrame,
-                    pairedOrigin: pairedOrigin
-                ) {
-                    safariSheet = SafariSheetItem(url: url, isHandoff: true)
-                }
-            } else {
-                openTargetBlankURL(url)
-            }
+            handleTargetBlankNavigation(navigationAction, url: url)
             decisionHandler(.cancel)
             return
         }
@@ -203,25 +192,33 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        guard navigationAction.sourceFrame.isMainFrame,
-              let url = navigationAction.request.url
-        else {
+        guard let url = navigationAction.request.url else {
             return nil
         }
-        if navigationAction.navigationType == .other {
-            // Programmatic JS `window.open(...)` (for example `passkey.js`'s `handOff()` after async hops):
-            // ONLY allow paired-origin hand-off / approval paths so scripts cannot spam external sheets.
-            if PasskeySecurityGate.shouldAllowProgrammaticPopup(
-                url: url,
-                sourceIsMainFrame: navigationAction.sourceFrame.isMainFrame,
-                pairedOrigin: pairedOrigin
-            ) {
-                safariSheet = SafariSheetItem(url: url, isHandoff: true)
-            }
-            return nil
-        }
-        openTargetBlankURL(url)
+        handleTargetBlankNavigation(navigationAction, url: url)
         return nil
+    }
+
+    /// Unified fail-closed gate for both `decidePolicyFor` (`targetFrame == nil`) and
+    /// `createWebViewWith`. Non-main-frame sources are always denied; direct `<a target="_blank">`
+    /// clicks (`.linkActivated`) open in the appropriate sheet/browser; every other navigation type
+    /// (`.other` `window.open`, `.formSubmitted` programmatic `form.submit()`, etc.) is restricted
+    /// strictly to paired-origin hand-off / approval paths.
+    private func handleTargetBlankNavigation(_ navigationAction: WKNavigationAction, url: URL) {
+        guard navigationAction.sourceFrame.isMainFrame else {
+            return
+        }
+        if navigationAction.navigationType == .linkActivated {
+            openTargetBlankURL(url)
+            return
+        }
+        if PasskeySecurityGate.shouldAllowProgrammaticPopup(
+            url: url,
+            sourceIsMainFrame: navigationAction.sourceFrame.isMainFrame,
+            pairedOrigin: pairedOrigin
+        ) {
+            safariSheet = SafariSheetItem(url: url, isHandoff: true)
+        }
     }
 
     private func openTargetBlankURL(_ url: URL) {
