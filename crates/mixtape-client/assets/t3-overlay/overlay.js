@@ -3337,30 +3337,32 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       if (isGithub) {
         const busy = this.state.importingGithub;
         this.body.append(
-          formRow(
-            "GitHub repository",
-            textInput({
-              placeholder: "owner/repo or https://github.com/owner/repo", value: v.repo || "", disabled: busy,
-              onInput: (e) => { v.repo = e.target.value; },
-              onKeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); this.submitGithubImport(); } },
-            }),
-            "Paste owner/repo, a GitHub repo URL, or a folder URL. Every file is verified and scanned.",
-          ),
-          formRow(
-            "Target scope",
-            el(
-              "select",
-              { class: "mx-input", "aria-label": "Target scope", disabled: busy, onChange: (e) => { v.target = e.target.value; this.renderBody(); } },
-              el("option", { value: "private", selected: (v.target || "private") === "private" }, "Global (all projects)"),
-              ...discoveredProjects.map((p) => el("option", { value: p, selected: v.target === p }, `Project: ${p}`)),
-              el("option", { value: "__custom__", selected: v.target === "__custom__" }, "Other registered project…"),
+          ...[
+            formRow(
+              "GitHub repository",
+              textInput({
+                placeholder: "owner/repo or https://github.com/owner/repo", value: v.repo || "", disabled: busy,
+                onInput: (e) => { v.repo = e.target.value; },
+                onKeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); this.submitGithubImport(); } },
+              }),
+              "Paste owner/repo, a GitHub repo URL, or a folder URL. Every file is verified and scanned.",
             ),
-          ),
-          v.target === "__custom__"
-            ? formRow("Project slug", textInput({ placeholder: "registered-project-slug", value: v.customTarget || "", disabled: busy, onInput: (e) => { v.customTarget = e.target.value; } }))
-            : null,
-          formRow("Branch, tag, or commit (optional)", textInput({ placeholder: "Default branch (optional)", value: v.gitRef || "", disabled: busy, onInput: (e) => { v.gitRef = e.target.value; } })),
-          formRow("Filter skill names (optional)", textInput({ placeholder: "Comma-separated skill names (leave blank for all)", value: v.namesText || "", disabled: busy, onInput: (e) => { v.namesText = e.target.value; } })),
+            formRow(
+              "Target scope",
+              el(
+                "select",
+                { class: "mx-input", "aria-label": "Target scope", disabled: busy, onChange: (e) => { v.target = e.target.value; this.renderBody(); } },
+                el("option", { value: "private", selected: (v.target || "private") === "private" }, "Global (all projects)"),
+                ...discoveredProjects.map((p) => el("option", { value: p, selected: v.target === p }, `Project: ${p}`)),
+                el("option", { value: "__custom__", selected: v.target === "__custom__" }, "Other registered project…"),
+              ),
+            ),
+            v.target === "__custom__"
+              ? formRow("Project slug", textInput({ placeholder: "registered-project-slug", value: v.customTarget || "", disabled: busy, onInput: (e) => { v.customTarget = e.target.value; } }))
+              : null,
+            formRow("Branch, tag, or commit (optional)", textInput({ placeholder: "Default branch (optional)", value: v.gitRef || "", disabled: busy, onInput: (e) => { v.gitRef = e.target.value; } })),
+            formRow("Filter skill names (optional)", textInput({ placeholder: "Comma-separated skill names (leave blank for all)", value: v.namesText || "", disabled: busy, onInput: (e) => { v.namesText = e.target.value; } })),
+          ].filter(Boolean),
         );
         return;
       }
