@@ -12,6 +12,7 @@ mod http;
 mod import;
 mod instructions;
 mod library;
+mod mcp_oauth;
 mod memory_delete;
 mod minify;
 mod patterns;

@@ -100,7 +100,58 @@ impl ToolOutcome {
     }
 }
 
-fn note(gw: &Gateway, machine: &str, tool: &str, refused: Option<&str>) {
+/// Whether `name` is a read-only tool allowed under the `mixtape:read` OAuth scope.
+/// Uses an explicit read-only allowlist (fail-closed) so newly added write tools can never
+/// accidentally leak to read-only grants.
+#[must_use]
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "mixtape_status"
+            | "list_skills"
+            | "read_skill"
+            | "list_hooks"
+            | "read_hook"
+            | "list_instructions"
+            | "read_instruction"
+            | "list_memory"
+            | "read_memory"
+            | "list_mcp_servers"
+            | "list_machines"
+            | "list_review_items"
+            | "list_proposals"
+            | "list_artifacts"
+            | "read_artifact"
+            | "read_artifact_file"
+            | "list_artifact_comments"
+            | "list_subagents"
+            | "read_subagent"
+    )
+}
+
+/// Whether `name` is a known write/mutating tool handled by `dispatch_tool`.
+#[must_use]
+pub(crate) fn is_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "bring_in"
+            | "upsert_skill"
+            | "delete_skill"
+            | "set_skill_placement"
+            | "upsert_instruction"
+            | "upsert_memory"
+            | "set_skill_agents"
+            | "add_skill_from_github"
+            | "request_secret_link"
+            | "publish_artifact"
+            | "promote_artifact"
+            | "reply_artifact_comment"
+            | "upsert_subagent"
+            | "delete_subagent"
+    )
+}
+
+pub(super) fn note(gw: &Gateway, machine: &str, tool: &str, refused: Option<&str>) {
     gw.log.record(log::Entry {
         at: tokens::now(),
         machine: log::clean(machine, 64),
@@ -144,6 +195,21 @@ pub(crate) async fn handle(
         );
     };
 
+    handle_authenticated(s, gw, &who.machine, true, method, headers, body).await
+}
+
+/// Handles one already-authenticated Streamable HTTP MCP request for either
+/// `/gateway/mixtape` (paired machine gateway token, `can_write = true`) or
+/// `/mcp` (OAuth 2.1 bearer token, `can_write` governed by granted scope).
+pub(crate) async fn handle_authenticated(
+    s: &AppState,
+    gw: &Gateway,
+    machine: &str,
+    can_write: bool,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if method == Method::GET && body.is_empty() {
         return (
             StatusCode::METHOD_NOT_ALLOWED,
@@ -156,7 +222,7 @@ pub(crate) async fn handle(
         return StatusCode::NO_CONTENT.into_response();
     }
     if method != Method::POST {
-        note(gw, &who.machine, "", Some("method not allowed"));
+        note(gw, machine, "", Some("method not allowed"));
         return (
             StatusCode::METHOD_NOT_ALLOWED,
             [(header::ALLOW, "POST, DELETE")],
@@ -172,7 +238,7 @@ pub(crate) async fn handle(
     if !rpc::headers_agree(&headers, &message) {
         note(
             gw,
-            &who.machine,
+            machine,
             message.tool.as_deref().unwrap_or(""),
             Some("headers disagree with the body"),
         );
@@ -187,7 +253,7 @@ pub(crate) async fn handle(
         return StatusCode::ACCEPTED.into_response();
     }
 
-    let answer = handle_request(s, gw, &who.machine, &message, &message.parsed).await;
+    let answer = handle_request(s, gw, machine, can_write, &message, &message.parsed).await;
     json(StatusCode::OK, &answer)
 }
 
@@ -195,6 +261,7 @@ async fn handle_request(
     s: &AppState,
     gw: &Gateway,
     machine: &str,
+    can_write: bool,
     message: &rpc::Message,
     raw: &Value,
 ) -> Value {
@@ -209,7 +276,7 @@ async fn handle_request(
                 .map(str::trim)
                 .filter(|v| !v.is_empty() && v.len() <= 32 && v.is_ascii());
             let protocol_version = requested.unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            let instructions = context::instructions(s).await;
+            let instructions = context::instructions(s, can_write).await;
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -237,13 +304,14 @@ async fn handle_request(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": schema::tools(
+                "tools": schema::tools_for_scope(
                     crate::artifacts::active(s).is_some(),
                     crate::subagent_pages::enabled(s),
+                    can_write,
                 ),
             },
         }),
-        Some("tools/call") => handle_tool_call(s, gw, machine, message, params).await,
+        Some("tools/call") => handle_tool_call(s, gw, machine, can_write, message, params).await,
         Some("prompts/list") => context::handle_prompts_list(s, gw, machine, id).await,
         Some("prompts/get") => context::handle_prompts_get(s, gw, machine, id, params).await,
         Some("resources/list") => context::handle_resources_list(s, gw, machine, id).await,
@@ -264,6 +332,7 @@ async fn handle_tool_call(
     s: &AppState,
     gw: &Gateway,
     machine: &str,
+    can_write: bool,
     message: &rpc::Message,
     params: Option<&Value>,
 ) -> Value {
@@ -279,6 +348,28 @@ async fn handle_tool_call(
             id,
             rpc::INVALID_PARAMS,
             "`params.arguments` must be a JSON object.",
+        );
+    }
+    if !can_write && !is_read_only_tool(tool) {
+        if is_write_tool(tool) {
+            note(gw, machine, tool, Some("read-only scope"));
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{
+                        "type": "text",
+                        "text": "This connection only has read-only access (mixtape:read). Reconnect and allow Read & write access to modify Mixtape."
+                    }],
+                    "isError": true,
+                }
+            });
+        }
+        note(gw, machine, tool, Some("unknown tool"));
+        return rpc::error(
+            id,
+            rpc::INVALID_PARAMS,
+            &format!("Unknown tool {:?}.", log::clean(tool, 128)),
         );
     }
     match dispatch_tool(s, machine, tool, args).await {

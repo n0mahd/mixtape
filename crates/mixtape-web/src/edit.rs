@@ -61,6 +61,8 @@ pub struct Writer {
     pub machines: crate::clients::Machines,
     /// Passkey-issued tokens for the remote CLI (`mxtp machines ...`).
     pub tokens: crate::tokens::CliTokens,
+    /// OAuth 2.1 clients, auth codes, and hashed tokens for Remote MCP (`/mcp`).
+    pub oauth: crate::mcp_oauth::OAuthStore,
     /// What paired machines asked to bring into Mixtape, kept out of git until decided.
     pub proposals: crate::proposals::Proposals,
     /// Recent background dreaming runs reported by paired machines.
@@ -149,6 +151,7 @@ impl Writer {
             clients: crate::clients::Clients::open(state_dir).waking(wake.clone()),
             machines: crate::clients::Machines::open(state_dir),
             tokens: crate::tokens::CliTokens::open(state_dir),
+            oauth: crate::mcp_oauth::OAuthStore::open(state_dir),
             proposals: crate::proposals::Proposals::open(state_dir),
             dream_runs: crate::dream::DreamRuns::open(state_dir),
             flag_acks: crate::flag_acks::FlagAcks::open(state_dir),
@@ -1009,6 +1012,12 @@ struct SettingsPage {
     artifacts: Option<crate::artifacts::pages::SettingsView>,
     /// Sensitive-action passkey verification window and lock state.
     passkey_verification: PasskeyVerificationView,
+    /// Remote MCP endpoint URL (`<origin>/mcp`) and OAuth discovery URLs.
+    remote_mcp_url: String,
+    oauth_protected_resource_url: String,
+    oauth_auth_server_url: String,
+    /// Active OAuth 2.1 connected apps for Remote MCP.
+    connected_apps: Vec<crate::mcp_oauth::ConnectedAppRow>,
 }
 
 struct PasskeyWindowOption {
@@ -1147,6 +1156,7 @@ pub(crate) async fn settings_page(
         "sent" => SENT,
         "nothing" => crate::distribute::NOTHING_NEW,
         "token_removed" => "CLI token revoked.",
+        "app_revoked" => "Connected app revoked.",
         _ => "",
     };
     let token_error = match q.flash.as_str() {
@@ -1194,6 +1204,7 @@ const GATEWAY_LOG_ROWS: usize = 50;
 /// The notice after an update was sent from Settings.
 const SENT: &str = "Sent";
 
+#[allow(clippy::too_many_lines)]
 async fn render_settings(
     s: &AppState,
     headers: &HeaderMap,
@@ -1287,6 +1298,16 @@ async fn render_settings(
                 .is_ok_and(|(p, _)| p.updates.auto_update_all),
             artifacts: crate::artifacts::pages::settings_view(s).await,
             passkey_verification,
+            remote_mcp_url: format!("{}/mcp", w.origin().trim_end_matches('/')),
+            oauth_protected_resource_url: format!(
+                "{}/.well-known/oauth-protected-resource",
+                w.origin().trim_end_matches('/')
+            ),
+            oauth_auth_server_url: format!(
+                "{}/.well-known/oauth-authorization-server",
+                w.origin().trim_end_matches('/')
+            ),
+            connected_apps: w.oauth.list_connected_apps(),
         }
         .render()?,
     )

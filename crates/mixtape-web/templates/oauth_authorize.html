@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="sections">
+  <section class="section oauth-sheet">
+    <div class="section-head">
+      <h2>{% if !error.is_empty() %}Connection refused{% else %}Connect {{ client_name }}{% endif %}</h2>
+      <span class="count">Remote MCP</span>
+    </div>
+    {% if !error.is_empty() %}
+    <div class="oauth-body">
+      <p class="marginalia warn-note oauth-error" role="alert">{{ error }}</p>
+      <div class="oauth-actions">
+        <a class="button-plain" href="/settings#connected-apps">Back to Settings</a>
+      </div>
+    </div>
+    {% else %}
+    <div class="oauth-body">
+      <p class="oauth-lede"><strong>{{ client_name }}</strong> wants to connect to your Mixtape hub via Remote MCP.</p>
+      <dl class="facts oauth-facts">
+        <dt>App</dt><dd class="wrap">{{ client_name }}</dd>
+        <dt>Redirect to</dt><dd class="mono wrap">{{ redirect_origin }}</dd>
+      </dl>
+      <form method="post" action="/oauth/authorize" class="oauth-form">
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="client_id" value="{{ client_id }}">
+        <input type="hidden" name="redirect_uri" value="{{ redirect_uri }}">
+        <input type="hidden" name="code_challenge" value="{{ code_challenge }}">
+        <input type="hidden" name="code_challenge_method" value="{{ code_challenge_method }}">
+        <input type="hidden" name="requested_scope" value="{{ requested_scope }}">
+        <input type="hidden" name="resource" value="{{ resource }}">
+        <input type="hidden" name="state" value="{{ state }}">
+        <fieldset class="oauth-scopes">
+          <legend class="oauth-legend">Permissions</legend>
+          {% if allow_write %}
+          <label class="oauth-scope-option">
+            <input type="radio" name="scope" value="read_write" checked>
+            <span class="oauth-scope-copy">
+              <span class="oauth-scope-title">Read &amp; write</span>
+              <span class="row-desc wrap">Read skills, instructions, memory, hooks, and resources, and save updates to your hub.</span>
+            </span>
+          </label>
+          {% endif %}
+          <label class="oauth-scope-option">
+            <input type="radio" name="scope" value="read"{% if !allow_write %} checked{% endif %}>
+            <span class="oauth-scope-copy">
+              <span class="oauth-scope-title">Read only</span>
+              <span class="row-desc wrap">Inspect skills, instructions, memory, hooks, and resources without making changes.</span>
+            </span>
+          </label>
+        </fieldset>
+        <p class="oauth-reassurance">Only you can approve this with your Hub passkey. You can revoke access anytime in <a href="/settings#connected-apps">Settings → Connected apps</a>.</p>
+        <div class="oauth-actions">
+          <button class="button-ink" type="submit" name="decision" value="allow">Allow</button>
+          <button class="button-plain" type="submit" name="decision" value="deny">Deny</button>
+        </div>
+      </form>
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

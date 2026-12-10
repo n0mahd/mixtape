@@ -1900,3 +1900,52 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
   .tm-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .tm-facts dd { margin-bottom: 6px; }
 }
+
+/* ------------------------------------------------------------ oauth 2.1 remote mcp */
+.oauth-sheet { max-width: 640px; }
+.oauth-body { padding: 14px 16px 18px; display: grid; gap: 14px; }
+.oauth-lede { margin: 0; font-size: 14.5px; color: var(--ink); line-height: 1.5; }
+.oauth-facts { margin: 0; padding: 10px 12px; border-radius: var(--rad-sm); background: var(--well); box-shadow: var(--well-shadow); }
+.oauth-form { display: grid; gap: 14px; }
+.oauth-scopes { margin: 0; padding: 0; border: 0; display: grid; gap: 8px; }
+.oauth-legend { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+.oauth-scope-option {
+  display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px;
+  border: 1px solid var(--hair-strong); border-radius: var(--rad-sm);
+  background: var(--surface); cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.oauth-scope-option:has(input:checked) {
+  border-color: var(--accent); background: var(--accent-soft);
+}
+.oauth-scope-option input[type="radio"] { margin: 3px 0 0; accent-color: var(--accent); flex: none; }
+.oauth-scope-copy { display: grid; gap: 2px; min-width: 0; }
+.oauth-scope-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+.oauth-reassurance {
+  margin: 0; padding: 10px 12px; border-left: 3px solid var(--accent);
+  border-radius: var(--rad-xs); background: var(--surface-head);
+  font-size: 13px; color: var(--ink-soft); line-height: 1.45;
+}
+.oauth-reassurance a { color: var(--accent); }
+.oauth-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.oauth-error { margin: 0; }
+.connected-apps-intro { border-bottom: 0; padding-bottom: 6px; }
+.connected-apps-url { padding: 0 14px 12px; display: grid; gap: 8px; }
+.connected-apps-url .code-row { margin: 0; }
+.oauth-advanced { font-size: 13px; color: var(--muted); }
+.oauth-advanced summary { cursor: pointer; user-select: none; padding: 4px 0; }
+.oauth-advanced summary:hover { color: var(--ink); }
+.oauth-discovery-facts { margin: 8px 0 0; padding: 8px 10px; border-radius: var(--rad-sm); background: var(--well); }
+.connected-apps-empty { margin: 0; padding: 12px 14px; border-top: 1px solid var(--hair); }
+#connected-apps { scroll-margin-top: 64px; }
+.connected-app-row .scope-badge {
+  display: inline-flex; align-items: center; margin-left: 6px; padding: 1px 8px;
+  border-radius: 99px; background: var(--well); box-shadow: var(--well-shadow);
+  font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--ink-soft);
+  white-space: nowrap; vertical-align: middle;
+}
+@media (max-width: 720px) {
+  .oauth-facts, .oauth-discovery-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .oauth-facts dd, .oauth-discovery-facts dd { margin-bottom: 6px; }
+  .oauth-actions .button-ink, .oauth-actions .button-plain { flex: 1 1 auto; justify-content: center; }
+}

@@ -59,6 +59,7 @@ pub(crate) fn allow_live_refresh(path: &str) -> bool {
         || path.starts_with("/mcp/approve/")
         || path.starts_with("/mcp/connect/")
         || path.starts_with("/auth/")
+        || path.starts_with("/oauth/")
         || path.starts_with("/setup/")
     {
         return false;

@@ -157,8 +157,8 @@ enum StoredSessions {
     Legacy(HashMap<String, Session>),
 }
 
-/// Sessions are kept under the SHA-256 of their cookie token, so the file on disk can't
-/// be replayed as a cookie.
+/// Sessions (and OAuth bearer tokens) are kept under the SHA-256 of their raw token, so
+/// files on disk can't be replayed as credentials.
 pub(crate) fn stored_key(id: &str) -> String {
     Sha256::digest(id.as_bytes())
         .iter()

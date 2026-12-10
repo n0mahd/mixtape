@@ -44,6 +44,7 @@ mod mcp;
 mod mcp_bring_key;
 mod mcp_gateway_ui;
 mod mcp_keys;
+mod mcp_oauth;
 mod memory_ops;
 mod proposal_review;
 mod proposals;
@@ -997,7 +998,12 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .route("/proposals/{id}/decline", post(proposal_review::decline))
         .route("/flags/dismiss", post(flag_acks::dismiss))
         .route("/flags/restore", post(flag_acks::restore))
-        .route("/mcp", get(mcp::page))
+        .route(
+            "/mcp",
+            get(mcp_oauth::get_mcp_or_page)
+                .fallback(mcp_oauth::serve_remote_mcp)
+                .layer(axum::extract::DefaultBodyLimit::max(gateway::BUILTIN_BODY)),
+        )
         .route("/mcp/new", get(mcp::new_form))
         .route("/mcp/save", post(mcp::save))
         .route("/mcp/bring-in", post(mcp::bring_in))
@@ -1015,6 +1021,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .route("/_desktop/this-machine", get(desktop_this_machine))
         .merge(auth_settings_routes())
         .merge(distribute_routes())
+        .merge(mcp_oauth::routes())
         .merge(admin_api::routes())
         .merge(cookie_routes())
         .merge(artifacts::pages::routes(&state))
@@ -1109,6 +1116,13 @@ async fn require_login(State(gate): State<Arc<Gate>>, mut req: Request, next: Ne
         req.headers_mut()
             .insert(ui_events::ALLOW_LIVE_REFRESH, HeaderValue::from_static("1"));
     }
+    // Public OAuth 2.1 discovery / DCR / token endpoints and `/mcp` (which enforces its own
+    // OAuth bearer token and returns RFC 9728 401 WWW-Authenticate) bypass Tailscale and
+    // browser session gates in both auth modes. `/oauth/authorize` is NOT exempt here and
+    // always requires the signed-in owner.
+    if mcp_oauth::is_public_endpoint(req.method(), req.uri().path(), req.headers()) {
+        return next.run(req).await;
+    }
     match &gate.access {
         Access::Tailscale { .. } => match gate.access.allows_tailscale(&req) {
             Ok(true) => next.run(req).await,
@@ -1167,6 +1181,13 @@ img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; 
 const CSP_FRAMES_SELF: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
 img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'";
 
+fn is_safe_csp_origin(origin: &str) -> bool {
+    (origin.starts_with("https://") || origin.starts_with("http://"))
+        && origin.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'/' | b'[' | b']' | b'-')
+        })
+}
+
 async fn security_headers(State(emit_hsts): State<bool>, req: Request, next: Next) -> Response {
     // Built-in files set their own caching (`assets`); everything else is never stored.
     let is_static = req.uri().path().starts_with("/static/") || req.uri().path() == "/sw.js";
@@ -1182,20 +1203,27 @@ async fn security_headers(State(emit_hsts): State<bool>, req: Request, next: Nex
         }
         return res;
     }
-    let csp = if res
+    let csp_header = if let Some(origin) = res.extensions().get::<mcp_oauth::FormActionOrigin>() {
+        if is_safe_csp_origin(&origin.0) {
+            let custom = CSP.replace(
+                "form-action 'self'",
+                &format!("form-action 'self' {}", origin.0),
+            );
+            HeaderValue::from_str(&custom).unwrap_or_else(|_| HeaderValue::from_static(CSP))
+        } else {
+            HeaderValue::from_static(CSP)
+        }
+    } else if res
         .extensions()
         .get::<artifacts::gate::FramesSelf>()
         .is_some()
     {
-        CSP_FRAMES_SELF
+        HeaderValue::from_static(CSP_FRAMES_SELF)
     } else {
-        CSP
+        HeaderValue::from_static(CSP)
     };
     let h = res.headers_mut();
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(csp),
-    );
+    h.insert(header::CONTENT_SECURITY_POLICY, csp_header);
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -2154,5 +2182,32 @@ mod security_header_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("max-age=31536000")
         );
+    }
+
+    #[test]
+    fn safe_csp_origin_rejects_injection_characters() {
+        for ok in [
+            "https://chatgpt.com",
+            "https://claude.ai:8443",
+            "http://127.0.0.1:8765",
+            "http://[::1]:8765",
+            "http://localhost:3000",
+        ] {
+            assert!(is_safe_csp_origin(ok), "expected safe origin: {ok}");
+        }
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "https://a.example;sandbox",
+            "https://a.example,default-src",
+            "https://a.example'foo'",
+            "https://a.example\"foo\"",
+            "https://a.example foo",
+            "https://a.example\\evil",
+            "https://user@a.example",
+            "ftp://a.example",
+        ] {
+            assert!(!is_safe_csp_origin(bad), "expected unsafe origin: {bad}");
+        }
     }
 }
