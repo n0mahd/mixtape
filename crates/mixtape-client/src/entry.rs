@@ -40,7 +40,7 @@ usage:
                                                   the fallback); --trigger says how a pass is
                                                   started (default: the service manager)
   mxtp --version                                  print this build's version
-  mxtp status                                     show the pairing and the pending plan
+  mxtp status [--json]                            show the pairing and the pending plan (or local machine status as JSON)
   mxtp mcp-stdio [--server <name>]                stdio-to-HTTP MCP bridge to <hub>/gateway/<name>
                                                   using this machine's gateway token (default: mixtape)
   mxtp mcp-proxy [server|all]                     stdio-to-HTTP MCP bridge to <hub>/gateway/<server>
@@ -90,24 +90,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             .collect::<Vec<_>>()
             .as_slice()
         {
-            ["pair", hub, code, rest @ ..] => {
-                let mut machine = None;
-                let mut adopt = Vec::new();
-                let mut memory_store = None;
-                let mut opts = rest.iter();
-                loop {
-                    match (opts.next(), opts.next()) {
-                        (None, _) => break,
-                        (Some(&"--machine"), Some(name)) => machine = Some(*name),
-                        (Some(&"--adopt"), Some(dir)) => adopt.push((*dir).to_owned()),
-                        (Some(&"--memory-store"), Some(dir)) => {
-                            memory_store = Some((*dir).to_owned());
-                        }
-                        _ => return Err(USAGE.to_owned()),
-                    }
-                }
-                pair(&paths, hub, code, machine, adopt, memory_store)
-            }
+            ["pair", hub, code, rest @ ..] => pair_cmd(&paths, hub, code, rest),
             ["run"] => run(&paths, Mode::Full, false),
             ["run", "--dry-run"] => run(&paths, Mode::DryRun, false),
             ["run", "--summary"] => run(&paths, Mode::Summary, false),
@@ -129,6 +112,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 Ok(ExitCode::SUCCESS)
             }
             ["status"] => status(&paths),
+            ["status", "--json"] => status_json(&paths),
             ["mcp-stdio", rest @ ..] => crate::mcp_proxy::run_stdio(&paths, rest),
             ["mcp-proxy"] => crate::mcp_proxy::run(&paths, "all"),
             ["mcp-proxy", server] => crate::mcp_proxy::run(&paths, server),
@@ -269,6 +253,23 @@ fn clock() -> Clock {
         clock::cached
     };
     clock
+}
+
+fn pair_cmd(paths: &Paths, hub: &str, code: &str, rest: &[&str]) -> Result<ExitCode, String> {
+    let mut machine = None;
+    let mut adopt = Vec::new();
+    let mut memory_store = None;
+    let mut opts = rest.iter();
+    loop {
+        match (opts.next(), opts.next()) {
+            (None, _) => break,
+            (Some(&"--machine"), Some(name)) => machine = Some(*name),
+            (Some(&"--adopt"), Some(dir)) => adopt.push((*dir).to_owned()),
+            (Some(&"--memory-store"), Some(dir)) => memory_store = Some((*dir).to_owned()),
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    pair(paths, hub, code, machine, adopt, memory_store)
 }
 
 fn pair(
@@ -767,6 +768,13 @@ fn gateway_token(paths: &Paths, config: &Config, held: Option<&str>) -> Option<S
         // Missing files with no token to be had: the pass says why if a server needs one.
         Err(_) => None,
     }
+}
+
+fn status_json(paths: &Paths) -> Result<ExitCode, String> {
+    let status = crate::status::collect(paths);
+    let rendered = serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?;
+    println!("{rendered}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn status(paths: &Paths) -> Result<ExitCode, String> {

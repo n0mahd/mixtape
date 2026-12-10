@@ -14,6 +14,7 @@ pub mod proposal;
 pub mod release;
 pub mod scan;
 pub mod secret;
+pub mod status;
 pub mod time;
 pub mod untrusted;
 

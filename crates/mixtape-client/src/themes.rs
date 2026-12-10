@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+pub use mixtape_core::status::{AppThemeStatus, AppThemesStatus as ThemesStatus};
 
 use crate::builtin_t3;
 use crate::config::{Config, Paths};
@@ -206,22 +207,6 @@ impl ThemeMode {
     }
 }
 
-/// Per-app theme status returned by `mxtp themes status --json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppThemeStatus {
-    pub detected: bool,
-    pub installed: bool,
-    pub active: bool,
-    pub mode: Option<String>,
-}
-
-/// Combined theme status for all supported external host apps.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThemesStatus {
-    pub herdr_desktop: AppThemeStatus,
-    pub t3: AppThemeStatus,
-}
-
 /// Options for [`apply_app`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApplyOptions {
@@ -292,14 +277,13 @@ impl ThemeEnv {
             }
         }
 
-        let macos_app_paths = if cfg!(target_os = "macos") {
-            vec![
-                PathBuf::from("/Applications/Herdr.app"),
-                paths.home.join("Applications/Herdr.app"),
-            ]
-        } else {
-            Vec::new()
-        };
+        let mut macos_app_paths = Vec::new();
+        if cfg!(target_os = "macos") {
+            if same_home {
+                macos_app_paths.push(PathBuf::from("/Applications/Herdr.app"));
+            }
+            macos_app_paths.push(paths.home.join("Applications/Herdr.app"));
+        }
 
         let mut managed_roots = vec![paths.sources.clone(), paths.builtin_t3_themes.clone()];
         if let Ok(cfg) = Config::load(&paths.config) {

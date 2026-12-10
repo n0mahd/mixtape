@@ -25,9 +25,7 @@ use crate::passkey::{
 use crate::passkey_prompt::{self, TauriPinProvider};
 use crate::process::{self, RunOutput};
 use crate::setup::{self, HubInitRequest, HubInitResult, HubSetup};
-use crate::status::{
-    self, AppThemesStatus, Files, LinuxPasskeyHelperStatus, Snapshot, Status, T3OverlayStatus,
-};
+use crate::status::{self, Files, LinuxPasskeyHelperStatus, PairingSnapshot, Status, TraySummary};
 use crate::{agents, control_socket, install, services};
 use crate::{browser, hub_window};
 
@@ -135,65 +133,27 @@ impl Shared {
         Ok(store)
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot::read(&self.files)
+    fn pairing_snapshot(&self) -> PairingSnapshot {
+        PairingSnapshot::read(&self.files)
     }
 
     fn mxtp(&self) -> Option<PathBuf> {
         process::find_tool(&self.home, "mxtp")
     }
 
-    fn t3_overlay_status(
-        &self,
-        snap: &Snapshot,
-        mxtp: Option<&PathBuf>,
-    ) -> Option<T3OverlayStatus> {
-        if !self.home.join(".t3/userdata").is_dir() {
-            return None;
+    fn tray_summary(&self, syncing: bool) -> TraySummary {
+        if let Some(bin) = self.mxtp()
+            && let Some(machine) = status::query_mxtp(&bin)
+        {
+            return TraySummary::from_machine(&machine, syncing);
         }
-        if let Some(bin) = mxtp {
-            let out = process::run(
-                bin,
-                &["t3-overlay", "status", "--json"],
-                Duration::from_secs(5),
-                &[],
-            );
-            if out.ok
-                && let Ok(parsed) = serde_json::from_str::<T3OverlayStatus>(out.text.trim())
-            {
-                return Some(parsed);
-            }
-        }
-        let t3_cfg = snap.pairing.as_ref().map_or_default(|p| p.t3.clone());
-        Some(T3OverlayStatus::fallback(&t3_cfg))
-    }
-
-    fn app_themes_status(&self, mxtp: Option<&PathBuf>) -> AppThemesStatus {
-        if let Some(bin) = mxtp {
-            let out = process::run(
-                bin,
-                &["themes", "status", "--json"],
-                Duration::from_secs(5),
-                &[],
-            );
-            if out.ok
-                && let Ok(parsed) = serde_json::from_str::<AppThemesStatus>(out.text.trim())
-            {
-                return parsed;
-            }
-        }
-        AppThemesStatus::fallback_detect(&self.home)
+        self.pairing_snapshot().tray_summary(syncing)
     }
 
     fn status(&self) -> Status {
-        let snap = self.snapshot();
+        let syncing = self.syncing.load(Ordering::SeqCst);
         let mxtp = self.mxtp();
-        let version = mxtp.as_ref().and_then(|m| {
-            let out = process::run(m, &["--version"], Duration::from_secs(5), &[]);
-            out.ok.then(|| out.text.trim().to_owned())
-        });
-        let t3_overlay = self.t3_overlay_status(&snap, mxtp.as_ref());
-        let app_themes = self.app_themes_status(mxtp.as_ref());
+        let services = services::check(&self.home);
         let linux_passkey_helper = {
             let installed = crate::linux_helper::is_helper_installed();
             let can_install = crate::linux_helper::can_install_linux_helper();
@@ -202,16 +162,24 @@ impl Shared {
                 can_install,
             })
         };
-        snap.status(
-            self.syncing.load(Ordering::SeqCst),
+        if let Some(ref bin) = mxtp
+            && let Some(machine) = status::query_mxtp(bin)
+        {
+            return Status::from_machine(machine, true, syncing, services, linux_passkey_helper);
+        }
+        let snap = self.pairing_snapshot();
+        let version = mxtp.as_ref().and_then(|m| {
+            process::run_stdout(m, &["--version"], Duration::from_secs(5))
+                .map(|s| s.trim().to_owned())
+        });
+        snap.fallback_status(
+            syncing,
             agents::detect(&self.home),
             version,
             mxtp.is_some(),
-            services::check(&self.home),
-            t3_overlay,
+            services,
+            linux_passkey_helper,
         )
-        .with_app_themes(Some(app_themes))
-        .with_linux_passkey_helper(linux_passkey_helper)
     }
 
     /// Runs mxtp with the token blanked out of what it prints.
@@ -221,11 +189,11 @@ impl Shared {
                 "mxtp isn't installed for this login. Run the hub's install command in a terminal first.",
             );
         };
-        let snap = self.snapshot();
+        let snap = self.pairing_snapshot();
         let token = snap.token().unwrap_or_default().to_owned();
         let out = process::run(&bin, args, limit, &[&token]);
         // Pairing writes a new token; blank that one too.
-        let after = self.snapshot();
+        let after = self.pairing_snapshot();
         match after.token() {
             Some(t) if t != token => RunOutput {
                 text: process::clean(&out.text, &[t]),
@@ -477,7 +445,7 @@ async fn open_hub_path(
     path: String,
 ) -> Result<(), String> {
     verify_main_only_ipc(&webview)?;
-    let snap = shared.snapshot();
+    let snap = shared.pairing_snapshot();
     let Some(url) = snap.hub_url() else {
         reset_hub_if_unpaired(&app, None);
         return Err("This machine isn't paired with a hub yet.".to_owned());
@@ -912,7 +880,7 @@ async fn install_linux_passkey_helper(
     // origin-verified `hub` window on `/_desktop/this-machine` or `/settings`.
     let origin = hub_window::verify_linux_helper_ipc(&webview)
         .map_err(|e| e.to_ipc_payload())?
-        .or_else(|| shared.snapshot().hub_url());
+        .or_else(|| shared.pairing_snapshot().hub_url());
     let rp_id = origin
         .as_deref()
         .and_then(|o| tauri::Url::parse(o).ok())
@@ -1166,7 +1134,7 @@ fn show_main_full(app: &AppHandle, focus_cookies: bool) {
 /// Opens `"This machine"` natively inside the single `"hub"` webview when paired, or falls
 /// back to full-window `"main"` when unpaired / when `"hub"` cannot open.
 pub(crate) fn show_this_machine(app: &AppHandle, focus_cookies: bool) {
-    let snap = app.state::<Handles>().snapshot();
+    let snap = app.state::<Handles>().pairing_snapshot();
     if let Some(url) = snap.hub_url()
         && hub_window::show_this_machine(app, &url, snap.client_id(), focus_cookies).is_ok()
     {
@@ -1238,7 +1206,7 @@ fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
 
 /// Shows the `hub` child webview; returns `false` when there's no paired hub to show.
 fn show_hub(app: &AppHandle) -> bool {
-    let snap = app.state::<Handles>().snapshot();
+    let snap = app.state::<Handles>().pairing_snapshot();
     let Some(url) = snap.hub_url() else {
         reset_hub_if_unpaired(app, None);
         return false;
@@ -1268,7 +1236,7 @@ fn open_hub_path_or_default(app: &AppHandle, path: &str) {
         show_mixtape(app);
         return;
     }
-    let snap = app.state::<Handles>().snapshot();
+    let snap = app.state::<Handles>().pairing_snapshot();
     let Some(url) = snap.hub_url() else {
         reset_hub_if_unpaired(app, None);
         show_main_full(app, false);
@@ -1282,17 +1250,16 @@ fn open_hub_path_or_default(app: &AppHandle, path: &str) {
 
 fn refresh_tray(app: &AppHandle) {
     let shared = app.state::<Handles>();
-    let snap = shared.snapshot();
-    let hub = snap.hub_url();
-    reset_hub_if_unpaired(app, hub.as_deref());
+    let syncing = shared.syncing.load(Ordering::SeqCst);
+    let summary = shared.tray_summary(syncing);
+    reset_hub_if_unpaired(app, summary.hub_url.as_deref());
     let (Some(items), Some(tray)) = (app.try_state::<TrayItems>(), app.tray_by_id("main")) else {
         return;
     };
-    let syncing = shared.syncing.load(Ordering::SeqCst);
-    let headline = snap.headline(syncing);
-    let host = hub.as_deref().map(status::display_host);
-    let machine = snap.pairing.as_ref().map(|p| p.machine.clone());
-    let key = format!("{headline}|{host:?}|{machine:?}|{syncing}");
+    let key = format!(
+        "{}|{:?}|{:?}|{syncing}",
+        summary.headline, summary.hub_host, summary.machine_name
+    );
     let mut last = items
         .last
         .lock()
@@ -1301,16 +1268,16 @@ fn refresh_tray(app: &AppHandle) {
         return;
     }
     *last = key;
-    let _ = items.status.set_text(&headline);
-    let _ = items.hub.set_enabled(hub.is_some());
-    let _ = items.sync.set_enabled(snap.paired() && !syncing);
+    let _ = items.status.set_text(&summary.headline);
+    let _ = items.hub.set_enabled(summary.hub_url.is_some());
+    let _ = items.sync.set_enabled(summary.paired && !syncing);
     let _ = items
         .sync
         .set_text(if syncing { "Syncing…" } else { "Sync now" });
     let _ = tray.set_tooltip(Some(status::tooltip(
-        &headline,
-        machine.as_deref(),
-        host.as_deref(),
+        &summary.headline,
+        summary.machine_name.as_deref(),
+        summary.hub_host.as_deref(),
     )));
 }
 
@@ -1344,7 +1311,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "open" => show_mixtape(app),
             "machine" => show_this_machine(app, false),
             "hub" => {
-                let url = app.state::<Handles>().snapshot().hub_url();
+                let url = app.state::<Handles>().pairing_snapshot().hub_url();
                 if let Some(url) = url {
                     let _ = browser::open(&url);
                 }
