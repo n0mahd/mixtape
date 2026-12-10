@@ -5,9 +5,10 @@
 //! expiry. Every saved change (skills, instructions, memory, hooks, MCP servers, scripts,
 //! projects, outside commits) then syncs in the background without another tap, while
 //! every machine (`mxtp`) still refuses a delegated update that changes the trusted
-//! passkeys or the mxtp builds (`mixtape_client::scope`). Delegations signed before
-//! decision 0108 keep their routine-only scope and bounded lifetimes, and legacy classical
-//! Ed25519 delegations on disk continue loading and signing until replaced.
+//! passkeys or the mxtp builds (`mixtape_client::scope`). Legacy classical Ed25519
+//! full-scope delegations on disk continue loading and signing until replaced; retired
+//! pre-0108 routine-only delegation files are discarded on startup so the next sign-in
+//! activates full background sync.
 //!
 //! The active delegation and its ephemeral secret seeds are stored in
 //! `<state>/delegation.json` (mode `0600`), wrapped in [`zeroize::Zeroizing`] in memory,
@@ -244,9 +245,8 @@ impl DelegationStore {
             .map(|a| a.scope)
     }
 
-    /// Whether signing in should also turn background sync on (or upgrade an older
-    /// routine-only delegation to full scope): the owner hasn't paused sync, and there
-    /// isn't a live full-scope delegation yet.
+    /// Whether signing in should also turn background sync on: the owner hasn't paused sync,
+    /// and there isn't a live full-scope delegation yet.
     #[must_use]
     pub fn wants_activation(&self, now: u64) -> bool {
         !self.is_paused() && self.scope(now) != Some(DelegationScope::Full)
@@ -850,13 +850,9 @@ pub(crate) struct SyncView {
     /// reach); never a request to tap a passkey.
     pub problem: Option<String>,
     /// What waits for the owner's own passkey: the trusted passkeys changed since the
-    /// last update, or background sync held changes it may not sign on its own (an
-    /// agent's commit under a routine-only delegation, a hook, an MCP server). Home and
-    /// Settings then offer Send. (New mxtp builds are told apart, on Home's To review.)
+    /// last update, or background sync held a passkey-boundary change. Home and Settings
+    /// then offer Send. (New mxtp builds are told apart, on Home's To review.)
     pub needs_tap: Option<String>,
-    /// Live delegation is the older routine-only kind (from before decision 0108):
-    /// Settings offers a one-tap upgrade to full background sync without pausing first.
-    pub routine_only: bool,
 }
 
 /// The words for a round that couldn't send, as Home and Settings show them.
@@ -906,13 +902,10 @@ impl SyncView {
                 "Some changes need your passkey before they reach your machines.".to_owned()
             })
         };
-        let routine_only =
-            state.on() && w.delegation.scope(now) == Some(DelegationScope::RoutineOnly);
         Some(Self {
             state,
             problem,
             needs_tap,
-            routine_only,
         })
     }
 
@@ -1192,7 +1185,6 @@ mod tests {
             state,
             problem: None,
             needs_tap: needs_tap.map(str::to_owned),
-            routine_only: false,
         };
         assert!(!view(SyncState::Synced, None).offers_send());
         assert!(!view(SyncState::Held, None).offers_send());
@@ -1284,8 +1276,8 @@ mod tests {
         (serde_json::from_slice(&bytes).unwrap(), bytes)
     }
 
-    /// Installs a delegation of `scope` signed by the owner's passkey, as one signed before
-    /// decision 0108 (routine-only) or a timed one would be.
+    /// Installs a delegation of `scope` signed by the owner's passkey, as a timed or
+    /// never-expiring full delegation would be.
     fn install(hub: &SendHub, scope: DelegationScope, expires_at: Option<u64>) {
         let now = crate::clients::now();
         let seed = fresh_secret_seed().unwrap();
@@ -1315,8 +1307,8 @@ mod tests {
         assert!(hub.writer().delegation.is_active(now));
     }
 
-    /// An agent's write answer says how it reaches machines: a full delegation sends it, a
-    /// routine-only one from before leaves it for the owner's Send update, none means paused.
+    /// An agent's write answer says how it reaches machines: a live delegation sends it,
+    /// none means paused.
     #[test]
     fn an_agent_hears_whether_its_commit_waits_for_a_tap() {
         use crate::core_mcp::Reach;
@@ -1327,13 +1319,6 @@ mod tests {
                 .waiting(ORIGIN)
                 .unwrap()
                 .contains("resumes sync")
-        );
-        install(&hub, DelegationScope::RoutineOnly, None);
-        assert_eq!(Reach::of(&hub.state), Reach::NeedsTap);
-        let why = Reach::of(&hub.state).waiting(ORIGIN).unwrap();
-        assert!(
-            why.contains("Send update") && why.contains(&format!("{ORIGIN}/send/review")),
-            "{why}"
         );
         install(&hub, DelegationScope::Full, None);
         assert_eq!(Reach::of(&hub.state), Reach::Sends);
@@ -2057,94 +2042,43 @@ mod tests {
         assert!(!home.contains("data-sync-notice"), "{home}");
     }
 
-    /// Delegations signed before decision 0108 keep their routine-only scope: an agent's
-    /// write or an outside commit can't ride along, and a script waits for a tap.
-    #[tokio::test]
-    async fn a_routine_only_delegation_stays_strict() {
+    /// A retired pre-0108 routine-only `delegation.json` left on disk is discarded cleanly
+    /// on hub startup without crashing, leaving sync ready to activate on the next sign-in.
+    #[test]
+    fn a_legacy_routine_only_delegation_on_disk_is_retired_cleanly() {
         let hub = SendHub::new();
-        seed_owner_v1(&hub).await;
-        install(&hub, DelegationScope::RoutineOnly, None);
-        let (_client_token, gw_token) = mint_mcp_tokens(&hub).await;
-        let inner = call_mcp_tool(
-            &hub,
-            &gw_token,
-            "upsert_memory",
-            json!({
-                "name": "ride-along",
-                "content": "---\nname: ride-along\ndescription: From agent\n---\nAgent note.\n",
-            }),
+        let now = crate::clients::now();
+        let seed = fresh_secret_seed().unwrap();
+        let signing = SigningKey::from_bytes(&seed);
+        let legacy_bytes = format!(
+            r#"{{"format":1,"hub":"{ORIGIN}","delegate_public_key":"{}","issued_at":{now},"scope":"routine-only"}}"#,
+            mixtape_verify::encode(signing.verifying_key().as_bytes()),
         )
-        .await;
-        assert_eq!(inner["committed"], true);
-        let outcome = crate::distribute::try_auto_release(&hub.state).await;
-        assert!(
-            matches!(outcome, AutoReleaseOutcome::NeedsPasskey(_)),
-            "an agent commit can't ride along: {outcome:?}"
-        );
-        assert_eq!(hub.writer().releases.numbers(), vec![1]);
-        // What background sync held, Home and Settings offer to send with one tap, in a
-        // few words rather than the checker's reasons.
-        let held = crate::distribute::worker::flush(&hub.state).await;
-        assert!(
-            matches!(held, AutoReleaseOutcome::NeedsPasskey(_)),
-            "{held:?}"
-        );
-        let (_, home) = call(&hub.app, hub.get("/")).await;
-        assert!(home.contains(r#"data-sync-notice="needs-tap""#), "{home}");
-        assert!(!home.contains("requires a passkey tap"), "{home}");
-        let (_, settings) = call(&hub.app, hub.get("/settings")).await;
-        assert!(settings.contains("data-send-update"), "{settings}");
-        assert!(settings.contains("data-sync-needs-tap"), "{settings}");
-        assert!(settings.contains("data-delegation-unlock"), "{settings}");
-        assert!(
-            hub.writer()
-                .delegation
-                .wants_activation(crate::clients::now())
-        );
-        assert!(!settings.contains("requires a passkey tap"), "{settings}");
+        .into_bytes();
+        let digest = mixtape_verify::delegation_challenge(&legacy_bytes);
+        let finish: Value = serde_json::from_str(&assertion(&digest, "p")).unwrap();
+        let signature: Signature = serde_json::from_value(finish["credential"].clone()).unwrap();
+        let stored = StoredDelegation {
+            delegation: SignedDelegation {
+                bytes: legacy_bytes,
+                signature,
+            },
+            secret_key: ZeroizingString(Zeroizing::new(mixtape_verify::encode(&*seed))),
+            pq_secret_key: None,
+            issued_at: now,
+            expires_at: None,
+        };
+        let path = hub.writer().state_dir.join("delegation.json");
+        write_private_json(&path, &stored).unwrap();
+        assert!(path.exists());
 
-        // After an owner tap, an outside commit can't ride along either.
-        hub.send_all().await;
-        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Outside commit\n").unwrap();
-        git(&hub.knowledge, &["add", "AGENTS.md"]);
-        git(&hub.knowledge, &["commit", "-q", "-m", "manual git edit"]);
-        let outcome = crate::distribute::try_auto_release(&hub.state).await;
+        let reopened = DelegationStore::open(&hub.writer().state_dir);
+        assert!(!reopened.is_active(now));
+        assert!(reopened.wants_activation(now));
         assert!(
-            matches!(outcome, AutoReleaseOutcome::NeedsPasskey(_)),
-            "outside git commit must not ride along: {outcome:?}"
+            !path.exists(),
+            "retired routine-only delegation file is removed"
         );
-        assert_eq!(hub.writer().releases.numbers(), vec![1, 2]);
-
-        // A hub save is still routine.
-        hub.send_all().await;
-        std::fs::write(hub.knowledge.join("AGENTS.md"), "# Hub save\n").unwrap();
-        git(&hub.knowledge, &["add", "AGENTS.md"]);
-        git(
-            &hub.knowledge,
-            &[
-                "commit",
-                "-q",
-                "-m",
-                "Edit AGENTS.md\n\nMixtape-Change: hub",
-            ],
-        );
-        let outcome = crate::distribute::try_auto_release(&hub.state).await;
-        assert_eq!(outcome, AutoReleaseOutcome::Released(4), "{outcome:?}");
-        // With no owner-signed update yet, it signs nothing (no Update 1).
-        let fresh = SendHub::new();
-        install(&fresh, DelegationScope::RoutineOnly, None);
-        std::fs::write(fresh.knowledge.join("AGENTS.md"), "# First\n").unwrap();
-        git(&fresh.knowledge, &["add", "AGENTS.md"]);
-        git(
-            &fresh.knowledge,
-            &["commit", "-q", "-m", "first\n\nMixtape-Change: hub"],
-        );
-        let outcome = crate::distribute::try_auto_release(&fresh.state).await;
-        assert!(
-            !matches!(outcome, AutoReleaseOutcome::Released(_)),
-            "{outcome:?}"
-        );
-        assert_eq!(fresh.writer().releases.numbers(), Vec::<u64>::new());
     }
 
     /// Background sync takes its time after the git lock: a delegation that expires while
@@ -2154,7 +2088,7 @@ mod tests {
         let hub = SendHub::new();
         seed_owner_v1(&hub).await;
         let now = crate::clients::now();
-        install(&hub, DelegationScope::RoutineOnly, Some(now + 1));
+        install(&hub, DelegationScope::Full, Some(now + 1));
         std::fs::write(hub.knowledge.join("AGENTS.md"), "# Routine\n").unwrap();
         git(&hub.knowledge, &["add", "AGENTS.md"]);
         git(
@@ -2198,7 +2132,7 @@ mod tests {
             delegate_alg: None,
             issued_at: past_issued,
             expires_at: past_expires,
-            scope: DelegationScope::RoutineOnly,
+            scope: DelegationScope::Full,
         };
         let del_bytes = serde_json::to_vec(&del).unwrap();
         let del_digest = mixtape_verify::delegation_challenge(&del_bytes);

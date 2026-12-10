@@ -97,9 +97,6 @@ pub enum VerifyError {
     /// The delegation payload broke a validity rule.
     #[error("invalid delegation: {0}")]
     DelegationInvalid(&'static str),
-    /// The delegation's scope doesn't allow the requested action.
-    #[error("the delegation scope does not allow this action")]
-    DelegationScopeExceeded,
 }
 
 /// The fields of `CollectedClientData` that the check reads. Duplicate fields
@@ -534,10 +531,6 @@ pub enum ReleaseRefused {
         "the update must carry either an owner signature or a delegated signature, not both or neither"
     )]
     AmbiguousSignature,
-    #[error(
-        "the first update on a machine must be signed by an owner passkey or a full-scope delegation"
-    )]
-    DelegatedFirstRelease,
     #[error("a delegated update cannot change trusted owner passkeys")]
     DelegatedKeyChange,
     #[error("its manifest isn't valid: {0}")]
@@ -640,19 +633,27 @@ fn verify_delegation_inner(
     };
     verify(&delegation.signature, keys, &expected)?;
 
-    let parsed: Delegation = serde_json::from_slice(&delegation.bytes)
-        .map_err(|_| VerifyError::DelegationInvalid("malformed payload"))?;
+    let parsed: Delegation = serde_json::from_slice(&delegation.bytes).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("unknown variant `routine-only`")
+            || msg.contains("unknown variant `routine_only`")
+        {
+            VerifyError::DelegationInvalid(
+                "retired routine-only scope; resume background sync with your passkey",
+            )
+        } else {
+            VerifyError::DelegationInvalid("malformed payload")
+        }
+    })?;
     if parsed.format != FORMAT {
         return Err(VerifyError::DelegationInvalid("unsupported format"));
     }
     if parsed.hub != hub && parsed.hub != origin {
         return Err(VerifyError::DelegationInvalid("wrong hub"));
     }
-    // Both scopes are known; each machine enforces what its scope allows
-    // (`mixtape_client::scope`), and no delegation may change the owner keys (below).
-    match parsed.scope {
-        DelegationScope::RoutineOnly | DelegationScope::Full => {}
-    }
+    // Only full-scope delegations are accepted; each machine still forbids changing
+    // trusted owner passkeys (below) and mxtp builds (`mixtape_client::scope`).
+    let DelegationScope::Full = parsed.scope;
     // Validate that the delegate algorithm is permitted and its public key parses cleanly.
     let alg = delegate_alg(&parsed)?;
     let pk_bytes = decode(&parsed.delegate_public_key, "delegate public key")?;
@@ -789,12 +790,6 @@ fn verify_release_inner(
             let delegation =
                 verify_delegation_inner(&del.delegation, hub, keys, now, delegations_not_before)
                     .map_err(ReleaseRefused::Signature)?;
-            // A routine-only delegation never carries a machine's first update. A full one
-            // may (decision 0108): the owner's passkey signed it against the very keys
-            // this machine was paired with, for this hub.
-            if last_applied.is_none() && delegation.scope != DelegationScope::Full {
-                return Err(ReleaseRefused::DelegatedFirstRelease);
-            }
             let alg = delegate_alg(&delegation).map_err(ReleaseRefused::Signature)?;
             let pk_bytes = decode(&delegation.delegate_public_key, "delegate public key")
                 .map_err(ReleaseRefused::Signature)?;

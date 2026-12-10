@@ -353,8 +353,8 @@ fn run_checked(
     let applied_before = !checked.newer
         && state.last_digest.as_deref() == Some(checked.release.digest_hex().as_str());
     if checked.newer
-        && let TrustLevel::Delegated { scope, .. } = checked.release.trust_level()
-        && let Err(reason) = crate::scope::check_manifest(checked.release.manifest(), state, scope)
+        && matches!(checked.release.trust_level(), TrustLevel::Delegated { .. })
+        && let Err(reason) = crate::scope::check_manifest(checked.release.manifest(), state)
     {
         out.problem(
             ProblemKind::DelegationRefused,

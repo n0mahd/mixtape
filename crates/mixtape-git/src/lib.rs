@@ -36,11 +36,9 @@ pub const MIXTAPE_TRAILER: &str = "Mixtape-Change: hub";
 pub const MIXTAPE_MCP_TRAILER: &str = "Mixtape-Change: mcp";
 /// The trailer commits made by the hub's background skill auto-updater carry.
 pub const MIXTAPE_AUTO_UPDATE_TRAILER: &str = "Mixtape-Change: auto-update";
-/// The trailer commits the owner's CLI (`mxtp`, with a CLI token) makes carry. Background
-/// sync may send them like the hub's own saves, under the same routine-only rules.
+/// The trailer commits the owner's CLI (`mxtp`, with a CLI token) makes carry.
 pub const MIXTAPE_CLI_TRAILER: &str = "Mixtape-Change: cli";
-/// The trailer commits bringing in a hook or an edit a machine proposed carry: background
-/// sync never sends them, so they wait for a passkey tap.
+/// The trailer commits bringing in a hook or an edit a machine proposed carry.
 pub const MIXTAPE_PROPOSAL_TRAILER: &str = "Mixtape-Change: proposal";
 
 fn has_mixtape_trailer(message: &str) -> bool {
@@ -3035,45 +3033,9 @@ impl Repo {
             .collect())
     }
 
-    /// Walks commits reachable from `head` and not from `base`, verifying `base` is an
-    /// ancestor of `head` and returning each commit's OID plus every trimmed
-    /// `Mixtape-Change` trailer value. Fails closed if `base` is not an ancestor of `head`
-    /// or if more than `max_commits` commits lie between them. One `git log` (shared with
-    /// [`Repo::commits_between`] over the same range when a session is attached).
-    ///
-    /// # Errors
-    /// Invalid OIDs, non-ancestor `base`, too many commits, or git failure.
-    pub fn commit_change_trailers(
-        &self,
-        base: &str,
-        head: &str,
-        max_commits: usize,
-    ) -> Result<Vec<(String, Vec<String>)>, GitError> {
-        let log = self.range_log(base, head)?;
-        // `base` is an ancestor of `head` exactly when it is `head` or one of the commits
-        // just outside the range whose children are in it.
-        if base != head && !log.boundary.iter().any(|b| b == base) {
-            return Err(GitError::Command {
-                args: vec!["merge-base".to_owned(), "--is-ancestor".to_owned()],
-                stderr: format!("{base} is not an ancestor of {head}"),
-            });
-        }
-        if log.commits.len() > max_commits {
-            return Err(GitError::Command {
-                args: vec!["log".to_owned()],
-                stderr: format!("more than {max_commits} commits between {base} and {head}"),
-            });
-        }
-        Ok(log
-            .commits
-            .iter()
-            .map(|(id, trailers, _)| (id.clone(), trailers.clone()))
-            .collect())
-    }
-
     /// The commits `head` has that `base` doesn't, newest first, with their
-    /// `Mixtape-Change` trailer values and subjects, and the boundary commits: one
-    /// `git log --boundary`, kept for the handle's session when one is attached.
+    /// `Mixtape-Change` trailer values and subjects: one `git log`, kept for the handle's
+    /// session when one is attached.
     fn range_log(
         &self,
         base: &str,
@@ -3092,13 +3054,12 @@ impl Repo {
             return Ok(std::sync::Arc::clone(hit));
         }
         let format = format!(
-            "--format=%m%H%x1f%(trailers:key={MIXTAPE_TRAILER_KEY},valueonly,unfold,separator=%x1e)%x1f%s"
+            "--format=%H%x1f%(trailers:key={MIXTAPE_TRAILER_KEY},valueonly,unfold,separator=%x1e)%x1f%s"
         );
         let out = self.git(
             &[
                 "log",
                 "-z",
-                "--boundary",
                 "--no-color",
                 "--no-show-signature",
                 &format,
@@ -3110,18 +3071,13 @@ impl Repo {
         for record in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
             let record = String::from_utf8_lossy(record);
             let mut parts = record.split('\x1f');
-            let (Some(mark_id), Some(trailer), Some(subject), None) =
+            let (Some(id), Some(trailer), Some(subject), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
             else {
                 // Malformed record: mark as an untrusted commit with no trailers.
                 log.commits.push((String::new(), Vec::new(), String::new()));
                 continue;
             };
-            if let Some(id) = mark_id.strip_prefix('-') {
-                log.boundary.push(id.to_owned());
-                continue;
-            }
-            let id = mark_id.trim_start_matches(['>', '<']);
             let values: Vec<String> = if trailer.contains('\t') {
                 Vec::new()
             } else {

@@ -61,9 +61,9 @@ list or mxtp build waits. The UI says "update", never "release".
   `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status` with
   `never_expires` and `paused`): full scope, so machines take every content and config
   change and refuse only a changed passkey list or mxtp build
-  (`crates/mixtape-client/tests/full_delegation.rs`, `crates/mixtape-web/src/delegation.rs`).
-  Delegations signed before 0108 keep the routine-only scope and its strict checks
-  (`crates/mixtape-client/tests/delegation.rs`).
+  (`crates/mixtape-client/tests/suite/full_delegation.rs`, `crates/mixtape-client/tests/suite/delegation.rs`,
+  `crates/mixtape-web/src/delegation.rs`). Legacy pre-0108 routine-only delegations are
+  retired and refused cleanly.
 - `/releases` redirects to Settings → Updates.
 - The check page also opens when the update carries a new or changed file the content
   scanner flags, or that is too large to check ("Not scanned: too large"), in a

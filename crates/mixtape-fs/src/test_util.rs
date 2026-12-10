@@ -26,12 +26,3 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
-
-pub(crate) fn write_commit_tree(dir: &Path, rel: &str, body: &str) -> String {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(&p, body).unwrap();
-    git(dir, &["add", rel]);
-    git(dir, &["commit", "-q", "-m", rel]);
-    git(dir, &["rev-parse", "HEAD^{tree}"]).trim().to_owned()
-}

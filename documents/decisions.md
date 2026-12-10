@@ -4236,3 +4236,37 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** `mxtp` and `dev.mxtp.*` are now consistent end-to-end across binaries,
   services, UI, docs, and tests, while existing paired Linux and macOS machines upgrade
   cleanly without duplicate timers, broken wake triggers, or hub downtime.
+
+## 00XX · 2026-12-10 · Retire legacy pre-0108 RoutineOnly delegation verifier
+- **Context.** Since decision 0108, background sync always mints a full-scope delegation
+  (`DelegationScope::Full`), with explicit passkey verification preserved for sensitive
+  boundaries (trusted `owner_keys`, `mxtp` `client_builds`, Pause/Resume revocation
+  epochs, and owner Send updates). Keeping the pre-0108 `DelegationScope::RoutineOnly`
+  tree-diff allow-list, turn-on judge, commit-provenance check, Settings upgrade banner,
+  and dedicated test suite carried over 3,100 net lines of dead legacy verifier code across
+  six crates.
+- **Decision.**
+  - **Retire `DelegationScope::RoutineOnly`.** Keep `DelegationScope::Full` (`"full"`) on
+    the wire so all post-0108 delegations and signed releases remain byte-for-byte
+    compatible. Remove `VerifyError::DelegationScopeExceeded` and
+    `ReleaseRefused::DelegatedFirstRelease`; reject any legacy `"scope":"routine-only"`
+    (or `"routine_only"`) payload cleanly in `mixtape-verify` with
+    `VerifyError::DelegationInvalid("retired routine-only scope; resume background sync with your passkey")`.
+  - **Remove the routine-only diff verifier and hub/client branches.** Delete
+    `crates/mixtape-fs/src/review/turn_on.rs`, `mixtape_fs::review::routine_diff_reasons`
+    and its private allow-list helpers (keeping the owner pre-send `review` module and
+    `review::mcp` intact), `mixtape_git::Repo::commit_change_trailers` (and `--boundary`
+    tracking in `range_log`), `mixtape_core::release::Source::same_identity`, the
+    tree-diff checks in `mixtape-client::scope` and `sources`, and the hub's
+    `auto_release_reasons`, `check_commit_provenance`, `has_owner_release`,
+    `Reach::NeedsTap`, and `SyncView::routine_only` / Settings upgrade row.
+  - **Upgrade-safe fallback.** On hub startup, `DelegationStore::open` discards any
+    pre-0108 routine-only `delegation.json` cleanly so the next sign-in or Resume tap
+    mints a fresh full-scope hybrid delegation; `gateway::signed_servers` falls back to
+    the latest owner-signed update if the latest stored release carries a retired
+    delegation; `mxtp` refuses any legacy routine-only update without touching local
+    copies, harnesses, or state.
+- **Consequences.** Removes the retired routine-only verification stack with zero
+  regression to full-delegation background sync, passkey/build boundaries, Pause/Resume
+  revocation epochs, clock-sync gating, or owner pre-send review.
+
