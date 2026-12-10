@@ -2,127 +2,69 @@
 //! temporary git repos and a signed-in hub. Every refusal must leave the repos as they were.
 
 use std::fs;
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
-use mixtape_core::kernel::Slug;
-use mixtape_fs::{Project, Sources};
-use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 
-use crate::common::git_trim as git;
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-const COOKIE: &str = "__Host-mixtape";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn repo(dir: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test"]);
-    git(dir, &["config", "user.email", "test@example.com"]);
-    git(dir, &["config", "commit.gpgsign", "false"]);
-    for (rel, text) in files {
-        write(&dir.join(rel), text);
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "start"]);
-}
-
-fn commits(dir: &Path) -> usize {
-    git(dir, &["rev-list", "--count", "HEAD"]).parse().unwrap()
-}
+use crate::common::{
+    LOGIN, TestHub, commits, executable, git_trim as git, hidden, urlencode as enc, write,
+};
 
 fn mode(p: &Path) -> u32 {
     fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
 
 struct Hub {
-    _tmp: tempfile::TempDir,
-    home: PathBuf,
-    knowledge: PathBuf,
+    inner: TestHub,
     shop: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
+}
+
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
 }
 
 const PDF: &str = "---\nname: pdf\ndescription: Reads PDFs\n---\n# PDF\n";
 
 fn hub() -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
-    repo(
-        &knowledge,
-        &[
+    let builder = TestHub::builder()
+        .knowledge_repo(&[
             ("AGENTS.md", "# Rules\n"),
             ("skills/pdf/SKILL.md", PDF),
             ("skills/pdf/scripts/run.sh", "echo hi\n"),
             ("skills/pdf/references/notes.md", "# Notes\n"),
             ("skills/pdf/blob.dat", "placeholder"),
-        ],
-    );
-    let run = knowledge.join("skills/pdf/scripts/run.sh");
-    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        ])
+        .project(
+            "shop",
+            &[
+                (
+                    ".agents/skills/stock/SKILL.md",
+                    "---\ndescription: Count stock\n---\n",
+                ),
+                (".agents/skills/stock/notes.md", "Count\n"),
+            ],
+        );
+    executable(&builder.knowledge().join("skills/pdf/scripts/run.sh"));
     fs::write(
-        knowledge.join("skills/pdf/blob.dat"),
+        builder.knowledge().join("skills/pdf/blob.dat"),
         [0xff, 0xfe, 0x00, 0x01],
     )
     .unwrap();
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "exec and blob"]);
-    let shop = home.join("Projects/shop");
-    repo(
-        &shop,
-        &[
-            (
-                ".agents/skills/stock/SKILL.md",
-                "---\ndescription: Count stock\n---\n",
-            ),
-            (".agents/skills/stock/notes.md", "Count\n"),
-        ],
+    git(builder.knowledge(), &["add", "-A"]);
+    git(
+        builder.knowledge(),
+        &["commit", "-q", "-m", "exec and blob"],
     );
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: shop.clone(),
-        }],
-    };
-    let writer = Writer::open(
-        ORIGIN,
-        &home.join("state"),
-        std::time::Duration::from_mins(30),
-    )
-    .unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
-    );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
-    let app = serve::hub(state, LOGIN);
+    let shop = builder.home().join("Projects/shop");
     Hub {
-        _tmp: tmp,
-        home,
-        knowledge,
+        inner: builder.build(),
         shop,
-        app,
-        cookie,
-        csrf,
     }
 }
 
@@ -133,37 +75,16 @@ struct Got {
 }
 
 async fn send(hub: &Hub, req: Request<Body>) -> Got {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let location = res
-        .headers()
-        .get(header::LOCATION)
-        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
+    let r = hub.inner.send(req).await;
     Got {
-        status,
-        location,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        status: r.status,
+        location: r.location(),
+        body: r.text(),
     }
-}
-
-fn enc(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 async fn get_as(hub: &Hub, path: &str, signed_in: bool) -> Got {
-    let mut req = Request::get(path).header("tailscale-user-login", LOGIN);
-    if signed_in {
-        req = req.header(header::COOKIE, format!("{COOKIE}={}", hub.cookie));
-    }
-    send(hub, req.body(Body::empty()).unwrap()).await
+    send(hub, hub.req_get_as(path, signed_in)).await
 }
 
 async fn get(hub: &Hub, path: &str) -> Got {
@@ -189,19 +110,11 @@ async fn post_as(hub: &Hub, path: &str, fields: &[(&str, &str)], who: As) -> Got
     } else {
         "wrong"
     };
-    let mut body: Vec<String> = vec![format!("csrf={}", enc(csrf))];
-    body.extend(fields.iter().map(|(k, v)| format!("{k}={}", enc(v))));
-    let mut req = Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if who.signed_in {
-        req = req.header(header::COOKIE, format!("{COOKIE}={}", hub.cookie));
-    }
-    if who.json {
-        req = req.header(header::ACCEPT, "application/json");
-    }
-    send(hub, req.body(Body::from(body.join("&"))).unwrap()).await
+    send(
+        hub,
+        hub.req_form_opts(path, fields, who.signed_in, Some(csrf), who.json),
+    )
+    .await
 }
 
 async fn post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> Got {
@@ -210,8 +123,7 @@ async fn post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> Got {
 
 /// The hidden `base` field of an editor page.
 fn base_of(page: &str) -> String {
-    let at = page.find("name=\"base\" value=\"").unwrap() + "name=\"base\" value=\"".len();
-    page[at..].split('"').next().unwrap().to_owned()
+    hidden(page, "base")
 }
 
 fn status_clean(dir: &Path) {
@@ -767,7 +679,7 @@ async fn without_a_session_nothing_opens_or_changes() {
     let req = Request::post("/skills/private/pdf/files")
         .header("tailscale-user-login", LOGIN)
         .header(header::ORIGIN, "https://evil.test")
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
+        .header(header::COOKIE, &hub.cookie)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(format!(
             "csrf={}&op=delete&path=scripts%2Frun.sh&confirmed=1",

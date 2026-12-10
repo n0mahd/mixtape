@@ -198,18 +198,12 @@ pub(crate) fn plan_keep(knowledge: &Path, item: &OutsideAgent) -> Planned {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Mutex;
 
     use mixtape_core::catalog::Keep;
 
     use super::*;
-    use crate::change::{ChangeError, Outcome};
-    use crate::test_repo::{git, repo};
-
-    fn commit(plan: Result<Planned, String>) -> Result<Outcome, ChangeError> {
-        let (repos, apply) = plan.map_err(ChangeError::Refused)?;
-        mixtape_fs::change::run(&Mutex::new(()), false, &repos, apply).map_err(ChangeError::Refused)
-    }
+    use crate::change::ChangeError;
+    use crate::test_repo::{commit_plan as commit, git, repo};
 
     fn slug(s: &str) -> Slug {
         Slug::new(s).unwrap()

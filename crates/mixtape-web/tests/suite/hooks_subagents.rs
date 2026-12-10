@@ -4,122 +4,33 @@
 //! nothing, and a signed-out or cross-site post changes nothing.
 
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::StatusCode;
 use mixtape_core::catalog::HookManifest;
-use mixtape_fs::Sources;
-use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
 
-use crate::common::{git, urlencode};
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-const COOKIE: &str = "__Host-mixtape";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn commits(dir: &Path) -> usize {
-    git(dir, &["rev-list", "--count", "HEAD"])
-        .trim()
-        .parse()
-        .unwrap()
-}
-
-fn last_subject(dir: &Path) -> String {
-    git(dir, &["log", "-1", "--format=%s"]).trim().to_owned()
-}
-
-struct Hub {
-    _tmp: tempfile::TempDir,
-    home: PathBuf,
-    knowledge: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
-}
+use crate::common::{TestHub as Hub, commits, git, last_subject, write};
 
 const GUARD: &str = "description = \"Brought in\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"check.sh\"\ntimeout = 10\nharnesses = [\"claude-code\"]\nreplaces = \"python3 ~/.claude/hooks/guard.py\"\nmachines = [\"test-hub\"]\n";
 const REVIEWER: &str = "---\nname: reviewer\ndescription: Reviews diffs\ntools: [Read, Grep]\nmodel: opus\n---\nReview the diff.\n\n<script>alert(1)</script>\n";
 
 /// A knowledge repo holding `store` and a home whose `~/.claude/agents` holds `outside`.
 fn hub(store: &[(&str, &str)], outside: &[(&str, &str)]) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(&knowledge, &["config", "user.email", "test@example.com"]);
-    write(&knowledge.join("AGENTS.md"), "# Rules\n");
-    for (rel, text) in store {
-        write(&knowledge.join(rel), text);
-    }
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
+    let builder = Hub::builder()
+        .first_run(Duration::from_secs(60))
+        .knowledge_repo(store);
     for (file, text) in outside {
-        write(&home.join(".claude/agents").join(file), text);
+        write(&builder.home().join(".claude/agents").join(file), text);
     }
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_secs(60)).unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
-    );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
-    Hub {
-        _tmp: tmp,
-        app: serve::hub(state, LOGIN),
-        home,
-        knowledge,
-        cookie,
-        csrf,
-    }
-}
-
-/// Status, `Location` and body, with the HTML entities tests look for undone.
-async fn send(hub: &Hub, req: Request<Body>) -> (StatusCode, String, String) {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let location = res
-        .headers()
-        .get(header::LOCATION)
-        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
-    let body = String::from_utf8_lossy(&body)
-        .replace("&#39;", "'")
-        .replace("&quot;", "\"")
-        .replace("&#34;", "\"");
-    (status, location, body)
+    builder.build()
 }
 
 async fn get_as(hub: &Hub, path: &str, signed_in: bool) -> (StatusCode, String, String) {
-    let mut req = Request::get(path).header("tailscale-user-login", LOGIN);
-    if signed_in {
-        req = req.header(header::COOKIE, format!("{COOKIE}={}", hub.cookie));
-    }
-    send(hub, req.body(Body::empty()).unwrap()).await
+    hub.get_as(path, signed_in).await.tuple_unescaped()
 }
 
 async fn get(hub: &Hub, path: &str) -> String {
-    let (status, _, body) = get_as(hub, path, true).await;
-    assert_eq!(status, StatusCode::OK, "{path}: {body}");
-    body
+    hub.get_unescaped(path).await
 }
 
 /// A form post. `csrf: None` sends the session's token; `json` asks for the page
@@ -132,24 +43,15 @@ async fn post_with(
     csrf: Option<&str>,
     json: bool,
 ) -> (StatusCode, String, String) {
-    let mut all = vec![("csrf", csrf.unwrap_or(&hub.csrf))];
-    all.extend_from_slice(fields);
-    let body: String = all
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let mut req = Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if signed_in {
-        req = req.header(header::COOKIE, format!("{COOKIE}={}", hub.cookie));
-    }
-    if json {
-        req = req.header(header::ACCEPT, "application/json");
-    }
-    send(hub, req.body(Body::from(body)).unwrap()).await
+    hub.send(hub.req_form_opts(
+        path,
+        fields,
+        signed_in,
+        Some(csrf.unwrap_or(&hub.csrf)),
+        json,
+    ))
+    .await
+    .tuple_unescaped()
 }
 
 async fn post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> (StatusCode, String, String) {

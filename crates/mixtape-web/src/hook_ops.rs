@@ -252,14 +252,13 @@ pub(crate) fn plan_set_enabled(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Mutex;
 
     use mixtape_core::catalog::HookEvent;
     use mixtape_core::kernel::HarnessKind;
 
     use super::*;
     use crate::change::{ChangeError, Outcome};
-    use crate::test_repo::{git, repo};
+    use crate::test_repo::{commit_plan as commit, git, repo};
 
     fn input(script: &str) -> HookInput {
         HookInput {
@@ -276,11 +275,6 @@ mod tests {
             },
             script: script.to_owned(),
         }
-    }
-
-    fn commit(plan: Result<(Vec<RepoChange>, Apply), String>) -> Result<Outcome, ChangeError> {
-        let (repos, apply) = plan.map_err(ChangeError::Refused)?;
-        mixtape_fs::change::run(&Mutex::new(()), false, &repos, apply).map_err(ChangeError::Refused)
     }
 
     fn guard() -> Slug {

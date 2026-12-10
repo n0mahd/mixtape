@@ -17,17 +17,13 @@ use mixtape_client::cli::{Live, run as cli_run};
 use mixtape_client::http::HubTrees;
 use mixtape_core::artifacts::port::ArtifactStore;
 use mixtape_core::artifacts::{SiteSlug, VersionNo};
-use mixtape_fs::Sources;
 use mixtape_fs::artifacts::FsArtifactStore;
-use mixtape_web::{AppState, ArtifactConfig, Writer};
+use mixtape_web::ArtifactConfig;
 
-use crate::common::git;
-use crate::serve;
-
-const LOGIN: &str = "owner@github";
+use crate::common::{LOGIN, TestHub, write};
 
 struct Hub {
-    _tmp: tempfile::TempDir,
+    _inner: TestHub,
     root: PathBuf,
     url: String,
     store: Arc<FsArtifactStore>,
@@ -37,42 +33,30 @@ struct Hub {
 
 /// The hub on a socket, every request arriving as the owner's tailnet login.
 async fn hub() -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let knowledge = root.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(
-        &knowledge,
-        &["config", "user.email", "test@example.invalid"],
+    let builder = TestHub::builder()
+        .machine("hub")
+        .peers(&["laptop"])
+        .first_run(Duration::ZERO);
+    let store = Arc::new(
+        FsArtifactStore::open(&builder.state_dir().join("artifacts"), 50 << 20, [7; 32]).unwrap(),
     );
-    git(&knowledge, &["config", "commit.gpgsign", "false"]);
-    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
-    let sources = Sources {
-        home: root.clone(),
-        knowledge,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let state_dir = root.join("state");
-    let writer = Writer::open("https://hub.test", &state_dir, Duration::ZERO).unwrap();
-    let (_, cli) = writer.tokens.create("desk").unwrap();
-    let paired = writer.clients.pair("laptop", "owner", None).unwrap();
-    let store =
-        Arc::new(FsArtifactStore::open(&state_dir.join("artifacts"), 50 << 20, [7; 32]).unwrap());
     let config = ArtifactConfig {
         public_url: Some("https://share.test".into()),
         bind: Some("127.0.0.1:8787".into()),
         dns_resolver: None,
     };
-    let state = AppState::new(sources, "hub", vec!["laptop".to_owned()], Some(writer))
-        .with_artifacts(store.clone(), config);
-    let app = serve::hub(state, LOGIN).layer(axum::middleware::map_request(
+    let mut cli = String::new();
+    let mut machine = String::new();
+    let inner = builder.build_with(
+        |writer, _| {
+            cli = writer.tokens.create("desk").unwrap().1;
+            machine = writer.clients.pair("laptop", "owner", None).unwrap().token;
+        },
+        |s| s.with_artifacts(store.clone(), config),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = inner.app.clone().layer(axum::middleware::map_request(
         |mut req: Request<Body>| async move {
             req.headers_mut()
                 .insert("tailscale-user-login", LOGIN.parse().unwrap());
@@ -80,13 +64,14 @@ async fn hub() -> Hub {
         },
     ));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = inner.home.clone();
     Hub {
-        _tmp: tmp,
+        _inner: inner,
         root,
         url,
         store,
         cli,
-        machine: paired.token,
+        machine,
     }
 }
 
@@ -101,11 +86,6 @@ async fn mxtp(hub: &str, token: &str, noun: &str, args: &[&str]) -> Result<(), S
     })
     .await
     .unwrap()
-}
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
 }
 
 /// Every path under `dir` with its modified time and bytes (links as their target).

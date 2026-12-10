@@ -1257,10 +1257,11 @@ async fn sync_lock(State(s): State<AppState>, Cli { w, auth }: Cli) -> Response 
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
-    use axum::http::{Request, StatusCode, header};
+    use axum::http::{Request, StatusCode};
     use serde_json::{Value, json};
 
     use crate::distribute::tests::{LOGIN, SendHub, assertion, call, git};
+    use crate::test_repo::bearer_json;
 
     fn token(hub: &SendHub) -> (String, String) {
         let (made, raw) = hub.writer().tokens.create("desk").unwrap();
@@ -1268,16 +1269,7 @@ mod tests {
     }
 
     fn req(method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
-        let mut r = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("tailscale-user-login", LOGIN)
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(t) = token {
-            r = r.header(header::AUTHORIZATION, format!("Bearer {t}"));
-        }
-        r.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
-            .unwrap()
+        bearer_json(method, path, token, body.map(|b| b.to_string()))
     }
 
     async fn api(hub: &SendHub, t: &str, method: &str, path: &str, body: Option<Value>) -> Value {

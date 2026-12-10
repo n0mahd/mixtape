@@ -6,49 +6,14 @@
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::StatusCode;
 use mixtape_core::catalog::HookManifest;
-use mixtape_fs::Sources;
-use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
 
-use crate::common::{git, urlencode};
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-const COOKIE: &str = "__Host-mixtape";
-const MACHINE: &str = "test-hub";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn executable(path: &Path) {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-fn commits(dir: &Path) -> usize {
-    git(dir, &["rev-list", "--count", "HEAD"])
-        .trim()
-        .parse()
-        .unwrap()
-}
-
-struct Hub {
-    _tmp: tempfile::TempDir,
-    home: PathBuf,
-    knowledge: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
-}
+use crate::common::{MACHINE, TestHub as Hub, commits, executable, git, write};
 
 /// The wrapper Bring in wrote before hooks carried their scripts.
 fn wrapper(command: &str) -> String {
@@ -73,14 +38,10 @@ fn hub(commands: &[&str], store: &[(&str, &str)]) -> Hub {
 
 /// Like [`hub`], with `paired` the machines paired so far.
 fn hub_paired(commands: &[&str], store: &[(&str, &str)], paired: &[&str]) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(&knowledge, &["config", "user.email", "test@example.com"]);
-    write(&knowledge.join("AGENTS.md"), "# Rules\n");
+    let builder = Hub::builder()
+        .first_run(Duration::from_secs(60))
+        .knowledge_repo(&[]);
+    let knowledge = builder.knowledge();
     for (name, command) in store {
         write(
             &knowledge.join(format!("hooks/{name}/hook.toml")),
@@ -90,9 +51,12 @@ fn hub_paired(commands: &[&str], store: &[(&str, &str)], paired: &[&str]) -> Hub
         write(&run, &wrapper(command));
         executable(&run);
     }
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
+    if !store.is_empty() {
+        git(knowledge, &["add", "-A"]);
+        git(knowledge, &["commit", "-q", "-m", "hooks"]);
+    }
 
+    let home = builder.home();
     fs::create_dir_all(home.join(".codex")).unwrap();
     let hooks: Vec<String> = commands
         .iter()
@@ -115,58 +79,20 @@ fn hub_paired(commands: &[&str], store: &[(&str, &str)], paired: &[&str]) -> Hub
     executable(&guard);
     write(&home.join("notes/guard.json"), "{}\n");
 
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_secs(60)).unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
-    );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    for m in paired {
-        writer.clients.pair(m, "me", None).unwrap();
-    }
-    let state = AppState::new(sources, MACHINE, Vec::new(), Some(writer));
-    Hub {
-        _tmp: tmp,
-        app: serve::hub(state, LOGIN),
-        home,
-        knowledge,
-        cookie,
-        csrf,
-    }
-}
-
-async fn send(hub: &Hub, req: Request<Body>) -> (StatusCode, String, String) {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let location = res
-        .headers()
-        .get(header::LOCATION)
-        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
-    (
-        status,
-        location,
-        String::from_utf8_lossy(&body).into_owned(),
+    builder.build_with(
+        |writer, _| {
+            for m in paired {
+                writer.clients.pair(m, "me", None).unwrap();
+            }
+        },
+        |s| s,
     )
 }
 
 async fn get(hub: &Hub, path: &str) -> String {
-    let req = Request::get(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = send(hub, req).await;
-    assert_eq!(status, StatusCode::OK, "{path}: {body}");
-    body.replace("&#39;", "'").replace("&quot;", "\"")
+    let r = hub.get(path).await;
+    assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+    r.text().replace("&#39;", "'").replace("&quot;", "\"")
 }
 
 async fn post_as(
@@ -175,21 +101,7 @@ async fn post_as(
     fields: &[(&str, &str)],
     signed_in: bool,
 ) -> (StatusCode, String, String) {
-    let mut all = vec![("csrf", hub.csrf.as_str())];
-    all.extend_from_slice(fields);
-    let body: String = all
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let mut req = Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if signed_in {
-        req = req.header(header::COOKIE, format!("{COOKIE}={}", hub.cookie));
-    }
-    send(hub, req.body(Body::from(body)).unwrap()).await
+    hub.post_as(path, fields, signed_in).await.tuple()
 }
 
 async fn post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> (StatusCode, String, String) {
@@ -518,12 +430,7 @@ async fn the_repair_is_refused_without_a_session_on_a_dirty_store_and_for_a_link
 }
 
 async fn status_of(hub: &Hub, path: &str) -> StatusCode {
-    let req = Request::get(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
-        .body(Body::empty())
-        .unwrap();
-    send(hub, req).await.0
+    hub.get(path).await.status
 }
 
 /// A hand-made hook whose command holds `$` and a character of more than one byte.

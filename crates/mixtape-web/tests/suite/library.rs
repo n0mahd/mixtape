@@ -1,61 +1,29 @@
 //! The skill library over HTTP: real temporary git repos and a signed-in hub.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::ops::Deref;
+use std::path::PathBuf;
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use mixtape_core::kernel::Slug;
 use mixtape_fs::{Project, Sources};
 use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
 
-use crate::common;
-use crate::common::git_trim as git;
+use crate::common::{LOGIN, ORIGIN, TestHub, commits, executable, git_trim as git, write};
 use crate::serve;
 
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-const COOKIE: &str = "__Host-mixtape";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn repo(dir: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test"]);
-    git(dir, &["config", "user.email", "test@example.com"]);
-    for (rel, text) in files {
-        write(&dir.join(rel), text);
-    }
-    if dir.join("skills/pdf/scripts/run.sh").exists() {
-        fs::set_permissions(
-            dir.join("skills/pdf/scripts/run.sh"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "start"]);
-}
-
-fn commits(dir: &Path) -> usize {
-    git(dir, &["rev-list", "--count", "HEAD"]).parse().unwrap()
-}
-
 struct Hub {
-    _tmp: tempfile::TempDir,
-    home: PathBuf,
-    knowledge: PathBuf,
+    inner: TestHub,
     shop: PathBuf,
     global_lock: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
+}
+
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
 }
 
 const SHOP_LOCK: &str = r#"{
@@ -76,12 +44,8 @@ fn hub() -> Hub {
 
 /// `applied`: the hub's own machine has applied an update with everything saved.
 fn hub_with(applied: bool) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
-    repo(
-        &knowledge,
-        &[
+    let mut builder = TestHub::builder()
+        .knowledge_repo(&[
             ("AGENTS.md", "# Rules\n"),
             (
                 "skills/pdf/SKILL.md",
@@ -103,69 +67,45 @@ fn hub_with(applied: bool) -> Hub {
                 "mixtape/placements.toml",
                 "[global.pdf]\noff = [\"codex\"]\n",
             ),
-        ],
-    );
+        ])
+        .project(
+            "shop",
+            &[
+                ("AGENTS.md", "# Shop\n"),
+                (
+                    ".agents/skills/stock/SKILL.md",
+                    "---\ndescription: Count stock\n---\nBody\n",
+                ),
+                ("skills-lock.json", SHOP_LOCK),
+            ],
+        );
+    executable(&builder.knowledge().join("skills/pdf/scripts/run.sh"));
+    git(builder.knowledge(), &["add", "-A"]);
+    git(builder.knowledge(), &["commit", "-q", "-m", "chmod"]);
     // The skills CLI's global lock, kept inside the knowledge repo for this hub, with a
     // tracked record for pdf (its tree SHA as GitHub would report it).
-    let tree = git(&knowledge, &["rev-parse", "HEAD:skills/pdf"]);
-    let global_lock = knowledge.join("agents/.skill-lock.json");
+    let tree = git(builder.knowledge(), &["rev-parse", "HEAD:skills/pdf"]);
+    let global_lock = builder.knowledge().join("agents/.skill-lock.json");
     write(
         &global_lock,
         &format!(
             "{{\n  \"version\": 3,\n  \"skills\": {{\n    \"pdf\": {{\n      \"source\": \"acme/tools\",\n      \"sourceType\": \"github\",\n      \"sourceUrl\": \"https://github.com/acme/tools.git\",\n      \"skillPath\": \"skills/pdf/SKILL.md\",\n      \"skillFolderHash\": \"{tree}\",\n      \"installedAt\": \"2026-01-01T00:00:00.000Z\",\n      \"updatedAt\": \"2026-01-01T00:00:00.000Z\"\n    }}\n  }},\n  \"dismissed\": {{}}\n}}"
         ),
     );
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "lock"]);
-    let shop = home.join("Projects/shop");
-    repo(
-        &shop,
-        &[
-            ("AGENTS.md", "# Shop\n"),
-            (
-                ".agents/skills/stock/SKILL.md",
-                "---\ndescription: Count stock\n---\nBody\n",
-            ),
-            ("skills-lock.json", SHOP_LOCK),
-        ],
-    );
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: shop.clone(),
-        }],
-    };
+    git(builder.knowledge(), &["add", "-A"]);
+    git(builder.knowledge(), &["commit", "-q", "-m", "lock"]);
     if applied {
-        common::applied_update(&home.join("state"), &knowledge, ORIGIN, "test-hub");
+        builder = builder.applied_update();
     }
-    let writer = Writer::open(
-        ORIGIN,
-        &home.join("state"),
-        std::time::Duration::from_mins(30),
-    )
-    .unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
+    let shop = builder.home().join("Projects/shop");
+    let inner = builder.build_with(
+        |_, _| {},
+        |s| s.with_github_stand_in("http://127.0.0.1:9", global_lock.clone()),
     );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer))
-        .with_github_stand_in("http://127.0.0.1:9", global_lock.clone());
-    let app = serve::hub(state, LOGIN);
     Hub {
-        _tmp: tmp,
-        home,
-        knowledge,
+        inner,
         shop,
         global_lock,
-        app,
-        cookie,
-        csrf,
     }
 }
 
@@ -176,38 +116,16 @@ struct Got {
 }
 
 async fn send(hub: &Hub, req: Request<Body>) -> Got {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let location = res
-        .headers()
-        .get(header::LOCATION)
-        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
+    let r = hub.inner.send(req).await;
     Got {
-        status,
-        location,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        status: r.status,
+        location: r.location(),
+        body: r.text(),
     }
 }
 
-fn enc(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
 async fn get(hub: &Hub, path: &str) -> Got {
-    let req = Request::get(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
-        .body(Body::empty())
-        .unwrap();
-    send(hub, req).await
+    send(hub, hub.req_get(path)).await
 }
 
 async fn post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> Got {
@@ -215,17 +133,7 @@ async fn post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> Got {
 }
 
 async fn post_with(hub: &Hub, path: &str, fields: &[(&str, &str)], csrf: &str, json: bool) -> Got {
-    let mut body: Vec<String> = vec![format!("csrf={}", enc(csrf))];
-    body.extend(fields.iter().map(|(k, v)| format!("{k}={}", enc(v))));
-    let mut req = Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if json {
-        req = req.header(header::ACCEPT, "application/json");
-    }
-    send(hub, req.body(Body::from(body.join("&"))).unwrap()).await
+    send(hub, hub.req_form_opts(path, fields, true, Some(csrf), json)).await
 }
 
 fn placements(hub: &Hub) -> String {
@@ -529,27 +437,25 @@ async fn a_lock_outside_git_is_left_alone_and_the_confirmation_says_so() {
         std::time::Duration::from_mins(30),
     )
     .unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
-    );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let app = serve::hub(
-        AppState::new(sources, "test-hub", Vec::new(), Some(writer))
-            .with_github_stand_in("http://127.0.0.1:9", outside.clone()),
-        LOGIN,
-    );
+    let (cookie, csrf) = writer.test_session();
+    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer))
+        .with_github_stand_in("http://127.0.0.1:9", outside.clone());
+    let app = serve::hub(state.clone(), LOGIN);
     let hub2 = Hub {
-        _tmp: tempfile::tempdir().unwrap(),
-        home: hub.home.clone(),
-        knowledge: hub.knowledge.clone(),
+        inner: TestHub {
+            tmp: tempfile::tempdir().unwrap(),
+            home: hub.home.clone(),
+            knowledge: hub.knowledge.clone(),
+            state_dir: hub.home.join("state2"),
+            state,
+            app,
+            origin: ORIGIN.to_owned(),
+            login: LOGIN.to_owned(),
+            cookie,
+            csrf,
+        },
         shop: hub.shop.clone(),
         global_lock: outside.clone(),
-        app,
-        cookie,
-        csrf,
     };
     let page = get(
         &hub2,
@@ -1148,13 +1054,9 @@ async fn ux_slice_3_settings_noscript_and_muted_machine_context() {
 #[tokio::test]
 async fn mcp_activity_uses_dedicated_table_semantic_badges_and_pagination() {
     use mixtape_gateway::log::{Entry, UseLog, Verdict};
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
-    repo(&knowledge, &[("AGENTS.md", "# Rules\n")]);
-    let state_dir = home.join("state");
-    fs::create_dir_all(&state_dir).unwrap();
-    let log = UseLog::open(&state_dir);
+    let builder = TestHub::builder().first_run(std::time::Duration::from_secs(60));
+    fs::create_dir_all(builder.state_dir()).unwrap();
+    let log = UseLog::open(builder.state_dir());
     for i in 0..35u64 {
         let (verdict, allowed, reason, call_ref) = match i {
             0 => (
@@ -1194,30 +1096,10 @@ async fn mcp_activity_uses_dedicated_table_semantic_badges_and_pagination() {
     log.flush();
     drop(log);
 
-    let sources = Sources {
-        home: home.clone(),
-        knowledge,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &state_dir, std::time::Duration::from_secs(60)).unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
-    );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
     let hub = Hub {
-        _tmp: tmp,
-        home,
-        knowledge: PathBuf::new(),
+        inner: builder.build(),
         shop: PathBuf::new(),
         global_lock: PathBuf::new(),
-        app: serve::hub(state, LOGIN),
-        cookie,
-        csrf,
     };
 
     let page = get(&hub, "/mcp/activity").await;
@@ -1250,9 +1132,6 @@ async fn mcp_activity_uses_dedicated_table_semantic_badges_and_pagination() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // seeds 25 notes, 20 outside notes, and a pending machine proposal
 async fn memory_paginates_in_mixtape_and_surfaces_pending_proposals_above() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
     let mut files: Vec<(String, String)> = vec![("AGENTS.md".into(), "# Rules\n".into())];
     for i in 0..25 {
         files.push((
@@ -1266,9 +1145,11 @@ async fn memory_paginates_in_mixtape_and_surfaces_pending_proposals_above() {
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    repo(&knowledge, &refs);
-    let shop = home.join("Projects/shop");
-    repo(&shop, &[("AGENTS.md", "# Shop\n")]);
+    let builder = TestHub::builder()
+        .first_run(std::time::Duration::from_secs(60))
+        .knowledge_repo(&refs)
+        .project("shop", &[("AGENTS.md", "# Shop\n")]);
+    let shop = builder.home().join("Projects/shop");
     // 20 outside notes in Claude Code's per-repo memory dir for `shop`.
     let encoded: String = shop
         .canonicalize()
@@ -1277,40 +1158,26 @@ async fn memory_paginates_in_mixtape_and_surfaces_pending_proposals_above() {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let claude_mem = home.join(".claude/projects").join(encoded).join("memory");
+    let claude_mem = builder
+        .home()
+        .join(".claude/projects")
+        .join(encoded)
+        .join("memory");
     for i in 0..20 {
         write(&claude_mem.join(format!("outside-{i:02}.md")), "Outside\n");
     }
 
-    let state_dir = home.join("state");
-    let writer = Writer::open(ORIGIN, &state_dir, std::time::Duration::from_secs(60)).unwrap();
-    let machine_token = writer.clients.pair("laptop", "me", None).unwrap().token;
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
+    let mut machine_token = String::new();
+    let inner = builder.build_with(
+        |writer, _| {
+            machine_token = writer.clients.pair("laptop", "me", None).unwrap().token;
+        },
+        |s| s,
     );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: shop.clone(),
-        }],
-    };
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
     let hub = Hub {
-        _tmp: tmp,
-        home,
-        knowledge,
+        inner,
         shop,
         global_lock: PathBuf::new(),
-        app: serve::hub(state, LOGIN),
-        cookie,
-        csrf,
     };
 
     // Submit a pending machine memory proposal via /api/proposals.
@@ -1516,49 +1383,17 @@ async fn home_agent_cleanup_tip_renders_only_when_signed_in_with_review_items() 
     );
 
     // 3. Clean signed-in hub (0 review items): renders nothing at all.
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
-    repo(
-        &knowledge,
-        &[
+    let clean = TestHub::builder()
+        .machine("clean-hub")
+        .knowledge_repo(&[
             ("AGENTS.md", "# Rules\n"),
             (
                 "skills/clean/SKILL.md",
                 "---\nname: clean\ndescription: Clean skill\n---\n# Clean\n",
             ),
-        ],
-    );
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(
-        ORIGIN,
-        &home.join("state"),
-        std::time::Duration::from_mins(30),
-    )
-    .unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let app = serve::hub(
-        AppState::new(sources, "clean-hub", Vec::new(), Some(writer)),
-        LOGIN,
-    );
-    let res = app
-        .oneshot(
-            Request::get("/")
-                .header("tailscale-user-login", LOGIN)
-                .header(header::COOKIE, format!("{COOKIE}={cookie}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let clean_body =
-        String::from_utf8_lossy(&to_bytes(res.into_body(), 1 << 22).await.unwrap()).into_owned();
+        ])
+        .build();
+    let clean_body = clean.get_text("/").await;
     assert!(
         !clean_body.contains("To review"),
         "expected clean Home with 0 review items: {clean_body}"
@@ -1684,20 +1519,6 @@ async fn detail_page_move_to_global_returns_to_global_and_never_404s() {
 }
 
 fn hub_with_outside_global_lock() -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
-    repo(
-        &knowledge,
-        &[
-            ("AGENTS.md", "# Rules\n"),
-            (
-                "skills/keep/SKILL.md",
-                "---\nname: keep\ndescription: Keeps things\n---\nBody\n",
-            ),
-        ],
-    );
-    let shop = home.join("Projects/shop");
     let shop_lock = r#"{
   "version": 1,
   "skills": {
@@ -1716,62 +1537,43 @@ fn hub_with_outside_global_lock() -> Hub {
   }
 }
 "#;
-    repo(
-        &shop,
-        &[
-            ("AGENTS.md", "# Shop\n"),
+    let builder = TestHub::builder()
+        .knowledge_repo(&[
+            ("AGENTS.md", "# Rules\n"),
             (
-                ".agents/skills/stock/SKILL.md",
-                "---\nname: stock\ndescription: Count stock\n---\nBody\n",
+                "skills/keep/SKILL.md",
+                "---\nname: keep\ndescription: Keeps things\n---\nBody\n",
             ),
-            (
-                ".agents/skills/orders/SKILL.md",
-                "---\nname: orders\ndescription: Track orders\n---\nBody\n",
-            ),
-            ("skills-lock.json", shop_lock),
-        ],
-    );
-    let outside_lock = home.join(".agents/.skill-lock.json");
+        ])
+        .project(
+            "shop",
+            &[
+                ("AGENTS.md", "# Shop\n"),
+                (
+                    ".agents/skills/stock/SKILL.md",
+                    "---\nname: stock\ndescription: Count stock\n---\nBody\n",
+                ),
+                (
+                    ".agents/skills/orders/SKILL.md",
+                    "---\nname: orders\ndescription: Track orders\n---\nBody\n",
+                ),
+                ("skills-lock.json", shop_lock),
+            ],
+        );
+    let shop = builder.home().join("Projects/shop");
+    let outside_lock = builder.home().join(".agents/.skill-lock.json");
     write(
         &outside_lock,
         "{\n  \"version\": 3,\n  \"skills\": {\n    \"keep\": {\n      \"source\": \"acme/existing\",\n      \"sourceType\": \"github\",\n      \"sourceUrl\": \"https://github.com/acme/existing.git\",\n      \"skillFolderHash\": \"\"\n    }\n  },\n  \"dismissed\": {}\n}",
     );
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: shop.clone(),
-        }],
-    };
-    let writer = Writer::open(
-        ORIGIN,
-        &home.join("state"),
-        std::time::Duration::from_mins(30),
-    )
-    .unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
-    );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let app = serve::hub(
-        AppState::new(sources, "test-hub", Vec::new(), Some(writer))
-            .with_github_stand_in("http://127.0.0.1:9", outside_lock.clone()),
-        LOGIN,
+    let inner = builder.build_with(
+        |_, _| {},
+        |s| s.with_github_stand_in("http://127.0.0.1:9", outside_lock.clone()),
     );
     Hub {
-        _tmp: tmp,
-        home,
-        knowledge,
+        inner,
         shop,
         global_lock: outside_lock,
-        app,
-        cookie,
-        csrf,
     }
 }
 

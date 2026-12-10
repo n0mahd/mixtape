@@ -3,61 +3,29 @@
 //! hooks, Leave it outside, Tidy up, and the refusals.
 
 use std::fs;
+use std::ops::Deref;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use mixtape_core::catalog::HookEvent;
-use mixtape_core::kernel::{HarnessKind, Slug};
-use mixtape_fs::{Project, Sources};
-use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
+use mixtape_core::kernel::HarnessKind;
+use mixtape_fs::Sources;
 
-use crate::common::{git, urlencode};
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-const COOKIE: &str = "__Host-mixtape";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn repo(dir: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test"]);
-    git(dir, &["config", "user.email", "test@example.com"]);
-    for (rel, text) in files {
-        write(&dir.join(rel), text);
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "start"]);
-}
-
-fn commits(dir: &Path) -> usize {
-    git(dir, &["rev-list", "--count", "HEAD"])
-        .trim()
-        .parse()
-        .unwrap()
-}
-
-fn last_message(dir: &Path) -> String {
-    git(dir, &["log", "-1", "--format=%s"]).trim().to_owned()
-}
+use crate::common::{LOGIN, ORIGIN, TestHub, commits, git, last_subject as last_message, write};
 
 struct Hub {
-    _tmp: tempfile::TempDir,
-    home: PathBuf,
-    knowledge: PathBuf,
+    inner: TestHub,
     shop: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
+}
+
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
 }
 
 /// A home with Claude Code and Codex set up, a knowledge repo and one project.
@@ -67,12 +35,9 @@ fn hub() -> Hub {
 
 /// Like [`hub`]; with `public`, also a public skills repo holding its own `same`.
 fn hub_with(public: bool) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    repo(
-        &knowledge,
-        &[
+    let mut builder = TestHub::builder()
+        .first_run(Duration::from_secs(60))
+        .knowledge_repo(&[
             ("AGENTS.md", "# Rules\n"),
             ("skills/same/SKILL.md", "---\ndescription: s\n---\nSame\n"),
             (
@@ -81,19 +46,22 @@ fn hub_with(public: bool) -> Hub {
             ),
             ("memory/projects/shop/same.md", "Same.\n"),
             ("memory/projects/shop/differs.md", "Mixtape's.\n"),
-        ],
-    );
+        ])
+        .project(
+            "shop",
+            &[
+                ("AGENTS.md", "# Shop\n"),
+                (
+                    ".claude/skills/claude-only/SKILL.md",
+                    "---\ndescription: c\n---\nC\n",
+                ),
+            ],
+        );
+    if public {
+        builder = builder.public_skills(&[("same/SKILL.md", "---\ndescription: p\n---\nPublic\n")]);
+    }
+    let home = builder.home().to_path_buf();
     let shop = home.join("Projects/shop");
-    repo(
-        &shop,
-        &[
-            ("AGENTS.md", "# Shop\n"),
-            (
-                ".claude/skills/claude-only/SKILL.md",
-                "---\ndescription: c\n---\nC\n",
-            ),
-        ],
-    );
     fs::create_dir_all(home.join(".codex")).unwrap();
     let claude = home.join(".claude/skills");
     write(
@@ -133,40 +101,9 @@ fn hub_with(public: bool) -> Hub {
     write(&notes.join("same.md"), "Same.\n");
     write(&notes.join("differs.md"), "This machine's.\n");
 
-    let public_skills = public.then(|| {
-        let dir = home.join("Skills");
-        repo(
-            &dir,
-            &[("same/SKILL.md", "---\ndescription: p\n---\nPublic\n")],
-        );
-        dir
-    });
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: shop.clone(),
-        }],
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_secs(60)).unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
-    );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
     Hub {
-        _tmp: tmp,
-        app: serve::hub(state, LOGIN),
-        home,
-        knowledge,
+        inner: builder.build(),
         shop,
-        cookie,
-        csrf,
     }
 }
 
@@ -181,30 +118,12 @@ fn mixtape_harness_memory(home: &Path, repo: &Path) -> PathBuf {
 }
 
 async fn send(hub: &Hub, req: Request<Body>) -> (StatusCode, String, String) {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let location = res
-        .headers()
-        .get(header::LOCATION)
-        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
-    (
-        status,
-        location,
-        String::from_utf8_lossy(&body).into_owned(),
-    )
+    hub.inner.send(req).await.tuple()
 }
 
 async fn get(hub: &Hub, path: &str) -> String {
-    let req = Request::get(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = send(hub, req).await;
-    assert_eq!(status, StatusCode::OK, "{path}: {body}");
     // Askama writes ' as &#39;.
-    body.replace("&#39;", "'")
+    hub.inner.get_text(path).await.replace("&#39;", "'")
 }
 
 async fn post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> (StatusCode, String, String) {
@@ -217,21 +136,7 @@ async fn post_as(
     fields: &[(&str, &str)],
     signed_in: bool,
 ) -> (StatusCode, String, String) {
-    let mut all = vec![("csrf", hub.csrf.as_str())];
-    all.extend_from_slice(fields);
-    let body: String = all
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let mut req = Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if signed_in {
-        req = req.header(header::COOKIE, format!("{COOKIE}={}", hub.cookie));
-    }
-    send(hub, req.body(Body::from(body)).unwrap()).await
+    hub.inner.post_as(path, fields, signed_in).await.tuple()
 }
 
 /// The value of the first `name="key"` field after `marker` on a page.
@@ -711,7 +616,7 @@ async fn a_hook_is_deleted_only_safely() {
     let req = Request::post("/hooks/global/guard/delete")
         .header("tailscale-user-login", LOGIN)
         .header(header::ORIGIN, "https://evil.test")
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
+        .header(header::COOKIE, &hub.cookie)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(format!("csrf={}", hub.csrf)))
         .unwrap();
@@ -719,7 +624,7 @@ async fn a_hook_is_deleted_only_safely() {
     let req = Request::post("/hooks/global/guard/delete")
         .header("tailscale-user-login", LOGIN)
         .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
+        .header(header::COOKIE, &hub.cookie)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from("csrf=wrong"))
         .unwrap();

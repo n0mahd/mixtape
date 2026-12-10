@@ -6,147 +6,75 @@
 //! "artifacts off", and no agent can turn Artifacts on.
 
 use std::fs;
-use std::path::PathBuf;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
 use mixtape_core::artifacts::port::ArtifactStore;
 use mixtape_core::artifacts::{ARTIFACTS_FILE, SiteSlug, Visibility};
-use mixtape_fs::Sources;
 use mixtape_fs::artifacts::FsArtifactStore;
-use mixtape_web::{AppState, ArtifactConfig, Writer};
+use mixtape_web::ArtifactConfig;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tower::ServiceExt;
 
-use crate::common::git;
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
+use crate::common::{Res, TestHub, bearer_req, mcp_rpc, mcp_tool, send, sha256_hex as hex};
 
 struct Hub {
-    _tmp: tempfile::TempDir,
-    app: axum::Router,
+    inner: TestHub,
     store: Arc<FsArtifactStore>,
-    knowledge: PathBuf,
-    state_dir: PathBuf,
     cli: String,
     machine: String,
     gateway: String,
 }
 
-struct Res {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Vec<u8>,
-}
-
-impl Res {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
     }
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
-    }
-    fn header(&self, name: &str) -> String {
-        self.headers
-            .get(name)
-            .map_or_else(String::new, |v| v.to_str().unwrap().to_owned())
-    }
-}
-
-async fn send(app: &axum::Router, req: Request<Body>) -> Res {
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = to_bytes(res.into_body(), 1 << 27).await.unwrap().to_vec();
-    Res {
-        status,
-        headers,
-        body,
-    }
-}
-
-fn hex(b: &[u8]) -> String {
-    hex_of(&Sha256::digest(b))
-}
-
-fn hex_of(b: &[u8]) -> String {
-    b.iter().fold(String::new(), |mut out, x| {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{x:02x}");
-        out
-    })
 }
 
 async fn hub() -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(
-        &knowledge,
-        &["config", "user.email", "test@example.invalid"],
+    let builder = TestHub::builder()
+        .machine("hub")
+        .peers(&["laptop"])
+        .first_run(Duration::ZERO);
+    let store = Arc::new(
+        FsArtifactStore::open(&builder.state_dir().join("artifacts"), 50 << 20, [7; 32]).unwrap(),
     );
-    git(&knowledge, &["config", "commit.gpgsign", "false"]);
-    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let state_dir = home.join("state");
-    let writer = Writer::open(ORIGIN, &state_dir, Duration::ZERO).unwrap();
-    let (_, cli) = writer.tokens.create("desk").unwrap();
-    let paired = writer.clients.pair("laptop", "owner", None).unwrap();
-    let store =
-        Arc::new(FsArtifactStore::open(&state_dir.join("artifacts"), 50 << 20, [7; 32]).unwrap());
     let config = ArtifactConfig {
         public_url: Some("https://share.test".into()),
         bind: Some("127.0.0.1:8787".into()),
         dns_resolver: None,
     };
-    let state = AppState::new(sources, "hub", vec!["laptop".to_owned()], Some(writer))
-        .with_artifacts(store.clone(), config);
-    let app = serve::hub(state, LOGIN);
-    let mint = Request::post("/api/gateway/token")
-        .header("tailscale-user-login", LOGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {}", paired.token))
-        .body(Body::empty())
-        .unwrap();
-    let r = send(&app, mint).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let gateway = r.json()["token"].as_str().unwrap().to_owned();
+    let mut cli = String::new();
+    let mut machine = String::new();
+    let inner = builder.build_with(
+        |writer, _| {
+            cli = writer.tokens.create("desk").unwrap().1;
+            machine = writer.clients.pair("laptop", "owner", None).unwrap().token;
+        },
+        |s| s.with_artifacts(store.clone(), config),
+    );
+    let gateway = inner.mint_gateway_token(&machine).await;
     Hub {
-        _tmp: tmp,
-        app,
+        inner,
         store,
-        knowledge,
-        state_dir,
         cli,
-        machine: paired.token,
+        machine,
         gateway,
     }
 }
 
 fn call(token: Option<&str>, method: &str, path: &str, kind: &str, body: Vec<u8>) -> Request<Body> {
-    let mut b = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::CONTENT_TYPE, kind);
-    if let Some(t) = token {
-        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
-    }
-    b.body(Body::from(body)).unwrap()
+    bearer_req(
+        Method::from_bytes(method.as_bytes()).unwrap(),
+        path,
+        token,
+        Some(kind),
+        body,
+    )
 }
 
 impl Hub {
@@ -232,38 +160,11 @@ impl Hub {
     }
 
     async fn rpc(&self, payload: Value) -> Value {
-        let r = send(
-            &self.app,
-            call(
-                Some(&self.gateway),
-                "POST",
-                "/gateway/mixtape",
-                "application/json",
-                payload.to_string().into_bytes(),
-            ),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-        r.json()
+        mcp_rpc(&self.app, &self.gateway, payload).await
     }
 
     async fn tool(&self, name: &str, arguments: Value) -> (bool, Value, String) {
-        let resp = self
-            .rpc(json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": name, "arguments": arguments }
-            }))
-            .await;
-        assert!(resp.get("error").is_none(), "{resp}");
-        let text = resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        (
-            resp["result"]["isError"].as_bool().unwrap_or(false),
-            serde_json::from_str(&text).unwrap_or(Value::Null),
-            text,
-        )
+        mcp_tool(&self.app, &self.gateway, name, arguments).await
     }
 
     async fn tool_names(&self) -> Vec<String> {

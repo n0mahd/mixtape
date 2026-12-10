@@ -2,60 +2,37 @@
 //! (`/gateway/mixtape`).
 
 use std::fs;
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use mixtape_core::kernel::Slug;
-use mixtape_fs::{Project, Sources};
-use mixtape_web::{AppState, Writer};
 use serde_json::{Value, json};
-use tower::ServiceExt as _;
 
-use crate::common::git_trim as git;
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn repo(dir: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test"]);
-    git(dir, &["config", "user.email", "test@example.invalid"]);
-    git(dir, &["config", "commit.gpgsign", "false"]);
-    for (rel, text) in files {
-        write(&dir.join(rel), text);
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "init"]);
-}
-
-fn commits(dir: &Path) -> usize {
-    git(dir, &["rev-list", "--count", "HEAD"]).parse().unwrap()
-}
+use crate::common::{
+    LOGIN, ORIGIN, TestHub, bearer_req, commits, executable, git_trim as git, mcp_rpc, mcp_tool,
+    send, write,
+};
 
 struct McpHub {
-    _tmp: tempfile::TempDir,
-    knowledge: PathBuf,
+    inner: TestHub,
     shop: PathBuf,
-    state_dir: PathBuf,
-    app: axum::Router,
     client_token: String,
     gateway_token: String,
 }
 
+impl Deref for McpHub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
+}
+
 async fn call_raw(app: &axum::Router, req: Request<Body>) -> (StatusCode, String) {
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let bytes = to_bytes(res.into_body(), 2 * 1024 * 1024).await.unwrap();
-    (status, String::from_utf8_lossy(&bytes).into_owned())
+    let r = send(app, req).await;
+    (r.status, r.text())
 }
 
 async fn setup() -> McpHub {
@@ -63,12 +40,11 @@ async fn setup() -> McpHub {
 }
 
 async fn setup_with_subagents(subagents: bool) -> McpHub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
-    repo(
-        &knowledge,
-        &[
+    let mut builder = TestHub::builder()
+        .machine("hub")
+        .peers(&["laptop"])
+        .first_run(Duration::ZERO)
+        .knowledge_repo(&[
             ("AGENTS.md", "# Global Instructions\nBe concise.\n"),
             (
                 "skills/pdf/SKILL.md",
@@ -95,119 +71,59 @@ async fn setup_with_subagents(subagents: bool) -> McpHub {
                 "mcp.toml",
                 "version = 1\n[servers.notes]\nkind = \"local\"\ncommand = \"notes-mcp\"\ndescription = \"Local notes\"\n",
             ),
-        ],
-    );
+        ])
+        .project(
+            "shop",
+            &[
+                ("AGENTS.md", "# Shop rules\n"),
+                (
+                    ".agents/skills/checkout/SKILL.md",
+                    "---\nname: checkout\ndescription: Checkout helper\n---\n# Checkout\n",
+                ),
+            ],
+        );
     for sh in ["hooks/guard/run.sh", "hooks/guard/guard.sh"] {
-        fs::set_permissions(knowledge.join(sh), fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&builder.knowledge().join(sh));
     }
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "chmod hooks"]);
-
-    let shop = home.join("Projects/shop");
-    repo(
-        &shop,
-        &[
-            ("AGENTS.md", "# Shop rules\n"),
-            (
-                ".agents/skills/checkout/SKILL.md",
-                "---\nname: checkout\ndescription: Checkout helper\n---\n# Checkout\n",
-            ),
-        ],
-    );
-
-    let state_dir = home.join("state");
+    git(builder.knowledge(), &["add", "-A"]);
+    git(builder.knowledge(), &["commit", "-q", "-m", "chmod hooks"]);
     if subagents {
-        write(&state_dir.join("settings.json"), r#"{"subagents":true}"#);
+        builder = builder.settings(&json!({ "subagents": true }));
     }
-    let writer = Writer::open(ORIGIN, &state_dir, std::time::Duration::ZERO).unwrap();
-    let mixtape_web::clients::Paired {
-        token: client_token,
-        ..
-    } = writer.clients.pair("laptop", "owner", None).unwrap();
-
-    let sources = Sources {
-        home,
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: shop.clone(),
-        }],
-    };
-    let state = AppState::new(sources, "hub", vec!["laptop".to_owned()], Some(writer));
-    let app = serve::hub(state, LOGIN);
-
-    // Mint a real gateway token through `/api/gateway/token` using the paired client token.
-    let mint = Request::post("/api/gateway/token")
-        .header("tailscale-user-login", LOGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {client_token}"))
-        .body(Body::empty())
-        .unwrap();
-    let (status, body) = call_raw(&app, mint).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let issued: Value = serde_json::from_str(&body).unwrap();
-    let gateway_token = issued["token"].as_str().unwrap().to_owned();
-    assert!(gateway_token.starts_with("atg_"));
-
+    let shop = builder.home().join("Projects/shop");
+    let mut client_token = String::new();
+    let inner = builder.build_with(
+        |writer, _| {
+            client_token = writer.clients.pair("laptop", "owner", None).unwrap().token;
+        },
+        |s| s,
+    );
+    let gateway_token = inner.mint_gateway_token(&client_token).await;
     McpHub {
-        _tmp: tmp,
-        knowledge,
+        inner,
         shop,
-        state_dir,
-        app,
         client_token,
         gateway_token,
     }
 }
 
 fn mcp_req(method: Method, token: Option<&str>, body: &str) -> Request<Body> {
-    let mut builder = Request::builder()
-        .method(method)
-        .uri("/gateway/mixtape")
-        .header("tailscale-user-login", LOGIN)
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(tok) = token {
-        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
-    }
-    builder.body(Body::from(body.to_owned())).unwrap()
+    bearer_req(
+        method,
+        "/gateway/mixtape",
+        token,
+        Some("application/json"),
+        body.as_bytes().to_vec(),
+    )
 }
 
 impl McpHub {
     async fn rpc(&self, payload: Value) -> Value {
-        let (status, body) = call_raw(
-            &self.app,
-            mcp_req(
-                Method::POST,
-                Some(&self.gateway_token),
-                &payload.to_string(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "body: {body}");
-        serde_json::from_str(&body).unwrap()
+        mcp_rpc(&self.app, &self.gateway_token, payload).await
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> (bool, Value, String) {
-        let resp = self
-            .rpc(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": name,
-                    "arguments": arguments,
-                }
-            }))
-            .await;
-        assert!(resp.get("error").is_none(), "unexpected RPC error: {resp}");
-        let result = &resp["result"];
-        let is_error = result["isError"].as_bool().unwrap_or(false);
-        let text = result["content"][0]["text"]
-            .as_str()
-            .expect("text content")
-            .to_owned();
-        let parsed = serde_json::from_str(&text).unwrap_or(Value::Null);
-        (is_error, parsed, text)
+        mcp_tool(&self.app, &self.gateway_token, name, arguments).await
     }
 
     fn releases_count(&self) -> usize {

@@ -273,10 +273,12 @@ impl http_body::Body for EventBody {
 mod tests {
     use super::*;
     use axum::http::Request;
-    use mixtape_core::release::{FORMAT, Manifest};
     use tower::ServiceExt as _;
 
-    const ORIGIN: &str = "https://hub.test";
+    use crate::test_repo::{
+        LOGIN, ORIGIN, empty_hub, empty_release, next_sse as next, quiet_sse as quiet,
+        within_sse as within,
+    };
 
     struct Hub {
         _tmp: tempfile::TempDir,
@@ -287,19 +289,7 @@ mod tests {
 
     impl Hub {
         fn new() -> Self {
-            let tmp = tempfile::tempdir().unwrap();
-            let home = tmp.path().to_path_buf();
-            let knowledge = home.join("Knowledge");
-            std::fs::create_dir_all(&knowledge).unwrap();
-            let sources = mixtape_fs::Sources {
-                home: home.clone(),
-                knowledge,
-                public_skills: None,
-                projects: Vec::new(),
-            };
-            let writer = crate::Writer::open(ORIGIN, &home.join("state"), Duration::ZERO).unwrap();
-            let state = AppState::new(sources, "hub", Vec::new(), Some(writer));
-            let app = crate::test_router(state.clone(), &["owner@github"]);
+            let (tmp, state, app) = empty_hub(&[], false);
             Self {
                 _tmp: tmp,
                 state,
@@ -322,23 +312,13 @@ mod tests {
         }
 
         fn store(&mut self, number: u64) {
-            let release = self.passkey.verified_release(&Manifest {
-                format: FORMAT,
-                number,
-                created: 0,
-                hub: ORIGIN.to_owned(),
-                sources: Vec::new(),
-                owner_keys: Vec::new(),
-                projects: Vec::new(),
-                delegations_not_before: None,
-                client_builds: std::collections::BTreeMap::new(),
-            });
+            let release = empty_release(&mut self.passkey, ORIGIN, number);
             self.writer().releases.save(&release).unwrap();
         }
 
         async fn open(&self, token: Option<&str>) -> Response {
             let mut req = Request::get("/api/events")
-                .header("tailscale-user-login", "owner@github")
+                .header("tailscale-user-login", LOGIN)
                 .header(header::USER_AGENT, "mxtp/9.9.9");
             if let Some(t) = token {
                 req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -349,31 +329,6 @@ mod tests {
                 .await
                 .unwrap()
         }
-    }
-
-    /// The next chunk of a stream, or None when it ended; panics if nothing comes soon.
-    async fn next(body: &mut Body) -> Option<String> {
-        within(Duration::from_secs(5), body).await
-    }
-
-    async fn within(wait: Duration, body: &mut Body) -> Option<String> {
-        let frame = tokio::time::timeout(
-            wait,
-            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut *body), cx)),
-        )
-        .await
-        .expect("the stream said nothing in time");
-        frame.map(|f| String::from_utf8(f.unwrap().into_data().unwrap().to_vec()).unwrap())
-    }
-
-    /// Nothing more arrives for a moment.
-    async fn quiet(body: &mut Body) {
-        let more = tokio::time::timeout(
-            Duration::from_millis(200),
-            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut *body), cx)),
-        )
-        .await;
-        assert!(more.is_err(), "expected nothing, got {more:?}");
     }
 
     #[tokio::test]

@@ -1,25 +1,14 @@
 use std::fs;
-use std::path::Path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use mixtape_fs::Sources;
-use mixtape_web::AppState;
-use tower::ServiceExt;
+use tower::ServiceExt as _;
 
-use crate::serve;
-
-const OWNER: &str = "owner@github";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
+use crate::common::{LOGIN as OWNER, TestHub, send, write};
 
 fn app() -> (tempfile::TempDir, axum::Router) {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let k = home.join("Knowledge");
+    let builder = TestHub::builder().read_only().peers(&["other-box"]);
+    let k = builder.knowledge();
     write(&k.join("AGENTS.md"), "# Global rules\n");
     write(
         &k.join("skills/evil/SKILL.md"),
@@ -29,17 +18,8 @@ fn app() -> (tempfile::TempDir, axum::Router) {
         &k.join("memory/fact.md"),
         "---\nname: fact\ndescription: A fact\nmetadata:\n  type: user\n  host: all\n---\nSee [[fact]].\n",
     );
-    let sources = Sources {
-        home,
-        knowledge: k,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let app = serve::hub(
-        AppState::new(sources, "test-hub", vec!["other-box".to_owned()], None),
-        OWNER,
-    );
-    (tmp, app)
+    let hub = builder.build();
+    (hub.tmp, hub.app)
 }
 
 async fn get(
@@ -51,15 +31,9 @@ async fn get(
     if let Some(login) = login {
         req = req.header("Tailscale-User-Login", login);
     }
-    let res = app
-        .clone()
-        .oneshot(req.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = to_bytes(res.into_body(), 4 << 20).await.unwrap();
-    (status, headers, String::from_utf8_lossy(&body).into_owned())
+    let r = send(app, req.body(Body::empty()).unwrap()).await;
+    let text = r.text();
+    (r.status, r.headers, text)
 }
 
 #[tokio::test]

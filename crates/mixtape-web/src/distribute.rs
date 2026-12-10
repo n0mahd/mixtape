@@ -2005,46 +2005,22 @@ pub(crate) mod tests {
 
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode, header};
-    use tower::ServiceExt;
+    use tower::ServiceExt as _;
 
-    pub(crate) async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, String) {
-        let res = app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        (status, String::from_utf8_lossy(&body).into_owned())
-    }
+    pub(crate) use crate::test_repo::{LOGIN, ORIGIN, call, git_trim as git};
 
     /// A hub with no passkey, for the client API.
     fn pairing_hub() -> (tempfile::TempDir, std::path::PathBuf, axum::Router) {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().to_path_buf();
-        let k = home.join("Knowledge");
-        std::fs::create_dir_all(&k).unwrap();
-        let sources = mixtape_fs::Sources {
-            home: home.clone(),
-            knowledge: k,
-            public_skills: None,
-            projects: Vec::new(),
-        };
-        let state = home.join("state");
-        let writer =
-            crate::Writer::open("https://hub.test", &state, std::time::Duration::ZERO).unwrap();
-        let app = crate::test_router(
-            crate::AppState::new(sources, "hub", vec!["laptop".into()], Some(writer)),
-            &["owner@github"],
-        );
-        (tmp, state, app)
+        let (tmp, state, app) = crate::test_repo::empty_hub(&["laptop"], false);
+        let state_dir = state.writer.as_ref().unwrap().state_dir.clone();
+        (tmp, state_dir, app)
     }
 
     fn pair_request(code: &str) -> Request<Body> {
         let body = serde_json::json!({
             "code": code, "hub": "https://hub.test", "machine": "laptop", "user": "me"
         });
-        Request::post("/api/pair")
-            .header("tailscale-user-login", "owner@github")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap()
+        crate::test_repo::bearer_json("POST", "/api/pair", None, Some(body.to_string()))
     }
 
     fn pairing_file(state: &std::path::Path) -> serde_json::Value {
@@ -2170,31 +2146,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_machine_pairs_once_and_reports() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().to_path_buf();
-        let k = home.join("Knowledge");
-        std::fs::create_dir_all(&k).unwrap();
-        let sources = mixtape_fs::Sources {
-            home: home.clone(),
-            knowledge: k,
-            public_skills: None,
-            projects: Vec::new(),
-        };
-        let state = home.join("state");
-        let writer =
-            crate::Writer::open("https://hub.test", &state, std::time::Duration::ZERO).unwrap();
-        let app = crate::test_router(
-            crate::AppState::new(sources, "hub", vec!["laptop".into()], Some(writer)),
-            &["owner@github"],
-        );
+        let (_tmp, state, app) = pairing_hub();
         let json = |path: &str, body: String, token: Option<&str>| {
-            let mut r = Request::post(path)
-                .header("tailscale-user-login", "owner@github")
-                .header(header::CONTENT_TYPE, "application/json");
-            if let Some(t) = token {
-                r = r.header(header::AUTHORIZATION, format!("Bearer {t}"));
-            }
-            r.body(Body::from(body)).unwrap()
+            crate::test_repo::bearer_json("POST", path, token, Some(body))
         };
         let code = mixtape_signer::setup::issue_pairing(&state, std::time::Duration::from_mins(15))
             .unwrap();
@@ -2336,33 +2290,10 @@ pub(crate) mod tests {
     use mixtape_core::release::{Manifest, SourceId};
     use sha2::{Digest, Sha256};
 
-    pub(crate) const ORIGIN: &str = "https://hub.test";
-    pub(crate) const LOGIN: &str = "owner@github";
-
-    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
     /// A repo with one commit, pushed to a local bare remote it tracks.
     fn pushed_repo(home: &Path, name: &str) -> PathBuf {
         let dir = home.join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        git(&dir, &["init", "-q", "-b", "main"]);
-        git(&dir, &["config", "user.name", "Test"]);
-        git(&dir, &["config", "user.email", "test@example.com"]);
-        std::fs::write(dir.join("AGENTS.md"), "# Rules\n").unwrap();
-        git(&dir, &["add", "-A"]);
-        git(&dir, &["commit", "-q", "-m", "start"]);
+        crate::test_repo::init_repo(&dir, &[("AGENTS.md", "# Rules\n")]);
         let bare = home.join(format!("{name}.git"));
         git(home, &["init", "-q", "--bare", bare.to_str().unwrap()]);
         git(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
@@ -2612,6 +2543,60 @@ pub(crate) mod tests {
 
         pub(crate) fn latest_manifest(&self) -> Manifest {
             super::decode_manifest(&self.writer().releases.latest().unwrap()).unwrap()
+        }
+
+        pub(crate) fn form(&self, path: &str, body: &str) -> Request<Body> {
+            crate::test_repo::form_req(path, Some(&self.cookie), body, false)
+        }
+
+        pub(crate) fn form_json(&self, path: &str, body: &str) -> Request<Body> {
+            crate::test_repo::form_req(path, Some(&self.cookie), body, true)
+        }
+
+        pub(crate) fn grant(&self, action: &str) -> String {
+            crate::test_repo::grant_for(self.writer(), &self.cookie, action)
+        }
+
+        /// Turns background sync on (Resume / Turn on), as the page script does.
+        pub(crate) async fn unlock(&self) -> serde_json::Value {
+            self.unlock_with("{}").await
+        }
+
+        pub(crate) async fn unlock_with(&self, request: &str) -> serde_json::Value {
+            let (status, body) =
+                call(&self.app, self.post("/delegation/start", request, true)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let start: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let pending = start["pending"].as_str().unwrap();
+            let challenge = super::decode_b64(start["challenge"].as_str().unwrap()).unwrap();
+            let (status, body) = call(
+                &self.app,
+                self.post("/delegation/finish", &assertion(&challenge, pending), true),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str(&body).unwrap()
+        }
+
+        /// Posts one agent switch for `skill`, as the page script does.
+        pub(crate) async fn toggle_skill_agent(
+            &self,
+            skill: &str,
+            agent: &str,
+            on: bool,
+        ) -> serde_json::Value {
+            let body = form_urlencoded::Serializer::new(String::new())
+                .append_pair("csrf", &self.csrf)
+                .append_pair("agent", agent)
+                .append_pair("on", if on { "1" } else { "0" })
+                .finish();
+            let (st, done) = call(
+                &self.app,
+                self.form_json(&format!("/skills/private/{skill}/agents"), &body),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{done}");
+            serde_json::from_str(&done).unwrap()
         }
     }
 

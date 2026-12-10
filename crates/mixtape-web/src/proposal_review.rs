@@ -628,6 +628,7 @@ change::csrf_field!(DecideForm);
 mod tests {
     use super::*;
     use crate::distribute::tests::{LOGIN, ORIGIN, SendHub, call, git};
+    use crate::test_repo::{bearer_json, form_req};
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use base64::Engine as _;
@@ -647,33 +648,16 @@ mod tests {
     }
 
     fn api(method: &str, token: Option<&str>, body: String) -> Request<Body> {
-        let mut r = Request::builder()
-            .method(method)
-            .uri("/api/proposals")
-            .header("tailscale-user-login", LOGIN)
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(t) = token {
-            r = r.header(header::AUTHORIZATION, format!("Bearer {t}"));
-        }
-        r.body(Body::from(body)).unwrap()
+        bearer_json(method, "/api/proposals", token, Some(body))
     }
 
     fn form(hub: &SendHub, path: &str, signed_in: bool, csrf: &str) -> Request<Body> {
-        let mut r = Request::post(path)
-            .header("tailscale-user-login", LOGIN)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(header::ACCEPT, "application/json");
-        if signed_in {
-            r = r.header(
-                header::COOKIE,
-                format!("{}={}", crate::auth::COOKIE, hub.cookie),
-            );
-        }
-        r.body(Body::from(format!(
-            "csrf={csrf}&back=/memory%23from-machines"
-        )))
-        .unwrap()
+        form_req(
+            path,
+            signed_in.then_some(hub.cookie.as_str()),
+            &format!("csrf={csrf}&back=/memory%23from-machines"),
+            true,
+        )
     }
 
     fn hex(n: usize) -> String {

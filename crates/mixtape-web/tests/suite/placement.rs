@@ -2,45 +2,27 @@
 //! real git repos in a temp folder, a signed-in session, and the files and commits on disk.
 
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use mixtape_core::kernel::Slug;
-use mixtape_fs::{Project, Sources};
-use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
 
-use crate::common::{git, urlencode};
-use crate::serve;
+use crate::common::{TestHub, git};
 
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-const COOKIE: &str = "__Host-mixtape";
 const PLACEMENTS: &str = "mixtape/placements.toml";
 
-fn repo(dir: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test"]);
-    git(dir, &["config", "user.email", "test@example.com"]);
-    for (rel, text) in files {
-        let path = dir.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "start"]);
+struct Hub {
+    inner: TestHub,
+    shop: PathBuf,
 }
 
-struct Hub {
-    _tmp: tempfile::TempDir,
-    knowledge: PathBuf,
-    shop: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
 }
 
 /// A hub whose machine has `agents` set up (by their marker folders), a knowledge repo
@@ -52,15 +34,8 @@ async fn hub(agents: &[&str]) -> Hub {
 
 /// Like [`hub`], with `extra` more global skills.
 async fn hub_with(agents: &[&str], extra: usize) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    for marker in agents {
-        fs::create_dir_all(home.join(marker)).unwrap();
-    }
-    let knowledge = home.join("Knowledge");
-    repo(
-        &knowledge,
-        &[
+    let builder = TestHub::builder()
+        .knowledge_repo(&[
             ("AGENTS.md", "# Rules\n"),
             (
                 "skills/pdf-tools/SKILL.md",
@@ -71,10 +46,27 @@ async fn hub_with(agents: &[&str], extra: usize) -> Hub {
                 "---\ndescription: The global stock\n---\nBody\n",
             ),
             ("memory/other.md", "---\nname: other\n---\nUntouched.\n"),
-        ],
-    );
+        ])
+        .project("cafe", &[("AGENTS.md", "# Cafe\n")])
+        .project(
+            "shop",
+            &[
+                ("AGENTS.md", "# Shop\n"),
+                (
+                    ".agents/skills/stock/SKILL.md",
+                    "---\ndescription: Count\n---\nBody\n",
+                ),
+                (
+                    ".agents/skills/labels/SKILL.md",
+                    "---\ndescription: Print labels\n---\nBody\n",
+                ),
+            ],
+        );
+    for marker in agents {
+        fs::create_dir_all(builder.home().join(marker)).unwrap();
+    }
     for i in 0..extra {
-        let dir = knowledge.join(format!("skills/skill-{i}"));
+        let dir = builder.knowledge().join(format!("skills/skill-{i}"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("SKILL.md"),
@@ -82,97 +74,27 @@ async fn hub_with(agents: &[&str], extra: usize) -> Hub {
         )
         .unwrap();
     }
-    let shop = home.join("Projects/shop");
-    repo(
-        &shop,
-        &[
-            ("AGENTS.md", "# Shop\n"),
-            (
-                ".agents/skills/stock/SKILL.md",
-                "---\ndescription: Count\n---\nBody\n",
-            ),
-            (
-                ".agents/skills/labels/SKILL.md",
-                "---\ndescription: Print labels\n---\nBody\n",
-            ),
-        ],
-    );
-    let cafe = home.join("Projects/cafe");
-    repo(&cafe, &[("AGENTS.md", "# Cafe\n")]);
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![
-            Project {
-                name: Slug::new("cafe").unwrap(),
-                root: cafe,
-            },
-            Project {
-                name: Slug::new("shop").unwrap(),
-                root: shop.clone(),
-            },
-        ],
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let app = serve::hub(
-        AppState::new(sources, "test-hub", Vec::new(), Some(writer)),
-        LOGIN,
-    );
-    let mut hub = Hub {
-        _tmp: tmp,
-        knowledge,
-        shop,
-        app,
-        cookie,
-        csrf: String::new(),
-    };
-    let (_, _, page) = send(&hub, get(&hub, "/skills", true)).await;
+    let shop = builder.home().join("Projects/shop");
+    let mut inner = builder.build();
+    // Exercise the page's masked CSRF meta tag too.
+    let page = inner.get_text("/skills").await;
     let marker = r#"name="mixtape-csrf" content=""#;
     let at = page.find(marker).unwrap() + marker.len();
-    // Masked afresh for each answer, so read to the closing quote.
     let end = at + page[at..].find('"').unwrap();
-    page[at..end].clone_into(&mut hub.csrf);
-    hub
+    page[at..end].clone_into(&mut inner.csrf);
+    Hub { inner, shop }
 }
 
 async fn send(hub: &Hub, req: Request<Body>) -> (StatusCode, String, String) {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let location = res
-        .headers()
-        .get(header::LOCATION)
-        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
-    (
-        status,
-        location,
-        String::from_utf8_lossy(&body).into_owned(),
-    )
+    hub.inner.send(req).await.tuple()
 }
 
 fn get(hub: &Hub, path: &str, signed_in: bool) -> Request<Body> {
-    let mut req = Request::get(path).header("tailscale-user-login", LOGIN);
-    if signed_in {
-        req = req.header(header::COOKIE, format!("{COOKIE}={}", hub.cookie));
-    }
-    req.body(Body::empty()).unwrap()
+    hub.req_get_as(path, signed_in)
 }
 
 fn post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> Request<Body> {
-    let body: String = fields
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
-        .body(Body::from(body))
-        .unwrap()
+    hub.req_form_raw(path, fields, true)
 }
 
 fn json(mut req: Request<Body>) -> Request<Body> {
@@ -183,14 +105,8 @@ fn json(mut req: Request<Body>) -> Request<Body> {
 
 /// The page script's view of an answer: its status, whether it is JSON, and the body.
 async fn send_json(hub: &Hub, req: Request<Body>) -> (StatusCode, bool, String) {
-    let res = hub.app.clone().oneshot(json(req)).await.unwrap();
-    let status = res.status();
-    let is_json = res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v.to_str().unwrap().contains("application/json"));
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
-    (status, is_json, String::from_utf8_lossy(&body).into_owned())
+    let r = hub.inner.send(json(req)).await;
+    (r.status, r.is_json(), r.text())
 }
 
 fn head(hub: &Hub) -> String {
@@ -994,55 +910,31 @@ fn fragment<'a>(page: &'a str, marker: &str) -> &'a str {
 }
 
 async fn delivered_local_project_hub() -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
+    let builder = TestHub::builder()
+        .knowledge_repo(&[("AGENTS.md", "# Rules\n")])
+        // Local project with NO `origin` remote and no `.claude/skills/labels` symlink yet.
+        .project(
+            "shop",
+            &[
+                ("AGENTS.md", "# Shop\n"),
+                (
+                    ".agents/skills/labels/SKILL.md",
+                    "---\ndescription: Print labels\n---\nBody\n",
+                ),
+            ],
+        )
+        .applied_update();
     for marker in [".claude", ".codex"] {
-        fs::create_dir_all(home.join(marker)).unwrap();
+        fs::create_dir_all(builder.home().join(marker)).unwrap();
     }
-    let knowledge = home.join("Knowledge");
-    repo(&knowledge, &[("AGENTS.md", "# Rules\n")]);
-    // Local project with NO `origin` remote and no `.claude/skills/labels` symlink yet.
-    let shop = home.join("Projects/shop");
-    repo(
-        &shop,
-        &[
-            ("AGENTS.md", "# Shop\n"),
-            (
-                ".agents/skills/labels/SKILL.md",
-                "---\ndescription: Print labels\n---\nBody\n",
-            ),
-        ],
-    );
-    crate::common::applied_update(&home.join("state"), &knowledge, ORIGIN, "test-hub");
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: shop.clone(),
-        }],
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let app = serve::hub(
-        AppState::new(sources, "test-hub", Vec::new(), Some(writer)),
-        LOGIN,
-    );
-    let mut hub = Hub {
-        _tmp: tmp,
-        knowledge,
-        shop,
-        app,
-        cookie,
-        csrf: String::new(),
-    };
-    let (_, _, page) = send(&hub, get(&hub, "/skills", true)).await;
+    let shop = builder.home().join("Projects/shop");
+    let mut inner = builder.build();
+    let page = inner.get_text("/skills").await;
     let marker = r#"name="mixtape-csrf" content=""#;
     let at = page.find(marker).unwrap() + marker.len();
     let end = at + page[at..].find('"').unwrap();
-    page[at..end].clone_into(&mut hub.csrf);
-    hub
+    page[at..end].clone_into(&mut inner.csrf);
+    Hub { inner, shop }
 }
 
 #[tokio::test]

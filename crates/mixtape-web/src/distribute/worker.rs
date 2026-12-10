@@ -630,12 +630,11 @@ pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, Instant};
 
-    use axum::http::{StatusCode, header};
     use serde_json::Value;
 
     use super::{RETRY_FIRST, RETRY_MAX, Watch};
-    use crate::distribute::tests::{SendHub, assertion, call, git};
-    use crate::distribute::{AutoReleaseOutcome, Waiting, decode_b64, settle, waiting};
+    use crate::distribute::tests::{SendHub, git};
+    use crate::distribute::{AutoReleaseOutcome, Waiting, settle, waiting};
 
     /// A hub whose first update the owner signed, with a clean skill and background sync
     /// unlocked.
@@ -650,17 +649,7 @@ pub(crate) mod tests {
         git(&hub.knowledge, &["add", "-A"]);
         git(&hub.knowledge, &["commit", "-q", "-m", "seed"]);
         hub.send_all().await;
-        let (status, body) = call(&hub.app, hub.post("/delegation/start", "{}", true)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let start: Value = serde_json::from_str(&body).unwrap();
-        let challenge = decode_b64(start["challenge"].as_str().unwrap()).unwrap();
-        let pending = start["pending"].as_str().unwrap();
-        let (status, body) = call(
-            &hub.app,
-            hub.post("/delegation/finish", &assertion(&challenge, pending), true),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        hub.unlock().await;
         assert_eq!(hub.writer().releases.numbers(), vec![1]);
         hub
     }
@@ -692,21 +681,7 @@ pub(crate) mod tests {
 
     /// One agent switch, as the page script posts it.
     async fn toggle(hub: &SendHub, on: bool) -> Value {
-        let body = form_urlencoded::Serializer::new(String::new())
-            .append_pair("csrf", &hub.csrf)
-            .append_pair("agent", "claude-code")
-            .append_pair("on", if on { "1" } else { "0" })
-            .finish();
-        let mut req = hub.post("/skills/private/notes/agents", &body, true);
-        req.headers_mut().insert(
-            header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded".parse().unwrap(),
-        );
-        req.headers_mut()
-            .insert(header::ACCEPT, "application/json".parse().unwrap());
-        let (st, body) = call(&hub.app, req).await;
-        assert_eq!(st, StatusCode::OK, "{body}");
-        serde_json::from_str(&body).unwrap()
+        hub.toggle_skill_agent("notes", "claude-code", on).await
     }
 
     fn head(hub: &SendHub) -> String {
