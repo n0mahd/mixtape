@@ -19,13 +19,14 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::DirBuilderExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cap_std::ambient_authority;
+use cap_std::fs::DirBuilderExt as _;
+use cap_std::fs::MetadataExt as _;
 use cap_std::fs::PermissionsExt as _;
-use cap_std::fs::{Dir, OpenOptions, Permissions};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions, Permissions};
 use serde_json::{Map, Value};
 use sha1::Digest as _;
 
@@ -497,15 +498,7 @@ pub fn read_or_fresh(path: &Path, kind: LockKind) -> Result<LockFile, LockError>
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically writes the global `skills` CLI lock file (temp file + rename), creating its
-/// parent directory (`0700`) if missing and refusing symlinks on either the immediate
-/// parent directory or the target file itself.
-///
-/// # Errors
-/// `LockError::Link` if the immediate parent directory or target file is a symlink,
-/// `Invalid` if the path has no parent/filename or points to a non-file, or `Io` on
-/// filesystem failure.
-pub fn write_global_lock(path: &Path, text: &str) -> Result<(), LockError> {
+fn split_global_lock_path(path: &Path) -> Result<(&Path, &str), LockError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -515,29 +508,258 @@ pub fn write_global_lock(path: &Path, text: &str) -> Result<(), LockError> {
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty() && !n.contains('/') && *n != "." && *n != "..")
         .ok_or_else(|| LockError::Invalid("lock path has no valid file name".to_owned()))?;
+    Ok((parent, file_name))
+}
 
-    match std::fs::symlink_metadata(parent) {
-        Ok(m) if m.file_type().is_symlink() => return Err(LockError::Link),
-        Ok(m) if !m.is_dir() => {
-            return Err(LockError::Invalid(
-                "lock parent is not a directory".to_owned(),
-            ));
+#[cfg(target_os = "macos")]
+fn is_macos_root_symlink(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn is_macos_root_symlink(_path: &Path) -> bool {
+    false
+}
+
+/// Validates every existing ancestor directory of `parent` against symlinks and non-dir
+/// components (skipping only macOS top-level OS links `/var`, `/tmp`, `/etc`) and returns
+/// `(deepest_existing_ancestor, missing_trailing_components)`.
+fn validate_global_lock_ancestors(
+    parent: &Path,
+) -> Result<(PathBuf, Vec<std::ffi::OsString>), LockError> {
+    let mut cur = PathBuf::new();
+    let mut deepest = PathBuf::new();
+    let mut missing = Vec::new();
+    let mut in_missing = false;
+
+    for comp in parent.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(LockError::Invalid(
+                    "lock parent must not contain '..'".to_owned(),
+                ));
+            }
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                if !in_missing {
+                    deepest.clone_from(&cur);
+                }
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+                if !in_missing {
+                    deepest.clone_from(&cur);
+                }
+            }
+            Component::CurDir => {
+                if cur.as_os_str().is_empty() {
+                    cur.push(".");
+                    deepest.clone_from(&cur);
+                }
+            }
+            Component::Normal(seg) => {
+                if in_missing {
+                    missing.push(seg.to_os_string());
+                    continue;
+                }
+                cur.push(seg);
+                if is_macos_root_symlink(&cur) {
+                    deepest.clone_from(&cur);
+                    continue;
+                }
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(m) if m.file_type().is_symlink() => return Err(LockError::Link),
+                    Ok(m) if !m.is_dir() => {
+                        return Err(LockError::Invalid(
+                            "lock parent is not a directory".to_owned(),
+                        ));
+                    }
+                    Ok(_) => {
+                        deepest.clone_from(&cur);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        in_missing = true;
+                        missing.push(seg.to_os_string());
+                    }
+                    Err(e) => return Err(LockError::Io(e.to_string())),
+                }
+            }
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Walk up to make sure no existing ancestor component we're about to traverse
-            // immediately above is a symlinked directory when creating the direct parent.
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|err| LockError::Io(err.to_string()))?;
-        }
-        Err(e) => return Err(LockError::Io(e.to_string())),
     }
 
-    let dir = Dir::open_ambient_dir(parent, ambient_authority())
+    if deepest.as_os_str().is_empty() {
+        deepest.push(".");
+    }
+    Ok((deepest, missing))
+}
+
+/// Opens `parent` as a `cap_std::fs::Dir` after validating every ancestor against symlinks.
+/// When `parent` has missing trailing directories:
+/// - `create_missing == false`: returns `Ok(None)` without touching disk.
+/// - `create_missing == true`: creates each missing directory (`0700`) step-by-step through
+///   the capability handle, refusing symlinks at every step.
+fn open_global_lock_dir(parent: &Path, create_missing: bool) -> Result<Option<Dir>, LockError> {
+    let (deepest, missing) = validate_global_lock_ancestors(parent)?;
+    if !missing.is_empty() && !create_missing {
+        return Ok(None);
+    }
+
+    let mut dir = if let (Some(grand), Some(name)) = (deepest.parent(), deepest.file_name())
+        && !grand.as_os_str().is_empty()
+        && !is_macos_root_symlink(&deepest)
+    {
+        let grand_dir = Dir::open_ambient_dir(grand, ambient_authority())
+            .map_err(|e| LockError::Io(e.to_string()))?;
+        match grand_dir.symlink_metadata(name) {
+            Ok(m) if m.file_type().is_symlink() => return Err(LockError::Link),
+            Ok(m) if !m.is_dir() => {
+                return Err(LockError::Invalid(
+                    "lock parent is not a directory".to_owned(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(LockError::Io(e.to_string())),
+        }
+        let opened = grand_dir
+            .open_dir(name)
+            .map_err(|e| LockError::Io(e.to_string()))?;
+        if grand_dir
+            .symlink_metadata(name)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(LockError::Link);
+        }
+        opened
+    } else {
+        Dir::open_ambient_dir(&deepest, ambient_authority())
+            .map_err(|e| LockError::Io(e.to_string()))?
+    };
+
+    for seg in missing {
+        let mut db = DirBuilder::new();
+        db.mode(0o700);
+        match dir.create_dir_with(&seg, &db) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(LockError::Io(e.to_string())),
+        }
+        match dir.symlink_metadata(&seg) {
+            Ok(m) if m.file_type().is_symlink() => return Err(LockError::Link),
+            Ok(m) if !m.is_dir() => {
+                return Err(LockError::Invalid(
+                    "lock parent is not a directory".to_owned(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(LockError::Io(e.to_string())),
+        }
+        dir = dir
+            .open_dir(&seg)
+            .map_err(|e| LockError::Io(e.to_string()))?;
+    }
+
+    Ok(Some(dir))
+}
+
+/// Shared pre-flight check matching [`read_global_lock_for_write`] and [`write_global_lock`]:
+/// verifies the path, every existing ancestor directory, and any existing target file are
+/// free of symlinks and non-regular files.
+#[must_use]
+pub fn global_lock_writable(path: &Path) -> bool {
+    let Ok((parent, _)) = split_global_lock_path(path) else {
+        return false;
+    };
+    if validate_global_lock_ancestors(parent).is_err() {
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => false,
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Reads the global `skills` CLI lock file safely for a read-modify-write update, returning
+/// a fresh v3 lock when the file or its parent directory does not exist yet. Unlike
+/// [`read_lock`], refuses symlinks on every existing ancestor directory and on the target
+/// file itself, opening through the capability-scoped parent `Dir` handle and re-verifying
+/// non-symlink metadata and `(dev, ino)` identity before reading so a symlink swapped in
+/// cannot escape or be silently followed.
+///
+/// # Errors
+/// `LockError::Link` on any symlinked ancestor or target file, `TooBig`, `Invalid`,
+/// `OldVersion`, or `Io`.
+pub fn read_global_lock_for_write(path: &Path) -> Result<LockFile, LockError> {
+    let (parent, file_name) = split_global_lock_path(path)?;
+    let Some(dir) = open_global_lock_dir(parent, false)? else {
+        return Ok(LockFile::fresh(path, LockKind::Global));
+    };
+    match dir.symlink_metadata(file_name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LockFile::fresh(path, LockKind::Global));
+        }
+        Err(e) => return Err(LockError::Io(e.to_string())),
+        Ok(m) if m.file_type().is_symlink() => return Err(LockError::Link),
+        Ok(m) if !m.is_file() => return Err(LockError::Invalid("not a file".to_owned())),
+        Ok(_) => {}
+    }
+    let file = match dir.open(file_name) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LockFile::fresh(path, LockKind::Global));
+        }
+        Err(e) => {
+            if dir
+                .symlink_metadata(file_name)
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(LockError::Link);
+            }
+            return Err(LockError::Io(e.to_string()));
+        }
+    };
+    let open_meta = file.metadata().map_err(|e| LockError::Io(e.to_string()))?;
+    if !open_meta.is_file() {
+        return Err(LockError::Invalid("not a file".to_owned()));
+    }
+    let post_meta = dir
+        .symlink_metadata(file_name)
         .map_err(|e| LockError::Io(e.to_string()))?;
+    if post_meta.file_type().is_symlink() {
+        return Err(LockError::Link);
+    }
+    if !post_meta.is_file() {
+        return Err(LockError::Invalid("not a file".to_owned()));
+    }
+    if open_meta.dev() != post_meta.dev() || open_meta.ino() != post_meta.ino() {
+        return Err(LockError::Io("lock file changed while opening".to_owned()));
+    }
+    let mut text = String::new();
+    file.take(MAX_LOCK_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| LockError::Io(e.to_string()))?;
+    if text.len() as u64 > MAX_LOCK_BYTES {
+        return Err(LockError::TooBig);
+    }
+    parse_lock(&text, path, LockKind::Global)
+}
+
+/// Atomically writes the global `skills` CLI lock file (temp file + rename), creating
+/// missing parent directories (`0700`) step-by-step and refusing symlinks on every existing
+/// ancestor directory as well as the target file itself.
+///
+/// # Errors
+/// `LockError::Link` if any ancestor directory or the target file is a symlink,
+/// `Invalid` if the path has no parent/filename or points to a non-file, or `Io` on
+/// filesystem failure.
+pub fn write_global_lock(path: &Path, text: &str) -> Result<(), LockError> {
+    let (parent, file_name) = split_global_lock_path(path)?;
+    let Some(dir) = open_global_lock_dir(parent, true)? else {
+        return Err(LockError::Invalid(
+            "lock parent directory missing".to_owned(),
+        ));
+    };
     match dir.symlink_metadata(file_name) {
         Ok(m) if m.file_type().is_symlink() => return Err(LockError::Link),
         Ok(m) if !m.is_file() => return Err(LockError::Invalid("not a file".to_owned())),
@@ -1536,5 +1758,43 @@ mod tests {
             Err(LockError::Link)
         );
         assert!(!outside.join(".skill-lock.json").exists());
+        assert!(!global_lock_writable(&sym_dir.join(".skill-lock.json")));
+        assert_eq!(
+            read_global_lock_for_write(&sym_dir.join(".skill-lock.json")).unwrap_err(),
+            LockError::Link
+        );
+
+        // Symlinked ancestor with missing child directory is refused (never creates through link).
+        let nested_under_link = sym_dir.join("skills/.skill-lock.json");
+        assert!(!global_lock_writable(&nested_under_link));
+        assert_eq!(
+            read_global_lock_for_write(&nested_under_link).unwrap_err(),
+            LockError::Link
+        );
+        assert_eq!(
+            write_global_lock(&nested_under_link, text),
+            Err(LockError::Link)
+        );
+        assert!(!outside.join("skills").exists());
+
+        // Symlinked ancestor with existing real child directory is also refused.
+        std::fs::create_dir(outside.join("skills")).unwrap();
+        assert!(!global_lock_writable(&nested_under_link));
+        assert_eq!(
+            read_global_lock_for_write(&nested_under_link).unwrap_err(),
+            LockError::Link
+        );
+        assert_eq!(
+            write_global_lock(&nested_under_link, text),
+            Err(LockError::Link)
+        );
+        assert!(!outside.join("skills/.skill-lock.json").exists());
+
+        // Leaf symlink is refused on read_global_lock_for_write as well.
+        assert!(!global_lock_writable(&sym_file));
+        assert_eq!(
+            read_global_lock_for_write(&sym_file).unwrap_err(),
+            LockError::Link
+        );
     }
 }

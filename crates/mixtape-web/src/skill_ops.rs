@@ -965,34 +965,6 @@ fn plan_move(
     Ok(plan)
 }
 
-/// Matches `lock::write_global_lock`'s path and symlink safety checks before planning
-/// an out-of-git global lock upsert.
-fn outside_global_lock_writable(path: &Path) -> bool {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return false;
-    };
-    let valid_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| !n.is_empty() && !n.contains('/') && n != "." && n != "..");
-    if !valid_name {
-        return false;
-    }
-    match std::fs::symlink_metadata(parent) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return false,
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-    }
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => return false,
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-    }
-    true
-}
-
 /// Moves `name`'s record from lock `fl` to lock `tl` when both are in repos Mixtape
 /// commits and both can be written, or when moving Project → Global and the out-of-git
 /// global lock can be updated safely after commit; otherwise leaves both and says why.
@@ -1044,7 +1016,7 @@ fn carry_record(
         ReadLock::Missing => true,
         ReadLock::Found(l) => l.writable(),
         ReadLock::Unusable => false,
-    } && (!carry_to_outside_global || outside_global_lock_writable(&tl.abs));
+    } && (!carry_to_outside_global || lock::global_lock_writable(&tl.abs));
     if !from_ok || !to_ok {
         let bad = if from_ok { tl } else { fl };
         leave(
