@@ -498,6 +498,20 @@ pub(crate) async fn respond(
     answer(s, headers, outcome, next, wants_json(headers)).await
 }
 
+/// The answer to a local-only change on the hub machine (for example linking a project
+/// skill in `.claude/skills` when `placements.toml` was already unchanged): carries fresh
+/// fragments for the page script and redirects without `&unchanged=1` for plain forms.
+pub(crate) async fn respond_local(s: &AppState, headers: &HeaderMap, next: &str) -> Response {
+    let next = safe_next(next);
+    if wants_json(headers) {
+        let mut done = Done::saved(next);
+        done.fragments = crate::fragments::render(s, headers).await;
+        Json(done).into_response()
+    } else {
+        Redirect::to(&next).into_response()
+    }
+}
+
 /// [`respond`] for the full-page editor's save: even the page script's answer waits for
 /// background sync's round, since it goes on to a new page that should show the update
 /// stored (`?sent=1`) rather than optimistically.
