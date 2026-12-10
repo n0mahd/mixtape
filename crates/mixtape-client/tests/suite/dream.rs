@@ -1022,3 +1022,81 @@ fn exit_zero_empty_stdout_and_partial_stdout_soft_denial_fail_closed() {
         silent.summary
     );
 }
+
+#[test]
+fn ansi_and_control_output_cannot_bypass_empty_or_denial_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("fake-bin");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // ANSI/control-only stdout with exit 0 must NOT bypass empty_stdout detection.
+    write_fake_bin(
+        &bin_dir,
+        "pi",
+        "#!/bin/sh\nprintf '\\033[?25l\\033[0m\\n'\nprintf '\\033]0;title\\007'\nexit 0\n",
+    );
+    let ansi_only = execute_agent(
+        DreamAgent::Pi,
+        "test",
+        tmp.path(),
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(
+        !ansi_only.ok,
+        "exit 0 + ANSI-only stdout must fail closed (`ok == false`)"
+    );
+    assert_eq!(
+        ansi_only.summary,
+        "Dream agent exited 0 without producing output."
+    );
+
+    // Colorized Antigravity stderr soft-denial must still be caught, and ANSI-only stderr
+    // must not hide non-empty stdout failure diagnostics.
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        "#!/bin/sh\necho 'Partial stdout'\nprintf '\\033[31mjetski:\\033[0m no output produced\\n' >&2\nexit 0\n",
+    );
+    let color_denied = execute_agent(
+        DreamAgent::Antigravity,
+        "test",
+        tmp.path(),
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(!color_denied.ok);
+    assert!(
+        color_denied
+            .summary
+            .starts_with("Dream agent was denied a required headless permission."),
+        "{}",
+        color_denied.summary
+    );
+
+    write_fake_bin(
+        &bin_dir,
+        "pi",
+        "#!/bin/sh\necho 'stdout failure reason'\nprintf '\\033[0m\\n' >&2\nexit 1\n",
+    );
+    let ansi_err = execute_agent(
+        DreamAgent::Pi,
+        "test",
+        tmp.path(),
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(!ansi_err.ok);
+    assert!(
+        ansi_err.summary.contains("stdout failure reason"),
+        "ANSI-only stderr must not hide stdout failure diagnostics: {}",
+        ansi_err.summary
+    );
+}

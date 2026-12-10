@@ -988,9 +988,16 @@ pub fn execute_agent(
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
 
+    // Strip ANSI escape sequences and control characters across the full rolling-tail
+    // capture (before the 4000-byte summary truncation) so ANSI/control-only stdout cannot
+    // masquerade as output, colorized stderr cannot evade soft-denial checks, and
+    // ANSI-only stderr cannot shadow stdout failure diagnostics.
+    let stdout_clean = mixtape_core::dream::sanitize_summary(&stdout_text, MAX_CAPTURE_BYTES);
+    let stderr_clean = mixtape_core::dream::sanitize_summary(&stderr_text, MAX_CAPTURE_BYTES);
+
     let exited_ok = !timed_out && status.is_some_and(|s| s.success());
-    let empty_stdout = stdout_text.trim().is_empty();
-    let agy_denied = agent == DreamAgent::Antigravity && agy_stderr_soft_denied(&stderr_text);
+    let empty_stdout = stdout_clean.is_empty();
+    let agy_denied = agent == DreamAgent::Antigravity && agy_stderr_soft_denied(&stderr_clean);
     let ok = exited_ok && !empty_stdout && !agy_denied;
     let exit_code = status.and_then(|s| s.code());
     let raw_summary = format_exec_summary(
@@ -999,8 +1006,8 @@ pub fn execute_agent(
         agy_denied,
         exit_code,
         timeout,
-        &stdout_text,
-        &stderr_text,
+        &stdout_clean,
+        &stderr_clean,
     );
 
     Ok(ExecResult {
@@ -1011,9 +1018,11 @@ pub fn execute_agent(
     })
 }
 
-/// Detects Antigravity (`agy`) headless permission soft-denial markers on `stderr`.
+/// Detects Antigravity (`agy`) headless permission soft-denial markers on `stderr`
+/// after stripping ANSI escape sequences and control characters across the full input.
 fn agy_stderr_soft_denied(stderr_text: &str) -> bool {
-    let lower = stderr_text.to_ascii_lowercase();
+    let clean = mixtape_core::dream::sanitize_summary(stderr_text, stderr_text.len());
+    let lower = clean.to_ascii_lowercase();
     lower.contains("jetski: no output produced")
         || lower.contains("headless mode cannot prompt for")
 }
@@ -2250,6 +2259,35 @@ mod tests {
     }
 
     #[test]
+    fn agy_dream_settings_ignores_symlinked_parent_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let original = r#"{"permissions":{"allow":["mcp(other/read)"]}}"#;
+
+        // Symlinked `.gemini/antigravity-cli` parent dir must be ignored.
+        let real_parent = home.join("real-agy-dir");
+        fs::create_dir_all(&real_parent).unwrap();
+        fs::write(real_parent.join("settings.json"), original).unwrap();
+        fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::os::unix::fs::symlink(&real_parent, home.join(".gemini/antigravity-cli")).unwrap();
+        assert_eq!(
+            agy_dream_settings_json(Some(home)),
+            agy_dream_settings_json(None)
+        );
+
+        // Symlinked `.gemini` parent dir must be ignored.
+        let real_gemini = home.join("real-gemini");
+        fs::create_dir_all(real_gemini.join("antigravity-cli")).unwrap();
+        fs::write(real_gemini.join("antigravity-cli/settings.json"), original).unwrap();
+        fs::remove_dir_all(home.join(".gemini")).unwrap();
+        std::os::unix::fs::symlink(&real_gemini, home.join(".gemini")).unwrap();
+        assert_eq!(
+            agy_dream_settings_json(Some(home)),
+            agy_dream_settings_json(None)
+        );
+    }
+
+    #[test]
     fn build_prompt_instructs_direct_tools_and_formats_utc_date() {
         assert_eq!(utc_date_ymd(0), "1970-01-01");
         assert_eq!(utc_date_ymd(1_700_000_000), "2023-11-14");
@@ -2310,12 +2348,18 @@ mod tests {
             ),
             "Dream agent exited 0 without producing output."
         );
-        // Antigravity soft-denial emits permission header + stderr detail.
+        // Antigravity soft-denial emits permission header + stderr detail (even with ANSI).
         assert!(agy_stderr_soft_denied(
             "jetski: no output produced — a tool required the \"mcp\" permission"
         ));
         assert!(agy_stderr_soft_denied(
+            "\x1b[31mjetski:\x1b[0m no output produced — a tool required the \"mcp\" permission"
+        ));
+        assert!(agy_stderr_soft_denied(
             "headless mode cannot prompt for mcp permission"
+        ));
+        assert!(agy_stderr_soft_denied(
+            "\x1b[1;33mheadless mode\x1b[0m cannot prompt for mcp permission"
         ));
         assert!(!agy_stderr_soft_denied("normal diagnostic log"));
         assert_eq!(
