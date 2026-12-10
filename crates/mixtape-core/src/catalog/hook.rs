@@ -66,6 +66,10 @@ impl std::str::FromStr for HookEvent {
     }
 }
 
+const fn default_enabled() -> bool {
+    true
+}
+
 /// `hook.toml`: one hook, defined once for every harness (decision 0011).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +92,9 @@ pub struct HookManifest {
     /// Bring in sets it to the hub's machine when the command names something that can't
     /// be carried to other machines.
     pub machines: Option<Vec<String>>,
+    /// Whether machines install and run this hook. Defaults to `true` when omitted.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
 }
 
 /// A hook folder with its manifest.

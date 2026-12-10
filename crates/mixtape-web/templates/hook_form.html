@@ -34,6 +34,14 @@
       <label class="field" for="hook-description">Description
         <input id="hook-description" class="search" name="description" value="{{ f.description }}" required maxlength="{{ f.max_description }}" placeholder="Stop agents deleting files with rm -rf" autocomplete="off">
       </label>
+      {% if !f.new %}
+      <input type="hidden" name="has_enabled" value="1">
+      <label class="toggle hook-enabled-toggle">
+        <input type="checkbox" name="enabled" value="1"{% if f.enabled %} checked{% endif %}>
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="toggle-label">Enabled on machines</span>
+      </label>
+      {% endif %}
     </div>
   </section>
 

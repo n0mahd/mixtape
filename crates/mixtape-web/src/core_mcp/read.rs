@@ -364,6 +364,7 @@ pub(crate) async fn list_hooks(s: &AppState, args: Value) -> ToolOutcome {
                     v.iter().map(|k| k.id()).collect::<Vec<_>>()
                 }),
                 "machines": h.manifest.machines,
+                "enabled": h.manifest.enabled,
                 "script_present": h.script_present,
                 "path": h.path,
             })
@@ -469,6 +470,7 @@ pub(crate) async fn read_hook(s: &AppState, args: Value) -> ToolOutcome {
             ToolOutcome::ok(json!({
                 "name": slug.as_str(),
                 "scope": scope_label(&scope),
+                "enabled": hook_def.manifest.enabled,
                 "path": display_path,
                 "run": run_name,
                 "hook_toml": hook_toml,

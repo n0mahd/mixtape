@@ -858,3 +858,115 @@ async fn plain_english_copy_on_hooks_and_subagents_hides_jargon() {
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert!(preview.contains("Hook configuration"), "{preview}");
 }
+
+#[tokio::test]
+async fn hooks_can_be_paused_and_re_enabled_from_ui_and_edit_preserves_state() {
+    let hub = hub(
+        &[
+            (
+                "hooks/guard/hook.toml",
+                "description = \"Check bash\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\ntimeout = 10\n",
+            ),
+            ("hooks/guard/run.sh", "#!/bin/sh\necho ok\n"),
+        ],
+        &[],
+    );
+
+    // Signed out / bad CSRF refused on /enabled.
+    let (status, _, _) = post_with(
+        &hub,
+        "/hooks/global/guard/enabled",
+        &[("on", "0")],
+        false,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = post_with(
+        &hub,
+        "/hooks/global/guard/enabled",
+        &[("on", "0")],
+        true,
+        Some("wrong"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Pause via JSON optimistic endpoint (returns JSON with ok: true).
+    let (status, _, body) = post_with(
+        &hub,
+        "/hooks/global/guard/enabled",
+        &[("on", "0"), ("back", "/hooks#hook-global-guard")],
+        true,
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(j["ok"], true, "{j}");
+
+    let toml = fs::read_to_string(hub.knowledge.join("hooks/guard/hook.toml")).unwrap();
+    assert!(toml.contains("enabled = false\n"), "{toml}");
+    assert_eq!(
+        fs::read_to_string(hub.knowledge.join("hooks/guard/run.sh")).unwrap(),
+        "#!/bin/sh\necho ok\n"
+    );
+
+    // /hooks shows Paused badge, muted drawer note, and switch aria-checked="false".
+    let page = get(&hub, "/hooks").await;
+    assert!(page.contains("badge-muted\">Paused</span>"), "{page}");
+    assert!(
+        page.contains("Paused — kept in Mixtape, not installed on machines."),
+        "{page}"
+    );
+    assert!(page.contains("aria-checked=\"false\""), "{page}");
+
+    // Edit form preserves paused state (checkbox unchecked) and editing description keeps enabled = false.
+    let edit_page = get(&hub, "/hooks/global/guard/edit").await;
+    assert!(edit_page.contains("name=\"has_enabled\""), "{edit_page}");
+    let base = mixtape_fs::hook_files::read(
+        &hub.knowledge,
+        &mixtape_core::kernel::Slug::new("guard").unwrap(),
+    )
+    .unwrap()
+    .base;
+    let (status, _, _) = post(
+        &hub,
+        "/hooks/global/guard/edit",
+        &[
+            ("base", &base),
+            ("description", "Check bash updated"),
+            ("event", "pre-tool-use"),
+            ("matcher", "Bash"),
+            ("timeout", "10"),
+            ("mode", "all"),
+            ("has_enabled", "1"),
+            ("script", "#!/bin/sh\necho ok\n"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let m: HookManifest =
+        toml::from_str(&fs::read_to_string(hub.knowledge.join("hooks/guard/hook.toml")).unwrap())
+            .unwrap();
+    assert!(!m.enabled, "editing a paused hook must keep it paused");
+    assert_eq!(m.description, "Check bash updated");
+
+    // Re-enable via plain form POST redirect.
+    let (status, loc, _) = post(
+        &hub,
+        "/hooks/global/guard/enabled",
+        &[("on", "1"), ("back", "/hooks#hook-global-guard")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(loc.contains("/hooks?"), "{loc}");
+    let toml = fs::read_to_string(hub.knowledge.join("hooks/guard/hook.toml")).unwrap();
+    assert!(!toml.contains("enabled"), "{toml}");
+    let page = get(&hub, "/hooks").await;
+    assert!(!page.contains("badge-muted\">Paused</span>"), "{page}");
+    assert!(page.contains("aria-checked=\"true\""), "{page}");
+}

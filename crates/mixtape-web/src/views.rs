@@ -2772,6 +2772,8 @@ pub struct MixtapeHookRow {
     pub harnesses: String,
     pub path: String,
     pub ok: bool,
+    /// Whether this hook is active on machines (`enabled = true` in `hook.toml`).
+    pub enabled: bool,
     /// "box only", when limited to machines.
     pub machines: String,
     /// Why that limit holds no machine it can run on, when it holds none.
@@ -2858,6 +2860,7 @@ pub fn hooks(snap: &Snapshot, paired: &[String]) -> Hooks {
                 ),
                 path: h.path.clone(),
                 ok: h.script_present,
+                enabled: h.manifest.enabled,
                 machines: h
                     .manifest
                     .machines
@@ -4719,6 +4722,7 @@ mod tests {
                     harnesses: None,
                     replaces: None,
                     machines: None,
+                    enabled: true,
                 },
                 path: format!("~/Knowledge/hooks/{name}/hook.toml"),
                 script_present: true,
@@ -5090,6 +5094,7 @@ mod tests {
                 harnesses: None,
                 replaces: None,
                 machines: None,
+                enabled: true,
             },
             path: "~/Knowledge/hooks/guard/hook.toml".to_owned(),
             script_present: true,

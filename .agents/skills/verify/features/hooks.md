@@ -6,6 +6,7 @@
 - `POST /hooks/new`
 - `GET /hooks/{scope}/{name}/edit`
 - `POST /hooks/{scope}/{name}/edit`
+- `POST /hooks/{scope}/{name}/enabled`
 - `POST /hooks/{scope}/{name}/delete`
 - `POST /hooks/{scope}/{name}/script` (Home's **Import** (its script))
 - `POST /hooks/{scope}/{name}/machine` (Home's **This machine only**)
@@ -15,7 +16,10 @@
   hook (its `hook.toml` or script) shows the red `!` and a few words on its
   row in place of other flags, its lines first in the drawer. Clean ones show nothing.
 - **In Mixtape**: each `hooks/<name>/hook.toml` with description, event in words,
-  "Script missing" flag, and a drawer with scope, tools (matcher), runs (script · timeout),
+  "Script missing" flag, an inline **On / Off** toggle switch (when signed in; pauses by writing
+  `enabled = false` to `hook.toml` and showing a muted **Paused** badge + drawer note without
+  deleting the folder or script, and omits `enabled` when re-enabled; `mxtp` skips disabled hooks
+  without reporting a fault), and a drawer with scope, tools (matcher), runs (script · timeout),
   agents, file, and inline **Delete hook** confirmation (when signed in, removes the hook's
   folder in one commit and sends an update).
 - **Outside Mixtape**: hooks found in agents' own configs on the hub machine (e.g. Claude

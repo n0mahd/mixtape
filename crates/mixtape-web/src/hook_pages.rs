@@ -14,8 +14,9 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use mixtape_core::catalog::HookEvent;
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_fs::hook_files::{self, Fields};
+use serde::Deserialize;
 
-use crate::change::{ChangeError, Owner, commit_change, respond};
+use crate::change::{ChangeError, CsrfField, Owner, commit_change, respond};
 use crate::edit::wants_json;
 use crate::hook_ops::{self, HookInput};
 use crate::mcp::{AgentChoice, agent, field};
@@ -55,6 +56,8 @@ pub(crate) struct HookForm {
     pub agents: Vec<AgentChoice>,
     pub script: String,
     pub base: String,
+    /// Whether the hook is enabled on machines (only edited on existing hooks).
+    pub enabled: bool,
     /// Carried from the manifest and shown, never typed.
     pub machines: String,
     pub replaces: String,
@@ -122,6 +125,7 @@ fn blank(name: &str, new: bool) -> HookForm {
         agents: agents(&[]),
         script: STARTER.to_owned(),
         base: String::new(),
+        enabled: true,
         machines: String::new(),
         replaces: String::new(),
         error: String::new(),
@@ -144,6 +148,12 @@ fn typed(form: &[(String, String)], new: bool, name: &str) -> HookForm {
     } else {
         "all"
     };
+    let enabled = if field(form, "has_enabled") == "1" {
+        form.iter()
+            .any(|(k, v)| k == "enabled" && matches!(v.as_str(), "1" | "on" | "true"))
+    } else {
+        true
+    };
     HookForm {
         events: events(field(form, "event").parse::<HookEvent>().ok()),
         description: field(form, "description").to_owned(),
@@ -154,6 +164,7 @@ fn typed(form: &[(String, String)], new: bool, name: &str) -> HookForm {
         agents: agents(&chosen(form)),
         script: field(form, "script").to_owned(),
         base: field(form, "base").to_owned(),
+        enabled,
         ..blank
     }
 }
@@ -170,7 +181,11 @@ fn chosen(form: &[(String, String)]) -> Vec<HarnessKind> {
 
 /// The form as a [`HookInput`], or why it can't be one. A matcher typed for an event that
 /// has no tool is dropped: the field is hidden for those events.
-fn input_of(form: &[(String, String)], run: &str) -> Result<HookInput, String> {
+fn input_of(
+    form: &[(String, String)],
+    run: &str,
+    default_enabled: bool,
+) -> Result<HookInput, String> {
     let event = field(form, "event")
         .parse::<HookEvent>()
         .map_err(|_| "Pick when the hook runs.".to_owned())?;
@@ -194,6 +209,12 @@ fn input_of(form: &[(String, String)], run: &str) -> Result<HookInput, String> {
     } else {
         None
     };
+    let enabled = if field(form, "has_enabled") == "1" {
+        form.iter()
+            .any(|(k, v)| k == "enabled" && matches!(v.as_str(), "1" | "on" | "true"))
+    } else {
+        default_enabled
+    };
     Ok(HookInput {
         fields: Fields {
             description: field(form, "description").to_owned(),
@@ -204,6 +225,7 @@ fn input_of(form: &[(String, String)], run: &str) -> Result<HookInput, String> {
             harnesses,
             replaces: None,
             machines: None,
+            enabled,
         },
         script: field(form, "script").to_owned(),
     })
@@ -307,6 +329,7 @@ pub(crate) async fn edit_form(
         loaded.script
     };
     f.base = loaded.base;
+    f.enabled = m.enabled;
     f.machines = m.machines.as_ref().map_or_default(|v| v.join(", "));
     f.replaces = m.replaces.clone().unwrap_or_default();
     show(&s, &headers, f, StatusCode::OK).await
@@ -347,7 +370,7 @@ pub(crate) async fn create(
         let msg = "Name it with lowercase letters, digits and single hyphens, such as no-rm (at most 64).";
         return refuse(&s, &headers, f, msg.to_owned()).await;
     };
-    let input = match input_of(&form, field(&form, "run").trim()) {
+    let input = match input_of(&form, field(&form, "run").trim(), true) {
         Ok(i) => i,
         Err(msg) => return refuse(&s, &headers, f, msg).await,
     };
@@ -386,13 +409,16 @@ pub(crate) async fn save(
     };
     let mut f = typed(&form, false, name.as_str());
     f.run.clone_from(&loaded.manifest.run);
+    if field(&form, "has_enabled") != "1" {
+        f.enabled = loaded.manifest.enabled;
+    }
     f.machines = loaded
         .manifest
         .machines
         .as_ref()
         .map_or_default(|v| v.join(", "));
     f.replaces = loaded.manifest.replaces.clone().unwrap_or_default();
-    let input = match input_of(&form, &loaded.manifest.run) {
+    let input = match input_of(&form, &loaded.manifest.run, loaded.manifest.enabled) {
         Ok(i) => i,
         Err(msg) => return refuse(&s, &headers, f, msg).await,
     };
@@ -418,5 +444,53 @@ pub(crate) async fn save(
         Ok(o) => Ok(respond(&s, &headers, &o, &format!("/hooks#hook-global-{name}")).await),
         Err(ChangeError::Refused(msg)) => refuse(&s, &headers, f, msg).await,
         Err(e) => Ok(e.into_response(&headers)),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ToggleHookForm {
+    csrf: String,
+    on: String,
+    #[serde(default)]
+    back: String,
+}
+
+impl CsrfField for ToggleHookForm {
+    fn csrf_field(&self) -> &str {
+        &self.csrf
+    }
+}
+
+/// POST /hooks/{scope}/{name}/enabled: pause or enable a hook in Mixtape without deleting it.
+/// Supports both plain form POST redirect and JSON (`data-optimistic` + `data-send-on-save`).
+pub(crate) async fn set_enabled(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((scope, name)): Path<(String, String)>,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<ToggleHookForm>>,
+) -> Response {
+    let enabled = match form.on.as_str() {
+        "1" | "true" | "on" => true,
+        "0" | "false" | "off" => false,
+        _ => {
+            return ChangeError::Refused("Choose on or off for this hook.".to_owned())
+                .into_response(&headers);
+        }
+    };
+    let (repos, apply) = match hook_ops::plan_set_enabled(&s.sources, &scope, &name, enabled) {
+        Ok(p) => p,
+        Err(msg) => return ChangeError::Refused(msg).into_response(&headers),
+    };
+    let fallback = format!("/hooks#hook-{scope}-{name}");
+    let next = if form.back.is_empty() {
+        fallback
+    } else {
+        crate::auth::safe_next(&form.back)
+    };
+    match commit_change(&s, &headers, &form.csrf, repos, apply).await {
+        Ok(o) => respond(&s, &headers, &o, &next).await,
+        Err(e) => e.into_response(&headers),
     }
 }

@@ -93,6 +93,8 @@ mxtp memory remove <name>
 ```sh
 mxtp hooks list [--json]
 mxtp hooks show <name> [--project P] [--json]
+mxtp hooks enable <name> [--project P]
+mxtp hooks disable <name> [--project P]
 mxtp hooks import [name | --all]
 mxtp hooks remove <name> [--project P]
 ```

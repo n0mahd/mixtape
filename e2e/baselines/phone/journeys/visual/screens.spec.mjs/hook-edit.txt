@@ -2,6 +2,7 @@ Edit no-rm
 hooks/no-rm
 What it is
 Description
+Enabled on machines
 When it runs
 Event
 Session startUser promptBefore a toolAfter a toolAgent stops

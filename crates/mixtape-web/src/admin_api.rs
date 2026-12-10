@@ -76,6 +76,10 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/admin/hooks/{scope}/{name}",
             get(hook_get).put(hook_put).delete(hook_delete),
         )
+        .route(
+            "/api/admin/hooks/{scope}/{name}/enabled",
+            post(hook_set_enabled),
+        )
         .route("/api/admin/mcp", get(mcp_list))
         .route("/api/admin/mcp/secrets", get(secrets_list))
         .route(
@@ -831,6 +835,40 @@ async fn hook_put(
     written(&s, &w, result).await
 }
 
+#[derive(Deserialize)]
+struct HookEnabledBody {
+    enabled: bool,
+}
+
+async fn hook_set_enabled(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    Path((scope, name)): Path<(String, String)>,
+    Json(body): Json<HookEnabledBody>,
+) -> Response {
+    let (repos, apply) =
+        match crate::hook_ops::plan_set_enabled(&s.sources, &scope, &name, body.enabled) {
+            Ok(p) => p,
+            Err(m) => {
+                let status = if m.contains("isn't a folder")
+                    || m.contains("isn't a project")
+                    || m.contains("isn't a hook")
+                {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::CONFLICT
+                };
+                return error(status, &m);
+            }
+        };
+    let files: Vec<String> = repos
+        .iter()
+        .flat_map(|r| r.paths.iter().map(|p| p.display().to_string()))
+        .collect();
+    let result = crate::change::commit_as(&s, Actor::Cli(&auth), repos, apply).await;
+    changed(&s, &w, result, files).await
+}
+
 async fn hook_delete(
     State(s): State<AppState>,
     Cli { w, auth }: Cli,
@@ -1555,5 +1593,57 @@ mod tests {
         // The old name still pauses.
         api(&hub, &t, "POST", "/api/admin/sync/lock", None).await;
         assert!(hub.writer().delegation.is_paused());
+    }
+
+    #[tokio::test]
+    async fn cli_token_can_pause_and_re_enable_hooks() {
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+
+        let hook = json!({
+            "event": "pre-tool-use",
+            "script_filename": "guard.sh",
+            "script_content": "#!/bin/sh\nexit 0\n"
+        });
+        let saved = api(&hub, &t, "PUT", "/api/admin/hooks/global/guard", Some(hook)).await;
+        assert_eq!(saved["committed"], true, "{saved}");
+
+        let paused = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/hooks/global/guard/enabled",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(paused["committed"], true, "{paused}");
+        let listed = api(&hub, &t, "GET", "/api/admin/hooks", None).await;
+        assert_eq!(listed["hooks"][0]["enabled"], false, "{listed}");
+        let shown = api(&hub, &t, "GET", "/api/admin/hooks/global/guard", None).await;
+        assert_eq!(shown["enabled"], false, "{shown}");
+
+        // Pausing again is Unchanged (committed == false).
+        let again = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/hooks/global/guard/enabled",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(again["committed"], false, "{again}");
+
+        // Re-enabling commits and restores enabled: true.
+        let resumed = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/hooks/global/guard/enabled",
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(resumed["committed"], true, "{resumed}");
+        let listed = api(&hub, &t, "GET", "/api/admin/hooks", None).await;
+        assert_eq!(listed["hooks"][0]["enabled"], true, "{listed}");
     }
 }

@@ -823,6 +823,10 @@ fn hook_routes() -> Router<AppState> {
             "/hooks/{scope}/{name}/edit",
             get(hook_pages::edit_form).post(hook_pages::save),
         )
+        .route(
+            "/hooks/{scope}/{name}/enabled",
+            post(hook_pages::set_enabled),
+        )
         .route("/hooks/{scope}/{name}/delete", post(import::delete_hook))
         .route(
             "/hooks/{scope}/{name}/script",

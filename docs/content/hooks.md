@@ -30,6 +30,7 @@ matcher = "Bash"
 timeout = 10
 harnesses = ["claude-code", "codex", "gemini-cli"]  # optional; omit for all supporting harnesses
 machines = ["laptop", "desktop"]                    # optional; restrict to named machines
+enabled = false                                     # optional; defaults to true when omitted (pauses hook without deleting it)
 ```
 
 ### Supported events
@@ -47,15 +48,17 @@ OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook en
 > [!IMPORTANT]
 > Different harnesses use different tool names and JSON payloads (for example, Antigravity uses `run_command` instead of `Bash` and camelCase protojson payloads). Use `harnesses = [...]` in `hook.toml` to scope a hook to the harnesses its script understands.
 
-## Editing hooks
+## Editing and pausing hooks
 
-- **In the hub UI:** open **Hooks** to create, edit, import, or delete Global hooks. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
-- **Through the built-in MCP server:** agents can call `list_hooks`, `read_hook`, and `upsert_hook`. The MCP server runs the exact same validation checks as the hub editor.
+- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
+- **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `enabled`).
 - **From the CLI:**
 
 ```sh
 mxtp hooks list --json
 mxtp hooks show block-force-push
+mxtp hooks disable block-force-push [--project P]
+mxtp hooks enable block-force-push [--project P]
 mxtp hooks import --all
 mxtp hooks remove block-force-push
 ```

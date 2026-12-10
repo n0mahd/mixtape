@@ -380,7 +380,7 @@ fn is_executable(_: &fs::Metadata) -> bool {
     true
 }
 
-fn hook(dir: &Path, name: &str, committed: &Committed) -> Result<HookSpec, String> {
+fn hook(dir: &Path, name: &str, committed: &Committed) -> Result<Option<HookSpec>, String> {
     let slug = Slug::new(name).map_err(|e| e.to_string())?;
     let file = dir.join("hook.toml");
     mixtape_fs::library::installable_file(&file, dir)
@@ -395,6 +395,9 @@ fn hook(dir: &Path, name: &str, committed: &Committed) -> Result<HookSpec, Strin
         MAX_HOOK_TOML,
     )?;
     let manifest: HookManifest = toml::from_str(&text).map_err(|e| e.message().to_owned())?;
+    if !manifest.enabled {
+        return Ok(None);
+    }
     let run = manifest.run.as_str();
     if run.is_empty() || run.contains('/') || run.starts_with('.') {
         return Err(format!(
@@ -456,7 +459,7 @@ fn hook(dir: &Path, name: &str, committed: &Committed) -> Result<HookSpec, Strin
     if manifest.machines.as_ref().is_some_and(Vec::is_empty) {
         return Err("its machines list is empty, so it would run on no machine".to_owned());
     }
-    Ok(HookSpec {
+    Ok(Some(HookSpec {
         hook: ManagedHook {
             name: slug,
             event: manifest.event,
@@ -468,7 +471,7 @@ fn hook(dir: &Path, name: &str, committed: &Committed) -> Result<HookSpec, Strin
         harnesses: manifest.harnesses,
         machines: manifest.machines,
         needs,
-    })
+    }))
 }
 
 /// What a one-line wrapper script needs from outside its folder, and the files of its own
@@ -806,7 +809,8 @@ pub fn read(knowledge: Option<&Path>, public_skills: Option<&Path>) -> Desired {
     entries.sort();
     for name in entries {
         match hook(&hooks_dir.join(&name), &name, &committed) {
-            Ok(spec) => d.hooks.push(spec),
+            Ok(Some(spec)) => d.hooks.push(spec),
+            Ok(None) => {}
             Err(e) => d.problems.push(format!("hook {name} skipped: {e}")),
         }
     }
@@ -1129,5 +1133,55 @@ mod tests {
             "{}",
             skipped[0].text
         );
+    }
+
+    #[test]
+    fn disabled_hook_is_skipped_without_problems() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("k");
+        fs::create_dir_all(dir.join("hooks/active")).unwrap();
+        fs::create_dir_all(dir.join("hooks/paused")).unwrap();
+        fs::write(
+            dir.join("hooks/active/hook.toml"),
+            "description = \"Active\"\nevent = \"stop\"\nrun = \"run.sh\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("hooks/active/run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(
+            dir.join("hooks/active/run.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("hooks/paused/hook.toml"),
+            "description = \"Paused\"\nevent = \"stop\"\nrun = \"run.sh\"\nenabled = false\n",
+        )
+        .unwrap();
+        fs::write(dir.join("hooks/paused/run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(
+            dir.join("hooks/paused/run.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "hooks"]);
+
+        let desired = read(Some(&dir), None);
+        assert!(desired.problems.is_empty(), "{:?}", desired.problems);
+        let names: Vec<&str> = desired.hooks.iter().map(|h| h.hook.name.as_str()).collect();
+        assert_eq!(names, vec!["active"]);
     }
 }

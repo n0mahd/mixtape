@@ -43,14 +43,21 @@ harnesses = ["claude-code"]</pre>
     {% else %}
     <ul class="rows" data-filterable>
       {% for h in v.mixtape %}
-      <li id="hook-{{ h.scope_key }}-{{ h.name }}" data-filter-text="{{ h.name }} {{ h.description }} {{ h.event }} {{ h.scope_label }} {{ h.matcher }} {{ h.harnesses }} {{ h.run }}">
+      <li id="hook-{{ h.scope_key }}-{{ h.name }}" data-row="{{ h.scope_key }}/{{ h.name }}" class="{% if page.signed_in %}has-switch{% endif %}{% if !h.enabled %}{% if page.signed_in %} {% endif %}is-paused{% endif %}" data-filter-text="{{ h.name }} {{ h.description }} {{ h.event }} {{ h.scope_label }} {{ h.matcher }} {{ h.harnesses }} {{ h.run }}{% if !h.enabled %} paused{% endif %}">
         <details class="row"{% if v.is_open(h.scope_key.as_str(), h.name.as_str()) %} open{% endif %}>
           <summary>
-            <span class="row-main"><span class="row-name">{{ h.name }}</span></span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name">{{ h.name }}</span>
+                {% if !h.enabled %}<span class="badge badge-muted">Paused</span>{% endif %}
+              </span>
+            </span>
             {% if !h.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ h.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ h.risk.summary }}</span></span>{% else if !h.ok %}<span class="row-flag">Script missing</span>{% else if !h.calls_outside.is_empty() || !h.machines_problem.is_empty() %}{% include "problem_icon.html" %}{% endif %}
+            <span class="row-switch-slot" aria-hidden="true"></span>
             <span class="chev" aria-hidden="true"></span>
           </summary>
           <div class="drawer">
+            {% if !h.enabled %}<p class="drawer-note">Paused — kept in Mixtape, not installed on machines.</p>{% endif %}
             {% if !h.description.is_empty() %}<p class="drawer-desc">{{ h.description }}</p>{% endif %}
             {% if !h.risk.is_empty() %}
             <ul class="risk-lines">{% for l in h.risk.items %}<li><span class="risk-place">{{ l.place }}</span><span class="risk-label">{{ l.label }}</span><span class="risk-why">{{ l.reason }}</span></li>{% endfor %}</ul>
@@ -110,6 +117,14 @@ harnesses = ["claude-code"]</pre>
             {% endif %}
           </div>
         </details>
+        {% if page.signed_in %}
+        <form method="post" action="/hooks/{{ h.scope_key }}/{{ h.name }}/enabled" class="row-switch" id="hook-switch-{{ h.scope_key }}-{{ h.name }}" data-send-on-save data-optimistic data-refresh="hook-{{ h.scope_key }}-{{ h.name }}">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="on" value="{% if h.enabled %}0{% else %}1{% endif %}" data-flip>
+          <input type="hidden" name="back" value="/hooks#hook-{{ h.scope_key }}-{{ h.name }}">
+          <button type="submit" class="toggle toggle-row" role="switch" aria-checked="{{ h.enabled }}" aria-label="Enable hook {{ h.name }}" title="{% if h.enabled %}Enabled — click to pause{% else %}Paused — click to enable{% endif %}"><span class="switch-track" aria-hidden="true"></span></button>
+        </form>
+        {% endif %}
       </li>
       {% endfor %}
     </ul>
