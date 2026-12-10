@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { test, expect, shot, signIn, openNav, closeNav } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
-import { form, ownerSecrets, pairCodeFromUi, pairedMachine, request, sessionCookieHeader, unmaskCsrf } from "../../lib/security.mjs";
+import { ownerSecrets, pairCodeFromUi, pairedMachine, post, request, sessionCookieHeader, unmaskCsrf } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "sessions" } });
 test.describe.configure({ mode: "serial" });
@@ -63,23 +63,7 @@ function writes() {
   ];
 }
 
-/** A POST as the attacker shapes it: which cookie, CSRF token and Origin it carries. */
-function post(world, route, kind, fields, { cookie, csrf, origin, site }) {
-  const headers = {};
-  if (cookie) headers.cookie = sessionCookieHeader(cookie);
-  if (origin) headers.origin = origin;
-  if (site) headers["sec-fetch-site"] = site;
-  let body;
-  if (kind === "json") {
-    headers["content-type"] = "application/json";
-    if (csrf) headers["x-mixtape-csrf"] = csrf;
-    body = JSON.stringify(fields);
-  } else {
-    headers["content-type"] = "application/x-www-form-urlencoded";
-    body = form(csrf ? { csrf, ...fields } : fields);
-  }
-  return request(world, { method: "POST", path: route, headers, body });
-}
+const submit = (world, route, kind, body, opts) => post(world, route, { kind, body, ...opts });
 
 test("cookies are HttpOnly, SameSite=Strict and host-only (non-Secure on http://localhost)", async ({ owner }) => {
   const { cookie } = await ownerSecrets(owner);
@@ -112,7 +96,7 @@ test("setup: real ids for the passkey, a CLI token, a paired client and each fil
 test("every write is refused without a session, with a wrong CSRF token, or from another origin", async ({ owner, world }) => {
   const { cookie, csrf } = await ownerSecrets(owner);
   // Control: the same request shape with everything right is accepted.
-  const ok = await post(world, "/settings", "form", { send_on_save: "1" }, { cookie, csrf, origin: world.url });
+  const ok = await submit(world, "/settings", "form", { send_on_save: "1" }, { cookie, csrf, origin: world.url });
   expect(ok.status).toBe(303);
 
   const before = await fingerprint(world, owner);
@@ -130,7 +114,7 @@ test("every write is refused without a session, with a wrong CSRF token, or from
   const refused = [];
   for (const [route, kind, fields] of writes()) {
     for (const [what, as] of Object.entries(attempts)) {
-      const res = await post(world, route, kind, fields, as);
+      const res = await submit(world, route, kind, fields, as);
       expect(res.status, `${route} with ${what}: ${res.body}`).toBe(403);
       refused.push(`${route} · ${what}`);
     }
@@ -159,12 +143,12 @@ test("passkey ceremonies refuse another origin", async ({ world }) => {
   ];
   for (const [route, body] of ceremonies) {
     for (const as of [{ origin: EVIL }, { site: "cross-site" }, {}]) {
-      const res = await post(world, route, "json", body, as);
+      const res = await submit(world, route, "json", body, as);
       expect(res.status, `${route} ${JSON.stringify(as)}: ${res.body}`).toBe(403);
     }
   }
   // A same-origin finish with a made-up ceremony id is refused too.
-  const res = await post(world, "/auth/signin/finish", "json", { flow: "x", credential: get }, { origin: world.url });
+  const res = await submit(world, "/auth/signin/finish", "json", { flow: "x", credential: get }, { origin: world.url });
   expect(res.status).toBe(403);
 });
 
@@ -208,7 +192,7 @@ test("signing out ends the session: the old cookie replayed is refused", async (
   await shot(owner, "signed out");
 
   // Attacker: someone who copied the cookie and token before the owner signed out.
-  const replay = await post(world, "/settings/tokens", "form", { name: "replayed" }, { cookie, csrf, origin: world.url });
+  const replay = await submit(world, "/settings/tokens", "form", { name: "replayed" }, { cookie, csrf, origin: world.url });
   expect(replay.status).toBe(403);
   const page = await request(world, { path: "/settings", headers: { cookie: sessionCookieHeader(cookie) } });
   expect(page.status).toBe(303);

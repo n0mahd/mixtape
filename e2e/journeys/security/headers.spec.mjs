@@ -8,7 +8,7 @@
 
 import http from "node:http";
 import { test, expect, shot } from "../../lib/owner.mjs";
-import { ownerSecrets, request, sessionCookieHeader } from "../../lib/security.mjs";
+import { ownerSecrets, post, request, sessionCookieHeader } from "../../lib/security.mjs";
 import { agentsOnHub } from "../../lib/library.mjs";
 
 // Claude Code on the hub, so pages draw agent marks from the sprite.
@@ -227,20 +227,10 @@ test("the CSRF token is masked afresh in every answer, and each masked form is a
   expect(new Set(fields).size).toBe(1);
   expect(fields[0]).not.toBe(a);
   for (const token of [a, b, fields[0]]) {
-    const res = await request(world, {
-      method: "POST",
-      path: "/auth/confirm/start",
-      headers: { cookie: session, origin: world.url, "content-type": "application/json", "x-mixtape-csrf": token },
-      body: JSON.stringify({ action: "enrol" }),
-    });
+    const res = await post(world, "/auth/confirm/start", { kind: "json", cookie, csrf: token, origin: world.url, body: { action: "enrol" } });
     expect(res.status, `masked token ${token.slice(0, 8)}… accepted`).toBe(200);
   }
   const wrong = a.slice(0, 40) + (a[40] === "A" ? "B" : "A") + a.slice(41);
-  const refused = await request(world, {
-    method: "POST",
-    path: "/auth/confirm/start",
-    headers: { cookie: session, origin: world.url, "content-type": "application/json", "x-mixtape-csrf": wrong },
-    body: JSON.stringify({ action: "enrol" }),
-  });
+  const refused = await post(world, "/auth/confirm/start", { kind: "json", cookie, csrf: wrong, origin: world.url, body: { action: "enrol" } });
   expect(refused.status).toBe(403);
 });

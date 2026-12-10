@@ -20,6 +20,7 @@ import {
   commitSeed,
   commitsSince,
   expectPushed,
+  memoryKey,
   placements,
   press,
   skillMd,
@@ -36,9 +37,6 @@ const CARDS = "---\nname: test-cards\ndescription: Use the provider's test cards
 const HOOK_CMD = "cargo fmt --all --quiet";
 const STOP_CMD = "git status --short";
 const STOP_CMD_2 = "cargo check --quiet";
-
-/** Claude Code's folder name for a repo's memory: every non-alphanumeric becomes '-'. */
-const memoryKey = (dir) => dir.replace(/[^A-Za-z0-9]/g, "-");
 
 test.use({
   worldOptions: {

@@ -10,15 +10,14 @@
 // global lock outside git, so tone is tracked and has a clean update waiting.
 
 import AxeBuilder from "@axe-core/playwright";
-import { execFileSync } from "node:child_process";
-import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot, signIn } from "../../lib/owner.mjs";
-import { git, sandboxEnv } from "../../lib/world.mjs";
+import { git } from "../../lib/world.mjs";
 import { lastCommit } from "../../lib/catalog.mjs";
 import { remoteHead, updateCount } from "../../lib/distribute.mjs";
-import { flip } from "../../lib/library.mjs";
-import { githubEnv, serveGitHub } from "../../lib/github.mjs";
+import { commitSeed, flip } from "../../lib/library.mjs";
+import { githubEnv, seedUpstreamRepo, serveGitHub, skillLockRecord, writeSkillFile } from "../../lib/github.mjs";
+import { noSideScroll, taps } from "../../lib/day.mjs";
 
 const md = (name, lines) => `---\nname: ${name}\ndescription: ${name} from acme\n---\n${lines.join("\n")}\n`;
 const V1 = { "skills/tone/SKILL.md": md("tone", ["Write plainly."]) };
@@ -29,40 +28,13 @@ const V2 = {
   "skills/runner/run.sh": "#!/bin/sh\necho run\n",
 };
 
-function write(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, text);
-  if (file.endsWith(".sh")) fs.chmodSync(file, 0o755);
-}
-
 function seedTracked(world) {
-  const run = (cwd, ...args) => execFileSync("git", args, { cwd, env: sandboxEnv(world.home), encoding: "utf8" }).trim();
-  const upstream = path.join(world.root, "upstream/acme-skills");
-  fs.mkdirSync(upstream, { recursive: true });
-  run(upstream, "init", "-q", "-b", "main");
-  for (const [rel, text] of Object.entries(V1)) write(path.join(upstream, rel), text);
-  run(upstream, "add", "-A");
-  run(upstream, "commit", "-q", "-m", "v1");
-  const v1 = run(upstream, "rev-parse", "HEAD");
-  for (const [rel, text] of Object.entries(V2)) write(path.join(upstream, rel), text);
-  run(upstream, "add", "-A");
-  run(upstream, "commit", "-q", "-m", "v2");
-  world.upstream = upstream;
-
-  write(path.join(world.knowledge, "skills/tone/SKILL.md"), V1["skills/tone/SKILL.md"]);
-  run(world.knowledge, "add", "-A");
-  run(world.knowledge, "commit", "-q", "-m", "Install tone from acme/skills");
-  run(world.knowledge, "push", "-q");
-  const record = {
-    source: "acme/skills",
-    sourceType: "github",
-    sourceUrl: "https://github.com/acme/skills.git",
-    skillPath: "skills/tone/SKILL.md",
-    skillFolderHash: run(upstream, "rev-parse", `${v1}:skills/tone`),
-    installedAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-  };
-  write(path.join(world.home, ".local/state/skills/.skill-lock.json"), JSON.stringify({ version: 3, skills: { tone: record } }, null, 2));
+  const { dir, commits } = seedUpstreamRepo(world, "acme-skills", [V1, V2]);
+  world.upstream = dir;
+  writeSkillFile(path.join(world.knowledge, "skills/tone/SKILL.md"), V1["skills/tone/SKILL.md"]);
+  commitSeed(world, world.knowledge, "Install tone from acme/skills");
+  const record = skillLockRecord(world, dir, commits[0], "tone");
+  writeSkillFile(path.join(world.home, ".local/state/skills/.skill-lock.json"), JSON.stringify({ version: 3, skills: { tone: record } }, null, 2));
 }
 
 test.use({ worldOptions: { tag: "background-sync", seedWith: seedTracked, env: githubEnv } });
@@ -80,7 +52,6 @@ test.afterAll(async () => {
   await gh.close();
 });
 
-const taps = async (auth) => (await auth.credentials())[0].signCount;
 const placements = (world) => git(world, world.knowledge, "show", "HEAD:mixtape/placements.toml");
 
 /** Serious and critical axe violations on the page as it is now. */
@@ -93,11 +64,6 @@ async function axe(page) {
 
 /** A skill's row in Add from GitHub's list. */
 const foundRow = (list, name) => list.locator("li", { has: list.page().locator(".row-name", { hasText: new RegExp(`^${name}$`) }) });
-
-/** The page never scrolls sideways (phone width included). */
-async function noSideScroll(page) {
-  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
-}
 
 /** Saves `text` over memory note `name`'s editor and waits for the answer. */
 async function saveNote(owner, name, edit) {

@@ -12,11 +12,11 @@ import {
   lastCommit,
   openEditor,
   saveText,
+  title,
 } from "../../lib/catalog.mjs";
+import { skillMd } from "../../lib/library.mjs";
 
-const skillMd = (name, description, body) => `---\nname: ${name}\ndescription: ${description}\n---\n# ${name}\n\n${body}\n`;
 const REFUSED = /status of 409 \(Conflict\)/;
-const title = (page) => page.locator("header.masthead h1");
 const rowNames = (page, section) => page.locator(`section#${section} .row-name`);
 
 test("the list shows every global skill, and the filter narrows it", async ({ owner }) => {

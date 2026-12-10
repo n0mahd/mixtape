@@ -2,7 +2,8 @@
 // (CDP WebAuthn), so enrolment, sign-in and signing an update run the real ceremonies.
 // Also the evidence helpers every journey uses.
 
-import { test as base, expect } from "@playwright/test";
+import path from "node:path";
+import { test as base, devices, expect } from "@playwright/test";
 import { createWorld, destroyWorld } from "./world.mjs";
 
 /** Adds a virtual authenticator to `page`, optionally holding credentials from another. */
@@ -71,7 +72,7 @@ export async function shot(page, label) {
  * and confirms with Send, so journeys about something else go through it as the owner
  * would. Journeys about the page itself call `manualReview(page)` and drive it by hand.
  */
-export function autoReview(page) {
+function autoReview(page) {
   page.on("load", async () => {
     if (page.__manualReview) return;
     let url;
@@ -138,6 +139,65 @@ export async function closeNav(page) {
   if ((await page.locator("html").getAttribute("data-nav-open")) === "true") {
     await page.keyboard.press("Escape");
     await expect(page.locator("html")).not.toHaveAttribute("data-nav-open", "true");
+  }
+}
+
+/** Opens a throwaway browser context + page, runs `fn({ context, page })`, and always closes it. */
+export async function withContext(browser, opts, fn) {
+  const { cookies, ...contextOpts } = opts ?? {};
+  const context = await browser.newContext(contextOpts);
+  try {
+    if (cookies) await context.addCookies(cookies);
+    const page = await context.newPage();
+    return await fn({ context, page });
+  } finally {
+    await context.close();
+  }
+}
+
+/**
+ * Captures desktop (1440x900) and phone (390x844) screenshots across light and dark
+ * color schemes for each view (`{ name, url, afterGoto? }`), checking zero horizontal
+ * overflow and zero phone console errors.
+ */
+export async function captureViewportSchemes(owner, browser, world, info, { dir, views, filterProblems = () => true }) {
+  const desktopSize = owner.viewportSize();
+  await owner.setViewportSize({ width: 1440, height: 900 });
+  try {
+    await withContext(
+      browser,
+      {
+        ...devices["Pixel 7"],
+        baseURL: world.url,
+        viewport: { width: 390, height: 844 },
+        storageState: await owner.context().storageState(),
+      },
+      async ({ page: phonePage }) => {
+        const phoneProblems = watchConsole(phonePage);
+        for (const [label, page] of [
+          ["desktop", owner],
+          ["phone", phonePage],
+        ]) {
+          for (const scheme of ["light", "dark"]) {
+            await page.emulateMedia({ colorScheme: scheme });
+            for (const view of views) {
+              await page.goto(view.url);
+              await page.evaluate(() => document.fonts.ready);
+              if (view.afterGoto) await view.afterGoto(page);
+              const file = path.join(dir, `${view.name}-${label}-${scheme}.png`);
+              await page.screenshot({ path: file, fullPage: true });
+              await info.attach(`${view.name} ${label} ${scheme}`, { path: file, contentType: "image/png" });
+              const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+              expect(overflow, `${view.name} ${label} ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
+            }
+          }
+          await page.emulateMedia({ colorScheme: null });
+        }
+        expect(phoneProblems.filter(filterProblems), "no console errors on the phone").toEqual([]);
+      },
+    );
+  } finally {
+    await owner.setViewportSize(desktopSize);
   }
 }
 

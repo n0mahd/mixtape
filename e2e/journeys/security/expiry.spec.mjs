@@ -8,7 +8,7 @@
 
 import { swapAuthenticator } from "../../lib/catalog.mjs";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
-import { advanceClock, form, ownerSecrets, request, restartHubWithClock, sessionCookieHeader, unmaskCsrf } from "../../lib/security.mjs";
+import { advanceClock, ownerSecrets, post, request, restartHubWithClock, sessionCookieHeader, unmaskCsrf } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { tag: "expiry" } });
 test.describe.configure({ mode: "serial" });
@@ -18,12 +18,7 @@ const HOUR = 60 * MIN;
 
 /** Saving Settings: a session-authenticated state-changing POST (303 /settings?flash=saved when accepted, 403 when expired). */
 const saveSettings = (world, { cookie, csrf }, pushAfterSave = "1") =>
-  request(world, {
-    method: "POST",
-    path: "/settings",
-    headers: { "content-type": "application/x-www-form-urlencoded", origin: world.url, cookie: sessionCookieHeader(cookie) },
-    body: form(pushAfterSave ? { csrf, push_after_save: pushAfterSave } : { csrf }),
-  });
+  post(world, "/settings", { cookie, csrf, origin: world.url, body: pushAfterSave ? { push_after_save: pushAfterSave } : {} });
 
 /** Holds the browser's next request to `route` while the hub's clock moves `seconds` on. */
 async function lateFinish(page, world, route, seconds) {

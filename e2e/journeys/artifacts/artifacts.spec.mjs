@@ -16,12 +16,10 @@ import { execFileSync } from "node:child_process";
 import dgram from "node:dgram";
 import fs from "node:fs";
 import http from "node:http";
-import net from "node:net";
 import path from "node:path";
-import { devices } from "@playwright/test";
-import { test, expect, shot, allowConsole, watchConsole, enrolFirstRun } from "../../lib/owner.mjs";
-import { machine, startHub, stopHub } from "../../lib/world.mjs";
-import { mxtp, pairCode, installHarnesses, sendNow } from "../../lib/distribute.mjs";
+import { test, expect, shot, allowConsole, captureViewportSchemes, enrolFirstRun, withContext } from "../../lib/owner.mjs";
+import { freePort, machine, startHub, stopHub } from "../../lib/world.mjs";
+import { createCliToken, mxtp, pairCode, installHarnesses, sendNow } from "../../lib/distribute.mjs";
 
 const SLUG = "isolation-probe";
 const TITLE = "Isolation probe";
@@ -30,17 +28,6 @@ const PASSWORD = "correct-horse-battery-e2e";
 const SHOTS = "/tmp/mixtape-artifacts-screenshots";
 /** What a sandboxed frame's cross-origin fetch, the probe's, logs in the parent's console. */
 const PROBE_NOISE = /CORS policy|Failed to fetch|net::ERR_FAILED/;
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.listen(0, "127.0.0.1", () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-    s.on("error", reject);
-  });
-}
 
 /**
  * The probe page. Each check records what really happened; the journey decides what
@@ -454,13 +441,8 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       expect(refused.out).toContain("Agents can't resolve comments");
 
       // The owner resolves it from a workstation's CLI, with a CLI token made in Settings.
-      await owner.goto("/settings#cli-tokens");
-      const tokenForm = owner.locator("form[action='/settings/tokens']");
-      await tokenForm.getByLabel("Name the CLI token").fill("workstation");
-      await tokenForm.getByRole("button", { name: "Create token" }).click();
+      const { command: login, token: cliToken } = await createCliToken(owner, "workstation");
       await expect(owner.locator("#cli-tokens [role=status]")).toContainText("Token for workstation (shown once)");
-      const login = (await owner.locator("#cli-tokens pre.ink-block").first().textContent()).trim();
-      const cliToken = (await owner.locator("#cli-tokens pre[data-token]").textContent()).trim();
       const workstation = machine(world, "owner-workstation");
       const saved = await mxtp(workstation, login.split(" ").slice(1), { input: `${cliToken}\n` });
       expect(saved.code, saved.out).toBe(0);
@@ -530,9 +512,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
     });
 
     await test.step("a stranger's clean browser: password page, wrong refused, right one opens it, no cookies", async () => {
-      const stranger = await browser.newContext();
-      try {
-        const page = await stranger.newPage();
+      await withContext(browser, {}, async ({ context: stranger, page }) => {
         const setCookies = [];
         page.on("response", (r) => {
           if (r.headers()["set-cookie"]) setCookies.push(r.url());
@@ -564,9 +544,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
         const file = path.join(SHOTS, "share-link-unlocked.png");
         await page.screenshot({ path: file, fullPage: true });
         await info.attach("share link unlocked", { path: file, contentType: "image/png" });
-      } finally {
-        await stranger.close();
-      }
+      });
     });
 
     await test.step("Revoke stops the link and its grant at once", async () => {
@@ -583,14 +561,10 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
         expect([403, 404], `${p} after revoke`).toContain(r.status);
         expect(r.body).not.toContain("v2");
       }
-      const stranger = await browser.newContext();
-      try {
-        const page = await stranger.newPage();
+      await withContext(browser, {}, async ({ page }) => {
         expect((await page.goto(shareUrl)).status()).toBe(404);
         expect((await page.goto(grantUrl)).status()).toBe(404);
-      } finally {
-        await stranger.close();
-      }
+      });
     });
 
     await test.step("a multi-file artifact loads its CSS, script, SVG and JSON in the preview and on a share link", async () => {
@@ -637,9 +611,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       await form.locator("select[name=expires]").selectOption("never");
       await form.getByRole("button", { name: "Create link" }).click();
       const multiUrl = (await owner.locator("#links pre[data-token]").textContent()).trim();
-      const stranger = await browser.newContext();
-      try {
-        const page = await stranger.newPage();
+      await withContext(browser, {}, async ({ context: stranger, page }) => {
         const shared = [];
         page.on("response", (x) => shared.push(`${x.status()} ${new URL(x.url()).pathname.split("/").pop()}`));
         expect((await page.goto(multiUrl)).status()).toBe(200);
@@ -655,9 +627,7 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
         const file = path.join(SHOTS, "share-link-multi-file.png");
         await page.screenshot({ path: file, fullPage: true });
         await info.attach("share link multi-file", { path: file, contentType: "image/png" });
-      } finally {
-        await stranger.close();
-      }
+      });
     });
 
     await test.step("Domains: add, TXT from the in-test DNS server, check → verified, proxy snippets", async () => {
@@ -679,18 +649,21 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       expect(value).toMatch(/^mixtape-verify=[0-9a-f]{32}$/);
 
       // The proxy snippets, each aimed at the listener and copyable.
+      const snippetCases = [
+        ["Caddy", `reverse_proxy 127.0.0.1:${pubPort}`],
+        ["cloudflared", `hostname: "${DOMAIN}"`],
+        ["Nginx", `server_name ${DOMAIN};`],
+        ["Tailscale Funnel", `tailscale funnel --bg ${pubPort}`],
+      ];
       const snippets = section.locator("details.art-snippet");
-      await expect(snippets.locator("summary")).toHaveText(["Caddy", "cloudflared", "Nginx", "Tailscale Funnel"]);
-      for (let i = 0; i < 4; i++) {
+      await expect(snippets.locator("summary")).toHaveText(snippetCases.map(([s]) => s));
+      for (const [i, [, expectedText]] of snippetCases.entries()) {
         const sn = snippets.nth(i);
         await sn.locator("summary").click();
         await expect(sn.locator("pre.ink-block")).toBeVisible();
         await expect(sn.getByRole("button", { name: "Copy" })).toBeVisible();
+        await expect(sn.locator("pre")).toContainText(expectedText);
       }
-      await expect(snippets.nth(0).locator("pre")).toContainText(`reverse_proxy 127.0.0.1:${pubPort}`);
-      await expect(snippets.nth(1).locator("pre")).toContainText(`hostname: "${DOMAIN}"`);
-      await expect(snippets.nth(2).locator("pre")).toContainText(`server_name ${DOMAIN};`);
-      await expect(snippets.nth(3).locator("pre")).toContainText(`tailscale funnel --bg ${pubPort}`);
       await shot(owner, "domains: waiting for DNS, snippets");
 
       // Checked before the record exists: still waiting, and the stand-in was asked.
@@ -741,48 +714,17 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
     });
 
     await test.step("screenshots: desktop and phone, light and dark", async () => {
-      const desktopSize = owner.viewportSize();
-      await owner.setViewportSize({ width: 1440, height: 900 });
-      const phone = await browser.newContext({
-        ...devices["Pixel 7"],
-        baseURL: world.url,
-        viewport: { width: 390, height: 844 },
-        storageState: await owner.context().storageState(),
+      await captureViewportSchemes(owner, browser, world, info, {
+        dir: SHOTS,
+        views: [
+          { name: "artifacts", url: "/artifacts" },
+          { name: "artifact-preview", url: `/artifacts/${SLUG}`, afterGoto: (page) => probeResult(page) },
+          { name: "artifact-versions", url: `/artifacts/${SLUG}?tab=versions` },
+          { name: "domains", url: "/artifacts/domains" },
+          { name: "home", url: "/" },
+        ],
+        filterProblems: (p) => !PROBE_NOISE.test(p),
       });
-      try {
-        const phonePage = await phone.newPage();
-        const phoneProblems = watchConsole(phonePage);
-        const views = [
-          ["artifacts", "/artifacts", null],
-          ["artifact-preview", `/artifacts/${SLUG}`, "preview"],
-          ["artifact-versions", `/artifacts/${SLUG}?tab=versions`, null],
-          ["domains", `/artifacts/domains`, null],
-          ["home", "/", null],
-        ];
-        for (const [label, page] of [
-          ["desktop", owner],
-          ["phone", phonePage],
-        ]) {
-          for (const scheme of ["light", "dark"]) {
-            await page.emulateMedia({ colorScheme: scheme });
-            for (const [name, url, wait] of views) {
-              await page.goto(url);
-              await page.evaluate(() => document.fonts.ready);
-              if (wait === "preview") await probeResult(page);
-              const file = path.join(SHOTS, `${name}-${label}-${scheme}.png`);
-              await page.screenshot({ path: file, fullPage: true });
-              await info.attach(`${name} ${label} ${scheme}`, { path: file, contentType: "image/png" });
-              const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-              expect(overflow, `${name} ${label} ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
-            }
-          }
-          await page.emulateMedia({ colorScheme: null });
-        }
-        expect(phoneProblems.filter((p) => !PROBE_NOISE.test(p)), "no console errors on the phone").toEqual([]);
-      } finally {
-        await phone.close();
-        await owner.setViewportSize(desktopSize);
-      }
     });
   } finally {
     dns.close();

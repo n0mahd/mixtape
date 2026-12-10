@@ -6,29 +6,15 @@
 //   and adding a passkey while signed in requires a fresh tap + CSRF token.
 
 import { swapAuthenticator } from "../../lib/catalog.mjs";
-import { test, expect, shot, addAuthenticator, enrolFirstRun } from "../../lib/owner.mjs";
-import { advanceClock, hubCliWithClock, ownerSecrets, request, restartHubWithClock, sessionCookieHeader } from "../../lib/security.mjs";
+import { test, expect, shot, addAuthenticator, enrolFirstRun, withContext } from "../../lib/owner.mjs";
+import { advanceClock, hubCliWithClock, ownerSecrets, post, request, restartHubWithClock } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "enrolment" }, enrol: false });
 test.describe.configure({ mode: "serial" });
 
-const enrolStart = (world, body, headers = {}) =>
-  request(world, {
-    method: "POST",
-    path: "/auth/enrol/start",
-    headers: { "content-type": "application/json", origin: world.url, ...headers },
-    body: JSON.stringify(body),
-  });
+const enrolStart = (world, body, opts = {}) => post(world, "/auth/enrol/start", { kind: "json", body, origin: world.url, ...opts });
 
 const setupLink = (world) => /(http\S+\/setup\/([0-9a-f]{64}))/.exec(hubCliWithClock(world, "setup")).slice(1);
-
-/** A second device: a fresh browser context with its own authenticator and no cookie. */
-async function otherDevice(browser, info, world) {
-  const context = await browser.newContext({ ...info.project.use, baseURL: world.url });
-  const page = await context.newPage();
-  const auth = await addAuthenticator(page);
-  return { context, page, auth };
-}
 
 test("the first-run window closes after 30 minutes and setup links expire after 15 minutes", async ({ owner, world }) => {
   await restartHubWithClock(world);
@@ -71,8 +57,8 @@ test("first run: the allowed login creates the first passkey", async ({ owner, w
 });
 
 test("once a passkey exists, another device can't add one without a session", async ({ browser, world }, info) => {
-  const { context, page, auth } = await otherDevice(browser, info, world);
-  try {
+  await withContext(browser, { ...info.project.use, baseURL: world.url }, async ({ page }) => {
+    const auth = await addAuthenticator(page);
     await page.goto("/signin");
     await expect(page.getByRole("button", { name: /Sign in with a passkey/ })).toBeVisible();
     await expect(page.getByRole("button", { name: "Create passkey" })).toHaveCount(0);
@@ -84,16 +70,14 @@ test("once a passkey exists, another device can't add one without a session", as
     await expect(page.locator("[data-error]")).toBeVisible();
     expect(await auth.credentials()).toEqual([]);
     await shot(page, "second device can't sign in");
-  } finally {
-    await context.close();
-  }
+  });
 });
 
 test("a signed-in owner adds a second passkey; its session's CSRF token is required", async ({ owner, world, auth }) => {
   const { cookie } = await ownerSecrets(owner);
   const swapped = await swapAuthenticator(owner, auth);
   try {
-    const wrong = await enrolStart(world, { token: "", name: "x" }, { cookie: sessionCookieHeader(cookie), "x-mixtape-csrf": "0".repeat(64) });
+    const wrong = await enrolStart(world, { token: "", name: "x" }, { cookie, csrf: "0".repeat(64) });
     expect(wrong.status).toBe(403);
     await owner.goto("/settings");
     await owner.getByPlaceholder("Name the new passkey").fill("Owner phone");
@@ -109,8 +93,8 @@ test("a signed-in owner adds a second passkey; its session's CSRF token is requi
 test("a setup link works within 15 minutes and adds a passkey once", async ({ browser, world }, info) => {
   const [url, token] = setupLink(world);
   advanceClock(world, 14 * 60);
-  const { context, page } = await otherDevice(browser, info, world);
-  try {
+  await withContext(browser, { ...info.project.use, baseURL: world.url }, async ({ page }) => {
+    await addAuthenticator(page);
     await page.goto(url);
     await expect(page.getByText("Add a passkey to this hub. This link works once.")).toBeVisible();
     await shot(page, "setup link page");
@@ -122,9 +106,7 @@ test("a setup link works within 15 minutes and adds a passkey once", async ({ br
     await expect(keys.locator("ul.rows .row-desc").last()).toContainText("from a setup link");
     await expect(page.locator('meta[name="mixtape-csrf"]')).toHaveCount(1);
     await shot(page, "passkey added from the setup link");
-  } finally {
-    await context.close();
-  }
+  });
   const again = await request(world, { path: `/setup/${token}` });
   expect(again.status).toBe(404);
   expect(again.body).toContain("expired or was already used");

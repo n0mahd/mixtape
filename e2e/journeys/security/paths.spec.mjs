@@ -14,10 +14,10 @@ import { commitFiles, confirmReview, sendWithReview } from "../../lib/distribute
 import {
   SENTINEL,
   mxtp,
-  form,
   ownerSecrets,
   pairCodeFromUi,
   pairedMachine,
+  post,
   request,
   seedHostile,
   sendNow,
@@ -175,12 +175,7 @@ test("a save to a traversal path writes nothing", async ({ owner, world }) => {
   const { cookie, csrf } = await ownerSecrets(owner);
   const env = fs.readFileSync(path.join(world.home, ".env"), "utf8");
   for (const p of ["/memory/..%2f..%2f.env/edit", "/instructions/global/..%2f..%2f.env/edit", "/skills/private/..%2f..%2f.env/edit", "/instructions/global/.env/edit"]) {
-    const res = await request(world, {
-      method: "POST",
-      path: p,
-      headers: { cookie: sessionCookieHeader(cookie), origin: world.url, "content-type": "application/x-www-form-urlencoded" },
-      body: form({ csrf, base: "x", text: "OVERWRITTEN" }),
-    });
+    const res = await post(world, p, { cookie, csrf, origin: world.url, body: { base: "x", text: "OVERWRITTEN" } });
     expect([400, 404], `${p} → ${res.status}`).toContain(res.status);
   }
   expect(fs.readFileSync(path.join(world.home, ".env"), "utf8")).toBe(env);

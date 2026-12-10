@@ -19,11 +19,9 @@ import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine } from "../../lib/world.mjs";
 import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
 import { copy, installHarnesses, mxtp, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
-import { agentsOnHub, flip, press, remoteHead, savedStatus, skillMd, write } from "../../lib/library.mjs";
+import { agentsOnHub, flip, memoryKey, press, remoteHead, savedStatus, skillMd, write } from "../../lib/library.mjs";
 import { clientRow, filesUnder, ledgerOf, makeWritable, noSideScroll, served, taps } from "../../lib/day.mjs";
 
-/** Claude Code's folder name for a repo's memory: every non-alphanumeric becomes '-'. */
-const memoryKey = (dir) => dir.replace(/[^A-Za-z0-9]/g, "-");
 const STANDUP =
   "---\nname: standup-time\ndescription: Stand-up is at 09:30 UTC\nmetadata:\n  type: project\n---\nStand-up is at 09:30 UTC, every weekday.\n";
 const HOOK = "no-force-push";

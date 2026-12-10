@@ -154,3 +154,38 @@ export async function serveGitHub(world, repos) {
       }),
   };
 }
+
+/** Writes a file, marking `.sh` files executable (0755). */
+export function writeSkillFile(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+  if (file.endsWith(".sh")) fs.chmodSync(file, 0o755);
+}
+
+/** Builds a git repo under `world.root/upstream/<name>`, one commit per version object. */
+export function seedUpstreamRepo(world, name, versions) {
+  const dir = path.join(world.root, "upstream", name);
+  fs.mkdirSync(dir, { recursive: true });
+  gitIn(world, dir, ["init", "-q", "-b", "main"]);
+  const commits = [];
+  versions.forEach((files, i) => {
+    for (const [rel, text] of Object.entries(files)) writeSkillFile(path.join(dir, rel), text);
+    gitIn(world, dir, ["add", "-A"]);
+    gitIn(world, dir, ["commit", "-q", "-m", `v${i + 1}`]);
+    commits.push(gitIn(world, dir, ["rev-parse", "HEAD"]).trim());
+  });
+  return { dir, commits };
+}
+
+/** Builds a v3 `.skill-lock.json` record for skill `name` pinned at `commit` in `upstreamDir`. */
+export function skillLockRecord(world, upstreamDir, commit, name, source = "acme/skills") {
+  return {
+    source,
+    sourceType: "github",
+    sourceUrl: `https://github.com/${source}.git`,
+    skillPath: `skills/${name}/SKILL.md`,
+    skillFolderHash: gitIn(world, upstreamDir, ["rev-parse", `${commit}:skills/${name}`]).trim(),
+    installedAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+}

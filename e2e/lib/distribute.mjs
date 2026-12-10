@@ -3,15 +3,16 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { expect } from "@playwright/test";
-import { BIN, git, publishRealBuild, sandboxEnv } from "./world.mjs";
+import { BIN, git, machine, publishRealBuild, sandboxEnv } from "./world.mjs";
 import { manualReview } from "./owner.mjs";
 
 export { publishRealBuild };
 
 /** The folder whose presence makes mxtp treat a harness as set up (Layout::marker). */
-export const MARKERS = {
+const MARKERS = {
   claude: ".claude",
   codex: ".codex",
   opencode: ".config/opencode",
@@ -155,7 +156,7 @@ export async function sendNow(owner) {
  * "held", "paused" or "off"). Inspects `/settings` via Playwright's cookie-sharing
  * APIRequestContext so polling never races with `/ui/events` SSE reloads in `mixtape.js`.
  */
-export async function syncState(owner) {
+async function syncState(owner) {
   const res = await owner.request.get("/settings");
   if (!res.ok()) return "busy";
   const html = await res.text();
@@ -180,7 +181,7 @@ export async function resumeSync(owner) {
 }
 
 /** What Send says when the machines already have everything (decision 0040's branch). */
-export const NOTHING_NEW = "Your machines already have everything.";
+const NOTHING_NEW = "Your machines already have everything.";
 
 // ---------------------------------------------------------------- the machine's side
 
@@ -348,3 +349,71 @@ export const harnessFiles = (m) => tree(m.home, [".local/share/mixtape", ".local
 
 /** The local copy of a source on a machine. */
 export const copy = (m, rel) => path.join(m.home, ".local/share/mixtape/sources", rel);
+
+// ---------------------------------------------------------------- gateway & skill placement checks
+
+const SKILL_READ_DIRS = {
+  "claude-code": [".claude/skills"],
+  codex: [".agents/skills", ".codex/skills"],
+  "open-code": [".config/opencode/skills", ".claude/skills", ".agents/skills"],
+  pi: [".pi/agent/skills", ".agents/skills"],
+};
+
+/** Whether `agent` has switched skill `name` off in its own settings on machine `m`. */
+function switchedOff(m, agent, name) {
+  const read = (rel) => (m.exists(rel) ? m.read(rel) : "");
+  switch (agent) {
+    case "claude-code":
+      return JSON.parse(read(".claude/settings.json") || "{}").skillOverrides?.[name] === "off";
+    case "codex":
+      return new RegExp(`\\[\\[skills\\.config\\]\\][^\\[]*${name}/SKILL\\.md[^\\[]*enabled = false`).test(read(".codex/config.toml"));
+    case "open-code":
+      return new RegExp(`"${name}": "deny"`).test(read(".config/opencode/opencode.jsonc"));
+    case "pi":
+      return (JSON.parse(read(".pi/agent/settings.json") || "{}").skills ?? []).some((s) => s.startsWith("-") && s.includes(`${name}/SKILL.md`));
+    default:
+      return false;
+  }
+}
+
+/** Whether `agent` would load skill `name` from its home folders on machine `m`. */
+export const seesSkill = (m, agent, name) => SKILL_READ_DIRS[agent].some((d) => m.exists(`${d}/${name}/SKILL.md`)) && !switchedOff(m, agent, name);
+
+export const rpc = (id, method, params) => JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+
+/** Stand-in HTTP MCP server recording each call's Authorization, method and tool name. */
+export function upstreamMcp({ textFor = (name) => `called ${name}` } = {}) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const msg = JSON.parse(body);
+      seen.push({ auth: req.headers.authorization ?? "", method: msg.method, name: msg.params?.name });
+      const result =
+        msg.method === "tools/list"
+          ? { tools: [{ name: "search", inputSchema: { type: "object" } }, { name: "delete", inputSchema: { type: "object" } }] }
+          : { content: [{ type: "text", text: textFor(msg.params?.name) }] };
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    });
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, seen, port: server.address().port })));
+}
+
+/** Pairs machine `name` via `mixtape-hub pair-code` and fetches its gateway token. */
+export async function pairWithGatewayToken(world, name, { issueGateway = true } = {}) {
+  const code = await hubCommand(world, "pair-code");
+  expect(code.code, code.out).toBe(0);
+  const match = code.out.match(/sh -s -- (\S+)/);
+  if (!match) throw new Error(`no pairing code in:\n${code.out}`);
+  const m = machine(world, name);
+  const paired = await mxtp(m, ["pair", world.url, match[1], "--machine", name]);
+  expect(paired.code, paired.out).toBe(0);
+  const client = m.read(".config/mixtape/client.toml").match(/token = "([0-9a-f]{64})"/)[1];
+  if (!issueGateway) return { m, client };
+  const issued = await fetch(`${world.url}/api/gateway/token`, { method: "POST", headers: { authorization: `Bearer ${client}` } });
+  expect(issued.status).toBe(200);
+  const { token, url } = await issued.json();
+  return { m, client, token, url };
+}

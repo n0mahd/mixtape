@@ -15,7 +15,7 @@ import path from "node:path";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { git, machine } from "../../lib/world.mjs";
 import { lastCommit } from "../../lib/catalog.mjs";
-import { installHarnesses, mxtp, pairMachine, sendNow, updateCount } from "../../lib/distribute.mjs";
+import { installHarnesses, mxtp, pairMachine, seesSkill as sees, sendNow, updateCount } from "../../lib/distribute.mjs";
 import { agentsOnHub, placements, remoteHead, savedStatus, settled, tomlTable, write } from "../../lib/library.mjs";
 import { noSideScroll, served, taps } from "../../lib/day.mjs";
 
@@ -41,24 +41,6 @@ test.setTimeout(120000);
 let workstation;
 const sw = (page, agent, skill) => page.getByRole("switch", { name: `${agent} uses ${skill}` });
 const checked = (locator) => locator.evaluate((el) => el.getAttribute("aria-checked"));
-
-// The folders each agent reads skills from in the home folder (mixtape_harness::layouts).
-const READS = {
-  "claude-code": [".claude/skills"],
-  codex: [".agents/skills", ".codex/skills"],
-  pi: [".pi/agent/skills", ".agents/skills"],
-};
-
-/** Whether `agent` has switched skill `name` off in its own settings on machine `m`. */
-function switchedOff(m, agent, name) {
-  const read = (rel) => (m.exists(rel) ? m.read(rel) : "");
-  if (agent === "claude-code") return JSON.parse(read(".claude/settings.json") || "{}").skillOverrides?.[name] === "off";
-  if (agent === "codex") return new RegExp(`\\[\\[skills\\.config\\]\\][^\\[]*${name}/SKILL\\.md[^\\[]*enabled = false`).test(read(".codex/config.toml"));
-  return (JSON.parse(read(".pi/agent/settings.json") || "{}").skills ?? []).some((s) => s.startsWith("-") && s.includes(`${name}/SKILL.md`));
-}
-
-/** Whether `agent` would load skill `name` on machine `m`: in a folder it reads, not switched off. */
-const sees = (m, agent, name) => READS[agent].some((d) => m.exists(`${d}/${name}/SKILL.md`)) && !switchedOff(m, agent, name);
 
 async function runOn(m, n) {
   const r = await mxtp(m, ["run"]);

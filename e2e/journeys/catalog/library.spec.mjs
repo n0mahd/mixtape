@@ -8,12 +8,12 @@
 // (alpha, beta, gamma, delta) for the bulk journeys, and files-kit with a runnable script
 // for the file journeys.
 
-import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
-import { atHead, lastCommit } from "../../lib/catalog.mjs";
+import { atHead, lastCommit, title } from "../../lib/catalog.mjs";
+import { request } from "../../lib/security.mjs";
 import {
   addProject,
   agentsOnHub,
@@ -49,9 +49,12 @@ test.use({
 test.describe.configure({ mode: "serial" });
 
 const REFUSED = /status of 4\d\d/;
-const title = (page) => page.locator("header.masthead h1");
 const shop = (world) => path.join(world.projectsDir, "shop");
 const pick = (page, name) => page.getByLabel(`Choose ${name}`, { exact: true });
+const rawGet = async (world, p, page) => {
+  const cookie = (await page.context().cookies(world.url)).map((c) => `${c.name}=${c.value}`).join("; ");
+  return request(world, { path: p, headers: { cookie } });
+};
 
 test("New skill: the browser refuses a bad name, the hub refuses a taken one", async ({ owner, world }) => {
   const before = lastCommit(world, world.knowledge).sha;
@@ -349,77 +352,96 @@ const sw = (page, agent, skill) => page.getByRole("switch", { name: `${agent} us
 const allAgents = (page, skill) => page.locator(".aside").getByRole("switch", { name: `Every agent uses ${skill}` });
 
 test("per-agent, every-agent, list-row and drawer switches toggle optimistically in one commit each", async ({ owner, world }) => {
-  // 1. Per-agent switch on skill detail page.
-  await owner.goto("/skills/private/pdf-tools");
-  for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "pdf-tools")).toHaveAttribute("aria-checked", "true");
-  await expect(allAgents(owner, "pdf-tools")).toHaveAttribute("aria-checked", "true");
-  await shot(owner, "every agent has pdf-tools");
+  // 1. Per-agent switch on skill detail page, 2. Every-agent switch on skill detail page,
+  // 3. List row switch, and 4. Per-agent switch inside a Skills row drawer.
+  const rowSwitch = (skill) =>
+    owner.locator("#results li", { has: owner.locator(".row-name", { hasText: new RegExp(`^${skill}$`) }) }).getByRole("switch", { name: `Every agent uses ${skill}` });
+  const toggleCases = [
+    {
+      name: "per-agent on detail",
+      setup: async () => {
+        await owner.goto("/skills/private/pdf-tools");
+        for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "pdf-tools")).toHaveAttribute("aria-checked", "true");
+        await expect(allAgents(owner, "pdf-tools")).toHaveAttribute("aria-checked", "true");
+        await shot(owner, "every agent has pdf-tools");
+      },
+      target: () => sw(owner, "Codex", "pdf-tools"),
+      skill: "pdf-tools",
+      offShot: "Codex switched off",
+      offSubject: "Turn pdf-tools off for Codex in Mixtape",
+      onSubject: "Turn pdf-tools on for Codex in Mixtape",
+      expectPushedOff: true,
+      checkOff: async () => {
+        await expect(sw(owner, "Codex", "pdf-tools")).toHaveAttribute("aria-checked", "false");
+        await expect(sw(owner, "Claude", "pdf-tools")).toHaveAttribute("aria-checked", "true");
+        expect(tomlTable(placements(world), "global.pdf-tools")).toMatch(/^off = \["codex"\]$/m);
+      },
+    },
+    {
+      name: "every-agent on detail",
+      setup: () => owner.goto("/skills/private/deploy"),
+      target: () => allAgents(owner, "deploy"),
+      skill: "deploy",
+      offShot: "deploy off for every agent",
+      offSubject: "Turn deploy off for every agent in Mixtape",
+      onSubject: "Turn deploy on for every agent in Mixtape",
+      checkOff: async () => {
+        for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "deploy")).toHaveAttribute("aria-checked", "false");
+        for (const id of ["claude-code", "codex", "pi"]) expect(tomlTable(placements(world), "global.deploy")).toContain(`"${id}"`);
+      },
+    },
+    {
+      name: "list row switch",
+      setup: async () => {
+        await owner.goto("/skills");
+        await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "true");
+      },
+      target: () => rowSwitch("pdf-tools"),
+      skill: "pdf-tools",
+      offShot: "pdf-tools off on the list",
+      offSubject: "Turn pdf-tools off for every agent in Mixtape",
+      expectPushedOff: true,
+      checkOff: async () => {
+        expect(new URL(owner.url()).pathname).toBe("/skills");
+        await expect(owner.getByRole("button", { name: "Turn off" })).toHaveCount(0);
+        await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "false");
+        await expect(rowSwitch("deploy")).toHaveAttribute("aria-checked", "true");
+        for (const id of ["claude-code", "codex", "pi"]) expect(tomlTable(placements(world), "global.pdf-tools")).toContain(`"${id}"`);
+      },
+    },
+    {
+      name: "per-agent inside list row drawer",
+      setup: () => owner.locator("#results details.row", { has: owner.locator(".row-name", { hasText: /^deploy$/ }) }).locator(":scope > summary").click(),
+      target: () => sw(owner, "Codex", "deploy"),
+      skill: "deploy",
+      offShot: "deploy off for Codex on the list",
+      offSubject: "Turn deploy off for Codex in Mixtape",
+      checkOff: async () => {
+        expect(new URL(owner.url()).pathname).toBe("/skills");
+        await expect(owner.locator("#results details.row[open]", { has: owner.locator(".row-name", { hasText: /^deploy$/ }) })).toHaveCount(1);
+        await expect(sw(owner, "Codex", "deploy")).toHaveAttribute("aria-checked", "false");
+        await expect(sw(owner, "Claude", "deploy")).toHaveAttribute("aria-checked", "true");
+        expect(tomlTable(placements(world), "global.deploy")).toMatch(/^off = \["codex"\]$/m);
+      },
+    },
+  ];
+  for (const tc of toggleCases) {
+    await tc.setup();
+    const before = lastCommit(world, world.knowledge).sha;
+    await flip(owner, tc.target());
+    await shot(owner, tc.offShot);
+    const commit = lastCommit(world, world.knowledge);
+    expect(commit.sha, tc.name).not.toBe(before);
+    expect(commit.subject, tc.name).toBe(tc.offSubject);
+    expect(commit.files, tc.name).toEqual(["mixtape/placements.toml"]);
+    await tc.checkOff();
+    if (tc.expectPushedOff) await expectPushed(world, commit.sha);
 
-  await flip(owner, sw(owner, "Codex", "pdf-tools"));
-  await expect(sw(owner, "Codex", "pdf-tools")).toHaveAttribute("aria-checked", "false");
-  await expect(sw(owner, "Claude", "pdf-tools")).toHaveAttribute("aria-checked", "true");
-  await shot(owner, "Codex switched off");
-  let commit = lastCommit(world, world.knowledge);
-  expect(commit.subject).toBe("Turn pdf-tools off for Codex in Mixtape");
-  expect(commit.files).toEqual(["mixtape/placements.toml"]);
-  expect(tomlTable(placements(world), "global.pdf-tools")).toMatch(/^off = \["codex"\]$/m);
-  await expectPushed(world, commit.sha);
-
-  await flip(owner, sw(owner, "Codex", "pdf-tools"));
-  await expect(sw(owner, "Codex", "pdf-tools")).toHaveAttribute("aria-checked", "true");
-  expect(lastCommit(world, world.knowledge).subject).toBe("Turn pdf-tools on for Codex in Mixtape");
-  expect(tomlTable(placements(world), "global.pdf-tools"), "no exception left").toBe("");
-
-  // 2. Every-agent switch on skill detail page.
-  await owner.goto("/skills/private/deploy");
-  await flip(owner, allAgents(owner, "deploy"));
-  for (const agent of ["Claude", "Codex", "Pi"]) await expect(sw(owner, agent, "deploy")).toHaveAttribute("aria-checked", "false");
-  await shot(owner, "deploy off for every agent");
-  commit = lastCommit(world, world.knowledge);
-  expect(commit.subject).toBe("Turn deploy off for every agent in Mixtape");
-  for (const id of ["claude-code", "codex", "pi"]) expect(tomlTable(placements(world), "global.deploy")).toContain(`"${id}"`);
-
-  await flip(owner, allAgents(owner, "deploy"));
-  await expect(allAgents(owner, "deploy")).toHaveAttribute("aria-checked", "true");
-  expect(lastCommit(world, world.knowledge).subject).toBe("Turn deploy on for every agent in Mixtape");
-  expect(tomlTable(placements(world), "global.deploy")).toBe("");
-
-  // 3. List row switch toggles in place without a confirm page.
-  await owner.goto("/skills");
-  const rowSwitch = (skill) => owner.locator("#results li", { has: owner.locator(".row-name", { hasText: new RegExp(`^${skill}$`) }) }).getByRole("switch", { name: `Every agent uses ${skill}` });
-  await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "true");
-  const before = lastCommit(world, world.knowledge).sha;
-  await flip(owner, rowSwitch("pdf-tools"));
-  expect(new URL(owner.url()).pathname).toBe("/skills");
-  await expect(owner.getByRole("button", { name: "Turn off" })).toHaveCount(0);
-  await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "false");
-  await expect(rowSwitch("deploy")).toHaveAttribute("aria-checked", "true");
-  await shot(owner, "pdf-tools off on the list");
-  commit = lastCommit(world, world.knowledge);
-  expect(commit.sha).not.toBe(before);
-  expect(commit.subject).toBe("Turn pdf-tools off for every agent in Mixtape");
-  for (const id of ["claude-code", "codex", "pi"]) expect(tomlTable(placements(world), "global.pdf-tools")).toContain(`"${id}"`);
-  await expectPushed(world, commit.sha);
-
-  await flip(owner, rowSwitch("pdf-tools"));
-  await expect(rowSwitch("pdf-tools")).toHaveAttribute("aria-checked", "true");
-  expect(tomlTable(placements(world), "global.pdf-tools")).toBe("");
-
-  // 4. Per-agent switch inside a Skills row drawer keeps the row open.
-  const row = owner.locator("#results details.row", { has: owner.locator(".row-name", { hasText: /^deploy$/ }) });
-  await row.locator(":scope > summary").click();
-  await flip(owner, sw(owner, "Codex", "deploy"));
-  expect(new URL(owner.url()).pathname).toBe("/skills");
-  await expect(owner.locator("#results details.row[open]", { has: owner.locator(".row-name", { hasText: /^deploy$/ }) })).toHaveCount(1);
-  await expect(sw(owner, "Codex", "deploy")).toHaveAttribute("aria-checked", "false");
-  await expect(sw(owner, "Claude", "deploy")).toHaveAttribute("aria-checked", "true");
-  await shot(owner, "deploy off for Codex on the list");
-  expect(lastCommit(world, world.knowledge).subject).toBe("Turn deploy off for Codex in Mixtape");
-  expect(tomlTable(placements(world), "global.deploy")).toMatch(/^off = \["codex"\]$/m);
-
-  await flip(owner, sw(owner, "Codex", "deploy"));
-  await expect(sw(owner, "Codex", "deploy")).toHaveAttribute("aria-checked", "true");
-  expect(tomlTable(placements(world), "global.deploy")).toBe("");
+    await flip(owner, tc.target());
+    await expect(tc.target()).toHaveAttribute("aria-checked", "true");
+    if (tc.onSubject) expect(lastCommit(world, world.knowledge).subject, tc.name).toBe(tc.onSubject);
+    expect(tomlTable(placements(world), `global.${tc.skill}`), `${tc.name}: no exception left`).toBe("");
+  }
 });
 
 test("Use in… scopes to chosen projects, returns globally, or moves folder into one project", async ({ owner, world }) => {
@@ -462,17 +484,3 @@ test("Use in… scopes to chosen projects, returns globally, or moves folder int
   expect(fs.existsSync(path.join(world.knowledge, "skills/pdf-tools"))).toBe(false);
   expect(fs.readFileSync(path.join(shop(world), ".agents/skills/pdf-tools/SKILL.md"), "utf8")).toContain("name: pdf-tools");
 });
-
-/** A GET through the identity proxy with the path exactly as written, with the owner's cookies. */
-async function rawGet(world, p, page) {
-  const cookies = (await page.context().cookies(world.url)).map((c) => `${c.name}=${c.value}`).join("; ");
-  return new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port: world.port, path: p, method: "GET", headers: { cookie: cookies } }, (res) => {
-      let body = "";
-      res.on("data", (c) => (body += c));
-      res.on("end", () => resolve({ status: res.statusCode, body }));
-    });
-    req.on("error", reject);
-    req.end();
-  });
-}

@@ -1,10 +1,11 @@
 // Every screen of the hub, for the visual, accessibility and performance journeys, plus
 // what changes per run on each (masked in screenshots) and a few small helpers.
 
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { expect } from "@playwright/test";
+import { addProject, commitSeed } from "./library.mjs";
 import { addAuthenticator, shot, watchConsole } from "./owner.mjs";
 import { BIN, sandboxEnv } from "./world.mjs";
 
@@ -42,8 +43,7 @@ export const SCREENS = [
 export function screensSeed(world) {
   const shop = path.join(world.projectsDir, "shop");
   fs.cpSync(path.join(world.knowledge, "skills/pdf-tools"), path.join(shop, ".agents/skills/pdf-tools"), { recursive: true });
-  commitAll(world.home, shop, "Copy pdf-tools into shop");
-  execFileSync("git", ["push", "-q"], { cwd: shop, env: sandboxEnv(world.home), stdio: "pipe" });
+  commitSeed(world, shop, "Copy pdf-tools into shop");
 }
 
 export const SCHEMES = ["light", "dark"];
@@ -71,7 +71,7 @@ export async function quietSync(page) {
   }
 }
 
-export const MULTI_VIEWS = [
+const MULTI_VIEWS = [
   [1280, "light"],
   [1280, "dark"],
   [390, "light"],
@@ -140,28 +140,6 @@ export function setupLinkFrom(output) {
   return m[1];
 }
 
-function commitAll(home, dir, message) {
-  const env = sandboxEnv(home);
-  const run = (cwd, ...args) => execFileSync("git", args, { cwd, env, stdio: "pipe" });
-  run(dir, "add", "-A");
-  run(dir, "commit", "-q", "-m", message);
-}
-
-function newRepo(world, dir, files) {
-  const env = sandboxEnv(world.home);
-  const run = (cwd, ...args) => execFileSync("git", args, { cwd, env, stdio: "pipe" });
-  for (const [rel, text] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
-    fs.writeFileSync(path.join(dir, rel), text);
-  }
-  run(dir, "init", "-q", "-b", "main");
-  commitAll(world.home, dir, "Seed");
-  const bare = path.join(world.remotes, `${path.basename(dir)}.git`);
-  run(world.remotes, "init", "-q", "--bare", "-b", "main", bare);
-  run(dir, "remote", "add", "origin", bare);
-  run(dir, "push", "-q", "-u", "origin", "main");
-}
-
 /**
  * A `seedWith` callback for a big store: `skills` more global skills, `notes` more memory
  * notes and enough projects to make `projects` in all (the seed has one).
@@ -185,10 +163,9 @@ export function bigStore({ skills = 300, notes = 300, projects = 5 } = {}) {
         `---\nname: ${name}\ndescription: Bulk note ${i}\nmetadata:\n  type: reference\n  host: all\n---\nSee [[${next}]].\n`,
       );
     }
-    commitAll(world.home, world.knowledge, "Bulk seed");
-    execFileSync("git", ["push", "-q"], { cwd: world.knowledge, env: sandboxEnv(world.home), stdio: "pipe" });
+    commitSeed(world, world.knowledge, "Bulk seed");
     for (let p = 1; p < projects; p++) {
-      newRepo(world, path.join(world.projectsDir, `project-${p}`), {
+      addProject(world, `project-${p}`, {
         "AGENTS.md": `# Project ${p}\n\nKeep it small.\n`,
         [`.agents/skills/tool-${p}/SKILL.md`]: `---\nname: tool-${p}\ndescription: Project ${p} tool\n---\n# tool-${p}\n`,
       });

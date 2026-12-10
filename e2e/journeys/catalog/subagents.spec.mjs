@@ -7,11 +7,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot, openNav } from "../../lib/owner.mjs";
-import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
+import { atHead, lastCommit, openEditor, saveText, section, title } from "../../lib/catalog.mjs";
 import { expectPushed, placements, press } from "../../lib/library.mjs";
 
-const title = (page) => page.locator("header.masthead h1");
-const section = (page, name) => page.locator("section.section", { has: page.locator("h2", { hasText: name }) });
 const PLANNER = "---\nname: planner\ndescription: Plans a change before it is made\n---\nPlan first.\n";
 const THEIRS = "---\nname: reviewer\ndescription: Reviews a diff, my way\n---\nReview it my way.\n";
 const SCRATCH = "---\nname: scratch\ndescription: Throwaway\n---\nScratch.\n";

@@ -4,14 +4,12 @@
 // Machines with a passkey tap. Screens at 1280, 390 and 320 wide, light.
 
 import fs from "node:fs";
-import http from "node:http";
 import path from "node:path";
-import { spawn } from "node:child_process";
 
 import { test, expect, shot, manualReview } from "../../lib/owner.mjs";
-import { BIN, machine, publishDebugBuild, sandboxEnv } from "../../lib/world.mjs";
-import { mxtp, commitFiles, hubCommand, sendNow } from "../../lib/distribute.mjs";
-import { pairCodeFrom } from "../../lib/screens.mjs";
+import { publishDebugBuild } from "../../lib/world.mjs";
+import { mxtp, commitFiles, pairWithGatewayToken, rpc, sendNow, storeKey, upstreamMcp } from "../../lib/distribute.mjs";
+import { filesContaining } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { tag: "gateway" } });
 // Check before sending is the owner-signed Send's page: start with sync paused (decision 0108).
@@ -20,42 +18,6 @@ test.use({ sync: false });
 const KEY = "test-key-not-real-0001";
 // Made up; not a real credential.
 const FAKE = "ghp_000000000000000000000000000000000000";
-
-/** A stand-in MCP server that records the Authorization it was sent. */
-function upstream() {
-  const seen = [];
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => {
-      seen.push(req.headers.authorization ?? "");
-      const msg = JSON.parse(body);
-      const result =
-        msg.method === "tools/list"
-          ? { tools: [{ name: "search", inputSchema: { type: "object" } }, { name: "delete", inputSchema: { type: "object" } }] }
-          : { content: [{ type: "text", text: `called ${msg.params?.name}` }] };
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
-    });
-  });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, seen, port: server.address().port })));
-}
-
-/** `mixtape-hub keystore <args>` with `input` on standard input, as the owner types it. */
-function keystore(world, input, ...args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(path.join(BIN, "mixtape-hub"), ["keystore", ...args], {
-      env: sandboxEnv(world.home, { ...world.env, MIXTAPE_HUB_CONFIG: world.config }),
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let out = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (out += d));
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code, out }));
-    child.stdin.end(input);
-  });
-}
 
 /** Screens at 1280 and 390 wide in light and dark, plus 320 light when `narrow`. */
 async function shots(owner, label, { narrow = false } = {}) {
@@ -70,15 +32,13 @@ async function shots(owner, label, { narrow = false } = {}) {
   await owner.setViewportSize({ width: 1280, height: 900 });
 }
 
-const rpc = (id, method, params) => JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
-
 test("An agent reaches a keyed server through the gateway; the owner sees it and revokes the token", async ({ owner, world }, info) => {
   test.skip(info.project.name !== "desktop", "one run covers every width");
   await owner.emulateMedia({ colorScheme: "light" });
-  const up = await upstream();
+  const up = await upstreamMcp();
 
   // The owner stores the key on the hub. It is never echoed.
-  const set = await keystore(world, `${KEY}\n`, "set", "search");
+  const set = await storeKey(world, "search", KEY);
   expect(set.code, set.out).toBe(0);
   expect(set.out).toContain("Stored search");
   expect(set.out).not.toContain(KEY);
@@ -107,16 +67,7 @@ test("An agent reaches a keyed server through the gateway; the owner sees it and
   // A paired machine's mxtp gets its gateway token with its own client token.
   // Paired with a code from `mixtape-hub pair-code`, as the owner can on the hub.
   publishDebugBuild(world);
-  const issuedCode = await hubCommand(world, "pair-code");
-  expect(issuedCode.code, issuedCode.out).toBe(0);
-  const laptop = machine(world, "laptop");
-  const paired = await mxtp(laptop, ["pair", world.url, pairCodeFrom(issuedCode.out), "--machine", "laptop"]);
-  expect(paired.code, paired.out).toBe(0);
-  const client = fs.readFileSync(path.join(laptop.home, ".config/mixtape/client.toml"), "utf8");
-  const clientToken = client.match(/token = "([0-9a-f]{64})"/)[1];
-  const issued = await fetch(`${world.url}/api/gateway/token`, { method: "POST", headers: { authorization: `Bearer ${clientToken}` } });
-  expect(issued.status).toBe(200);
-  const { token, url } = await issued.json();
+  const { client: clientToken, token, url } = await pairWithGatewayToken(world, "laptop");
   expect(url).toBe(`${world.url}/gateway/`);
 
   // The agent: the list is filtered, an allowed call goes through with the key added on
@@ -130,7 +81,7 @@ test("An agent reaches a keyed server through the gateway; the owner sees it and
   const refused = await (await agent(rpc(3, "tools/call", { name: "delete", arguments: {} }))).text();
   expect(refused).toContain("doesn't allow");
   expect(up.seen.length).toBe(2);
-  expect(up.seen.every((a) => a === `Bearer ${KEY}`)).toBe(true);
+  expect(up.seen.every((s) => s.auth === `Bearer ${KEY}`)).toBe(true);
 
   // Settings → MCP gateway use summary, plus /mcp/activity full table.
   await owner.goto("/settings#gateway-log");
@@ -167,32 +118,9 @@ test("An agent reaches a keyed server through the gateway; the owner sees it and
   expect(await owner.content()).not.toContain(token.slice(4));
 
   // The key is in no file but the keystore's encrypted ones.
-  const hits = [];
-  const walk = (dir) => {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.isFile() && fs.readFileSync(p).includes(KEY)) hits.push(p);
-    }
-  };
-  walk(world.root);
-  expect(hits).toEqual([]);
+  expect(filesContaining(world.root, [KEY])).toEqual([]);
   up.server.close();
 });
-
-/** Files under `dir` holding `needle`. */
-function holding(dir, needle) {
-  const hits = [];
-  const walk = (d) => {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.isFile() && fs.readFileSync(p).includes(needle)) hits.push(p);
-    }
-  };
-  walk(dir);
-  return hits;
-}
 
 test("Keys are set on the MCP page behind a tap, and a keyed server is brought in with its key", async ({ owner, world }, info) => {
   test.skip(info.project.name !== "desktop", "one run covers every width");
@@ -248,19 +176,14 @@ test("Keys are set on the MCP page behind a tap, and a keyed server is brought i
   await shots(owner, "mcp after bring in");
   const left = JSON.parse(fs.readFileSync(pi, "utf8"));
   expect(Object.keys(left.mcpServers)).toEqual(["notes"]);
-  for (const k of [FAKE, "test-key-not-real-0003", "test-key-not-real-0004"]) expect(holding(world.root, k)).toEqual([]);
+  for (const k of [FAKE, "test-key-not-real-0003", "test-key-not-real-0004"]) expect(filesContaining(world.root, [k])).toEqual([]);
 });
 
 test("mxtp replaces a gateway token the hub no longer holds, but never a revoked one", async ({ owner, world }, info) => {
   test.skip(info.project.name !== "desktop", "nothing here depends on the width");
   await sendNow(owner);
   publishDebugBuild(world);
-  const code = await hubCommand(world, "pair-code");
-  expect(code.code, code.out).toBe(0);
-  const desk = machine(world, "desk");
-  const paired = await mxtp(desk, ["pair", world.url, pairCodeFrom(code.out), "--machine", "desk"]);
-  expect(paired.code, paired.out).toBe(0);
-  const clientToken = desk.read(".config/mixtape/client.toml").match(/token = "([0-9a-f]{64})"/)[1];
+  const { m: desk, client: clientToken } = await pairWithGatewayToken(world, "desk", { issueGateway: false });
   const tokenFile = ".local/state/mixtape-client/gateway/token";
   const live = async (token) =>
     (await fetch(`${world.url}/gateway/mixtape`, {

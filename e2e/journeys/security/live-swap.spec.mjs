@@ -7,7 +7,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
+import { test, expect, shot, allowConsole, withContext } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import { handCommit } from "../../lib/catalog.mjs";
 
@@ -118,31 +118,31 @@ test("a fragment's script never runs, and nothing is fetched from another origin
 });
 
 test("without script, the filter is a plain GET that still works", async ({ owner, browser }, testInfo) => {
-  const context = await browser.newContext({
-    ...testInfo.project.use,
-    baseURL: new URL(owner.url()).origin,
-    storageState: await owner.context().storageState(),
-    javaScriptEnabled: false,
-  });
-  const page = await context.newPage();
-  try {
-    await page.goto("/skills");
-    await page.getByLabel("Filter skills").fill("deploy");
-    await Promise.all([page.waitForURL(/[?&]q=deploy/), page.getByLabel("Filter skills").press("Enter")]);
-    await expect(page.locator("#results .row-name")).toHaveText(["deploy"]);
-    await page.goto("/memory");
-    await page.getByLabel("Filter memory").fill("time zone");
-    await Promise.all([page.waitForURL(/[?&]q=time\+zone/), page.getByLabel("Filter memory").press("Enter")]);
-    await expect(page.locator("#results .row-name")).toHaveText(["user-tz"]);
-    // Without JS, the editor hides the JS-only Preview toggle and still renders the textarea;
-    // Settings exposes the <noscript> Save button for Push project repos.
-    await page.goto("/skills/private/deploy/edit");
-    await expect(page.locator("#editor-text")).toBeVisible();
-    await expect(page.locator(".editor-tabs")).toBeHidden();
-    await page.goto("/settings");
-    await expect(page.locator("#sync").getByRole("button", { name: "Save", exact: true })).toBeVisible();
-    await shot(page, "memory filtered without script");
-  } finally {
-    await context.close();
-  }
+  await withContext(
+    browser,
+    {
+      ...testInfo.project.use,
+      baseURL: new URL(owner.url()).origin,
+      storageState: await owner.context().storageState(),
+      javaScriptEnabled: false,
+    },
+    async ({ page }) => {
+      await page.goto("/skills");
+      await page.getByLabel("Filter skills").fill("deploy");
+      await Promise.all([page.waitForURL(/[?&]q=deploy/), page.getByLabel("Filter skills").press("Enter")]);
+      await expect(page.locator("#results .row-name")).toHaveText(["deploy"]);
+      await page.goto("/memory");
+      await page.getByLabel("Filter memory").fill("time zone");
+      await Promise.all([page.waitForURL(/[?&]q=time\+zone/), page.getByLabel("Filter memory").press("Enter")]);
+      await expect(page.locator("#results .row-name")).toHaveText(["user-tz"]);
+      // Without JS, the editor hides the JS-only Preview toggle and still renders the textarea;
+      // Settings exposes the <noscript> Save button for Push project repos.
+      await page.goto("/skills/private/deploy/edit");
+      await expect(page.locator("#editor-text")).toBeVisible();
+      await expect(page.locator(".editor-tabs")).toBeHidden();
+      await page.goto("/settings");
+      await expect(page.locator("#sync").getByRole("button", { name: "Save", exact: true })).toBeVisible();
+      await shot(page, "memory filtered without script");
+    },
+  );
 });

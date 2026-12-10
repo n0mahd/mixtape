@@ -21,7 +21,7 @@ import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { machine, sandboxEnv } from "../../lib/world.mjs";
 import { atHead, lastCommit } from "../../lib/catalog.mjs";
 import { copy, installHarnesses, mxtp, pairMachine, put, sendNow, updateCount } from "../../lib/distribute.mjs";
-import { press, remoteHead } from "../../lib/library.mjs";
+import { memoryKey, press, remoteHead } from "../../lib/library.mjs";
 import { clientRow, noSideScroll, taps } from "../../lib/day.mjs";
 
 test.use({ worldOptions: { tag: "hooks-day" } });
@@ -31,8 +31,6 @@ test.setTimeout(120000);
 const REFUSED = /status of 409 \(Conflict\)/;
 const GUARD_LINE = "python3 ~/.claude/hooks/guard.py";
 const SKIPPED = "hook guard skipped here: ~/.claude/hooks/guard.py is not on this machine";
-/** Claude Code's folder name for a repo's memory: every non-alphanumeric becomes '-'. */
-const memoryKey = (dir) => dir.replace(/[^A-Za-z0-9]/g, "-");
 
 let workstation;
 let laptop;
