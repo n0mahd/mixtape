@@ -6,8 +6,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use super::passkeys::{SignInFinish, Started};
-use super::{Writer, csrf_header, forbidden, writer};
+use super::{SignInFinish, Started, Writer, csrf_header, forbidden, writer};
 use crate::auth::Flow;
 use crate::{AppError, AppState};
 

@@ -9,7 +9,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use super::confirm::{CONFIRM_CREATE_TOKEN, CONFIRM_PASSKEY_WINDOW, confirm_remove_key};
-use super::{CsrfForm, Settings, day, forbidden, wants_json, writer};
+use super::{CsrfForm, NewToken, Settings, day, forbidden, wants_json, writer};
 use crate::auth;
 use crate::change::Owner;
 use crate::views::Page;
@@ -107,25 +107,6 @@ struct TokenRow {
     name: String,
     created: String,
     last_used: String,
-}
-
-pub(super) struct NewToken {
-    name: String,
-    /// `mxtp login <origin>`: it asks for the token without echoing it, so the token
-    /// stays out of shell history and the process list.
-    command: String,
-    token: String,
-    made: std::time::Instant,
-}
-
-/// How long a created CLI token waits in memory to be shown once. Past it, the owner
-/// revokes it and makes another.
-const NEW_TOKEN_TTL: std::time::Duration = std::time::Duration::from_mins(5);
-
-impl NewToken {
-    pub(super) fn fresh(&self) -> bool {
-        self.made.elapsed() < NEW_TOKEN_TTL
-    }
 }
 
 #[derive(Debug, Default, Deserialize)]

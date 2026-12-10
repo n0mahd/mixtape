@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::confirm::CONFIRM_ENROL;
 use super::{
-    CsrfForm, Writer, csrf_header, forbidden, hours_minutes, too_many_requests, when, writer,
+    CsrfForm, SignInFinish, Started, Writer, csrf_header, forbidden, hours_minutes,
+    too_many_requests, when, writer,
 };
 use crate::auth::{self, Authority, Flow};
 use crate::change::Owner;
@@ -163,12 +164,6 @@ pub struct EnrolStart {
     /// A fresh tap from an enrolled passkey, when adding another while signed in.
     #[serde(default)]
     grant: String,
-}
-
-#[derive(Serialize)]
-pub(super) struct Started<T: Serialize> {
-    pub(super) flow: String,
-    pub(super) options: T,
 }
 
 pub(crate) async fn enrol_start(
@@ -401,12 +396,6 @@ pub(crate) async fn signin_start(
         next,
     });
     Ok(Json(Started { flow, options }).into_response())
-}
-
-#[derive(Deserialize)]
-pub struct SignInFinish {
-    pub(super) flow: String,
-    pub(super) credential: PublicKeyCredential,
 }
 
 pub(crate) async fn signin_finish(

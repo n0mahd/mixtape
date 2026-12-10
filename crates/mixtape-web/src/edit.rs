@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use mixtape_signer::Signer;
+use mixtape_signer::{PublicKeyCredential, Signer};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Auth};
@@ -41,7 +41,39 @@ pub(crate) use settings::{
     settings_page, settings_save, settings_saved,
 };
 
-use settings::NewToken;
+/// JSON response returned when starting a WebAuthn enrolment, sign-in, or confirmation ceremony.
+#[derive(Serialize)]
+struct Started<T: Serialize> {
+    flow: String,
+    options: T,
+}
+
+/// JSON request body finishing a WebAuthn sign-in or sensitive-action confirmation ceremony.
+#[derive(Deserialize)]
+pub(crate) struct SignInFinish {
+    flow: String,
+    credential: PublicKeyCredential,
+}
+
+/// A newly created CLI token held in memory long enough to show once on Settings.
+struct NewToken {
+    name: String,
+    /// `mxtp login <origin>`: it asks for the token without echoing it, so the token
+    /// stays out of shell history and the process list.
+    command: String,
+    token: String,
+    made: std::time::Instant,
+}
+
+/// How long a created CLI token waits in memory to be shown once. Past it, the owner
+/// revokes it and makes another.
+const NEW_TOKEN_TTL: std::time::Duration = std::time::Duration::from_mins(5);
+
+impl NewToken {
+    fn fresh(&self) -> bool {
+        self.made.elapsed() < NEW_TOKEN_TTL
+    }
+}
 
 /// The owner's settings, kept in the hub's state folder. Files from before decision 0108
 /// also hold `send_on_save` and `delegation_ttl`, which are read past: every save syncs
