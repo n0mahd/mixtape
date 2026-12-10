@@ -83,7 +83,7 @@ jobs:
       - name: Build mxtp
         run: cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
       - name: Build mixtape-desktop
-        run: cargo build --release --locked --manifest-path desktop/Cargo.toml --bin mixtape-desktop --target "${{ matrix.target }}"
+        run: cargo build --release --locked --manifest-path desktop/Cargo.toml --bin mixtape-desktop --features tauri/custom-protocol --target "${{ matrix.target }}"
       - name: Stage mxtp binary and Mixtape.app bundle
         shell: bash
         run: |
@@ -240,7 +240,7 @@ jobs:
 
           MIXTAPE_PASSKEY_HELPER_SHA256="$helper_sha" \
             cargo build --release --locked --manifest-path desktop/Cargo.toml \
-            --bin mixtape-desktop --target "${{ matrix.target }}"
+            --bin mixtape-desktop --features tauri/custom-protocol --target "${{ matrix.target }}"
 
           cp "desktop/target/${{ matrix.target }}/release/mixtape-desktop" \
             "$stage/mixtape-desktop"

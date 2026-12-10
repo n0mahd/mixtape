@@ -1442,6 +1442,12 @@ fn spawn_tray_poller(handle: AppHandle) {
     });
 }
 
+/// Builds the embedded Tauri application context once so both [`run`] and unit tests
+/// inspect the exact compiled bundle metadata and `default_window_icon`.
+fn app_context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 /// Starts the app.
 ///
 /// # Panics
@@ -1536,7 +1542,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(handle_window_event)
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("Mixtape's window to start");
 
     app.run(move |app_handle, event| match event {
@@ -1557,11 +1563,30 @@ mod tests {
     use tauri::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Rect, Theme};
 
     use super::{
-        DARK_GROUND, LIGHT_GROUND, friendly_themes_output, resolve_ground_color,
+        DARK_GROUND, LIGHT_GROUND, app_context, friendly_themes_output, resolve_ground_color,
         room_logical_size_from_bounds, should_reset_hub, validate_app_theme_app,
         validate_app_theme_mode,
     };
     use crate::process::RunOutput;
+
+    #[test]
+    fn default_window_icon_is_high_resolution_for_cmd_tab_and_windows() {
+        let context = app_context();
+        let icon = context
+            .default_window_icon()
+            .expect("bundled default_window_icon must be present");
+        assert!(
+            icon.width() >= 512 && icon.height() >= 512,
+            "default_window_icon must be at least 512x512 (got {}x{}) so macOS Cmd+Tab and desktop switchers stay crisp",
+            icon.width(),
+            icon.height()
+        );
+        assert_eq!((icon.width(), icon.height()), (1024, 1024));
+        assert_eq!(
+            icon.rgba().len(),
+            (icon.width() as usize) * (icon.height() as usize) * 4
+        );
+    }
 
     #[test]
     fn room_logical_size_handles_logical_and_physical_2x_hidpi_bounds() {
