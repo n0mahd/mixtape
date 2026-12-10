@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { expect } from "@playwright/test";
-import { BIN, git, publishDebugBuild, publishRealBuild, sandboxEnv } from "./world.mjs";
+import { BIN, git, publishRealBuild, sandboxEnv } from "./world.mjs";
 import { manualReview } from "./owner.mjs";
 
 export { publishRealBuild };
@@ -93,9 +93,22 @@ export async function pairCode(owner) {
 export const addMachineSection = (owner) =>
   owner.locator("section.section", { has: owner.getByRole("heading", { name: "Add a machine", level: 2 }) });
 
+/** Navigates to `/settings`, retrying if `/ui/events` SSE reload interrupts the navigation. */
+async function gotoSettings(owner) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await owner.goto("/settings", { waitUntil: "load" });
+      return;
+    } catch (err) {
+      if (attempt === 2 || !/interrupted by another navigation|ERR_ABORTED/i.test(String(err))) throw err;
+      await owner.waitForLoadState("load").catch(() => {});
+    }
+  }
+}
+
 /** How many updates Settings lists. */
 export async function updateCount(owner) {
-  await owner.goto("/settings");
+  await gotoSettings(owner);
   return Number(await owner.locator("#updates .section-head .count").textContent());
 }
 
@@ -117,7 +130,10 @@ export async function sendNow(owner) {
     )
     .not.toBe("busy");
   if (state !== "send") return;
-  await owner.locator("#updates [data-send-update] [data-action='send']").click();
+  await gotoSettings(owner);
+  const button = owner.locator("#updates [data-send-update] [data-action='send']");
+  if (!(await button.count())) return;
+  await button.click();
   // Sent (through "Check before sending" when hooks or passkeys changed), or nothing new.
   await Promise.race([
     owner.waitForURL(/flash=sent/),
@@ -128,13 +144,16 @@ export async function sendNow(owner) {
 /**
  * Settings' view of background sync: "send" when it offers an owner-signed Send, "busy"
  * while a round runs or a change waits for one, else the sync key's state ("synced",
- * "held", "paused" or "off").
+ * "held", "paused" or "off"). Inspects `/settings` via Playwright's cookie-sharing
+ * APIRequestContext so polling never races with `/ui/events` SSE reloads in `mixtape.js`.
  */
 export async function syncState(owner) {
-  await owner.goto("/settings");
-  if (await owner.locator("#updates [data-send-update]").count()) return "send";
-  const state = (await owner.locator("#sync").getAttribute("data-sync")) ?? "off";
-  const sending = await owner.locator("#updates").getByText("Background sync is sending it.").count();
+  const res = await owner.request.get("/settings");
+  if (!res.ok()) return "busy";
+  const html = await res.text();
+  if (/\bdata-send-update\b/.test(html)) return "send";
+  const state = html.match(/\bid="sync"[^>]*\bdata-sync="([^"]+)"/)?.[1] ?? "off";
+  const sending = html.includes("Background sync is sending it.");
   return state === "syncing" || sending ? "busy" : state;
 }
 
@@ -207,9 +226,6 @@ export async function sendWithReview(owner, { look = false } = {}) {
     throw e;
   }
 }
-
-/** Puts the fast debug mxtp wrapper where the hub hands builds out. */
-export const publishBuild = publishDebugBuild;
 
 /**
  * Writes an executable atomically without this process ever holding it open for writing,

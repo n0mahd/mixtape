@@ -17,6 +17,7 @@ import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, sandboxEnv } from "../../lib/world.mjs";
 import { atHead, lastCommit } from "../../lib/catalog.mjs";
 import { githubEnv, serveGitHub } from "../../lib/github.mjs";
+import { expectPushed } from "../../lib/library.mjs";
 
 const md = (name, lines) => `---\nname: ${name}\ndescription: ${name} from acme\n---\n${lines.join("\n")}\n`;
 const V1 = {
@@ -159,7 +160,7 @@ test("the preview shows each change and writes nothing; Update takes the new ver
   expect(git(world, world.knowledge, "ls-files", "-s", "skills/tone/check.sh")).toMatch(/^100755 /);
   expect(fs.statSync(path.join(world.knowledge, "skills/tone/check.sh")).mode & 0o111, "the script stays executable").not.toBe(0);
   // Knowledge saves send: the commit reached the remote.
-  expect(git(world, path.join(world.remotes, "Knowledge.git"), "rev-parse", "main")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   // The global lock is updated atomically with tone's new tree SHA (no trailing newline).
   const lockAfter = fs.readFileSync(world.globalLock, "utf8");
   expect(lockAfter).not.toBe(lockBefore);

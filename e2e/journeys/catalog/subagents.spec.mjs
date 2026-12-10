@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot, openNav } from "../../lib/owner.mjs";
 import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
-import { placements, press, remoteHead } from "../../lib/library.mjs";
+import { expectPushed, placements, press } from "../../lib/library.mjs";
 
 const title = (page) => page.locator("header.masthead h1");
 const section = (page, name) => page.locator("section.section", { has: page.locator("h2", { hasText: name }) });
@@ -63,7 +63,7 @@ test("Subagents: rail discovery, live filter, bring in, compare and take this ma
     let commit = lastCommit(world, world.knowledge);
     expect(commit.subject).toBe("Bring subagent planner into Mixtape from ~/.claude/agents/planner.md");
     expect(atHead(world, world.knowledge, "agents/planner.md")).toBe(PLANNER.trimEnd());
-    expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+    await expectPushed(world, commit.sha);
     await expect(title(owner)).toHaveText("planner");
 
     await owner.goto("/subagents");
@@ -132,7 +132,7 @@ test("New subagent, edit its prompt, delete it", async ({ owner, world }) => {
   const commit = lastCommit(world, world.knowledge);
   expect(commit.subject).toBe("Delete subagent helper in Mixtape");
   expect(commit.files).toEqual(["agents/helper.md"]);
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   await expect(owner.locator(".flash")).toContainText("Removed from Mixtape");
   await expect(section(owner, "In Mixtape").locator("a.row", { hasText: "helper" })).toHaveCount(0);
 });

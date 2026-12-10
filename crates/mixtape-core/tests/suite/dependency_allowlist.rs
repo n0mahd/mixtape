@@ -1,15 +1,20 @@
-//! mixtape-core must stay pure: no I/O, async runtime or web framework. This test walks
-//! the crate's normal and build dependency graph (dev-dependencies excluded) and fails
-//! if any package outside the allowlist appears.
+//! Purity and boundary checks on workspace dependency graphs:
+//! - `mixtape-core`, `mixtape-harness`, and `mixtape-verify` must stay pure: no I/O,
+//!   async runtime, HTTP client, web framework, or filesystem/git adapters.
+//! - `mixtape-client` must never pull in hub-only encryption or zip crates (`age`,
+//!   `flate2`, etc.), keeping `mxtp` lean (`documents/architecture.md`).
+//!
+//! Each check runs `cargo tree --locked -p <crate> -e no-dev --prefix none` so cargo
+//! resolves that crate's own feature set rather than unioning features across the whole
+//! workspace (for example, `mixtape-web` enables `mixtape-keystore/store` and
+//! `mixtape-fs/zip`, which `mixtape-client` disables).
 
 use std::collections::BTreeSet;
 use std::process::Command;
 
-use serde_json::Value;
-
 /// serde and thiserror, plus what they pull in. Add a hashing crate here when one is
 /// needed. Anything else needs a decision in `documents/decisions.md` first.
-const ALLOWED: &[&str] = &[
+const CORE_ALLOWED: &[&str] = &[
     "mixtape-core",
     "proc-macro2",
     "quote",
@@ -22,64 +27,179 @@ const ALLOWED: &[&str] = &[
     "unicode-ident",
 ];
 
-#[test]
-fn core_depends_only_on_allowlisted_crates() {
+/// Pure harness config formats (`serde_json`, `serde_yaml_ng`, `toml_edit`, `mixtape-core`).
+/// Never `tokio`, `reqwest`, `axum`, `mixtape-fs`, `mixtape-git`, or any I/O adapter.
+const HARNESS_ALLOWED: &[&str] = &[
+    "equivalent",
+    "foldhash",
+    "hashbrown",
+    "indexmap",
+    "itoa",
+    "memchr",
+    "mixtape-core",
+    "mixtape-harness",
+    "proc-macro2",
+    "quote",
+    "ryu",
+    "serde",
+    "serde_core",
+    "serde_derive",
+    "serde_json",
+    "serde_yaml_ng",
+    "syn",
+    "thiserror",
+    "thiserror-impl",
+    "toml_datetime",
+    "toml_edit",
+    "toml_parser",
+    "toml_writer",
+    "unicode-ident",
+    "unsafe-libyaml",
+    "winnow",
+    "zmij",
+];
+
+/// Pure offline release verification (`ed25519-dalek`, `ml-dsa`, `p256`, `ciborium`,
+/// `serde_json`, `sha2`, `mixtape-core`). Never `tokio`, `reqwest`, `axum`, `mixtape-fs`,
+/// `mixtape-git`, or any I/O adapter.
+const VERIFY_ALLOWED: &[&str] = &[
+    "autocfg",
+    "base16ct",
+    "base64",
+    "block-buffer",
+    "cfg-if",
+    "ciborium",
+    "ciborium-io",
+    "ciborium-ll",
+    "cmov",
+    "const-oid",
+    "cpubits",
+    "cpufeatures",
+    "crypto-bigint",
+    "crypto-common",
+    "ctutils",
+    "curve25519-dalek",
+    "curve25519-dalek-derive",
+    "der",
+    "digest",
+    "ecdsa",
+    "ed25519",
+    "ed25519-dalek",
+    "elliptic-curve",
+    "ff",
+    "getrandom",
+    "group",
+    "half",
+    "hmac",
+    "hybrid-array",
+    "itoa",
+    "keccak",
+    "libc",
+    "memchr",
+    "mixtape-core",
+    "mixtape-verify",
+    "ml-dsa",
+    "module-lattice",
+    "num-traits",
+    "p256",
+    "primefield",
+    "primeorder",
+    "proc-macro2",
+    "quote",
+    "rand_core",
+    "rfc6979",
+    "rustc_version",
+    "sec1",
+    "semver",
+    "serde",
+    "serde_core",
+    "serde_derive",
+    "serde_json",
+    "sha2",
+    "shake",
+    "signature",
+    "spki",
+    "sponge-cursor",
+    "subtle",
+    "syn",
+    "thiserror",
+    "thiserror-impl",
+    "typenum",
+    "unicode-ident",
+    "wnaf",
+    "zerocopy",
+    "zerocopy-derive",
+    "zeroize",
+    "zmij",
+];
+
+/// Hub-only encryption and archive crates that `mixtape-client` (`mxtp`) must never pull in.
+const CLIENT_FORBIDDEN: &[&str] = &["age", "age-core", "flate2", "ml-kem", "scrypt"];
+
+fn shipped_deps(crate_name: &str) -> BTreeSet<String> {
     let output = Command::new(env!("CARGO"))
-        .args(["metadata", "--format-version", "1", "--locked"])
+        .args([
+            "tree", "--locked", "-p", crate_name, "-e", "no-dev", "--prefix", "none",
+        ])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
-        .expect("run cargo metadata");
+        .unwrap_or_else(|e| panic!("run cargo tree for {crate_name}: {e}"));
     assert!(
         output.status.success(),
-        "cargo metadata failed: {}",
+        "cargo tree for {crate_name} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let meta: Value = serde_json::from_slice(&output.stdout).expect("parse cargo metadata");
+    let stdout = String::from_utf8(output.stdout).expect("cargo tree output is UTF-8");
+    let deps: BTreeSet<String> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('['))
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        deps.contains(crate_name),
+        "cargo tree output for {crate_name} didn't include itself: {deps:?}"
+    );
+    deps
+}
 
-    let name_of = |id: &str| -> String {
-        meta["packages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["id"] == id)
-            .map(|p| p["name"].as_str().unwrap().to_owned())
-            .unwrap()
-    };
-    let nodes = meta["resolve"]["nodes"].as_array().unwrap();
-    let root = meta["packages"]
-        .as_array()
-        .unwrap()
+fn assert_allowlist(crate_name: &str, allowed: &[&str]) {
+    let deps = shipped_deps(crate_name);
+    let unexpected: Vec<&String> = deps
         .iter()
-        .find(|p| p["name"] == "mixtape-core")
-        .map(|p| p["id"].as_str().unwrap().to_owned())
-        .unwrap();
-
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let node = nodes.iter().find(|n| n["id"] == id.as_str()).unwrap();
-        for dep in node["deps"].as_array().unwrap() {
-            let shipped = dep["dep_kinds"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|k| k["kind"] != "dev");
-            if shipped {
-                stack.push(dep["pkg"].as_str().unwrap().to_owned());
-            }
-        }
-    }
-
-    let unexpected: Vec<String> = seen
-        .iter()
-        .map(|id| name_of(id))
-        .filter(|name| !ALLOWED.contains(&name.as_str()))
+        .filter(|name| !allowed.contains(&name.as_str()))
         .collect();
     assert!(
         unexpected.is_empty(),
-        "mixtape-core gained dependencies outside its allowlist: {unexpected:?}"
+        "{crate_name} gained dependencies outside its allowlist: {unexpected:?}"
+    );
+}
+
+#[test]
+fn core_depends_only_on_allowlisted_crates() {
+    assert_allowlist("mixtape-core", CORE_ALLOWED);
+}
+
+#[test]
+fn harness_depends_only_on_allowlisted_crates() {
+    assert_allowlist("mixtape-harness", HARNESS_ALLOWED);
+}
+
+#[test]
+fn verify_depends_only_on_allowlisted_crates() {
+    assert_allowlist("mixtape-verify", VERIFY_ALLOWED);
+}
+
+#[test]
+fn client_never_pulls_in_hub_only_crates() {
+    let deps = shipped_deps("mixtape-client");
+    let forbidden: Vec<&&str> = CLIENT_FORBIDDEN
+        .iter()
+        .filter(|name| deps.contains(**name))
+        .collect();
+    assert!(
+        forbidden.is_empty(),
+        "mixtape-client pulled in forbidden hub-only crates: {forbidden:?}"
     );
 }

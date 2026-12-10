@@ -19,7 +19,7 @@ import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
 import { git, sandboxEnv } from "../../lib/world.mjs";
 import { atHead, lastCommit } from "../../lib/catalog.mjs";
 import { githubEnv, serveGitHub } from "../../lib/github.mjs";
-import { press, remoteHead } from "../../lib/library.mjs";
+import { expectPushed, press } from "../../lib/library.mjs";
 import { noSideScroll, taps } from "../../lib/day.mjs";
 
 const md = (name, lines) => `---\nname: ${name}\ndescription: ${name} from acme\n---\n${lines.join("\n")}\n`;
@@ -168,7 +168,7 @@ test("Update all: unticked and unsafe rows are skipped, every row after them sti
   expect(commits).toHaveLength(1);
   const files = git(world, world.knowledge, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean).sort();
   expect(files).toEqual(["skills/layout/SKILL.md", "skills/notes/SKILL.md", "skills/tone/SKILL.md"]);
-  await expect.poll(() => remoteHead(world, "Knowledge"), { message: "sent", timeout: 15_000 }).toBe(git(world, world.knowledge, "rev-parse", "HEAD"));
+  await expectPushed(world, git(world, world.knowledge, "rev-parse", "HEAD"));
   expect(atHead(world, world.knowledge, "skills/tone/SKILL.md")).toContain("Write plainly and briefly.");
   expect(atHead(world, world.knowledge, "skills/notes/SKILL.md")).toContain("Take short notes.");
   expect(atHead(world, world.knowledge, "skills/layout/SKILL.md"), "both edits kept").toContain("ONE (mine)");
@@ -252,7 +252,7 @@ test("a clash settled the other way: Use the new version replaces the owner's li
   expect(commit.subject).toBe("Update clash-b from acme/skills");
   expect(commit.files).toEqual(["skills/clash-b/SKILL.md"]);
   expect(atHead(world, world.knowledge, "skills/clash-b/SKILL.md")).toBe(V2["skills/clash-b/SKILL.md"].trimEnd());
-  expect(remoteHead(world, "Knowledge")).toBe(commit.sha);
+  await expectPushed(world, commit.sha);
   expect(lock(world)["clash-b"].skillFolderHash).toBe(world.v2("clash-b"));
 });
 

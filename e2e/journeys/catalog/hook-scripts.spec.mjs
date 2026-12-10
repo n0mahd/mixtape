@@ -12,8 +12,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine, sandboxEnv } from "../../lib/world.mjs";
-import { SNAPSHOT_TTL_MS, atHead, lastCommit } from "../../lib/catalog.mjs";
-import { agentsOnHub, press, write } from "../../lib/library.mjs";
+import { atHead, lastCommit } from "../../lib/catalog.mjs";
+import { agentsOnHub, expectPushed, press, write } from "../../lib/library.mjs";
 import { mxtp, commitFiles, installHarnesses, pairMachine, sendNow } from "../../lib/distribute.mjs";
 
 const GUARD = "bash ~/.claude/hooks/guard.sh";
@@ -58,7 +58,7 @@ test("a hook brought in before is flagged, skipped where its script is missing, 
   commitFiles(world, world.knowledge, { "hooks/legacy/hook.toml": legacyToml, "hooks/legacy/run.sh": wrapper(LEGACY) }, "Old wrapper");
   fs.chmodSync(path.join(world.knowledge, "hooks/legacy/run.sh"), 0o755);
   git(world, world.knowledge, "commit", "-q", "-am", "Runnable");
-  await owner.waitForTimeout(SNAPSHOT_TTL_MS);
+  await expectPushed(world, lastCommit(world, world.knowledge).sha);
 
   laptop = machine(world, "laptop-hooks");
   installHarnesses(laptop, ["claude"]);
@@ -73,6 +73,12 @@ test("a hook brought in before is flagged, skipped where its script is missing, 
   expect(installed(laptop, "legacy"), "not installed where its script is missing").toBeNull();
 
   // Home's To Review offers the one-time repair.
+  await expect
+    .poll(async () => (await (await owner.request.get("/")).text()).includes('data-repair="legacy"'), {
+      timeout: 10_000,
+      intervals: [100, 200, 500],
+    })
+    .toBe(true);
   await owner.goto("/");
   const row = owner.locator("[data-repair='legacy']");
   await expect(row).toContainText("legacy calls a script outside Mixtape");
