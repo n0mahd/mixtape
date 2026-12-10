@@ -30,6 +30,9 @@ use crate::json_store::JsonFile;
 
 /// The file in the hub's state folder.
 pub(crate) const FILE: &str = "proposals.json";
+/// `client_id` prefix for agent-staged proposals (MCP `/gateway/mixtape` and OAuth `/mcp`),
+/// exempt from `forget_unpaired` and bounded separately by [`proposal::MAX_OPEN_AGENT`].
+pub(crate) const AGENT_CLIENT_PREFIX: &str = "agent:";
 /// Decided proposals whose status is kept for machines to read, at most.
 pub(crate) const KEEP_DECIDED: usize = 100;
 /// How long a decided proposal's status is kept (30 days).
@@ -53,11 +56,24 @@ pub(crate) struct Stored {
     pub decided_at: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
-    /// What the machine sent. Once decided, its files are dropped.
+    /// True when staged by an agent via MCP (`propose_hook`) rather than a paired machine sync.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_proposed: bool,
+    /// For a hook proposal editing an existing hook: the live hook's [`hook_files::Loaded::base`]
+    /// fingerprint at submission time, so approval refuses concurrent edits cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_base: Option<String>,
+    /// What the machine or agent sent. Once decided, its files are dropped.
     pub proposal: NewProposal,
 }
 
 impl Stored {
+    /// Whether this proposal was staged by an agent (MCP `/gateway/mixtape` or OAuth `/mcp`)
+    /// rather than a paired machine's `mxtp` client.
+    pub(crate) fn is_agent(&self) -> bool {
+        self.agent_proposed || self.client_id.starts_with(AGENT_CLIENT_PREFIX)
+    }
+
     pub(crate) fn status(&self) -> Status {
         Status {
             key: self.proposal.key.clone(),
@@ -204,6 +220,8 @@ impl Proposals {
             state: Stage::Waiting,
             decided_at: None,
             note: String::new(),
+            agent_proposed: false,
+            hook_base: None,
             proposal: p,
         };
         let status = stored.status();
@@ -212,6 +230,65 @@ impl Proposals {
         self.save(&mut next, now).map_err(Refusal::Failed)?;
         *list = next;
         Ok((status, true))
+    }
+
+    /// Stages an agent-submitted proposal (e.g. `propose_hook` over `/gateway/mixtape` or
+    /// remote OAuth `/mcp`) outside git in `<state>/proposals.json` (mode `0600`).
+    ///
+    /// Carries distinct agent provenance exempt from `forget_unpaired` and enforces the
+    /// bounded [`proposal::MAX_OPEN_AGENT`] open cap alongside [`proposal::MAX_OPEN`].
+    /// Retrying the exact same waiting proposal key from the same caller returns the
+    /// existing waiting proposal (`false`).
+    pub(crate) fn submit_agent(
+        &self,
+        machine: &str,
+        p: NewProposal,
+        hook_base: Option<String>,
+        now: u64,
+    ) -> Result<(Stored, bool), Refusal> {
+        let client_id = format!("{AGENT_CLIENT_PREFIX}{machine}");
+        let mut list = self.lock();
+        if let Some(s) = list.iter().find(|s| {
+            s.state == Stage::Waiting
+                && s.is_agent()
+                && s.client_id == client_id
+                && s.proposal.key == p.key
+        }) {
+            return Ok((s.clone(), false));
+        }
+        validate(&p).map_err(Refusal::Rule)?;
+        let waiting = |s: &&Stored| s.state == Stage::Waiting;
+        let agent_open = list.iter().filter(waiting).filter(|s| s.is_agent()).count();
+        if agent_open >= proposal::MAX_OPEN_AGENT {
+            return Err(Refusal::Full(format!(
+                "{} agent proposals are already waiting for owner review; ask the owner to approve or reject them before proposing more",
+                proposal::MAX_OPEN_AGENT
+            )));
+        }
+        if list.iter().filter(waiting).count() >= proposal::MAX_OPEN {
+            return Err(Refusal::Full(format!(
+                "{} proposals are waiting for the owner; try again once they decide",
+                proposal::MAX_OPEN
+            )));
+        }
+        let stored = Stored {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            client_id,
+            machine: machine.to_owned(),
+            user: "agent".to_owned(),
+            received_at: now,
+            state: Stage::Waiting,
+            decided_at: None,
+            note: String::new(),
+            agent_proposed: true,
+            hook_base,
+            proposal: p,
+        };
+        let mut next = list.clone();
+        next.push(stored.clone());
+        self.save(&mut next, now).map_err(Refusal::Failed)?;
+        *list = next;
+        Ok((stored, true))
     }
 
     /// What became of `client_id`'s proposals, oldest first.
@@ -223,11 +300,15 @@ impl Proposals {
             .collect()
     }
 
-    /// Proposals waiting for the owner from clients still paired, oldest first.
+    /// Proposals waiting for the owner from clients still paired plus agent-staged proposals,
+    /// oldest first.
     pub(crate) fn waiting(&self, paired: &[Client]) -> Vec<Stored> {
         self.lock()
             .iter()
-            .filter(|s| s.state == Stage::Waiting && paired.iter().any(|c| c.id == s.client_id))
+            .filter(|s| {
+                s.state == Stage::Waiting
+                    && (s.is_agent() || paired.iter().any(|c| c.id == s.client_id))
+            })
             .cloned()
             .collect()
     }
@@ -281,18 +362,19 @@ impl Proposals {
     }
 
     /// Drops the proposals of clients no longer paired (their machine was removed), files
-    /// and all. Writes only when there were some.
+    /// and all, while always retaining agent-staged proposals (bounded by
+    /// [`proposal::MAX_OPEN_AGENT`]). Writes only when there were some.
     pub(crate) fn forget_unpaired(&self, paired: &[Client], now: u64) {
         let mut list = self.lock();
         if list
             .iter()
-            .all(|s| paired.iter().any(|c| c.id == s.client_id))
+            .all(|s| s.is_agent() || paired.iter().any(|c| c.id == s.client_id))
         {
             return;
         }
         let mut next: Vec<Stored> = list
             .iter()
-            .filter(|s| paired.iter().any(|c| c.id == s.client_id))
+            .filter(|s| s.is_agent() || paired.iter().any(|c| c.id == s.client_id))
             .cloned()
             .collect();
         match self.save(&mut next, now) {
@@ -540,6 +622,8 @@ mod tests {
                 state: Stage::Approved,
                 decided_at: Some(i as u64),
                 note: String::new(),
+                agent_proposed: false,
+                hook_base: None,
                 proposal: note(&hex(i), "a", "A"),
             })
             .collect();
@@ -551,5 +635,89 @@ mod tests {
             !list.iter().any(|s| s.id == hex(1)),
             "the oldest decided goes"
         );
+    }
+
+    fn hook_proposal(key: &str, name: &str) -> NewProposal {
+        NewProposal {
+            key: key.to_owned(),
+            kind: Kind::Hook,
+            name: name.to_owned(),
+            files: vec![
+                File {
+                    path: "hook.toml".to_owned(),
+                    content: base64::engine::general_purpose::STANDARD.encode(
+                        "description = \"Guard\"\nevent = \"pre-tool-use\"\nrun = \"run.sh\"\n",
+                    ),
+                    executable: false,
+                },
+                File {
+                    path: "run.sh".to_owned(),
+                    content: base64::engine::general_purpose::STANDARD
+                        .encode("#!/bin/sh\nexit 0\n"),
+                    executable: true,
+                },
+            ],
+            base: None,
+            found: "Proposed via MCP propose_hook".to_owned(),
+            project: None,
+        }
+    }
+
+    #[test]
+    fn agent_proposals_survive_forget_unpaired_and_enforce_open_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Proposals::open(dir.path());
+        let laptop = client("c1");
+        store.submit(&laptop, note(&hex(1), "a", "A"), 10).unwrap();
+
+        let (oauth_staged, is_new) = store
+            .submit_agent(
+                "oauth:ChatGPT",
+                hook_proposal(&hex(100), "oauth-hook"),
+                None,
+                15,
+            )
+            .unwrap();
+        assert!(is_new);
+        assert!(oauth_staged.is_agent());
+        assert_eq!(oauth_staged.client_id, "agent:oauth:ChatGPT");
+
+        // Exact retry from the same caller is idempotent and does not consume another slot.
+        let (retry, retry_new) = store
+            .submit_agent(
+                "oauth:ChatGPT",
+                hook_proposal(&hex(100), "oauth-hook"),
+                None,
+                16,
+            )
+            .unwrap();
+        assert!(!retry_new);
+        assert_eq!(retry.id, oauth_staged.id);
+
+        // Unpairing every paired client drops machine proposals but retains agent proposals.
+        store.forget_unpaired(&[], 20);
+        let waiting = store.waiting(&[]);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].id, oauth_staged.id);
+
+        // Enforce strict bounded open cap (MAX_OPEN_AGENT).
+        for i in 1..proposal::MAX_OPEN_AGENT {
+            store
+                .submit_agent(
+                    "laptop",
+                    hook_proposal(&hex(200 + i), &format!("hook-{i}")),
+                    None,
+                    30 + i as u64,
+                )
+                .unwrap();
+        }
+        let full = store.submit_agent("laptop", hook_proposal(&hex(999), "too-many"), None, 100);
+        assert!(matches!(full, Err(Refusal::Full(_))), "{full:?}");
+
+        let file = dir.path().join(FILE);
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&file).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

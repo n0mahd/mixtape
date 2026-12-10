@@ -67,6 +67,9 @@ pub(crate) fn done_text(code: &str) -> Option<String> {
             }
             "theirs" => "Mixtape now holds this machine's copy.",
             "proposal" => "It's in Mixtape now, and reaches your machines with the next update.",
+            "proposal-paused" => {
+                "Approved and paused in Mixtape; enable it on Hooks whenever you're ready."
+            }
             "declined" => "Declined. That machine won't offer it again unless it changes.",
             _ => return None,
         }

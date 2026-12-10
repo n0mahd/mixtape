@@ -9,25 +9,33 @@
 //! sending (`review`, decision 0040) lists it with its script, since it reads hooks from
 //! the commits the update pins: nothing here needs to tell it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use mixtape_core::catalog::HookEvent;
 use mixtape_core::catalog::edit::RepoKind;
 use mixtape_core::catalog::hook_command::{OWN_FOLDER, plain_file_name};
 use mixtape_core::catalog::secret::{looks_secret, secret_line};
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
+use mixtape_core::proposal::{self, File as ProposalFile, Kind, NewProposal};
+use mixtape_core::scan::{self, Format};
 use mixtape_fs::hook_files::{self, Fields, MANIFEST};
 use mixtape_fs::library::{self, Tree, TreeFile};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::change::{self, Actor, Apply, RepoChange};
+use crate::core_mcp::ToolOutcome;
 use crate::core_mcp::write::{WriteResult, change_refusal, done, refuse};
 use crate::import::{Plan, Write};
+use crate::proposals::Refusal as ProposalRefusal;
 
 /// The wrapper a CLI-written hook's manifest runs; it execs the carried script.
 const RUN_SH: &str = "run.sh";
+/// Maximum carried helper files allowed in one staged hook proposal.
+const MAX_PROPOSED_HELPER_FILES: usize = 20;
 
 /// What the owner typed: the manifest's fields and the script's text.
 #[derive(Clone, Debug)]
@@ -565,6 +573,377 @@ pub(crate) async fn upsert_hook(s: &AppState, actor: Actor<'_>, args: Value) -> 
     match change::commit_as(s, actor, repos, apply).await {
         Ok(outcome) => done(outcome, "knowledge", &files),
         Err(e) => Err(change_refusal(e)),
+    }
+}
+
+// ---------------------------------------------------------------- MCP propose_hook
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedHookFile {
+    path: String,
+    content: String,
+    #[serde(default)]
+    executable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeHookArgs {
+    name: String,
+    #[serde(default)]
+    scope: Option<String>,
+    event: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    matcher: Option<String>,
+    #[serde(default)]
+    timeout: Option<u32>,
+    #[serde(default)]
+    harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    machines: Option<Vec<String>>,
+    #[serde(default)]
+    script: Option<String>,
+    #[serde(default)]
+    run_sh: Option<String>,
+    #[serde(default)]
+    files: Vec<ProposedHookFile>,
+}
+
+struct PreparedHookProposal {
+    slug: Slug,
+    proposal: NewProposal,
+    hook_base: Option<String>,
+    file_names: Vec<String>,
+    scanner_warnings: Vec<Value>,
+}
+
+type StagedFile = (String, String, bool);
+type HookProposalErr = (&'static str, String);
+
+fn validate_proposed_helper_files(
+    run: &str,
+    base_bytes: usize,
+    files: Vec<ProposedHookFile>,
+) -> Result<Vec<StagedFile>, HookProposalErr> {
+    if files.len() > MAX_PROPOSED_HELPER_FILES {
+        return Err((
+            "invalid input",
+            format!(
+                "At most {MAX_PROPOSED_HELPER_FILES} carried helper files can be proposed with a hook."
+            ),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    seen.insert(MANIFEST.to_lowercase());
+    seen.insert(run.to_lowercase());
+    let mut total_bytes = base_bytes;
+    let mut carried = Vec::with_capacity(files.len());
+    for f in files {
+        let path = f.path.trim().to_owned();
+        proposal::check_path(&path).map_err(|e| ("invalid input", e.to_string()))?;
+        if !seen.insert(path.to_lowercase()) {
+            return Err((
+                "invalid input",
+                format!(
+                    "Duplicate or reserved file path {path:?} (hook.toml and {run} are generated from the hook fields and script)."
+                ),
+            ));
+        }
+        let mut text = mixtape_core::catalog::edit::prepare(&f.content, false)
+            .map_err(|e| ("invalid input", format!("Invalid content for {path}: {e}.")))?;
+        if text.contains('\0') {
+            return Err((
+                "invalid input",
+                format!("{path} holds a NUL character; it must be plain text."),
+            ));
+        }
+        if f.executable {
+            text = plain_script(&text);
+            hook_files::check_script(&text)
+                .map_err(|e| ("invalid input", format!("{path}: {e}")))?;
+        }
+        if text.len() as u64 > hook_files::MAX_BYTES {
+            return Err((
+                "invalid input",
+                format!("{path} exceeds {} KB.", hook_files::MAX_BYTES / 1024),
+            ));
+        }
+        if let Some(line) = secret_line(&text) {
+            return Err((
+                "secret detected",
+                format!(
+                    "Line {line} of {path} looks like a key, token or password; secrets never go in git. Read it from an environment variable instead."
+                ),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(text.len());
+        if total_bytes > proposal::MAX_BYTES {
+            return Err((
+                "invalid input",
+                "The hook proposal's files come to more than 1 MB.".to_owned(),
+            ));
+        }
+        carried.push((path, text, f.executable));
+    }
+    Ok(carried)
+}
+
+fn package_hook_proposal(
+    slug: Slug,
+    hook_base: Option<String>,
+    raw_files: Vec<(String, String, bool)>,
+) -> PreparedHookProposal {
+    let mut scanner_warnings = Vec::new();
+    let mut hash_input = format!("hook\0{slug}\0");
+    let mut encoded_files = Vec::with_capacity(raw_files.len());
+    let mut file_names = Vec::with_capacity(raw_files.len());
+    for (path, text, executable) in raw_files {
+        for flag in scan::scan(&text, Format::of(&path)) {
+            scanner_warnings.push(json!({
+                "file": path,
+                "line": flag.line,
+                "label": flag.label,
+                "reason": flag.reason,
+            }));
+        }
+        hash_input.push_str(&path);
+        hash_input.push('\0');
+        hash_input.push(if executable { '1' } else { '0' });
+        hash_input.push('\0');
+        hash_input.push_str(&text);
+        hash_input.push('\0');
+        file_names.push(path.clone());
+        encoded_files.push(ProposalFile {
+            path,
+            content: base64::engine::general_purpose::STANDARD.encode(text.as_bytes()),
+            executable,
+        });
+    }
+
+    let key = mixtape_fs::edit::content_hash(&hash_input)[..32].to_owned();
+    let proposal = NewProposal {
+        key,
+        kind: Kind::Hook,
+        name: slug.to_string(),
+        files: encoded_files,
+        base: None,
+        found: "Proposed via MCP propose_hook".to_owned(),
+        project: None,
+    };
+
+    PreparedHookProposal {
+        slug,
+        proposal,
+        hook_base,
+        file_names,
+        scanner_warnings,
+    }
+}
+
+fn resolve_proposed_script(
+    script: Option<String>,
+    run_sh: Option<String>,
+) -> Result<String, HookProposalErr> {
+    match (script, run_sh) {
+        (Some(s), None) | (None, Some(s)) => Ok(s),
+        (Some(a), Some(b)) if a == b => Ok(a),
+        (Some(_), Some(_)) => Err((
+            "invalid input",
+            "Pass the hook script in either `script` or `run_sh`, not two different values."
+                .to_owned(),
+        )),
+        (None, None) => Err((
+            "invalid input",
+            "Pass the hook script in `script` (or `run_sh`).".to_owned(),
+        )),
+    }
+}
+
+/// Validates and packages an agent's `propose_hook` request into a non-executable staged
+/// [`NewProposal`] without touching git or live hook folders.
+fn prepare_hook_proposal(
+    knowledge: &Path,
+    args: ProposeHookArgs,
+) -> Result<PreparedHookProposal, HookProposalErr> {
+    let scope_raw = args.scope.as_deref().map_or("global", str::trim);
+    if !scope_raw.is_empty() && !scope_raw.eq_ignore_ascii_case("global") {
+        return Err((
+            "invalid input",
+            "Staged hook proposals support \"global\" hooks only; project hooks live in <project>/.agents/hooks/ inside the project repository."
+                .to_owned(),
+        ));
+    }
+    let slug = Slug::new(args.name.trim()).map_err(|_| {
+        (
+            "invalid input",
+            "Hook name must be lowercase a-z, 0-9 and single hyphens.".to_owned(),
+        )
+    })?;
+    let event = args
+        .event
+        .trim()
+        .parse::<HookEvent>()
+        .map_err(|m| ("invalid input", m))?;
+    let script_raw = resolve_proposed_script(args.script, args.run_sh)?;
+
+    let rel_folder = hook_files::folder_rel(&slug);
+    let existing = if std::fs::symlink_metadata(knowledge.join(&rel_folder)).is_ok() {
+        Some(hook_files::read(knowledge, &slug).map_err(|why| ("refused", why))?)
+    } else {
+        None
+    };
+
+    let run = existing
+        .as_ref()
+        .map_or_else(|| RUN_SH.to_owned(), |l| l.manifest.run.clone());
+    let replaces = existing.as_ref().and_then(|l| l.manifest.replaces.clone());
+    let hook_base = existing.as_ref().map(|l| l.base.clone());
+
+    let description = args
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+        .or_else(|| existing.as_ref().map(|l| l.manifest.description.clone()))
+        .unwrap_or_else(|| format!("Hook {slug}"));
+    if looks_secret(&description) {
+        return Err((
+            "secret detected",
+            "Description looks like a secret; secrets never go in git.".to_owned(),
+        ));
+    }
+    let matcher = args
+        .matcher
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    if matcher.as_deref().is_some_and(looks_secret) {
+        return Err((
+            "secret detected",
+            "Matcher looks like a secret; secrets never go in git.".to_owned(),
+        ));
+    }
+    let harnesses = parse_hook_harnesses(args.harnesses)?;
+    let machines = match args.machines {
+        Some(list) => parse_hook_machines(Some(list))?,
+        None => existing.as_ref().and_then(|l| l.manifest.machines.clone()),
+    };
+
+    let prepared_script = mixtape_core::catalog::edit::prepare(&script_raw, false)
+        .map_err(|e| ("invalid input", format!("Invalid script: {e}.")))?;
+    let input = HookInput {
+        fields: Fields {
+            description,
+            event,
+            matcher,
+            run: run.clone(),
+            timeout: args.timeout,
+            harnesses,
+            replaces,
+            machines,
+            enabled: true,
+        },
+        script: prepared_script,
+    };
+    let (manifest_toml, script_content) = checked(&input).map_err(|r| {
+        let reason = if r.secret {
+            "secret detected"
+        } else {
+            "invalid input"
+        };
+        (reason, r.message)
+    })?;
+
+    let carried = validate_proposed_helper_files(
+        &run,
+        manifest_toml.len() + script_content.len(),
+        args.files,
+    )?;
+    let mut raw_files = Vec::with_capacity(2 + carried.len());
+    raw_files.push((MANIFEST.to_owned(), manifest_toml, false));
+    raw_files.push((run, script_content, true));
+    raw_files.extend(carried);
+
+    Ok(package_hook_proposal(slug, hook_base, raw_files))
+}
+
+/// Stages a new hook or an edit to an existing Global hook in `<state_dir>/proposals.json`
+/// (mode `0600`, out of git, non-executable) for explicit owner passkey approval.
+pub(crate) async fn propose_hook(s: &AppState, machine: &str, args: Value) -> ToolOutcome {
+    let Some(w) = s.writer.clone() else {
+        return ToolOutcome::err("read-only hub", "This hub is read-only.");
+    };
+    let args: ProposeHookArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
+    };
+    let knowledge = s.sources.knowledge.clone();
+    let prepared =
+        match tokio::task::spawn_blocking(move || prepare_hook_proposal(&knowledge, args)).await {
+            Ok(Ok(p)) => p,
+            Ok(Err((reason, msg))) => return ToolOutcome::err(reason, msg),
+            Err(_) => {
+                return ToolOutcome::err(
+                    "internal error",
+                    "Preparing the hook proposal stopped unexpectedly.",
+                );
+            }
+        };
+    let is_edit = prepared.hook_base.is_some();
+    let now = crate::clients::now();
+    let writer = std::sync::Arc::clone(&w);
+    let caller = machine.to_owned();
+    let proposal = prepared.proposal;
+    let hook_base = prepared.hook_base;
+    let staged = tokio::task::spawn_blocking(move || {
+        writer
+            .proposals
+            .submit_agent(&caller, proposal, hook_base, now)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(ProposalRefusal::Failed(
+            "the hub stopped keeping the proposal".to_owned(),
+        ))
+    });
+    match staged {
+        Ok((stored, is_new)) => {
+            if is_new {
+                s.ui_events.bump();
+            }
+            let origin = w.origin().trim_end_matches('/');
+            let review_url = format!("{origin}/hooks#hook-proposals");
+            let proposals_url = format!("{origin}/proposals");
+            let action = if is_edit { "edit" } else { "create" };
+            let next_step = format!(
+                "Staged hook {} ({action}) for owner review — not committed, executable, or synced yet. Ask the owner to inspect and approve it with their passkey at {review_url} (or {proposals_url}).",
+                prepared.slug
+            );
+            ToolOutcome::ok(json!({
+                "proposal_id": stored.id,
+                "status": "pending_owner_review",
+                "action": action,
+                "duplicate": !is_new,
+                "hook_name": prepared.slug.as_str(),
+                "goes_to": format!("hooks/{}", prepared.slug),
+                "files": prepared.file_names,
+                "scanner_warnings": prepared.scanner_warnings,
+                "review_url": review_url,
+                "proposals_url": proposals_url,
+                "next_step": next_step,
+            }))
+        }
+        Err(ProposalRefusal::Rule(why)) => ToolOutcome::err("invalid input", why),
+        Err(ProposalRefusal::Full(why)) => ToolOutcome::err("proposal queue full", why),
+        Err(ProposalRefusal::Failed(why)) => {
+            tracing::warn!("couldn't stage hook proposal: {why}");
+            ToolOutcome::err("failed", "The hub couldn't stage the hook proposal.")
+        }
     }
 }
 

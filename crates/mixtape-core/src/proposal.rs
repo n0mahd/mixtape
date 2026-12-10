@@ -27,6 +27,8 @@ pub const MAX_PATH: usize = 255;
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
 /// Proposals one paired login may have waiting.
 pub const MAX_OPEN_PER_LOGIN: usize = 20;
+/// Agent-staged proposals (across MCP / OAuth callers) that may wait at once.
+pub const MAX_OPEN_AGENT: usize = 20;
 /// Proposals the hub keeps waiting across every login.
 pub const MAX_OPEN: usize = 200;
 /// Characters in the "where it was found" line.

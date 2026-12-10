@@ -9,24 +9,115 @@
 //! waits for a passkey tap. Nothing here pushes or signs by itself.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 
 use axum::Form;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
+use mixtape_core::catalog::HookManifest;
 use mixtape_core::catalog::edit::RepoKind;
-use mixtape_core::kernel::Scope;
+use mixtape_core::kernel::{Scope, Slug};
 use mixtape_core::proposal::{self, Kind, State as Stage};
 use mixtape_core::scan::{self, Format};
 use mixtape_core::untrusted::{Markdown, Untrusted};
-use mixtape_fs::library::{Tree, TreeFile};
+use mixtape_fs::hook_files::{self, Fields, MANIFEST};
+use mixtape_fs::library::{self, Tree, TreeFile};
 
 use crate::AppState;
 use crate::auth::safe_next;
-use crate::change::{self, ChangeError, Owner};
+use crate::change::{self, Apply, ChangeError, Owner, RepoChange};
+use crate::hook_ops::{self, HookInput};
 use crate::import::{Plan, Write};
 use crate::proposals::Stored;
 use crate::views::{Notice, Risk};
+
+/// One line of a unified diff for a staged hook edit proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    /// `add`, `del`, `hunk` or `ctx`.
+    pub class: &'static str,
+    pub text: String,
+}
+
+fn unified_diff(old: Option<&[u8]>, new: &[u8]) -> Option<Vec<DiffLine>> {
+    const MAX_DIFF_BYTES: usize = 200 * 1024;
+    let old = old.unwrap_or_default();
+    if old.len() > MAX_DIFF_BYTES || new.len() > MAX_DIFF_BYTES {
+        return None;
+    }
+    let old_text = std::str::from_utf8(old).ok()?;
+    let new_text = std::str::from_utf8(new).ok()?;
+    let patch = diffy::create_patch(old_text, new_text).to_string();
+    Some(
+        patch
+            .lines()
+            .skip_while(|l| l.starts_with("---") || l.starts_with("+++"))
+            .map(|l| DiffLine {
+                class: match l.as_bytes().first() {
+                    Some(b'@') => "hunk",
+                    Some(b'+') => "add",
+                    Some(b'-') => "del",
+                    _ => "ctx",
+                },
+                text: l.to_owned(),
+            })
+            .collect(),
+    )
+}
+
+/// Prefix for single-use passkey confirmation grants approving a staged hook proposal.
+pub(crate) const CONFIRM_APPROVE_PREFIX: &str = "approve_proposal:";
+
+/// The confirmation action name bound to approving proposal `id`.
+#[must_use]
+pub(crate) fn confirm_approve_proposal(id: &str) -> String {
+    format!("{CONFIRM_APPROVE_PREFIX}{id}")
+}
+
+/// How an approved hook proposal is committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApproveMode {
+    /// Active immediately (`enabled` omitted / `true`).
+    Active,
+    /// Committed with `enabled = false`, paused until the owner enables it on `/hooks`.
+    Paused,
+}
+
+/// Unified diff for one file of a hook edit proposal against the live hook on disk.
+#[derive(Debug, Clone)]
+pub struct HookFileDiff {
+    pub path: String,
+    pub lines: Vec<DiffLine>,
+}
+
+/// Parsed hook metadata and diff details shown to the owner when reviewing a hook proposal.
+#[derive(Debug, Clone)]
+pub struct HookProposalView {
+    pub event: String,
+    pub event_id: String,
+    pub matcher: String,
+    pub timeout: String,
+    pub harnesses: String,
+    pub machines: String,
+    pub run: String,
+    pub is_edit: bool,
+    pub diffs: Vec<HookFileDiff>,
+    pub provenance: String,
+}
+
+/// Human-readable origin label for a proposal.
+pub(crate) fn provenance_label(stored: &Stored) -> String {
+    if stored.is_agent() {
+        if let Some(app) = stored.machine.strip_prefix("oauth:") {
+            format!("Agent via {app}")
+        } else {
+            format!("Agent on {}", stored.machine)
+        }
+    } else {
+        stored.machine.clone()
+    }
+}
 
 /// One waiting proposal, as the owner reviews it.
 #[derive(Debug, Clone)]
@@ -46,7 +137,7 @@ pub struct Row {
     pub found: String,
     /// Where it goes in Knowledge.
     pub dest: String,
-    /// From a markdown file's frontmatter.
+    /// From a markdown file's frontmatter, or `hook.toml`'s description for hooks.
     pub description: String,
     /// The main markdown file, rendered and sanitised.
     pub preview_html: String,
@@ -61,8 +152,10 @@ pub struct Row {
     pub replaces: bool,
     /// Why it can't be brought in as it is; empty when it can.
     pub blocked: String,
-    /// A hook or an edit: bringing it in always waits for a passkey tap.
+    /// A hook or an edit: bringing it in requires owner passkey confirmation.
     pub needs_tap: bool,
+    /// Parsed hook metadata and diffs when `kind == "hook"`.
+    pub hook: Option<HookProposalView>,
 }
 
 /// The proposals one page shows.
@@ -120,12 +213,46 @@ fn file_rel(p: &proposal::NewProposal) -> String {
 fn blocked(s: &AppState, stored: &Stored) -> Option<String> {
     let p = &stored.proposal;
     match p.kind {
-        Kind::Skill | Kind::Hook if exists(s, &proposal::destination(p)) => Some(format!(
+        Kind::Skill if exists(s, &proposal::destination(p)) => Some(format!(
             "Mixtape has a {} called {} already. Decline this, or rename it on {} and send it again.",
             p.kind.word(),
             p.name,
             stored.machine
         )),
+        Kind::Hook => {
+            if let Some(expected_base) = stored.hook_base.as_deref() {
+                let Ok(slug) = Slug::new(&p.name) else {
+                    return Some("That hook name isn't valid.".to_owned());
+                };
+                match hook_files::read(&s.sources.knowledge, &slug) {
+                    Ok(loaded) if loaded.base == expected_base => None,
+                    Ok(_) => Some(format!(
+                        "hooks/{} changed since this proposal was staged. Reject it and ask again, or edit the hook directly.",
+                        p.name
+                    )),
+                    Err(why) => Some(format!(
+                        "hooks/{} can no longer be updated ({why}). Reject this proposal.",
+                        p.name
+                    )),
+                }
+            } else if exists(s, &proposal::destination(p)) {
+                if stored.is_agent() {
+                    Some(format!(
+                        "Mixtape has a hook called {} already. Reject this proposal, or ask again to propose an edit to it.",
+                        p.name
+                    ))
+                } else {
+                    Some(format!(
+                        "Mixtape has a {} called {} already. Decline this, or rename it on {} and send it again.",
+                        p.kind.word(),
+                        p.name,
+                        stored.machine
+                    ))
+                }
+            } else {
+                None
+            }
+        }
         Kind::Edit => {
             let base = p.base.as_ref()?;
             let head = mixtape_git::Repo::open(&s.sources.knowledge)
@@ -140,6 +267,88 @@ fn blocked(s: &AppState, stored: &Stored) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn parse_staged_hook_manifest(manifest_str: &str, slug: &str) -> Result<HookManifest, String> {
+    if let Ok(m) = toml::from_str::<HookManifest>(manifest_str) {
+        return Ok(m);
+    }
+    let mut table: toml::Table = toml::from_str(manifest_str)
+        .map_err(|e| format!("hook.toml isn't valid: {}", e.message()))?;
+    table
+        .entry("description")
+        .or_insert_with(|| toml::Value::String(format!("Hook {slug}")));
+    let normalized = toml::to_string(&table).map_err(|e| e.to_string())?;
+    toml::from_str::<HookManifest>(&normalized)
+        .map_err(|e| format!("hook.toml isn't valid: {}", e.message()))
+}
+
+fn hook_view(
+    s: &AppState,
+    stored: &Stored,
+    files: &[(String, Vec<u8>, bool)],
+) -> Option<(String, HookProposalView)> {
+    if stored.proposal.kind != Kind::Hook {
+        return None;
+    }
+    let manifest_bytes = files
+        .iter()
+        .find(|(path, _, _)| path == MANIFEST)
+        .map(|(_, b, _)| b.as_slice())?;
+    let manifest_str = std::str::from_utf8(manifest_bytes).ok()?;
+    let manifest = parse_staged_hook_manifest(manifest_str, &stored.proposal.name).ok()?;
+    let is_edit = stored.hook_base.is_some();
+    let dest = proposal::destination(&stored.proposal);
+    let mut diffs = Vec::new();
+    if is_edit {
+        for (path, bytes, _) in files {
+            let old = held(s, &format!("{dest}/{path}"));
+            if old.as_deref() == Some(bytes.as_slice()) {
+                continue;
+            }
+            if let Some(lines) = unified_diff(old.as_deref(), bytes)
+                && !lines.is_empty()
+            {
+                diffs.push(HookFileDiff {
+                    path: path.clone(),
+                    lines,
+                });
+            }
+        }
+    }
+    let harnesses = match &manifest.harnesses {
+        Some(list) if !list.is_empty() => list
+            .iter()
+            .map(|k| k.display_name())
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "Every agent".to_owned(),
+    };
+    let matcher = match (&manifest.matcher, manifest.event.takes_matcher()) {
+        (Some(m), _) if !m.is_empty() => m.clone(),
+        (_, true) => "Any tool".to_owned(),
+        _ => String::new(),
+    };
+    let timeout = manifest
+        .timeout
+        .map_or_else(|| "Default".to_owned(), |t| format!("{t} s"));
+    let machines = manifest.machines.as_ref().map_or_default(|m| m.join(", "));
+    let summary = manifest.description.clone();
+    Some((
+        summary,
+        HookProposalView {
+            event: manifest.event.label().to_owned(),
+            event_id: manifest.event.id().to_owned(),
+            matcher,
+            timeout,
+            harnesses,
+            machines,
+            run: manifest.run,
+            is_edit,
+            diffs,
+            provenance: provenance_label(stored),
+        },
+    ))
 }
 
 fn row(s: &AppState, stored: &Stored) -> Row {
@@ -177,6 +386,14 @@ fn row(s: &AppState, stored: &Stored) -> Row {
             code.push((path.clone(), text.to_owned()));
         }
     }
+    let hook_info = hook_view(s, stored, &files);
+    if let Some((hook_desc, _)) = &hook_info
+        && desc.is_empty()
+    {
+        desc.clone_from(hook_desc);
+    }
+    let hook = hook_info.map(|(_, view)| view);
+    let is_hook_edit = hook.as_ref().is_some_and(|h| h.is_edit);
     let one_file = matches!(p.kind, Kind::Note | Kind::Subagent);
     let now = one_file.then(|| held(s, &file_rel(p))).flatten();
     let incoming = files.first().map(|(_, b, _)| b.as_slice());
@@ -213,7 +430,7 @@ fn row(s: &AppState, stored: &Stored) -> Row {
         },
         project,
         scope_label,
-        machine: stored.machine.clone(),
+        machine: provenance_label(stored),
         found: p.found.clone(),
         dest: if goes_to.is_empty() {
             "Knowledge".to_owned()
@@ -226,9 +443,10 @@ fn row(s: &AppState, stored: &Stored) -> Row {
         binary,
         risk: Risk::of(&flags),
         same,
-        replaces: one_file && now.is_some() && !same,
+        replaces: (one_file && now.is_some() && !same) || is_hook_edit,
         blocked: blocked(s, stored).unwrap_or_default(),
         needs_tap: matches!(p.kind, Kind::Hook | Kind::Edit),
+        hook,
     }
 }
 
@@ -266,6 +484,19 @@ pub(crate) fn for_memory(s: &AppState, scope: &Scope) -> FromMachines {
     }
 }
 
+/// Every waiting hook proposal (agent-staged and machine-sent), for `/hooks#hook-proposals`.
+pub(crate) fn for_hooks(s: &AppState) -> FromMachines {
+    FromMachines {
+        rows: waiting(s)
+            .iter()
+            .filter(|p| p.proposal.kind == Kind::Hook)
+            .map(|p| row(s, p))
+            .collect(),
+        back: "/hooks#hook-proposals".to_owned(),
+        all: false,
+    }
+}
+
 /// Every waiting proposal, notes included.
 pub(crate) fn for_page(s: &AppState) -> FromMachines {
     FromMachines {
@@ -275,11 +506,16 @@ pub(crate) fn for_page(s: &AppState) -> FromMachines {
     }
 }
 
-/// Home's To review lines: per machine, its notes (to Memory) and everything else (to the
-/// From your machines page).
+/// Home's To review lines: staged agent hook proposals (to `/hooks#hook-proposals`), plus per
+/// machine its notes (to Memory) and everything else (to `/proposals`).
 pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
+    let mut agent_hooks: Vec<Stored> = Vec::new();
     let mut by_machine: BTreeMap<String, (usize, BTreeMap<&'static str, usize>)> = BTreeMap::new();
     for p in waiting(s) {
+        if p.is_agent() && p.proposal.kind == Kind::Hook {
+            agent_hooks.push(p);
+            continue;
+        }
         let entry = by_machine.entry(p.machine.clone()).or_default();
         if p.proposal.kind == Kind::Note {
             entry.0 += 1;
@@ -288,6 +524,29 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
         }
     }
     let mut out = Vec::new();
+    if let [only] = agent_hooks.as_slice() {
+        let text = if only.hook_base.is_some() {
+            format!(
+                "Hook edit proposal {} waits for approval",
+                only.proposal.name
+            )
+        } else {
+            format!("Hook proposal {} waits for approval", only.proposal.name)
+        };
+        out.push(Notice {
+            text,
+            href: "/hooks#hook-proposals".to_owned(),
+            action: "Review",
+            category: crate::views::NoticeCategory::Incoming,
+        });
+    } else if !agent_hooks.is_empty() {
+        out.push(Notice {
+            text: format!("{} hook proposals wait for approval", agent_hooks.len()),
+            href: "/hooks#hook-proposals".to_owned(),
+            action: "Review",
+            category: crate::views::NoticeCategory::Incoming,
+        });
+    }
     for (machine, (notes, others)) in by_machine {
         if notes > 0 {
             out.push(Notice {
@@ -411,6 +670,11 @@ change::csrf_form! {
     pub(crate) struct DecideForm {
         #[serde(default)]
         back: String,
+        #[serde(default)]
+        grant: String,
+        /// For hook proposals: `"paused"` commits with `enabled = false`; `"enable"` or empty enables it.
+        #[serde(default)]
+        mode: String,
     }
 }
 
@@ -418,7 +682,7 @@ const GONE: &str = "That proposal isn't waiting any more. Reload the page.";
 
 fn back_to(back: &str) -> String {
     let next = safe_next(back);
-    if next.starts_with("/memory") || next.starts_with("/proposals") {
+    if next.starts_with("/memory") || next.starts_with("/proposals") || next.starts_with("/hooks") {
         next
     } else {
         "/memory#from-machines".to_owned()
@@ -504,6 +768,193 @@ fn plan(s: &AppState, stored: &Stored) -> Result<Plan, String> {
     })
 }
 
+struct HookApprovalPlan {
+    root: PathBuf,
+    slug: Slug,
+    rel: String,
+    expected_base: Option<String>,
+    fields: Fields,
+    manifest_toml: String,
+    script_text: String,
+    extras: Vec<(String, Vec<u8>, bool)>,
+    mode: ApproveMode,
+}
+
+fn hook_approval_apply(plan: HookApprovalPlan) -> Apply {
+    let HookApprovalPlan {
+        root,
+        slug,
+        rel,
+        expected_base,
+        fields,
+        manifest_toml,
+        script_text,
+        extras,
+        mode,
+    } = plan;
+    if let Some(expected_base) = expected_base {
+        let enabled = mode == ApproveMode::Active;
+        Box::new(move || {
+            let now = hook_files::read(&root, &slug)?;
+            if now.base != expected_base {
+                return Err(format!(
+                    "hooks/{slug} changed since this proposal was staged. Reject it and ask again, or edit the hook directly."
+                ));
+            }
+            let updated_fields = Fields {
+                run: now.manifest.run.clone(),
+                replaces: now.manifest.replaces.clone(),
+                enabled,
+                ..fields
+            };
+            let (final_manifest, final_script) = hook_ops::checked(&HookInput {
+                fields: updated_fields.clone(),
+                script: script_text,
+            })
+            .map_err(String::from)?;
+            let dir = hook_files::folder_rel(&slug);
+            let fail = |e: library::LibraryError| format!("{e}.");
+            library::write_file(
+                &root,
+                &format!("{dir}/{MANIFEST}"),
+                final_manifest.as_bytes(),
+            )
+            .map_err(fail)?;
+            library::write_file_mode(
+                &root,
+                &format!("{dir}/{}", updated_fields.run),
+                final_script.as_bytes(),
+                true,
+            )
+            .map_err(fail)?;
+            for (path, bytes, executable) in extras {
+                library::write_file_mode(&root, &format!("{dir}/{path}"), &bytes, executable)
+                    .map_err(fail)?;
+            }
+            Ok(())
+        })
+    } else {
+        let mut tree_files = vec![
+            TreeFile {
+                rel: PathBuf::from(MANIFEST),
+                bytes: manifest_toml.into_bytes(),
+                executable: false,
+            },
+            TreeFile {
+                rel: PathBuf::from(fields.run),
+                bytes: script_text.into_bytes(),
+                executable: true,
+            },
+        ];
+        for (path, bytes, executable) in extras {
+            tree_files.push(TreeFile {
+                rel: PathBuf::from(path),
+                bytes,
+                executable,
+            });
+        }
+        let tree = Tree {
+            files: tree_files,
+            skipped: Vec::new(),
+        };
+        Box::new(move || {
+            if std::fs::symlink_metadata(root.join(&rel)).is_ok() {
+                return Err(format!(
+                    "A hook called {slug} appeared meanwhile; reject this proposal or edit the existing hook."
+                ));
+            }
+            library::write_tree(&root, &rel, &tree).map_err(|e| format!("{e}."))
+        })
+    }
+}
+
+/// Plans committing a staged hook proposal (create or update) with `mode` (`Active` or `Paused`),
+/// preserving existing manifest metadata and conflict safety under the git lock.
+fn plan_hook_approval(
+    s: &AppState,
+    stored: &Stored,
+    mode: ApproveMode,
+) -> Result<(Vec<RepoChange>, Apply), String> {
+    crate::proposals::validate(&stored.proposal)?;
+    if let Some(why) = blocked(s, stored) {
+        return Err(why);
+    }
+    let p = &stored.proposal;
+    let slug = Slug::new(&p.name).map_err(|_| "That hook name isn't valid.".to_owned())?;
+    let files = stored.files()?;
+    let manifest_bytes = files
+        .iter()
+        .find(|(path, _, _)| path == MANIFEST)
+        .map(|(_, b, _)| b.as_slice())
+        .ok_or_else(|| "The hook proposal has no hook.toml.".to_owned())?;
+    let manifest_str = std::str::from_utf8(manifest_bytes)
+        .map_err(|_| "hook.toml isn't valid UTF-8.".to_owned())?;
+    let manifest = parse_staged_hook_manifest(manifest_str, slug.as_str())?;
+    hook_files::check_run(&manifest.run)?;
+    let run_name = manifest.run.clone();
+    let script_bytes = files
+        .iter()
+        .find(|(path, _, _)| path == &run_name)
+        .map(|(_, b, _)| b.as_slice())
+        .ok_or_else(|| format!("The hook proposal is missing its script {run_name}."))?;
+    let script_str =
+        std::str::from_utf8(script_bytes).map_err(|_| format!("{run_name} isn't valid UTF-8."))?;
+    let mut fields = Fields::of(&manifest);
+    fields.enabled = mode == ApproveMode::Active;
+    if fields.description.trim().is_empty() {
+        fields.description = format!("Hook {slug}");
+    }
+    let (manifest_toml, script_text) = hook_ops::checked(&HookInput {
+        fields: fields.clone(),
+        script: script_str.to_owned(),
+    })
+    .map_err(String::from)?;
+
+    let extras: Vec<(String, Vec<u8>, bool)> = files
+        .into_iter()
+        .filter(|(path, _, _)| path != MANIFEST && path != &run_name)
+        .collect();
+    let rel = hook_files::folder_rel(&slug);
+    let root = s.sources.knowledge.clone();
+    let suffix = if mode == ApproveMode::Paused {
+        " (paused)"
+    } else {
+        ""
+    };
+    let raw_message = if stored.hook_base.is_some() {
+        format!(
+            "Approve edit to hook {slug} from {}{suffix}",
+            provenance_label(stored)
+        )
+    } else if stored.is_agent() {
+        format!(
+            "Approve hook {slug} from {}{suffix}",
+            provenance_label(stored)
+        )
+    } else {
+        format!("Bring hook {slug} in from {}{suffix}", stored.machine)
+    };
+    let message = mixtape_git::with_proposal_trailer(&raw_message);
+    let repos = vec![RepoChange {
+        kind: RepoKind::Knowledge,
+        root: root.clone(),
+        paths: vec![PathBuf::from(&rel)],
+        message,
+    }];
+    let apply = hook_approval_apply(HookApprovalPlan {
+        root,
+        slug,
+        rel,
+        expected_base: stored.hook_base.clone(),
+        fields,
+        manifest_toml,
+        script_text,
+        extras,
+        mode,
+    });
+    Ok((repos, apply))
+}
+
 /// The waiting proposals as plain records for the CLI and the MCP server: what, from
 /// where, where it goes and whether it can come in. Never a file's content.
 pub(crate) fn listed(s: &AppState) -> Vec<serde_json::Value> {
@@ -517,6 +968,9 @@ pub(crate) fn listed(s: &AppState) -> Vec<serde_json::Value> {
                 "title": r.title,
                 "project": r.project,
                 "machine": r.machine,
+                "provenance": provenance_label(stored),
+                "agent_proposed": stored.is_agent(),
+                "is_edit": stored.hook_base.is_some(),
                 "goes_to": r.dest,
                 "description": r.description,
                 "flags": r.risk.lines(),
@@ -531,10 +985,24 @@ pub(crate) fn listed(s: &AppState) -> Vec<serde_json::Value> {
 
 /// Brings waiting proposal `id` into Knowledge as one commit by `actor`, then marks it
 /// brought in (its files dropped).
+///
+/// Unconditionally refuses `Actor::Agent` and `Actor::Cli` for [`Kind::Hook`] proposals:
+/// hooks require owner passkey confirmation in the hub browser.
 pub(crate) async fn approve_as(
     s: &AppState,
     actor: change::Actor<'_>,
     id: &str,
+) -> Result<change::Outcome, ChangeError> {
+    approve_with_mode(s, actor, id, ApproveMode::Active).await
+}
+
+/// Brings waiting proposal `id` into Knowledge as one commit by `actor` with `mode`
+/// (`Active` or `Paused` for hooks), then marks it approved and drops its staged files.
+pub(crate) async fn approve_with_mode(
+    s: &AppState,
+    actor: change::Actor<'_>,
+    id: &str,
+    mode: ApproveMode,
 ) -> Result<change::Outcome, ChangeError> {
     actor.authorise(s)?;
     let w = s.writer.clone().ok_or(ChangeError::ReadOnly)?;
@@ -542,17 +1010,41 @@ pub(crate) async fn approve_as(
         .proposals
         .get_waiting(id)
         .ok_or_else(|| ChangeError::Refused(GONE.to_owned()))?;
-    let plan = plan(s, &stored).map_err(ChangeError::Refused)?;
-    let (repos, apply) = crate::import::to_change(vec![plan]);
+    if stored.proposal.kind == Kind::Hook {
+        let review_url = format!("{}/hooks#hook-proposals", w.origin().trim_end_matches('/'));
+        match actor {
+            change::Actor::Agent { .. } => {
+                return Err(ChangeError::Refused(format!(
+                    "Agents cannot approve hook proposals. Ask the owner to review and approve it with their passkey at {review_url}."
+                )));
+            }
+            change::Actor::Cli(_) => {
+                return Err(ChangeError::Refused(format!(
+                    "Hook proposals require owner passkey confirmation in the hub browser and cannot be approved via the CLI. Review it at {review_url}."
+                )));
+            }
+            change::Actor::Owner { .. } => {}
+        }
+    }
+    let (repos, apply) = if stored.proposal.kind == Kind::Hook {
+        plan_hook_approval(s, &stored, mode).map_err(ChangeError::Refused)?
+    } else {
+        let plan = plan(s, &stored).map_err(ChangeError::Refused)?;
+        crate::import::to_change(vec![plan])
+    };
     let outcome = change::commit_as(s, actor, repos, apply).await?;
-    if let Err(e) = w.proposals.decide(
-        id,
-        Stage::Approved,
-        "Brought into Mixtape.",
-        crate::clients::now(),
-    ) {
+    let note = if stored.proposal.kind == Kind::Hook && mode == ApproveMode::Paused {
+        "Approved paused into Mixtape."
+    } else {
+        "Brought into Mixtape."
+    };
+    if let Err(e) = w
+        .proposals
+        .decide(id, Stage::Approved, note, crate::clients::now())
+    {
         tracing::warn!("brought proposal {id} in but couldn't mark it: {e}");
     }
+    s.ui_events.bump();
     tracing::info!(
         "brought a {} from {} into Mixtape",
         stored.proposal.kind.word(),
@@ -586,21 +1078,44 @@ pub(crate) fn decline_checked(s: &AppState, id: &str) -> Result<(), ChangeError>
 }
 
 /// `POST /proposals/{id}/approve`: brings it into Knowledge as one commit, marks it
-/// brought in (its files dropped), then answers like any save: send it with a tap, or
-/// background sync sent it.
+/// brought in (its files dropped), then answers like any save. Approving a [`Kind::Hook`]
+/// proposal additionally requires a single-use passkey confirmation grant bound to
+/// `approve_proposal:<id>` and supports `mode = "enable"` (default) or `mode = "paused"`.
 pub(crate) async fn approve(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(f): Form<DecideForm>,
+    owner: Owner<Form<DecideForm>>,
 ) -> Response {
+    let f = &owner.body.0;
+    let Some(stored) = owner.w.proposals.get_waiting(&id) else {
+        return ChangeError::Refused(GONE.to_owned()).into_response(&headers);
+    };
+    let mode = match f.mode.trim() {
+        "" | "enable" => ApproveMode::Active,
+        "paused" => ApproveMode::Paused,
+        _ => {
+            return ChangeError::Refused("Choose Approve & Enable or Approve Paused.".to_owned())
+                .into_response(&headers);
+        }
+    };
+    if stored.proposal.kind == Kind::Hook
+        && let Err(e) = owner.require_grant(&headers, &f.grant, &confirm_approve_proposal(&id))
+    {
+        return change::form_error(&headers, e);
+    }
     let actor = change::Actor::Owner {
         headers: &headers,
         csrf: &f.csrf,
     };
-    match approve_as(&s, actor, &id).await {
+    match approve_with_mode(&s, actor, &id, mode).await {
         Ok(outcome) => {
-            let next = with_done(&back_to(&f.back), "proposal");
+            let done_code = if stored.proposal.kind == Kind::Hook && mode == ApproveMode::Paused {
+                "proposal-paused"
+            } else {
+                "proposal"
+            };
+            let next = with_done(&back_to(&f.back), done_code);
             change::respond(&s, &headers, &outcome, &next).await
         }
         Err(e) => e.into_response(&headers),
@@ -877,9 +1392,30 @@ mod tests {
             .clone();
         let (_, home) = call(&hub.app, hub.get("/")).await;
         assert!(home.contains("1 hook from laptop waits for you"), "{home}");
-        let (status, body) = call(
+        // Without a passkey confirmation grant, approving a hook proposal is refused.
+        let (status, why) = call(
             &hub.app,
             form(&hub, &format!("/proposals/{id}/approve"), true, &hub.csrf),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
+        assert!(why.contains("passkey"), "{why}");
+        // With a passkey confirmation grant for approve_proposal:<id>, approval succeeds.
+        let cookie_hdr = format!("{}={}", crate::auth::COOKIE, hub.cookie);
+        let grant = hub
+            .writer()
+            .test_grant(&cookie_hdr, &confirm_approve_proposal(&id));
+        let (status, body) = call(
+            &hub.app,
+            form_req(
+                &format!("/proposals/{id}/approve"),
+                Some(hub.cookie.as_str()),
+                &format!(
+                    "csrf={}&back=/proposals&grant={grant}&mode=enable",
+                    hub.csrf
+                ),
+                true,
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");

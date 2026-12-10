@@ -1419,6 +1419,7 @@ struct MemoryDetailPage {
 struct HooksPage {
     page: Page,
     v: views::Hooks,
+    pending_hooks: proposal_review::FromMachines,
     outside: import::HooksOutside,
 }
 
@@ -1983,15 +1984,33 @@ async fn hooks(
     let snap = s.snapshot().await?;
     let mut v = views::hooks(&snap, &s.paired_machines());
     v.open.clone_from(&q.open);
+    let pending_hooks = proposal_review::for_hooks(&s);
     let outside = import::hooks_outside(&snap, &s.this_machine());
     let mut page = s.page(&headers, "/hooks", "Hooks", &snap, &Scope::Global, false);
-    page.totals = format!(
-        "{} in Mixtape · {} outside",
-        v.mixtape.len(),
-        outside.rows.len()
-    );
+    page.totals = if pending_hooks.rows.is_empty() {
+        format!(
+            "{} in Mixtape · {} outside",
+            v.mixtape.len(),
+            outside.rows.len()
+        )
+    } else {
+        format!(
+            "{} in Mixtape · {} pending · {} outside",
+            v.mixtape.len(),
+            pending_hooks.rows.len(),
+            outside.rows.len()
+        )
+    };
     q.apply(&mut page, &s);
-    Ok(Html(HooksPage { page, v, outside }.render()?))
+    Ok(Html(
+        HooksPage {
+            page,
+            v,
+            pending_hooks,
+            outside,
+        }
+        .render()?,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]

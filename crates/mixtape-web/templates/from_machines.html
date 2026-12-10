@@ -15,6 +15,10 @@
     <ul class="rows">
       {% for r in from.rows %}
       <li>
+        {% if let Some(h) = &r.hook %}
+        {% let proposal_back = from.back.as_str() %}
+        {% include "_hook_proposal_row.html" %}
+        {% else %}
         <details class="row proposal" data-proposal="{{ r.title }}">
           <summary>
             <span class="row-main"><span class="row-title-line"><span class="row-name mono-name">{{ r.title }}</span>{% if !r.scope_label.is_empty() %}<span class="badge proposal-scope">{{ r.scope_label }}</span>{% endif %}</span>{% if !r.description.is_empty() %}<span class="row-desc">{{ r.description }}</span>{% endif %}</span>
@@ -59,6 +63,7 @@
             {% endif %}
           </div>
         </details>
+        {% endif %}
       </li>
       {% endfor %}
     </ul>

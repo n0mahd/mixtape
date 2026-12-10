@@ -1311,3 +1311,101 @@ async fn xss_client_name_is_html_escaped_in_authorize_and_settings() {
         "escaped client name should appear in /settings: {settings_html}"
     );
 }
+
+#[tokio::test]
+async fn propose_hook_refused_for_read_only_oauth_and_retained_for_write_oauth() {
+    let hub = OAuthHub::new(true);
+    let (status, reg) = hub.register("ChatGPT Desktop", &[REDIRECT_URI]).await;
+    assert_eq!(status, StatusCode::CREATED, "{reg}");
+    let client_id = reg["client_id"].as_str().unwrap().to_owned();
+
+    // 1. Read-only OAuth grant (`mixtape:read`) hides and refuses `propose_hook`.
+    let (read_token, _, _) = hub
+        .authorize_and_exchange(&client_id, REDIRECT_URI, "mixtape:read", "read", "ro-hook")
+        .await;
+    let (status, _, list_json) = hub
+        .mcp_rpc(
+            &read_token,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list_json}");
+    let read_names: Vec<&str> = list_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!read_names.contains(&"propose_hook"), "{read_names:?}");
+
+    let (status, _, call_json) = hub
+        .mcp_rpc(
+            &read_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "propose_hook",
+                    "arguments": {
+                        "name": "ro-attempt",
+                        "event": "stop",
+                        "script": "#!/bin/sh\nexit 0\n"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{call_json}");
+    assert_eq!(call_json["result"]["isError"], true, "{call_json}");
+    assert!(
+        call_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("mixtape:read"),
+        "{call_json}"
+    );
+
+    // 2. Read-write OAuth grant (`mixtape:read mixtape:write`) stages hook proposals and
+    //    they survive `forget_unpaired` (zero paired clients!) and render on `/hooks`.
+    let (write_token, _, _) = hub
+        .authorize_and_exchange(
+            &client_id,
+            REDIRECT_URI,
+            "mixtape:read mixtape:write",
+            "read_write",
+            "rw-hook",
+        )
+        .await;
+    let (status, _, staged_json) = hub
+        .mcp_rpc(
+            &write_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "propose_hook",
+                    "arguments": {
+                        "name": "oauth-staged",
+                        "event": "stop",
+                        "description": "Proposed from remote app",
+                        "script": "#!/bin/sh\nexit 0\n"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{staged_json}");
+    assert_eq!(staged_json["result"]["isError"], false, "{staged_json}");
+
+    // Loading /hooks triggers `forget_unpaired(&clients)` with 0 paired clients:
+    // the OAuth proposal MUST stay visible with "Agent via ChatGPT Desktop" provenance!
+    let (status, _, hooks_html) = hub.send(hub.owner_get("/hooks")).await;
+    assert_eq!(status, StatusCode::OK, "{hooks_html}");
+    assert!(hooks_html.contains("oauth-staged"), "{hooks_html}");
+    assert!(
+        hooks_html.contains("Agent via ChatGPT Desktop"),
+        "{hooks_html}"
+    );
+}

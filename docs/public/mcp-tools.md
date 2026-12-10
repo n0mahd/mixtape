@@ -115,11 +115,11 @@ Lists everything the hub flags, each item with its fix: Home's To review (active
   - `"bring_in"`: call `bring_in` with the item's `id`.
   - `"on_machine"`: do what `how` says on the machine named, by hand. A `mcp-duplicate` (a server in Mixtape that an agent's own config also holds) is fixed by removing the hand-made entry there; Mixtape writes its own copy.
   - `"tool"`: fix it with the other write tools (a store problem at `path`).
-  - `"owner"`: pass `how` (a hub link and why) to the owner: a server whose config holds a key, a skill that clashes with Mixtape's, or anything the content scanner flags (`content-flag`, which only the owner can edit or dismiss on the hub).
+  - `"owner"`: pass `how` (a hub link and why) to the owner: a server whose config holds a key, a skill that clashes with Mixtape's, any staged hook proposal, or anything the content scanner flags (`content-flag`, which only the owner can edit or dismiss on the hub).
 
 ### `list_proposals`
 
-Lists what paired machines proposed and is waiting for the owner on the hub (notes, skills, hooks, edits): id, kind, machine, destination, and scanner flags. Never returns raw file contents; the owner reviews and imports or declines them on the hub.
+Lists pending proposals waiting for the owner on the hub (machine notes/skills/edits and agent-staged hook proposals): id, kind, provenance, destination, and scanner flags. Never returns raw file contents; the owner reviews and approves or rejects them on the hub (hook proposals always require owner passkey confirmation).
 
 - **Arguments:** none (`{}`).
 
@@ -214,7 +214,27 @@ Folds items from `list_review_items` into Mixtape by id: outside skills, notes, 
 | `ids` | `string[]` | One of | Ids from `list_review_items`, such as `"mcp:browser"`, `"skill:pdf"`, `"note:shop/deploy.md"`, `"hook-script:guard"` (at most 200). |
 | `all` | `boolean` | One of | `true` brings in every item whose `fix` is `"bring_in"`. |
 
-Answers `brought_in` (ids), `left` (`{ id, why }` for each item that stayed: gone, flagged by the content scanner, holding a key, or refused), `commits` and `syncing`. Hooks are written only this way: an agent can't write a hook's script of its own (decision 0109).
+Answers `brought_in` (ids), `left` (`{ id, why }` for each item that stayed: gone, flagged by the content scanner, holding a key, a hook proposal, or refused), `commits` and `syncing`. Agents cannot commit new hooks directly or self-approve hook proposals (decision 0109); use `propose_hook` to stage a hook for owner passkey review.
+
+### `propose_hook`
+
+Stages a new Global hook or a proposed edit to an existing Global hook in `<state_dir>/proposals.json` (mode `0600`, out of git, non-executable) for explicit owner passkey review on the hub. Never commits to git, never writes to `hooks/<name>/`, never sets execute bits on disk, and never syncs to paired machines until the owner clicks **Approve & Enable** or **Approve Paused** with passkey confirmation. Refused under read-only OAuth scope (`mixtape:read`).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | Yes | Hook slug (lowercase `a-z`, `0-9`, single hyphens). If `hooks/<name>` already exists, stages an edit proposal with a diff against the live hook. |
+| `event` | `string` | Yes | Lifecycle event: `"session-start"`, `"user-prompt"`, `"pre-tool-use"`, `"post-tool-use"`, or `"stop"`. |
+| `script` | `string` | One of | Full text of the hook script (`run.sh`, or the existing hook's run file when editing). Must start with `#!` and stay under 64 KiB. |
+| `run_sh` | `string` | One of | Alias for `script`. |
+| `scope` | `string` | No | `"global"` (default). Project hooks are edited directly in `<project>/.agents/hooks/`. |
+| `description` | `string` | No | One-line description of what the hook does. |
+| `matcher` | `string` | No | Tool matcher (only valid for `"pre-tool-use"` and `"post-tool-use"`). |
+| `timeout` | `integer` | No | Timeout in seconds (`1`–`3600`). |
+| `harnesses` | `string[]` | No | Allowlisted hook harness IDs (e.g. `["claude-code", "codex", "gemini-cli", "antigravity"]`); omit for all supporting harnesses. |
+| `machines` | `string[]` | No | Restrict to named machines; omit for every machine. |
+| `files` | `array` | No | Up to 20 carried helper files (`{ "path": "helper.py", "content": "...", "executable": false }`), plain relative paths, UTF-8 text, `<= 64 KiB` each, no secrets. |
+
+Secrets in any field, script, or helper file are hard-refused. Content-scanner warnings are returned in `scanner_warnings` and displayed prominently on the owner's review card (agents cannot dismiss flags). Returns `proposal_id`, `status: "pending_owner_review"`, `review_url` (`<hub>/hooks#hook-proposals`), and `proposals_url` (`<hub>/proposals`).
 
 ## Artifact tools
 

@@ -48,7 +48,19 @@ OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook en
 ## Editing and pausing hooks
 
 - **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
-- **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `enabled`).
+- **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `enabled`), and can stage a new Global hook or a proposed edit to an existing Global hook via `propose_hook` without ever writing live executable files.
+
+## Staged hook proposals (`propose_hook`)
+
+Because hooks execute shell scripts on every paired machine, AI agents can never commit live hooks directly (there is no `upsert_hook` MCP tool). Instead, an agent calls `propose_hook` to stage a new Global hook or an edit to an existing Global hook:
+
+- **Non-executable staging outside git:** proposals are stored in `<state_dir>/proposals.json` (mode `0600`), never committed to git, never written to `hooks/<name>/`, never marked executable on disk, and never synced until you explicitly approve them.
+- **Validation and scanning:** Mixtape validates the hook slug, event, matcher, timeout, allowlisted harnesses, script shebang (`#!`, `<= 64 KiB`), carried helper paths, and hard-refuses secrets at submission time. Any content-scanner warnings are surfaced directly on the review card (and cannot be dismissed by agents).
+- **Owner review UI with passkey confirmation:** pending proposals appear in **Home → To review**, **Hooks → Pending hook proposals** (`/hooks#hook-proposals`), and `/proposals`, showing full metadata, provenance, full script and carried file contents, a unified diff against the live hook when proposing an edit, and any scanner warnings. You have three one-click actions:
+  - **Approve & Enable** *(passkey-confirmed)*: commits `hook.toml` active, `run.sh` (`0755`), and carried files in one git commit and triggers background sync.
+  - **Approve Paused** *(passkey-confirmed)*: commits `hook.toml` with `enabled = false` and `run.sh` (`0755`) so the hook stays paused until you enable it on **Hooks**.
+  - **Reject**: declines the proposal and wipes its staged files without touching git.
+- **No self-approval or CLI bypass:** neither agents (`bring_in`) nor CLI tokens (`mxtp proposals approve`) can approve a hook proposal — approval always requires your passkey confirmation in the hub browser or Mixtape Desktop.
 - **From the CLI:**
 
 ```sh

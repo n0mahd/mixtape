@@ -59,10 +59,14 @@
   text and the row goes; the machine reads the outcome from `GET /api/proposals`. Signed
   out: no buttons, "Sign in to bring them in"; a read-only hub has none. A project page
   lists only that project's notes.
-- `/proposals` lists every kind a machine sent (notes, skills, subagents, hooks, edits)
-  the same way. A skill or hook whose name Mixtape has, or an edit made on an older
-  Knowledge, says why and offers only Decline. A hook or an edit always waits for a tap
-  (`Mixtape-Change: proposal`).
+- `/proposals` lists every kind a machine or agent sent (notes, skills, subagents, hooks,
+  edits). Hook proposals render full hook metadata, unified diff when editing an existing
+  hook, full script + carried files, scanner flags, and passkey-guarded **Approve & Enable**,
+  **Approve Paused**, and **Reject** actions (same partial as `/hooks#hook-proposals`). A skill
+  whose name Mixtape has, a new-hook proposal colliding with an existing hook, a stale hook
+  edit whose live hook changed meanwhile, or an edit made on an older Knowledge says why and
+  offers only Decline / Reject. Hook proposals always require owner passkey confirmation
+  (`approve_proposal:<id>`) and refuse `Actor::Agent` and `Actor::Cli`.
 
 ## How to get to it (owner's view)
 Rail **Memory** → filters → a row → wiki links / aside links → pencil → **Save**.
