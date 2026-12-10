@@ -1,7 +1,7 @@
 //! `mxtp`: the single Mixtape binary.
 //!
 //! Runs client commands on every supported OS (`mxtp status`, `mxtp skills`, `mxtp ui`, …)
-//! and hub/relay commands on Linux (`mxtp hub [serve|init|setup|pair-code|token|keystore]`,
+//! and hub/relay commands on Linux and macOS (`mxtp hub [serve|init|setup|pair-code|token|keystore]`,
 //! `mxtp relay`).
 
 use std::process::ExitCode;
@@ -21,30 +21,30 @@ fn dispatch(args: Vec<String>) -> Route {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_hub(args: &[String]) -> ExitCode {
     mixtape_hub::run(args);
     ExitCode::SUCCESS
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn run_hub(_args: &[String]) -> ExitCode {
     eprintln!(
-        "The Mixtape hub runs on Linux only. Run `mxtp hub` commands on your Linux hub machine, or manage it remotely with `mxtp`."
+        "The Mixtape hub runs on Linux and macOS only. Run `mxtp hub` commands on your Linux or macOS hub machine, or manage it remotely with `mxtp`."
     );
     ExitCode::FAILURE
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_relay(args: &[String]) -> ExitCode {
     mixtape_hub::run_relay(args);
     ExitCode::SUCCESS
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn run_relay(_args: &[String]) -> ExitCode {
     eprintln!(
-        "The Mixtape relay server runs on Linux only. Run `mxtp relay` on your Linux relay host."
+        "The Mixtape relay server runs on Linux and macOS only. Run `mxtp relay` on your Linux or macOS relay host."
     );
     ExitCode::FAILURE
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mixtape-cli"
-description = "mxtp: the single Mixtape binary (client commands everywhere; hub commands on Linux)."
+description = "mxtp: the single Mixtape binary (client commands everywhere; hub and relay commands on Linux and macOS)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 mixtape-client = { path = "../mixtape-client" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 mixtape-hub = { path = "../mixtape-hub" }
 
 [dev-dependencies]

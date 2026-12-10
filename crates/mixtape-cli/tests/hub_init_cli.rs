@@ -2,7 +2,7 @@
 //! followed by booting `mxtp hub` and verifying it serves `/signin` and prints the
 //! one-time passkey setup link.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use std::io::{BufRead as _, BufReader};
 use std::net::TcpListener;

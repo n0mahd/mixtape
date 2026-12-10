@@ -1,15 +1,23 @@
-//! Whether mxtp's background jobs are set up and running: the every-minute pass and
-//! the wake listener that starts one as soon as the hub has a newer update. systemd user
-//! units on Linux (`deploy/mxtp.timer`, `deploy/mxtp-wake.service`), launchd agents
-//! on a Mac (`deploy/mxtp.plist`, `deploy/mxtp-wake.plist`), with read-only fallback to
-//! legacy `mixtaped.*` / `dev.mixtapeai.*` units before a machine re-runs `/install`. Only
-//! asked, never changed.
+//! Whether mxtp's background jobs and local Hub service are set up and running: the
+//! every-minute pass, the wake listener that starts one as soon as the hub has a newer
+//! update, and the local Hub service (`mixtape-hub.service` on Linux, `dev.mxtp.hub` on
+//! macOS). systemd user units on Linux (`deploy/mxtp.timer`, `deploy/mxtp-wake.service`),
+//! launchd agents on a Mac (`deploy/mxtp.plist`, `deploy/mxtp-wake.plist`,
+//! `dev.mxtp.hub.plist`), with read-only fallback to legacy `mixtaped.*` / `dev.mixtapeai.*`
+//! units before a machine re-runs `/install`. Only asked, never changed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::process;
+
+/// Linux systemd user unit for the local Mixtape Hub.
+pub const LINUX_HUB_UNIT: &str = "mixtape-hub.service";
+/// macOS launchd agent label for the local Mixtape Hub.
+pub const MACOS_HUB_LABEL: &str = "dev.mxtp.hub";
+/// macOS launchd plist filename under `~/Library/LaunchAgents/`.
+pub const MACOS_HUB_PLIST: &str = "dev.mxtp.hub.plist";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -36,17 +44,43 @@ impl ServiceState {
             _ => Self::Unknown,
         }
     }
+
+    /// From `launchctl print <domain>/<label>`'s output.
+    #[must_use]
+    pub fn from_launchctl_print(out: &str) -> Self {
+        if out.contains("state = running") {
+            Self::Active
+        } else {
+            Self::Inactive
+        }
+    }
 }
 
-/// The two background jobs.
+/// The background jobs and optional local Hub service.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Services {
     /// The pass every minute (`mxtp.timer` / `dev.mxtp.mxtp`).
     pub timer: ServiceState,
     /// Instant updates (`mxtp-wake.service` / `dev.mxtp.mxtp-wake`).
     pub wake: ServiceState,
+    /// Local Mixtape Hub (`mixtape-hub.service` / `dev.mxtp.hub`).
+    pub hub: ServiceState,
     /// "systemd" or "launchd", for the window's words.
     pub manager: &'static str,
+}
+
+/// Checks whether the local Mixtape Hub service (`mixtape-hub.service` on Linux,
+/// `dev.mxtp.hub` on macOS) is installed and running.
+#[must_use]
+pub fn check_hub(home: &Path) -> ServiceState {
+    if cfg!(target_os = "macos") {
+        launchd(home, MACOS_HUB_PLIST, MACOS_HUB_LABEL)
+    } else if cfg!(target_os = "linux") {
+        let units = systemd_units_dir(home);
+        systemd(&units, LINUX_HUB_UNIT)
+    } else {
+        ServiceState::Unknown
+    }
 }
 
 /// Asks the service manager. A few milliseconds; called only while the window is open.
@@ -68,20 +102,30 @@ pub fn check(home: &Path) -> Services {
                 "mixtaped-wake.plist",
                 "dev.mixtapeai.mixtaped-wake",
             ),
+            hub: launchd(home, MACOS_HUB_PLIST, MACOS_HUB_LABEL),
             manager: "launchd",
         }
     } else {
-        let units = std::env::var_os("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".config"))
-            .join("systemd/user");
+        let units = systemd_units_dir(home);
         Services {
             timer: systemd_or_legacy(&units, "mxtp.timer", "mixtaped.timer"),
             wake: systemd_or_legacy(&units, "mxtp-wake.service", "mixtaped-wake.service"),
+            hub: systemd(&units, LINUX_HUB_UNIT),
             manager: "systemd",
         }
     }
+}
+
+fn systemd_units_dir(home: &Path) -> PathBuf {
+    let config_root = if std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home) {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+    } else {
+        home.join(".config")
+    };
+    config_root.join("systemd/user")
 }
 
 fn systemd_or_legacy(units: &Path, current: &str, legacy: &str) -> ServiceState {
@@ -121,11 +165,16 @@ fn launchd(home: &Path, plist: &str, label: &str) -> ServiceState {
     let Some(uid) = process::output("id", &["-u"]) else {
         return ServiceState::Unknown;
     };
-    let target = format!("gui/{}/{label}", uid.trim());
-    match process::output("launchctl", &["print", &target]) {
-        Some(out) if out.contains("state = running") => ServiceState::Active,
-        Some(_) | None => ServiceState::Inactive,
+    let uid = uid.trim();
+    for domain in ["gui", "user"] {
+        let target = format!("{domain}/{uid}/{label}");
+        if let Some(out) = process::output("launchctl", &["print", &target])
+            && ServiceState::from_launchctl_print(&out) == ServiceState::Active
+        {
+            return ServiceState::Active;
+        }
     }
+    ServiceState::Inactive
 }
 
 #[cfg(test)]
@@ -147,12 +196,34 @@ mod tests {
     }
 
     #[test]
+    fn reads_launchctl_print_output() {
+        assert_eq!(
+            ServiceState::from_launchctl_print("gui/501/dev.mxtp.hub = {\n\tstate = running\n}"),
+            ServiceState::Active
+        );
+        assert_eq!(
+            ServiceState::from_launchctl_print("gui/501/dev.mxtp.hub = {\n\tstate = waiting\n}"),
+            ServiceState::Inactive
+        );
+        assert_eq!(
+            ServiceState::from_launchctl_print(""),
+            ServiceState::Inactive
+        );
+    }
+
+    #[test]
     fn a_unit_that_isnt_installed_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(systemd(dir.path(), "mxtp.timer"), ServiceState::Missing);
+        assert_eq!(systemd(dir.path(), LINUX_HUB_UNIT), ServiceState::Missing);
         assert_eq!(
             systemd_or_legacy(dir.path(), "mxtp.timer", "mixtaped.timer"),
             ServiceState::Missing
         );
+        assert_eq!(
+            launchd(dir.path(), MACOS_HUB_PLIST, MACOS_HUB_LABEL),
+            ServiceState::Missing
+        );
+        assert_eq!(check_hub(dir.path()), ServiceState::Missing);
     }
 }
