@@ -523,6 +523,37 @@ pub fn run_relay(args: &[String]) {
     relay::run(args);
 }
 
+/// Upgrades a legacy X25519 hub keystore (and its cookie vault at
+/// `<state_dir>/cookies/vault`, if present) to hybrid post-quantum (`ML-KEM-768 + X25519`)
+/// on hub startup.
+///
+/// Fast, idempotent no-op with zero writes when the keystore is already pure post-quantum
+/// or has no identity file yet. Returns `Ok(true)` if an upgrade (or resume of an
+/// interrupted upgrade) completed, or `Ok(false)` if no upgrade was needed.
+///
+/// # Errors
+/// If the keystore cannot be opened, inspected, or atomically upgraded. Existing keys and
+/// secrets remain intact and decryptable on failure.
+pub fn upgrade_keystore_on_startup(
+    state_dir: &Path,
+) -> Result<bool, mixtape_keystore::KeystoreError> {
+    let identity_path = state_dir.join("keystore").join("identity.txt");
+    match std::fs::symlink_metadata(&identity_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    let keystore = mixtape_keystore::Keystore::open(state_dir)?;
+    if keystore.is_post_quantum()? {
+        return Ok(false);
+    }
+    let upgraded = keystore.upgrade_to_post_quantum()?;
+    if upgraded {
+        tracing::info!("upgraded hub keystore to hybrid post-quantum (ML-KEM-768 + X25519)");
+    }
+    Ok(upgraded)
+}
+
 fn announce_startup_auth(
     auth: AuthMode,
     writer: Option<&mixtape_web::Writer>,
@@ -682,6 +713,10 @@ async fn run_async(home: &Path) {
         mixtape_web::Writer::open(url, &state_path, first_run)
             .unwrap_or_else(|e| fail(format!("can't set up passkeys: {e}")))
     });
+    if writer.is_some() {
+        upgrade_keystore_on_startup(&state_path)
+            .unwrap_or_else(|e| fail(format!("can't upgrade keystore to post-quantum: {e}")));
+    }
     announce_startup_auth(config.auth, writer.as_ref(), &state_path, first_run);
 
     let xdg_state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
