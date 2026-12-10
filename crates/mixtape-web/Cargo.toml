@@ -31,6 +31,7 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 hmac = "0.13"
 axum.workspace = true
 form_urlencoded = "1"
+qrcode = { version = "0.14", default-features = false }
 base64.workspace = true
 diffy = "0.5"
 pulldown-cmark.workspace = true

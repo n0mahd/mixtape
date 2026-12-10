@@ -2441,6 +2441,7 @@ dependencies = [
  "p256",
  "pbkdf2",
  "pulldown-cmark",
+ "qrcode",
  "reqwest",
  "serde",
  "serde_json",
