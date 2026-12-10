@@ -691,6 +691,7 @@ fn read_known_record(
     let rel = match kind {
         HarnessKind::Codex => ".local/state/mixtape-client/codex-mcp.json",
         HarnessKind::T3 => ".local/state/mixtape-client/t3-mcp.json",
+        HarnessKind::ClaudeDesktop => ".local/state/mixtape-client/claude-desktop-mcp.json",
         _ => return mixtape_harness::mcp::Known::new(),
     };
     let path = home.join(rel);

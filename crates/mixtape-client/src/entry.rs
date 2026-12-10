@@ -41,6 +41,8 @@ usage:
                                                   started (default: the service manager)
   mxtp --version                                  print this build's version
   mxtp status                                     show the pairing and the pending plan
+  mxtp mcp-stdio [--server <name>]                stdio-to-HTTP MCP bridge to <hub>/gateway/<name>
+                                                  using this machine's gateway token (default: mixtape)
   mxtp mcp-proxy [server|all]                     stdio-to-HTTP MCP bridge to <hub>/gateway/<server>
                                                   using this machine's gateway token (default: all)
   mxtp sandbox-paths                              the ReadWritePaths= lines the Linux service
@@ -127,6 +129,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 Ok(ExitCode::SUCCESS)
             }
             ["status"] => status(&paths),
+            ["mcp-stdio", rest @ ..] => crate::mcp_proxy::run_stdio(&paths, rest),
             ["mcp-proxy"] => crate::mcp_proxy::run(&paths, "all"),
             ["mcp-proxy", server] => crate::mcp_proxy::run(&paths, server),
             ["sandbox-paths"] => sandbox_paths(&paths),

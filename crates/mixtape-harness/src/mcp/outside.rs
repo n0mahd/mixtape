@@ -19,8 +19,9 @@ use crate::jsonc;
 
 /// Where each agent keeps its own MCP servers, relative to the home. Claude Code's user
 /// servers are in `~/.claude.json`, which Mixtape only ever reads.
-pub const OUTSIDE_FILES: [(HarnessKind, &str); 10] = [
+pub const OUTSIDE_FILES: [(HarnessKind, &str); 11] = [
     (HarnessKind::ClaudeCode, ".claude.json"),
+    (HarnessKind::ClaudeDesktop, crate::CLAUDE_DESKTOP_MCP_CONFIG),
     (HarnessKind::Codex, ".codex/config.toml"),
     (HarnessKind::OpenCode, ".config/opencode/opencode.jsonc"),
     (HarnessKind::OpenCode, ".config/opencode/opencode.json"),
@@ -198,6 +199,7 @@ pub fn outside_servers_known(
         HarnessKind::Codex | HarnessKind::Grok => toml_servers(bytes, known),
         HarnessKind::OpenCode => opencode_servers(bytes),
         HarnessKind::T3 => t3_servers(bytes, known),
+        HarnessKind::ClaudeDesktop => claude_desktop_servers(bytes, known),
         HarnessKind::Amp => parse_json(bytes)
             .and_then(|d| d.get("amp.mcpServers").and_then(Value::as_object).cloned())
             .map_or_else(Vec::new, |m| from_json_map(&m, &[])),
@@ -215,6 +217,23 @@ pub fn outside_servers_known(
                 .map_or_else(Vec::new, |m| from_json_map(m, &skip))
         }
     }
+}
+
+/// Claude Desktop's `mcpServers` in `claude_desktop_config.json`, skipping entries
+/// matched by `known` fingerprints.
+fn claude_desktop_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
+    let Some(doc) = parse_json(bytes) else {
+        return Vec::new();
+    };
+    let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let skip: Vec<String> = servers
+        .iter()
+        .filter(|(name, v)| super::claude_desktop::matches_known(name, v, known))
+        .map(|(name, _)| name.clone())
+        .collect();
+    from_json_map(servers, &skip)
 }
 
 /// T3 Code's `mcpServers` in `~/.t3/userdata/settings.json`:
@@ -529,6 +548,44 @@ mod tests {
         assert_eq!(got[0].env["NODE_ENV"], "production");
         assert!(got[1].key_held && got[1].env["GITHUB_TOKEN"].is_empty());
         assert!(got[2].key_held && got[2].env["CUSTOM_SETTING"].is_empty());
+        assert!(!format!("{got:?}").contains(FAKE));
+    }
+
+    #[test]
+    fn claude_desktop_reads_user_servers_and_skips_known_managed_entries() {
+        let text = format!(
+            r#"{{
+  "preferences": {{ "quickEntryShortcut": "off" }},
+  "mcpServers": {{
+    "mixtape": {{ "command": "/Users/u/.local/bin/mxtp", "args": ["mcp-stdio"] }},
+    "sqlite": {{ "command": "sqlite-mcp", "args": ["--db", "a.db"] }},
+    "secret-srv": {{ "command": "gh-mcp", "env": {{ "GITHUB_TOKEN": "{FAKE}" }} }}
+  }}
+}}"#
+        );
+        let managed = super::super::McpEntry {
+            name: mixtape_core::kernel::Slug::new("mixtape").unwrap(),
+            command: "/Users/u/.local/bin/mxtp".into(),
+            args: vec!["mcp-stdio".into()],
+            env: BTreeMap::new(),
+            gateway: None,
+        };
+        let known: super::super::Known = [(
+            "mixtape".to_owned(),
+            std::collections::BTreeSet::from([super::super::fingerprint(&managed)]),
+        )]
+        .into();
+
+        let got = outside_servers_known(
+            HarnessKind::ClaudeDesktop,
+            crate::CLAUDE_DESKTOP_MCP_CONFIG,
+            text.as_bytes(),
+            &known,
+        );
+        let names: Vec<&str> = got.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["sqlite", "secret-srv"]);
+        assert!(!got[0].key_held);
+        assert!(got[1].key_held && got[1].env["GITHUB_TOKEN"].is_empty());
         assert!(!format!("{got:?}").contains(FAKE));
     }
 }

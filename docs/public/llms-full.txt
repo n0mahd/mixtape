@@ -123,7 +123,7 @@ curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 
 3. Run it as your regular user account (never root) on the target machine.
 
-The installer downloads the matching `mxtp` binary from your hub, verifies its SHA-256 digest, pairs the machine, prints a dry-run plan of what it will link, runs the first pass, and starts both the background timer and `mxtp wake` for instant updates.
+The installer downloads the matching `mxtp` binary from your hub, verifies its SHA-256 digest, pairs the machine, prints a dry-run plan of what it will link, runs the first pass, and starts both the background timer and `mxtp wake` for instant updates. If **Claude Desktop** is installed on that Mac or Linux machine, `mxtp` also reconciles `claude_desktop_config.json` automatically with the local `mxtp mcp-stdio` bridge so Claude Desktop shares your Skills, Memory, and Global Instructions over MCP with zero public tunnel required.
 
 > [!TIP]
 > **Let an agent import and clean up for you:** once a machine is paired, ask any connected coding agent: *"Use `$mixtape` to import my outside skills, notes, hooks, and MCPs and clean up anything flagged on my hub."* If a skill or note holds a hardcoded secret, `$mixtape` guides your agent to strip it out, send you a one-time `request_secret_link` (or `mxtp mcp secrets set <name>`) to store the real secret under **MCP → Secrets**, and re-import the cleaned item.
@@ -1118,6 +1118,7 @@ Every `kind = "hub"` server runs inside a `bubblewrap` (`bwrap`) sandbox:
 | Harness | Local stdio servers | Hub & remote gateway servers |
 |---|---|---|
 | **Claude Code** | Yes (managed plugin `~/.claude/skills/mixtape-mcp`) | Yes (`headersHelper` reading private `headers.json`) |
+| **Claude Desktop** | Yes (`claude_desktop_config.json`) | Yes, via local `mxtp mcp-stdio [--server <name>]` stdio bridge (zero secrets in config, no public tunnel needed) |
 | **OpenCode** | Yes (`~/.config/opencode/opencode.jsonc`) | Yes (`{file:...}` token reference) |
 | **Pi** | Yes (`~/.pi/agent/mcp.json`) | Yes (`!cat` token file reference) |
 | **Codex** | Yes (`~/.codex/config.toml`) | Via `mxtp mcp-proxy <server\|all>` stdio bridge |
@@ -1136,6 +1137,7 @@ gateway_mode = "unified"
 When enabled, `mxtp` replaces per-server gateway entries with a single **`mixtape-gateway`** entry pointing at **`<hub>/gateway/all`** (alongside the built-in `mixtape` server):
 
 - **Claude Code, OpenCode, Pi:** native HTTP endpoint with private token-file auth.
+- **Claude Desktop:** automatic local stdio bridge via `~/.local/bin/mxtp mcp-stdio` (for `mixtape`) and `mxtp mcp-stdio --server <name>` (or `--server all` in unified mode) reading this machine's 0600 gateway token directly from disk — zero secrets in `claude_desktop_config.json` and no public tunnel required.
 - **Codex, Antigravity, T3 Code:** automatic stdio bridge via `~/.local/bin/mxtp mcp-proxy all` (and `mxtp mcp-proxy mixtape`) reading the 0600 gateway token directly from disk, so zero secrets ever touch agent configs.
 
 `/gateway/all` exposes four compact tools:
@@ -1670,7 +1672,17 @@ There are no MCP tools for [cookie sync](/cookies/). Don't try to read or copy b
 
 Source: https://docs.mxtp.dev/mcp-tools/
 
-Every Mixtape hub exposes a built-in Streamable HTTP MCP server at `<hub>/gateway/mixtape`. Paired machines authenticate with their per-machine gateway token. Every write tool commits to git on the hub (`Mixtape-Change: mcp`) and syncs automatically while background sync is on. The [artifact tools](#artifact-tools) are the exception: artifacts live on the hub outside git.
+Every Mixtape hub exposes a built-in Streamable HTTP MCP server at `<hub>/gateway/mixtape`. Paired machines authenticate with their per-machine gateway token (directly over HTTP, or over local stdio via `mxtp mcp-stdio` for desktop apps such as Claude Desktop with zero public tunnel required). Every write tool commits to git on the hub (`Mixtape-Change: mcp`) and syncs automatically while background sync is on. The [artifact tools](#artifact-tools) are the exception: artifacts live on the hub outside git.
+
+## Chat context: `initialize` instructions, Prompts, and Resources
+
+In addition to tools, `/gateway/mixtape` declares `prompts` and `resources` capabilities so chat apps such as Claude Desktop receive your shared instructions, skills, and memory automatically from message #1:
+
+- **`initialize` `instructions`:** returns a bounded (max 12 KiB) context block combining concise Mixtape tool guidance, your clean Global Instructions (`AGENTS.md`, automatically omitted if a secret-shaped line is detected), and a compact index of enabled global skills and memory notes.
+- **MCP Prompts (`prompts/list`, `prompts/get`):** exposes every enabled global Mixtape skill as a named prompt whose `prompts/get` response returns the skill's `SKILL.md` as a `user` text message.
+- **MCP Resources (`resources/list`, `resources/read`):** exposes `mixtape://instructions/global`, `mixtape://skills/<name>` (enabled global skills), and `mixtape://memory/<name>` (store memory notes) with `mimeType: "text/markdown"`.
+
+All `prompts/*` and `resources/*` calls are recorded in the gateway activity log with method and verdict only — never URI, arguments, or content.
 
 ## Read tools
 
@@ -2005,6 +2017,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp daemon` | Run passes from one long-lived process (on start, every minute, and when poked by `mxtp wake`), keeping checked-copy stamps in memory. |
 | `mxtp wake [--trigger=systemd\|launchd\|exec]` | Listen to `GET /api/events` on the hub and trigger a pass as soon as a newer update is stored. |
 | `mxtp status` | Show pairing details, last applied update, and any pending changes. |
+| `mxtp mcp-stdio [--server <name>]` | Local stdio-to-HTTP MCP bridge to `<hub>/gateway/<name>` (defaults to `mixtape`) using this machine's 0600 gateway token, with bounded 4 MiB framing and zero secrets in client configs. |
 | `mxtp ui [--print]` | Start Local Mixtape on `127.0.0.1` and open it in the system browser (or print its URL with `--print`). |
 | `mxtp t3-overlay enable [--configure-t3-desktop] [--port 47391]` | Enable `[t3] overlay = true` in `client.toml`, install and start the user-level background service (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`), and with `--configure-t3-desktop` atomically configure `customFrontend` in `~/.t3/userdata/desktop-settings.json` (with a one-time `.mixtape-backup`). |
 | `mxtp t3-overlay disable` | Stop and remove the overlay background service, disable `[t3] overlay` in `client.toml`, and remove Mixtape's `customFrontend` entry from `desktop-settings.json` without touching third-party custom frontends. |
@@ -2094,6 +2107,7 @@ mxtp mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
 mxtp mcp secrets list [--json]
 mxtp mcp secrets set <name>      # reads value from stdin or hidden prompt, never an argument
 mxtp mcp secrets remove <name>
+mxtp mcp-stdio [--server <name>] # stdio-to-HTTP bridge to <hub>/gateway/<name> (default: mixtape)
 mxtp mcp-proxy [server|all]      # stdio-to-HTTP bridge to <hub>/gateway/<server> (default: all)
 ```
 
@@ -2227,6 +2241,7 @@ All paths below are relative to `$HOME`.
 | Agent | Skills | Global instructions | Hooks | MCP servers | Per-skill off switch |
 |---|---|---|---|---|---|
 | **Claude Code** | `.claude/skills` | `.claude/CLAUDE.md` (`@` import) | `.claude/settings.json` (`hooks`) | Local + Gateway (plugin in `.claude/skills/mixtape-mcp`) | `.claude/settings.json` / repo `.claude/settings.local.json` |
+| **Claude Desktop** | *(via MCP prompts & `mixtape://skills/*`)* | *(via MCP `initialize` & `mixtape://instructions/global`)* | *(none)* | Local + Gateway via `mxtp mcp-stdio` (`claude_desktop_config.json`) | *(none)* |
 | **Codex** | `.agents/skills`, `.codex/skills` | `.codex/AGENTS.md` | `.codex/hooks.json` | Local (`.codex/config.toml`) | `.codex/config.toml` (`[[skills.config]]`) |
 | **OpenCode** | `.config/opencode/skills`, `.claude/skills`, `.agents/skills` | `.config/opencode/AGENTS.md` | *(JS/TS plugins)* | Local + Gateway (`.config/opencode/opencode.jsonc`) | `.config/opencode/opencode.jsonc` (`permission.skill`) |
 | **Pi** | `.pi/agent/skills`, `.agents/skills` | `.pi/agent/AGENTS.md` | *(TS extensions)* | Local + Gateway (`.pi/agent/mcp.json`) | `.pi/agent/settings.json` (`skills`) |
@@ -2272,6 +2287,7 @@ When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each har
 ## MCP server formats
 
 - **Claude Code:** managed plugin folder `.claude/skills/mixtape-mcp` (`plugin.json` + `.mcp.json`). Gateway servers use `headersHelper` reading `~/.local/state/mixtape-client/gateway/headers.json`. Mixtape never writes `~/.claude.json`.
+- **Claude Desktop:** `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `~/.config/Claude/claude_desktop_config.json` (Linux) with zero foreign top-level keys, tracked via `~/.local/state/mixtape-client/claude-desktop-mcp.json`. Built-in `mixtape` and gateway servers bridge over local stdio via `mxtp mcp-stdio [--server <name>]` with zero secrets written to `claude_desktop_config.json`, while preserving all user-owned servers and preferences untouched.
 - **Codex:** `[mcp_servers.<name>]` in `.codex/config.toml` marked with `# mixtape:<name>` and tracked in `~/.local/state/mixtape-client/codex-mcp.json` (so Codex rewriting its own file never orphans Mixtape entries).
 - **OpenCode:** `.config/opencode/opencode.jsonc` entries marked `// mixtape:<name>`. Gateway servers reference `{file:<gateway>/token}`.
 - **Pi:** `.pi/agent/mcp.json` with managed names listed under `"mixtape:mcpServers"`. Gateway servers reference `!cat '<gateway>/auth'`.

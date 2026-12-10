@@ -19,7 +19,7 @@ only via the `mixtape` MCP server or the `mxtp` CLI.
 
 ## 2. The `mixtape` MCP server (preferred)
 
-Every paired machine has a `mixtape` MCP server. Read before you write:
+Every paired machine has a `mixtape` MCP server (also bridged to Claude Desktop via `mxtp mcp-stdio`, with prompts for global skills and `mixtape://` resources). Read before writing:
 
 - `mixtape_status`, `list_machines`: the hub, its counts and the synced machines
 - `list_skills`, `read_skill`; `list_instructions`, `read_instruction`; `list_memory`,

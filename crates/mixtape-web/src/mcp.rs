@@ -32,9 +32,10 @@ use crate::review::{escaped, quoted};
 use crate::views::Page;
 use crate::{AppError, AppState, ListQuery};
 
-/// The agents Mixtape writes MCP servers for (decision 0055 + T3 Code).
-pub(crate) const MCP_AGENTS: [HarnessKind; 6] = [
+/// The agents Mixtape writes MCP servers for (decision 0055 + T3 Code + Claude Desktop).
+pub(crate) const MCP_AGENTS: [HarnessKind; 7] = [
     HarnessKind::ClaudeCode,
+    HarnessKind::ClaudeDesktop,
     HarnessKind::Codex,
     HarnessKind::OpenCode,
     HarnessKind::Pi,
@@ -50,11 +51,12 @@ const ST_OFF: &str = r#"<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="tr
 const K_LOCAL: &str = r#"<svg class="kind-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="12" x="3" y="4" rx="1"/><path d="M2 20h20"/></svg>"#;
 const KEY: &str = r#"<svg class="chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>"#;
 
-/// The agents mxtp can point at the hub's gateway: they read the gateway token from a
-/// file (Claude Code's `headersHelper`, `OpenCode`'s `{file:}`, Pi's `!cmd`). Codex and
-/// Antigravity take a token only inline or from their environment, so they get none.
-pub(crate) const GATEWAY_AGENTS: [HarnessKind; 3] = [
+/// The agents mxtp can point at the hub's gateway in per-server mode: Claude Code's
+/// `headersHelper`, `OpenCode`'s `{file:}`, Pi's `!cmd`, and Claude Desktop's local
+/// `mxtp mcp-stdio` bridge. Codex, Antigravity, and T3 Code reach the gateway in unified mode.
+pub(crate) const GATEWAY_AGENTS: [HarnessKind; 4] = [
     HarnessKind::ClaudeCode,
+    HarnessKind::ClaudeDesktop,
     HarnessKind::OpenCode,
     HarnessKind::Pi,
 ];

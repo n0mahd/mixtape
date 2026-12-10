@@ -6,7 +6,17 @@ section: For AI agents
 order: 2
 ---
 
-Every Mixtape hub exposes a built-in Streamable HTTP MCP server at `<hub>/gateway/mixtape`. Paired machines authenticate with their per-machine gateway token. Every write tool commits to git on the hub (`Mixtape-Change: mcp`) and syncs automatically while background sync is on. The [artifact tools](#artifact-tools) are the exception: artifacts live on the hub outside git.
+Every Mixtape hub exposes a built-in Streamable HTTP MCP server at `<hub>/gateway/mixtape`. Paired machines authenticate with their per-machine gateway token (directly over HTTP, or over local stdio via `mxtp mcp-stdio` for desktop apps such as Claude Desktop with zero public tunnel required). Every write tool commits to git on the hub (`Mixtape-Change: mcp`) and syncs automatically while background sync is on. The [artifact tools](#artifact-tools) are the exception: artifacts live on the hub outside git.
+
+## Chat context: `initialize` instructions, Prompts, and Resources
+
+In addition to tools, `/gateway/mixtape` declares `prompts` and `resources` capabilities so chat apps such as Claude Desktop receive your shared instructions, skills, and memory automatically from message #1:
+
+- **`initialize` `instructions`:** returns a bounded (max 12 KiB) context block combining concise Mixtape tool guidance, your clean Global Instructions (`AGENTS.md`, automatically omitted if a secret-shaped line is detected), and a compact index of enabled global skills and memory notes.
+- **MCP Prompts (`prompts/list`, `prompts/get`):** exposes every enabled global Mixtape skill as a named prompt whose `prompts/get` response returns the skill's `SKILL.md` as a `user` text message.
+- **MCP Resources (`resources/list`, `resources/read`):** exposes `mixtape://instructions/global`, `mixtape://skills/<name>` (enabled global skills), and `mixtape://memory/<name>` (store memory notes) with `mimeType: "text/markdown"`.
+
+All `prompts/*` and `resources/*` calls are recorded in the gateway activity log with method and verdict only — never URI, arguments, or content.
 
 ## Read tools
 

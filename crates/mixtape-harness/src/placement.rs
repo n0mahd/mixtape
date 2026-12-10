@@ -144,8 +144,8 @@ fn finish(
 }
 
 /// One bit per agent kind, for the search's bitmasks.
-const fn bit(kind: HarnessKind) -> u16 {
-    1 << kind as u16
+const fn bit(kind: HarnessKind) -> u32 {
+    1 << kind as u32
 }
 
 /// Tries every set of folders (there are at most a dozen distinct ones) and returns the
@@ -175,15 +175,15 @@ fn search(
         present
             .iter()
             .filter(|l| reach.dirs(l).contains(&d))
-            .fold(0_u16, |m, l| m | bit(l.kind))
+            .fold(0_u32, |m, l| m | bit(l.kind))
     };
-    let dir_readers: Vec<u16> = dirs.iter().map(|d| readers_of(d)).collect();
-    let own_readers = own.iter().fold(0_u16, |m, d| m | readers_of(d));
-    let unwanted = !wanted.iter().fold(0_u16, |m, k| m | bit(*k));
+    let dir_readers: Vec<u32> = dirs.iter().map(|d| readers_of(d)).collect();
+    let own_readers = own.iter().fold(0_u32, |m, d| m | readers_of(d));
+    let unwanted = !wanted.iter().fold(0_u32, |m, k| m | bit(*k));
     let switch = present
         .iter()
         .filter(|l| switchable(l.kind))
-        .fold(0_u16, |m, l| m | bit(l.kind));
+        .fold(0_u32, |m, l| m | bit(l.kind));
     // Per wanted agent with folders: which of `dirs` it reads, and how many `own` ones.
     let needs: Vec<(u32, u32)> = present
         .iter()

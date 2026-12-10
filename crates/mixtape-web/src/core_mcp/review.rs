@@ -88,6 +88,9 @@ fn remove_by_hand(agent: mixtape_core::kernel::HarnessKind, file: &str, name: &s
         mixtape_core::kernel::HarnessKind::T3 => format!(
             "Remove `{name}` under `mcpServers` in {file}, keeping a backup of the file. Mixtape tracks its T3 Code entries in `~/.local/state/mixtape-client/t3-mcp.json` instead of adding inline markers to {file}, and will write its managed `{name}` entry on the next sync."
         ),
+        mixtape_core::kernel::HarnessKind::ClaudeDesktop => format!(
+            "Remove `{name}` under `mcpServers` in {file}, keeping a backup of the file. Mixtape tracks its Claude Desktop entries in `~/.local/state/mixtape-client/claude-desktop-mcp.json` instead of adding inline markers to {file}, and will write its managed `{name}` entry on the next sync."
+        ),
         _ => format!(
             "Remove the `{name}` entry you added by hand in {file}, keeping a backup of the file. Leave entries Mixtape wrote (marked `mixtape`) alone; Mixtape keeps its own copy there."
         ),

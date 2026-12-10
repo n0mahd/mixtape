@@ -37,6 +37,19 @@ fn client() -> Result<Client, String> {
         .clone()
 }
 
+/// Blocking HTTP client for stdio-to-Hub MCP bridges (`mxtp mcp-stdio` / `mxtp mcp-proxy`):
+/// uses the same User-Agent, protocol header, and TLS roots as the rest of `mxtp`, never
+/// follows redirects (so the gateway bearer token can never be forwarded elsewhere), and
+/// allows long-running MCP tool calls.
+pub(crate) fn gateway_client() -> Result<Client, String> {
+    builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_mins(5))
+        .build()
+        .map_err(|e| format!("couldn't build HTTP client: {e}"))
+}
+
 /// What kind of failure a request that got no answer met, read from the error and the
 /// errors under it (the network library gives no kinds of its own for DNS or TLS).
 #[must_use]
