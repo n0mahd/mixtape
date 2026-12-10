@@ -118,13 +118,24 @@ fn read_session_anchored(anchor: &Path, path: &Path) -> Result<OverlaySession, S
 
 /// RAII handle that publishes `overlay-session.json` on creation and removes it on drop
 /// only if the file still belongs to this process (`pid` + constant-time `token`).
-#[derive(Debug)]
 pub struct OverlaySessionGuard {
     anchor: PathBuf,
     path: PathBuf,
     token: Zeroizing<String>,
     pid: u32,
     active: bool,
+}
+
+impl fmt::Debug for OverlaySessionGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OverlaySessionGuard")
+            .field("anchor", &self.anchor)
+            .field("path", &self.path)
+            .field("token", &"<redacted>")
+            .field("pid", &self.pid)
+            .field("active", &self.active)
+            .finish()
+    }
 }
 
 impl OverlaySessionGuard {
@@ -272,6 +283,21 @@ mod tests {
 
         // Removed cleanly after guard drops.
         assert!(!expected_path.exists());
+    }
+
+    #[test]
+    fn guard_debug_redacts_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let token = "tok_guard_secret_9f3c2a";
+        let guard = OverlaySessionGuard::publish_with_pid(&paths, 47391, token, 4242)
+            .expect("publish session");
+        let dbg = format!("{guard:?}");
+        assert!(!dbg.contains(token), "guard Debug leaked token: {dbg}");
+        assert!(
+            dbg.contains("<redacted>"),
+            "guard Debug missing redaction: {dbg}"
+        );
     }
 
     #[test]

@@ -477,7 +477,9 @@ function queryString(params) {
 export function createOverlayClient({
   baseUrl,
   token,
-  fetchFn = typeof globalThis !== "undefined" ? globalThis.fetch : undefined,
+  fetchFn = typeof globalThis !== "undefined" && typeof globalThis.fetch === "function"
+    ? (...a) => globalThis.fetch(...a)
+    : undefined,
   requestOptions = {},
 } = {}) {
   const normalizedBase = String(baseUrl || "").replace(/\/+$/, "");
@@ -666,9 +668,11 @@ export function createOverlayCache({ tabStaleMs = TAB_STALE_MS, nowFn = () => Da
     const prev = skillMutationChains.get(key) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
     skillMutationChains.set(key, next);
-    next.finally(() => {
-      if (skillMutationChains.get(key) === next) skillMutationChains.delete(key);
-    });
+    next
+      .finally(() => {
+        if (skillMutationChains.get(key) === next) skillMutationChains.delete(key);
+      })
+      .catch(() => {});
     return next;
   }
 
