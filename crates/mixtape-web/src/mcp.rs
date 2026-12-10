@@ -107,6 +107,9 @@ pub(crate) struct ServerRow {
     pub env: Vec<(String, String)>,
     pub needs: String,
     pub machines: String,
+    /// True when the server runs on all paired machines (`machines` unscoped) yet at least
+    /// one paired machine skipped it because a `requires` path is missing.
+    pub suggest_machine_scope: bool,
     /// `all`, `only` or `except`.
     pub mode: &'static str,
     pub marks: Vec<Agent>,
@@ -477,16 +480,19 @@ pub(crate) fn view(
                 &clients,
                 hub,
             );
-            let skipped_on: Vec<&str> = clients
-                .iter()
-                .filter(|c| {
-                    sv.allows_machine(&c.machine)
-                        && c.report
-                            .as_ref()
-                            .is_some_and(|r| r.mcp_skipped.iter().any(|n| n == sv.name.as_str()))
-                })
-                .map(|c| c.machine.as_str())
-                .collect();
+            let mut skipped_on: Vec<&str> = Vec::new();
+            for c in &clients {
+                if sv.allows_machine(&c.machine)
+                    && c.report
+                        .as_ref()
+                        .is_some_and(|r| r.mcp_skipped.iter().any(|n| n == sv.name.as_str()))
+                    && !skipped_on
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(&c.machine))
+                {
+                    skipped_on.push(c.machine.as_str());
+                }
+            }
             let by_hand: Vec<String> = clients
                 .iter()
                 .flat_map(|c| {
@@ -515,6 +521,7 @@ pub(crate) fn view(
                     || "All paired".to_owned(),
                     |l| l.iter().cloned().collect::<Vec<_>>().join(", "),
                 ),
+                suggest_machine_scope: sv.machines.is_none() && !skipped_on.is_empty(),
                 mode,
                 marks,
                 meta: if skipped_on.is_empty() {
@@ -2577,5 +2584,117 @@ mod tests {
             );
         }
         assert_eq!(mcp_toml(&hub), "", "nothing written to mcp.toml");
+    }
+
+    #[tokio::test]
+    async fn unscoped_local_server_skipped_on_a_machine_shows_scoping_hint() {
+        let hub = SendHub::new();
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id: mac_id, .. } =
+            clients.pair("macbook", "me", None).unwrap();
+        let crate::clients::Paired { id: lin_id, .. } =
+            clients.pair("linux-box", "me", None).unwrap();
+
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/save",
+                &form(
+                    &hub,
+                    &[
+                        ("kind", "local"),
+                        ("name", "cua-driver"),
+                        ("command", "~/.local/bin/cua-driver"),
+                        ("requires", "~/.local/bin/cua-driver"),
+                        ("mode", "all"),
+                        ("machines_mode", "all"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let harness = |kind: &str, servers: &[&str]| {
+            serde_json::json!({
+                "kind": kind, "present": true, "skills_from_mixtape": 0, "skills_outside": 0,
+                "broken": 0, "instructions": "missing", "hooks_managed": 0,
+                "mcp_from_mixtape": servers.len(), "mcp_servers": servers, "mcp_by_hand": [],
+            })
+        };
+        let mac_report = serde_json::from_value(serde_json::json!({
+            "release": 1, "at": 0, "problems": [],
+            "harnesses": [harness("claude-code", &["cua-driver"])],
+        }))
+        .unwrap();
+        let lin_report = serde_json::from_value(serde_json::json!({
+            "release": 1, "at": 0, "problems": [],
+            "mcp_skipped": ["cua-driver"],
+            "harnesses": [harness("claude-code", &[])],
+        }))
+        .unwrap();
+        clients
+            .record(&mac_id, Some(mac_report), &crate::clients::Build::default())
+            .unwrap();
+        clients
+            .record(&lin_id, Some(lin_report), &crate::clients::Build::default())
+            .unwrap();
+
+        // Unscoped + skipped on linux-box -> actionable hint linking straight to #machines.
+        let html = page(&hub).await;
+        assert!(html.contains("linux-box skipped"), "{html}");
+        assert!(
+            html.contains("<dt>Machines</dt><dd>All paired</dd>"),
+            "{html}"
+        );
+        assert!(html.contains("Only installed on some machines?"), "{html}");
+        assert!(
+            html.contains(
+                r#"<a class="link-cap" href="/mcp/cua-driver/edit#machines">Limit to specific machines</a>"#
+            ),
+            "{html}"
+        );
+
+        // The edit page exposes the #machines anchor on the Machines fieldset.
+        let (status, edit_html) = call(&hub.app, hub.get("/mcp/cua-driver/edit")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            edit_html.contains(r#"<fieldset class="field agents-pick" id="machines">"#),
+            "{edit_html}"
+        );
+
+        // Once scoped to macbook, the hint disappears.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/save",
+                &form(
+                    &hub,
+                    &[
+                        ("old", "cua-driver"),
+                        ("kind", "local"),
+                        ("name", "cua-driver"),
+                        ("command", "~/.local/bin/cua-driver"),
+                        ("requires", "~/.local/bin/cua-driver"),
+                        ("mode", "all"),
+                        ("machines_mode", "only"),
+                        ("machine", "macbook"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let scoped_html = page(&hub).await;
+        assert!(
+            !scoped_html.contains("Only installed on some machines?"),
+            "{scoped_html}"
+        );
+        assert!(
+            !scoped_html.contains("Limit to specific machines"),
+            "{scoped_html}"
+        );
     }
 }

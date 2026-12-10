@@ -21,6 +21,7 @@ pub mod lock;
 pub mod mcp;
 pub mod outside;
 mod paths;
+pub mod project_links;
 pub mod read_cache;
 pub mod review;
 pub mod skill_files;

@@ -158,6 +158,9 @@ tools = ["search"]</pre>
             {% else %}
             <p class="drawer-note muted">No machine has reported yet.</p>
             {% endif %}
+            {% if r.suggest_machine_scope %}
+            <p class="drawer-note">Only installed on some machines? {% if page.signed_in %}<a class="link-cap" href="/mcp/{{ r.name }}/edit#machines">Limit to specific machines</a>{% else %}<a class="link-cap" href="/signin?next=/mcp/{{ r.name }}/edit">Sign in to limit to specific machines</a>{% endif %}</p>
+            {% endif %}
             {% if page.signed_in %}
             <div class="drawer-foot">
               <a class="button-plain button-small" href="/mcp/{{ r.name }}/edit">Edit</a>

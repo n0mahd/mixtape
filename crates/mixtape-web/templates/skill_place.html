@@ -5,7 +5,7 @@
   {% else %}
   {# B1, owner choice: on the Skills list this switch sits on the collapsed row (skill_row.html), so the drawer leaves it out. #}
   {% if p.back != "list" %}
-  <form method="post" action="{{ p.action }}/agents" class="place-form place-all"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-optimistic-group="{{ p.dom }}" data-optimistic-all data-refresh="place-{{ p.dom }} row-switch-{{ p.dom }} marks-{{ p.dom }}">
+  <form method="post" action="{{ p.action }}/agents" class="place-form place-all"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-optimistic-group="{{ p.dom }}" data-optimistic-all data-refresh="place-{{ p.dom }} row-switch-{{ p.dom }} marks-{{ p.dom }} flag-{{ p.dom }} drawer-{{ p.dom }}">
     <input type="hidden" name="csrf" value="{{ page.csrf }}">
     <input type="hidden" name="agent" value="all">
     <input type="hidden" name="on" value="{% if p.all_on %}0{% else %}1{% endif %}" data-flip>
@@ -21,7 +21,7 @@
   <ul class="toggles">
     {% for a in p.switches %}
     <li class="toggle-item{% if a.locked.is_some() %} locked{% endif %}">
-      <form method="post" action="{{ p.action }}/agents" class="place-form"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-optimistic-group="{{ p.dom }}" data-refresh="place-{{ p.dom }} row-switch-{{ p.dom }} marks-{{ p.dom }}">
+      <form method="post" action="{{ p.action }}/agents" class="place-form"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-optimistic-group="{{ p.dom }}" data-refresh="place-{{ p.dom }} row-switch-{{ p.dom }} marks-{{ p.dom }} flag-{{ p.dom }} drawer-{{ p.dom }}">
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
         <input type="hidden" name="agent" value="{{ a.id }}">
         <input type="hidden" name="on" value="{% if a.on %}0{% else %}1{% endif %}" data-flip>

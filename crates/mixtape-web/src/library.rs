@@ -236,7 +236,7 @@ fn reasons_for(snap: &Snapshot, skill: &Skill, row: &mut SkillRow) {
     if let SkillHome::Project(_) = skill.home {
         if row.missing.contains(&HarnessKind::ClaudeCode) {
             row.reasons
-                .push("Claude Code can't use it in this project".to_owned());
+                .push("Not linked for Claude yet — turn Claude on below to link it".to_owned());
         }
         let others: Vec<&str> = row
             .missing

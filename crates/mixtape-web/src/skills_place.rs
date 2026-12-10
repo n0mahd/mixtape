@@ -18,6 +18,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use mixtape_core::catalog::{PLACEMENTS_FILE, Placement, Skill, SkillHome};
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
+use mixtape_fs::project_links::{
+    ClaudeLinkBlock, ClaudeLinkState, LinkError, LinkOutcome, UnlinkOutcome, has_origin_remote,
+    link_project_skill_for_claude, project_claude_link_state, unlink_project_skill_for_claude,
+};
 use mixtape_harness::placement::{Reach, Solved, solve};
 use mixtape_harness::switches::can_switch_off;
 use mixtape_harness::{Layout, layouts};
@@ -31,8 +35,10 @@ use crate::{AppError, AppState, skill_ops};
 // ---------------------------------------------------------------- changing
 
 /// Turns `skills` on or off for `agent`, or for every agent when `agent` is `None`, as
-/// one change to the placements file (one commit). Skills already in that state are left
-/// as they are.
+/// one change to the placements file (one commit). For project skills, toggling Claude
+/// Code (or every agent) also links or unlinks `<project>/.claude/skills/<name>` locally
+/// on the hub's checkout while keeping `.git/info/exclude` clean. Skills already in that
+/// state are left as they are.
 pub(crate) async fn set_agents(
     s: &AppState,
     actor: Actor<'_>,
@@ -40,8 +46,109 @@ pub(crate) async fn set_agents(
     agent: Option<HarnessKind>,
     on: bool,
 ) -> Result<Outcome, ChangeError> {
+    set_agents_with_local(s, actor, skills, agent, on)
+        .await
+        .map(|(outcome, _)| outcome)
+}
+
+fn claude_targets(
+    s: &AppState,
+    skills: &[(SkillHome, Slug)],
+    agent: Option<HarnessKind>,
+) -> Vec<(std::path::PathBuf, Slug)> {
+    if agent.is_some() && agent != Some(HarnessKind::ClaudeCode) {
+        return Vec::new();
+    }
+    skills
+        .iter()
+        .filter_map(|(home, name)| {
+            let SkillHome::Project(proj) = home else {
+                return None;
+            };
+            let root = s
+                .sources
+                .projects
+                .iter()
+                .find(|p| &p.name == proj)?
+                .root
+                .clone();
+            Some((root, name.clone()))
+        })
+        .collect()
+}
+
+fn tracked_skill_usable(root: &std::path::Path, name: &str) -> bool {
+    root.join(".claude/skills")
+        .join(name)
+        .join("SKILL.md")
+        .is_file()
+}
+
+async fn check_local_claude_links(
+    targets: Vec<(std::path::PathBuf, Slug)>,
+) -> Result<(), ChangeError> {
+    tokio::task::spawn_blocking(move || {
+        for (root, name) in &targets {
+            if let ClaudeLinkState::Blocked(block) = project_claude_link_state(root, name.as_str())
+            {
+                if block == ClaudeLinkBlock::Tracked && tracked_skill_usable(root, name.as_str()) {
+                    continue;
+                }
+                return Err(block_note(name.as_str(), &block));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err("The change stopped unexpectedly.".to_owned()))
+    .map_err(ChangeError::Refused)
+}
+
+async fn apply_local_claude_links(
+    targets: Vec<(std::path::PathBuf, Slug)>,
+    on: bool,
+) -> Result<bool, ChangeError> {
+    tokio::task::spawn_blocking(move || {
+        let mut changed = false;
+        for (root, name) in &targets {
+            if on {
+                match link_project_skill_for_claude(root, name.as_str()) {
+                    Ok(LinkOutcome::Linked) => changed = true,
+                    Ok(LinkOutcome::AlreadyLinked) => {}
+                    Err(LinkError::Tracked) if tracked_skill_usable(root, name.as_str()) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            } else {
+                match unlink_project_skill_for_claude(root, name.as_str()) {
+                    Ok(UnlinkOutcome::Unlinked) => changed = true,
+                    Ok(UnlinkOutcome::NotLinked) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+        Ok(changed)
+    })
+    .await
+    .unwrap_or_else(|_| Err("The change stopped unexpectedly.".to_owned()))
+    .map_err(ChangeError::Refused)
+}
+
+async fn set_agents_with_local(
+    s: &AppState,
+    actor: Actor<'_>,
+    skills: Vec<(SkillHome, Slug)>,
+    agent: Option<HarnessKind>,
+    on: bool,
+) -> Result<(Outcome, bool), ChangeError> {
+    actor.authorise(s)?;
+    let targets = claude_targets(s, &skills, agent);
+    // Check for local Claude link conflicts before mutating placements.toml.
+    if on && !targets.is_empty() {
+        check_local_claude_links(targets.clone()).await?;
+    }
+
     let message = agents_message(&skills, agent, on);
-    change::edit_placements(s, actor, message, move |p| {
+    let outcome = change::edit_placements(s, actor, message, move |p| {
         for (home, name) in &skills {
             let mut placement = p.of(home, name).clone();
             match (agent, on) {
@@ -58,7 +165,17 @@ pub(crate) async fn set_agents(
         }
         Ok(())
     })
-    .await
+    .await?;
+
+    let mut local_changed = false;
+    if !targets.is_empty() {
+        local_changed = apply_local_claude_links(targets, on).await?;
+        if local_changed {
+            s.invalidate().await;
+        }
+    }
+
+    Ok((outcome, local_changed))
 }
 
 /// Uses a global skill everywhere (`None`) or only in `projects`, as one commit.
@@ -326,10 +443,78 @@ pub(crate) struct Ctx<'a> {
     pub problem: Option<&'a str>,
 }
 
+/// Observed gap for a project skill that `placements.toml` wants Claude Code to have,
+/// when Claude Code does not currently see it in the hub's project checkout.
+struct ProjectClaudeGap {
+    state: ClaudeLinkState,
+    has_origin: bool,
+}
+
+fn block_note(name: &str, block: &ClaudeLinkBlock) -> String {
+    match block {
+        ClaudeLinkBlock::Tracked => {
+            format!("Blocked: .claude/skills/{name} is tracked by git.")
+        }
+        ClaudeLinkBlock::Exists => {
+            format!("Blocked: .claude/skills/{name} already exists.")
+        }
+        ClaudeLinkBlock::Unavailable(why) => format!("Blocked: {why}"),
+    }
+}
+
+fn project_claude_gap(
+    s: &AppState,
+    snap: &Snapshot,
+    skill: &Skill,
+    placement: &Placement,
+    origin_cache: &mut HashMap<Slug, bool>,
+) -> Option<ProjectClaudeGap> {
+    let SkillHome::Project(proj) = &skill.home else {
+        return None;
+    };
+    if !placement.wants(HarnessKind::ClaudeCode) {
+        return None;
+    }
+    let has_claude = snap
+        .projects
+        .iter()
+        .find(|v| &v.project == proj)
+        .is_some_and(|v| {
+            v.harnesses.iter().any(|h| {
+                h.kind == HarnessKind::ClaudeCode
+                    && h.skills.iter().any(|n| n == skill.name.as_str())
+            })
+        });
+    if has_claude {
+        return None;
+    }
+    let root = &s.sources.projects.iter().find(|p| &p.name == proj)?.root;
+    let state = project_claude_link_state(root, skill.name.as_str());
+    let has_origin = *origin_cache
+        .entry(proj.clone())
+        .or_insert_with(|| has_origin_remote(root));
+    Some(ProjectClaudeGap { state, has_origin })
+}
+
+fn claude_gap_note(name: &str, gap: &ProjectClaudeGap) -> String {
+    match &gap.state {
+        ClaudeLinkState::Linkable | ClaudeLinkState::Linked => {
+            if gap.has_origin {
+                "Not linked in .claude/skills yet — turn Claude on to link it.".to_owned()
+            } else {
+                "Not linked in .claude/skills yet (no git origin remote) — turn Claude on to link it here."
+                    .to_owned()
+            }
+        }
+        ClaudeLinkState::Blocked(block) => block_note(name, block),
+    }
+}
+
 fn place_for(
     solver: &mut Solver,
     skill: &Skill,
     placement: &Placement,
+    claude_gap: Option<&ProjectClaudeGap>,
     ctx: &Ctx<'_>,
 ) -> SkillPlace {
     let mode = Mode::of(&skill.home, placement);
@@ -343,7 +528,8 @@ fn place_for(
     let switches: Vec<Switch> = listed
         .iter()
         .map(|&k| {
-            let on = wanted.contains(&k);
+            let missing_project_claude = k == HarnessKind::ClaudeCode && claude_gap.is_some();
+            let on = wanted.contains(&k) && !missing_project_claude;
             let (locked, note) = if on {
                 let mut without = wanted.clone();
                 without.remove(&k);
@@ -355,6 +541,8 @@ fn place_for(
                     )
                 });
                 (locked, None)
+            } else if let Some(gap) = claude_gap.filter(|_| missing_project_claude) {
+                (None, Some(claude_gap_note(skill.name.as_str(), gap)))
             } else {
                 let note = now.stuck_on.contains(&k).then(|| {
                     format!(
@@ -523,17 +711,15 @@ pub(crate) fn list(
         problem: problem.as_deref(),
     };
     let mut solver = Solver::new(snap);
+    let mut origin_cache = HashMap::new();
     let rows = snap
         .catalog
         .skills
         .iter()
         .map(|skill| {
-            let mut place = place_for(
-                &mut solver,
-                skill,
-                placements.of(&skill.home, &skill.name),
-                &ctx,
-            );
+            let placement = placements.of(&skill.home, &skill.name);
+            let claude_gap = project_claude_gap(s, snap, skill, placement, &mut origin_cache);
+            let mut place = place_for(&mut solver, skill, placement, claude_gap.as_ref(), &ctx);
             place.focus = !open.is_empty() && place.action == format!("/skills/{open}");
             (place.action.clone(), place)
         })
@@ -563,12 +749,10 @@ pub(crate) fn list_one(
         problem: problem.as_deref(),
     };
     let mut solver = Solver::new(snap);
-    let place = place_for(
-        &mut solver,
-        skill,
-        snap.catalog.placements.of(&skill.home, &skill.name),
-        &ctx,
-    );
+    let mut origin_cache = HashMap::new();
+    let placement = snap.catalog.placements.of(&skill.home, &skill.name);
+    let claude_gap = project_claude_gap(s, snap, skill, placement, &mut origin_cache);
+    let place = place_for(&mut solver, skill, placement, claude_gap.as_ref(), &ctx);
     let key = format!("{}/{}", skill.home.key(), skill.name);
     ListPlace {
         rows: HashMap::from([(place.action.clone(), place)]),
@@ -596,12 +780,10 @@ pub(crate) fn detail(
         problem: problem.as_deref(),
     };
     let mut solver = Solver::new(snap);
-    place_for(
-        &mut solver,
-        skill,
-        placements.of(&skill.home, &skill.name),
-        &ctx,
-    )
+    let mut origin_cache = HashMap::new();
+    let placement = placements.of(&skill.home, &skill.name);
+    let claude_gap = project_claude_gap(s, snap, skill, placement, &mut origin_cache);
+    place_for(&mut solver, skill, placement, claude_gap.as_ref(), &ctx)
 }
 
 /// Where this machine's agents differ from the switches, in words ("missing for Pi and
@@ -841,7 +1023,7 @@ async fn agents(
         &did,
         agent.is_some(),
     );
-    let result = set_agents(
+    let result = set_agents_with_local(
         s,
         Actor::Owner {
             headers,
@@ -852,7 +1034,11 @@ async fn agents(
         on,
     )
     .await;
-    finish(s, headers, result, &next, back_to).await
+    match result {
+        Ok((Outcome::Unchanged, true)) => Ok(change::respond_local(s, headers, &next).await),
+        Ok((outcome, _)) => finish(s, headers, Ok(outcome), &next, back_to).await,
+        Err(err) => finish(s, headers, Err(err), &next, back_to).await,
+    }
 }
 
 /// Where "Use in…" puts a skill.

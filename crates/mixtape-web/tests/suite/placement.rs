@@ -992,3 +992,273 @@ fn fragment<'a>(page: &'a str, marker: &str) -> &'a str {
     let end = at + page[at..].find("\n</li>").unwrap();
     &page[start..end]
 }
+
+async fn delivered_local_project_hub() -> Hub {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().to_path_buf();
+    for marker in [".claude", ".codex"] {
+        fs::create_dir_all(home.join(marker)).unwrap();
+    }
+    let knowledge = home.join("Knowledge");
+    repo(&knowledge, &[("AGENTS.md", "# Rules\n")]);
+    // Local project with NO `origin` remote and no `.claude/skills/labels` symlink yet.
+    let shop = home.join("Projects/shop");
+    repo(
+        &shop,
+        &[
+            ("AGENTS.md", "# Shop\n"),
+            (
+                ".agents/skills/labels/SKILL.md",
+                "---\ndescription: Print labels\n---\nBody\n",
+            ),
+        ],
+    );
+    crate::common::applied_update(&home.join("state"), &knowledge, ORIGIN, "test-hub");
+    let sources = Sources {
+        home: home.clone(),
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: vec![Project {
+            name: Slug::new("shop").unwrap(),
+            root: shop.clone(),
+        }],
+    };
+    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
+    let cookie = writer.auth.sign_in("test-key", None);
+    let app = serve::hub(
+        AppState::new(sources, "test-hub", Vec::new(), Some(writer)),
+        LOGIN,
+    );
+    let mut hub = Hub {
+        _tmp: tmp,
+        knowledge,
+        shop,
+        app,
+        cookie,
+        csrf: String::new(),
+    };
+    let (_, _, page) = send(&hub, get(&hub, "/skills", true)).await;
+    let marker = r#"name="mixtape-csrf" content=""#;
+    let at = page.find(marker).unwrap() + marker.len();
+    let end = at + page[at..].find('"').unwrap();
+    page[at..end].clone_into(&mut hub.csrf);
+    hub
+}
+
+#[tokio::test]
+async fn project_skill_without_claude_link_shows_claude_off_and_links_on_toggle() {
+    let hub = delivered_local_project_hub().await;
+
+    // Home notice guides the user cleanly rather than a dead-end error.
+    let (status, _, home_page) = send(&hub, get(&hub, "/", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        home_page.contains("isn&#39;t linked for Claude yet")
+            || home_page.contains("isn&#x27;t linked for Claude yet"),
+        "{home_page}"
+    );
+    assert!(!home_page.contains("Claude can&#39;t use"));
+    assert!(!home_page.contains("Claude can&#x27;t use"));
+
+    // On /skills?scope=shop with labels open: Claude switch is OFF (not contradictory ON),
+    // row all-agents switch is OFF, and the inline note explains why.
+    let (status, _, list) =
+        send(&hub, get(&hub, "/skills?scope=shop&open=shop/labels", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = fragment(&list, r#"data-row="shop/labels""#);
+    assert!(row.contains("Not in Claude"), "{row}");
+    assert!(row.contains("Not linked for Claude yet"), "{row}");
+    assert!(switch(row, "Claude uses labels").contains(r#"aria-checked="false""#));
+    assert!(switch(row, "Codex uses labels").contains(r#"aria-checked="true""#));
+    assert!(switch(row, "Every agent uses labels").contains(r#"aria-checked="false""#));
+    assert!(row.contains("Not linked in .claude/skills yet (no git origin remote)"));
+
+    // Turning Claude ON links .claude/skills/labels locally (even with no origin remote),
+    // updates .git/info/exclude first, keeps git status clean, and returns fresh fragments
+    // with Claude ON and zero `Not in Claude` badge.
+    let mut req = json(post(
+        &hub,
+        "/skills/shop/labels/agents",
+        &[
+            ("csrf", &hub.csrf),
+            ("agent", "claude-code"),
+            ("on", "1"),
+            ("back", "list"),
+            ("scope", "shop"),
+        ],
+    ));
+    let h = req.headers_mut();
+    h.insert("x-mixtape-page", "/skills?scope=shop".parse().unwrap());
+    h.insert(
+        "x-mixtape-fragments",
+        "place-shop--labels row-switch-shop--labels marks-shop--labels flag-shop--labels drawer-shop--labels"
+            .parse()
+            .unwrap(),
+    );
+    h.insert("x-mixtape-open", "shop/labels".parse().unwrap());
+    let (status, _, body) = send(&hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(done["ok"], true, "{body}");
+    assert!(
+        !done["next"].as_str().unwrap().contains("unchanged=1"),
+        "{body}"
+    );
+
+    let link = hub.shop.join(".claude/skills/labels");
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        PathBuf::from("../../.agents/skills/labels")
+    );
+    let exclude = fs::read_to_string(hub.shop.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("# mixtape:begin") && exclude.contains("/.claude/skills/labels"));
+    assert_eq!(git(&hub.shop, &["status", "--porcelain"]), "");
+
+    let fragments = done["fragments"].as_object().expect("fragments");
+    let place = fragments["place-shop--labels"].as_str().unwrap();
+    assert!(switch(place, "Claude uses labels").contains(r#"aria-checked="true""#));
+    assert!(!place.contains("Not linked in .claude/skills yet"));
+    assert!(
+        !fragments["flag-shop--labels"]
+            .as_str()
+            .unwrap()
+            .contains("Not in Claude")
+    );
+    assert!(
+        switch(
+            fragments["row-switch-shop--labels"].as_str().unwrap(),
+            "Every agent uses labels"
+        )
+        .contains(r#"aria-checked="true""#)
+    );
+}
+
+#[tokio::test]
+async fn project_skill_claude_toggle_off_unlinks_and_updates_placements() {
+    let hub = delivered_local_project_hub().await;
+    let link = hub.shop.join(".claude/skills/labels");
+
+    // Link first via toggling ON.
+    let (status, ..) = send(
+        &hub,
+        post(
+            &hub,
+            "/skills/shop/labels/agents",
+            &[
+                ("csrf", &hub.csrf),
+                ("agent", "claude-code"),
+                ("on", "1"),
+                ("back", "page"),
+                ("scope", "shop"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        PathBuf::from("../../.agents/skills/labels")
+    );
+
+    // Turning Claude OFF writes placements.toml and cleanly unlinks + removes exclude entry.
+    let (status, location, _) = send(
+        &hub,
+        post(
+            &hub,
+            "/skills/shop/labels/agents",
+            &[
+                ("csrf", &hub.csrf),
+                ("agent", "claude-code"),
+                ("on", "0"),
+                ("back", "page"),
+                ("scope", "shop"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(
+        location.starts_with("/skills/shop/labels?scope=shop&turned=off&agent=claude-code&saved="),
+        "{location}"
+    );
+    let text = placements(&hub).unwrap();
+    assert!(
+        text.contains("[project.shop.labels]\noff = [\"claude-code\"]"),
+        "{text}"
+    );
+    assert!(fs::symlink_metadata(&link).is_err());
+    let exclude_after = fs::read_to_string(hub.shop.join(".git/info/exclude")).unwrap();
+    assert!(!exclude_after.contains("/.claude/skills/labels"));
+
+    // Detail page shows Claude OFF without the unlinked warning since it's intentionally off.
+    let (_, _, detail) = send(&hub, get(&hub, &location, true)).await;
+    assert!(switch(&detail, "Claude uses labels").contains(r#"aria-checked="false""#));
+    assert!(!detail.contains("Not linked in .claude/skills yet"));
+
+    // Turning Claude back ON removes the placement exception AND recreates the local link.
+    let (status, ..) = send(
+        &hub,
+        post(
+            &hub,
+            "/skills/shop/labels/agents",
+            &[
+                ("csrf", &hub.csrf),
+                ("agent", "claude-code"),
+                ("on", "1"),
+                ("back", "page"),
+                ("scope", "shop"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(!placements(&hub).unwrap().contains("labels"));
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        PathBuf::from("../../.agents/skills/labels")
+    );
+}
+
+#[tokio::test]
+async fn project_skill_claude_toggle_refuses_foreign_folder_without_overwriting() {
+    let hub = hub(&[".claude", ".codex"]).await;
+    let foreign = hub.shop.join(".claude/skills/labels");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("notes.txt"), "keep me").unwrap();
+
+    let (status, _, detail) = send(&hub, get(&hub, "/skills/shop/labels", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(switch(&detail, "Claude uses labels").contains(r#"aria-checked="false""#));
+    assert!(
+        detail.contains("Blocked: .claude/skills/labels already exists."),
+        "{detail}"
+    );
+
+    let before = head(&hub);
+    let (status, is_json, body) = send_json(
+        &hub,
+        post(
+            &hub,
+            "/skills/shop/labels/agents",
+            &[
+                ("csrf", &hub.csrf),
+                ("agent", "claude-code"),
+                ("on", "1"),
+                ("back", "page"),
+                ("scope", "shop"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(is_json, "{body}");
+    assert!(
+        body.contains(".claude/skills/labels already exists"),
+        "{body}"
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("notes.txt")).unwrap(),
+        "keep me"
+    );
+    assert_eq!(head(&hub), before);
+}

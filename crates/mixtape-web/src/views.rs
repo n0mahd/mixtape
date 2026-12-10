@@ -853,8 +853,19 @@ fn notices(
     for p in &snap.projects {
         let n = claude_missing(snap, p);
         if n > 0 {
+            let text = if n == 1 {
+                format!(
+                    "1 of {}'s skills isn't linked for Claude yet — open to turn Claude on.",
+                    p.project
+                )
+            } else {
+                format!(
+                    "{n} of {}'s skills aren't linked for Claude yet — open to turn Claude on.",
+                    p.project
+                )
+            };
             notices.push(Notice {
-                text: format!("Claude can't use {n} of {}'s skills.", p.project),
+                text,
                 href: format!("/skills?scope={}", p.project),
                 action: "Open",
                 category: NoticeCategory::Attention,
@@ -1227,10 +1238,10 @@ fn project_section(
         groups: Vec::new(),
         notice: (n > 0).then(|| {
             if n == 1 {
-                "Claude can't use 1 of this project's skills: it sits only in .agents/skills."
+                "1 of this project's skills isn't linked for Claude yet — open it and turn Claude on to link it in .claude/skills."
                     .to_owned()
             } else {
-                format!("Claude can't use {n} of this project's skills: they sit only in .agents/skills.")
+                format!("{n} of this project's skills aren't linked for Claude yet — open each and turn Claude on to link it in .claude/skills.")
             }
         }),
     }
