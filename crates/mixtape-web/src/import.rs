@@ -1784,6 +1784,7 @@ mod tests {
             library: crate::library::Index::default(),
             outside,
             delivered: false,
+            dismissed_flags: std::collections::BTreeSet::new(),
         };
         let mut pending = crate::proposal_review::PendingNotes::default();
         pending.insert(

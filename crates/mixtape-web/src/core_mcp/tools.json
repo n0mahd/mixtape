@@ -173,7 +173,7 @@
   },
   {
     "name": "list_review_items",
-    "description": "Everything the hub flags, each with its fix: Home's To review (store problems, notices), what sits outside Mixtape on the hub's machine (skills, notes, hooks, subagents, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Each item has `fix`: \"bring_in\" (call bring_in with its `id`), \"on_machine\" (do what `how` says on the machine named, e.g. remove a hand-made duplicate MCP entry), \"tool\" (fix it with the other Mixtape tools) or \"owner\" (give the owner `how`, a hub link). Never file contents or key values.",
+    "description": "Everything the hub flags, each with its fix: Home's To review (active content-scanner flags as read-only content-flag items, store problems, notices), what sits outside Mixtape on the hub's machine (skills, notes, hooks, subagents, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Each item has `fix`: \"bring_in\" (call bring_in with its `id`), \"on_machine\" (do what `how` says on the machine named, e.g. remove a hand-made duplicate MCP entry), \"tool\" (fix it with the other Mixtape tools) or \"owner\" (give the owner `how`, a hub link; agents cannot dismiss content flags). Never file contents or key values.",
     "inputSchema": {
       "type": "object",
       "properties": {},

@@ -59,6 +59,8 @@ until the product changes.
 - `POST /memory/{name}/edit`
 - `GET /instructions/{scope}/{file}/edit`
 - `POST /instructions/{scope}/{file}/edit`
+- `POST /flags/dismiss`
+- `POST /flags/restore`
 - `GET /static/{*path}`
 - `GET /sw.js` (the installable app's service worker: no fetch handler, caches nothing)
 
@@ -72,6 +74,7 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 | Another tailnet device | `socket.spec.mjs` (no login, near-miss logins, stranger login, forged header replaced by the proxy, no first-run enrolment, socket 0600 in a 0700 folder); `sessions.spec.mjs`; `secrets.spec.mjs` (API tokens) |
 | A taken-over hub reaching machines over SSH | The hub runs no SSH: `distribute/cli.spec.mjs` (the old `/machines/pair/ssh` route answers 404, `mixtape-hub add-machine` gone, nothing reaches ssh); installs over SSH run only from the owner's computer with `mxtp machines add` |
 | Poisoned content (skills, memory, hooks) | `paths.spec.mjs` (sanitised rendering, CSP stops a beacon, editor shows text; the content scanner's flag in Home's To review, on the skills and memory rows and each page, and on the check before sending; escaping hook flagged on the hub and never installed by mxtp) |
+| False-positive scanner alert dismissal | Owner-only `POST /flags/dismiss` and `POST /flags/restore` (passkey session + CSRF + same-origin, never via MCP; SHA-256-pinned over all scanned files in `<state_dir>/flag-acks.json`, mode `0600`, symlink-refused; any edit to any file invalidates the digest and re-surfaces the alert; read-only `content-flag` surfacing in `list_review_items`): `crates/mixtape-web/tests/suite/flag_acks.rs` + `control-mixtape` Light/Dark desktop/phone visual proof |
 | Secret leaks | `secrets.spec.mjs`: passkey private key, session cookie, CSRF token and used pairing code appear in no file of the world; each token only in its own 0600 machine file; hub state 0600/0700 |
 | Bad client writes | `updates.spec.mjs`: every refusal leaves the machine's files byte-identical; `paths.spec.mjs` |
 | Replay of an old release | `updates.spec.mjs`: update 1 after update 2 refused (no rollbacks); update 1 relabelled as 3 refused |

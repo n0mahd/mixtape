@@ -23,6 +23,7 @@ mod distribute;
 mod dream;
 mod edit;
 pub mod events;
+pub mod flag_acks;
 #[cfg(test)]
 mod fork_budget;
 mod fragments;
@@ -423,6 +424,7 @@ impl AppState {
         let sources = Arc::clone(&self.sources);
         let lock = self.updates.global_lock().to_path_buf();
         let cache = Arc::clone(&self.slices.cache);
+        let writer = self.writer.clone();
         let c = Arc::clone(&catalog);
         let snap = tokio::task::spawn_blocking(move || {
             let harnesses = mixtape_fs::scan_harnesses(&sources);
@@ -434,6 +436,11 @@ impl AppState {
                 &mixtape_fs::outside::Rules::default(),
                 Some(&cache),
             );
+            let dismissed_flags = writer
+                .as_ref()
+                .map_or_else(std::collections::BTreeSet::new, |w| {
+                    flag_acks::active_dismissals(&sources, &c, &w.flag_acks)
+                });
             Snapshot {
                 catalog: c,
                 harnesses,
@@ -441,6 +448,7 @@ impl AppState {
                 library,
                 outside,
                 delivered: false,
+                dismissed_flags,
             }
         })
         .await
@@ -967,6 +975,8 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .route("/proposals", get(proposals_page))
         .route("/proposals/{id}/approve", post(proposal_review::approve))
         .route("/proposals/{id}/decline", post(proposal_review::decline))
+        .route("/flags/dismiss", post(flag_acks::dismiss))
+        .route("/flags/restore", post(flag_acks::restore))
         .route("/mcp", get(mcp::page))
         .route("/mcp/new", get(mcp::new_form))
         .route("/mcp/save", post(mcp::save))
@@ -1917,7 +1927,8 @@ async fn hooks(
     Query(q): Query<ListQuery>,
 ) -> PageResult {
     let snap = s.snapshot().await?;
-    let v = views::hooks(&snap, &s.paired_machines());
+    let mut v = views::hooks(&snap, &s.paired_machines());
+    v.open.clone_from(&q.open);
     let outside = import::hooks_outside(&snap, &s.this_machine());
     let mut page = s.page(&headers, "/hooks", "Hooks", &snap, &Scope::Global, false);
     page.totals = format!(

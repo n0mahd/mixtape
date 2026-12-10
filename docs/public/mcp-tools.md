@@ -98,14 +98,14 @@ Lists configured MCP servers (`local`, `hub`, `remote`, and the built-in `mixtap
 
 ### `list_review_items`
 
-Lists everything the hub flags, each item with its fix: Home's To review (store problems, notices), what sits outside Mixtape on the hub's machine (skills, Claude Code notes, hooks, subagents, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Never file contents or key values.
+Lists everything the hub flags, each item with its fix: Home's To review (active content-scanner flags as read-only `content-flag` entries, store problems, notices), what sits outside Mixtape on the hub's machine (skills, Claude Code notes, hooks, subagents, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Never file contents or key values.
 
 - **Arguments:** none (`{}`).
-- **Each item:** `id` (set only when `bring_in` can fix it), `kind`, `title`, `fix` and `how`, plus `machine`, `agent`, `file` or `path` where they apply. `fix` is one of:
+- **Each item:** `id` (set only when `bring_in` can fix it), `kind`, `title`, `fix` and `how`, plus `machine`, `agent`, `file`, `href` or `path` where they apply. `fix` is one of:
   - `"bring_in"`: call `bring_in` with the item's `id`.
   - `"on_machine"`: do what `how` says on the machine named, by hand. A `mcp-duplicate` (a server in Mixtape that an agent's own config also holds) is fixed by removing the hand-made entry there; Mixtape writes its own copy.
   - `"tool"`: fix it with the other write tools (a store problem at `path`).
-  - `"owner"`: pass `how` (a hub link and why) to the owner: a server whose config holds a key, a skill that clashes with Mixtape's, anything the content scanner flags.
+  - `"owner"`: pass `how` (a hub link and why) to the owner: a server whose config holds a key, a skill that clashes with Mixtape's, or anything the content scanner flags (`content-flag`, which only the owner can edit or dismiss on the hub).
 
 ### `list_proposals`
 
