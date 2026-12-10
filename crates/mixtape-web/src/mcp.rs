@@ -1626,41 +1626,15 @@ pub(crate) async fn bring_in(
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
-    use axum::http::{Request, StatusCode, header};
+    use axum::http::{Request, StatusCode};
 
-    use std::fmt::Write as _;
+    use crate::distribute::tests::{LOGIN, SendHub, call, git};
 
-    use crate::distribute::tests::{SendHub, call, git};
-
-    const ORIGIN: &str = "https://hub.test";
-    const LOGIN: &str = "owner@github";
     /// Made up, shaped like a GitHub token; not a real credential.
     const FAKE: &str = "ghp_000000000000000000000000000000000000";
 
     fn post(hub: &SendHub, path: &str, body: &str) -> Request<Body> {
-        Request::post(path)
-            .header("tailscale-user-login", LOGIN)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::ACCEPT, "application/json")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(
-                header::COOKIE,
-                format!("{}={}", crate::auth::COOKIE, hub.cookie),
-            )
-            .body(Body::from(body.to_owned()))
-            .unwrap()
-    }
-
-    fn enc(s: &str) -> String {
-        s.bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect()
+        hub.form_json(path, body)
     }
 
     fn base(hub: &SendHub) -> String {
@@ -1669,11 +1643,13 @@ mod tests {
     }
 
     fn form(hub: &SendHub, fields: &[(&str, &str)]) -> String {
-        let mut out = format!("csrf={}&base={}", hub.csrf, base(hub));
+        let mut s = form_urlencoded::Serializer::new(String::new());
+        s.append_pair("csrf", &hub.csrf)
+            .append_pair("base", &base(hub));
         for (k, v) in fields {
-            let _ = write!(out, "&{k}={}", enc(v));
+            s.append_pair(k, v);
         }
-        out
+        s.finish()
     }
 
     fn mcp_toml(hub: &SendHub) -> String {

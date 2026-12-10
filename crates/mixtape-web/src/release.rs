@@ -529,27 +529,14 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_repo::{empty_release, git_trim as git, init_repo};
 
     #[test]
     fn a_release_number_is_used_once() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(tmp.path());
-        let origin = "https://hub.example";
-        let mut passkey =
-            crate::test_passkey::Authenticator::new(7, crate::test_passkey::Kind::Es256, origin);
-        let mut release = |n| {
-            passkey.verified_release(&Manifest {
-                format: FORMAT,
-                number: n,
-                created: 0,
-                hub: origin.to_owned(),
-                sources: Vec::new(),
-                owner_keys: Vec::new(),
-                projects: Vec::new(),
-                delegations_not_before: None,
-                client_builds: std::collections::BTreeMap::new(),
-            })
-        };
+        let mut passkey = passkey();
+        let mut release = |n| verified(&mut passkey, n);
         assert!(store.latest().is_none());
         store.save(&release(1)).unwrap();
         store.save(&release(2)).unwrap();
@@ -559,17 +546,7 @@ mod tests {
     }
 
     fn verified(passkey: &mut crate::test_passkey::Authenticator, n: u64) -> VerifiedRelease {
-        passkey.verified_release(&Manifest {
-            format: FORMAT,
-            number: n,
-            created: 0,
-            hub: "https://hub.example".to_owned(),
-            sources: Vec::new(),
-            owner_keys: Vec::new(),
-            projects: Vec::new(),
-            delegations_not_before: None,
-            client_builds: std::collections::BTreeMap::new(),
-        })
+        empty_release(passkey, "https://hub.example", n)
     }
 
     fn passkey() -> crate::test_passkey::Authenticator {
@@ -709,23 +686,16 @@ mod tests {
         for name in ["zoo", "mixtape", "shop"] {
             let dir = tmp.path().join(name);
             std::fs::create_dir_all(&dir).unwrap();
-            let run = |args: &[&str]| {
-                let ok = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&dir)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success();
-                assert!(ok, "git {args:?}");
-            };
-            run(&["init", "-q"]);
-            run(&[
-                "remote",
-                "add",
-                "origin",
-                &format!("git@git.example:o/{name}.git"),
-            ]);
+            git(&dir, &["init", "-q"]);
+            git(
+                &dir,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    &format!("git@git.example:o/{name}.git"),
+                ],
+            );
             projects.push(mixtape_fs::Project {
                 name: mixtape_core::kernel::Slug::new(name).unwrap(),
                 root: dir,
@@ -775,28 +745,19 @@ mod tests {
     fn a_remote_with_a_password_refuses_to_send() {
         let tmp = tempfile::tempdir().unwrap();
         let k = tmp.path().join("k");
-        std::fs::create_dir_all(&k).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&k)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "T"]);
-        git(&["config", "user.email", "t@example.com"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "start"]);
-        git(&[
-            "remote",
-            "add",
-            "origin",
-            "https://user:token@host/repo.git",
-        ]);
+        init_repo(&k, &[]);
+        git(
+            &k,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://user:token@host/repo.git",
+            ],
+        );
         // A remote-tracking ref, as after a push, so the commit counts as pushed.
-        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        git(&["branch", "-q", "--set-upstream-to=origin/main"]);
+        git(&k, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&k, &["branch", "-q", "--set-upstream-to=origin/main"]);
         let sources = Sources {
             home: tmp.path().into(),
             knowledge: k.clone(),
@@ -813,22 +774,9 @@ mod tests {
     #[test]
     fn only_what_machines_use_is_pinned_at_its_upstream() {
         let tmp = tempfile::tempdir().unwrap();
-        let git = |dir: &Path, args: &[&str]| -> String {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}");
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
         let init = |name: &str| {
             let dir = tmp.path().join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            git(&dir, &["init", "-q", "-b", "main"]);
-            git(&dir, &["config", "user.name", "T"]);
-            git(&dir, &["config", "user.email", "t@example.com"]);
-            git(&dir, &["commit", "-q", "--allow-empty", "-m", "start"]);
+            init_repo(&dir, &[]);
             dir
         };
         let k = init("k");

@@ -2,12 +2,13 @@
 //! `POST /memory/dream`, `POST /api/dream/report`, and `GET /api/dream/status`.
 
 use std::fs;
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use mixtape_core::distribution::{HarnessReport, Report};
 use mixtape_core::dream::{DREAM_FILE, DreamAgent, DreamCadence, DreamConfig, DreamMode};
 use mixtape_core::kernel::HarnessKind;
@@ -15,9 +16,8 @@ use mixtape_fs::Sources;
 use mixtape_web::clients::Build;
 use mixtape_web::{Access, AppState, Writer, router};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
-use crate::common::git;
+use crate::common::{LOGIN, TestHub, bearer_req, git, send as raw_send};
 use crate::serve;
 
 fn recent_ts() -> u64 {
@@ -29,34 +29,28 @@ fn recent_ts() -> u64 {
 }
 
 const ORIGIN: &str = "https://hub.example.ts.net";
-const LOGIN: &str = "owner@github";
 
 struct Hub {
-    _tmp: tempfile::TempDir,
-    knowledge: PathBuf,
+    inner: TestHub,
     state: PathBuf,
-    app: axum::Router,
     writer_cookie: String,
     writer_csrf: String,
     laptop: (String, String),
     workstation: (String, String),
 }
 
-fn init_knowledge_and_state() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(&knowledge, &["config", "user.email", "test@example.com"]);
-    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
-    let state = home.join("state");
-    fs::create_dir_all(&state).unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    (tmp, home, knowledge, state)
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
+}
+
+fn dream_hub(configure: impl FnOnce(&Writer, &str)) -> TestHub {
+    TestHub::builder()
+        .origin(ORIGIN)
+        .machine("hub")
+        .build_with(configure, |s| s)
 }
 
 fn harness_report(kind: HarnessKind, present: bool) -> HarnessReport {
@@ -76,60 +70,55 @@ fn harness_report(kind: HarnessKind, present: bool) -> HarnessReport {
 }
 
 fn setup_hub() -> (Hub, String) {
-    let (tmp, home, knowledge, state) = init_knowledge_and_state();
-    let sources = Sources {
-        home,
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let grant = writer.test_grant(&cookie, "dream_config");
-    let laptop = writer.clients.pair("laptop", "me", None).unwrap();
-    let workstation = writer.clients.pair("workstation", "me", None).unwrap();
-    writer
-        .clients
-        .record(
-            &laptop.id,
-            Some(Report {
-                release: Some(1),
-                at: 1_700_000_000,
-                harnesses: vec![
-                    harness_report(HarnessKind::ClaudeCode, true),
-                    harness_report(HarnessKind::Codex, false),
-                ],
-                ..Default::default()
-            }),
-            &Build::default(),
-        )
-        .unwrap();
-
-    let app = serve::hub(
-        AppState::new(sources, "hub", Vec::new(), Some(writer)),
-        LOGIN,
+    let mut grant = String::new();
+    let mut laptop = (String::new(), String::new());
+    let mut workstation = (String::new(), String::new());
+    let inner = TestHub::builder().origin(ORIGIN).machine("hub").build_with(
+        |writer, cookie| {
+            grant = writer.test_grant(cookie, "dream_config");
+            let l = writer.clients.pair("laptop", "me", None).unwrap();
+            let w = writer.clients.pair("workstation", "me", None).unwrap();
+            writer
+                .clients
+                .record(
+                    &l.id,
+                    Some(Report {
+                        release: Some(1),
+                        at: 1_700_000_000,
+                        harnesses: vec![
+                            harness_report(HarnessKind::ClaudeCode, true),
+                            harness_report(HarnessKind::Codex, false),
+                        ],
+                        ..Default::default()
+                    }),
+                    &Build::default(),
+                )
+                .unwrap();
+            laptop = (l.id, l.token);
+            workstation = (w.id, w.token);
+        },
+        |s| s,
     );
+    let state = inner.state_dir.clone();
+    let writer_cookie = inner.cookie.clone();
+    let writer_csrf = inner.csrf.clone();
     (
         Hub {
-            _tmp: tmp,
-            knowledge,
+            inner,
             state,
-            app,
-            writer_cookie: cookie,
-            writer_csrf: csrf,
-            laptop: (laptop.id, laptop.token),
-            workstation: (workstation.id, workstation.token),
+            writer_cookie,
+            writer_csrf,
+            laptop,
+            workstation,
         },
         grant,
     )
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
-    (status, headers, String::from_utf8_lossy(&body).into_owned())
+    let r = raw_send(app, req).await;
+    let text = r.text();
+    (r.status, r.headers, text)
 }
 
 fn owner_get(uri: &str, cookie: &str) -> Request<Body> {
@@ -151,21 +140,17 @@ fn owner_post(uri: &str, cookie: &str, form: &str) -> Request<Body> {
 }
 
 fn client_post_json(uri: &str, token: Option<&str>, body: &Value) -> Request<Body> {
-    let mut b = Request::post(uri)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(t) = token {
-        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
-    }
-    b.body(Body::from(body.to_string())).unwrap()
+    bearer_req(
+        Method::POST,
+        uri,
+        token,
+        Some("application/json"),
+        body.to_string().into_bytes(),
+    )
 }
 
 fn client_get(uri: &str, token: Option<&str>) -> Request<Body> {
-    let mut b = Request::get(uri).header("tailscale-user-login", LOGIN);
-    if let Some(t) = token {
-        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
-    }
-    b.body(Body::empty()).unwrap()
+    bearer_req(Method::GET, uri, token, None, Vec::new())
 }
 
 #[tokio::test]
@@ -192,21 +177,16 @@ async fn memory_page_renders_dreaming_card_off_by_default_with_zero_plumbing_pro
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn enabling_dreaming_requires_passkey_verification_and_disabling_is_one_click() {
-    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
-    let sources = Sources {
-        home,
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let _laptop = writer.clients.pair("laptop", "me", None).unwrap();
-
-    let app = serve::hub(
-        AppState::new(sources, "hub", Vec::new(), Some(writer)),
-        LOGIN,
-    );
+    let TestHub {
+        tmp: _tmp,
+        app,
+        cookie,
+        csrf,
+        knowledge,
+        ..
+    } = dream_hub(|writer, _| {
+        let _laptop = writer.clients.pair("laptop", "me", None).unwrap();
+    });
 
     // 1. Fresh passkey sign-in IS within the 24h verification window and can enable Dreaming.
     let (status, headers, _) = send(
@@ -521,21 +501,17 @@ async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
 
 #[tokio::test]
 async fn dream_rejects_unpaired_machines_canonicalizes_paired_and_hides_non_session_input() {
-    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
-    let sources = Sources {
-        home,
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    writer.test_verify_session(&cookie);
-    let _laptop = writer.clients.pair("laptop", "me", None).unwrap();
-    let app = serve::hub(
-        AppState::new(sources, "hub", Vec::new(), Some(writer)),
-        LOGIN,
-    );
+    let TestHub {
+        tmp: _tmp,
+        app,
+        cookie,
+        csrf,
+        knowledge,
+        ..
+    } = dream_hub(|writer, cookie| {
+        writer.test_verify_session(cookie);
+        let _laptop = writer.clients.pair("laptop", "me", None).unwrap();
+    });
 
     // Unknown/unpaired machine is refused with 400 Bad Request.
     let (status, _, _) = send(
@@ -595,18 +571,8 @@ async fn dream_rejects_unpaired_machines_canonicalizes_paired_and_hides_non_sess
 
 #[tokio::test]
 async fn passkey_only_mode_rejects_unauthenticated_dream_routes_with_401() {
-    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
-    let sources = Sources {
-        home,
-        knowledge,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
-    let app = router(
-        AppState::new(sources, "hub", Vec::new(), Some(writer)),
-        Access::PasskeyOnly,
-    );
+    let hub = dream_hub(|_, _| {});
+    let app = router(hub.state.clone(), Access::PasskeyOnly);
 
     // Unauthenticated POST /memory/dream -> 401.
     let req = Request::post("/memory/dream")
@@ -652,43 +618,36 @@ fn record_harnesses(writer: &Writer, client_id: &str, entries: &[(HarnessKind, b
 
 #[tokio::test]
 async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
-    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
-    let sources = Sources {
-        home,
-        knowledge,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    writer.test_verify_session(&cookie);
-
-    let laptop = writer.clients.pair("laptop", "me", None).unwrap();
-    let workstation = writer.clients.pair("workstation", "me", None).unwrap();
-    let _freshbox = writer.clients.pair("freshbox", "me", None).unwrap();
-    record_harnesses(
-        &writer,
-        &laptop.id,
-        &[
-            (HarnessKind::ClaudeCode, true),
-            (HarnessKind::Codex, false),
-            (HarnessKind::Gemini, false),
-        ],
-    );
-    record_harnesses(
-        &writer,
-        &workstation.id,
-        &[
-            (HarnessKind::ClaudeCode, false),
-            (HarnessKind::Codex, true),
-            (HarnessKind::OpenCode, true),
-        ],
-    );
-
-    let app = serve::hub(
-        AppState::new(sources, "hub", Vec::new(), Some(writer)),
-        LOGIN,
-    );
+    let TestHub {
+        tmp: _tmp,
+        app,
+        cookie,
+        csrf,
+        ..
+    } = dream_hub(|writer, cookie| {
+        writer.test_verify_session(cookie);
+        let laptop = writer.clients.pair("laptop", "me", None).unwrap();
+        let workstation = writer.clients.pair("workstation", "me", None).unwrap();
+        let _freshbox = writer.clients.pair("freshbox", "me", None).unwrap();
+        record_harnesses(
+            writer,
+            &laptop.id,
+            &[
+                (HarnessKind::ClaudeCode, true),
+                (HarnessKind::Codex, false),
+                (HarnessKind::Gemini, false),
+            ],
+        );
+        record_harnesses(
+            writer,
+            &workstation.id,
+            &[
+                (HarnessKind::ClaudeCode, false),
+                (HarnessKind::Codex, true),
+                (HarnessKind::OpenCode, true),
+            ],
+        );
+    });
 
     // 1. Turning Dreaming on from scratch keeps "Choose agent…" unselected (never auto-picks
     //    an uninstalled agent) and embeds per-machine agent availability on every machine option.
@@ -762,33 +721,27 @@ async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
 
 #[tokio::test]
 async fn dream_supports_antigravity_agent_availability_and_saving() {
-    let (_tmp, home, knowledge, state) = init_knowledge_and_state();
-    let sources = Sources {
-        home,
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    writer.test_verify_session(&cookie);
-
-    let workstation = writer.clients.pair("workstation", "me", None).unwrap();
-    let laptop = writer.clients.pair("laptop", "me", None).unwrap();
-    record_harnesses(
-        &writer,
-        &workstation.id,
-        &[
-            (HarnessKind::Antigravity, true),
-            (HarnessKind::Gemini, false),
-        ],
-    );
-    record_harnesses(&writer, &laptop.id, &[(HarnessKind::Antigravity, false)]);
-
-    let app = serve::hub(
-        AppState::new(sources, "hub", Vec::new(), Some(writer)),
-        LOGIN,
-    );
+    let TestHub {
+        tmp: _tmp,
+        app,
+        cookie,
+        csrf,
+        knowledge,
+        ..
+    } = dream_hub(|writer, cookie| {
+        writer.test_verify_session(cookie);
+        let workstation = writer.clients.pair("workstation", "me", None).unwrap();
+        let laptop = writer.clients.pair("laptop", "me", None).unwrap();
+        record_harnesses(
+            writer,
+            &workstation.id,
+            &[
+                (HarnessKind::Antigravity, true),
+                (HarnessKind::Gemini, false),
+            ],
+        );
+        record_harnesses(writer, &laptop.id, &[(HarnessKind::Antigravity, false)]);
+    });
 
     // Saving Antigravity on a machine where it is installed writes `agent = "antigravity"`.
     let (status, _, _) = send(

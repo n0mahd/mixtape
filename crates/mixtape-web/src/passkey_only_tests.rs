@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt as _;
 
 use crate::test_passkey::{Authenticator, Kind};
-use crate::test_repo::repo;
+use crate::test_repo::{repo, send};
 use crate::{Access, AppState, Writer, router};
 
 const ORIGIN: &str = "https://hub.example.test";
@@ -57,17 +57,7 @@ impl PasskeyHub {
     }
 
     async fn send(&self, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
-        let res = self.app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let headers = res.headers().clone();
-        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        (
-            status,
-            headers,
-            String::from_utf8_lossy(&bytes).into_owned(),
-        )
+        send(&self.app, req).await
     }
 
     fn cookie_from(headers: &axum::http::HeaderMap) -> Option<String> {

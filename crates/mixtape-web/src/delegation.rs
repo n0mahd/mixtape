@@ -605,10 +605,9 @@ impl DelegationStore {
         })
     }
 
-    /// Test helper: activates a delegation directly (only with `test` or `testing` feature).
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
-    pub fn install_for_test(
+    /// Test helper: activates a delegation directly.
+    #[cfg(test)]
+    fn install_for_test(
         &self,
         delegation: SignedDelegation,
         secret_key: [u8; 32],
@@ -1211,21 +1210,11 @@ mod tests {
 
     /// Turns background sync on (Resume / Turn on), as the page script does.
     async fn unlock(hub: &SendHub) -> Value {
-        unlock_with(hub, "{}").await
+        hub.unlock().await
     }
 
     async fn unlock_with(hub: &SendHub, request: &str) -> Value {
-        let (status, body) = call(&hub.app, hub.post("/delegation/start", request, true)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let start: Value = serde_json::from_str(&body).unwrap();
-        let pending = start["pending"].as_str().unwrap();
-        let challenge =
-            crate::distribute::decode_b64(start["challenge"].as_str().unwrap()).unwrap();
-        let finish_body = assertion(&challenge, pending);
-        let (status, body) =
-            call(&hub.app, hub.post("/delegation/finish", &finish_body, true)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        serde_json::from_str(&body).unwrap()
+        hub.unlock_with(request).await
     }
 
     /// The `/delegation/finish` body for a fresh ceremony, signed with signature counter

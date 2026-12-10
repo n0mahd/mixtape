@@ -4,23 +4,21 @@
 //! host and session, and the sync answer is never compressed or stored.
 
 use std::fs;
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use mixtape_fs::Sources;
 use mixtape_web::{AppState, Writer};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
-use crate::common::{git, urlencode};
-use crate::serve;
+use crate::common::{LOGIN, TestHub, init_repo, urlencode};
 
 const ORIGIN: &str = "https://hub.example.ts.net";
 const HUB_HOST: &str = "hub.example.ts.net";
-const LOGIN: &str = "owner@github";
 /// The value that may reach a consenting sink, and nothing else.
 const KEPT: &str = "canary-kept-value-not-real-5d1e";
 /// Values that must never be taken at all.
@@ -29,11 +27,8 @@ const HUB_SESSION: &str = "canary-hub-session-not-real-77c0";
 const HUB_HOST_VALUE: &str = "canary-hub-host-not-real-0e42";
 
 struct Hub {
-    _tmp: tempfile::TempDir,
+    inner: TestHub,
     state: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
     /// Client tokens: the source laptop and the sink agent box.
     laptop: (String, String),
     agent: (String, String),
@@ -42,93 +37,62 @@ struct Hub {
     grants: (String, String),
 }
 
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
+}
+
 fn hub(cookies_on: bool) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(&knowledge, &["config", "user.email", "test@example.com"]);
-    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
-    let state = home.join("state");
-    fs::create_dir_all(&state).unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(
-        state.join("settings.json"),
-        json!({ "cookies": cookies_on }).to_string(),
-    )
-    .unwrap();
-    let sources = Sources {
-        home: home.clone(),
-        knowledge,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &state, Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let grants = (
-        writer.test_grant(&cookie, "cookies_blocklist"),
-        writer.test_grant(&cookie, "cookies_on"),
-    );
-    let laptop = writer.clients.pair("laptop", "me", None).unwrap();
-    let agent = writer.clients.pair("agent-box", "me", None).unwrap();
-    let (_, cli) = writer.tokens.create("workstation").unwrap();
-    let app = serve::hub(
-        AppState::new(sources, "hub", Vec::new(), Some(writer)),
-        LOGIN,
-    );
+    let mut laptop = (String::new(), String::new());
+    let mut agent = (String::new(), String::new());
+    let mut cli = String::new();
+    let mut grants = (String::new(), String::new());
+    let inner = TestHub::builder()
+        .origin(ORIGIN)
+        .machine("hub")
+        .settings(&json!({ "cookies": cookies_on }))
+        .build_with(
+            |writer, cookie| {
+                grants = (
+                    writer.test_grant(cookie, "cookies_blocklist"),
+                    writer.test_grant(cookie, "cookies_on"),
+                );
+                let l = writer.clients.pair("laptop", "me", None).unwrap();
+                let a = writer.clients.pair("agent-box", "me", None).unwrap();
+                laptop = (l.id, l.token);
+                agent = (a.id, a.token);
+                cli = writer.tokens.create("workstation").unwrap().1;
+            },
+            |s| s,
+        );
+    let state = inner.state_dir.clone();
     Hub {
-        _tmp: tmp,
+        inner,
         state,
-        app,
-        cookie,
-        csrf,
-        laptop: (laptop.id, laptop.token),
-        agent: (agent.id, agent.token),
+        laptop,
+        agent,
         cli,
         grants,
     }
 }
 
 async fn send(hub: &Hub, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = to_bytes(res.into_body(), 1 << 24).await.unwrap();
-    (status, headers, String::from_utf8_lossy(&body).into_owned())
+    let r = hub.inner.send(req).await;
+    let text = r.text();
+    (r.status, r.headers, text)
 }
 
 async fn page(hub: &Hub, path: &str) -> (StatusCode, String) {
-    let req = Request::get(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::COOKIE, &hub.cookie)
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = send(hub, req).await;
-    (status, body)
+    let r = hub.inner.get(path).await;
+    (r.status, r.text())
 }
 
 /// A form post as the signed-in owner, from the hub's own origin.
 async fn owner_post(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> (StatusCode, String) {
-    let mut all = vec![("csrf", hub.csrf.as_str())];
-    all.extend_from_slice(fields);
-    let body: String = all
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let req = Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, &hub.cookie)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from(body))
-        .unwrap();
-    let (status, _, body) = send(hub, req).await;
-    (status, body)
+    let r = hub.inner.post(path, fields).await;
+    (r.status, r.text())
 }
 
 fn machine_req(path: &str, token: &str, body: &Value) -> Request<Body> {
@@ -1100,13 +1064,7 @@ async fn hub_open_prunes_legacy_non_allowlisted_seen_entries() {
 
     let home = tmp.path().canonicalize().unwrap();
     let knowledge = home.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(&knowledge, &["config", "user.email", "test@example.com"]);
-    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
+    init_repo(&knowledge, &[("AGENTS.md", "# Rules\n")]);
     let sources = Sources {
         home,
         knowledge,

@@ -5,11 +5,12 @@
 //! the secret scan.
 
 use std::fs;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use mixtape_core::artifacts::port::ArtifactStore;
 use mixtape_core::artifacts::{
     Domain, DomainName, DomainStatus, DomainTarget, Publisher, ShareLink, SiteSlug,
@@ -18,61 +19,42 @@ use mixtape_fs::Sources;
 use mixtape_fs::artifacts::FsArtifactStore;
 use mixtape_web::{AppState, ArtifactConfig, Writer, public_router};
 use sha2::{Digest, Sha256};
-use tower::ServiceExt;
 
-use crate::common::{git, urlencode};
-use crate::serve;
+use crate::common::{LOGIN, ORIGIN, Res, TestHub, hex_of as hex, send, urlencode};
 
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
 const HUB_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const PREVIEW_CSP: &str =
     "sandbox allow-scripts allow-forms allow-popups allow-downloads; frame-ancestors 'self'";
 
 struct Hub {
-    _tmp: tempfile::TempDir,
-    app: axum::Router,
+    inner: TestHub,
     public: axum::Router,
     store: Arc<FsArtifactStore>,
-    cookie: String,
-    csrf: String,
+}
+
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
 }
 
 fn hub_with(listener: bool) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(&knowledge, &["config", "user.email", "test@example.com"]);
-    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
-    let sources = Sources {
-        home: home.clone(),
-        knowledge,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let store =
-        Arc::new(FsArtifactStore::open(&home.join("state/artifacts"), 50 << 20, [7; 32]).unwrap());
+    let builder = TestHub::builder();
+    let store = Arc::new(
+        FsArtifactStore::open(&builder.state_dir().join("artifacts"), 50 << 20, [7; 32]).unwrap(),
+    );
     let config = ArtifactConfig {
         public_url: Some("https://share.test".into()),
         bind: listener.then(|| "127.0.0.1:8787".into()),
         dns_resolver: None,
     };
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer))
-        .with_artifacts(store.clone(), config);
+    let inner = builder.build_with(|_, _| {}, |s| s.with_artifacts(store.clone(), config));
+    let public = public_router(inner.state.clone());
     Hub {
-        _tmp: tmp,
-        app: serve::hub(state.clone(), LOGIN),
-        public: public_router(state),
+        inner,
+        public,
         store,
-        cookie,
-        csrf,
     }
 }
 
@@ -80,61 +62,15 @@ fn hub() -> Hub {
     hub_with(true)
 }
 
-struct Res {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Vec<u8>,
+fn get(hub: &TestHub, path: &str) -> Request<Body> {
+    hub.req_get(path)
 }
 
-impl Res {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-    fn header(&self, name: &str) -> String {
-        self.headers
-            .get(name)
-            .map_or_else(String::new, |v| v.to_str().unwrap().to_owned())
-    }
+fn form(hub: &TestHub, path: &str, fields: &[(&str, &str)]) -> Request<Body> {
+    hub.req_form(path, fields)
 }
 
-async fn send(app: &axum::Router, req: Request<Body>) -> Res {
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = to_bytes(res.into_body(), 1 << 26).await.unwrap().to_vec();
-    Res {
-        status,
-        headers,
-        body,
-    }
-}
-
-fn get(hub: &Hub, path: &str) -> Request<Body> {
-    Request::get(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::COOKIE, &hub.cookie)
-        .body(Body::empty())
-        .unwrap()
-}
-
-fn form(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> Request<Body> {
-    let mut all = vec![("csrf", hub.csrf.as_str())];
-    all.extend_from_slice(fields);
-    let body: String = all
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, &hub.cookie)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from(body))
-        .unwrap()
-}
-
-fn owner_call(hub: &Hub, method: &str, path: &str, kind: &str, body: Vec<u8>) -> Request<Body> {
+fn owner_call(hub: &TestHub, method: &str, path: &str, kind: &str, body: Vec<u8>) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(path)
@@ -155,14 +91,6 @@ fn public_get(host: &str, path: &str) -> Request<Body> {
         .unwrap()
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().fold(String::new(), |mut out, x| {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{x:02x}");
-        out
-    })
-}
-
 async fn turn_on(hub: &Hub) {
     let r = send(
         &hub.app,
@@ -173,12 +101,17 @@ async fn turn_on(hub: &Hub) {
 }
 
 /// Publishes through the three upload endpoints, as the page script does.
-async fn publish(hub: &Hub, slug: &str, files: &[(&str, &[u8])]) -> Res {
+async fn publish(hub: &TestHub, slug: &str, files: &[(&str, &[u8])]) -> Res {
     publish_with(hub, slug, files, None).await
 }
 
 /// [`publish`], with the site's config file's text.
-async fn publish_with(hub: &Hub, slug: &str, files: &[(&str, &[u8])], config: Option<&str>) -> Res {
+async fn publish_with(
+    hub: &TestHub,
+    slug: &str,
+    files: &[(&str, &[u8])],
+    config: Option<&str>,
+) -> Res {
     let wire: Vec<_> = files
         .iter()
         .map(|(p, b)| {
@@ -235,7 +168,7 @@ async fn publish_with(hub: &Hub, slug: &str, files: &[(&str, &[u8])], config: Op
     .await
 }
 
-async fn published(hub: &Hub, slug: &str, files: &[(&str, &[u8])]) {
+async fn published(hub: &TestHub, slug: &str, files: &[(&str, &[u8])]) {
     let r = publish(hub, slug, files).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
@@ -986,7 +919,7 @@ fn token_in(page: &str) -> String {
     page[at..at + 43].to_owned()
 }
 
-async fn make_link(hub: &Hub, slug: &str, fields: &[(&str, &str)]) -> String {
+async fn make_link(hub: &TestHub, slug: &str, fields: &[(&str, &str)]) -> String {
     let req = {
         let mut r = form(hub, &format!("/artifacts/{slug}/shares"), fields);
         r.headers_mut()
@@ -1553,17 +1486,19 @@ impl mixtape_web::PublicListenerControl for StubListener {
 }
 
 struct ManagedHub {
-    tmp: tempfile::TempDir,
-    home: std::path::PathBuf,
-    app: axum::Router,
+    inner: TestHub,
     public: axum::Router,
-    state: AppState,
     store: Arc<FsArtifactStore>,
     ctrl: Arc<StubListener>,
-    cookie: String,
-    csrf: String,
     cli_token: String,
     agent_token: String,
+}
+
+impl Deref for ManagedHub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
 }
 
 fn managed_hub(
@@ -1571,72 +1506,41 @@ fn managed_hub(
     bind_from_file: bool,
     public_url_from_file: bool,
 ) -> ManagedHub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    fs::create_dir_all(&knowledge).unwrap();
-    git(&knowledge, &["init", "-q", "-b", "main"]);
-    git(&knowledge, &["config", "user.name", "Test"]);
-    git(&knowledge, &["config", "user.email", "test@example.com"]);
-    fs::write(knowledge.join("AGENTS.md"), "# Rules\n").unwrap();
-    git(&knowledge, &["add", "-A"]);
-    git(&knowledge, &["commit", "-q", "-m", "start"]);
-    let sources = Sources {
-        home: home.clone(),
-        knowledge,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let state_dir = home.join("state");
-    let writer = Writer::open(ORIGIN, &state_dir, Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let (_, cli_token) = writer.tokens.create("workstation").unwrap();
-    let paired = writer.clients.pair("box", "owner", None).unwrap();
-    let store =
-        Arc::new(FsArtifactStore::open(&state_dir.join("artifacts"), 50 << 20, [7; 32]).unwrap());
+    let builder = TestHub::builder();
+    let store = Arc::new(
+        FsArtifactStore::open(&builder.state_dir().join("artifacts"), 50 << 20, [7; 32]).unwrap(),
+    );
     let ctrl = Arc::new(StubListener::default());
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer))
-        .with_artifacts(store.clone(), config)
-        .with_artifact_file_locks(bind_from_file, public_url_from_file)
-        .with_public_listener_control(ctrl.clone());
+    let mut cli_token = String::new();
+    let mut agent_token = String::new();
+    let inner = builder.build_with(
+        |writer, _| {
+            cli_token = writer.tokens.create("workstation").unwrap().1;
+            agent_token = writer.clients.pair("box", "owner", None).unwrap().token;
+        },
+        |s| {
+            s.with_artifacts(store.clone(), config)
+                .with_artifact_file_locks(bind_from_file, public_url_from_file)
+                .with_public_listener_control(ctrl.clone())
+        },
+    );
+    let public = public_router(inner.state.clone());
     ManagedHub {
-        tmp,
-        home,
-        app: serve::hub(state.clone(), LOGIN),
-        public: public_router(state.clone()),
-        state,
+        inner,
+        public,
         store,
         ctrl,
-        cookie,
-        csrf,
         cli_token,
-        agent_token: paired.token,
+        agent_token,
     }
 }
 
 fn mget(hub: &ManagedHub, path: &str) -> Request<Body> {
-    Request::get(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::COOKIE, &hub.cookie)
-        .body(Body::empty())
-        .unwrap()
+    hub.req_get(path)
 }
 
 fn mform(hub: &ManagedHub, path: &str, fields: &[(&str, &str)]) -> Request<Body> {
-    let mut all = vec![("csrf", hub.csrf.as_str())];
-    all.extend_from_slice(fields);
-    let body: String = all
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, &hub.cookie)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from(body))
-        .unwrap()
+    hub.req_form(path, fields)
 }
 
 #[tokio::test]
@@ -1691,15 +1595,7 @@ async fn settings_and_pages_show_guided_setup_even_when_listener_is_off() {
     );
 
     // Publish an artifact and check its Sharing tab while listener is off.
-    let hub_shim = Hub {
-        _tmp: tempfile::tempdir().unwrap(),
-        app: hub.app.clone(),
-        public: hub.public.clone(),
-        store: hub.store.clone(),
-        cookie: hub.cookie.clone(),
-        csrf: hub.csrf.clone(),
-    };
-    published(&hub_shim, "demo", SITE).await;
+    published(&hub, "demo", SITE).await;
     let sharing = send(&hub.app, mget(&hub, "/artifacts/demo?tab=sharing"))
         .await
         .text();
@@ -1765,15 +1661,7 @@ async fn ui_public_listener_enables_live_persists_0600_reloads_and_disables() {
     );
 
     // Immediately usable without restart: publish, add domain, create share link.
-    let hub_shim = Hub {
-        _tmp: tempfile::tempdir().unwrap(),
-        app: hub.app.clone(),
-        public: hub.public.clone(),
-        store: hub.store.clone(),
-        cookie: hub.cookie.clone(),
-        csrf: hub.csrf.clone(),
-    };
-    published(&hub_shim, "demo", SITE).await;
+    published(&hub, "demo", SITE).await;
 
     // /artifacts/domains?target=demo pre-selects demo and shows collapsible listener settings.
     let domains_html = send(&hub.app, mget(&hub, "/artifacts/domains?target=demo"))
@@ -2162,15 +2050,7 @@ async fn public_router_returns_404_when_artifacts_off_even_while_listener_remain
         StatusCode::SEE_OTHER
     );
 
-    let hub_shim = Hub {
-        _tmp: tempfile::tempdir().unwrap(),
-        app: hub.app.clone(),
-        public: hub.public.clone(),
-        store: hub.store.clone(),
-        cookie: hub.cookie.clone(),
-        csrf: hub.csrf.clone(),
-    };
-    published(&hub_shim, "site", SITE).await;
+    published(&hub, "site", SITE).await;
     hub.store
         .set_visibility(
             &Publisher::Owner,
@@ -2186,7 +2066,7 @@ async fn public_router_returns_404_when_artifacts_off_even_while_listener_remain
         checked_at: None,
     };
     hub.store.upsert_domain(&Publisher::Owner, d).unwrap();
-    let token = make_link(&hub_shim, "site", &[("label", "review")]).await;
+    let token = make_link(&hub, "site", &[("label", "review")]).await;
 
     assert_eq!(
         send(&hub.public, public_get("docs.test", "/site/"))
@@ -2498,15 +2378,7 @@ async fn artifacts_pages_use_plain_english_copy_outside_advanced_cli() {
         .status,
         StatusCode::SEE_OTHER
     );
-    let hub_shim = Hub {
-        _tmp: tempfile::tempdir().unwrap(),
-        app: hub.app.clone(),
-        public: hub.public.clone(),
-        store: hub.store.clone(),
-        cookie: hub.cookie.clone(),
-        csrf: hub.csrf.clone(),
-    };
-    published(&hub_shim, "demo", SITE).await;
+    published(&hub, "demo", SITE).await;
 
     // Sharing tab tooltips have no raw hub.toml / artifact_bind / artifact_public_url jargon.
     let sharing_html = send(&hub.app, mget(&hub, "/artifacts/demo?tab=sharing"))

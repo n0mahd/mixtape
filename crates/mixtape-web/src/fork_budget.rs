@@ -10,10 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use axum::http::{StatusCode, header};
-use serde_json::Value;
-
-use crate::distribute::tests::{SendHub, assertion, call, git};
+use crate::distribute::tests::{SendHub, git};
 
 /// The most git processes a Live placement toggle may start, commit and release together.
 const TOGGLE_BUDGET: usize = 18;
@@ -138,23 +135,10 @@ async fn counted_toggle_and_send() {
     git(&hub.knowledge, &["add", "-A"]);
     git(&hub.knowledge, &["commit", "-q", "-m", "seed"]);
     hub.send_all().await;
-    unlock(&hub).await;
+    hub.unlock().await;
 
     mark(&log, "toggle");
-    let body = form_urlencoded::Serializer::new(String::new())
-        .append_pair("csrf", &hub.csrf)
-        .append_pair("agent", "claude-code")
-        .append_pair("on", "0")
-        .finish();
-    let mut req = hub.post("/skills/private/notes/agents", &body, true);
-    req.headers_mut().insert(
-        header::CONTENT_TYPE,
-        "application/x-www-form-urlencoded".parse().unwrap(),
-    );
-    req.headers_mut()
-        .insert(header::ACCEPT, "application/json".parse().unwrap());
-    let (st, done) = call(&hub.app, req).await;
-    assert_eq!(st, StatusCode::OK, "{done}");
+    let done = hub.toggle_skill_agent("notes", "claude-code", false).await;
     crate::distribute::settle(&hub.state).await;
     mark(&log, "end-toggle");
     assert_eq!(hub.writer().releases.numbers(), vec![1, 2], "{done}");
@@ -171,18 +155,4 @@ async fn counted_toggle_and_send() {
     hub.send_all().await;
     mark(&log, "end-send");
     assert_eq!(hub.writer().releases.numbers(), vec![1, 2, 3]);
-}
-
-async fn unlock(hub: &SendHub) {
-    let (status, body) = call(&hub.app, hub.post("/delegation/start", "{}", true)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let start: Value = serde_json::from_str(&body).unwrap();
-    let pending = start["pending"].as_str().unwrap();
-    let challenge = crate::distribute::decode_b64(start["challenge"].as_str().unwrap()).unwrap();
-    let (status, body) = call(
-        &hub.app,
-        hub.post("/delegation/finish", &assertion(&challenge, pending), true),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
 }

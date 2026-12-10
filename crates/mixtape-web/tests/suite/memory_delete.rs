@@ -1,53 +1,16 @@
 //! Deleting memory files (single and bulk) over HTTP against a temporary git store.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::PathBuf;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use mixtape_fs::Sources;
-use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
 
-use crate::common::{git, urlencode};
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn repo(dir: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test"]);
-    git(dir, &["config", "user.email", "test@example.com"]);
-    for (rel, text) in files {
-        write(&dir.join(rel), text);
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "start"]);
-}
-
-struct Hub {
-    _tmp: tempfile::TempDir,
-    knowledge: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
-}
+use crate::common::{TestHub as Hub, commits, git, hidden as input_value, write};
 
 fn hub() -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    repo(
-        &knowledge,
-        &[
+    Hub::builder()
+        .knowledge_repo(&[
             ("AGENTS.md", "# Rules\n"),
             ("memory/index.md", "# Index\n"),
             (
@@ -62,64 +25,20 @@ fn hub() -> Hub {
                 "memory/hosts/laptop/disk.md",
                 "---\nname: disk\ndescription: Laptop disk\nmetadata:\n  type: reference\n  host: laptop\n---\nNVMe.\n",
             ),
-        ],
-    );
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
-    let app = serve::hub(state, LOGIN);
-    Hub {
-        _tmp: tmp,
-        knowledge,
-        app,
-        cookie,
-        csrf,
-    }
+        ])
+        .build()
 }
 
 async fn send(hub: &Hub, req: Request<Body>) -> (StatusCode, String, String) {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let location = res
-        .headers()
-        .get(header::LOCATION)
-        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
-    (
-        status,
-        location,
-        String::from_utf8_lossy(&body).into_owned(),
-    )
+    hub.send(req).await.tuple()
 }
 
 fn get(hub: &Hub, path: &str, signed_in: bool) -> Request<Body> {
-    let mut req = Request::get(path).header("tailscale-user-login", LOGIN);
-    if signed_in {
-        req = req.header(header::COOKIE, &hub.cookie);
-    }
-    req.body(Body::empty()).unwrap()
+    hub.req_get_as(path, signed_in)
 }
 
 fn post(hub: &Hub, path: &str, fields: &[(&str, &str)], signed_in: bool) -> Request<Body> {
-    let body: String = fields
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let mut req = Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if signed_in {
-        req = req.header(header::COOKIE, &hub.cookie);
-    }
-    req.body(Body::from(body)).unwrap()
+    hub.req_form_raw(path, fields, signed_in)
 }
 
 #[tokio::test]
@@ -256,13 +175,6 @@ async fn bulk_delete_confirms_then_removes_all_selected_in_one_commit() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(hub.knowledge.join("memory/index.md").exists());
-}
-
-fn commits(dir: &Path) -> usize {
-    git(dir, &["rev-list", "--count", "HEAD"])
-        .trim()
-        .parse()
-        .unwrap()
 }
 
 /// A note git ignores has no history, so deleting it could never be undone: refused.
@@ -498,60 +410,24 @@ async fn a_note_changed_underneath_is_not_deleted() {
 }
 
 fn project_hub() -> (Hub, PathBuf, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    let shop = home.join("Projects/shop");
-    repo(&shop, &[("AGENTS.md", "# Shop\n")]);
-    repo(
-        &knowledge,
-        &[
+    let builder = Hub::builder()
+        .knowledge_repo(&[
             ("AGENTS.md", "# Rules\n"),
             ("memory/index.md", "# Index\n"),
             (
                 "memory/projects/shop/deploy-checklist.md",
                 "---\nname: deploy-checklist\ndescription: Shop deploy steps\nmetadata:\n  type: project\n---\nRun smoke tests first.\n",
             ),
-        ],
-    );
+        ])
+        .project("shop", &[("AGENTS.md", "# Shop\n")]);
+    let home = builder.home().to_path_buf();
+    let shop = home.join("Projects/shop");
     let claude_mem = mixtape_harness::claude_project_memory(&home, &shop);
     write(
         &claude_mem.join("local-tip.md"),
         "---\nname: local-tip\ndescription: Local Claude tip\nmetadata:\n  type: feedback\n---\nAlways check staging.\n",
     );
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![mixtape_fs::Project {
-            name: mixtape_core::kernel::Slug::new("shop").unwrap(),
-            root: shop.clone(),
-        }],
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
-    let app = serve::hub(state, LOGIN);
-    (
-        Hub {
-            _tmp: tmp,
-            knowledge,
-            app,
-            cookie,
-            csrf,
-        },
-        shop,
-        claude_mem,
-    )
-}
-
-fn input_value(html: &str, name: &str) -> String {
-    let needle = format!(r#"name="{name}" value=""#);
-    let after = html
-        .split_once(&needle)
-        .unwrap_or_else(|| panic!("missing {needle} in:\n{html}"))
-        .1;
-    after.split_once('"').unwrap().0.to_owned()
+    (builder.build(), shop, claude_mem)
 }
 
 /// Case A: an imported project memory note (`memory/projects/<project>/<file>.md`) supports
@@ -759,16 +635,10 @@ async fn local_only_claude_note_shows_icon_provenance_and_one_click_import() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn same_slug_across_scopes_is_isolated_and_ambiguous_delete_fails_closed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let knowledge = home.join("Knowledge");
-    let alpha = home.join("Projects/alpha");
-    let beta = home.join("Projects/beta");
-    repo(&alpha, &[("AGENTS.md", "# Alpha\n")]);
-    repo(&beta, &[("AGENTS.md", "# Beta\n")]);
-    repo(
-        &knowledge,
-        &[
+    let hub = Hub::builder()
+        .project("alpha", &[("AGENTS.md", "# Alpha\n")])
+        .project("beta", &[("AGENTS.md", "# Beta\n")])
+        .knowledge_repo(&[
             ("AGENTS.md", "# Rules\n"),
             ("memory/index.md", "# Index\n"),
             (
@@ -783,34 +653,8 @@ async fn same_slug_across_scopes_is_isolated_and_ambiguous_delete_fails_closed()
                 "memory/projects/beta/foo.md",
                 "---\nname: foo\ndescription: Beta foo\n---\nBeta body.\n",
             ),
-        ],
-    );
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![
-            mixtape_fs::Project {
-                name: mixtape_core::kernel::Slug::new("alpha").unwrap(),
-                root: alpha,
-            },
-            mixtape_fs::Project {
-                name: mixtape_core::kernel::Slug::new("beta").unwrap(),
-                root: beta,
-            },
-        ],
-    };
-    let writer = Writer::open(ORIGIN, &home.join("state"), Duration::from_mins(30)).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
-    let app = serve::hub(state, LOGIN);
-    let hub = Hub {
-        _tmp: tmp,
-        knowledge,
-        app,
-        cookie,
-        csrf,
-    };
+        ])
+        .build();
 
     // Omitting `file` on an ambiguous slug fails closed for both delete and duplicate.
     let (status, _, body) = send(

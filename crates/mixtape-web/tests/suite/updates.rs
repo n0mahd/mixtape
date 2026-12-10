@@ -4,24 +4,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
-use mixtape_core::kernel::Slug;
 use mixtape_fs::lock::{TreeItem, computed_hash, git_blob_sha, git_tree_sha};
-use mixtape_fs::{Project, Sources};
-use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
 
-use crate::common::git;
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-const COOKIE: &str = "__Host-mixtape";
+use crate::common::{LOGIN, ORIGIN, TestHub, git, hidden, init_repo as repo, write};
 
 // ---------------------------------------------------------------- the GitHub stand-in
 
@@ -142,122 +134,47 @@ async fn stand_in(canned: Canned) -> (String, Arc<Canned>) {
 
 // ---------------------------------------------------------------- the hub
 
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn repo(dir: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test"]);
-    git(dir, &["config", "user.email", "test@example.com"]);
-    for (rel, text) in files {
-        write(&dir.join(rel), text);
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "start"]);
-}
-
 struct Hub {
-    _tmp: tempfile::TempDir,
-    home: PathBuf,
-    knowledge: PathBuf,
+    inner: TestHub,
     project: PathBuf,
-    state: AppState,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
+}
+
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
 }
 
 fn hub(api: &str, global_lock: impl Fn(&Path) -> PathBuf, setup: impl Fn(&Path, &Path)) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
+    let builder = TestHub::builder();
+    let home = builder.home().to_path_buf();
+    let knowledge = builder.knowledge().to_path_buf();
     let project = home.join("Projects/shop");
     fs::create_dir_all(&knowledge).unwrap();
     fs::create_dir_all(&project).unwrap();
     setup(&knowledge, &project);
     repo(&knowledge, &[("AGENTS.md", "# Rules\n")]);
     repo(&project, &[("AGENTS.md", "# Shop\n")]);
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: project.clone(),
-        }],
-    };
-    let writer = Writer::open(
-        ORIGIN,
-        &home.join("state"),
-        std::time::Duration::from_mins(30),
-    )
-    .unwrap();
-    let cookie = writer.auth.sign_in("test-key", None);
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::COOKIE,
-        format!("{COOKIE}={cookie}").parse().unwrap(),
-    );
-    let csrf = writer.auth.session(&h).unwrap().csrf;
-    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer))
-        .with_github_stand_in(api, global_lock(&home));
-    Hub {
-        app: serve::hub(state.clone(), LOGIN),
-        state,
-        _tmp: tmp,
-        home,
-        knowledge,
-        project,
-        cookie,
-        csrf,
-    }
+    let lock_path = global_lock(&home);
+    let inner = builder
+        .project_at("shop", project.clone())
+        .build_with(|_, _| {}, |s| s.with_github_stand_in(api, lock_path));
+    Hub { inner, project }
 }
 
 impl Hub {
     async fn send(&self, req: Request<Body>) -> (StatusCode, String, String) {
-        let res = self.app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let location = res
-            .headers()
-            .get(header::LOCATION)
-            .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-        let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
-        (
-            status,
-            location,
-            String::from_utf8_lossy(&body).into_owned(),
-        )
+        self.inner.send(req).await.tuple()
     }
 
     async fn get(&self, path: &str) -> (StatusCode, String) {
-        let req = Request::get(path)
-            .header("tailscale-user-login", LOGIN)
-            .header(header::COOKIE, format!("{COOKIE}={}", self.cookie))
-            .body(Body::empty())
-            .unwrap();
-        let (status, _, body) = self.send(req).await;
-        (status, body)
+        let r = self.inner.get(path).await;
+        (r.status, r.text())
     }
 
     async fn post(&self, path: &str, fields: &[(&str, &str)]) -> (StatusCode, String, String) {
-        let mut all = vec![("csrf", self.csrf.as_str())];
-        all.extend_from_slice(fields);
-        let body = all
-            .iter()
-            .map(|(k, v)| format!("{k}={}", encode(v)))
-            .collect::<Vec<_>>()
-            .join("&");
-        let req = Request::post(path)
-            .header("tailscale-user-login", LOGIN)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(header::COOKIE, format!("{COOKIE}={}", self.cookie))
-            .body(Body::from(body))
-            .unwrap();
-        self.send(req).await
+        self.inner.post(path, fields).await.tuple()
     }
 
     async fn check(&self) -> String {
@@ -285,26 +202,6 @@ impl Hub {
         fields.extend_from_slice(choices);
         self.post(&path, &fields).await
     }
-}
-
-fn encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                char::from(b).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-fn hidden(page: &str, name: &str) -> String {
-    let marker = format!("name=\"{name}\" value=\"");
-    let at = page
-        .find(&marker)
-        .unwrap_or_else(|| panic!("no {name} in {page}"))
-        + marker.len();
-    page[at..].split('"').next().unwrap().to_owned()
 }
 
 /// The text of one row of the Updates page.
@@ -757,7 +654,7 @@ async fn updates_need_a_passkey_session() {
         .header("tailscale-user-login", LOGIN)
         .header(header::ORIGIN, ORIGIN)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
+        .header(header::COOKIE, &hub.cookie)
         .body(Body::from("csrf=wrong"))
         .unwrap();
     assert_eq!(hub.send(req).await.0, StatusCode::FORBIDDEN);
@@ -2127,7 +2024,7 @@ async fn auto_update_respects_rate_limit_and_new_routes_require_session_and_csrf
             .header("tailscale-user-login", LOGIN)
             .header(header::ORIGIN, ORIGIN)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(header::COOKIE, format!("{COOKIE}={}", hub.cookie))
+            .header(header::COOKIE, &hub.cookie)
             .body(Body::from("csrf=wrong"))
             .unwrap();
         assert_eq!(hub.send(req).await.0, StatusCode::FORBIDDEN, "{path}");

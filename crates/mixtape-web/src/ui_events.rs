@@ -552,7 +552,9 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt as _;
 
-    const ORIGIN: &str = "https://hub.test";
+    use crate::test_repo::{
+        ORIGIN, empty_hub, next_sse as next, quiet_sse as quiet, within_sse as within,
+    };
 
     struct Hub {
         _tmp: tempfile::TempDir,
@@ -562,8 +564,7 @@ mod tests {
 
     impl Hub {
         fn tailscale() -> Self {
-            let (tmp, state) = Self::state();
-            let app = crate::test_router(state.clone(), &["owner@github"]);
+            let (tmp, state, app) = empty_hub(&[], false);
             Self {
                 _tmp: tmp,
                 state,
@@ -572,29 +573,12 @@ mod tests {
         }
 
         fn passkey_only() -> Self {
-            let (tmp, state) = Self::state();
-            let app = crate::router(state.clone(), crate::Access::passkey_only());
+            let (tmp, state, app) = empty_hub(&[], true);
             Self {
                 _tmp: tmp,
                 state,
                 app,
             }
-        }
-
-        fn state() -> (tempfile::TempDir, AppState) {
-            let tmp = tempfile::tempdir().unwrap();
-            let home = tmp.path().to_path_buf();
-            let knowledge = home.join("Knowledge");
-            std::fs::create_dir_all(&knowledge).unwrap();
-            let sources = mixtape_fs::Sources {
-                home: home.clone(),
-                knowledge,
-                public_skills: None,
-                projects: Vec::new(),
-            };
-            let writer = crate::Writer::open(ORIGIN, &home.join("state"), Duration::ZERO).unwrap();
-            let state = AppState::new(sources, "hub", Vec::new(), Some(writer));
-            (tmp, state)
         }
 
         fn sign_in(&self) -> String {
@@ -631,29 +615,6 @@ mod tests {
                 .await
                 .unwrap()
         }
-    }
-
-    async fn next(body: &mut Body) -> Option<String> {
-        within(Duration::from_secs(5), body).await
-    }
-
-    async fn within(wait: Duration, body: &mut Body) -> Option<String> {
-        let frame = tokio::time::timeout(
-            wait,
-            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut *body), cx)),
-        )
-        .await
-        .expect("the stream said nothing in time");
-        frame.map(|f| String::from_utf8(f.unwrap().into_data().unwrap().to_vec()).unwrap())
-    }
-
-    async fn quiet(body: &mut Body) {
-        let more = tokio::time::timeout(
-            Duration::from_millis(200),
-            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut *body), cx)),
-        )
-        .await;
-        assert!(more.is_err(), "expected nothing, got {more:?}");
     }
 
     #[tokio::test]

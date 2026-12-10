@@ -3,45 +3,25 @@
 //! to this project, a new CLAUDE.local.md, Claude's AGENTS.md option, and the refusals.
 
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use mixtape_core::kernel::Slug;
-use mixtape_fs::{Project, Sources};
-use mixtape_web::{AppState, Writer};
-use tower::ServiceExt;
 
-use crate::common;
-use crate::common::{git, urlencode};
-use crate::serve;
-
-const ORIGIN: &str = "https://hub.test";
-const LOGIN: &str = "owner@github";
-
-fn repo(dir: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test"]);
-    git(dir, &["config", "user.email", "test@example.com"]);
-    git(dir, &["config", "commit.gpgsign", "false"]);
-    for (rel, text) in files {
-        let path = dir.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "start"]);
-}
+use crate::common::{LOGIN, TestHub, git, write};
 
 struct Hub {
-    _tmp: tempfile::TempDir,
-    home: PathBuf,
-    knowledge: PathBuf,
+    inner: TestHub,
     project: PathBuf,
-    app: axum::Router,
-    cookie: String,
-    csrf: String,
+}
+
+impl Deref for Hub {
+    type Target = TestHub;
+    fn deref(&self) -> &TestHub {
+        &self.inner
+    }
 }
 
 const GLOBAL: &str = "# Global\n\nBe brief.\n";
@@ -52,47 +32,25 @@ fn hub(project_files: &[(&str, &str)]) -> Hub {
 
 /// `applied`: the hub's own machine has applied an update with everything saved.
 fn hub_with(project_files: &[(&str, &str)], applied: bool) -> Hub {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let knowledge = home.join("Knowledge");
-    repo(&knowledge, &[("AGENTS.md", GLOBAL)]);
-    let project = home.join("Projects/shop");
-    repo(&project, project_files);
+    let mut builder = TestHub::builder()
+        .first_run(Duration::ZERO)
+        .knowledge_repo(&[("AGENTS.md", GLOBAL)])
+        .project("shop", project_files);
     // Agents on the hub's machine: Codex with its own file, Claude importing Global.
-    fs::create_dir_all(home.join(".codex")).unwrap();
-    fs::write(home.join(".codex/AGENTS.md"), "Use rg.\n").unwrap();
-    fs::create_dir_all(home.join(".claude")).unwrap();
-    fs::write(
-        home.join(".claude/CLAUDE.md"),
-        format!("@{}\n", knowledge.join("AGENTS.md").display()),
-    )
-    .unwrap();
-    let sources = Sources {
-        home: home.clone(),
-        knowledge: knowledge.clone(),
-        public_skills: None,
-        projects: vec![Project {
-            name: Slug::new("shop").unwrap(),
-            root: project.clone(),
-        }],
-    };
-    if applied {
-        common::applied_update(&home.join("state"), &knowledge, ORIGIN, "test-hub");
-    }
-    let writer = Writer::open(ORIGIN, &home.join("state"), std::time::Duration::ZERO).unwrap();
-    let (cookie, csrf) = writer.test_session();
-    let app = serve::hub(
-        AppState::new(sources, "test-hub", Vec::new(), Some(writer)),
-        LOGIN,
+    let home = builder.home().to_path_buf();
+    let knowledge = builder.knowledge().to_path_buf();
+    let project = home.join("Projects/shop");
+    write(&home.join(".codex/AGENTS.md"), "Use rg.\n");
+    write(
+        &home.join(".claude/CLAUDE.md"),
+        &format!("@{}\n", knowledge.join("AGENTS.md").display()),
     );
+    if applied {
+        builder = builder.applied_update();
+    }
     Hub {
-        _tmp: tmp,
-        home,
-        knowledge,
+        inner: builder.build(),
         project,
-        app,
-        cookie,
-        csrf,
     }
 }
 
@@ -103,44 +61,21 @@ struct Res {
 }
 
 async fn send(hub: &Hub, req: Request<Body>) -> Res {
-    let res = hub.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let location = res
-        .headers()
-        .get(header::LOCATION)
-        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
-    let body = to_bytes(res.into_body(), 1 << 22).await.unwrap();
+    let r = hub.inner.send(req).await;
     Res {
-        status,
-        location,
+        status: r.status,
+        location: r.location(),
         // Askama escapes apostrophes; the assertions read the text as shown.
-        body: String::from_utf8_lossy(&body).replace("&#39;", "'"),
+        body: r.text().replace("&#39;", "'"),
     }
 }
 
 async fn get(hub: &Hub, path: &str) -> Res {
-    let req = Request::get(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::COOKIE, &hub.cookie)
-        .body(Body::empty())
-        .unwrap();
-    send(hub, req).await
+    send(hub, hub.req_get(path)).await
 }
 
 async fn post(hub: &Hub, path: &str, fields: &[(&str, &str)], signed_in: bool) -> Res {
-    let body = fields
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let mut req = Request::post(path)
-        .header("tailscale-user-login", LOGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if signed_in {
-        req = req.header(header::COOKIE, &hub.cookie);
-    }
-    send(hub, req.body(Body::from(body)).unwrap()).await
+    send(hub, hub.req_form_raw(path, fields, signed_in)).await
 }
 
 fn base_of(page: &str) -> String {

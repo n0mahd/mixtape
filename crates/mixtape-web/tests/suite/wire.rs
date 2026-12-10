@@ -3,28 +3,15 @@
 //! "Immutable static assets, BREACH-gated compression, SVG sprites, lazy drawers, and POST
 //! fragment settles").
 
-use std::fs;
-use std::path::Path;
-
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use mixtape_fs::Sources;
-use mixtape_web::AppState;
-use tower::ServiceExt;
 
-use crate::serve;
-
-const OWNER: &str = "owner@github";
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
+use crate::common::{LOGIN as OWNER, TestHub, send, write};
 
 fn app() -> (tempfile::TempDir, axum::Router) {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().to_path_buf();
-    let k = home.join("Knowledge");
+    let builder = TestHub::builder().read_only();
+    let home = builder.home();
+    let k = builder.knowledge();
     write(&k.join("AGENTS.md"), "# Global rules\n");
     // Claude Code and Codex set up here, so rows carry their marks.
     write(&home.join(".claude/settings.json"), "{}\n");
@@ -37,14 +24,8 @@ fn app() -> (tempfile::TempDir, axum::Router) {
             ),
         );
     }
-    let sources = Sources {
-        home,
-        knowledge: k,
-        public_skills: None,
-        projects: Vec::new(),
-    };
-    let app = serve::hub(AppState::new(sources, "test-hub", Vec::new(), None), OWNER);
-    (tmp, app)
+    let hub = builder.build();
+    (hub.tmp, hub.app)
 }
 
 async fn get(
@@ -56,15 +37,8 @@ async fn get(
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let res = app
-        .clone()
-        .oneshot(req.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = to_bytes(res.into_body(), 16 << 20).await.unwrap();
-    (status, headers, body.to_vec())
+    let r = send(app, req.body(Body::empty()).unwrap()).await;
+    (r.status, r.headers, r.body)
 }
 
 fn header_of(h: &HeaderMap, name: header::HeaderName) -> &str {

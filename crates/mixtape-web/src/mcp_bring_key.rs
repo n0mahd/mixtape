@@ -322,36 +322,20 @@ pub(crate) async fn confirm(
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
-    use axum::http::{Request, StatusCode, header};
+    use axum::http::{Request, StatusCode};
 
-    use crate::distribute::tests::{LOGIN, ORIGIN, SendHub, call, git};
+    use crate::distribute::tests::{SendHub, call, git};
+    use crate::test_repo::files_with;
 
     // Made up; not a real credential.
     const FAKE: &str = "ghp_000000000000000000000000000000000000";
 
     fn post(hub: &SendHub, path: &str, body: &str) -> Request<Body> {
-        Request::post(path)
-            .header("tailscale-user-login", LOGIN)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(
-                header::COOKIE,
-                format!("{}={}", crate::auth::COOKIE, hub.cookie),
-            )
-            .body(Body::from(body.to_owned()))
-            .unwrap()
+        hub.form(path, body)
     }
 
     fn grant(hub: &SendHub, action: &str) -> String {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            header::COOKIE,
-            format!("{}={}", crate::auth::COOKIE, hub.cookie)
-                .parse()
-                .unwrap(),
-        );
-        let w = hub.writer();
-        w.auth.grant(&w.auth.session_key(&h).unwrap(), action)
+        hub.grant(action)
     }
 
     fn hidden(page: &str, name: &str) -> String {
@@ -360,21 +344,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name}"));
         let rest = &page[at + name.len() + 15..];
         rest[..rest.find('"').unwrap()].to_owned()
-    }
-
-    fn files_with(dir: &std::path::Path, needle: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut todo = vec![dir.to_path_buf()];
-        while let Some(p) = todo.pop() {
-            if p.is_dir() {
-                todo.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
-            } else if std::fs::read(&p)
-                .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
-            {
-                out.push(p.display().to_string());
-            }
-        }
-        out
     }
 
     const REVIEW: &str = "/mcp/bring-in/key?agent=pi&file=~%2F.pi%2Fagent%2Fmcp.json&name=github";

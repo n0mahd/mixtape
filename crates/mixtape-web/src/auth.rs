@@ -568,11 +568,10 @@ impl Auth {
 
     /// Updates the sensitive-action passkey verification window (must be in
     /// [`VERIFY_TTL_OPTIONS`]), persists it, and clamps any active verification window to at
-    /// most `now + secs` (or clears it when `secs == 0`).
-    ///
-    /// # Errors
-    /// If `secs` is not one of the allowlisted durations.
-    pub fn set_verify_ttl(&self, secs: u64) -> Result<(), &'static str> {
+    /// most `now + secs` (or clears it when `secs == 0`). Production callers use
+    /// [`Self::update_verify_ttl`], which enforces passkey confirmation on lengthening.
+    #[cfg(test)]
+    fn set_verify_ttl(&self, secs: u64) -> Result<(), &'static str> {
         if !is_allowed_verify_ttl(secs) {
             return Err("Choose Always ask, 1 hour, 8 hours, 24 hours, or 7 days.");
         }
