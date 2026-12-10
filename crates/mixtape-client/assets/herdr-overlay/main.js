@@ -345,14 +345,28 @@ function ledColor(P, stateKey) {
   return P.dim;
 }
 
+function waitMs(cx, ms) {
+  return new Promise((resolve) => {
+    if (cx?.timer && typeof cx.timer.after === "function") {
+      cx.timer.after(ms, () => resolve());
+    } else if (typeof setTimeout === "function") {
+      setTimeout(resolve, ms);
+    } else {
+      resolve();
+    }
+  });
+}
+
 function formatHookMarkdown(data) {
   const parts = [];
   if (data?.description) parts.push(data.description);
-  if (data?.manifest) {
-    parts.push("### `hook.toml`\n\n```toml\n" + String(data.manifest).trim() + "\n```");
+  const hookToml = data?.hook_toml || data?.manifest;
+  const runSh = data?.run_sh || data?.script;
+  if (hookToml) {
+    parts.push("### `hook.toml`\n\n```toml\n" + String(hookToml).trim() + "\n```");
   }
-  if (data?.script) {
-    parts.push("### Script\n\n```sh\n" + String(data.script).trim() + "\n```");
+  if (runSh) {
+    parts.push("### Script\n\n```sh\n" + String(runSh).trim() + "\n```");
   }
   if (Array.isArray(data?.files)) {
     for (const f of data.files) {
@@ -362,6 +376,17 @@ function formatHookMarkdown(data) {
     }
   }
   return parts.length ? parts.join("\n\n") : "_No hook files available._";
+}
+
+function unwrapArtifactDetail(data) {
+  const art = data?.artifact || data || {};
+  const visibility = String(art.visibility || "private").toLowerCase();
+  const canPromote =
+    Boolean(art.preview) &&
+    art.preview !== art.live &&
+    visibility === "private" &&
+    Number(data?.shares || 0) === 0;
+  return { art, visibility, canPromote };
 }
 
 export default class MixtapeOverlayMod extends View {
@@ -572,9 +597,18 @@ export default class MixtapeOverlayMod extends View {
         this.setBanner(cx, "err", lastErr);
         return;
       }
-      this.setBanner(cx, "ok", "Overlay service started.");
-      await this.connectSession();
-      await this.bootstrap(cx);
+      let session = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        session = await this.connectSession();
+        if (session) break;
+        if (attempt < 5) await waitMs(cx, 250);
+      }
+      if (session) {
+        this.setBanner(cx, "ok", "Overlay service started.");
+        await this.bootstrap(cx);
+      } else {
+        this.setBanner(cx, "warn", "Overlay service is starting — retry in a moment.");
+      }
     } finally {
       this.starting = false;
       cx.notify();
@@ -902,7 +936,8 @@ export default class MixtapeOverlayMod extends View {
       await this.openDetail(cx, {
         cacheKey: `artifact:${slug}`,
         resource: "artifact",
-        title: slug,
+        slug,
+        title: this.view?.title || slug,
         hubPath: `/artifacts/${encodeURIComponent(slug)}`,
         loader: (c) => c.readArtifact(slug),
         force: true,
@@ -1674,7 +1709,7 @@ export default class MixtapeOverlayMod extends View {
                       .when(Boolean(h.matcher), (m) => m.child(chip(P, h.matcher))),
                   )
                   .child(
-                    keycap(P, `mx-hook-hub-${h.name}`, "Manage ↗", {
+                    keycap(P, `mx-hook-hub-${h.scope || "global"}-${h.name}`, "Manage ↗", {
                       h: 22,
                       px: 7,
                       textSize: 10.5,
@@ -1972,7 +2007,7 @@ export default class MixtapeOverlayMod extends View {
     const scope = v.scope || "private";
     const placement = normalizeSkillPlacement(v.placement);
     const agents = resolveAgents(this.status);
-    const offSet = new Set(placement.agents_off);
+    const { offSet, enabledCount } = summarizeSkillAgents(v, agents);
     const key = `${scope}:${v.name}`;
     const isGlobal = scope === "private" || scope === "public";
     const focusedRepo = basename(focused()?.cwd);
@@ -2003,7 +2038,7 @@ export default class MixtapeOverlayMod extends View {
                 div()
                   .text_size(10.5)
                   .text_color(P.muted)
-                  .child(`${agents.length - offSet.size}/${agents.length} on`),
+                  .child(`${enabledCount}/${agents.length} on`),
               ),
           )
           .child(
@@ -2105,15 +2140,15 @@ export default class MixtapeOverlayMod extends View {
   renderDetail(P, cx) {
     const v = this.view;
     const data = v.data;
+    const artDetail = v.resource === "artifact" ? unwrapArtifactDetail(data) : null;
     const markdown =
       v.resource === "hook"
         ? formatHookMarkdown(data)
         : v.resource === "artifact"
-          ? `**Slug:** \`${v.slug}\`\n\n**Visibility:** ${data?.visibility || "private"}\n\n**Live:** ${data?.live ? `v${data.live}` : "none"} · **Preview:** ${data?.preview ? `v${data.preview}` : "none"}`
+          ? `**Slug:** \`${v.slug}\`\n\n**Visibility:** ${artDetail.visibility}\n\n**Live:** ${artDetail.art.live ? `v${artDetail.art.live}` : "none"} · **Preview:** ${artDetail.art.preview ? `v${artDetail.art.preview}` : "none"}`
           : String(data?.content || "");
 
-    const canPromote =
-      v.resource === "artifact" && data?.preview && data.preview !== data.live;
+    const canPromote = Boolean(artDetail?.canPromote);
 
     return v_flex()
       .flex_1()
@@ -2152,13 +2187,13 @@ export default class MixtapeOverlayMod extends View {
                   .gap(5)
                   .when(canPromote, (el) =>
                     el.child(
-                      keycap(P, "mx-promote", this.artifactBusy ? "Promoting…" : `Promote v${data.preview}`, {
+                      keycap(P, "mx-promote", this.artifactBusy ? "Promoting…" : `Promote v${artDetail.art.preview}`, {
                         primary: true,
                         h: 24,
                         px: 9,
                         textSize: 11,
                         disabled: this.artifactBusy,
-                        onClick: (_e, c) => this.promoteArtifact(c, v.slug, data.preview),
+                        onClick: (_e, c) => this.promoteArtifact(c, v.slug, artDetail.art.preview),
                       }),
                     ),
                   )
