@@ -5,6 +5,10 @@
 /.claude/
 /e2e/node_modules
 /e2e/test-results
+/video/node_modules
+/video/out
+/video/tmp_tts
+/video/public/audio
 .env
 *.pem
 *.key
