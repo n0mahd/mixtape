@@ -82,7 +82,7 @@ export const remoteHead = (world, name) => git(world, path.join(world.remotes, `
  * that command's one-time code. Each call goes back to the page, so each gives a new code.
  */
 export async function pairCode(owner) {
-  await owner.goto("/machines");
+  await gotoPage(owner, "/machines");
   await owner.locator("form.setting-row[action='/machines/pair']").getByRole("button", { name: "Add a machine" }).click();
   const command = (await addMachineSection(owner).locator("pre.ink-block").textContent()).trim();
   const code = command.split(" ").pop();
@@ -93,12 +93,20 @@ export async function pairCode(owner) {
 export const addMachineSection = (owner) =>
   owner.locator("section.section", { has: owner.getByRole("heading", { name: "Add a machine", level: 2 }) });
 
-/** Navigates to `/settings`, retrying if `/ui/events` SSE reload interrupts the navigation. */
-async function gotoSettings(owner) {
+/** Navigates to `url`, retrying if `/ui/events` SSE reload interrupts the navigation. */
+export async function gotoPage(owner, url) {
+  const target = new URL(url, "http://mixtape.invalid");
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      await owner.goto("/settings", { waitUntil: "load" });
-      return;
+      await owner.goto(url, { waitUntil: "load" });
+      await owner.waitForLoadState("load");
+      const current = new URL(owner.url());
+      if (current.pathname === target.pathname && current.search === target.search && current.hash === target.hash) {
+        return;
+      }
+      if (attempt === 2) {
+        throw new Error(`Expected navigation to ${url}, landed on ${owner.url()}`);
+      }
     } catch (err) {
       if (attempt === 2 || !/interrupted by another navigation|ERR_ABORTED/i.test(String(err))) throw err;
       await owner.waitForLoadState("load").catch(() => {});
@@ -108,7 +116,7 @@ async function gotoSettings(owner) {
 
 /** How many updates Settings lists. */
 export async function updateCount(owner) {
-  await gotoSettings(owner);
+  await gotoPage(owner, "/settings");
   return Number(await owner.locator("#updates .section-head .count").textContent());
 }
 
@@ -130,7 +138,7 @@ export async function sendNow(owner) {
     )
     .not.toBe("busy");
   if (state !== "send") return;
-  await gotoSettings(owner);
+  await gotoPage(owner, "/settings");
   const button = owner.locator("#updates [data-send-update] [data-action='send']");
   if (!(await button.count())) return;
   await button.click();
@@ -159,14 +167,14 @@ export async function syncState(owner) {
 
 /** Pause sync in Settings: changes stay on the hub until Resume. */
 export async function pauseSync(owner) {
-  await owner.goto("/settings#sync");
+  await gotoPage(owner, "/settings#sync");
   await owner.locator("#sync").getByRole("button", { name: "Pause sync" }).click();
   await owner.locator('#sync[data-sync="paused"]').waitFor();
 }
 
 /** Resume sync in Settings: one passkey tap. */
 export async function resumeSync(owner) {
-  await owner.goto("/settings#sync");
+  await gotoPage(owner, "/settings#sync");
   await owner.locator("#sync").getByRole("button", { name: "Resume sync" }).click();
   await owner.locator('#sync[data-sync]:not([data-sync="paused"]):not([data-sync="off"])').waitFor();
 }
@@ -178,7 +186,7 @@ export const NOTHING_NEW = "Your machines already have everything.";
 
 /** Creates a named CLI token in Settings → CLI tokens and returns `{ command, token }`. */
 export async function createCliToken(owner, name) {
-  await owner.goto("/settings#cli-tokens");
+  await gotoPage(owner, "/settings#cli-tokens");
   const form = owner.locator("form[action='/settings/tokens']");
   await form.getByLabel("Name the CLI token").fill(name);
   await form.getByRole("button", { name: "Create token" }).click();
@@ -211,7 +219,7 @@ export async function confirmReview(owner) {
 export async function sendWithReview(owner, { look = false } = {}) {
   manualReview(owner);
   try {
-    await owner.goto("/settings");
+    await gotoPage(owner, "/settings");
     await owner.locator("#updates").getByRole("button", { name: "Send update" }).click();
     await owner.waitForURL((u) => u.pathname.startsWith("/send/review/") || u.searchParams.has("flash"));
     const onReview = new URL(owner.url()).pathname.startsWith("/send/review/");
