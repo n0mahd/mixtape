@@ -2364,6 +2364,14 @@ Mixtape Desktop supports native WebAuthn passkeys directly inside the app window
   - **Seamless upgrade from PIN to biometrics:** If you enrolled a PIN-backed desktop passkey before enabling Touch ID or Linux Fingerprint unlock, **Settings → Passkeys** detects the mismatch and offers a one-click **Switch to Touch ID / Fingerprint** flow without locking you out.
 - **Automatic fallback to your browser or password manager:** Until you enroll Mixtape Desktop under **Settings → Passkeys**, sign-in and sensitive-action confirmations fall back automatically to your system browser (for example, 1Password or a hardware security key) with no dead ends, and **Send update** offers links to add Mixtape Desktop as a passkey or finish in your browser. Real user cancellations always stop cleanly rather than redirecting unexpectedly.
 
+## Native in-app passkeys in Mixtape iOS
+
+Mixtape iOS embeds your hub directly in a chromeless native Hub tab with hardware-backed Face ID / Touch ID WebAuthn passkeys:
+
+- **Secure Enclave key custody:** On physical iOS devices, ES256 (P-256) private keys are generated inside the Apple Secure Enclave (`WhenUnlockedThisDeviceOnly`, gated by biometry / user presence and a fresh `LAContext` Face ID, Touch ID, or device passcode prompt before every creation and signature). Credential metadata is stored in an app-private Keychain access group isolated from the Safari Web Extension.
+- **Origin- and path-locked bridge:** The native passkey bridge is injected only into the main frame on your exact paired HTTPS hub origin and fails closed in Swift on subframes, non-HTTPS or cross-origin requests, untrusted artifact paths (`/a/*`, `/s/*`), or RP-ID mismatches. External links open in an in-app Safari sheet rather than navigating the passkey-capable hub view.
+- **One-time 1Password / Safari bootstrap:** Before you add **Mixtape iPhone** under **Settings → Passkeys**, sign-in and sensitive-action requests reject immediately without prompting Face ID and open the hub's approval page in an in-app `SFSafariViewController` sheet (with full 1Password and iCloud Keychain AutoFill) that dismisses automatically the moment approval finishes.
+
 ## What the passkey does and does not protect against
 
 - **Protects against:** stolen git remotes (GitHub is untrusted storage), another device on your tailnet, stolen browser sessions without a fresh tap for sensitive actions, and tampered downloads.

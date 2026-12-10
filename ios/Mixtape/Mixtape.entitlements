@@ -5,6 +5,7 @@
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)$(MIXTAPE_BUNDLE_ID)</string>
+		<string>$(AppIdentifierPrefix)$(MIXTAPE_BUNDLE_ID).passkeys</string>
 	</array>
 </dict>
 </plist>
