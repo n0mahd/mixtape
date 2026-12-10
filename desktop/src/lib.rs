@@ -11,6 +11,7 @@ pub mod agents;
 pub mod app;
 pub mod browser;
 pub mod control_socket;
+pub(crate) mod fs_util;
 pub mod hub_window;
 pub mod install;
 pub mod linux_helper;
