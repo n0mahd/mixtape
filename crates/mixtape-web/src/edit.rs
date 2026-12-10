@@ -573,6 +573,13 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
             .iter()
             .any(|k| action == confirm_remove_key(&k.id))
         || crate::mcp_keys::known_action(s, action)
+        || action
+            .strip_prefix(crate::proposal_review::CONFIRM_APPROVE_PREFIX)
+            .is_some_and(|id| {
+                w.proposals
+                    .get_waiting(id)
+                    .is_some_and(|p| p.proposal.kind == mixtape_core::proposal::Kind::Hook)
+            })
         || s.gateway.as_ref().is_some_and(|gw| {
             gw.tokens
                 .list()

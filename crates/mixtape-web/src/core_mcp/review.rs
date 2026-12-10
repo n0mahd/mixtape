@@ -368,6 +368,7 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
         .into_iter()
         .map(|p| {
             let id = p["id"].as_str().unwrap_or_default().to_owned();
+            let is_hook = p["kind"].as_str() == Some("hook");
             let flagged = p["flags"].as_array().is_some_and(|f| !f.is_empty());
             let blocked = p["blocked"].as_str().filter(|b| !b.is_empty());
             let title = format!(
@@ -376,9 +377,19 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                 p["title"].as_str().unwrap_or_default(),
                 p["machine"].as_str().unwrap_or("a machine"),
             );
-            let mut v = match (blocked, flagged) {
-                (Some(why), _) => item(None, "proposal", title, OWNER, why.to_owned()),
-                (None, true) => item(
+            let mut v = match (blocked, is_hook, flagged) {
+                (Some(why), _, _) => item(None, "proposal", title, OWNER, why.to_owned()),
+                (None, true, _) => item(
+                    None,
+                    "proposal",
+                    title,
+                    OWNER,
+                    format!(
+                        "Hook proposals run executable scripts on paired machines and require owner passkey approval on the hub: {}",
+                        link(s, "/hooks#hook-proposals")
+                    ),
+                ),
+                (None, false, true) => item(
                     None,
                     "proposal",
                     title,
@@ -388,7 +399,7 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                         link(s, "/")
                     ),
                 ),
-                (None, false) => item(
+                (None, false, false) => item(
                     Some(format!("proposal:{id}")),
                     "proposal",
                     title,

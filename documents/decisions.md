@@ -4321,3 +4321,41 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** Owners can connect cloud chat apps to their private Mixtape Hub over
   Cloudflare Tunnel or Mixtape Relay with zero manual token handling, full passkey
   authority, strict least-privilege read-only option, and instant one-click revocation.
+
+## 00XX · 2026-12-10 · Staged agent hook proposals (`propose_hook`)
+
+- **Context.** Decision 0109 intentionally omits `upsert_hook` from `/gateway/mixtape` and
+  `/mcp` because a hook is a shell script executed on every paired machine, so a
+  prompt-injected agent must never gain direct live hook execution. However, asking users
+  to manually copy-paste hook manifests and scripts into the Hub UI creates friction when
+  agents help author or refine hooks.
+- **Decision.**
+  - **Non-executable staged storage outside git (`proposals.rs`, `proposal.rs`).** Add
+    `propose_hook` as a write-only MCP tool (classified exclusively in `is_write_tool`,
+    refused under read-only OAuth `mixtape:read`; `upsert_hook` stays absent). Validate all
+    inputs through `hook_ops::checked`, `hook_files::manifest_text`, `check_script`, bounded
+    helper-file checks, and hard secret refusal, then store staged proposals in
+    `<state_dir>/proposals.json` (mode `0600`, out of git, never written to `hooks/<name>/`
+    and never executable on disk until approved). Tag agent-staged proposals with distinct
+    provenance (`agent_proposed` + `agent:` client prefix) exempt from `forget_unpaired` and
+    capped at `proposal::MAX_OPEN_AGENT` (`20`) so remote OAuth `/mcp` and gateway callers
+    are never silently pruned.
+  - **Create & edit support with conflict safety.** When `hooks/<name>` already exists,
+    capture `hook_files::Loaded::base` at staging time, preserve existing `replaces` and
+    script filename, render a unified diff against the live hook in the review UI, and
+    re-verify the base fingerprint under the git lock on approval.
+  - **Strict no-self-approval / no-CLI-bypass & passkey confirmation gate.** Always mark
+    `Kind::Hook` proposals as `fix: "owner"` in `list_review_items`, unconditionally refuse
+    `Actor::Agent` and `Actor::Cli` inside `proposal_review::approve_with_mode`, and require
+    a single-use passkey confirmation grant (`approve_proposal:<id>` in
+    `edit::known_confirm_action`, honoring the owner's sensitive-action verification window)
+    on `POST /proposals/{id}/approve`.
+  - **Owner review UI (`/`, `/hooks#hook-proposals`, `/proposals`).** Surface pending hook
+    proposals in **Home → To review**, a dedicated **Pending hook proposals** section on
+    `/hooks`, and `/proposals` with full metadata, diffs, scripts, carried files, scanner
+    warnings, and three crisp actions: **Approve & Enable**, **Approve Paused**
+    (`enabled = false`), and **Reject**.
+- **Consequences.** Agents can seamlessly propose new Global hooks and edits to existing
+  hooks without copy-paste friction, while preserving Decision 0109's hard trust boundary:
+  no agent or CLI token can activate a hook without explicit owner inspection and passkey
+  confirmation.

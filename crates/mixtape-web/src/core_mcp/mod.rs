@@ -11,11 +11,13 @@
 //! passkey signed (decision 0108); while it is paused, they wait for the owner to resume.
 //!
 //! Because an agent can be steered by text it reads, this surface is narrower than the
-//! owner's (decision 0109): it writes no hook of its own (no `upsert_hook`: a hook is a
-//! script every paired machine runs), never sets an execute bit on what it sends, and
-//! refuses a secret or any text the content scanner ([`mixtape_core::scan`]) flags in what
-//! it writes. `bring_in` (`review`) folds in what the hub itself found outside Mixtape,
-//! named by id and copied as it is, leaving anything flagged or keyed for the owner.
+//! owner's (decision 0109): it writes no live hook of its own (no `upsert_hook`: a hook is
+//! a script every paired machine runs; agents instead call `propose_hook` to stage a
+//! non-executable proposal outside git for owner passkey approval), never sets an execute
+//! bit on what it sends, and refuses a secret or any text the content scanner
+//! ([`mixtape_core::scan`]) flags in what it writes. `bring_in` (`review`) folds in what
+//! the hub itself found outside Mixtape, named by id and copied as it is, leaving anything
+//! flagged or keyed (and every hook proposal) for the owner.
 
 mod artifacts;
 mod context;
@@ -142,6 +144,7 @@ pub(crate) fn is_write_tool(name: &str) -> bool {
             | "upsert_memory"
             | "set_skill_agents"
             | "add_skill_from_github"
+            | "propose_hook"
             | "request_secret_link"
             | "publish_artifact"
             | "promote_artifact"
@@ -432,7 +435,9 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
             write::into_tool(s, write::set_skill_placement(s, agent, args).await)
         }
         // No `upsert_hook`: a hook is a script every paired machine runs, so only the owner
-        // writes one (the hub's editor, or `mxtp hooks` with a CLI token).
+        // commits one (the hub's editor, `mxtp hooks` with a CLI token, or passkey-approved
+        // `propose_hook` review).
+        "propose_hook" => crate::hook_ops::propose_hook(s, machine, args).await,
         "upsert_instruction" => {
             write::into_tool(s, write::upsert_instruction(s, agent, args).await)
         }

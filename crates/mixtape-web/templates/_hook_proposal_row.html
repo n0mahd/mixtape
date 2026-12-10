@@ -1,0 +1,72 @@
+{# Reusable review row for a staged hook proposal (used on /hooks#hook-proposals and /proposals). Expects `r`, `h`, `proposal_back`, `page`. #}
+<details class="row proposal hook-proposal" data-proposal="{{ r.title }}" data-proposal-id="{{ r.id }}">
+  <summary>
+    <span class="row-main">
+      <span class="row-title-line">
+        <span class="row-name mono-name">{{ r.title }}</span>
+        {% if h.is_edit %}<span class="badge badge-warn proposal-scope">Edit</span>{% else %}<span class="badge badge-ok proposal-scope">New</span>{% endif %}
+      </span>
+      {% if !r.description.is_empty() %}<span class="row-desc">{{ r.description }}</span>{% endif %}
+    </span>
+    {% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% endif %}
+    <span class="row-meta">{{ h.provenance }}</span>
+    <span class="chev" aria-hidden="true"></span>
+  </summary>
+  <div class="drawer">
+    {% if !r.risk.is_empty() %}<ul class="risk-lines">{% for l in r.risk.items %}<li><span class="risk-place">{{ l.place }}</span><span class="risk-label">{{ l.label }}</span><span class="risk-why">{{ l.reason }}</span></li>{% endfor %}</ul>{% endif %}
+    <dl class="facts">
+      <dt>Change</dt><dd>{% if h.is_edit %}Edit existing hook{% else %}New hook{% endif %}</dd>
+      <dt>When</dt><dd>{{ h.event }} <span class="mono muted">({{ h.event_id }})</span></dd>
+      {% if !h.matcher.is_empty() %}<dt>Tools</dt><dd class="mono">{{ h.matcher }}</dd>{% endif %}
+      <dt>Runs</dt><dd class="mono">{{ h.run }} · {{ h.timeout }}</dd>
+      <dt>Agents</dt><dd>{{ h.harnesses }}</dd>
+      {% if !h.machines.is_empty() %}<dt>Machines</dt><dd>{{ h.machines }}</dd>{% endif %}
+      <dt>From</dt><dd>{{ h.provenance }}</dd>
+      <dt>Goes to</dt><dd class="mono">{{ crate::views::breakable(r.dest)|safe }}</dd>
+      {% if !r.binary.is_empty() %}<dt>Not text</dt><dd class="mono">{% for b in r.binary %}{{ b }}{% if !loop.last %}, {% endif %}{% endfor %}</dd>{% endif %}
+    </dl>
+    {% if h.is_edit && !h.diffs.is_empty() %}
+    <div class="proposal-diff-group">
+      <p class="drawer-note"><strong>Changes against live hook</strong></p>
+      {% for d in h.diffs %}
+      <p class="drawer-note mono">{{ crate::views::breakable(d.path)|safe }}</p>
+      <pre class="ink-block wrap diff">{% for l in d.lines %}<span class="d-{{ l.class }} {{ l.class }}">{{ l.text }}</span>{% endfor %}</pre>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% for (path, text) in r.code %}
+    <p class="drawer-note mono">{{ crate::views::breakable(path)|safe }}</p>
+    <pre class="ink-block wrap proposal-code">{{ text }}</pre>
+    {% endfor %}
+    {% if !r.blocked.is_empty() %}<p class="problem-line">{% include "problem_icon.html" %}<span>{{ r.blocked }}</span></p>{% endif %}
+    {% if page.signed_in %}
+    <div class="drawer-foot proposal-actions">
+      <div class="row-actions">
+        {% if r.blocked.is_empty() %}
+        <form class="inline-form" method="post" action="/proposals/{{ r.id }}/approve" data-confirm="approve_proposal:{{ r.id }}">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="back" value="{{ proposal_back }}">
+          <input type="hidden" name="grant" value="">
+          <input type="hidden" name="mode" value="enable">
+          <button class="button-ink button-small" type="submit" aria-label="Approve and enable hook {{ r.title }}">Approve &amp; Enable</button>
+          <p class="marginalia warn-note" data-error hidden role="alert"></p>
+        </form>
+        <form class="inline-form" method="post" action="/proposals/{{ r.id }}/approve" data-confirm="approve_proposal:{{ r.id }}">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="back" value="{{ proposal_back }}">
+          <input type="hidden" name="grant" value="">
+          <input type="hidden" name="mode" value="paused">
+          <button class="button-plain button-small" type="submit" aria-label="Approve hook {{ r.title }} paused">Approve Paused</button>
+          <p class="marginalia warn-note" data-error hidden role="alert"></p>
+        </form>
+        {% endif %}
+      </div>
+      <form class="inline-form" method="post" action="/proposals/{{ r.id }}/decline">
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="back" value="{{ proposal_back }}">
+        <button class="button-plain button-small danger" type="submit" aria-label="Reject hook {{ r.title }}">Reject</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+</details>

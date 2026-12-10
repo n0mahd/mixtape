@@ -15,6 +15,14 @@
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged
   hook (its `hook.toml` or script) shows the red `!` and a few words on its
   row in place of other flags, its lines first in the drawer. Clean ones show nothing.
+- **Pending hook proposals** (`#hook-proposals`): staged hook proposals from agents (`propose_hook`)
+  and paired machines, rendered above **In Mixtape** when waiting. Shows New / Edit badge,
+  description, scanner flags, provenance, full metadata (`event`, `matcher`, `run`, `timeout`,
+  `harnesses`, `machines`), unified diff against the live hook for edits, and full script +
+  carried file contents. Signed-in owners have three actions: **Approve & Enable** and
+  **Approve Paused** (both passkey-confirmed via `data-confirm="approve_proposal:<id>"` on
+  `POST /proposals/{id}/approve` with `mode=enable|paused`), and **Reject** (`POST /proposals/{id}/decline`).
+  Agents (`bring_in`) and CLI tokens (`mxtp proposals approve`) are unconditionally refused.
 - **In Mixtape**: each `hooks/<name>/hook.toml` with description, event in words,
   "Script missing" flag, an inline **On / Off** toggle switch (when signed in; pauses by writing
   `enabled = false` to `hook.toml` and showing a muted **Paused** badge + drawer note without

@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 {% import "_confirm_remove.html" as confirm %}
 {% block content %}
-{% if page.signed_in || !v.mixtape.is_empty() || !outside.rows.is_empty() %}
+{% if page.signed_in || !v.mixtape.is_empty() || !outside.rows.is_empty() || !pending_hooks.rows.is_empty() %}
 <div class="toolbar toolbar-end">
-  {% if !v.mixtape.is_empty() || !outside.rows.is_empty() %}
+  {% if !v.mixtape.is_empty() || !outside.rows.is_empty() || !pending_hooks.rows.is_empty() %}
   <div class="filter-wrap" role="search" data-js-only>
     <label class="sr" for="hooks-filter">Filter hooks</label>
     <input id="hooks-filter" class="search" type="search" data-filter-list="#hooks-sections ul.rows[data-filterable]" placeholder="Filter hooks…" autocomplete="off">
@@ -17,6 +17,30 @@
 <p class="toolbar-note page-note">Global hooks run for every project. A project's own live in its repo.</p>
 {% endif %}
 <div id="hooks-sections" class="sections">
+  {% if !pending_hooks.rows.is_empty() %}
+  <section class="section" id="hook-proposals" data-fold="hook-proposals">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">§</span><h2>Pending hook proposals</h2><span class="count">{{ pending_hooks.rows.len() }}</span>
+      </button>
+      <details class="info"><summary aria-label="About pending hook proposals">i</summary><p>Proposed hooks stay inactive until you approve them with your passkey. Approve Paused adds the hook disabled until you turn it on.</p></details>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Pending hook proposals"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+      <ul class="rows" data-filterable>
+        {% for r in pending_hooks.rows %}
+        <li data-filter-text="{{ r.title }} {{ r.description }} {{ r.machine }} proposal">
+          {% if let Some(h) = &r.hook %}
+          {% let proposal_back = pending_hooks.back.as_str() %}
+          {% include "_hook_proposal_row.html" %}
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% if !page.signed_in && page.can_sign_in %}<p><a class="link-cap" href="/signin?next=/hooks#hook-proposals">Sign in to review</a></p>{% endif %}
+    </div>
+  </section>
+  {% endif %}
   <section class="section" data-fold="hooks-mixtape">
     <div class="section-head is-collapsible">
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
