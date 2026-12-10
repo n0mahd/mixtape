@@ -8,7 +8,7 @@
 
 import { swapAuthenticator } from "../../lib/catalog.mjs";
 import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
-import { advanceClock, form, ownerSecrets, request, restartHubWithClock, unmaskCsrf } from "../../lib/security.mjs";
+import { advanceClock, form, ownerSecrets, request, restartHubWithClock, sessionCookieHeader, unmaskCsrf } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { tag: "expiry" } });
 test.describe.configure({ mode: "serial" });
@@ -21,7 +21,7 @@ const saveSettings = (world, { cookie, csrf }, pushAfterSave = "1") =>
   request(world, {
     method: "POST",
     path: "/settings",
-    headers: { "content-type": "application/x-www-form-urlencoded", origin: world.url, cookie: `__Host-mixtape=${cookie.value}` },
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: world.url, cookie: sessionCookieHeader(cookie) },
     body: form(pushAfterSave ? { csrf, push_after_save: pushAfterSave } : { csrf }),
   });
 
@@ -56,7 +56,7 @@ test("a session survives a restart within 24 hours and is refused after", async 
 
   advanceClock(world, 15 * MIN);
   // The browser still holds the cookie (its Max-Age runs on the browser's own clock); the hub refuses it.
-  expect((await owner.context().cookies()).some((c) => c.name === "__Host-mixtape")).toBe(true);
+  expect((await owner.context().cookies()).some((c) => c.name === secrets.cookie.name)).toBe(true);
   await owner.goto("/settings");
   await expect(owner).toHaveURL(/\/signin\?next=(\/|%2F)settings/);
   await expect(owner.getByRole("button", { name: /Sign in with a passkey/ })).toBeVisible();
@@ -74,7 +74,7 @@ test("a session survives a restart within 24 hours and is refused after", async 
   // A restart doesn't bring an expired session back.
   await restartHubWithClock(world, { keepClock: true });
   expect((await saveSettings(world, secrets, "")).status).toBe(403);
-  const page = await request(world, { path: "/settings", headers: { cookie: `__Host-mixtape=${secrets.cookie.value}` } });
+  const page = await request(world, { path: "/settings", headers: { cookie: sessionCookieHeader(secrets.cookie) } });
   expect(page.status).toBe(303);
   expect(page.headers.location).toBe("/signin?next=/settings");
 });

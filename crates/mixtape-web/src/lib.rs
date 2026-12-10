@@ -1177,6 +1177,9 @@ async fn security_headers(State(emit_hsts): State<bool>, req: Request, next: Nex
         .get::<artifacts::gate::ArtifactResponse>()
         .is_some()
     {
+        if !emit_hsts {
+            res.headers_mut().remove(header::STRICT_TRANSPORT_SECURITY);
+        }
         return res;
     }
     let csp = if res
@@ -2093,4 +2096,63 @@ pub(crate) async fn machines_page(
         confirm_forget,
         builds: has_builds(s),
     })
+}
+
+#[cfg(test)]
+mod security_header_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    fn artifact_app(emit_hsts: bool) -> Router {
+        let handler = || async {
+            let mut res = "<html>ok</html>".into_response();
+            artifacts::gate::apply(artifacts::gate::Surface::Hub, res.headers_mut());
+            res.extensions_mut()
+                .insert(artifacts::gate::ArtifactResponse);
+            res
+        };
+        Router::new()
+            .fallback(handler)
+            .layer(middleware::from_fn_with_state(emit_hsts, security_headers))
+    }
+
+    #[tokio::test]
+    async fn artifact_response_omits_hsts_on_local_http_and_keeps_it_on_https() {
+        let local = artifact_app(false)
+            .oneshot(
+                axum::http::Request::get("/a/demo")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            local
+                .headers()
+                .get(header::STRICT_TRANSPORT_SECURITY)
+                .is_none()
+        );
+        assert!(
+            local
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_some()
+        );
+
+        let https = artifact_app(true)
+            .oneshot(
+                axum::http::Request::get("/a/demo")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            https
+                .headers()
+                .get(header::STRICT_TRANSPORT_SECURITY)
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=31536000")
+        );
+    }
 }

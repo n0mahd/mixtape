@@ -53,11 +53,15 @@ export function unmaskCsrf(masked) {
   return Buffer.from(b.subarray(n).map((x, i) => x ^ b[i])).toString("hex");
 }
 
+/** Formats a session cookie (`{ name, value }`) for a `Cookie` request header. */
+export const sessionCookieHeader = (cookie) => `${cookie.name}=${cookie.value}`;
+
 /** The owner's session cookie and CSRF token, read from the signed-in browser. */
 export async function ownerSecrets(page) {
-  const cookies = await page.context().cookies();
-  const cookie = cookies.find((c) => c.name === "__Host-mixtape");
   if (page.url() === "about:blank") await page.goto("/settings");
+  const expected = new URL(page.url()).protocol === "https:" ? "__Host-mixtape" : "mixtape";
+  const cookies = await page.context().cookies();
+  const cookie = cookies.find((c) => c.name === expected) ?? cookies.find((c) => c.name === "__Host-mixtape" || c.name === "mixtape");
   const csrf = await page.locator('meta[name="mixtape-csrf"]').getAttribute("content");
   return { cookie, csrf };
 }

@@ -14,6 +14,7 @@ import {
   request,
   sendNow,
   servedRelease,
+  sessionCookieHeader,
 } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "send" } });
@@ -35,7 +36,7 @@ const json = (world, route, body, { cookie, csrf, origin = world.url } = {}) =>
     headers: {
       "content-type": "application/json",
       ...(origin ? { origin } : {}),
-      ...(cookie ? { cookie: `__Host-mixtape=${cookie}` } : {}),
+      ...(cookie ? { cookie: sessionCookieHeader(cookie) } : {}),
       ...(csrf ? { "x-mixtape-csrf": csrf } : {}),
     },
     body: JSON.stringify(body),
@@ -74,7 +75,7 @@ test("send needs the session, its CSRF token and the hub's origin", async ({ own
   const other = crypto.randomBytes(32).toString("hex");
   for (const route of ["/send/start", "/send/finish"]) {
     const body = route === "/send/start" ? { next: "/" } : { credential: { credential_id: "x", authenticator_data: "x", client_data_json: "x", signature: "x" } };
-    for (const as of [{ csrf }, { cookie: cookie.value }, { cookie: cookie.value, csrf: other }, { cookie: cookie.value, csrf, origin: "http://evil.example" }, { cookie: cookie.value, csrf, origin: null }]) {
+    for (const as of [{ csrf }, { cookie }, { cookie, csrf: other }, { cookie, csrf, origin: "http://evil.example" }, { cookie, csrf, origin: null }]) {
       const res = await json(world, route, body, as);
       expect(res.status, `${route} ${JSON.stringify({ ...as, cookie: !!as.cookie })}`).toBe(403);
     }
@@ -98,7 +99,7 @@ function assertion(world, challenge, privateKey, credentialId) {
 test("a stolen session without the passkey can't sign an update", async ({ owner, world, auth }) => {
   // Attacker: has the cookie and CSRF token, can start a send, but holds only its own key.
   const { cookie, csrf } = await ownerSecrets(owner);
-  const as = { cookie: cookie.value, csrf };
+  const as = { cookie, csrf };
   const [cred] = await auth.credentials();
   const ownerId = Buffer.from(cred.credentialId, "base64").toString("base64url");
   const attacker = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -112,7 +113,7 @@ test("a stolen session without the passkey can't sign an update", async ({ owner
     let pending = "";
     if (review) {
       pending = review.split("/").pop();
-      const page = await request(world, { path: review, headers: { cookie: `__Host-mixtape=${as.cookie}` } });
+      const page = await request(world, { path: review, headers: { cookie: sessionCookieHeader(as.cookie) } });
       expect(page.status).toBe(200);
       start = await json(world, "/send/start", { next: "/settings", pending }, as);
       expect(start.status, start.body).toBe(200);
@@ -148,9 +149,9 @@ test("the owner's passkey sends; its assertion can't be reused for another updat
   // Attacker with the session: starts the next update and finishes it with the last one's
   // genuine owner assertion, which was made for a different challenge.
   const { cookie, csrf } = await ownerSecrets(owner);
-  const start = await json(world, "/send/start", { next: "/" }, { cookie: cookie.value, csrf });
+  const start = await json(world, "/send/start", { next: "/" }, { cookie, csrf });
   expect(start.status, start.body).toBe(200);
-  const finish = await json(world, "/send/finish", { credential: first.signature, next: "/" }, { cookie: cookie.value, csrf });
+  const finish = await json(world, "/send/finish", { credential: first.signature, next: "/" }, { cookie, csrf });
   expect(finish.status).toBe(403);
   expect(await servedNumber(world)).toBe(one);
   expect(await updatesShown(owner)).toBe(one);

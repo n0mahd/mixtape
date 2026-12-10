@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { test, expect, shot, signIn, openNav, closeNav } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
-import { form, ownerSecrets, pairCodeFromUi, pairedMachine, request, unmaskCsrf } from "../../lib/security.mjs";
+import { form, ownerSecrets, pairCodeFromUi, pairedMachine, request, sessionCookieHeader, unmaskCsrf } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "sessions" } });
 test.describe.configure({ mode: "serial" });
@@ -66,7 +66,7 @@ function writes() {
 /** A POST as the attacker shapes it: which cookie, CSRF token and Origin it carries. */
 function post(world, route, kind, fields, { cookie, csrf, origin, site }) {
   const headers = {};
-  if (cookie) headers.cookie = `__Host-mixtape=${cookie}`;
+  if (cookie) headers.cookie = sessionCookieHeader(cookie);
   if (origin) headers.origin = origin;
   if (site) headers["sec-fetch-site"] = site;
   let body;
@@ -81,12 +81,14 @@ function post(world, route, kind, fields, { cookie, csrf, origin, site }) {
   return request(world, { method: "POST", path: route, headers, body });
 }
 
-test("cookies are HttpOnly, Secure, SameSite=Strict and host-only", async ({ owner }) => {
+test("cookies are HttpOnly, SameSite=Strict and host-only (non-Secure on http://localhost)", async ({ owner }) => {
   const { cookie } = await ownerSecrets(owner);
-  expect(cookie).toMatchObject({ name: "__Host-mixtape", httpOnly: true, secure: true, sameSite: "Strict", path: "/" });
+  // E2E hubs run on plain http://localhost where Apple WebKit (Safari / WKWebView) drops
+  // Secure cookies, so localhost hubs issue `mixtape` without `Secure`; HTTPS hubs enforce
+  // `__Host-mixtape; Secure` (covered by Rust unit/integration tests in mixtape-web).
+  expect(cookie).toMatchObject({ name: "mixtape", httpOnly: true, secure: false, sameSite: "Strict", path: "/" });
   expect(cookie.value).toMatch(/^[0-9a-f]{64}$/);
-  // localhost counts as a secure context, so Chromium keeps a Secure cookie on plain http.
-  expect(await owner.evaluate(() => document.cookie)).not.toContain("__Host-mixtape");
+  expect(await owner.evaluate(() => document.cookie)).not.toContain(cookie.name);
 });
 
 test("setup: real ids for the passkey, a CLI token, a paired client and each file", async ({ owner, world, auth }) => {
@@ -110,20 +112,20 @@ test("setup: real ids for the passkey, a CLI token, a paired client and each fil
 test("every write is refused without a session, with a wrong CSRF token, or from another origin", async ({ owner, world }) => {
   const { cookie, csrf } = await ownerSecrets(owner);
   // Control: the same request shape with everything right is accepted.
-  const ok = await post(world, "/settings", "form", { send_on_save: "1" }, { cookie: cookie.value, csrf, origin: world.url });
+  const ok = await post(world, "/settings", "form", { send_on_save: "1" }, { cookie, csrf, origin: world.url });
   expect(ok.status).toBe(303);
 
   const before = await fingerprint(world, owner);
   const other = crypto.randomBytes(32).toString("hex");
   const attempts = {
     "no session": { csrf, origin: world.url },
-    "an unknown session": { cookie: other, csrf, origin: world.url },
-    "a wrong CSRF token": { cookie: cookie.value, csrf: other, origin: world.url },
-    "no CSRF token": { cookie: cookie.value, origin: world.url },
-    "a foreign Origin": { cookie: cookie.value, csrf, origin: EVIL },
-    "a null Origin": { cookie: cookie.value, csrf, origin: "null" },
-    "no Origin, cross-site": { cookie: cookie.value, csrf, site: "cross-site" },
-    "no Origin, no fetch metadata": { cookie: cookie.value, csrf },
+    "an unknown session": { cookie: { name: cookie.name, value: other }, csrf, origin: world.url },
+    "a wrong CSRF token": { cookie, csrf: other, origin: world.url },
+    "no CSRF token": { cookie, origin: world.url },
+    "a foreign Origin": { cookie, csrf, origin: EVIL },
+    "a null Origin": { cookie, csrf, origin: "null" },
+    "no Origin, cross-site": { cookie, csrf, site: "cross-site" },
+    "no Origin, no fetch metadata": { cookie, csrf },
   };
   const refused = [];
   for (const [route, kind, fields] of writes()) {
@@ -201,14 +203,14 @@ test("signing out ends the session: the old cookie replayed is refused", async (
   const out = owner.waitForResponse((r) => r.url().endsWith("/auth/signout"));
   await owner.getByRole("button", { name: "Sign out", exact: true }).click();
   const cleared = await (await out).headerValue("set-cookie");
-  expect(cleared).toMatch(/__Host-mixtape=;.*Max-Age=0/);
+  expect(cleared).toMatch(new RegExp(`^${cookie.name}=;.*Max-Age=0`));
   await expect(owner.locator('meta[name="mixtape-csrf"]')).toHaveCount(0);
   await shot(owner, "signed out");
 
   // Attacker: someone who copied the cookie and token before the owner signed out.
-  const replay = await post(world, "/settings/tokens", "form", { name: "replayed" }, { cookie: cookie.value, csrf, origin: world.url });
+  const replay = await post(world, "/settings/tokens", "form", { name: "replayed" }, { cookie, csrf, origin: world.url });
   expect(replay.status).toBe(403);
-  const page = await request(world, { path: "/settings", headers: { cookie: `__Host-mixtape=${cookie.value}` } });
+  const page = await request(world, { path: "/settings", headers: { cookie: sessionCookieHeader(cookie) } });
   expect(page.status).toBe(303);
   expect(page.headers.location).toBe("/signin?next=/settings");
 
@@ -216,7 +218,10 @@ test("signing out ends the session: the old cookie replayed is refused", async (
   const finish = owner.waitForResponse((r) => r.url().endsWith("/auth/signin/finish"));
   await signIn(owner, world, "/settings");
   const set = await (await finish).headerValue("set-cookie");
-  for (const flag of ["Path=/", "Secure", "HttpOnly", "SameSite=Strict"]) expect(set).toContain(flag);
+  // On plain http://localhost the cookie omits `Secure` so Apple WebKit keeps it; HTTPS hubs
+  // enforce `__Host-mixtape; Secure` (covered by Rust unit/integration tests in mixtape-web).
+  for (const flag of [`${cookie.name}=`, "Path=/", "HttpOnly", "SameSite=Strict"]) expect(set).toContain(flag);
+  expect(set).not.toContain("Secure");
   expect(set).not.toMatch(/Domain=/i);
   const fresh = await ownerSecrets(owner);
   expect(fresh.cookie.value).not.toBe(cookie.value);

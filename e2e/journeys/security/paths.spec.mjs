@@ -21,6 +21,7 @@ import {
   request,
   seedHostile,
   sendNow,
+  sessionCookieHeader,
 } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { seedWith: seedHostile }, sync: false });
@@ -164,7 +165,7 @@ test("traversal in any route's path is refused and reads nothing", async ({ owne
   // Attacker: someone with the owner's session probing for files beyond the store.
   const { cookie } = await ownerSecrets(owner);
   for (const p of traversals) {
-    const res = await request(world, { path: p, headers: { cookie: `__Host-mixtape=${cookie.value}` } });
+    const res = await request(world, { path: p, headers: { cookie: sessionCookieHeader(cookie) } });
     expect([400, 404], `${p} → ${res.status}`).toContain(res.status);
     expectNoLeak(res.body, p);
   }
@@ -177,7 +178,7 @@ test("a save to a traversal path writes nothing", async ({ owner, world }) => {
     const res = await request(world, {
       method: "POST",
       path: p,
-      headers: { cookie: `__Host-mixtape=${cookie.value}`, origin: world.url, "content-type": "application/x-www-form-urlencoded" },
+      headers: { cookie: sessionCookieHeader(cookie), origin: world.url, "content-type": "application/x-www-form-urlencoded" },
       body: form({ csrf, base: "x", text: "OVERWRITTEN" }),
     });
     expect([400, 404], `${p} → ${res.status}`).toContain(res.status);
