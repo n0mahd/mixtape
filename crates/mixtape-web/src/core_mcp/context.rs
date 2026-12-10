@@ -151,14 +151,19 @@ fn build_instructions(catalog: &Catalog) -> String {
     let mut notes: Vec<_> = catalog
         .memory
         .iter()
-        .filter(|m| m.in_store() && valid_memory_name(&m.name))
+        .filter(|m| {
+            m.in_store()
+                && valid_memory_name(&m.name)
+                && crate::memory_ops::validate_memory_rel(&m.file)
+                && secret_lines(&m.name).is_empty()
+        })
         .collect();
     notes.sort_by(|a, b| a.name.cmp(&b.name));
     if !notes.is_empty() {
         out.push_str("\n\n## Memory Notes\n");
         for m in notes {
             out.push_str("\n- `");
-            out.push_str(&m.name);
+            out.push_str(&m.name.replace('`', "'"));
             out.push('`');
             if let Some(desc) = clean_index_desc(&m.description) {
                 out.push_str(": ");
@@ -357,6 +362,8 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceTarget, (i64, &'static str)> 
         ));
     };
     if rest.is_empty()
+        || rest.ends_with('/')
+        || rest.split('/').count() != 2
         || rest.contains("..")
         || rest.bytes().any(|b| {
             matches!(b, b'\\' | b'?' | b'#' | b'%')
@@ -549,6 +556,9 @@ mod tests {
             "file:///etc/passwd",
             "https://example.invalid/x",
             "mixtape://",
+            "mixtape://instructions/global/",
+            "mixtape://instructions/global/extra",
+            "mixtape://unknown/a/b",
             "mixtape://skills/../secret",
             "mixtape://skills/a/b",
             "mixtape://skills/BadCase",

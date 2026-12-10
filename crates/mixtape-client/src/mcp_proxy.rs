@@ -24,6 +24,22 @@ pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum size of a single HTTP response body accepted from the hub gateway (16 MiB).
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum length of a non-2xx gateway error body echoed in a JSON-RPC error message.
+const MAX_ERROR_DETAIL_BYTES: usize = 1024;
+
+fn truncate_error_detail(msg: &str, max_bytes: usize) -> String {
+    if msg.len() <= max_bytes {
+        return msg.to_owned();
+    }
+    let suffix = "…";
+    let keep = max_bytes.saturating_sub(suffix.len());
+    let mut end = keep.min(msg.len());
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &msg[..end])
+}
+
 /// Validates a gateway server name strictly as a lowercase kebab-case slug (no path
 /// separators, traversal, or control characters).
 ///
@@ -135,9 +151,11 @@ fn read_bounded_line<R: BufRead>(input: &mut R, max_bytes: usize) -> Result<Line
     let mut buf = Vec::new();
     let mut exceeded = false;
     loop {
-        let chunk = input
-            .fill_buf()
-            .map_err(|e| format!("stdin read failed: {e}"))?;
+        let chunk = match input.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("stdin read failed: {e}")),
+        };
         if chunk.is_empty() {
             if exceeded {
                 return Ok(LineRead::TooLong);
@@ -232,7 +250,11 @@ impl Bridge<'_> {
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|t| t.starts_with("text/event-stream"));
+            .is_some_and(|t| {
+                t.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("text/event-stream")
+            });
 
         let mut body_bytes = Vec::new();
         if let Err(e) = resp
@@ -265,20 +287,20 @@ impl Bridge<'_> {
         }
         let body = String::from_utf8_lossy(&body_bytes);
 
-        if status.as_u16() == 202 || body.trim().is_empty() {
-            return Ok(());
-        }
         if !status.is_success() {
             let msg = body.trim();
             let detail = if msg.is_empty() {
                 format!("Gateway returned HTTP {status}")
             } else {
-                msg.to_owned()
+                truncate_error_detail(msg, MAX_ERROR_DETAIL_BYTES)
             };
             let _ = writeln!(err_out, "mxtp mcp-stdio: HTTP {status}");
             if let Some(id) = req_id {
                 write_json_error(output, id, -32603, &detail)?;
             }
+            return Ok(());
+        }
+        if status.as_u16() == 202 || body.trim().is_empty() {
             return Ok(());
         }
         for payload in extract_messages(&body, sse) {
@@ -665,6 +687,78 @@ mod tests {
         let resp: Value = serde_json::from_str(out_str.trim()).unwrap();
         assert_eq!(resp["id"], 7);
         assert_eq!(resp["error"]["code"], -32603);
+    }
+
+    #[test]
+    fn empty_non_2xx_returns_json_rpc_error_and_truncates_large_error_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for (status_line, body) in [
+                ("HTTP/1.1 404 Not Found", String::new()),
+                ("HTTP/1.1 502 Bad Gateway", "E".repeat(4096)),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://{addr}/gateway/mixtape");
+        let client = http::gateway_client().unwrap();
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"initialize\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\"}\n"
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        proxy_loop_with_err(
+            &client,
+            &url,
+            FAKE_TOKEN,
+            Cursor::new(input.as_bytes()),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        handle.join().unwrap();
+
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(!err_str.contains(FAKE_TOKEN));
+        assert!(err_str.contains("HTTP 404"), "{err_str}");
+        assert!(err_str.contains("HTTP 502"), "{err_str}");
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["id"], 11);
+        assert_eq!(lines[0]["error"]["code"], -32603);
+        assert!(
+            lines[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("404"),
+            "{:?}",
+            lines[0]
+        );
+        assert_eq!(lines[1]["id"], 12);
+        assert_eq!(lines[1]["error"]["code"], -32603);
+        let msg502 = lines[1]["error"]["message"].as_str().unwrap();
+        assert!(
+            msg502.len() <= MAX_ERROR_DETAIL_BYTES,
+            "len={}",
+            msg502.len()
+        );
+        assert!(msg502.ends_with('…'));
     }
 
     #[test]
