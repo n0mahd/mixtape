@@ -197,53 +197,117 @@ pub(super) struct Fence {
     quote_depth: usize,
 }
 
-/// Strips up to 3 leading ASCII spaces (the `CommonMark` non-indented-code-block limit).
-fn strip_up_to_3_spaces(s: &str) -> &str {
-    let n = s.bytes().take(3).take_while(|&b| b == b' ').count();
-    &s[n..]
+/// Zero-allocation cursor over the `CommonMark` block-structure prefix of a line
+/// (§2.2 tabs, §4.5 fenced code blocks, §5.1 block quotes).
+///
+/// Tracks the visual column across 4-column tab stops so `\t` expands to
+/// `4 - (col % 4)` virtual spaces when defining block structure.
+#[derive(Clone, Copy, Debug)]
+struct BlockCursor<'a> {
+    rest: &'a str,
+    col: usize,
+    pending_spaces: usize,
+}
+
+impl<'a> BlockCursor<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            rest: line,
+            col: 0,
+            pending_spaces: 0,
+        }
+    }
+
+    /// Consumes up to `max` leading visual spaces (drawing from `pending_spaces`,
+    /// ASCII `' '`, or 4-column tab expansion) and advances `col`.
+    fn consume_spaces(&mut self, max: usize) -> usize {
+        let mut consumed = 0;
+        while consumed < max {
+            if self.pending_spaces > 0 {
+                let take = self.pending_spaces.min(max - consumed);
+                self.pending_spaces -= take;
+                self.col += take;
+                consumed += take;
+                continue;
+            }
+            match self.rest.as_bytes().first() {
+                Some(b' ') => {
+                    self.rest = &self.rest[1..];
+                    self.col += 1;
+                    consumed += 1;
+                }
+                Some(b'\t') => {
+                    self.rest = &self.rest[1..];
+                    self.pending_spaces = 4 - (self.col % 4);
+                }
+                _ => break,
+            }
+        }
+        consumed
+    }
+}
+
+/// Strips up to 3 columns of leading space (the `CommonMark` §4.5 non-indented-code-block
+/// limit). Returns `None` when 4 or more columns of indentation remain (an indented code
+/// block, which cannot open or close a fence).
+fn strip_up_to_3_spaces(mut cursor: BlockCursor<'_>) -> Option<&str> {
+    cursor.consume_spaces(3);
+    if cursor.pending_spaces > 0 || matches!(cursor.rest.as_bytes().first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+    Some(cursor.rest)
 }
 
 /// Strips at most `max_depth` `CommonMark` blockquote `>` markers from `line`
-/// (each with up to 3 leading spaces, `>`, and an optional single ASCII space).
-/// A tab after `>` is left in place so `strip_up_to_3_spaces` fails closed rather
-/// than opening a fence when `CommonMark` would expand the tab into an indented
-/// code block.
-/// Returns `(markers_stripped, remaining_line)`.
-fn strip_blockquote_prefix(mut line: &str, max_depth: usize) -> (usize, &str) {
+/// (each with up to 3 columns of leading space, `>`, and an optional single
+/// column of space per §2.2 / §5.1).
+/// Returns `(markers_stripped, remaining_cursor)`.
+fn strip_blockquote_prefix(line: &str, max_depth: usize) -> (usize, BlockCursor<'_>) {
+    let mut cursor = BlockCursor::new(line);
     let mut depth = 0;
     while depth < max_depth {
-        let after_indent = strip_up_to_3_spaces(line);
-        let Some(rest) = after_indent.strip_prefix('>') else {
+        let snapshot = cursor;
+        cursor.consume_spaces(3);
+        if cursor.pending_spaces == 0
+            && let Some(after) = cursor.rest.strip_prefix('>')
+        {
+            cursor.rest = after;
+            cursor.col += 1;
+            cursor.consume_spaces(1);
+            depth += 1;
+        } else {
+            cursor = snapshot;
             break;
-        };
-        line = rest.strip_prefix(' ').unwrap_or(rest);
-        depth += 1;
+        }
     }
-    (depth, line)
+    (depth, cursor)
 }
 
 /// Updates `CommonMark` fenced code block state (`fence`) for `line`.
 /// Returns `true` when `line` is a fence delimiter or sits inside an open fenced code block.
 fn inside_code_fence(line: &str, fence: &mut Option<Fence>) -> bool {
-    let (depth, rest) = if let Some(open) = *fence {
-        let (depth, rest) = strip_blockquote_prefix(line, open.quote_depth);
+    let (depth, cursor) = if let Some(open) = *fence {
+        let (depth, cursor) = strip_blockquote_prefix(line, open.quote_depth);
         if depth == open.quote_depth {
-            let trimmed = strip_up_to_3_spaces(rest);
-            let run = trimmed.bytes().take_while(|&b| b == open.ch).count();
-            if run >= open.len && trimmed[run..].trim().is_empty() {
-                *fence = None;
+            if let Some(trimmed) = strip_up_to_3_spaces(cursor) {
+                let run = trimmed.bytes().take_while(|&b| b == open.ch).count();
+                if run >= open.len && trimmed[run..].trim().is_empty() {
+                    *fence = None;
+                }
             }
             return true;
         }
         // Exited the blockquote containing this fence: close it and fall through to
         // check whether this line opens a new fence or carries raw HTML outside it.
-        // Because `depth < open.quote_depth`, no further `>` markers remain at `rest`.
+        // Because `depth < open.quote_depth`, no further `>` markers remain at `cursor`.
         *fence = None;
-        (depth, rest)
+        (depth, cursor)
     } else {
         strip_blockquote_prefix(line, usize::MAX)
     };
-    let trimmed = strip_up_to_3_spaces(rest);
+    let Some(trimmed) = strip_up_to_3_spaces(cursor) else {
+        return false;
+    };
     if let Some(&ch @ (b'`' | b'~')) = trimmed.as_bytes().first() {
         let run = trimmed.bytes().take_while(|&b| b == ch).count();
         let info = &trimmed[run..];
@@ -1139,25 +1203,6 @@ mod tests {
         // 4-space indented fence is an indented code block in CommonMark, not a fence opener/closer.
         assert_eq!(md("    ```html\n<script>alert(1)</script>\n"), vec![MARKUP]);
         clean("```markdown\n    ```\n<script>still inside</script>\n```\n");
-        // Tab after `>` can expand into an indented code block in CommonMark: fail closed
-        // (do not open a fenced code block) while keeping normal `> ```html` clean.
-        assert_eq!(
-            md(">\t  ```html\n> <script>alert(1)</script>"),
-            vec![MARKUP]
-        );
-        assert_eq!(
-            md("   >\t ```html\n> <script>alert(1)</script>"),
-            vec![MARKUP]
-        );
-        assert_eq!(
-            md(" >\t   ```html\n> <script>alert(1)</script>"),
-            vec![MARKUP]
-        );
-        assert_eq!(
-            md("   >\t > ```html\n> > <script>alert(1)</script>"),
-            vec![MARKUP]
-        );
-        clean("> ```html\n> <script>safe</script>\n> ``` ");
         // Unbackticked <script> in prose or blockquote and 4-backtick inline spans still flag.
         assert_eq!(md("> <script>alert(1)</script>"), vec![MARKUP]);
         assert_eq!(md("````x```` <script>alert(1)</script>"), vec![MARKUP]);
@@ -1167,6 +1212,50 @@ mod tests {
             vec![FETCH_RUN]
         );
         assert_eq!(md("line one\n\u{FEFF}hidden"), vec![HIDDEN]);
+    }
+
+    #[test]
+    fn blockquoted_fence_tab_stops_follow_commonmark() {
+        // CommonMark §2.2 / §4.5 / §5.1: 4-column tab-stop tracking for opening and closing fences.
+        // Opening bypasses: tab expansion reaches >= 4 columns of indentation -> indented code
+        // block, NOT a fence opener, so the following line must flag MARKUP.
+        for opening_bypass in [
+            ">\t  ```html\n> <script>alert(1)</script>",
+            "   >\t ```html\n> <script>alert(1)</script>",
+            " >\t   ```html\n> <script>alert(1)</script>",
+            "   >\t > ```html\n> > <script>alert(1)</script>",
+            ">   \t```html\n> <script>alert(1)</script>",
+            "\t```html\n<script>alert(1)</script>",
+            "  \t```html\n<script>alert(1)</script>",
+            "   \t```html\n<script>alert(1)</script>",
+        ] {
+            assert_eq!(md(opening_bypass), vec![MARKUP], "{opening_bypass:?}");
+        }
+        // Closing bypasses: tab expansion leaves <= 3 columns of indentation -> CLOSES the fence,
+        // so the following line renders as raw HTML and must flag MARKUP.
+        for closing_bypass in [
+            "> ```html\n>\t``` \n> <script>alert(1)</script>",
+            "> ```html\n>\t```\n> <script>alert(1)</script>",
+            "> ```html\n >\t``` \n> <script>alert(1)</script>",
+            "> ```html\n  >\t``` \n> <script>alert(1)</script>",
+            "> ```html\n   >\t``` \n> <script>alert(1)</script>",
+            "> > ```html\n> >\t``` \n> > <script>alert(1)</script>",
+            "> ```html\n> \t``` \n> <script>alert(1)</script>",
+            "> ```html\n>  \t``` \n> <script>alert(1)</script>",
+            "> ~~~html\n>\t~~~\t \n> <script>alert(1)</script>",
+        ] {
+            assert_eq!(md(closing_bypass), vec![MARKUP], "{closing_bypass:?}");
+        }
+        // Non-closing 4+-column indented lines inside an open fence must NOT close prematurely.
+        clean("> ```markdown\n>   \t```\n> <script>inside</script>\n> ``` ");
+        clean("> ```markdown\n>\t  ```\n> <script>inside</script>\n> ``` ");
+        clean("> ```markdown\n   >\t ```\n> <script>inside</script>\n> ``` ");
+        clean("```markdown\n\t```\n<script>inside</script>\n```\n");
+        // Valid blockquoted fences (including <= 3 columns after tab expansion) stay clean.
+        clean("> ```html\n> <script>safe</script>\n> ``` ");
+        clean(">\t```html\n> <script>safe</script>\n> ``` ");
+        clean(">\t ```html\n> <script>safe</script>\n> ``` ");
+        clean(">\t> ```html\n> > <script>safe</script>\n> > ``` ");
     }
 
     #[test]
@@ -1662,6 +1751,9 @@ mod tests {
             "> ```",
             "> ````",
             "> > ```",
+            ">\t```",
+            "> \t```",
+            "   >\t ```",
             "<",
             ">",
             "on",
