@@ -15,13 +15,22 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <div class="frame">
-  <nav class="rail" aria-label="Local Mixtape sections">
+  <header class="mobile-bar">
+    <button type="button" class="rail-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="nav-rail" title="Open navigation"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg></button>
+    <a class="brand" href="{{ page.base }}" aria-label="Local Mixtape home">
+      <img class="brand-mark" src="{{ page.base }}static/mark.svg" alt="" width="24" height="24">
+      <span class="brand-word">MIXTAPE</span>
+    </a>
+  </header>
+  <div class="rail-backdrop" data-nav-close aria-hidden="true"></div>
+  <nav id="nav-rail" class="rail" aria-label="Local Mixtape sections">
     <div class="rail-inner">
       <div class="rail-head">
         <a class="brand" href="{{ page.base }}" aria-label="Local Mixtape home">
           <img class="brand-mark" src="{{ page.base }}static/mark.svg" alt="" width="24" height="24">
           <span class="brand-word">MIXTAPE</span>
         </a>
+        <button type="button" class="rail-close" data-nav-close aria-label="Close navigation" title="Close navigation"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
       </div>
       <ul class="nav">
         {% for n in page.nav %}

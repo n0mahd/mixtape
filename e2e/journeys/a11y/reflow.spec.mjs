@@ -1,7 +1,9 @@
 // Reflow (WCAG 1.4.10): at 1280, 390 and 320 CSS px wide and at 200% zoom, no screen
-// scrolls sideways and no control is cut off at the edge; the phone top bar shows every
-// section with targets at least 32px wide, and the appearance switch is in Settings. 200% zoom of the desktop window is the same CSS width
-// as half of it; on a phone 200% would be ~206px, below the 320px WCAG floor.
+// scrolls sideways and no control is cut off at the edge; on phones (<= 720px) a compact
+// mobile top bar opens the full Tactile Studio left navigation drawer with every section,
+// Sync, Settings, Sign out, and the 3-way Appearance switch. 200% zoom of the desktop
+// window is the same CSS width as half of it; on a phone 200% would be ~206px, below the
+// 320px WCAG floor.
 
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { SCREENS, settle, screensSeed } from "../../lib/screens.mjs";
@@ -49,15 +51,14 @@ for (const { zoom, project } of ZOOMS) {
         await shot(owner, `${screen.name} at ${zoom}`);
         const { scroll, client } = await sideways(owner);
         if (scroll > client) problems.push(`${screen.path}: page scrolls sideways (${scroll} > ${client})`);
-        // The top bar scrolls on its own; "the top bar shows every section" covers it.
-        for (const c of await clipped(owner)) if (!c.startsWith("nav ")) problems.push(`${screen.path}: ${c}`);
+        for (const c of await clipped(owner)) problems.push(`${screen.path}: ${c}`);
         // A machine's Remove confirmation opens in place; it has to fit too.
         const remove = owner.locator("section.ledger details.confirm-remove > summary").first();
         if (await remove.count()) {
           await remove.click();
           await expect(owner.locator('section.ledger details.confirm-remove[open] .confirm-box button[type="submit"]')).toBeVisible();
           await shot(owner, `${screen.name} remove asked at ${zoom}`);
-          for (const c of await clipped(owner)) if (!c.startsWith("nav ")) problems.push(`${screen.path} (Remove asked): ${c}`);
+          for (const c of await clipped(owner)) problems.push(`${screen.path} (Remove asked): ${c}`);
         }
       }
     } finally {
@@ -68,29 +69,76 @@ for (const { zoom, project } of ZOOMS) {
 }
 
 for (const width of [412, 390, 360, 320]) {
-  test(`the top bar shows every section, each target at least 32px wide, at ${width}px`, async ({ owner }, info) => {
+  test(`the mobile top bar and collapsible left drawer work cleanly at ${width}px`, async ({ owner }, info) => {
     test.skip(width === 412 && info.project.name !== "phone", "412px is the phone project's own width");
     const full = info.project.use.viewport;
-    await owner.setViewportSize({ width, height: 640 });
+    await owner.setViewportSize({ width, height: 844 });
     try {
       await owner.goto("/skills");
       await settle(owner);
-      await shot(owner, `top bar at ${width}px`);
-      const bar = owner.locator("nav.rail");
-      for (const name of ["Mixtape home", "Skills", "Instructions", "Memory", "Hooks", "MCP", "Machines", "Settings", "Sign out"]) {
-        const target = bar.getByRole(name === "Sign out" ? "button" : "link", { name });
-        await expect(target, `${name} in the top bar`).toBeVisible();
-        const box = await target.boundingBox();
-        expect(box.width, `${name} is at least 32px wide`).toBeGreaterThanOrEqual(32);
-      }
-      const cut = (await clipped(owner)).filter((c) => c.startsWith("nav "));
-      expect(cut).toEqual([]);
-      // The bar itself has no hidden overflow to scroll to.
-      expect(await bar.evaluate((e) => e.scrollWidth - e.clientWidth), "the top bar scrolls sideways").toBe(0);
+      await shot(owner, `mobile bar closed at ${width}px`);
+
+      // 1. Default collapsed state: airy mobile top bar visible, zero overflow, #nav-rail off-canvas.
+      const mobileBar = owner.locator(".mobile-bar");
+      const toggle = mobileBar.getByRole("button", { name: "Open navigation" });
+      await expect(mobileBar).toBeVisible();
+      await expect(toggle).toBeVisible();
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await expect(mobileBar.getByRole("link", { name: "Mixtape home" })).toBeVisible();
+      await expect(owner.locator("#nav-rail")).toBeHidden();
+      expect(await clipped(owner)).toEqual([]);
       expect((await sideways(owner)).scroll).toBeLessThanOrEqual(width);
-      // The appearance switch is in Settings instead, as a segmented control.
-      await expect(bar.getByRole("button", { name: "Light theme" })).toBeHidden();
-      await owner.goto("/settings");
+
+      // 2. Tap toggle: left drawer opens smoothly with full labels, stripe lamps, footer & theme switch.
+      await toggle.click();
+      await expect(owner.locator("html")).toHaveAttribute("data-nav-open", "true");
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      const rail = owner.locator("#nav-rail");
+      const backdrop = owner.locator(".rail-backdrop");
+      await expect(rail).toBeVisible();
+      await expect.poll(() => rail.evaluate((el) => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(-1);
+      await expect(backdrop).toBeVisible();
+      await expect(rail.getByRole("button", { name: "Close navigation" })).toBeVisible();
+      await shot(owner, `mobile drawer open at ${width}px`);
+
+      for (const name of ["Mixtape home", "Skills", "Instructions", "Memory", "Hooks", "MCP", "Machines", "Settings", "Sign out"]) {
+        const target = rail.getByRole(name === "Sign out" ? "button" : "link", { name });
+        await expect(target, `${name} in the open drawer`).toBeVisible();
+        const box = await target.boundingBox();
+        expect(box.height, `${name} is at least 32px tall`).toBeGreaterThanOrEqual(32);
+        expect(box.x, `${name} stays inside viewport left`).toBeGreaterThanOrEqual(-1);
+        expect(box.x + box.width, `${name} stays inside viewport right`).toBeLessThanOrEqual(width + 1);
+      }
+      for (const name of ["Skills", "Instructions", "Memory", "Hooks", "MCP", "Machines"]) {
+        await expect(rail.locator(".nav a .label", { hasText: name })).toBeVisible();
+      }
+      for (const mode of ["System theme", "Light theme", "Dark theme"]) {
+        await expect(rail.getByRole("button", { name: mode })).toBeVisible();
+      }
+      expect(await clipped(owner)).toEqual([]);
+      expect((await sideways(owner)).scroll).toBeLessThanOrEqual(width);
+
+      // 3. Escape closes the drawer and returns focus to the toggle.
+      await owner.keyboard.press("Escape");
+      await expect(owner.locator("html")).not.toHaveAttribute("data-nav-open", "true");
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await expect(rail).toBeHidden();
+      await expect(toggle).toBeFocused();
+
+      // 4. Backdrop tap closes the drawer too.
+      await toggle.click();
+      await expect(rail).toBeVisible();
+      await expect.poll(() => rail.evaluate((el) => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(-1);
+      await backdrop.click({ position: { x: width - 12, y: 200 } });
+      await expect(rail).toBeHidden();
+
+      // 5. Navigating via a drawer section link lands on that page with the drawer closed.
+      await toggle.click();
+      await rail.getByRole("link", { name: "Settings" }).click();
+      await expect(owner).toHaveURL(/\/settings$/);
+      await expect(rail).toBeHidden();
+
+      // Settings still keeps its Appearance segmented control on phones too.
       const appearance = owner.locator("#appearance");
       for (const name of ["System", "Light", "Dark"]) await expect(appearance.getByRole("button", { name, exact: true })).toBeVisible();
       await appearance.getByRole("button", { name: "Dark", exact: true }).click();
@@ -103,11 +151,11 @@ for (const width of [412, 390, 360, 320]) {
   });
 }
 
-test("the top bar keeps Settings and Sign out unclipped with 12 icons (Subagents + Cookies + Artifacts enabled) at 390px and 320px", async ({ owner }, info) => {
-  test.skip(info.project.name !== "phone", "mobile top bar check");
+test("the mobile drawer shows all 12 items cleanly (Subagents + Cookies + Artifacts enabled) at 390px and 320px", async ({ owner }, info) => {
+  test.skip(info.project.name !== "phone", "mobile drawer full-menu check");
   const full = info.project.use.viewport;
   try {
-    // Turn on Subagents, Cookies (passkey confirm), and Artifacts in Settings so all 12 nav items appear.
+    // Turn on Subagents, Cookies (passkey confirm), and Artifacts in Settings so all optional sections appear.
     await owner.goto("/settings#subagents");
     await owner.locator("#subagents").getByRole("switch", { name: /Subagents/ }).click();
     await expect(owner.locator("#subagents").getByRole("switch", { name: /Subagents/ })).toHaveAttribute("aria-checked", "true");
@@ -120,8 +168,8 @@ test("the top bar keeps Settings and Sign out unclipped with 12 icons (Subagents
 
     await owner.goto("/skills");
     await settle(owner);
-    const bar = owner.locator("nav.rail");
-    await expect(bar.locator(".nav > li")).toHaveCount(9);
+    const rail = owner.locator("#nav-rail");
+    await expect(rail.locator(".nav > li")).toHaveCount(9);
 
     for (const [width, height] of [
       [390, 844],
@@ -130,28 +178,25 @@ test("the top bar keeps Settings and Sign out unclipped with 12 icons (Subagents
     ]) {
       await owner.setViewportSize({ width, height });
       await settle(owner);
-      // Brand, Settings, and Sign out must remain fully visible and unclipped at every width.
-      for (const name of ["Mixtape home", "Settings", "Sign out"]) {
-        const target = bar.getByRole(name === "Sign out" ? "button" : "link", { name });
-        await expect(target, `${name} at ${width}px`).toBeVisible();
+      const toggle = owner.locator(".rail-toggle");
+      await expect(toggle).toBeVisible();
+      await expect(rail).toBeHidden();
+      expect((await sideways(owner)).scroll, `closed page overflow at ${width}px`).toBeLessThanOrEqual(width);
+
+      await toggle.click();
+      await expect(rail).toBeVisible();
+      await expect.poll(() => rail.evaluate((el) => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(-1);
+      for (const name of ["Mixtape home", "Skills", "Instructions", "Memory", "Hooks", "MCP", "Subagents", "Cookies", "Machines", "Artifacts", "Settings", "Sign out"]) {
+        const target = rail.getByRole(name === "Sign out" ? "button" : "link", { name });
+        await target.scrollIntoViewIfNeeded();
+        await expect(target, `${name} in drawer at ${width}px`).toBeVisible();
         const box = await target.boundingBox();
-        expect(box.width, `${name} width at ${width}px`).toBeGreaterThanOrEqual(32);
         expect(box.x, `${name} left at ${width}px`).toBeGreaterThanOrEqual(-1);
         expect(box.x + box.width, `${name} right at ${width}px`).toBeLessThanOrEqual(width + 1);
       }
-      // At 390px all 12 icons fit simultaneously without even scrolling .nav.
-      if (width >= 390) {
-        const navOverflow = await bar.locator(".nav").evaluate((e) => e.scrollWidth - e.clientWidth);
-        expect(navOverflow, `nav overflow at ${width}px`).toBe(0);
-      }
-      // Every section link is reachable (scrolling .nav if needed at <= 360px).
-      for (const name of ["Subagents", "Cookies", "Artifacts"]) {
-        const link = bar.getByRole("link", { name });
-        await link.scrollIntoViewIfNeeded();
-        await expect(link, `${name} reachable at ${width}px`).toBeVisible();
-      }
-      expect(await bar.evaluate((e) => e.scrollWidth - e.clientWidth), `rail overflow at ${width}px`).toBe(0);
-      expect((await sideways(owner)).scroll, `page overflow at ${width}px`).toBeLessThanOrEqual(width);
+      expect((await sideways(owner)).scroll, `open page overflow at ${width}px`).toBeLessThanOrEqual(width);
+      await owner.keyboard.press("Escape");
+      await expect(rail).toBeHidden();
     }
   } finally {
     await owner.setViewportSize(full);

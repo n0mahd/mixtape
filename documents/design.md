@@ -17,7 +17,14 @@ tactile keycap style across every button, and uppercase `Alfa Slab One` page hea
 Refinement (2026-12-06): **Left side banner and shifted stripes**. As optional sections
 (Cookies, Artifacts) grew, the top navigation bar became crowded; navigation moves to a sticky
 left side banner (`204px`, brushed warm faceplate in light mode, dark studio plate in dark
-mode) with full-width hardware keycaps, collapsing to a compact top bar on phones (`<= 720px`).
+mode) with full-width hardware keycaps.
+
+Refinement (2026-12-09): **Collapsible left navigation drawer on phones (`<= 720px`)**. Rather
+than cramming icon-only nav links into a tight horizontal top bar, phones show an airy 48px
+mobile top bar (tactile menu toggle, cassette emblem + `MIXTAPE` wordmark, and optional compact
+Sync LED pill or Sign-in link) that slides open the full Tactile Studio left rail (`256px`,
+`max-width: 82vw`) over a translucent scrim backdrop with every section's stripe lamp, full
+readable label, Sync / Settings / Sign out controls, and the 3-way System / Light / Dark switch.
 
 Refinement (2026-12-08): **Distinct spectral stripes and opt-in Subagents**. Every primary
 section wears its own distinct stripe colour in clean spectral order (zero duplicate red
@@ -115,8 +122,10 @@ extra text behind an intentional expand or click.
   Artifacts when enabled), and a
   bottom-pinned footer holding the sync key (LED and word, to Settings → Background sync),
   Settings / Sign out (or Sign in), and a full-width recessed System / Light / Dark switch. On
-  phones (`<= 720px`) it collapses into a compact horizontal icon-first top bar with Settings
-  holding the Appearance switch.
+  phones (`<= 720px`) a compact 48px top bar (tactile menu toggle, cassette mark + wordmark,
+  and compact Sync pill or Sign-in link) opens this full vertical rail as a collapsible
+  off-canvas left drawer over a translucent backdrop (while Settings also keeps an Appearance
+  switch for convenience).
 - Home opens directly with working content (no billboard hero banner): on a new hub only, a Get
   started sheet (three numbered steps, done ones ticked and muted, one solid button; the
   passkey step's one check turns background sync on); then five count tiles in stripe

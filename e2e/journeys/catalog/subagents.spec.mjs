@@ -6,7 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot } from "../../lib/owner.mjs";
+import { test, expect, shot, openNav } from "../../lib/owner.mjs";
 import { atHead, lastCommit, openEditor, saveText } from "../../lib/catalog.mjs";
 import { placements, press, remoteHead } from "../../lib/library.mjs";
 
@@ -34,6 +34,7 @@ test("Subagents: rail discovery, live filter, bring in, compare and take this ma
     const hrefs = await owner.locator(".rail .nav > li a").evaluateAll((as) => as.map((a) => a.getAttribute("href")));
     expect(hrefs.indexOf("/subagents")).toBe(hrefs.indexOf("/mcp") + 1);
     await owner.goto("/skills");
+    await openNav(owner);
     await owner.locator("nav.rail").getByRole("link", { name: "Subagents" }).click();
     await expect(owner).toHaveURL(/\/subagents$/);
     await expect(title(owner)).toHaveText("Subagents");

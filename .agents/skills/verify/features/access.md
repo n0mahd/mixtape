@@ -61,7 +61,8 @@
 
 ## How to get to it (user POV)
 Left side banner footer: **Sign in to edit** / **Settings** / **Sign out**; on a phone the
-same three appear as icons in the top bar. Setup link from `mxtp hub setup` on the hub.
+same controls live inside the collapsible left drawer (with a quick **Sign in** link in the
+mobile top bar when signed out). Setup link from `mxtp hub setup` on the hub.
 
 ## Driving it with control-mixtape
 

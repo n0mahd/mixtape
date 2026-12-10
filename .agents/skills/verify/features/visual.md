@@ -48,8 +48,7 @@ For non-Hub visual gates (all equally mandatory before marking a PR Ready or mer
   segmented filters, the red !, no numerals or grain) as computed styles at 1280px.
 
 ## How to get to it (owner's view)
-The rail (desktop) or top bar (phone) for each section; Pair on Machines; the rail toggle
-at the top of the rail; `/signin` signed out; the setup link the hub prints.
+The rail (desktop) or collapsible left drawer opened from the mobile top bar (phone) for each section; Pair on Machines; `/signin` signed out; the setup link the hub prints.
 
 ## Journeys
 - `e2e/journeys/visual/screens.spec.mjs`: `<screen> (<scheme>)`, `skills with a drawer open`,

@@ -40,9 +40,10 @@ without sideways scrolling.
 - Keyboard: start a passkey sign-in from a signed-out browser.
 - Every visible nav link, button and `role=img` has an accessible name, rail collapsed or not.
 - Settings and sign-out reachable from every page (both widths).
-- Reflow at 200% and 1280px (desktop), 390px (phone) and 320px (both), and the phone top
-  bar at 412, 390 and 320px: every section, Settings, Sign out and the three theme buttons
-  visible, nothing cut off, the bar itself not scrolling.
+- Reflow at 200% and 1280px (desktop), 390px (phone) and 320px (both), and the mobile top
+  bar + collapsible left drawer at 412, 390, 360 and 320px: collapsed by default with zero
+  overflow, opening on toggle to show every section with full labels, Settings, Sign out,
+  and the three theme buttons unclipped, closing cleanly on backdrop tap, Escape, or nav click.
 
 ## How to get to it (owner's view)
 Any page; Tab from the address bar. Skills → a row → Read the skill → Edit → Save.
@@ -54,7 +55,8 @@ Any page; Tab from the address bar. Skills → a row → Read the skill → Edit
   `a passkey sign-in is started by keyboard alone`, `every nav item and icon button has an
   accessible name`, `Settings and sign-out can be reached from every page`.
 - `e2e/journeys/a11y/reflow.spec.mjs`: `reflow at <200%|1280px|390px|320px>`,
-  `the top bar shows every section and the appearance switch at <412|390|320>px`.
+  `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px`,
+  and the 12-item (Subagents + Cookies + Artifacts) mobile drawer check.
 - `e2e/journeys/visual/theme.spec.mjs`: `the theme switch is reachable and named on every
   width`.
 

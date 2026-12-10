@@ -2,7 +2,7 @@
 // link from another device, managing passkeys, the settings switches and CLI tokens.
 // The tests run in order on one hub and one browser, like an owner's first evening.
 
-import { test, expect, shot, addAuthenticator, watchConsole, allowConsole } from "../../lib/owner.mjs";
+import { test, expect, shot, addAuthenticator, watchConsole, allowConsole, openNav, closeNav } from "../../lib/owner.mjs";
 import { hubCli } from "../../lib/world.mjs";
 import { swapAuthenticator } from "../../lib/catalog.mjs";
 
@@ -11,12 +11,10 @@ test.describe.configure({ mode: "serial" });
 
 const keyNames = (page) => page.locator("section.section", { has: page.locator("h2", { hasText: "Passkeys" }) }).locator("ul.rows .row-name");
 
-/** Signs out through the rail's button. On a phone the rail hides it (a bug, reported by
- *  its own test), so the same form is submitted directly to keep the other journeys going. */
+/** Signs out through the rail's button (opening the mobile drawer on phone viewports). */
 async function signOut(page) {
-  const button = page.getByRole("button", { name: "Sign out", exact: true });
-  if (await button.isVisible()) await button.click();
-  else await page.locator('form[action="/auth/signout"]').evaluate((f) => f.requestSubmit());
+  await openNav(page);
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await page.waitForLoadState("load");
   await expect(page.locator('meta[name="mixtape-csrf"]')).toHaveCount(0);
 }
@@ -54,18 +52,21 @@ test("first run: the owner creates the first passkey", async ({ owner, world }) 
 });
 
 test("the rail offers Settings and Sign out, then Sign in", async ({ owner }) => {
-  // On desktop the visible label is the name; the phone bar shows icons, named by title.
   const settings = owner.getByRole("link", { name: /^Settings( and passkeys)?$/ });
   const signInLink = owner.getByRole("link", { name: /^Sign in (with a passkey )?to edit$/ });
   await owner.goto("/skills");
+  await openNav(owner);
   await expect(settings).toBeVisible();
   await shot(owner, "rail signed in");
   await owner.getByRole("button", { name: "Sign out", exact: true }).click();
+  await openNav(owner);
   await expect(signInLink).toBeVisible();
   await shot(owner, "rail signed out");
   await signInLink.click();
   await signInHere(owner);
+  await openNav(owner);
   await expect(settings).toBeVisible();
+  await closeNav(owner);
 });
 
 test("signed out, the owner reads everything but saves nothing", async ({ owner, world }) => {

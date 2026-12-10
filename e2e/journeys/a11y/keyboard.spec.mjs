@@ -3,7 +3,7 @@
 // with a visible focus ring; an edit is saved and a
 // passkey sign-in started without a pointer. Every nav item and icon button has a name.
 
-import { test, expect, shot } from "../../lib/owner.mjs";
+import { test, expect, shot, openNav, closeNav } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import { SCREENS, settle, strangerPage, screensSeed } from "../../lib/screens.mjs";
 
@@ -71,6 +71,17 @@ async function tabJourney(owner) {
   expect(skip.ring).toBe(true);
   await shot(owner, "skip link focused");
 
+  const phone = (owner.viewportSize()?.width ?? 1280) <= 720;
+  if (phone) {
+    // Tab reaches the mobile drawer toggle; Enter opens the full left drawer.
+    await owner.keyboard.press("Tab");
+    const toggle = await focused(owner);
+    expect(toggle.text).toBe("Open navigation");
+    expect(toggle.ring).toBe(true);
+    await owner.keyboard.press("Enter");
+    await expect(owner.locator("html")).toHaveAttribute("data-nav-open", "true");
+  }
+
   // Every section's link takes focus in order, each with a ring.
   const stops = await tabTo(owner, (f) => f.inNav && f.href === "/machines");
   for (const name of SECTIONS) {
@@ -80,17 +91,25 @@ async function tabJourney(owner) {
   }
   await shot(owner, "nav link focused");
 
-  // The page's own controls follow: the scope picker and the filter.
-  const main = await tabTo(owner, (f) => f.inMain);
-  expect(main.at(-1).ring).toBe(true);
-  // The appearance switch in the rail is on the way, each button with a ring (on a phone
-  // it is in Settings instead, so the top bar keeps room for its links).
-  const phone = (owner.viewportSize()?.width ?? 1280) <= 720;
-  for (const name of phone ? [] : ["System theme", "Light theme", "Dark theme"]) {
-    const stop = [...stops, ...main].find((s) => s.inNav && s.text === name);
+  // The appearance switch in the rail is on the way, each button with a ring.
+  const themeStops = await tabTo(owner, (f) => f.inNav && f.text === "Dark theme");
+  for (const name of ["System theme", "Light theme", "Dark theme"]) {
+    const stop = [...stops, ...themeStops].find((s) => s.inNav && s.text === name);
     expect(stop, `${name} is reachable by Tab`).toBeTruthy();
     expect(stop.ring, `${name} shows a focus ring`).toBe(true);
   }
+
+  if (phone) {
+    // Escape closes the mobile drawer and returns focus to the toggle; Tab then skips the
+    // collapsed drawer and lands directly in main.
+    await owner.keyboard.press("Escape");
+    await expect(owner.locator("html")).not.toHaveAttribute("data-nav-open", "true");
+    expect((await focused(owner)).text).toBe("Open navigation");
+  }
+
+  // The page's own controls follow: the scope picker and the filter.
+  const main = await tabTo(owner, (f) => f.inMain);
+  expect(main.at(-1).ring).toBe(true);
   await shot(owner, "first control in main focused");
   await tabTo(owner, (f) => f.inMain && f.tag === "input");
   await shot(owner, "filter focused");
@@ -166,9 +185,11 @@ test("every nav item and icon button has an accessible name", async ({ owner }) 
 
 test("Settings and sign-out can be reached from every page", async ({ owner }) => {
   await owner.goto("/skills");
+  await openNav(owner);
   await shot(owner, "skills");
   await expect(owner.getByRole("link", { name: /Settings/ })).toBeVisible();
   await expect(owner.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+  await closeNav(owner);
 });
 
 test("an (i) opens by keyboard, one at a time, closes on Escape, and stays on screen at 390px", async ({ owner }, info) => {
