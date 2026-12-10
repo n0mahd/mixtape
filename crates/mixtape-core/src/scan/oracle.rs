@@ -6,7 +6,7 @@
 #![allow(clippy::pedantic)]
 
 use super::{
-    EXFILTRATION, FETCH_RUN, Flag, Format, HIDDEN, INSTRUCTION_PATTERNS, MARKUP, MAX_FLAGS,
+    EXFILTRATION, FETCH_RUN, Fence, Flag, Format, HIDDEN, INSTRUCTION_PATTERNS, MARKUP, MAX_FLAGS,
     MAX_SCAN_BYTES, SECRET, fetch_and_run, hidden_char, inside_code_fence, markup, matches_phrase,
     not_scanned, sends_secrets, strip_code_spans, words,
 };
@@ -33,7 +33,7 @@ pub(crate) fn scan(text: &str, format: Format) -> Vec<Flag> {
     };
     let lines: Vec<&str> = text.lines().collect();
     let secrets = secret_lines(text);
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence: Option<Fence> = None;
     // The line last flagged for sending secrets, so one spanning two lines counts once.
     let mut exfil_at: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {

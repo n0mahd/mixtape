@@ -117,7 +117,7 @@ pub fn scan(text: &str, format: Format) -> Vec<Flag> {
         }
     };
     let secrets = secret_lines(text);
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence: Option<Fence> = None;
     // The line last flagged for sending secrets, so one spanning two lines counts once.
     let mut exfil_at: Option<usize> = None;
     // The next line, lower-cased while it was this line's window; reused, not redone.
@@ -189,34 +189,71 @@ pub fn scan(text: &str, format: Format) -> Vec<Flag> {
     out
 }
 
-/// Strips leading whitespace and Markdown blockquote `>` markers from a line.
-fn strip_blockquote_prefix(mut line: &str) -> &str {
-    loop {
-        let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix('>') else {
-            return trimmed;
-        };
-        line = rest;
-    }
+/// An open `CommonMark` fenced code block, tracked across lines in Markdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Fence {
+    ch: u8,
+    len: usize,
+    quote_depth: usize,
 }
 
-/// Updates `CommonMark` fenced code block state (`fence = Some((char, run_len))`) for `line`.
-/// Returns `true` when `line` is a fence delimiter or sits inside an open fenced code block.
-fn inside_code_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
-    let trimmed = strip_blockquote_prefix(line);
-    if let Some((open_ch, open_len)) = *fence {
-        let run = trimmed.bytes().take_while(|&b| b == open_ch).count();
-        if run >= open_len && trimmed[run..].trim().is_empty() {
-            *fence = None;
-        }
-        return true;
+/// Strips up to 3 leading ASCII spaces (the `CommonMark` non-indented-code-block limit).
+fn strip_up_to_3_spaces(s: &str) -> &str {
+    let n = s.bytes().take(3).take_while(|&b| b == b' ').count();
+    &s[n..]
+}
+
+/// Strips at most `max_depth` `CommonMark` blockquote `>` markers from `line`
+/// (each with up to 3 leading spaces, `>`, and an optional single space or tab).
+/// Returns `(markers_stripped, remaining_line)`.
+fn strip_blockquote_prefix(mut line: &str, max_depth: usize) -> (usize, &str) {
+    let mut depth = 0;
+    while depth < max_depth {
+        let after_indent = strip_up_to_3_spaces(line);
+        let Some(rest) = after_indent.strip_prefix('>') else {
+            break;
+        };
+        line = rest
+            .strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('\t'))
+            .unwrap_or(rest);
+        depth += 1;
     }
+    (depth, line)
+}
+
+/// Updates `CommonMark` fenced code block state (`fence`) for `line`.
+/// Returns `true` when `line` is a fence delimiter or sits inside an open fenced code block.
+fn inside_code_fence(line: &str, fence: &mut Option<Fence>) -> bool {
+    let (depth, rest) = if let Some(open) = *fence {
+        let (depth, rest) = strip_blockquote_prefix(line, open.quote_depth);
+        if depth == open.quote_depth {
+            let trimmed = strip_up_to_3_spaces(rest);
+            let run = trimmed.bytes().take_while(|&b| b == open.ch).count();
+            if run >= open.len && trimmed[run..].trim().is_empty() {
+                *fence = None;
+            }
+            return true;
+        }
+        // Exited the blockquote containing this fence: close it and fall through to
+        // check whether this line opens a new fence or carries raw HTML outside it.
+        // Because `depth < open.quote_depth`, no further `>` markers remain at `rest`.
+        *fence = None;
+        (depth, rest)
+    } else {
+        strip_blockquote_prefix(line, usize::MAX)
+    };
+    let trimmed = strip_up_to_3_spaces(rest);
     if let Some(&ch @ (b'`' | b'~')) = trimmed.as_bytes().first() {
         let run = trimmed.bytes().take_while(|&b| b == ch).count();
         let info = &trimmed[run..];
         // A backtick fence's info string holds no backtick: "```x``` <b>" is inline code.
         if run >= 3 && (ch == b'~' || !info.contains('`')) {
-            *fence = Some((ch, run));
+            *fence = Some(Fence {
+                ch,
+                len: run,
+                quote_depth: depth,
+            });
             return true;
         }
     }
@@ -225,11 +262,7 @@ fn inside_code_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
 
 /// In markdown, the script or HTML on this line, unless it's inside a fenced code block or
 /// a code span. `fence` is the fence the line is inside, kept from line to line.
-fn markup_outside_code(
-    line: &str,
-    lower: &str,
-    fence: &mut Option<(u8, usize)>,
-) -> Option<&'static str> {
+fn markup_outside_code(line: &str, lower: &str, fence: &mut Option<Fence>) -> Option<&'static str> {
     if inside_code_fence(line, fence) {
         return None;
     }
@@ -1070,6 +1103,42 @@ mod tests {
             md("> ```html\n> <script>inside()</script>\n> ```\n> <script>outside()</script>\n"),
             vec![MARKUP]
         );
+        // Unclosed blockquoted fence bypass: exiting the blockquote closes the fence.
+        assert_eq!(
+            md("> ```html\n> benign\n<script>alert(1)</script>"),
+            vec![MARKUP]
+        );
+        // Blank-line blockquote exit closes the blockquoted fence.
+        assert_eq!(md("> ```\n\n<script>alert(1)</script>"), vec![MARKUP]);
+        // Blank line inside the blockquote keeps the fence open.
+        clean("> ```html\n> \n> <script>still inside()</script>\n> ```\n");
+        // Nested blockquote exit closes the inner blockquoted fence.
+        assert_eq!(md("> > ```\n> <script>alert(1)</script>"), vec![MARKUP]);
+        // Exiting a deeper blockquote fence onto a line that opens a shallower fence.
+        clean(concat!(
+            "> > ```html\n",
+            "> > inside depth 2\n",
+            "> ```html\n",
+            "> <script>inside depth 1</script>\n",
+            "> ```\n",
+        ));
+        assert_eq!(
+            md(concat!(
+                "> > ```html\n",
+                "> > inside depth 2\n",
+                "> ```html\n",
+                "> <script>inside depth 1</script>\n",
+                "> ```\n",
+                "> <script>outside()</script>\n",
+            )),
+            vec![MARKUP]
+        );
+        // Premature close inside depth-0 or depth-1 fence: deeper `>` is literal fence content.
+        clean("```markdown\n> ```\n<script>still inside</script>\n```");
+        clean("> ```markdown\n> > ```\n> <script>still inside</script>\n> ```\n");
+        // 4-space indented fence is an indented code block in CommonMark, not a fence opener/closer.
+        assert_eq!(md("    ```html\n<script>alert(1)</script>\n"), vec![MARKUP]);
+        clean("```markdown\n    ```\n<script>still inside</script>\n```\n");
         // Unbackticked <script> in prose or blockquote and 4-backtick inline spans still flag.
         assert_eq!(md("> <script>alert(1)</script>"), vec![MARKUP]);
         assert_eq!(md("````x```` <script>alert(1)</script>"), vec![MARKUP]);
@@ -1573,6 +1642,7 @@ mod tests {
             "~~~~",
             "> ```",
             "> ````",
+            "> > ```",
             "<",
             ">",
             "on",

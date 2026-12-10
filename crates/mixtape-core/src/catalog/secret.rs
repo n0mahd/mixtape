@@ -1065,8 +1065,7 @@ fn scheme_literal(line: &str) -> bool {
         let has_digit = v.bytes().any(|b| b.is_ascii_digit());
         let mixed_case = v.bytes().any(|b| b.is_ascii_lowercase())
             && v.bytes().skip(1).any(|b| b.is_ascii_uppercase());
-        let token_shape = keyish(v)
-            || has_digit
+        let token_shape = has_digit
             || mixed_case
             || (v.len() >= 8 && v.contains(['.', '-', '_', '=']))
             || v.len() >= 20;
