@@ -32,6 +32,8 @@ use rmcp::{
     ClientLifecycleMode, ClientServiceExt as _, ServerHandler, tool, tool_handler, tool_router,
 };
 
+use super::common::listen as serve;
+
 const KEY: &str = "test-key-not-real-0001";
 
 #[derive(Clone)]
@@ -71,13 +73,6 @@ async fn record_auth(State(seen): State<Auths>, req: Request, next: Next) -> Res
         .to_owned();
     seen.lock().unwrap().push(auth);
     next.run(req).await
-}
-
-async fn serve(app: Router) -> std::net::SocketAddr {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    addr
 }
 
 async fn gateway_route(

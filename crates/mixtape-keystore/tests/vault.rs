@@ -1,31 +1,20 @@
 //! The vault against a real folder: round trips, permissions, what is on disk, names and
 //! the identity it is sealed to.
 
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+mod common;
 
-use mixtape_keystore::{Keystore, KeystoreError, Secret};
+use common::{
+    assert_legacy_age, assert_pq_age, blob, contains, mode, open_ks, open_legacy_ks, secret,
+};
+use mixtape_keystore::{Keystore, KeystoreError};
 
 const CANARY: &[u8] = b"canary-cookie-value-not-real-7f3a";
 const NAME: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
 
-fn blob(bytes: &[u8]) -> Secret<Vec<u8>> {
-    Secret::new(bytes.to_vec())
-}
-
-fn mode(p: &Path) -> u32 {
-    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
-}
-
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
 #[test]
 fn an_entry_round_trips_sealed_and_private() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
+    let (tmp, ks) = open_ks();
     let dir = tmp.path().join("cookies/vault");
     let v = ks.vault(&dir, 1 << 20).unwrap();
     assert_eq!(mode(&dir), 0o700);
@@ -54,17 +43,11 @@ fn an_entry_round_trips_sealed_and_private() {
 
 #[test]
 fn another_identity_cannot_open_it() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let va = Keystore::open(a.path())
-        .unwrap()
-        .vault(&a.path().join("v"), 1024)
-        .unwrap();
+    let (a, ka) = open_ks();
+    let (b, kb) = open_ks();
+    let va = ka.vault(&a.path().join("v"), 1024).unwrap();
     va.put(NAME, &blob(CANARY)).unwrap();
-    let vb = Keystore::open(b.path())
-        .unwrap()
-        .vault(&b.path().join("v"), 1024)
-        .unwrap();
+    let vb = kb.vault(&b.path().join("v"), 1024).unwrap();
     // Make b's identity first, then hand it a's sealed file.
     vb.put(OTHER, &blob(b"x")).unwrap();
     std::fs::copy(
@@ -77,11 +60,8 @@ fn another_identity_cannot_open_it() {
 
 #[test]
 fn names_are_only_hex_hashes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let v = Keystore::open(tmp.path())
-        .unwrap()
-        .vault(&tmp.path().join("v"), 1024)
-        .unwrap();
+    let (tmp, ks) = open_ks();
+    let v = ks.vault(&tmp.path().join("v"), 1024).unwrap();
     for bad in [
         "",
         "github.com",
@@ -103,11 +83,8 @@ fn names_are_only_hex_hashes() {
 
 #[test]
 fn entries_are_capped() {
-    let tmp = tempfile::tempdir().unwrap();
-    let v = Keystore::open(tmp.path())
-        .unwrap()
-        .vault(&tmp.path().join("v"), 8)
-        .unwrap();
+    let (tmp, ks) = open_ks();
+    let v = ks.vault(&tmp.path().join("v"), 8).unwrap();
     assert!(v.put(NAME, &blob(b"12345678")).is_ok());
     assert!(matches!(
         v.put(NAME, &blob(b"123456789")),
@@ -117,10 +94,8 @@ fn entries_are_capped() {
 
 #[test]
 fn remove_and_clear() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
-    ks.set("search", &Secret::new("test-key-not-real-0001".to_owned()))
-        .unwrap();
+    let (tmp, ks) = open_ks();
+    ks.set("search", &secret("test-key-not-real-0001")).unwrap();
     let dir = tmp.path().join("v");
     let v = ks.vault(&dir, 1024).unwrap();
     v.put(NAME, &blob(CANARY)).unwrap();
@@ -138,16 +113,7 @@ fn remove_and_clear() {
 
 #[test]
 fn upgrade_to_post_quantum_reencrypts_cookie_vault_and_explicit_vaults() {
-    const LEGACY_SK: &str =
-        "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
-    const LEGACY_PK: &str = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
-
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
-    let id_path = ks.dir().join("identity.txt");
-    let legacy_id = format!("# public key: {LEGACY_PK}\n{LEGACY_SK}\n");
-    std::fs::write(&id_path, &legacy_id).unwrap();
-    std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (tmp, ks) = open_legacy_ks();
 
     // Standard hub cookie vault at `<state>/cookies/vault` plus an extra custom vault.
     let cookie_dir = tmp.path().join("cookies/vault");
@@ -163,14 +129,8 @@ fn upgrade_to_post_quantum_reencrypts_cookie_vault_and_explicit_vaults() {
     assert_eq!(extra_vault.names().unwrap(), [OTHER]);
 
     // Before upgrade: both vaults use legacy X25519.
-    assert!(contains(
-        &std::fs::read(cookie_dir.join(format!("{NAME}.age"))).unwrap(),
-        b"-> X25519 "
-    ));
-    assert!(contains(
-        &std::fs::read(extra_dir.join(format!("{OTHER}.age"))).unwrap(),
-        b"-> X25519 "
-    ));
+    assert_legacy_age(&cookie_dir.join(format!("{NAME}.age")));
+    assert_legacy_age(&extra_dir.join(format!("{OTHER}.age")));
 
     // Upgrade re-encrypts both the explicit vault and the auto-discovered cookie vault.
     assert!(
@@ -185,11 +145,9 @@ fn upgrade_to_post_quantum_reencrypts_cookie_vault_and_explicit_vaults() {
         (&extra_dir, OTHER, payload_b.as_slice()),
     ] {
         let p = dir.join(format!("{entry}.age"));
-        let ct = std::fs::read(&p).unwrap();
-        assert!(contains(&ct, b"-> mlkem768x25519 "));
-        assert!(!contains(&ct, b"-> X25519 "));
+        assert_pq_age(&p);
         assert_eq!(mode(&p), 0o600);
-        assert!(!contains(&ct, expected));
+        assert!(!contains(&std::fs::read(&p).unwrap(), expected));
     }
     assert_eq!(
         cookie_vault.get(NAME).unwrap().unwrap().expose().as_slice(),
@@ -201,9 +159,7 @@ fn upgrade_to_post_quantum_reencrypts_cookie_vault_and_explicit_vaults() {
     );
 
     // Legacy X25519 identity can no longer decrypt the upgraded vault entries.
-    let legacy_only = tempfile::tempdir().unwrap();
-    let legacy_ks = Keystore::open(legacy_only.path()).unwrap();
-    std::fs::write(legacy_ks.dir().join("identity.txt"), &legacy_id).unwrap();
+    let (legacy_only, legacy_ks) = open_legacy_ks();
     let legacy_v = legacy_ks
         .vault(&legacy_only.path().join("v"), 1 << 20)
         .unwrap();
@@ -220,17 +176,7 @@ fn upgrade_to_post_quantum_reencrypts_cookie_vault_and_explicit_vaults() {
 
 #[test]
 fn upgrade_to_post_quantum_auto_discovers_hub_cookie_vault() {
-    const LEGACY_SK: &str =
-        "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
-    const LEGACY_PK: &str = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
-
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
-    std::fs::write(
-        ks.dir().join("identity.txt"),
-        format!("# public key: {LEGACY_PK}\n{LEGACY_SK}\n"),
-    )
-    .unwrap();
+    let (tmp, ks) = open_legacy_ks();
 
     let cookie_dir = tmp.path().join("cookies/vault");
     let v = ks.vault(&cookie_dir, 1 << 20).unwrap();
@@ -239,9 +185,6 @@ fn upgrade_to_post_quantum_auto_discovers_hub_cookie_vault() {
     // Plain `upgrade_to_post_quantum()` automatically upgrades `<state>/cookies/vault`.
     assert!(ks.upgrade_to_post_quantum().unwrap());
     assert!(ks.is_post_quantum().unwrap());
-    assert!(contains(
-        &std::fs::read(cookie_dir.join(format!("{NAME}.age"))).unwrap(),
-        b"-> mlkem768x25519 "
-    ));
+    assert_pq_age(&cookie_dir.join(format!("{NAME}.age")));
     assert_eq!(v.get(NAME).unwrap().unwrap().expose().as_slice(), CANARY);
 }

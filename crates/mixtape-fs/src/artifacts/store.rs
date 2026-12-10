@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -1204,20 +1204,19 @@ fn remove_tree(dir: &Dir, rel: &str) -> io::Result<()> {
     dir.remove_dir(rel)
 }
 
-/// The mode bits of a file in the store, for tests.
-#[doc(hidden)]
-#[must_use]
-pub fn mode_of(path: &Path) -> u32 {
-    std::fs::metadata(path).map_or(0, |m| m.mode() & 0o7777)
-}
-
 #[cfg(test)]
 #[allow(clippy::many_single_char_names)]
 mod tests {
+    use std::os::unix::fs::MetadataExt as _;
+
     use mixtape_core::artifacts::wire::WireFile;
     use mixtape_core::artifacts::{DomainName, DomainStatus};
 
     use super::*;
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).map_or(0, |m| m.mode() & 0o7777)
+    }
 
     fn store(dir: &Path) -> FsArtifactStore {
         FsArtifactStore::open(&dir.join("artifacts"), 1 << 20, [9; 32]).unwrap()

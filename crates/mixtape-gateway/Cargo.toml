@@ -12,10 +12,10 @@ mixtape-fs = { path = "../mixtape-fs" }
 mixtape-keystore = { path = "../mixtape-keystore" }
 axum.workspace = true
 base64.workspace = true
-bytes = "1"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes.workspace = true
+futures-util.workspace = true
 # Never follows redirects (the key must not travel to another host); rustls as mxtp uses.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
+reqwest = { workspace = true, features = ["stream", "json"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,11 +24,10 @@ tokio = { workspace = true, features = ["process", "time", "io-util", "sync"] }
 toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-zeroize = "1"
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tower.workspace = true
 # Only to check the gateway against the official SDK at both protocol versions (tests/sdk.rs).
 rmcp = { version = "=3.12.0", default-features = false, features = ["base64", "client", "server", "macros", "reqwest", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use mixtape_core::catalog::mcp_gateway::{GatewayKind, KeyHeader};
@@ -20,7 +20,8 @@ use mixtape_gateway::log::{LogFilter, Verdict};
 use mixtape_gateway::{Gateway, Server};
 use mixtape_keystore::Secret;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+
+use super::common::{authed_headers, listen, tool_call};
 
 const SECRET_VAL: &str = "sk_live_canary_do_not_leak_998877";
 
@@ -120,37 +121,18 @@ async fn start_mock_upstream() -> (String, Arc<AtomicUsize>) {
         }),
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let addr = listen(app).await;
     (
         format!("http://127.0.0.1:{}/mcp", addr.port()),
         destructive_calls,
     )
 }
 
-async fn meta_call(gw: &Gateway, token: &str, tool: &str, args: Value) -> Value {
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
-    );
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    let body = Bytes::from(
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": tool, "arguments": args }
-        })
-        .to_string(),
-    );
-    let resp = gw.handle_meta(Method::POST, h, body).await;
+async fn meta_call(gw: &Gateway, token: &str, tool: &str, args: &Value) -> Value {
+    let body = Bytes::from(tool_call(1, tool, args));
+    let resp = gw
+        .handle_meta(Method::POST, authed_headers(token), body)
+        .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let raw = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
         .await
@@ -202,7 +184,7 @@ async fn probe_masking_approvals_activity_and_meta_endpoint_work_end_to_end() {
     assert_eq!(destructive_calls.load(Ordering::SeqCst), 0);
 
     // 2. Unified /gateway/all `search` & `describe`.
-    let searched = meta_call(&gw, &token, "search", json!({ "query": "delete" })).await;
+    let searched = meta_call(&gw, &token, "search", &json!({ "query": "delete" })).await;
     assert_eq!(searched["total"], 1);
     assert_eq!(searched["items"][0]["path"], "linear.delete_issue");
     assert_eq!(searched["items"][0]["requires_approval"], true);
@@ -211,7 +193,7 @@ async fn probe_masking_approvals_activity_and_meta_endpoint_work_end_to_end() {
         &gw,
         &token,
         "describe",
-        json!({ "paths": ["linear.list_issues", "linear.nope"] }),
+        &json!({ "paths": ["linear.list_issues", "linear.nope"] }),
     )
     .await;
     assert_eq!(described["tools"].as_array().unwrap().len(), 1);
@@ -222,7 +204,7 @@ async fn probe_masking_approvals_activity_and_meta_endpoint_work_end_to_end() {
         &gw,
         &token,
         "call",
-        json!({ "path": "linear.list_issues", "arguments": { "team": "ENG" } }),
+        &json!({ "path": "linear.list_issues", "arguments": { "team": "ENG" } }),
     )
     .await;
     assert_eq!(called["ok"], true);
@@ -235,7 +217,7 @@ async fn probe_masking_approvals_activity_and_meta_endpoint_work_end_to_end() {
         &gw,
         &token,
         "call",
-        json!({ "path": "linear.delete_issue", "arguments": { "id": "ENG-42" } }),
+        &json!({ "path": "linear.delete_issue", "arguments": { "id": "ENG-42" } }),
     )
     .await;
     assert_eq!(paused["ok"], true);
@@ -266,7 +248,7 @@ async fn probe_masking_approvals_activity_and_meta_endpoint_work_end_to_end() {
     assert!(gw.resume_approval("desk", &apr_id, "").await.is_err());
     let _ = other_token; // proves second machine existed
 
-    let resumed = meta_call(&gw, &token, "resume", json!({ "request_id": apr_id })).await;
+    let resumed = meta_call(&gw, &token, "resume", &json!({ "request_id": apr_id })).await;
     assert!(
         resumed["content"][0]["text"]
             .as_str()

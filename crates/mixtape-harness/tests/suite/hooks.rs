@@ -3,9 +3,6 @@
 //! Fixtures live in `tests/fixtures/<harness>/`. Run with `BLESS=1` to rewrite the
 //! `*.after.*` files from the current output, then review the diff.
 
-use std::fs;
-use std::path::PathBuf;
-
 use mixtape_core::catalog::HookEvent;
 use mixtape_core::kernel::Slug;
 use mixtape_harness::hooks::{
@@ -15,17 +12,9 @@ use mixtape_harness::hooks::{
 use mixtape_harness::{Change, FormatError};
 use serde_json::Value;
 
+use super::common::{assert_golden, read, text as gemini_text, written};
+
 type Format = fn(Option<&[u8]>, &[ManagedHook]) -> Result<Change, FormatError>;
-
-fn fixture(path: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(path)
-}
-
-fn read(path: &str) -> Vec<u8> {
-    fs::read(fixture(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
-}
 
 fn hook(name: &str, event: HookEvent, matcher: Option<&str>, timeout: Option<u32>) -> ManagedHook {
     ManagedHook {
@@ -52,24 +41,10 @@ fn desired() -> Vec<ManagedHook> {
     ]
 }
 
-fn written(change: Change) -> Vec<u8> {
-    match change {
-        Change::Write(bytes) => bytes,
-        other => panic!("expected a write, got {other:?}"),
-    }
-}
-
 /// Applies `format` and checks the output against the golden file.
 fn golden(format: Format, before: &str, after: &str, desired: &[ManagedHook]) -> Vec<u8> {
     let out = written(format(Some(&read(before)), desired).unwrap());
-    if std::env::var_os("BLESS").is_some() {
-        fs::write(fixture(after), &out).unwrap();
-    }
-    assert_eq!(
-        String::from_utf8(out.clone()).unwrap(),
-        String::from_utf8(read(after)).unwrap(),
-        "{after} differs; rerun with BLESS=1 and review"
-    );
+    assert_golden(after, &out);
     out
 }
 
@@ -384,10 +359,6 @@ fn a_group_emptied_by_an_imported_hook_goes() {
 
 // ---------------------------------------------------------------- Gemini CLI
 
-fn gemini_text(bytes: &[u8]) -> String {
-    String::from_utf8(bytes.to_vec()).unwrap()
-}
-
 #[test]
 fn gemini_settings_golden_keeps_the_owners_comments_and_hooks() {
     let out = golden(
@@ -409,7 +380,7 @@ fn gemini_settings_golden_keeps_the_owners_comments_and_hooks() {
     assert!(text.contains("\"timeout\": 30000"));
     assert!(text.contains("\"BeforeAgent\""));
     // No trailing comma anywhere: Gemini refuses one.
-    let strict = mixtape_harness::jsonc::to_value(&text).unwrap();
+    let strict = mixtape_harness::jsonc::to_value(text).unwrap();
     assert!(strict.get("hooks").is_some());
     assert!(!text.contains(",\n}") && !text.contains(",\n  }") && !text.contains(",\n    ]"));
 }
@@ -436,8 +407,8 @@ fn gemini_is_idempotent_and_removing_restores_the_owners_hooks() {
 fn gemini_reads_its_own_rewrite_as_unchanged() {
     // Gemini saves the file again in its own layout (`comment-json`, two spaces): the same
     // values in other bytes are still Mixtape's hooks, not new ones.
-    let after = gemini_text(&read("gemini/settings.after.json"));
-    let value = mixtape_harness::jsonc::to_value(&after).unwrap();
+    let after = read("gemini/settings.after.json");
+    let value = mixtape_harness::jsonc::to_value(gemini_text(&after)).unwrap();
     let rewritten = serde_json::to_vec_pretty(&value).unwrap();
     assert_eq!(
         gemini_settings(Some(&rewritten), &desired()).unwrap(),
@@ -469,14 +440,13 @@ fn gemini_takes_its_handler_out_of_an_owners_group() {
   }
 }
 "#;
-    let out = gemini_text(&written(
-        gemini_settings(Some(text.as_bytes()), &[]).unwrap(),
-    ));
+    let out = written(gemini_settings(Some(text.as_bytes()), &[]).unwrap());
+    let out = gemini_text(&out);
     assert!(
         out.contains("mine.sh") && !out.contains("mixtape:"),
         "{out}"
     );
-    assert!(mixtape_harness::jsonc::to_value(&out).is_ok());
+    assert!(mixtape_harness::jsonc::to_value(out).is_ok());
 }
 
 #[test]
@@ -488,16 +458,15 @@ fn gemini_keeps_hooks_disabled_list() {
   }
 }
 "#;
-    let added = gemini_text(&written(gemini_settings(Some(before), &desired()).unwrap()));
+    let added = written(gemini_settings(Some(before), &desired()).unwrap());
+    let added_text = gemini_text(&added);
     assert!(
-        added.contains("\"disabled\": [\"catch-all-debug\"]"),
-        "{added}"
+        added_text.contains("\"disabled\": [\"catch-all-debug\"]"),
+        "{added_text}"
     );
-    assert!(added.contains("# mixtape:guard"), "{added}");
-    let back = gemini_text(&written(
-        gemini_settings(Some(added.as_bytes()), &[]).unwrap(),
-    ));
-    assert_eq!(back, std::str::from_utf8(before).unwrap());
+    assert!(added_text.contains("# mixtape:guard"), "{added_text}");
+    let back = written(gemini_settings(Some(&added), &[]).unwrap());
+    assert_eq!(gemini_text(&back), gemini_text(before));
 }
 
 #[test]

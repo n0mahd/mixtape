@@ -1,16 +1,12 @@
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::Path;
 
 use mixtape_core::catalog::{HookEvent, MemoryKind, SkillHome};
 use mixtape_core::distribution::{InstalledSkill, InstructionLink};
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_fs::{Project, Sources, discover_projects, load_catalog, scan_harnesses};
 
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
+use super::common::write;
 
 /// A home folder with a knowledge repo, a public skills repo and one project.
 fn fixture() -> (tempfile::TempDir, Sources) {

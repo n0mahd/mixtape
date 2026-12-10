@@ -2626,18 +2626,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let knowledge = tmp.path().join("knowledge");
         std::fs::create_dir_all(&knowledge).unwrap();
-        let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git")
-                .current_dir(&knowledge)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-                .args(args)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        crate::test_util::git(&knowledge, &["init", "-q"]);
+        crate::test_util::git(&knowledge, &["commit", "-q", "--allow-empty", "-m", "one"]);
         let sources = Sources {
             home: tmp.path().to_path_buf(),
             knowledge,
@@ -2882,30 +2872,10 @@ mod tests {
     fn project_and_public_skills_allow_lists_refuse_dot_and_code_files() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
-        let write_commit = |rel: &str, body: &str| {
-            let p = dir.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, body).unwrap();
-            git(&["add", rel]);
-            git(&["commit", "-q", "-m", rel]);
-            git(&["rev-parse", "HEAD^{tree}"])
-        };
+        let write_commit =
+            |rel: &str, body: &str| crate::test_util::write_commit_tree(dir, rel, body);
 
-        git(&["init", "-q"]);
+        crate::test_util::git(dir, &["init", "-q"]);
         let base = write_commit("AGENTS.md", "# Base\n");
         let repo = Repo::open(dir).unwrap();
         let proj = SourceId::Project(mixtape_core::kernel::Slug::new("shop").unwrap());
@@ -2947,26 +2917,10 @@ mod tests {
     fn project_agents_skills_lock_and_readonly_agent_tools() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
-        let write_commit = |rel: &str, body: &str| {
-            let p = dir.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, body).unwrap();
-            git(&["add", rel]);
-            git(&["commit", "-q", "-m", rel]);
-            git(&["rev-parse", "HEAD^{tree}"])
-        };
+        let write_commit =
+            |rel: &str, body: &str| crate::test_util::write_commit_tree(dir, rel, body);
 
-        git(&["init", "-q"]);
+        crate::test_util::git(dir, &["init", "-q"]);
         let repo = Repo::open(dir).unwrap();
         let proj = SourceId::Project(mixtape_core::kernel::Slug::new("shop").unwrap());
 

@@ -35,18 +35,18 @@ base64.workspace = true
 diffy = "0.5"
 pulldown-cmark.workspace = true
 # The same client and TLS (rustls, no OpenSSL) mxtp uses to reach the hub.
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 tokio = { workspace = true, features = ["process", "time", "io-util"] }
-http-body = "1"
+http-body.workspace = true
 # Compression: pages and JSON through tower-http, gzip only, behind a BREACH gate
 # (src/compress.rs). Static files are Brotli- and gzip-compressed at build time (build.rs);
 # flate2 gzips the icon sprite and unpacks a static file for the rare client that takes
 # neither Brotli nor gzip.
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
-flate2 = "1"
+flate2.workspace = true
 # Draws a page in-process for a save's fragments (src/fragments.rs).
 tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
@@ -54,7 +54,7 @@ tracing.workspace = true
 [build-dependencies]
 # Minify, then compress the static text files once, at build time (build.rs).
 brotli = { version = "9", default-features = false, features = ["std"] }
-flate2 = "1"
+flate2.workspace = true
 
 [features]
 # Lets this crate's HTTP tests start a signed-in session (`Writer::test_session`).

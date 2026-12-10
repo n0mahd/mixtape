@@ -423,6 +423,7 @@ impl LockFile {
     /// Returns the lock's new text with `name`'s GitHub record upserted (inserting a new
     /// record or updating an existing one), preserving the file's formatting and CLI v1.7.0
     /// shape. `None` when the file isn't writable or `baseline` is the other lock's kind.
+    #[cfg(test)]
     #[must_use]
     pub fn with_record(
         &self,
@@ -1603,22 +1604,11 @@ mod tests {
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        git(&["init", "-q"]);
-        git(&["add", "-A"]);
-        let expected = git(&["write-tree", "--prefix=x/"]);
+        crate::test_util::git(root, &["init", "-q"]);
+        crate::test_util::git(root, &["add", "-A"]);
+        let expected = crate::test_util::git(root, &["write-tree", "--prefix=x/"])
+            .trim()
+            .to_owned();
         assert_eq!(hash_folder(&root.join("x")).unwrap().tree_sha, expected);
         std::os::unix::fs::symlink("SKILL.md", root.join("x/link")).unwrap();
         assert!(hash_folder(&root.join("x")).is_none());

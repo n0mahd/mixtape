@@ -11,13 +11,15 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::http::{HeaderMap, Method};
 use mixtape_core::catalog::mcp_gateway::{EnvValue, GatewayKind};
-use mixtape_core::kernel::Slug;
 use mixtape_gateway::sandbox::{Isolation, Walls};
 use mixtape_gateway::{Gateway, Server};
 use mixtape_keystore::Secret;
+
+use super::common::{
+    bwrap_gateway, eventually, hub_test_server, post_authed, require_bwrap, tool_call,
+    write_file as write,
+};
 
 const KEY: &str = "test-key-not-real-walls-0001";
 
@@ -168,11 +170,6 @@ struct World {
     tools: PathBuf,
 }
 
-fn write(p: &Path, text: &str) {
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, text).unwrap();
-}
-
 /// A hub's files laid out the way a real one has them, every one made up.
 fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
@@ -217,13 +214,8 @@ fn world() -> World {
 }
 
 fn walls(w: &World) -> Walls {
-    let isolation = Isolation::detect(None);
-    assert!(
-        matches!(isolation, Isolation::Bwrap(_)),
-        "these tests need bubblewrap (bwrap) in /usr/bin or /bin, working: {isolation:?}"
-    );
     Walls {
-        isolation,
+        isolation: require_bwrap(),
         hidden: vec![
             w.root.join("config/mixtape"),
             w.root.join("config/mixtape/hub.toml"),
@@ -245,48 +237,15 @@ fn server(name: &str, env: &[(&str, EnvValue)], args: &[String]) -> Server {
         "TAG".into(),
         EnvValue::Plain(format!("mixtape-walled-{name}-{}", std::process::id())),
     );
-    let mut a = vec![
-        "--exact".to_owned(),
-        "suite::sandbox::walled_server".to_owned(),
-        "--nocapture".to_owned(),
-    ];
-    a.extend_from_slice(args);
-    Server {
-        name: Slug::new(name).unwrap(),
-        kind: GatewayKind::Hub {
-            command: std::env::current_exe().unwrap().display().to_string(),
-            args: a,
-            env: all,
-            network: true,
-        },
-        tools: None,
-        approve_tools: std::collections::BTreeSet::new(),
-        approve_destructive: false,
-        machines: None,
-        harnesses: None,
-        description: None,
-    }
+    hub_test_server(name, "suite::sandbox::walled_server", args, all, None)
 }
 
 /// One tool call through the gateway; the text the tool answered.
 async fn call(gw: &Gateway, token: &str, server: &str, tool: &str) -> String {
-    let mut h = HeaderMap::new();
-    h.insert("authorization", format!("Bearer {token}").parse().unwrap());
-    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": tool, "arguments": {}}});
+    let body = tool_call(1, tool, &serde_json::json!({}));
     for _ in 0..100 {
-        let res = gw
-            .handle(
-                server,
-                Method::POST,
-                h.clone(),
-                Bytes::from(body.to_string()),
-            )
-            .await;
-        let b = axum::body::to_bytes(res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        let (_, _, raw) = post_authed(gw, token, server, &body, &[]).await;
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
         if let Some(text) = v["result"]["content"][0]["text"].as_str() {
             return text.to_owned();
         }
@@ -488,13 +447,7 @@ async fn a_hub_run_server_sees_only_what_it_needs_and_its_daemon_dies_with_it() 
         "the daemon's connection closed when its server stopped (a timeout means it outlived it): {ended:?}"
     );
     // Its folder goes with it.
-    for _ in 0..50 {
-        if !w.state.join("mcp-servers/one").exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!w.state.join("mcp-servers/one").exists());
+    eventually(|| !w.state.join("mcp-servers/one").exists()).await;
 }
 
 /// Without a bubblewrap that works, no hub-run server starts, and callers are told why.
@@ -561,12 +514,7 @@ async fn a_home_behind_a_link_hides_the_keystore_the_same() {
     }
     // As mixtape-hub derives it: through the home as named.
     let state = home.join(".local/state/mixtape-hub");
-    let gw = Gateway::open(&state, &home).unwrap();
-    gw.set_walls(Walls {
-        isolation: Isolation::detect(None),
-        hidden: vec![state.clone()],
-    });
-    assert!(matches!(gw.isolation(), Isolation::Bwrap(_)));
+    let gw = bwrap_gateway(&state, &home, vec![state.clone()]);
     let token = gw.tokens.issue("c1", "laptop", "me").unwrap();
     gw.keystore()
         .set("fake", &Secret::new(KEY.to_owned()))

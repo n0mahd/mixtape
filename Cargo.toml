@@ -14,11 +14,17 @@ serde_json = "1"
 thiserror = "2"
 ammonia = "4"
 base64 = "0.23"
+bytes = "1"
 askama = "0.16"
 axum = "0.8"
 cap-std = "4"
+flate2 = "1.1.11"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body = "1"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_yaml_ng = "0.10"
+sha1 = "0.11"
 sha2 = "0.11"
 tempfile = "3"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
@@ -28,6 +34,7 @@ getrandom = "0.4"
 zeroize = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync"] }
 toml = "1"
+toml_edit = "0.25.21"
 tower = "0.5"
 tracing = "0.1"
 # `filter::Targets` reads RUST_LOG in the hub; no `env-filter` and its regex engine.
