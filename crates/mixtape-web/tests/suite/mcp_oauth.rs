@@ -64,7 +64,7 @@ fn extract_query_param(location: &str, key: &str) -> Option<String> {
 }
 
 struct OAuthHub {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     knowledge: PathBuf,
     state_dir: PathBuf,
     app: axum::Router,
@@ -118,7 +118,7 @@ impl OAuthHub {
             serve::hub(state, LOGIN)
         };
         Self {
-            _tmp: tmp,
+            tmp,
             knowledge,
             state_dir,
             app,
@@ -126,6 +126,30 @@ impl OAuthHub {
             csrf,
             passkey_only,
         }
+    }
+
+    fn reopen(&mut self) {
+        let home = self.tmp.path().to_path_buf();
+        let shop = home.join("Projects/shop");
+        let writer = Writer::open(ORIGIN, &self.state_dir, std::time::Duration::ZERO).unwrap();
+        let (cookie, csrf) = writer.test_session();
+        let sources = Sources {
+            home,
+            knowledge: self.knowledge.clone(),
+            public_skills: None,
+            projects: vec![Project {
+                name: Slug::new("shop").unwrap(),
+                root: shop,
+            }],
+        };
+        let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
+        self.app = if self.passkey_only {
+            router(state, Access::passkey_only())
+        } else {
+            serve::hub(state, LOGIN)
+        };
+        self.cookie = cookie;
+        self.csrf = csrf;
     }
 
     async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
@@ -423,6 +447,15 @@ async fn dcr_validates_redirect_uris_strictly_and_persists_0600() {
         "https://chatgpt.com/cb#fragment",
         "https://user:pass@chatgpt.com/cb",
         "https://chatgpt.com/cb with spaces",
+        // CSP-injection characters in host
+        "https://a.example;sandbox/cb",
+        "https://a.example,default-src/cb",
+        "https://a.example'foo'/cb",
+        // Scheme without explicit `//`
+        "https:@example.com/cb",
+        "https:example.com/cb",
+        // Backslash in authority
+        "https://a.example\\evil/cb",
     ] {
         let (status, err) = hub.register("Bad App", &[bad]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {err}");
@@ -1061,4 +1094,220 @@ async fn full_pkce_flow_scopes_rotation_replay_revoke_and_secret_hygiene() {
             "OAuth token must never appear in gateway-log.jsonl"
         );
     }
+}
+
+#[tokio::test]
+async fn unauthenticated_get_mcp_never_leaks_hub_html() {
+    for passkey_only in [false, true] {
+        let hub = OAuthHub::new(passkey_only);
+
+        // Unauthenticated browser GET /mcp with Accept: text/html must NOT return Hub HTML.
+        let (status, headers, body) = hub
+            .send(
+                Request::get("/mcp")
+                    .header(header::ACCEPT, "text/html,application/xhtml+xml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        if passkey_only {
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            let loc = headers
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            assert!(loc.starts_with("/signin?next=/mcp"), "{loc}");
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+        let lower = body.to_ascii_lowercase();
+        assert!(!lower.contains("<html"), "leaked Hub HTML: {body}");
+        assert!(!lower.contains("<!doctype"), "leaked Hub HTML: {body}");
+
+        // GET /mcp with a fake Bearer token (with or without Accept: text/html) returns 401
+        // with RFC 9728 WWW-Authenticate and zero Hub HTML.
+        for accept in [Some("text/html"), None] {
+            let mut req = Request::get("/mcp").header(header::AUTHORIZATION, "Bearer fake");
+            if let Some(a) = accept {
+                req = req.header(header::ACCEPT, a);
+            }
+            let (status, headers, body) = hub.send(req.body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert!(
+                headers.get(header::WWW_AUTHENTICATE).is_some(),
+                "expected WWW-Authenticate on 401"
+            );
+            let lower = body.to_ascii_lowercase();
+            assert!(!lower.contains("<html"), "leaked Hub HTML: {body}");
+            assert!(!lower.contains("<!doctype"), "leaked Hub HTML: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn dcr_rejects_oversized_body_and_protects_active_grant_clients_when_full() {
+    let mut hub = OAuthHub::new(true);
+
+    // 1. >16 KiB body is rejected with 413 Payload Too Large.
+    let huge_name = "A".repeat(17 * 1024);
+    let huge_body = json!({
+        "client_name": huge_name,
+        "redirect_uris": [REDIRECT_URI],
+    })
+    .to_string();
+    let (status, _, _) = hub
+        .send(
+            Request::post("/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(huge_body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Register an active-grant client, then fill the store to MAX_CLIENTS (64) with
+    //    63 unused newer clients so naive oldest-first eviction would target the active one.
+    let (status, active_reg) = hub.register("Active App", &[REDIRECT_URI]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let active_cid = active_reg["client_id"].as_str().unwrap().to_owned();
+    let (_access, active_refresh, _) = hub
+        .authorize_and_exchange(
+            &active_cid,
+            REDIRECT_URI,
+            "mixtape:read",
+            "read",
+            "active-protect",
+        )
+        .await;
+
+    let clients_path = hub.state_dir.join("oauth-clients.json");
+    let tokens_path = hub.state_dir.join("oauth-tokens.json");
+    let mut clients: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(&clients_path).unwrap()).unwrap();
+    // Make the active client the oldest entry in the file.
+    clients[0]["created"] = json!(1);
+    clients[0]["last_used"] = json!(1);
+    for i in 1..64 {
+        clients.push(json!({
+            "client_id": format!("mxtp_cli_{i:024x}"),
+            "client_name": format!("Unused {i}"),
+            "redirect_uris": [REDIRECT_URI],
+            "created": 100 + i,
+        }));
+    }
+    fs::write(&clients_path, serde_json::to_vec_pretty(&clients).unwrap()).unwrap();
+    hub.reopen();
+
+    // Registering a new client succeeds by evicting an unused client, never the active one.
+    let (status, new_reg) = hub.register("Newcomer", &[REDIRECT_URI]).await;
+    assert_eq!(status, StatusCode::CREATED, "{new_reg}");
+    let after_clients: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(&clients_path).unwrap()).unwrap();
+    assert!(
+        after_clients
+            .iter()
+            .any(|c| c["client_id"].as_str() == Some(active_cid.as_str())),
+        "active-grant client must never be evicted"
+    );
+    // Its refresh token still rotates cleanly.
+    let (status, _, body) = hub
+        .send(
+            Request::post("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=refresh_token&refresh_token={}&client_id={}",
+                    pct(&active_refresh),
+                    pct(&active_cid),
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 3. When ALL 64 clients hold active non-expired grants, /oauth/register returns
+    //    503 temporarily_unavailable and evicts nobody.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut grants: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(&tokens_path).unwrap()).unwrap();
+    for (i, c) in after_clients.iter().enumerate() {
+        let cid = c["client_id"].as_str().unwrap();
+        if grants.iter().any(|g| g["client_id"].as_str() == Some(cid)) {
+            continue;
+        }
+        grants.push(json!({
+            "id": format!("{i:016x}"),
+            "client_id": cid,
+            "client_name": c["client_name"].as_str().unwrap_or("App"),
+            "scope": "read_only",
+            "created": now,
+            "access_token_hash": format!("{i:064x}"),
+            "access_expires_at": now + 3600,
+            "refresh_token_hash": format!("{:064x}", i + 10_000),
+            "refresh_expires_at": now + 86_400,
+            "previous_refresh_hashes": [],
+        }));
+    }
+    fs::write(&tokens_path, serde_json::to_vec_pretty(&grants).unwrap()).unwrap();
+    hub.reopen();
+
+    let (status, err) = hub.register("Blocked App", &[REDIRECT_URI]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{err}");
+    assert_eq!(err["error"], "temporarily_unavailable", "{err}");
+    let still_clients: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(&clients_path).unwrap()).unwrap();
+    assert_eq!(still_clients.len(), 64);
+    assert!(
+        still_clients
+            .iter()
+            .any(|c| c["client_id"].as_str() == Some(active_cid.as_str()))
+    );
+}
+
+#[tokio::test]
+async fn xss_client_name_is_html_escaped_in_authorize_and_settings() {
+    let hub = OAuthHub::new(true);
+    let xss = "<script>alert(1)</script>";
+    let (status, reg) = hub.register(xss, &[REDIRECT_URI]).await;
+    assert_eq!(status, StatusCode::CREATED, "{reg}");
+    let client_id = reg["client_id"].as_str().unwrap().to_owned();
+
+    let (_verifier, challenge) = pkce_pair("xss-check");
+    let auth_url = format!(
+        "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&code_challenge={}&code_challenge_method=S256&scope={}&state=st-xss",
+        pct(&client_id),
+        pct(REDIRECT_URI),
+        pct(&challenge),
+        pct("mixtape:read"),
+    );
+    let (status, _, auth_html) = hub.send(hub.owner_get(&auth_url)).await;
+    assert_eq!(status, StatusCode::OK, "{auth_html}");
+    assert!(
+        !auth_html.contains(xss),
+        "raw script tag must never appear in /oauth/authorize: {auth_html}"
+    );
+    assert!(
+        auth_html.contains("&#60;script&#62;alert(1)&#60;/script&#62;")
+            || auth_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "escaped client name should appear in /oauth/authorize: {auth_html}"
+    );
+
+    // Authorize and exchange so the client appears in Settings → Connected apps.
+    let _ = hub
+        .authorize_and_exchange(&client_id, REDIRECT_URI, "mixtape:read", "read", "xss-done")
+        .await;
+    let (status, _, settings_html) = hub.send(hub.owner_get("/settings")).await;
+    assert_eq!(status, StatusCode::OK, "{settings_html}");
+    assert!(
+        !settings_html.contains(xss),
+        "raw script tag must never appear in /settings: {settings_html}"
+    );
+    assert!(
+        settings_html.contains("&#60;script&#62;alert(1)&#60;/script&#62;")
+            || settings_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "escaped client name should appear in /settings: {settings_html}"
+    );
 }

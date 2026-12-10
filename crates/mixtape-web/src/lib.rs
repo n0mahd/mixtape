@@ -1181,6 +1181,13 @@ img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; 
 const CSP_FRAMES_SELF: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
 img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'";
 
+fn is_safe_csp_origin(origin: &str) -> bool {
+    (origin.starts_with("https://") || origin.starts_with("http://"))
+        && origin.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'/' | b'[' | b']' | b'-')
+        })
+}
+
 async fn security_headers(State(emit_hsts): State<bool>, req: Request, next: Next) -> Response {
     // Built-in files set their own caching (`assets`); everything else is never stored.
     let is_static = req.uri().path().starts_with("/static/") || req.uri().path() == "/sw.js";
@@ -1197,11 +1204,15 @@ async fn security_headers(State(emit_hsts): State<bool>, req: Request, next: Nex
         return res;
     }
     let csp_header = if let Some(origin) = res.extensions().get::<mcp_oauth::FormActionOrigin>() {
-        let custom = CSP.replace(
-            "form-action 'self'",
-            &format!("form-action 'self' {}", origin.0),
-        );
-        HeaderValue::from_str(&custom).unwrap_or_else(|_| HeaderValue::from_static(CSP))
+        if is_safe_csp_origin(&origin.0) {
+            let custom = CSP.replace(
+                "form-action 'self'",
+                &format!("form-action 'self' {}", origin.0),
+            );
+            HeaderValue::from_str(&custom).unwrap_or_else(|_| HeaderValue::from_static(CSP))
+        } else {
+            HeaderValue::from_static(CSP)
+        }
     } else if res
         .extensions()
         .get::<artifacts::gate::FramesSelf>()
@@ -2171,5 +2182,32 @@ mod security_header_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("max-age=31536000")
         );
+    }
+
+    #[test]
+    fn safe_csp_origin_rejects_injection_characters() {
+        for ok in [
+            "https://chatgpt.com",
+            "https://claude.ai:8443",
+            "http://127.0.0.1:8765",
+            "http://[::1]:8765",
+            "http://localhost:3000",
+        ] {
+            assert!(is_safe_csp_origin(ok), "expected safe origin: {ok}");
+        }
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "https://a.example;sandbox",
+            "https://a.example,default-src",
+            "https://a.example'foo'",
+            "https://a.example\"foo\"",
+            "https://a.example foo",
+            "https://a.example\\evil",
+            "https://user@a.example",
+            "ftp://a.example",
+        ] {
+            assert!(!is_safe_csp_origin(bad), "expected unsafe origin: {bad}");
+        }
     }
 }

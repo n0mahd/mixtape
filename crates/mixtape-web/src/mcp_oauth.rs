@@ -165,6 +165,12 @@ struct AuthedGrant {
     scope: OAuthScope,
 }
 
+#[derive(Debug)]
+enum RegisterClientError {
+    CapacityFull,
+    Storage(String),
+}
+
 /// OAuth 2.1 state owned by [`crate::edit::Writer`].
 pub struct OAuthStore {
     clients_path: PathBuf,
@@ -217,9 +223,12 @@ impl OAuthStore {
         &self,
         name: String,
         redirect_uris: Vec<String>,
-    ) -> Result<ClientRecord, String> {
+    ) -> Result<ClientRecord, RegisterClientError> {
         let now = crate::clients::now();
-        let client_id = format!("{CLIENT_PREFIX}{}", &random_hex_32()?[..24]);
+        let client_id = format!(
+            "{CLIENT_PREFIX}{}",
+            &random_hex_32().map_err(|e| RegisterClientError::Storage(e.to_owned()))?[..24]
+        );
         let record = ClientRecord {
             client_id,
             client_name: name,
@@ -227,38 +236,39 @@ impl OAuthStore {
             created: now,
             last_used: None,
         };
-        let active_client_ids: std::collections::HashSet<String> = self.grants.lock().map_or_else(
-            |_| std::collections::HashSet::new(),
-            |g| g.iter().map(|x| x.client_id.clone()).collect(),
-        );
+        let grants = self
+            .grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut clients = self
             .clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while clients.len() >= MAX_CLIENTS {
-            // Prefer pruning the oldest unused client (no active grants), falling back to
-            // the oldest client overall if all clients have grants.
-            let prune_idx = clients
+        let active_client_ids: std::collections::HashSet<String> = grants
+            .iter()
+            .filter(|x| x.refresh_expires_at > now)
+            .map(|x| x.client_id.clone())
+            .collect();
+        drop(grants);
+        let mut next = clients.clone();
+        while next.len() >= MAX_CLIENTS {
+            // Only evict the oldest client that has no active non-expired grant; never
+            // evict a client with an active grant.
+            let Some(idx) = next
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| !active_client_ids.contains(&c.client_id))
                 .min_by_key(|(_, c)| c.last_used.unwrap_or(c.created))
-                .or_else(|| {
-                    clients
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, c)| c.last_used.unwrap_or(c.created))
-                })
-                .map(|(i, _)| i);
-            match prune_idx {
-                Some(idx) => {
-                    clients.remove(idx);
-                }
-                None => break,
-            }
+                .map(|(i, _)| i)
+            else {
+                return Err(RegisterClientError::CapacityFull);
+            };
+            next.remove(idx);
         }
-        clients.push(record.clone());
-        self.save_clients(&clients)?;
+        next.push(record.clone());
+        self.save_clients(&next)
+            .map_err(RegisterClientError::Storage)?;
+        *clients = next;
         Ok(record)
     }
 
@@ -275,10 +285,12 @@ impl OAuthStore {
             .clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(c) = clients.iter_mut().find(|c| c.client_id == client_id) {
+        let mut next = clients.clone();
+        if let Some(c) = next.iter_mut().find(|c| c.client_id == client_id) {
             c.last_used = Some(now);
-            if let Err(e) = self.save_clients(&clients) {
-                tracing::warn!("couldn't update oauth client last_used: {e}");
+            match self.save_clients(&next) {
+                Ok(()) => *clients = next,
+                Err(e) => tracing::warn!("couldn't update oauth client last_used: {e}"),
             }
         }
     }
@@ -347,9 +359,10 @@ impl OAuthStore {
             .grants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        grants.retain(|g| g.refresh_expires_at > now);
-        while grants.len() >= MAX_GRANTS {
-            let Some(oldest) = grants
+        let mut next = grants.clone();
+        next.retain(|g| g.refresh_expires_at > now);
+        while next.len() >= MAX_GRANTS {
+            let Some(oldest) = next
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, g)| g.last_used.unwrap_or(g.created))
@@ -357,10 +370,11 @@ impl OAuthStore {
             else {
                 break;
             };
-            grants.remove(oldest);
+            next.remove(oldest);
         }
-        grants.push(record);
-        self.save_grants(&grants)?;
+        next.push(record);
+        self.save_grants(&next)?;
+        *grants = next;
         drop(grants);
         self.touch_client(client_id, now);
         Ok((access_raw, refresh_raw))
@@ -393,8 +407,16 @@ impl OAuthStore {
             }
         }
         if let Some(idx) = replayed_idx {
-            let revoked = grants.remove(idx);
-            let _ = self.save_grants(&grants);
+            let mut next = grants.clone();
+            let revoked = next.remove(idx);
+            if let Err(e) = self.save_grants(&next) {
+                tracing::warn!(
+                    grant_id = %revoked.id,
+                    client = %revoked.client_name,
+                    "OAuth refresh token replay detected; failed to persist revocation: {e}"
+                );
+            }
+            *grants = next;
             tracing::warn!(
                 grant_id = %revoked.id,
                 client = %revoked.client_name,
@@ -423,7 +445,8 @@ impl OAuthStore {
         let new_refresh_hash = auth::stored_key(&new_refresh);
         let scope = grants[idx].scope;
 
-        let grant = &mut grants[idx];
+        let mut next = grants.clone();
+        let grant = &mut next[idx];
         let old_refresh_hash = std::mem::replace(&mut grant.refresh_token_hash, new_refresh_hash);
         grant.previous_refresh_hashes.push(old_refresh_hash);
         if grant.previous_refresh_hashes.len() > MAX_ROTATED_HISTORY {
@@ -435,7 +458,8 @@ impl OAuthStore {
         grant.refresh_expires_at = now.saturating_add(REFRESH_TOKEN_TTL_SECS);
         grant.last_used = Some(now);
 
-        self.save_grants(&grants).map_err(|_| "server_error")?;
+        self.save_grants(&next).map_err(|_| "server_error")?;
+        *grants = next;
         Ok((new_access, new_refresh, scope))
     }
 
@@ -467,8 +491,11 @@ impl OAuthStore {
             .last_used
             .is_none_or(|t| now.saturating_sub(t) >= LAST_USED_EVERY_SECS)
         {
-            grants[idx].last_used = Some(now);
-            let _ = self.save_grants(&grants);
+            let mut next = grants.clone();
+            next[idx].last_used = Some(now);
+            if self.save_grants(&next).is_ok() {
+                *grants = next;
+            }
         }
         Some(out)
     }
@@ -480,11 +507,13 @@ impl OAuthStore {
             .grants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = grants.len();
-        grants.retain(|g| g.id != id);
-        let removed = grants.len() != before;
+        let mut next = grants.clone();
+        let before = next.len();
+        next.retain(|g| g.id != id);
+        let removed = next.len() != before;
         if removed {
-            self.save_grants(&grants)?;
+            self.save_grants(&next)?;
+            *grants = next;
         }
         Ok(removed)
     }
@@ -586,6 +615,30 @@ pub(crate) fn validate_redirect_uri(raw: &str) -> Result<String, &'static str> {
     if raw.contains('#') {
         return Err("redirect_uri must not contain a fragment (#).");
     }
+    let Some(after_scheme) = raw
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &raw[8..])
+        .or_else(|| {
+            raw.get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("http://"))
+                .map(|_| &raw[7..])
+        })
+    else {
+        return Err("redirect_uri must start with https:// (or http:// for loopback only).");
+    };
+    // Reject raw `@` (even with empty username like `https://@host`) and `\` in the authority
+    // segment (between `://` and the first `/`, `?`, or `#`).
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("redirect_uri must include a host.");
+    }
+    if authority.contains('@') {
+        return Err("redirect_uri must not contain userinfo.");
+    }
+    if authority.contains('\\') {
+        return Err("redirect_uri authority must not contain backslashes.");
+    }
     let parsed = Url::parse(raw).map_err(|_| "redirect_uri must be a valid absolute URL.")?;
     if parsed.cannot_be_a_base() || parsed.fragment().is_some() {
         return Err("redirect_uri must be an absolute URL without a fragment.");
@@ -593,17 +646,24 @@ pub(crate) fn validate_redirect_uri(raw: &str) -> Result<String, &'static str> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("redirect_uri must not contain userinfo.");
     }
-    // Reject raw `@` in the authority portion even when username is empty (e.g. `https://@host`).
-    if let Some(after_scheme) = raw.split_once("://").map(|(_, rest)| rest) {
-        let authority = after_scheme.split(['/', '?']).next().unwrap_or("");
-        if authority.contains('@') {
-            return Err("redirect_uri must not contain userinfo.");
-        }
-    }
     match parsed.scheme() {
         "https" => {
-            if parsed.host().is_none() {
-                return Err("https redirect_uri must include a host.");
+            let host_ok = if let Some(domain) = parsed.domain() {
+                !domain.is_empty()
+                    && domain
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            } else if let Some(host_str) = parsed.host_str() {
+                host_str.parse::<std::net::Ipv4Addr>().is_ok()
+                    || host_str
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
+            } else {
+                false
+            };
+            if !host_ok {
+                return Err("https redirect_uri must use a valid ASCII domain or IP host.");
             }
             Ok(raw.to_owned())
         }
@@ -619,11 +679,6 @@ pub(crate) fn validate_redirect_uri(raw: &str) -> Result<String, &'static str> {
             }
             // Reject obfuscated IP forms (like octal/hex 0177.0.0.1 or 0x7f000001) by checking
             // the raw authority host text matches one of the three canonical loopback spellings.
-            let authority = raw
-                .strip_prefix("http://")
-                .or_else(|| raw.strip_prefix("HTTP://"))
-                .and_then(|rest| rest.split(['/', '?']).next())
-                .unwrap_or("");
             let raw_host = if let Some(rest) = authority.strip_prefix('[') {
                 rest.split_once(']')
                     .map_or_default(|(ip, _)| format!("[{ip}]"))
@@ -956,7 +1011,12 @@ async fn register_client(State(s): State<AppState>, body: Bytes) -> Response {
                 "client_id_issued_at": rec.created,
             }),
         ),
-        Err(e) => {
+        Err(RegisterClientError::CapacityFull) => oauth_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "Maximum number of active connected apps reached. Revoke an unused app in Settings first.",
+        ),
+        Err(RegisterClientError::Storage(e)) => {
             tracing::warn!("failed to persist OAuth client registration: {e}");
             oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1525,9 +1585,13 @@ mod tests {
         for ok in [
             "https://chatgpt.com/connector_platform_oauth_redirect",
             "https://claude.ai/api/mcp/auth_callback",
+            "HTTPS://my-app.example.com:8443/cb",
+            "https://127.0.0.1:8443/callback",
+            "https://[::1]:8443/callback",
             "http://127.0.0.1:8765/callback",
             "http://[::1]:8765/callback",
             "http://localhost:3000/cb?foo=1",
+            "HTTP://localhost:3000/cb",
         ] {
             assert!(
                 validate_redirect_uri(ok).is_ok(),
@@ -1549,12 +1613,173 @@ mod tests {
             "https://chatgpt.com/cb with space",
             "https://chatgpt.com/cb\nnewline",
             "customscheme://callback",
+            // CSP injection characters in host
+            "https://a.example;sandbox/cb",
+            "https://a.example,default-src/cb",
+            "https://a.example'foo'/cb",
+            "https://a.example\"foo\"/cb",
+            // Missing explicit `://`
+            "https:@example.com/cb",
+            "https:example.com/cb",
+            "http:127.0.0.1/cb",
+            // Backslash in authority
+            "https://a.example\\evil/cb",
+            "http://127.0.0.1\\evil/cb",
+            // Missing host
+            "https:///cb",
         ] {
             assert!(
                 validate_redirect_uri(bad).is_err(),
                 "expected invalid redirect_uri: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn dcr_never_evicts_clients_with_active_grants_and_ignores_expired_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OAuthStore::open(tmp.path());
+
+        let mut client_ids = Vec::with_capacity(MAX_CLIENTS);
+        for i in 0..MAX_CLIENTS {
+            let rec = store
+                .register_client(
+                    format!("App {i}"),
+                    vec!["https://app.example/cb".to_owned()],
+                )
+                .unwrap();
+            store
+                .issue_grant(
+                    &rec.client_id,
+                    rec.client_name.clone(),
+                    OAuthScope::ReadOnly,
+                )
+                .unwrap();
+            client_ids.push(rec.client_id);
+        }
+
+        // All MAX_CLIENTS have active non-expired grants: registering another must fail
+        // with CapacityFull rather than evicting any active client.
+        assert!(matches!(
+            store.register_client(
+                "Overflow App".to_owned(),
+                vec!["https://app.example/cb".to_owned()],
+            ),
+            Err(RegisterClientError::CapacityFull)
+        ));
+        for cid in &client_ids {
+            assert!(
+                store.find_client(cid).is_some(),
+                "active client {cid} must not be evicted"
+            );
+        }
+
+        // Expire the first client's grant; only that client should now be eligible for eviction.
+        let expired_cid = client_ids[0].clone();
+        {
+            let mut grants = store
+                .grants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let g = grants
+                .iter_mut()
+                .find(|g| g.client_id == expired_cid)
+                .unwrap();
+            g.refresh_expires_at = crate::clients::now().saturating_sub(1);
+        }
+
+        let replacement = store
+            .register_client(
+                "Replacement App".to_owned(),
+                vec!["https://app.example/cb".to_owned()],
+            )
+            .unwrap();
+        assert!(store.find_client(&expired_cid).is_none());
+        assert!(store.find_client(&replacement.client_id).is_some());
+        for cid in &client_ids[1..] {
+            assert!(
+                store.find_client(cid).is_some(),
+                "still-active client {cid} must not be evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_before_commit_leaves_memory_unchanged_on_disk_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OAuthStore::open(tmp.path());
+
+        let client = store
+            .register_client(
+                "Atomic App".to_owned(),
+                vec!["https://app.example/cb".to_owned()],
+            )
+            .unwrap();
+        let (_access, refresh) = store
+            .issue_grant(
+                &client.client_id,
+                client.client_name.clone(),
+                OAuthScope::ReadWrite,
+            )
+            .unwrap();
+        let grant_id = {
+            let grants = store.grants.lock().unwrap();
+            grants[0].id.clone()
+        };
+
+        // 1. Block oauth-clients.json with a directory so atomic rename fails.
+        std::fs::remove_file(&store.clients_path).unwrap();
+        std::fs::create_dir(&store.clients_path).unwrap();
+        assert!(matches!(
+            store.register_client(
+                "Should Not Commit".to_owned(),
+                vec!["https://app.example/cb".to_owned()],
+            ),
+            Err(RegisterClientError::Storage(_))
+        ));
+        assert_eq!(store.clients.lock().unwrap().len(), 1);
+        std::fs::remove_dir(&store.clients_path).unwrap();
+
+        // 2. Block oauth-tokens.json with a directory so atomic rename fails.
+        std::fs::remove_file(&store.tokens_path).unwrap();
+        std::fs::create_dir(&store.tokens_path).unwrap();
+
+        assert!(
+            store
+                .issue_grant(
+                    &client.client_id,
+                    client.client_name.clone(),
+                    OAuthScope::ReadOnly,
+                )
+                .is_err()
+        );
+        assert_eq!(store.grants.lock().unwrap().len(), 1);
+
+        assert_eq!(
+            store.rotate_refresh_token(&refresh, &client.client_id),
+            Err("server_error")
+        );
+        {
+            let grants = store.grants.lock().unwrap();
+            assert_eq!(grants.len(), 1);
+            assert!(
+                grants[0].previous_refresh_hashes.is_empty(),
+                "failed persistence must not move refresh token into previous_refresh_hashes"
+            );
+        }
+
+        assert!(store.revoke_grant(&grant_id).is_err());
+        assert_eq!(store.grants.lock().unwrap().len(), 1);
+
+        // 3. Remove the disk obstruction: original refresh token must still rotate cleanly.
+        std::fs::remove_dir(&store.tokens_path).unwrap();
+        let rotated = store.rotate_refresh_token(&refresh, &client.client_id);
+        assert!(
+            rotated.is_ok(),
+            "original refresh token should still work after failed disk save: {rotated:?}"
+        );
+        assert!(store.revoke_grant(&grant_id).unwrap());
+        assert!(store.grants.lock().unwrap().is_empty());
     }
 
     #[test]
