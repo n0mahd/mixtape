@@ -600,3 +600,34 @@ async fn unauthenticated_missing_csrf_cross_origin_and_readonly_are_rejected() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn hostile_back_redirect_targets_fall_back_to_root() {
+    let hub = setup_hub().await;
+
+    // Hostile `back` redirect targets must never open-redirect (always fall back to `/`).
+    for hostile in [
+        "https://evil.example/phish",
+        "//evil.example/phish",
+        "/\\evil.example",
+    ] {
+        let (st, loc, body) = hub
+            .post_form(
+                "/flags/dismiss",
+                &[
+                    ("csrf", &hub.csrf),
+                    ("key", "skill:private/cua-driver"),
+                    ("back", hostile),
+                ],
+                true,
+                Some(ORIGIN),
+            )
+            .await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "{hostile}: {body}");
+        assert_eq!(
+            loc.as_deref(),
+            Some("/"),
+            "hostile back={hostile:?} must fall back to `/`"
+        );
+    }
+}

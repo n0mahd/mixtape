@@ -21,7 +21,7 @@ use std::sync::Mutex;
 
 use axum::extract::{Form, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use mixtape_core::catalog::{Catalog, MemoryPage, SkillHome};
+use mixtape_core::catalog::{Catalog, HookManifest, MemoryPage, SkillHome};
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_fs::Sources;
 use serde::{Deserialize, Serialize};
@@ -37,8 +37,12 @@ pub(crate) const ACKS_FILE: &str = "flag-acks.json";
 /// Schema version of `<state_dir>/flag-acks.json`.
 const SCHEMA_VERSION: u32 = 1;
 
-/// Maximum on-disk size of `flag-acks.json` accepted on load (fail closed if larger).
-const MAX_ACKS_FILE_BYTES: u64 = 512 * 1024;
+/// Maximum on-disk size of `flag-acks.json` accepted on load and enforced on save
+/// (`1 MiB` comfortably holds `MAX_ACKS` maximum-length entries formatted as pretty JSON).
+const MAX_ACKS_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum `hook.toml` size parsed when locating `manifest.run` for hook content digests.
+const MAX_HOOK_MANIFEST_BYTES: u64 = 256 * 1024;
 
 /// Maximum number of dismissed items kept in `flag-acks.json`.
 const MAX_ACKS: usize = 2000;
@@ -505,26 +509,61 @@ pub(crate) fn digest_target(sources: &Sources, target: &AckTarget) -> Option<Str
             let resolved = resolve_readable_file(&root, &root.join(file), true)?;
             hash_files(&key, &[(file.clone(), resolved)])
         }
-        AckTarget::Hook { scope, name } => {
-            let dir = match scope {
-                Scope::Global => sources.knowledge.join("hooks").join(name.as_str()),
-                Scope::Project(p) => project_root(sources, p)?
-                    .join(".agents/hooks")
-                    .join(name.as_str()),
-            };
-            let dmeta = fs::symlink_metadata(&dir).ok()?;
-            if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
-                return None;
+        AckTarget::Hook { scope, name } => digest_hook(sources, scope, name, &key),
+    }
+}
+
+fn digest_hook(sources: &Sources, scope: &Scope, name: &Slug, key: &str) -> Option<String> {
+    let (repo_root, dir) = match scope {
+        Scope::Global => (
+            sources.knowledge.as_path(),
+            sources.knowledge.join("hooks").join(name.as_str()),
+        ),
+        Scope::Project(p) => {
+            let root = project_root(sources, p)?;
+            (root, root.join(".agents/hooks").join(name.as_str()))
+        }
+    };
+    let dmeta = fs::symlink_metadata(&dir).ok()?;
+    if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+        return None;
+    }
+    // Match `mixtape_fs::catalog::Reader::load_hooks`: `hook.toml` may be an in-repo
+    // symlink, and `manifest.run` (when a plain filename) may be a symlink resolving
+    // inside the hook folder to any depth. Pin both explicitly so retargeting or
+    // editing a deep symlink target always invalidates the SHA-256 dismissal.
+    let hook_toml = resolve_readable_file(repo_root, &dir.join("hook.toml"), true)?;
+    let mut files = Vec::new();
+    walk_regular_files(&dir, "", 0, &mut files)?;
+    files.retain(|(rel, _)| rel != "hook.toml");
+    files.push(("hook.toml".to_owned(), hook_toml.clone()));
+
+    let mut manifest_bytes = Vec::new();
+    let read = fs::File::open(&hook_toml)
+        .ok()?
+        .take(MAX_HOOK_MANIFEST_BYTES + 1)
+        .read_to_end(&mut manifest_bytes)
+        .ok()?;
+    if read as u64 > MAX_HOOK_MANIFEST_BYTES {
+        return None;
+    }
+    let manifest_text = std::str::from_utf8(&manifest_bytes).ok()?;
+    if let Ok(manifest) = toml::from_str::<HookManifest>(manifest_text) {
+        let run = &manifest.run;
+        let plain_name = !run.is_empty() && !run.contains(['/', '\\']) && !run.starts_with('.');
+        if plain_name && run != "hook.toml" {
+            let run_path = dir.join(run);
+            if fs::symlink_metadata(&run_path).is_ok() {
+                // Fail closed if the referenced script symlink escapes the hook folder
+                // or is unreadable.
+                let resolved_run = resolve_readable_file(&dir, &run_path, true)?;
+                files.retain(|(rel, _)| rel != run);
+                files.push((run.clone(), resolved_run));
             }
-            let mut files = Vec::new();
-            walk_regular_files(&dir, "", 0, &mut files)?;
-            if !files.iter().any(|(rel, _)| rel == "hook.toml") {
-                return None;
-            }
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-            hash_files(&key, &files)
         }
     }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    hash_files(key, &files)
 }
 
 /// Evaluates which currently flagged items in `catalog` have a matching SHA-256 dismissal
@@ -755,6 +794,9 @@ fn save_entries(path: &Path, entries: &BTreeMap<String, AckEntry>) -> Result<(),
     };
     let bytes = serde_json::to_vec_pretty(&file)
         .map_err(|e| format!("Could not encode scanner dismissals: {e}"))?;
+    if bytes.len() as u64 > MAX_ACKS_FILE_BYTES {
+        return Err("Dismissal store exceeds maximum file size.".to_owned());
+    }
     mixtape_fs::atomic::write_private(path, &bytes)
         .map_err(|e| format!("Could not save scanner dismissals: {e}"))
 }
@@ -1024,5 +1066,88 @@ mod tests {
                 .dismiss("skill:private/demo".into(), digest, 1234)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn hook_digest_tracks_symlinked_manifest_and_script_retargeting_or_deep_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = test_sources(tmp.path());
+        let hook_dir = sources.knowledge.join("hooks/guard");
+        let deep_dir = hook_dir.join("a/b/c/d");
+        fs::create_dir_all(&deep_dir).unwrap();
+
+        // In-repo symlinked `hook.toml` must be accepted and hashed (matches `catalog.rs`).
+        let shared_manifest = sources.knowledge.join("shared-hook.toml");
+        fs::write(
+            &shared_manifest,
+            "description = \"guard\"\nevent = \"pre-tool-use\"\nrun = \"run.sh\"\n",
+        )
+        .unwrap();
+        symlink(&shared_manifest, hook_dir.join("hook.toml")).unwrap();
+
+        // Deep symlink target (depth >= 4 inside hook dir): editing payload.sh must change digest.
+        let deep_script = deep_dir.join("payload.sh");
+        fs::write(&deep_script, "#!/bin/sh\necho v1\n").unwrap();
+        symlink("a/b/c/d/payload.sh", hook_dir.join("run.sh")).unwrap();
+
+        let target = AckTarget::parse("hook:global/guard").unwrap();
+        let d_v1 = digest_target(&sources, &target).expect("symlinked hook.toml + deep run.sh");
+        fs::write(&deep_script, "#!/bin/sh\necho v2-secret\n").unwrap();
+        let d_v2 = digest_target(&sources, &target).unwrap();
+        assert_ne!(
+            d_v1, d_v2,
+            "editing deep symlinked hook script must invalidate digest"
+        );
+
+        // Symlink retargeting between two already-present files (`good.sh` -> `bad.sh`) must
+        // change the digest even though neither regular file's contents changed.
+        fs::write(hook_dir.join("good.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(hook_dir.join("bad.sh"), "#!/bin/sh\necho evil\n").unwrap();
+        fs::remove_file(hook_dir.join("run.sh")).unwrap();
+        symlink("good.sh", hook_dir.join("run.sh")).unwrap();
+        let d_good = digest_target(&sources, &target).unwrap();
+        fs::remove_file(hook_dir.join("run.sh")).unwrap();
+        symlink("bad.sh", hook_dir.join("run.sh")).unwrap();
+        let d_bad = digest_target(&sources, &target).unwrap();
+        assert_ne!(
+            d_good, d_bad,
+            "retargeting run.sh symlink must invalidate digest"
+        );
+
+        // Symlink escaping the hook folder must fail closed (`None`).
+        let outside = tmp.path().join("outside.sh");
+        fs::write(&outside, "#!/bin/sh\necho escape\n").unwrap();
+        fs::remove_file(hook_dir.join("run.sh")).unwrap();
+        symlink(&outside, hook_dir.join("run.sh")).unwrap();
+        assert_eq!(digest_target(&sources, &target), None);
+    }
+
+    #[test]
+    fn store_handles_concurrent_dismissals_without_losing_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let acks = std::sync::Arc::new(FlagAcks::open(&state_dir));
+
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let store = std::sync::Arc::clone(&acks);
+            handles.push(std::thread::spawn(move || {
+                let key = format!("skill:private/skill-{i}");
+                let digest = format!("{i:064x}");
+                store.dismiss(key, digest, 1000 + i as u64).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reloaded = FlagAcks::open(&state_dir).snapshot();
+        assert_eq!(reloaded.len(), 8);
+        for i in 0..8usize {
+            assert_eq!(
+                reloaded.get(&format!("skill:private/skill-{i}")),
+                Some(&format!("{i:064x}"))
+            );
+        }
     }
 }
