@@ -415,3 +415,189 @@ async fn desktop_this_machine_renders_native_tab_for_desktop_v2_and_fallback_for
         );
     }
 }
+
+fn passkey_hub(origin: &str) -> (tempfile::TempDir, axum::Router, String, String) {
+    use std::time::Duration;
+
+    use mixtape_fs::Sources;
+    use mixtape_web::{Access, AppState, Writer, router};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().to_path_buf();
+    let k = home.join("Knowledge");
+    crate::common::init_repo(&k, &[("AGENTS.md", "# Global rules\n")]);
+    let state_dir = home.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sources = Sources {
+        home,
+        knowledge: k,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let writer = Writer::open(origin, &state_dir, Duration::ZERO).unwrap();
+    let (cookie, csrf) = writer.test_session();
+    let state = AppState::new(sources, "test-hub", Vec::new(), Some(writer));
+    let app = router(state, Access::passkey_only());
+    (tmp, app, cookie, csrf)
+}
+
+#[tokio::test]
+async fn https_passkey_only_uses_host_cookie_emits_hsts_and_rejects_plain_cookie() {
+    use axum::http::header;
+
+    let origin = "https://hub.test";
+    let (_tmp, app, cookie, csrf) = passkey_hub(origin);
+    assert!(cookie.starts_with("__Host-mixtape="), "{cookie}");
+    let id = cookie.strip_prefix("__Host-mixtape=").unwrap();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()[header::STRICT_TRANSPORT_SECURITY],
+        "max-age=31536000"
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/")
+                .header(header::COOKIE, format!("mixtape={id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::SEE_OTHER,
+        "https://hub.test must reject Cookie: mixtape=<id>"
+    );
+
+    let res = app
+        .oneshot(
+            Request::post("/auth/signout")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        res.headers()[header::SET_COOKIE],
+        "__Host-mixtape=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"
+    );
+}
+
+#[tokio::test]
+async fn local_http_passkey_only_uses_plain_cookie_omits_hsts_and_rejects_host_cookie() {
+    use axum::http::header;
+
+    let origin = "http://localhost:7443";
+    let (_tmp, app, cookie, csrf) = passkey_hub(origin);
+    assert!(cookie.starts_with("mixtape="), "{cookie}");
+    let id = cookie.strip_prefix("mixtape=").unwrap();
+
+    let res = app
+        .clone()
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], "/signin?next=/");
+    assert!(
+        res.headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .is_none(),
+        "http://localhost:7443 must omit Strict-Transport-Security"
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .is_none()
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/")
+                .header(header::COOKIE, format!("__Host-mixtape={id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::SEE_OTHER,
+        "http://localhost:7443 must reject Cookie: __Host-mixtape=<id>"
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/settings")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&push_after_save=1")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], "/settings?flash=saved");
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/auth/signout")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        res.headers()[header::SET_COOKIE],
+        "mixtape=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+    );
+
+    let res = app
+        .oneshot(
+            Request::get("/")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], "/signin?next=/");
+}

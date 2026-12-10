@@ -1,8 +1,10 @@
 //! Passkey sign-in for writes (decision 0016).
 //!
 //! Reading needs only the owner's Tailscale login. Changing anything also needs a session
-//! from a passkey sign-in: a `__Host-` cookie (`Secure`, `HttpOnly`, `SameSite=Strict`), a CSRF
-//! token per session, and a request whose Origin is the hub's own.
+//! from a passkey sign-in: a `__Host-` cookie (`Secure`, `HttpOnly`, `SameSite=Strict`) on
+//! HTTPS hubs — or a plain `mixtape` cookie (`HttpOnly`, `SameSite=Strict`, no `Secure`)
+//! strictly on `http://localhost` hubs where Apple `WebKit` refuses `Secure` cookies over
+//! plain HTTP — a CSRF token per session, and a request whose Origin is the hub's own.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -15,7 +17,31 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use mixtape_signer::{PasskeyAuthentication, PasskeyRegistration};
 
 pub const COOKIE: &str = "__Host-mixtape";
+/// Session cookie name used ONLY on exact `http://localhost` / `http://localhost:<port>`
+/// hubs, where Apple `WebKit` (`WKWebView` / Safari) refuses `Secure` and `__Host-` cookies
+/// over plain HTTP.
+pub const LOCAL_COOKIE: &str = "mixtape";
 const SESSION_TTL: Duration = Duration::from_hours(24);
+
+/// Whether `origin` is an exact `http://localhost` or `http://localhost:<port>` origin
+/// (exact scheme `"http"` and exact host `"localhost"`, with no userinfo, path, query, or
+/// fragment). Returns `false` for all `https://` origins and everything else.
+#[must_use]
+pub fn is_local_http_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://localhost") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(port) = rest.strip_prefix(':') else {
+        return false;
+    };
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
 /// Default sensitive-action passkey verification window (24 hours).
 pub const VERIFY_TTL: Duration = Duration::from_hours(24);
 /// Default sensitive-action passkey verification window in seconds.
@@ -281,6 +307,9 @@ pub struct Auth {
     pub handoffs: crate::app_signin::Handoffs,
     /// Desktop app sensitive-action confirmations waiting for a browser passkey tap.
     pub confirm_handoffs: crate::app_signin::ConfirmHandoffs,
+    /// True (default) for HTTPS hubs (`__Host-mixtape`, `Secure`); false ONLY for
+    /// `http://localhost` hubs (`mixtape`, no `Secure`).
+    secure_cookie: bool,
     file: Option<crate::json_store::JsonFile>,
 }
 
@@ -308,6 +337,7 @@ impl Auth {
             limits: RateLimits::default(),
             handoffs: crate::app_signin::Handoffs::default(),
             confirm_handoffs: crate::app_signin::ConfirmHandoffs::default(),
+            secure_cookie: true,
             file: None,
         }
     }
@@ -362,7 +392,56 @@ impl Auth {
             limits: RateLimits::default(),
             handoffs: crate::app_signin::Handoffs::default(),
             confirm_handoffs: crate::app_signin::ConfirmHandoffs::default(),
+            secure_cookie: true,
             file: Some(file),
+        }
+    }
+
+    /// Configures whether session cookies require `Secure` and the `__Host-` prefix.
+    /// Defaults to `true`; pass `false` ONLY for exact `http://localhost` origins.
+    #[must_use]
+    pub const fn with_secure_cookie(mut self, secure: bool) -> Self {
+        self.secure_cookie = secure;
+        self
+    }
+
+    /// The session cookie name accepted and emitted by this hub (`__Host-mixtape` on HTTPS,
+    /// `mixtape` only on `http://localhost`).
+    #[must_use]
+    pub const fn cookie_name(&self) -> &'static str {
+        if self.secure_cookie {
+            COOKIE
+        } else {
+            LOCAL_COOKIE
+        }
+    }
+
+    /// Formats a `Set-Cookie` header value for session `id` matching this hub's transport.
+    #[must_use]
+    pub fn set_cookie(&self, id: &str) -> HeaderValue {
+        let raw = if self.secure_cookie {
+            format!(
+                "{COOKIE}={id}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
+                SESSION_TTL.as_secs()
+            )
+        } else {
+            format!(
+                "{LOCAL_COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+                SESSION_TTL.as_secs()
+            )
+        };
+        HeaderValue::from_str(&raw).unwrap_or_else(|_| HeaderValue::from_static(""))
+    }
+
+    /// Formats a `Set-Cookie` header value that clears this hub's session cookie.
+    #[must_use]
+    pub const fn clear_cookie(&self) -> HeaderValue {
+        if self.secure_cookie {
+            HeaderValue::from_static(
+                "__Host-mixtape=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0",
+            )
+        } else {
+            HeaderValue::from_static("mixtape=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
         }
     }
 
@@ -442,7 +521,7 @@ impl Auth {
     }
 
     pub fn sign_out(&self, headers: &HeaderMap) {
-        if let (Some(id), Ok(mut store)) = (cookie(headers), self.store.lock())
+        if let (Some(id), Ok(mut store)) = (cookie(headers, self.cookie_name()), self.store.lock())
             && store.sessions.remove(&stored_key(&id)).is_some()
         {
             self.save(&store);
@@ -494,7 +573,7 @@ impl Auth {
     /// The key and session behind this request's cookie, if it's live.
     #[must_use]
     pub fn session_with_key(&self, headers: &HeaderMap) -> Option<(String, Session)> {
-        let id = cookie(headers)?;
+        let id = cookie(headers, self.cookie_name())?;
         let key = stored_key(&id);
         let store = self.store.lock().ok()?;
         store
@@ -530,7 +609,7 @@ impl Auth {
 
     /// The session's one-time notice, which is then gone.
     pub fn take_notice(&self, headers: &HeaderMap) -> Option<String> {
-        let id = cookie(headers)?;
+        let id = cookie(headers, self.cookie_name())?;
         let mut store = self.store.lock().ok()?;
         let notice = store.sessions.get_mut(&stored_key(&id))?.notice.take()?;
         self.save(&store);
@@ -739,8 +818,8 @@ impl Auth {
     }
 }
 
-/// The session id from the request's cookie header.
-fn cookie(headers: &HeaderMap) -> Option<String> {
+/// The session id from the request's cookie header matching `name`.
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -748,27 +827,11 @@ fn cookie(headers: &HeaderMap) -> Option<String> {
         .flat_map(|v| v.split(';'))
         .find_map(|pair| {
             pair.trim()
-                .strip_prefix(COOKIE)?
+                .strip_prefix(name)?
                 .strip_prefix('=')
                 .map(str::to_owned)
         })
         .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-#[must_use]
-pub fn set_cookie(id: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!(
-        "{COOKIE}={id}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
-        SESSION_TTL.as_secs()
-    ))
-    .unwrap_or_else(|_| HeaderValue::from_static(""))
-}
-
-#[must_use]
-pub fn clear_cookie() -> HeaderValue {
-    HeaderValue::from_static(
-        "__Host-mixtape=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0",
-    )
 }
 
 /// True when the request comes from a page served by this hub.
@@ -1213,5 +1276,127 @@ mod tests {
         // After the window slides past, requests succeed again.
         std::thread::sleep(Duration::from_millis(25));
         assert!(limits.allow("a", 2, window));
+    }
+
+    #[test]
+    fn is_local_http_origin_matches_only_exact_http_localhost_origins() {
+        for ok in [
+            "http://localhost",
+            "http://localhost:80",
+            "http://localhost:7443",
+            "http://localhost:65535",
+        ] {
+            assert!(is_local_http_origin(ok), "should match {ok}");
+        }
+        for bad in [
+            "",
+            "https://localhost",
+            "https://localhost:7443",
+            "https://hub.test",
+            "https://hub.example.ts.net:7443",
+            "http://hub.test",
+            "http://127.0.0.1:7443",
+            "http://[::1]:7443",
+            "http://localhost/",
+            "http://localhost:7443/",
+            "http://localhost/path",
+            "http://localhost:7443/path",
+            "http://localhost?a=1",
+            "http://localhost#frag",
+            "http://localhost:7443?a=1",
+            "http://localhost:7443#frag",
+            "http://user@localhost:7443",
+            "http://user:pass@localhost:7443",
+            "http://localhost.evil.test",
+            "http://localhost.evil.test:7443",
+            "http://localhost@evil.test",
+            "http://localhost:",
+            "http://localhost:0",
+            "http://localhost:080",
+            "http://localhost:+7443",
+            "http://localhost:99999",
+            "http://localhost:abc",
+            "HTTP://localhost:7443",
+        ] {
+            assert!(!is_local_http_origin(bad), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn secure_and_local_cookies_are_strictly_isolated() {
+        let https_auth = Auth::new();
+        assert_eq!(https_auth.cookie_name(), COOKIE);
+        let https_id = https_auth.sign_in("k1", Some("hi".into()));
+        assert_eq!(
+            https_auth.set_cookie(&https_id).to_str().unwrap(),
+            format!(
+                "__Host-mixtape={https_id}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=86400"
+            )
+        );
+        assert_eq!(
+            https_auth.clear_cookie().to_str().unwrap(),
+            "__Host-mixtape=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"
+        );
+
+        let mut secure_hdr = HeaderMap::new();
+        secure_hdr.insert(
+            header::COOKIE,
+            format!("{COOKIE}={https_id}").parse().unwrap(),
+        );
+        let mut plain_hdr = HeaderMap::new();
+        plain_hdr.insert(
+            header::COOKIE,
+            format!("{LOCAL_COOKIE}={https_id}").parse().unwrap(),
+        );
+        assert!(https_auth.session(&secure_hdr).is_some());
+        assert!(
+            https_auth.session(&plain_hdr).is_none(),
+            "HTTPS auth must never accept insecure mixtape= cookie"
+        );
+        assert!(https_auth.session_key(&plain_hdr).is_none());
+        assert!(https_auth.take_notice(&plain_hdr).is_none());
+        https_auth.sign_out(&plain_hdr);
+        assert!(
+            https_auth.session(&secure_hdr).is_some(),
+            "sign_out with wrong cookie name must not affect live session"
+        );
+        assert_eq!(https_auth.take_notice(&secure_hdr).as_deref(), Some("hi"));
+        https_auth.sign_out(&secure_hdr);
+        assert!(https_auth.session(&secure_hdr).is_none());
+
+        let local_auth = Auth::new().with_secure_cookie(false);
+        assert_eq!(local_auth.cookie_name(), LOCAL_COOKIE);
+        let local_id = local_auth.sign_in("k2", Some("local-hi".into()));
+        assert_eq!(
+            local_auth.set_cookie(&local_id).to_str().unwrap(),
+            format!("mixtape={local_id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400")
+        );
+        assert_eq!(
+            local_auth.clear_cookie().to_str().unwrap(),
+            "mixtape=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+        );
+
+        let mut local_plain_hdr = HeaderMap::new();
+        local_plain_hdr.insert(
+            header::COOKIE,
+            format!("{LOCAL_COOKIE}={local_id}").parse().unwrap(),
+        );
+        let mut local_host_hdr = HeaderMap::new();
+        local_host_hdr.insert(
+            header::COOKIE,
+            format!("{COOKIE}={local_id}").parse().unwrap(),
+        );
+        assert!(local_auth.session(&local_plain_hdr).is_some());
+        assert!(
+            local_auth.session(&local_host_hdr).is_none(),
+            "local HTTP auth must reject __Host-mixtape= cookie"
+        );
+        assert!(local_auth.session_key(&local_host_hdr).is_none());
+        assert_eq!(
+            local_auth.take_notice(&local_plain_hdr).as_deref(),
+            Some("local-hi")
+        );
+        local_auth.sign_out(&local_plain_hdr);
+        assert!(local_auth.session(&local_plain_hdr).is_none());
     }
 }

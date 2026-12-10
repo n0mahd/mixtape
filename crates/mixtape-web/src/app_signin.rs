@@ -300,7 +300,7 @@ pub(crate) async fn poll(
             let id = w.auth.sign_in(&credential, None);
             let mut res = Json(serde_json::json!({ "next": next })).into_response();
             res.headers_mut()
-                .insert(header::SET_COOKIE, auth::set_cookie(&id));
+                .insert(header::SET_COOKIE, w.auth.set_cookie(&id));
             Ok(res)
         }
     }

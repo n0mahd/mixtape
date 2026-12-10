@@ -972,6 +972,10 @@ fn auth_settings_routes() -> Router<AppState> {
 /// Builds the hub's router.
 pub fn router(mut state: AppState, access: Access) -> Router {
     state.passkey_only = access.is_passkey_only();
+    let emit_hsts = !state
+        .writer
+        .as_ref()
+        .is_some_and(|w| auth::is_local_http_origin(w.origin()));
     let gate = Arc::new(Gate {
         access,
         state: state.clone(),
@@ -1040,7 +1044,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .layer(compress::layer())
         .layer(middleware::from_fn(compress::gate))
         .layer(middleware::from_fn_with_state(gate, require_login))
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(emit_hsts, security_headers))
 }
 
 /// The router as tests use it: every request arrives as if `tailscale serve` (a stand-in
@@ -1163,7 +1167,7 @@ img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; 
 const CSP_FRAMES_SELF: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
 img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'";
 
-async fn security_headers(req: Request, next: Next) -> Response {
+async fn security_headers(State(emit_hsts): State<bool>, req: Request, next: Next) -> Response {
     // Built-in files set their own caching (`assets`); everything else is never stored.
     let is_static = req.uri().path().starts_with("/static/") || req.uri().path() == "/sw.js";
     let mut res = next.run(req).await;
@@ -1211,12 +1215,14 @@ async fn security_headers(req: Request, next: Next) -> Response {
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
     );
-    // The hub is reached only over HTTPS (`tailscale serve`); a browser that has seen it
-    // once never tries plain HTTP for a year. Browsers ignore it on plain HTTP.
-    h.insert(
-        header::STRICT_TRANSPORT_SECURITY,
-        HeaderValue::from_static("max-age=31536000"),
-    );
+    if emit_hsts {
+        // The hub is reached over HTTPS; a browser that has seen it once never tries plain
+        // HTTP for a year. Omitted on `http://localhost` local hubs.
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
     // A blob an artifact names never changes, so it keeps its own caching
     // (`artifacts_api`).
     let immutable = res.extensions().get::<artifacts_api::Immutable>().is_some();
