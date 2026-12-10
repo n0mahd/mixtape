@@ -14,9 +14,10 @@ use crate::common::{Key, World, exists, link, snapshot};
 use mixtape_client::builtin_dream::{self, NAME};
 use mixtape_client::config::{ArtifactsConfig, Config, CookiesConfig, Paths};
 use mixtape_client::dream::{
-    self, CHECK_THROTTLE_SECS, FAILURE_BACKOFF_SECS, MAX_SCAN_ENTRIES_PER_ROOT, MaybeOutcome,
-    build_command, claim_spawn_slot, count_recent_sessions, execute_agent, in_backoff, maybe_with,
-    record_attempt, run_pass_with,
+    self, AGY_DREAM_ALLOW_TOOLS, CHECK_THROTTLE_SECS, FAILURE_BACKOFF_SECS,
+    MAX_SCAN_ENTRIES_PER_ROOT, MaybeOutcome, agy_dream_settings_json, build_command,
+    build_command_for_home, claim_spawn_slot, count_recent_sessions, execute_agent, in_backoff,
+    maybe_with, record_attempt, run_pass_with,
 };
 use mixtape_core::dream::{
     DREAM_FILE, DreamAgent, DreamCadence, DreamMode, DreamRunReport, DreamStatus,
@@ -27,6 +28,7 @@ use mixtape_core::dream::{
 struct MockHub {
     base_url: String,
     token: String,
+    status: Arc<Mutex<DreamStatus>>,
     reports: Arc<Mutex<Vec<DreamRunReport>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -67,10 +69,19 @@ impl MockHub {
         Self {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
             token: expected_token,
+            status: status_arc,
             reports: reports_arc,
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn set_last_run(&self, report: DreamRunReport) {
+        let mut st = self.status.lock().unwrap();
+        if report.ok && report.mode == DreamMode::Deep {
+            st.last_deep_at = Some(report.at);
+        }
+        st.last_run = Some(report);
     }
 
     fn reports(&self) -> Vec<DreamRunReport> {
@@ -442,7 +453,10 @@ fn allowlisted_agent_commands_have_exact_argv_and_no_shell() {
     assert_eq!(build_command(DreamAgent::Antigravity, p).program, "agy");
     assert_eq!(
         build_command(DreamAgent::Antigravity, p).args,
-        [format!("--print={p}")]
+        [
+            format!("--settings={}", agy_dream_settings_json(None)),
+            format!("--print={p}"),
+        ]
     );
 
     assert_eq!(build_command(DreamAgent::Gemini, p).program, "gemini");
@@ -704,4 +718,385 @@ fn spawn_throttle_limits_idle_checks_to_15_minutes() {
         now + CHECK_THROTTLE_SECS,
         path_override
     ));
+}
+
+// ---------------------------------------------------------------- 6. Antigravity headless permissions & fail-closed exit-0
+
+#[test]
+fn agy_headless_command_grants_least_privilege_and_preserves_user_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let settings_dir = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&settings_dir).unwrap();
+    let settings_path = settings_dir.join("settings.json");
+    let user_settings = r#"{
+  "apiKey": "never-leak-this-value",
+  "permissions": {
+    "allow": ["mcp(other/status)"],
+    "deny": ["mcp(mixtape/delete_skill)", "mcp(mixtape/bring_in)"],
+    "ask": ["run_command"]
+  }
+}"#;
+    fs::write(&settings_path, user_settings).unwrap();
+
+    // Verify build_command_for_home produces the expected least-privilege --settings JSON.
+    let cmd = build_command_for_home(DreamAgent::Antigravity, "dream now", Some(home));
+    assert_eq!(cmd.program, "agy");
+    assert_eq!(cmd.args.len(), 2);
+    let settings_arg = cmd.args[0]
+        .strip_prefix("--settings=")
+        .expect("first arg must be --settings=<json>");
+    assert_eq!(cmd.args[1], "--print=dream now");
+    assert!(
+        !settings_arg.contains("never-leak-this-value"),
+        "must not leak user settings outside permissions"
+    );
+
+    let parsed: serde_json::Value = serde_json::from_str(settings_arg).unwrap();
+    let allow: Vec<&str> = parsed["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let deny: Vec<&str> = parsed["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let ask: Vec<&str> = parsed["permissions"]["ask"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    assert!(allow.contains(&"mcp(other/status)"));
+    assert!(allow.contains(&"mcp(mixtape/mixtape_status)"));
+    assert!(allow.contains(&"mcp(mixtape/upsert_memory)"));
+    assert!(
+        !allow.contains(&"mcp(mixtape/bring_in)"),
+        "explicit user deny must not be overridden"
+    );
+    for forbidden in [
+        "mcp(mixtape/*)",
+        "mcp(mixtape/upsert_skill)",
+        "mcp(mixtape/upsert_instruction)",
+        "mcp(mixtape/delete_skill)",
+        "mcp(mixtape/request_secret_link)",
+    ] {
+        assert!(
+            !allow.contains(&forbidden),
+            "{forbidden} must not be allowed"
+        );
+    }
+    assert_eq!(deny, ["mcp(mixtape/delete_skill)", "mcp(mixtape/bring_in)"]);
+    assert_eq!(ask, ["run_command"]);
+
+    // Verify execute_agent passes that exact --settings arg to `agy` and never mutates disk.
+    let bin_dir = home.join("fake-bin");
+    let captured = home.join("captured-args.txt");
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"Dreamed cleanly\"\n",
+            captured.display()
+        ),
+    );
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let res = execute_agent(
+        DreamAgent::Antigravity,
+        "dream now",
+        home,
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(res.ok, "{}", res.summary);
+    assert_eq!(res.summary, "Dreamed cleanly");
+    let argv_dump = fs::read_to_string(&captured).unwrap();
+    assert_eq!(
+        argv_dump,
+        format!("--settings={settings_arg}\n--print=dream now\n")
+    );
+    assert_eq!(
+        fs::read_to_string(&settings_path).unwrap(),
+        user_settings,
+        "settings.json must remain untouched on disk"
+    );
+
+    // Base (no user settings) includes every tool in AGY_DREAM_ALLOW_TOOLS.
+    let base: serde_json::Value = serde_json::from_str(&agy_dream_settings_json(None)).unwrap();
+    let base_allow: Vec<&str> = base["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(base_allow, AGY_DREAM_ALLOW_TOOLS);
+}
+
+#[test]
+fn exit_zero_agy_soft_denial_fails_closed_retains_backoff_and_keeps_last_dream_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let t_prev = 1_700_000_000u64;
+    let t_fail = t_prev + 3600;
+
+    let hub = MockHub::start(
+        "tok-agy-fail",
+        DreamStatus {
+            enabled: true,
+            cadence: DreamCadence::Sessions,
+            session_threshold: 1,
+            deep_interval_days: 30,
+            machine: Some("box".to_owned()),
+            agent: Some(DreamAgent::Antigravity),
+            last_run: Some(DreamRunReport {
+                at: t_prev,
+                machine: "box".to_owned(),
+                agent: DreamAgent::Antigravity,
+                mode: DreamMode::Deep,
+                ok: true,
+                summary: "Prior good run".to_owned(),
+                sessions_scanned: 3,
+                notes_before: None,
+                notes_after: None,
+            }),
+            last_deep_at: Some(t_prev),
+        },
+    );
+    save_paired_config(&paths, &hub, "box");
+    write_signed_dream_toml(
+        &paths,
+        "enabled = true\ncadence = \"sessions\"\nsession_threshold = 1\nmachine = \"box\"\nagent = \"antigravity\"\n",
+    );
+    write_file_with_mtime(
+        &paths
+            .home
+            .join(".gemini/antigravity-cli/brain/s1/.system_generated/logs/transcript.jsonl"),
+        b"{}\n",
+        t_prev + 100,
+    );
+
+    let bin_dir = tmp.path().join("fake-bin");
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        "#!/bin/sh\necho 'jetski: no output produced — a tool required the \"mcp\" permission (headless mode cannot prompt for it)' >&2\nexit 0\n",
+    );
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let MaybeOutcome::Ran(failed) = maybe_with(
+        &paths,
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+        || t_fail,
+    )
+    .unwrap() else {
+        panic!("expected scheduled agy pass to run");
+    };
+    assert!(!failed.report.ok, "exit 0 + empty stdout must fail closed");
+    assert!(failed.report_posted);
+    assert!(
+        failed
+            .report
+            .summary
+            .starts_with("Dream agent was denied a required headless permission."),
+        "{}",
+        failed.report.summary
+    );
+    assert!(
+        failed.report.summary.contains("jetski: no output produced"),
+        "{}",
+        failed.report.summary
+    );
+    assert!(in_backoff(&paths.dream_last_attempt, t_fail + 60));
+
+    hub.set_last_run(failed.report);
+    assert_eq!(
+        maybe_with(
+            &paths,
+            Duration::from_secs(10),
+            Some(OsStr::new(&path_env)),
+            || t_fail + 60,
+        )
+        .unwrap(),
+        MaybeOutcome::SkippedBackoff
+    );
+
+    // After backoff expires, effective_last_dream_at must still be `t_prev` (NOT `t_fail`),
+    // so the session at `t_prev + 100` is still counted and triggers a retry.
+    write_fake_bin(&bin_dir, "agy", "#!/bin/sh\necho \"Recovered cleanly\"\n");
+    let MaybeOutcome::Ran(recovered) = maybe_with(
+        &paths,
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+        || t_fail + FAILURE_BACKOFF_SECS,
+    )
+    .unwrap() else {
+        panic!("expected retry after backoff because effective_last_dream_at did not advance");
+    };
+    assert!(recovered.report.ok, "{}", recovered.report.summary);
+    assert_eq!(recovered.report.sessions_scanned, 1);
+    assert_eq!(recovered.report.summary, "Recovered cleanly");
+    assert!(!paths.dream_last_attempt.exists());
+}
+
+#[test]
+fn exit_zero_empty_stdout_and_partial_stdout_soft_denial_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("fake-bin");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Antigravity stderr soft-denial WITH partial stdout must still fail closed (`ok == false`).
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        "#!/bin/sh\necho \"Partial output before denial\"\necho 'headless mode cannot prompt for mcp permission' >&2\nexit 0\n",
+    );
+    let partial = execute_agent(
+        DreamAgent::Antigravity,
+        "test",
+        tmp.path(),
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(
+        !partial.ok,
+        "partial stdout + agy soft-denial must be ok=false"
+    );
+    assert_eq!(partial.exit_code, Some(0));
+    assert!(
+        partial
+            .summary
+            .starts_with("Dream agent was denied a required headless permission."),
+        "{}",
+        partial.summary
+    );
+
+    // Non-Antigravity agent exiting 0 with empty stdout + stderr diagnostic must also fail closed.
+    write_fake_bin(
+        &bin_dir,
+        "pi",
+        "#!/bin/sh\necho 'unexpected silent abort' >&2\nexit 0\n",
+    );
+    let silent = execute_agent(
+        DreamAgent::Pi,
+        "test",
+        tmp.path(),
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(
+        !silent.ok,
+        "exit 0 + empty stdout must be ok=false for all agents"
+    );
+    assert_eq!(silent.exit_code, Some(0));
+    assert!(
+        silent
+            .summary
+            .starts_with("Dream agent exited 0 without producing output."),
+        "{}",
+        silent.summary
+    );
+    assert!(
+        silent.summary.contains("unexpected silent abort"),
+        "{}",
+        silent.summary
+    );
+}
+
+#[test]
+fn ansi_and_control_output_cannot_bypass_empty_or_denial_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("fake-bin");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // ANSI/control-only stdout with exit 0 must NOT bypass empty_stdout detection.
+    write_fake_bin(
+        &bin_dir,
+        "pi",
+        "#!/bin/sh\nprintf '\\033[?25l\\033[0m\\n'\nprintf '\\033]0;title\\007'\nexit 0\n",
+    );
+    let ansi_only = execute_agent(
+        DreamAgent::Pi,
+        "test",
+        tmp.path(),
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(
+        !ansi_only.ok,
+        "exit 0 + ANSI-only stdout must fail closed (`ok == false`)"
+    );
+    assert_eq!(
+        ansi_only.summary,
+        "Dream agent exited 0 without producing output."
+    );
+
+    // Colorized Antigravity stderr soft-denial must still be caught, and ANSI-only stderr
+    // must not hide non-empty stdout failure diagnostics.
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        "#!/bin/sh\necho 'Partial stdout'\nprintf '\\033[31mjetski:\\033[0m no output produced\\n' >&2\nexit 0\n",
+    );
+    let color_denied = execute_agent(
+        DreamAgent::Antigravity,
+        "test",
+        tmp.path(),
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(!color_denied.ok);
+    assert!(
+        color_denied
+            .summary
+            .starts_with("Dream agent was denied a required headless permission."),
+        "{}",
+        color_denied.summary
+    );
+
+    write_fake_bin(
+        &bin_dir,
+        "pi",
+        "#!/bin/sh\necho 'stdout failure reason'\nprintf '\\033[0m\\n' >&2\nexit 1\n",
+    );
+    let ansi_err = execute_agent(
+        DreamAgent::Pi,
+        "test",
+        tmp.path(),
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+    )
+    .unwrap();
+    assert!(!ansi_err.ok);
+    assert!(
+        ansi_err.summary.contains("stdout failure reason"),
+        "ANSI-only stderr must not hide stdout failure diagnostics: {}",
+        ansi_err.summary
+    );
 }

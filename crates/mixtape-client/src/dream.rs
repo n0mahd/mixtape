@@ -20,10 +20,10 @@
 //!   [`mixtape_core::dream::sanitize_summary`], and truncates summaries to `<= 4000` bytes
 //!   on a UTF-8 char boundary before posting to `<hub>/api/dream/report`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -33,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime};
 use mixtape_core::dream::{
     DreamAgent, DreamCadence, DreamConfig, DreamMode, DreamRunReport, DreamStatus,
 };
+use serde::Serialize;
 
 use crate::config::{Config, Paths};
 use crate::{builtin_dream, fsx, http, release};
@@ -364,11 +365,191 @@ pub const fn executable_name(agent: DreamAgent) -> &'static str {
     }
 }
 
+/// Maximum bytes read from `~/.gemini/antigravity-cli/settings.json` when preserving
+/// existing Antigravity permission rules (`256 KiB`).
+const MAX_AGY_SETTINGS_BYTES: u64 = 256 * 1024;
+
+/// Least-privilege Mixtape MCP tools granted session-only to headless Antigravity (`agy`)
+/// during Memory Dreaming (matching `assets/dream-skill/SKILL.md`: read-only hub tools plus
+/// `upsert_memory` and `bring_in` only — never `mcp(mixtape/*)` or skill/instruction/secret
+/// mutation tools).
+pub const AGY_DREAM_ALLOW_TOOLS: &[&str] = &[
+    // Read tools
+    "mcp(mixtape/mixtape_status)",
+    "mcp(mixtape/list_memory)",
+    "mcp(mixtape/read_memory)",
+    "mcp(mixtape/list_proposals)",
+    "mcp(mixtape/list_review_items)",
+    "mcp(mixtape/list_instructions)",
+    "mcp(mixtape/read_instruction)",
+    "mcp(mixtape/list_skills)",
+    "mcp(mixtape/read_skill)",
+    "mcp(mixtape/list_machines)",
+    "mcp(mixtape/list_mcp_servers)",
+    "mcp(mixtape/list_hooks)",
+    "mcp(mixtape/read_hook)",
+    "mcp(mixtape/list_subagents)",
+    "mcp(mixtape/read_subagent)",
+    // Write tools (memory + outside-note import only)
+    "mcp(mixtape/upsert_memory)",
+    "mcp(mixtape/bring_in)",
+];
+
+#[derive(Default)]
+struct UserAgyPermissions {
+    allow: Vec<String>,
+    deny: Vec<String>,
+    ask: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct AgySessionSettings {
+    permissions: AgySessionPermissions,
+}
+
+#[derive(Serialize)]
+struct AgySessionPermissions {
+    allow: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    deny: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ask: Vec<String>,
+}
+
+fn push_unique_strings(
+    dst: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    value: Option<&serde_json::Value>,
+) {
+    let Some(items) = value.and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    for item in items {
+        if let Some(s) = item.as_str()
+            && seen.insert(s.to_owned())
+        {
+            dst.push(s.to_owned());
+        }
+    }
+}
+
+/// Safely reads ONLY `permissions.{allow,deny,ask}` from `<home>/.gemini/antigravity-cli/settings.json`
+/// if it exists as a regular non-symlink file within [`MAX_AGY_SETTINGS_BYTES`].
+/// Never mutates disk and never reads or returns settings outside `permissions`.
+fn read_user_agy_permissions(home: &Path) -> UserAgyPermissions {
+    let gemini_dir = home.join(".gemini");
+    if !is_real_dir(&gemini_dir) {
+        return UserAgyPermissions::default();
+    }
+    let agy_dir = gemini_dir.join("antigravity-cli");
+    if !is_real_dir(&agy_dir) {
+        return UserAgyPermissions::default();
+    }
+    let settings_path = agy_dir.join("settings.json");
+    let Ok(meta) = fs::symlink_metadata(&settings_path) else {
+        return UserAgyPermissions::default();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_AGY_SETTINGS_BYTES {
+        return UserAgyPermissions::default();
+    }
+    let Ok(file) = File::open(&settings_path) else {
+        return UserAgyPermissions::default();
+    };
+    let (Ok(opened), Ok(on_disk)) = (file.metadata(), fs::symlink_metadata(&settings_path)) else {
+        return UserAgyPermissions::default();
+    };
+    if !opened.is_file()
+        || on_disk.file_type().is_symlink()
+        || opened.dev() != on_disk.dev()
+        || opened.ino() != on_disk.ino()
+        || opened.len() > MAX_AGY_SETTINGS_BYTES
+    {
+        return UserAgyPermissions::default();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_AGY_SETTINGS_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || (bytes.len() as u64) > MAX_AGY_SETTINGS_BYTES
+    {
+        return UserAgyPermissions::default();
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return UserAgyPermissions::default();
+    };
+    let Some(perms) = root
+        .get("permissions")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return UserAgyPermissions::default();
+    };
+
+    let mut out = UserAgyPermissions::default();
+    let mut allow_seen = HashSet::new();
+    let mut deny_seen = HashSet::new();
+    let mut ask_seen = HashSet::new();
+    push_unique_strings(&mut out.allow, &mut allow_seen, perms.get("allow"));
+    push_unique_strings(&mut out.deny, &mut deny_seen, perms.get("deny"));
+    push_unique_strings(&mut out.ask, &mut ask_seen, perms.get("ask"));
+    out
+}
+
+/// Builds the session-only `--settings` JSON payload for headless Antigravity (`agy`),
+/// unioning [`AGY_DREAM_ALLOW_TOOLS`] into `permissions.allow` while preserving any
+/// existing user `permissions.{allow,deny,ask}` from `<home>/.gemini/antigravity-cli/settings.json`
+/// without weakening `deny` or `ask` and without leaking any settings outside `permissions`.
+#[must_use]
+pub fn agy_dream_settings_json(home: Option<&Path>) -> String {
+    let user = home.map_or_default(read_user_agy_permissions);
+    let blocked: HashSet<&str> = user
+        .deny
+        .iter()
+        .chain(user.ask.iter())
+        .map(String::as_str)
+        .collect();
+
+    let mut allow = Vec::with_capacity(user.allow.len() + AGY_DREAM_ALLOW_TOOLS.len());
+    let mut seen = HashSet::with_capacity(user.allow.len() + AGY_DREAM_ALLOW_TOOLS.len());
+    for entry in user.allow {
+        if seen.insert(entry.clone()) {
+            allow.push(entry);
+        }
+    }
+    for &tool in AGY_DREAM_ALLOW_TOOLS {
+        if !blocked.contains(tool) && seen.insert(tool.to_owned()) {
+            allow.push(tool.to_owned());
+        }
+    }
+
+    let settings = AgySessionSettings {
+        permissions: AgySessionPermissions {
+            allow,
+            deny: user.deny,
+            ask: user.ask,
+        },
+    };
+    serde_json::to_string(&settings)
+        .unwrap_or_else(|_| r#"{"permissions":{"allow":[]}}"#.to_owned())
+}
+
 /// Maps `agent` to its hardcoded executable name and fixed argument vector, terminating
 /// options (`--`, `--print=...`, or `--prompt=...`) so prompts can never be parsed as flags.
 /// Never invokes a shell.
 #[must_use]
 pub fn build_command(agent: DreamAgent, prompt: &str) -> AgentCommand {
+    build_command_for_home(agent, prompt, None)
+}
+
+/// Maps `agent` to its allowlisted executable and argument vector, optionally reading
+/// `<home>/.gemini/antigravity-cli/settings.json` (read-only) to preserve user `permissions`
+/// when building Antigravity's session-only `--settings=<json>` flag.
+#[must_use]
+pub fn build_command_for_home(
+    agent: DreamAgent,
+    prompt: &str,
+    home: Option<&Path>,
+) -> AgentCommand {
     match agent {
         DreamAgent::ClaudeCode => AgentCommand {
             program: "claude",
@@ -389,10 +570,16 @@ pub fn build_command(agent: DreamAgent, prompt: &str) -> AgentCommand {
             program: "opencode",
             args: vec!["run".to_owned(), "--".to_owned(), prompt.to_owned()],
         },
-        DreamAgent::Antigravity => AgentCommand {
-            program: "agy",
-            args: vec![format!("--print={prompt}")],
-        },
+        DreamAgent::Antigravity => {
+            let settings_json = agy_dream_settings_json(home);
+            AgentCommand {
+                program: "agy",
+                args: vec![
+                    format!("--settings={settings_json}"),
+                    format!("--print={prompt}"),
+                ],
+            }
+        }
         DreamAgent::Gemini => AgentCommand {
             program: "gemini",
             args: vec![format!("--prompt={prompt}")],
@@ -429,9 +616,37 @@ pub fn agent_in_path(agent: DreamAgent) -> bool {
     find_in_path_env(executable_name(agent), std::env::var_os("PATH").as_deref()).is_some()
 }
 
+/// Formats a Unix timestamp (seconds since `1970-01-01T00:00:00Z`) as `YYYY-MM-DD` (UTC).
+#[must_use]
+fn utc_date_ymd(unix_secs: u64) -> String {
+    let z = i64::try_from(unix_secs / 86_400).unwrap_or(0) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 /// Builds the prompt handed to the headless agent for one dreaming pass.
 #[must_use]
 pub fn build_prompt(mode: DreamMode, sessions_scanned: u32) -> String {
+    build_prompt_with_context(mode, sessions_scanned, None, None)
+}
+
+/// Builds the dreaming prompt with optional deterministic host and UTC date context so
+/// headless passes do not need shell commands to look up hostname or date.
+#[must_use]
+pub fn build_prompt_with_context(
+    mode: DreamMode,
+    sessions_scanned: u32,
+    machine: Option<&str>,
+    now_unix: Option<u64>,
+) -> String {
     let scope_hint = match mode {
         DreamMode::Light => {
             "Run a Light pass: focus on the last 7-14 days of recent agent sessions, pending proposals, and outside notes without re-auditing unchanged historical notes."
@@ -440,12 +655,29 @@ pub fn build_prompt(mode: DreamMode, sessions_scanned: u32) -> String {
             "Run a Deep pass: audit the full memory store across global, host, and project tiers, verify durable claims against live repositories/machine state where accessible, prune stale notes, merge fragments, and refresh indexes."
         }
     };
+    let mut context_parts = Vec::new();
+    if let Some(m) = machine
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.chars().any(char::is_control))
+    {
+        context_parts.push(format!("machine `{m}`"));
+    }
+    if let Some(ts) = now_unix {
+        context_parts.push(format!("UTC date `{}`", utc_date_ymd(ts)));
+    }
+    let context_line = if context_parts.is_empty() {
+        String::new()
+    } else {
+        format!("Context: {}.\n", context_parts.join(", "))
+    };
     format!(
         "Run a Mixtape Memory Dreaming pass in {mode_name} mode following the `dream` skill.\n\
          {scope_hint}\n\
+         {context_line}\
          Local recent sessions detected since the last pass: {sessions_scanned}.\n\
          Invariants:\n\
          - Use the `mixtape` MCP server (or `mxtp` CLI) for all hub writes; never edit read-only synced copies.\n\
+         - Use `read_file` and the `mixtape` MCP tools directly; avoid running shell commands (for example to check hostname, date, or files) because headless passes do not grant shell execution.\n\
          - Promote only owner- or agent-verified facts; never store secrets or fast-drifting code state.\n\
          - Never silently rewrite `AGENTS.md` or `SKILL.md`; list any suggested upgrades as proposals in your final summary.\n\
          End with a concise plain-text summary (mode, sessions scanned, memory changes, index hygiene, and any proposed upgrades).",
@@ -679,7 +911,7 @@ pub fn execute_agent(
     timeout: Duration,
     path_override: Option<&OsStr>,
 ) -> Result<ExecResult, String> {
-    let spec = build_command(agent, prompt);
+    let spec = build_command_for_home(agent, prompt, Some(cwd));
     let mut cmd = if let Some(path_env) = path_override {
         let resolved = find_in_path_env(spec.program, Some(path_env)).ok_or_else(|| {
             format!(
@@ -756,15 +988,26 @@ pub fn execute_agent(
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
 
-    let ok = !timed_out && status.is_some_and(|s| s.success());
+    // Strip ANSI escape sequences and control characters across the full rolling-tail
+    // capture (before the 4000-byte summary truncation) so ANSI/control-only stdout cannot
+    // masquerade as output, colorized stderr cannot evade soft-denial checks, and
+    // ANSI-only stderr cannot shadow stdout failure diagnostics.
+    let stdout_clean = mixtape_core::dream::sanitize_summary(&stdout_text, MAX_CAPTURE_BYTES);
+    let stderr_clean = mixtape_core::dream::sanitize_summary(&stderr_text, MAX_CAPTURE_BYTES);
+
+    let exited_ok = !timed_out && status.is_some_and(|s| s.success());
+    let empty_stdout = stdout_clean.is_empty();
+    let agy_denied = agent == DreamAgent::Antigravity && agy_stderr_soft_denied(&stderr_clean);
+    let ok = exited_ok && !empty_stdout && !agy_denied;
     let exit_code = status.and_then(|s| s.code());
     let raw_summary = format_exec_summary(
         ok,
         timed_out,
+        agy_denied,
         exit_code,
         timeout,
-        &stdout_text,
-        &stderr_text,
+        &stdout_clean,
+        &stderr_clean,
     );
 
     Ok(ExecResult {
@@ -775,9 +1018,19 @@ pub fn execute_agent(
     })
 }
 
+/// Detects Antigravity (`agy`) headless permission soft-denial markers on `stderr`
+/// after stripping ANSI escape sequences and control characters across the full input.
+fn agy_stderr_soft_denied(stderr_text: &str) -> bool {
+    let clean = mixtape_core::dream::sanitize_summary(stderr_text, stderr_text.len());
+    let lower = clean.to_ascii_lowercase();
+    lower.contains("jetski: no output produced")
+        || lower.contains("headless mode cannot prompt for")
+}
+
 fn format_exec_summary(
     ok: bool,
     timed_out: bool,
+    agy_denied: bool,
     exit_code: Option<i32>,
     timeout: Duration,
     stdout_text: &str,
@@ -800,18 +1053,17 @@ fn format_exec_summary(
             )
         }
     } else if ok {
-        if !out_trim.is_empty() {
-            out_trim.to_owned()
-        } else if !err_trim.is_empty() {
-            err_trim.to_owned()
-        } else {
-            "Dream pass completed.".to_owned()
-        }
+        out_trim.to_owned()
     } else {
-        let head = exit_code.map_or_else(
-            || "Dream agent terminated by signal.".to_owned(),
-            |code| format!("Dream agent exited with status {code}."),
-        );
+        let head = if agy_denied {
+            "Dream agent was denied a required headless permission.".to_owned()
+        } else {
+            match exit_code {
+                Some(0) => "Dream agent exited 0 without producing output.".to_owned(),
+                Some(code) => format!("Dream agent exited with status {code}."),
+                None => "Dream agent terminated by signal.".to_owned(),
+            }
+        };
         if detail.is_empty() {
             head
         } else {
@@ -1049,7 +1301,12 @@ pub fn run_pass_with(
     let Some(_lock) = acquire_lock(&paths.dream_lock)? else {
         return Err("another dream pass is already running on this machine".to_owned());
     };
-    let prompt = build_prompt(mode, sessions_scanned);
+    let prompt = build_prompt_with_context(
+        mode,
+        sessions_scanned,
+        Some(&config.machine),
+        Some(now_fn()),
+    );
     let exec = execute_agent(agent, &prompt, &paths.home, timeout, path_override)?;
     let report = DreamRunReport {
         at: now_fn(),
@@ -1106,8 +1363,9 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
         .mode
         .unwrap_or_else(|| policy.recommended_mode(now, last_deep_at));
     let sessions_scanned = count_recent_sessions(&paths.home, last_dream_at.unwrap_or(0));
-    let prompt = build_prompt(mode, sessions_scanned);
-    let cmd = build_command(agent, &prompt);
+    let prompt =
+        build_prompt_with_context(mode, sessions_scanned, Some(&config.machine), Some(now));
+    let cmd = build_command_for_home(agent, &prompt, Some(&paths.home));
 
     if opts.dry_run {
         println!("Dry run (no agent invoked, no report posted):");
@@ -1253,7 +1511,7 @@ pub fn maybe_with(
     record_attempt(&paths.dream_last_attempt, now)?;
 
     let mode = policy.recommended_mode(now, status.last_deep_at);
-    let prompt = build_prompt(mode, sessions);
+    let prompt = build_prompt_with_context(mode, sessions, Some(&config.machine), Some(now));
     let exec = match execute_agent(agent, &prompt, &paths.home, timeout, path_override) {
         Ok(res) => res,
         Err(e) => ExecResult {
@@ -1452,7 +1710,10 @@ mod tests {
             build_command(DreamAgent::Antigravity, prompt),
             AgentCommand {
                 program: "agy",
-                args: vec![format!("--print={prompt}")],
+                args: vec![
+                    format!("--settings={}", agy_dream_settings_json(None)),
+                    format!("--print={prompt}"),
+                ],
             }
         );
         assert_eq!(
@@ -1852,5 +2113,291 @@ mod tests {
         std::os::unix::fs::symlink(&outside_subagents, s3_sub.join("workflows")).unwrap();
 
         assert_eq!(count_recent_sessions(home, 0), 0);
+    }
+
+    #[test]
+    fn agy_dream_settings_grants_least_privilege_allowlist_only() {
+        let json = agy_dream_settings_json(None);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let top = parsed.as_object().unwrap();
+        assert_eq!(top.len(), 1, "must contain only `permissions`: {json}");
+
+        let perms = top["permissions"].as_object().unwrap();
+        assert!(!perms.contains_key("deny"));
+        assert!(!perms.contains_key("ask"));
+
+        let allow: Vec<&str> = perms["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(allow, AGY_DREAM_ALLOW_TOOLS);
+        assert_eq!(allow.len(), 17);
+
+        for forbidden in [
+            "mcp(mixtape/*)",
+            "mcp(mixtape/upsert_skill)",
+            "mcp(mixtape/delete_skill)",
+            "mcp(mixtape/set_skill_placement)",
+            "mcp(mixtape/set_skill_agents)",
+            "mcp(mixtape/add_skill_from_github)",
+            "mcp(mixtape/upsert_instruction)",
+            "mcp(mixtape/request_secret_link)",
+            "mcp(mixtape/upsert_subagent)",
+            "mcp(mixtape/delete_subagent)",
+            "run_command",
+        ] {
+            assert!(
+                !allow.contains(&forbidden),
+                "forbidden tool {forbidden} must not be allowed"
+            );
+        }
+        assert!(!json.contains("--dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn agy_dream_settings_preserves_user_permissions_and_refuses_symlinks_or_oversized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let settings_dir = home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&settings_dir).unwrap();
+        let settings_path = settings_dir.join("settings.json");
+
+        let original = r#"{
+  "model": "private-model-pref",
+  "telemetry": false,
+  "permissions": {
+    "allow": ["mcp(other/read)", "mcp(mixtape/mixtape_status)"],
+    "deny": ["mcp(mixtape/delete_skill)", "mcp(mixtape/bring_in)"],
+    "ask": ["run_command", "mcp(mixtape/upsert_memory)"]
+  }
+}"#;
+        fs::write(&settings_path, original).unwrap();
+
+        let json = agy_dream_settings_json(Some(home));
+        assert!(
+            !json.contains("private-model-pref") && !json.contains("telemetry"),
+            "must never leak keys outside `permissions`: {json}"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            original,
+            "must never mutate settings.json on disk"
+        );
+
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let perms = parsed["permissions"].as_object().unwrap();
+        let allow: Vec<&str> = perms["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let deny: Vec<&str> = perms["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let ask: Vec<&str> = perms["ask"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+
+        assert_eq!(deny, ["mcp(mixtape/delete_skill)", "mcp(mixtape/bring_in)"]);
+        assert_eq!(ask, ["run_command", "mcp(mixtape/upsert_memory)"]);
+        assert!(allow.contains(&"mcp(other/read)"));
+        assert!(allow.contains(&"mcp(mixtape/list_memory)"));
+        assert_eq!(
+            allow
+                .iter()
+                .filter(|&&r| r == "mcp(mixtape/mixtape_status)")
+                .count(),
+            1,
+            "duplicate allow entries must be deduplicated"
+        );
+        assert!(
+            !allow.contains(&"mcp(mixtape/bring_in)"),
+            "user deny rule must not be weakened by adding to allow"
+        );
+        assert!(
+            !allow.contains(&"mcp(mixtape/upsert_memory)"),
+            "user ask rule must not be weakened by adding to allow"
+        );
+
+        // Symlinked settings.json must be ignored (fail safe to base allowlist).
+        let outside = home.join("outside-settings.json");
+        fs::write(&outside, original).unwrap();
+        fs::remove_file(&settings_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &settings_path).unwrap();
+        assert_eq!(
+            agy_dream_settings_json(Some(home)),
+            agy_dream_settings_json(None)
+        );
+
+        // Oversized settings.json must be ignored.
+        fs::remove_file(&settings_path).unwrap();
+        let huge = format!(
+            "{{\"permissions\":{{\"deny\":[\"{}\"]}}}}",
+            "x".repeat(usize::try_from(MAX_AGY_SETTINGS_BYTES).unwrap() + 1024)
+        );
+        fs::write(&settings_path, huge).unwrap();
+        assert_eq!(
+            agy_dream_settings_json(Some(home)),
+            agy_dream_settings_json(None)
+        );
+
+        // Malformed JSON must fail safe.
+        fs::write(&settings_path, "{not valid json").unwrap();
+        assert_eq!(
+            agy_dream_settings_json(Some(home)),
+            agy_dream_settings_json(None)
+        );
+    }
+
+    #[test]
+    fn agy_dream_settings_ignores_symlinked_parent_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let original = r#"{"permissions":{"allow":["mcp(other/read)"]}}"#;
+
+        // Symlinked `.gemini/antigravity-cli` parent dir must be ignored.
+        let real_parent = home.join("real-agy-dir");
+        fs::create_dir_all(&real_parent).unwrap();
+        fs::write(real_parent.join("settings.json"), original).unwrap();
+        fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::os::unix::fs::symlink(&real_parent, home.join(".gemini/antigravity-cli")).unwrap();
+        assert_eq!(
+            agy_dream_settings_json(Some(home)),
+            agy_dream_settings_json(None)
+        );
+
+        // Symlinked `.gemini` parent dir must be ignored.
+        let real_gemini = home.join("real-gemini");
+        fs::create_dir_all(real_gemini.join("antigravity-cli")).unwrap();
+        fs::write(real_gemini.join("antigravity-cli/settings.json"), original).unwrap();
+        fs::remove_dir_all(home.join(".gemini")).unwrap();
+        std::os::unix::fs::symlink(&real_gemini, home.join(".gemini")).unwrap();
+        assert_eq!(
+            agy_dream_settings_json(Some(home)),
+            agy_dream_settings_json(None)
+        );
+    }
+
+    #[test]
+    fn build_prompt_instructs_direct_tools_and_formats_utc_date() {
+        assert_eq!(utc_date_ymd(0), "1970-01-01");
+        assert_eq!(utc_date_ymd(1_700_000_000), "2023-11-14");
+        assert_eq!(utc_date_ymd(1_709_164_800), "2024-02-29");
+        assert_eq!(utc_date_ymd(1_796_774_400), "2026-12-09");
+
+        let p = build_prompt(DreamMode::Light, 4);
+        assert!(p.contains("read_file"), "{p}");
+        assert!(p.contains("avoid running shell commands"), "{p}");
+        assert!(!p.contains("Context:"), "{p}");
+
+        let ctx =
+            build_prompt_with_context(DreamMode::Deep, 7, Some("workstation"), Some(1_796_774_400));
+        assert!(
+            ctx.contains("Context: machine `workstation`, UTC date `2026-12-09`."),
+            "{ctx}"
+        );
+        assert!(ctx.contains("read_file"), "{ctx}");
+    }
+
+    #[test]
+    fn format_exec_summary_never_promotes_stderr_on_ok_and_labels_exit0_failures() {
+        // Success uses stdout only.
+        assert_eq!(
+            format_exec_summary(
+                true,
+                false,
+                false,
+                Some(0),
+                Duration::from_secs(60),
+                "  Summary ok  ",
+                "noisy stderr warning"
+            ),
+            "Summary ok"
+        );
+        // Exit 0 + empty stdout fails closed with explicit header + stderr detail.
+        assert_eq!(
+            format_exec_summary(
+                false,
+                false,
+                false,
+                Some(0),
+                Duration::from_secs(60),
+                "   ",
+                "some stderr error"
+            ),
+            "Dream agent exited 0 without producing output.\nsome stderr error"
+        );
+        assert_eq!(
+            format_exec_summary(
+                false,
+                false,
+                false,
+                Some(0),
+                Duration::from_secs(60),
+                "",
+                ""
+            ),
+            "Dream agent exited 0 without producing output."
+        );
+        // Antigravity soft-denial emits permission header + stderr detail (even with ANSI).
+        assert!(agy_stderr_soft_denied(
+            "jetski: no output produced — a tool required the \"mcp\" permission"
+        ));
+        assert!(agy_stderr_soft_denied(
+            "\x1b[31mjetski:\x1b[0m no output produced — a tool required the \"mcp\" permission"
+        ));
+        assert!(agy_stderr_soft_denied(
+            "headless mode cannot prompt for mcp permission"
+        ));
+        assert!(agy_stderr_soft_denied(
+            "\x1b[1;33mheadless mode\x1b[0m cannot prompt for mcp permission"
+        ));
+        assert!(!agy_stderr_soft_denied("normal diagnostic log"));
+        assert_eq!(
+            format_exec_summary(
+                false,
+                false,
+                true,
+                Some(0),
+                Duration::from_secs(60),
+                "partial stdout",
+                "jetski: no output produced — headless mode cannot prompt for mcp"
+            ),
+            "Dream agent was denied a required headless permission.\njetski: no output produced — headless mode cannot prompt for mcp"
+        );
+    }
+
+    #[test]
+    fn effective_last_dream_at_does_not_advance_on_failed_run() {
+        let status = DreamStatus {
+            enabled: true,
+            cadence: DreamCadence::Both,
+            session_threshold: 15,
+            deep_interval_days: 30,
+            machine: Some("box".to_owned()),
+            agent: Some(DreamAgent::Antigravity),
+            last_run: Some(DreamRunReport {
+                at: 2_000,
+                machine: "box".to_owned(),
+                agent: DreamAgent::Antigravity,
+                mode: DreamMode::Light,
+                ok: false,
+                summary: "Dream agent was denied a required headless permission.".to_owned(),
+                sessions_scanned: 5,
+                notes_before: None,
+                notes_after: None,
+            }),
+            last_deep_at: Some(1_000),
+        };
+        assert_eq!(effective_last_dream_at(&status), Some(1_000));
     }
 }
