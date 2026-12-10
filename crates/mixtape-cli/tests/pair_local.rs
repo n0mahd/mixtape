@@ -1,6 +1,6 @@
 //! End-to-end integration test for `mxtp hub pair-local` against a live `http://localhost:<port>`
 //! Hub (`mxtp hub`): passkey-missing refusal, real HTTP self-pairing (`/api/pair` +
-//! `/api/gateway/token`), idempotent re-run without touching `pairing.json`, `--force`
+//! `/api/gateway/token`), idempotent re-run without touching `pairing-codes.json`, `--force`
 //! re-pairing without duplicate clients, `mxtp run`, and `mxtp mcp-stdio`.
 
 #![cfg(unix)]
@@ -105,7 +105,7 @@ fn hub_pair_local_end_to_end_against_live_localhost_hub() {
     );
     assert!(!state.join("dist").exists());
 
-    // 2. Refuses cleanly BEFORE a passkey is enrolled (never writes pairing.json or client.toml).
+    // 2. Refuses cleanly BEFORE a passkey is enrolled (never writes pairing-codes.json or client.toml).
     let refused = Command::new(bin)
         .env("HOME", home)
         .args(["hub", "pair-local", "--config", config.to_str().unwrap()])
@@ -117,7 +117,7 @@ fn hub_pair_local_end_to_end_against_live_localhost_hub() {
         stderr.contains("Enroll your first passkey on the hub before pairing this machine."),
         "unexpected stderr: {stderr}"
     );
-    assert!(!state.join("pairing.json").exists());
+    assert!(!state.join("pairing-codes.json").exists());
     assert!(!home.join(".config/mixtape/client.toml").exists());
 
     // 3. Enroll a passkey and boot the live Hub on http://localhost:<port>.
@@ -165,9 +165,13 @@ fn hub_pair_local_end_to_end_against_live_localhost_hub() {
     let expected_machine = clients_json[0]["machine"].as_str().unwrap().to_owned();
     let first_client_id = clients_json[0]["id"].as_str().unwrap().to_owned();
 
-    // 5. Idempotent second run: exits 0, prints "Already paired ...", does NOT touch pairing.json.
-    let pairing_path = state.join("pairing.json");
+    // 5. Idempotent second run: exits 0, prints "Already paired ...", does NOT touch pairing-codes.json.
+    let pairing_path = state.join("pairing-codes.json");
     let pairing_before = std::fs::read(&pairing_path).ok();
+    assert!(
+        pairing_before.is_some(),
+        "pairing-codes.json must exist after initial pair-local"
+    );
     let second = Command::new(bin)
         .env("HOME", home)
         .args(["hub", "pair-local", "--config", config.to_str().unwrap()])
@@ -189,7 +193,7 @@ fn hub_pair_local_end_to_end_against_live_localhost_hub() {
     assert_eq!(
         std::fs::read(&pairing_path).ok(),
         pairing_before,
-        "idempotent run must not touch pairing.json"
+        "idempotent run must not touch pairing-codes.json"
     );
 
     // 6. `mxtp run` succeeds cleanly against the live http://localhost:<port> Hub without 401.
@@ -271,5 +275,41 @@ fn hub_pair_local_end_to_end_against_live_localhost_hub() {
         "mxtp run after --force failed:\n{}\n{}",
         String::from_utf8_lossy(&run_after.stdout),
         String::from_utf8_lossy(&run_after.stderr),
+    );
+}
+
+#[test]
+fn hub_pair_local_refuses_invalid_public_url_before_issuing_pairing_code() {
+    let bin = env!("CARGO_BIN_EXE_mxtp");
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let state = home.join("state");
+    let config = home.join("hub.toml");
+
+    write_test_passkey(&state);
+    std::fs::write(
+        &config,
+        format!(
+            "auth = \"passkey\"\nknowledge = \"{}\"\npublic_url = \"http://example.com:7443\"\nstate_dir = \"{}\"\n",
+            home.join("Knowledge").display(),
+            state.display()
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(bin)
+        .env("HOME", home)
+        .args(["hub", "pair-local", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("plaintext http://"),
+        "expected plaintext http error, got: {stderr}"
+    );
+    assert!(
+        !state.join("pairing-codes.json").exists(),
+        "must not issue a pairing code when public_url is rejected"
     );
 }

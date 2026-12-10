@@ -102,8 +102,13 @@ fn run_pair_local(args: &[String]) -> ExitCode {
         eprintln!("Enroll your first passkey on the hub before pairing this machine.");
         return ExitCode::FAILURE;
     }
-    let normalized_origin = mixtape_client::release::origin_and_rp(&ctx.origin)
-        .map_or_else(|_| ctx.origin.clone(), |(o, _)| o);
+    let (normalized_origin, _) = match mixtape_client::release::origin_and_rp(&ctx.origin) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("mxtp hub pair-local: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     if !force
         && let Some(existing) = mixtape_client::entry::existing_pairing(&home)
         && existing.origin == normalized_origin
@@ -111,7 +116,10 @@ fn run_pair_local(args: &[String]) -> ExitCode {
         && existing.has_gateway_token
         && mixtape_hub::client_is_active(&ctx.state_dir, &existing.client_id)
     {
-        println!("Already paired to {} as {}.", ctx.origin, existing.machine);
+        println!(
+            "Already paired to {} as {}.",
+            normalized_origin, existing.machine
+        );
         return ExitCode::SUCCESS;
     }
     let code = match mixtape_hub::issue_local_pairing_code(&ctx.state_dir) {
@@ -121,7 +129,8 @@ fn run_pair_local(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match mixtape_client::entry::pair_to_local_hub(&home, &ctx.origin, &code, &ctx.hub_name) {
+    match mixtape_client::entry::pair_to_local_hub(&home, &normalized_origin, &code, &ctx.hub_name)
+    {
         Ok(code) => code,
         Err(e) => {
             eprintln!("mxtp hub pair-local: {e}");

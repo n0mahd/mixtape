@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path};
 
 use serde_json::{Map, Value};
@@ -138,13 +138,43 @@ pub fn check_no_symlinks_along(anchor: &Path, target: &Path, expect_dir: bool) -
     Ok(true)
 }
 
-/// Opens `path` without following a final symlink (`O_NOFOLLOW | O_NONBLOCK`), verifies
-/// the opened descriptor is a regular file, and reads at most `max_bytes` bytes.
+/// Opens `path` without following symlinks on its parent directory or final path
+/// (`O_NOFOLLOW | O_NONBLOCK`), verifies the target is a regular file with matching
+/// `(dev, ino)` between `symlink_metadata` and the opened descriptor, and reads at most
+/// `max_bytes` bytes.
 ///
 /// # Errors
-/// `path` is a symlink (`InvalidInput`), non-regular file (`InvalidInput`), exceeds
-/// `max_bytes` (`FileTooLarge`), or fails to open/read.
+/// `path` or its parent directory is a symlink or wrong file type (`InvalidInput`),
+/// `path` changed while opening (`InvalidInput`), exceeds `max_bytes` (`FileTooLarge`),
+/// or fails to open/read.
 pub fn read_bounded_regular(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pmeta = fs::symlink_metadata(parent)?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a symlink or not a directory; refusing to read inside it",
+                parent.display()
+            ),
+        ));
+    }
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must be a regular file, not a symlink", path.display()),
+        ));
+    }
+    if lmeta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("{} exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -159,14 +189,14 @@ pub fn read_bounded_regular(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> 
                 e
             }
         })?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
+            format!("{} changed or is not a regular file", path.display()),
         ));
     }
-    if meta.len() > max_bytes {
+    if fmeta.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
             format!("{} exceeds {max_bytes} bytes", path.display()),
@@ -292,6 +322,14 @@ mod tests {
         );
         assert_eq!(
             read_bounded_regular(tmp.path(), 100).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let dir_link = tmp.path().join("dir-link");
+        symlink(tmp.path(), &dir_link).unwrap();
+        assert_eq!(
+            read_bounded_regular(&dir_link.join("data.json"), 100)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
     }

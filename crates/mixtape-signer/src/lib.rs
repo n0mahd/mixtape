@@ -157,6 +157,17 @@ pub fn b64url(bytes: &[u8]) -> String {
     out
 }
 
+/// Parses a `passkeys.json` payload already read by the caller and reports whether at
+/// least one valid owner passkey is enrolled.
+///
+/// # Errors
+/// If `bytes` is not a valid passkey store JSON document.
+pub fn store_has_keys(bytes: &[u8]) -> Result<bool, SignerError> {
+    let store: StoreFile =
+        serde_json::from_slice(bytes).map_err(|e| SignerError::Store(e.to_string()))?;
+    Ok(!store.keys.is_empty())
+}
+
 impl Signer {
     /// Opens (or starts) the passkey store in `state_dir` for a hub served at `origin`,
     /// such as `https://hub.example.ts.net:7443`. The relying party is the origin's host.

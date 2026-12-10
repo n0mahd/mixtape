@@ -258,11 +258,13 @@ pub fn existing_pairing(home: &std::path::Path) -> Option<ExistingPairing> {
     let paths = Paths::new(home);
     let config = Config::load(&paths.config).ok()?;
     let (origin, _) = release::origin_and_rp(&config.hub).ok()?;
+    let has_state = std::fs::symlink_metadata(&paths.state).is_ok_and(|m| m.file_type().is_file())
+        && State::load(&paths.state).is_ok();
     Some(ExistingPairing {
         origin,
         client_id: config.client_id,
         machine: config.machine,
-        has_state: paths.state.is_file(),
+        has_state,
         has_gateway_token: crate::gateway::present(&paths.home),
     })
 }
@@ -1110,5 +1112,38 @@ mod tests {
         // First pairing, or another hub.
         let s = paired_state(None, vec![key("new")], Some(6));
         assert_eq!((s.last_applied, s.owner_keys), (None, vec![key("new")]));
+    }
+
+    #[test]
+    fn existing_pairing_rejects_corrupt_state_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let cfg = Config {
+            hub: "http://localhost:7443".to_owned(),
+            client_id: "c1".to_owned(),
+            token: "t1".to_owned(),
+            machine: "box".to_owned(),
+            adopt: Vec::new(),
+            project_roots: Vec::new(),
+            memory_store: None,
+            cookies: client_config::CookiesConfig::default(),
+            artifacts: client_config::ArtifactsConfig::default(),
+        };
+        cfg.save(&paths.config).unwrap();
+
+        // Missing state.json -> has_state is false.
+        let p = existing_pairing(tmp.path()).unwrap();
+        assert!(!p.has_state);
+
+        // Corrupt state.json -> has_state is false so pair-local re-pairs cleanly.
+        std::fs::create_dir_all(paths.state.parent().unwrap()).unwrap();
+        std::fs::write(&paths.state, b"{not valid json").unwrap();
+        let p = existing_pairing(tmp.path()).unwrap();
+        assert!(!p.has_state);
+
+        // Valid state.json -> has_state is true.
+        State::default().save(&paths.state).unwrap();
+        let p = existing_pairing(tmp.path()).unwrap();
+        assert!(p.has_state);
     }
 }
