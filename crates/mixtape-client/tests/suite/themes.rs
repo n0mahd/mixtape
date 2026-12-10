@@ -88,10 +88,13 @@ fn t3_themes_apply_harmonizes_with_passive_sync_and_stays_idle() {
         },
     )
     .unwrap();
-    assert_eq!(out.files_written.len(), 3);
+    assert_eq!(out.files_written.len(), 1);
+    assert_eq!(out.files_written[0], userdata.join("themes/mixtape.json"));
     assert!(out.settings_updated);
+    assert!(!userdata.join("themes/mixtape-light.json").exists());
+    assert!(!userdata.join("themes/mixtape-dark.json").exists());
 
-    // Passive sync sees the regular files + matching t3-themes.json record and does not conflict!
+    // Passive sync sees the regular file + matching t3-themes.json record and does not conflict!
     let pass1 = w.apply(1, &key);
     let theme_problems: Vec<&String> = pass1
         .problems
@@ -114,9 +117,12 @@ fn t3_themes_apply_harmonizes_with_passive_sync_and_stays_idle() {
     assert_eq!(v["favorites"][0], "/work");
     assert_eq!(v["mcpServers"]["local"]["enabled"], true);
 
-    // Removing themes via `remove_app` cleans up the 3 files and clears Mixtape keys.
+    // Removing themes via `remove_app` cleans up mixtape.json and clears Mixtape keys.
     let rem = remove_app(&env, ThemeApp::T3).unwrap();
-    assert_eq!(rem.files_removed.len(), 3);
+    assert_eq!(
+        rem.files_removed,
+        vec![userdata.join("themes/mixtape.json")]
+    );
     assert!(rem.settings_updated);
     let st = collect_status(&env);
     assert!(!st.t3.installed);

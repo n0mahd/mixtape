@@ -29,7 +29,7 @@ All paths below are relative to `$HOME`.
 | **T3 Code** | *(host — runs the agents above)* | — | — | Local + Unified proxy (`.t3/userdata/settings.json`) | *(none)* |
 | **Herdr** | *(host — runs the agents above)* | — | — | — | — |
 
-T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the Machines page, and they automatically pick up the files Mixtape writes for the underlying agents they launch. For **T3 Code**, Mixtape also syncs `mcpServers` in `.t3/userdata/settings.json`, installs the built-in **Mixtape Light** and **Mixtape Dark** themes into `.t3/userdata/themes/`, and optionally syncs `<knowledge>/t3/themes/<slug>.json` and `<knowledge>/t3/keybindings.json` without ever touching machine-local T3 state (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `providers/`, `worktrees/`, or `deviceHosts`).
+T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the Machines page, and they automatically pick up the files Mixtape writes for the underlying agents they launch. For **T3 Code**, Mixtape also syncs `mcpServers` in `.t3/userdata/settings.json`, installs the built-in dual-mode **Mixtape** (`mixtape.json`) theme into `.t3/userdata/themes/`, and optionally syncs `<knowledge>/t3/themes/<slug>.json` and `<knowledge>/t3/keybindings.json` without ever touching machine-local T3 state (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `providers/`, `worktrees/`, or `deviceHosts`).
 
 ## Hook formats
 
@@ -68,9 +68,9 @@ When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each har
 
 ## T3 Code themes and keybindings
 
-When `~/.t3` exists on a paired machine, `mxtp` automatically installs the built-in **Mixtape Light** (`mixtape-light.json`) and **Mixtape Dark** (`mixtape-dark.json`) themes into `~/.t3/userdata/themes/` (derived from Mixtape's Tactile Studio palette). You can also add optional shared files to your knowledge repo:
+When `~/.t3` exists on a paired machine, `mxtp` automatically installs the built-in dual-mode **Mixtape** (`mixtape.json`) theme into `~/.t3/userdata/themes/` (dark default with flat light variant and Tactile Studio CSS; automatically removes unmodified legacy `mixtape-light.json` / `mixtape-dark.json` files while never overwriting a user-customized `mixtape.json`). You can also add optional shared files to your knowledge repo:
 
-- **`t3/themes/<slug>.json`** — synced into `~/.t3/userdata/themes/<slug>.json` (lowercase slug filenames; defining `t3/themes/mixtape-light.json` or `t3/themes/mixtape-dark.json` overrides the built-in theme).
+- **`t3/themes/<slug>.json`** — synced into `~/.t3/userdata/themes/<slug>.json` (lowercase slug filenames; defining `t3/themes/mixtape.json` overrides the built-in theme).
 - **`t3/keybindings.json`** — synced into `~/.t3/userdata/keybindings.json` when present as a valid JSON array of binding objects. When absent from your knowledge repo, Mixtape never touches your machine's local `keybindings.json`.
 
 ## T3 Code Mixtape overlay (`mxtp t3-overlay`)

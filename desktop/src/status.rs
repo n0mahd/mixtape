@@ -284,6 +284,91 @@ fn path_exists_readonly(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+fn is_regular_file_no_symlinks(root: &Path, rel: &[&str]) -> bool {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    for (idx, part) in rel.iter().enumerate() {
+        cur.push(part);
+        let Ok(m) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if m.file_type().is_symlink() {
+            return false;
+        }
+        let is_last = idx + 1 == rel.len();
+        if is_last {
+            return m.is_file();
+        }
+        if !m.is_dir() {
+            return false;
+        }
+    }
+    false
+}
+
+fn read_t3_fallback_status(t3_base: &Path, detected: bool) -> AppThemeStatus {
+    const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
+    let installed = is_regular_file_no_symlinks(t3_base, &["userdata", "themes", "mixtape.json"]);
+    let settings_path = t3_base.join("userdata/settings.json");
+    let settings = if is_regular_file_no_symlinks(t3_base, &["userdata", "settings.json"])
+        && std::fs::symlink_metadata(&settings_path)
+            .is_ok_and(|m| m.len() <= MAX_SETTINGS_BYTES)
+    {
+        std::fs::read(&settings_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.as_object().cloned())
+    } else {
+        None
+    };
+    let default_theme = settings
+        .as_ref()
+        .and_then(|m| m.get("defaultTheme"))
+        .and_then(serde_json::Value::as_str);
+    let default_appearance = settings
+        .as_ref()
+        .and_then(|m| m.get("defaultAppearance"))
+        .and_then(serde_json::Value::as_str);
+    let (active, mode) = match default_theme {
+        Some("mixtape") => {
+            let mode = match default_appearance {
+                Some("light") => "light",
+                Some("dark") => "dark",
+                _ => "auto",
+            };
+            (true, Some(mode.to_owned()))
+        }
+        Some("mixtape-light")
+            if is_regular_file_no_symlinks(
+                t3_base,
+                &["userdata", "themes", "mixtape-light.json"],
+            ) =>
+        {
+            (true, Some("light".to_owned()))
+        }
+        Some("mixtape-dark")
+            if is_regular_file_no_symlinks(
+                t3_base,
+                &["userdata", "themes", "mixtape-dark.json"],
+            ) =>
+        {
+            (true, Some("dark".to_owned()))
+        }
+        _ => (false, None),
+    };
+    AppThemeStatus {
+        detected,
+        installed,
+        active,
+        mode,
+    }
+}
+
 fn env_dir_exists(val: Option<&OsStr>, suffix: Option<&str>) -> bool {
     let Some(raw) = val.filter(|v| !v.is_empty()) else {
         return false;
@@ -328,6 +413,9 @@ impl AppThemesStatus {
             || path_exists_readonly(&home.join(".local/share/herdr-app"))
             || path_exists_readonly(&home.join(".local/bin/herdr-app"))
             || mac_app_bundles.iter().any(|p| path_exists_readonly(p));
+        let t3_base = t3code_home
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| home.join(".t3"), PathBuf::from);
         let t3_detected = env_dir_exists(t3code_home, Some("userdata"))
             || path_exists_readonly(&home.join(".t3/userdata"))
             || path_exists_readonly(&home.join(".t3"));
@@ -338,12 +426,7 @@ impl AppThemesStatus {
                 active: false,
                 mode: None,
             },
-            t3: AppThemeStatus {
-                detected: t3_detected,
-                installed: false,
-                active: false,
-                mode: None,
-            },
+            t3: read_t3_fallback_status(&t3_base, t3_detected),
         }
     }
 }
@@ -1161,5 +1244,43 @@ project_roots = ["~/Projects"]
             AppThemesStatus::fallback_detect_with(mac_home.path(), None, None, false, &[bundle]);
         assert!(via_bundle.herdr_desktop.detected);
         assert!(via_bundle.t3.detected);
+
+        // T3 fallback checks single `mixtape.json` (not requiring split light/dark files)
+        // and rejects symlinks.
+        let t3_home = tempfile::tempdir().unwrap();
+        let themes_dir = t3_home.path().join("userdata/themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        std::fs::write(themes_dir.join("mixtape.json"), "{}\n").unwrap();
+        std::fs::write(
+            t3_home.path().join("userdata/settings.json"),
+            r#"{"defaultTheme":"mixtape","defaultAppearance":"light"}"#,
+        )
+        .unwrap();
+        let single_dual = AppThemesStatus::fallback_detect_with(
+            empty_home.path(),
+            None,
+            Some(t3_home.path().as_os_str()),
+            false,
+            &[],
+        );
+        assert!(single_dual.t3.detected);
+        assert!(single_dual.t3.installed);
+        assert!(single_dual.t3.active);
+        assert_eq!(single_dual.t3.mode.as_deref(), Some("light"));
+
+        // Symlinked mixtape.json must NOT count as installed (O_NOFOLLOW).
+        let target = t3_home.path().join("outside.json");
+        std::fs::write(&target, "{}\n").unwrap();
+        std::fs::remove_file(themes_dir.join("mixtape.json")).unwrap();
+        std::os::unix::fs::symlink(&target, themes_dir.join("mixtape.json")).unwrap();
+        let symlinked = AppThemesStatus::fallback_detect_with(
+            empty_home.path(),
+            None,
+            Some(t3_home.path().as_os_str()),
+            false,
+            &[],
+        );
+        assert!(symlinked.t3.detected);
+        assert!(!symlinked.t3.installed);
     }
 }
