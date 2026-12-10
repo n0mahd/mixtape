@@ -286,8 +286,10 @@ fn upgrade_keystore_on_startup_is_noop_on_fresh_and_already_pq_keystores() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path();
 
-    // Fresh state dir with no identity.txt yet: no-op, doesn't mint identity or cookies dir.
+    // Fresh state dir with no identity.txt yet: true zero-write no-op (no keystore/, .lock, or cookies/).
     assert!(!upgrade_keystore_on_startup(state).unwrap());
+    assert!(!state.join("keystore").exists());
+    assert!(!state.join("keystore/.lock").exists());
     assert!(!state.join("keystore/identity.txt").exists());
     assert!(!state.join("cookies").exists());
 

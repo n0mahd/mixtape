@@ -537,6 +537,12 @@ pub fn run_relay(args: &[String]) {
 pub fn upgrade_keystore_on_startup(
     state_dir: &Path,
 ) -> Result<bool, mixtape_keystore::KeystoreError> {
+    let identity_path = state_dir.join("keystore").join("identity.txt");
+    match std::fs::symlink_metadata(&identity_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
     let keystore = mixtape_keystore::Keystore::open(state_dir)?;
     if keystore.is_post_quantum()? {
         return Ok(false);
