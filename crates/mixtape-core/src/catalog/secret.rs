@@ -354,23 +354,26 @@ fn token_secret(token: &str) -> bool {
 }
 
 /// `value` without content digests and commit ids (`@sha256:<hex>`, `sha256:<hex>`,
-/// `repo@<hex>`), which are hex by nature and name what runs, not who may run it.
+/// `sha1:<hex>`, `git:<hex>`, `commit:<hex>`, `repo@<hex>`), which are hex by nature and
+/// name what runs, not who may run it.
 fn without_digests(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    let mut rest = value;
+    let lower = value.to_ascii_lowercase();
+    let mut pos = 0;
     loop {
-        let at = ["sha256:", "sha512:", "@"]
+        let rest_lower = &lower[pos..];
+        let at = ["sha256:", "sha512:", "sha1:", "git:", "commit:", "@"]
             .iter()
-            .filter_map(|m| rest.find(m).map(|i| (i, m.len())))
+            .filter_map(|m| rest_lower.find(m).map(|i| (i, m.len())))
             .min();
         let Some((i, len)) = at else {
-            out.push_str(rest);
+            out.push_str(&value[pos..]);
             return out;
         };
-        out.push_str(&rest[..i + len]);
-        let after = &rest[i + len..];
-        let hex = after.chars().take_while(char::is_ascii_hexdigit).count();
-        rest = if hex >= 7 { &after[hex..] } else { after };
+        out.push_str(&value[pos..pos + i + len]);
+        let after = &value[pos + i + len..];
+        let hex = after.bytes().take_while(u8::is_ascii_hexdigit).count();
+        pos = pos + i + len + if hex >= 7 { hex } else { 0 };
     }
 }
 
@@ -982,6 +985,8 @@ fn password_in_url(line: &str) -> bool {
 }
 
 /// A Telegram bot token: 8 to 10 digits, `:`, then 30 or more token characters.
+/// A pure 40-char lowercase hex string after `:` is a git SHA, not a Telegram bot token
+/// (real bot tokens are 35-char mixed-case base64url strings).
 fn bot_token(line: &str) -> bool {
     let b = line.as_bytes();
     line.match_indices(':').any(|(i, _)| {
@@ -998,15 +1003,28 @@ fn bot_token(line: &str) -> bool {
             .iter()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
             .count();
-        (8..=10).contains(&digits) && before_ok && after >= 30
+        let token = &b[i + 1..i + 1 + after];
+        let git_sha = token.len() == 40
+            && token
+                .iter()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'));
+        (8..=10).contains(&digits) && before_ok && after >= 30 && !git_sha
     })
 }
 
-/// A credential after `Bearer` (any literal of 6 characters or more), or after `Basic` or
-/// `Authorization: token` (one that looks like a key), never `$TOKEN`, `{token}` or the
-/// closing quote of `"Bearer " + token`.
+/// Whether `v` is an `UPPER_SNAKE_CASE` environment variable name (`MIXTAPE_TOKEN`, `API_KEY`).
+fn is_env_name(v: &str) -> bool {
+    v.contains('_')
+        && v.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A credential after `Bearer` (in auth/header context or shaped like a token), or after
+/// `Basic` or `Authorization: token` (one that looks like a key), never `$TOKEN`, `{token}`,
+/// an env-var name (`MIXTAPE_TOKEN`), a placeholder, or the closing quote of `"Bearer " + token`.
 fn scheme_literal(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
     let value_at = |at: usize| -> String {
         line[at..]
             .chars()
@@ -1020,8 +1038,38 @@ fn scheme_literal(line: &str) -> bool {
             && (v.bytes().any(|b| b.is_ascii_digit()) || v.len() >= 20 || v.contains('='))
     };
     let bearer = lower.match_indices("bearer ").any(|(i, w)| {
-        let v = value_at(i + w.len());
-        v.len() >= 6 && usable(&v)
+        let before = i.checked_sub(1).map(|k| bytes[k]);
+        if before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+        let raw = value_at(i + w.len());
+        let v = raw.trim_end_matches(['.', ';', ':', ')', ']', '}']);
+        if v.len() < 6 || !usable(v) || is_env_name(v) || placeholder(v) {
+            return false;
+        }
+        let prefix_lower = &lower[..i];
+        let prefix_raw = &line[..i];
+        let header_flag = prefix_raw.split_whitespace().any(|tok| {
+            tok == "-H"
+                || tok.starts_with("-H\"")
+                || tok.starts_with("-H'")
+                || tok.eq_ignore_ascii_case("--header")
+                || tok
+                    .get(..9)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("--header="))
+        });
+        let quoted_auth = matches!(before, Some(b'"' | b'\''))
+            && line[i..].starts_with("Bearer ")
+            && bytes.get(i + w.len() + raw.len()) == before.as_ref();
+        let auth_context = prefix_lower.contains("authorization:") || header_flag || quoted_auth;
+        let has_digit = v.bytes().any(|b| b.is_ascii_digit());
+        let mixed_case = v.bytes().any(|b| b.is_ascii_lowercase())
+            && v.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+        let token_shape = has_digit
+            || mixed_case
+            || (v.len() >= 8 && v.contains(['.', '-', '_', '=']))
+            || v.len() >= 20;
+        auth_context || token_shape
     });
     let basic = lower
         .match_indices("basic ")
@@ -1115,9 +1163,9 @@ const LOOKUP: [&str; 16] = [
 ];
 
 /// Words that make hex or a UUID under a name an id or a digest, not a key.
-const ID_LIKE: [&str; 13] = [
+const ID_LIKE: [&str; 20] = [
     "HASH", "SHA", "SHA1", "SHA256", "SHA512", "DIGEST", "CHECKSUM", "ID", "SESSION", "UUID",
-    "GUID", "ETAG", "COMMIT",
+    "GUID", "ETAG", "COMMIT", "REF", "REV", "REVISION", "HEAD", "TREE", "BLOB", "OID",
 ];
 
 /// A cheap test that [`secret_key_name`] could hold for `name`: a strong name has a word
@@ -1270,9 +1318,7 @@ fn literal_value(value: &str, quote: Option<char>, shell: bool, name: &[String])
         .any(|t| v.contains(t))
         || placeholder_in_braces(v)
         || (v.starts_with('(') && v.ends_with(')'));
-    let env_name = v.contains('_')
-        && v.bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    let env_name = is_env_name(v);
     let elsewhere =
         v.contains("://") || path_shaped(v) || v.starts_with("./") || v.starts_with("../");
     let digest = ["sha1:", "sha256:", "sha512:", "md5:"]
@@ -1353,11 +1399,43 @@ fn assigned_literal(line: &str, shell: bool) -> bool {
         let header = colon && opened && !closed;
         let yaml = colon && !opened && first_word.starts_with(name);
         let shell_style = !spaced && b[at] == b'=';
-        if value_after(line, at + op, shell, &words, (shell_style || yaml, header)) {
+        let bare = if yaml {
+            Bare::Yaml
+        } else if shell_style {
+            Bare::Shell
+        } else {
+            Bare::None
+        };
+        if value_after(line, at + op, shell, &words, (bare, header)) {
             return true;
         }
     }
     false
+}
+
+/// How an unquoted literal value may appear after `=` or `:`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bare {
+    None,
+    Shell,
+    Yaml,
+}
+
+/// Multi-word English prose after a YAML/Markdown key (`- API_KEY: Required to call the API`,
+/// `- CUA_VNC_PASSWORD: Password for VNC`), as opposed to a bare unquoted secret or a secret
+/// followed by a `# comment`.
+fn yaml_prose(token: &str, after: &str) -> bool {
+    let prose_follow = after.strip_prefix(',').unwrap_or(after);
+    if !prose_follow.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let next = prose_follow.trim_start();
+    if next.is_empty() || next.starts_with('#') {
+        return false;
+    }
+    !token.is_empty()
+        && token.bytes().all(|b| b.is_ascii_alphabetic())
+        && !token.bytes().skip(1).any(|b| b.is_ascii_uppercase())
 }
 
 /// Where the `=` of a typed declaration is (`name: str = …`, `secret: string = …`), when
@@ -1384,7 +1462,7 @@ fn value_after(
     at: usize,
     shell: bool,
     name: &[String],
-    (bare, header): (bool, bool),
+    (bare, header): (Bare, bool),
 ) -> bool {
     let rest = line[at.min(line.len())..].trim_start();
     // `API_KEY = ("abc" "def")`: a parenthesised string.
@@ -1437,11 +1515,15 @@ fn value_after(
             .last()
             .is_some_and(|(q, v)| literal_value(v, Some(*q), shell, name));
     }
-    if bare && first.is_some() {
+    if bare != Bare::None && first.is_some() {
         let end = rest
             .find(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | ';' | '}'))
             .unwrap_or(rest.len());
-        return literal_value(&rest[..end], None, shell, name);
+        let token = &rest[..end];
+        if bare == Bare::Yaml && yaml_prose(token, &rest[end..]) {
+            return false;
+        }
+        return literal_value(token, None, shell, name);
     }
     false
 }
@@ -1906,6 +1988,129 @@ mod tests {
         assert!(secret_env(
             "NODE_OPTIONS",
             &format!("--require {mac_tmp}/x.js --flag=a1b2c3d4e5f6g7h8i9j0k1l2")
+        ));
+    }
+
+    #[test]
+    fn bearer_prose_and_env_names_are_not_secrets_while_real_tokens_are() {
+        for benign in [
+            "This endpoint uses a bearer token for auth.\n",
+            "Supports bearer authentication and OAuth.\n",
+            "Send the bearer header with each request.\n",
+            "Never log bearer credentials.\n",
+            "## Bearer Authentication\n",
+            "The docs describe \"bearer authentication\" in detail.\n",
+            "Enforces bearer authentication.\n",
+            "ringbearer a1b2c3d4\n",
+            "foo_bearer a1b2c3d4\n",
+            "Bearer MIXTAPE_TOKEN\n",
+            "Authorization: Bearer MIXTAPE_TOKEN\n",
+            "Bearer API_KEY\n",
+            "Authorization: Bearer API_KEY\n",
+            "Authorization: Bearer YOUR_TOKEN\n",
+            "Authorization: Bearer changeme\n",
+            "Bearer placeholder-token\n",
+            "Bearer xxxxxxxx\n",
+            "curl -H \"Authorization: Bearer $MIXTAPE_TOKEN\" https://x.example\n",
+            "curl -H \"Authorization: Bearer <token>\" https://x.example\n",
+        ] {
+            assert!(!secret_in_script(benign), "false positive: {benign:?}");
+        }
+        for real in [
+            "Bearer sk-abcdef123456\n",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl\n",
+            "Bearer a1b2c3d4\n",
+            "Bearer mySecret\n",
+            "Bearer abc_def_ghi\n",
+            "Bearer abc.def.ghi\n",
+            "Bearer abcdefgh=\n",
+            "Bearer superlongopaquevaluehere\n",
+            "Authorization: Bearer secret123\n",
+            "Authorization: Bearer abcdef\n",
+            "curl -H \"Authorization: Bearer abcdef\" https://x.example\n",
+            "curl -H \"Bearer abcdef\" https://x.example\n",
+            "curl --header \"bearer abcdef\" https://x.example\n",
+            "headers['Authorization'] = 'Bearer abcdef'\n",
+            "const auth = \"Bearer abcdef\";\n",
+        ] {
+            assert!(
+                secret_in_script(real),
+                "missed real bearer secret: {real:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_in_markdown_prose_is_not_secret_while_real_yaml_secrets_are() {
+        for prose in [
+            "- CUA_VNC_PASSWORD: Password for VNC\n",
+            "- API_KEY: Required to call the API\n",
+            "API_KEY: Required to call the API\n",
+            "  - DB_PASSWORD: Optional, defaults to local socket\n",
+            "- AUTH_TOKEN: Automatically refreshed on startup\n",
+        ] {
+            assert!(!secret_in_script(prose), "false positive: {prose:?}");
+        }
+        for real in [
+            "password: hunter2\n",
+            "api_key: s3cr3tVal\n",
+            "api_key: MySecretValue # prod\n",
+            "api_key: s3cr3tVal # prod\n",
+            "api_key: Password # prod\n",
+            "api_key: my-secret-value # prod\n",
+            "password: Password\n",
+            "- API_KEY: s3cr3tVal for production\n",
+            "- API_KEY: MySecretValue for production\n",
+            "- API_KEY: \"Required\"\n",
+            "API_KEY=Password for VNC\n",
+            "password: verify-pass-123\n",
+            "PASSWORD=\"journey-pass-2026\"\n",
+        ] {
+            assert!(secret_in_script(real), "missed real secret: {real:?}");
+        }
+    }
+
+    #[test]
+    fn git_shas_are_not_secrets_while_real_tokens_and_hex_keys_are() {
+        let sha = "42747ffd1ee1b47b6d7ca676f8d47030a25246e7";
+        for name in [
+            "REF_TOKEN",
+            "GIT_REV_KEY",
+            "REVISION_SECRET",
+            "HEAD_TOKEN",
+            "TREE_KEY",
+            "BLOB_SECRET",
+            "OID_TOKEN",
+        ] {
+            let line = format!("{name} = \"{sha}\"\n");
+            assert!(!secret_in_script(&line), "false positive: {line:?}");
+        }
+        for bot_fp in [
+            format!("20261209:{sha}\n"),
+            "1700000000:a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4\n".to_owned(),
+        ] {
+            assert!(!secret_in_script(&bot_fp), "false positive: {bot_fp:?}");
+        }
+        for digest in [
+            format!("sha1:{sha}"),
+            format!("git:{sha}"),
+            format!("commit:{sha}"),
+            format!("SHA1:{sha}"),
+        ] {
+            assert!(!looks_secret(&digest), "false positive: {digest:?}");
+        }
+        // Real Telegram bot tokens, non-ID hex keys, and prefixed non-hex keys still trigger.
+        assert!(secret_in_script(
+            "BOT = \"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw\"\n"
+        ));
+        assert!(secret_in_script(
+            "BOT = \"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw12345\"\n"
+        ));
+        assert!(secret_in_script(&format!("API_KEY = \"{sha}\"\n")));
+        assert!(looks_secret(sha));
+        assert!(looks_secret("git:sk-ant-api03-abcdefGHIJKL0123456789-xyz"));
+        assert!(looks_secret(
+            "commit:ghp_000000000000000000000000000000000000"
         ));
     }
 }
