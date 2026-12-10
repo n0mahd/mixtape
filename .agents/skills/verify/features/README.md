@@ -21,11 +21,14 @@ This directory is the maintained source for verifying every user-facing behavior
 
 ## Proof and skip reporting
 
+- **Hard visual proof gate:** Unit tests and static code review **never** satisfy `$verify` for any user-visible surface. Any PR touching Hub UI, layout, CSS, Mixtape Desktop (`desktop/`), T3 Code Overlay (`t3_overlay/`), Public Site (`site/`), or Public Docs (`docs/`) MUST NOT be marked Ready, merged, or declared fixed until real-target PNG screenshots are captured and visually opened/inspected via `read_file` (see the Mandatory Surface Proof Matrix in `../SKILL.md`).
 - Capture both the user action and the resulting state, not only the final screen.
-- UI proof includes an ARIA snapshot (`control-mixtape browser snapshot --aria --path ...`) and full-page screenshots at desktop (`1366×900`) and phone (`390×844`) widths with zero horizontal overflow (`horizontalOverflow: false`) and zero console/CSP errors.
-- CLI proof (`control-mixtape mxtp ...` / `hub-cli ...`) includes the literal command, stdout, stderr, and exit code.
+- Hub UI proof includes an ARIA snapshot (`control-mixtape browser snapshot --aria --path ...`) and full-page PNG screenshots at desktop (`1366×900`) and phone (`390×844`) widths in **Light & Dark** with zero horizontal overflow (`horizontalOverflow: false`) and zero console/CSP errors, visually inspected via `read_file`.
+- Desktop & T3 Overlay proof requires real-display window PNGs (`grim -g` on Hyprland/Wayland or `screencapture -l` on macOS) — plus zoomed seam crops for Desktop layout changes and `document.fonts.check` / zero-CORS-CSP-error checks inside `t3code://app` for Overlay — all visually inspected via `read_file`.
+- Site & Docs proof requires Playwright screenshots (`1440×900` + `390×844` in Dark & Light for `site/`; `node docs/build.mjs --check` + `node docs/verify.mjs` for `docs/`) visually inspected via `read_file`.
+- CLI proof (`control-mixtape mxtp ...` / `hub-cli ...`) includes the literal command, stdout, stderr, and exit code, plus real files/symlinks/permissions verified on disk.
 - Mutation proof includes a read-only second view (reopening the item or reloading the list) plus the underlying git commit or machine file side effect.
-- Never report a skipped or unreachable entry point as verified through another path; record the attempted command and unmet precondition in that feature's `Gotchas` or `Gaps`.
+- **Headless / no-display honesty:** If running on a headless machine with no active display and no reachable linked desktop host, report **`UNVERIFIED (no display)`** and leave the PR in **draft** — never claim visually verified. Never report a skipped or unreachable entry point as verified through another path; record the attempted command and unmet precondition in that feature's `Gotchas` or `Gaps`.
 
 ## Feature entry contract
 
@@ -60,6 +63,12 @@ Each feature file starts with an H1 title and a short user-facing summary, keeps
 - [Client (`mxtp`)](./mxtp.md) — Fetch, signature/tree verification, pure plan, atomic apply, daemon, wake, self-update, and CLI parity.
 - [Local Mixtape (`mxtp ui`)](./local.md) — Machine-local localhost UI for dry-run, status, and local troubleshooting.
 - [Real harnesses](./harnesses.md) — Offline verification against real installed agent binaries (Claude Code, Codex, OpenCode, Pi, Antigravity, etc.).
+
+### Desktop, Overlay, Site & Docs
+- [Mixtape Desktop (`desktop/`)](./desktop.md) — Tauri v2 single-window shell, docked `"This machine"`, system tray, `control.sock`, close-to-tray reopen, and real-display PNG + seam-crop proof.
+- [T3 Code Overlay (`t3_overlay/`)](./t3-overlay.md) — Real T3 Code desktop app (`t3code://app`), console/CORS/CSP cleanliness, real webfont loading, and docked pill + open drawer Light & Dark PNG proof.
+- [Public site (`site/` — `mxtp.dev`)](./site.md) — Playwright desktop (`1440×900`) and phone (`390×844`) Light & Dark visual proof, `/download/`, `/install.sh`, and post-deploy HTTP verification.
+- [Public docs (`docs/` — `docs.mxtp.dev`)](./docs.md) — `node docs/build.mjs --check`, `node docs/verify.mjs`, and `target/docs-verify/` visual PNG review.
 
 ### Cross-cutting quality & security
 - [Security](./security.md) — Auth boundaries, CSRF, CSP, BREACH walls, sandbox walls, tree/symlink safety, and passkey trust invariants.
