@@ -72,6 +72,7 @@ Mixtape Desktop supports native WebAuthn passkeys directly inside the app window
 Mixtape scans skills, instructions, memory, hooks, and incoming proposals for prompt-injection patterns, hidden/bidi characters, and credential shapes:
 
 - Flags appear on item rows, item pages, and **Home → To review** without blocking your own edits.
+- **Owner-only false-positive dismissals:** When a flag is a false positive (such as a benign example token in documentation), a signed-in hub owner can click **Dismiss alert** in the item's drawer or detail page (and **Restore alert** anytime). Dismissals are stored outside git in `<state_dir>/flag-acks.json` (mode `0600`) and pinned to the SHA-256 digest of all scanned files in that item—any edit to any file invalidates the pin and automatically re-surfaces the alert. Agents can see active flags as read-only `content-flag` entries in `list_review_items` but can never dismiss them.
 - GitHub auto-updates and agent `add_skill_from_github` calls refuse or hold flagged skills and runnable scripts for owner review.
 - Secret detection is a best-effort guard for common credential formats; never rely on it alone to keep secrets out of git.
 

@@ -418,23 +418,40 @@ fn problem_items(s: &AppState, snap: &views::Snapshot) -> Vec<Value> {
         &pending,
     );
     let mut out: Vec<Value> = overview
-        .problems
+        .flagged
         .iter()
-        .map(|p| {
+        .map(|f| {
             let mut v = item(
                 None,
-                "store-problem",
-                p.message.clone(),
-                TOOL,
+                "content-flag",
+                format!("{} {}: {}", f.what, f.name, f.summary),
+                OWNER,
                 format!(
-                    "Fix it at {} with the skill, instruction or memory tools (or ask the owner to on the hub).",
-                    p.path
+                    "The content scanner flagged this item. Review it on the hub to edit it or dismiss a false positive (owner-only): {}",
+                    link(s, &f.href)
                 ),
             );
-            v["path"] = json!(p.path);
+            v["item_kind"] = json!(f.what);
+            v["name"] = json!(f.name);
+            v["summary"] = json!(f.summary);
+            v["href"] = json!(f.href);
             v
         })
         .collect();
+    out.extend(overview.problems.iter().map(|p| {
+        let mut v = item(
+            None,
+            "store-problem",
+            p.message.clone(),
+            TOOL,
+            format!(
+                "Fix it at {} with the skill, instruction or memory tools (or ask the owner to on the hub).",
+                p.path
+            ),
+        );
+        v["path"] = json!(p.path);
+        v
+    }));
     out.extend(
         overview
             .notices

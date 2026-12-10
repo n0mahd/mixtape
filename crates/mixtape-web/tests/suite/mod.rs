@@ -5,6 +5,7 @@ mod cookies;
 mod core_mcp;
 mod dream;
 mod feature_map;
+mod flag_acks;
 mod hook_scripts;
 mod hooks_subagents;
 mod http;

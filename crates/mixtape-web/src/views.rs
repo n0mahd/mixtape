@@ -31,6 +31,9 @@ pub struct Snapshot {
     /// Until it has, an agent lacking a skill or file is "not sent yet", not a problem,
     /// so rows carry no such flags.
     pub delivered: bool,
+    /// Canonical keys of currently flagged items whose owner dismissal matches the current
+    /// content SHA-256 on disk (`crate::flag_acks`).
+    pub dismissed_flags: BTreeSet<String>,
 }
 
 /// A path as HTML that wraps only after a `/` (a `<wbr>` there), so a long path never breaks
@@ -691,7 +694,7 @@ pub fn overview(
             .chain(hook_problems)
             .collect(),
         notices: notices(snap, bringing_in, hub, clients, returning, pending),
-        flagged: flagged_items(c),
+        flagged: flagged_items(snap),
     }
 }
 
@@ -1051,6 +1054,15 @@ pub struct SkillsList {
     pub drawer_query: String,
 }
 
+impl SkillsList {
+    /// Returns this list's URL with `open=<key>` appended so a form redirect re-opens the row.
+    #[must_use]
+    pub fn open_href(&self, key: &str) -> String {
+        let sep = if self.back.contains('?') { '&' } else { '?' };
+        format!("{}{sep}open={key}", self.back)
+    }
+}
+
 fn agent_states(have: &[HarnessKind], present: &[HarnessKind]) -> Vec<AgentState> {
     HarnessKind::agents()
         .map(|k| {
@@ -1120,7 +1132,13 @@ fn global_row(snap: &Snapshot, skill: &Skill, present: &[HarnessKind]) -> SkillR
         .collect();
     let missing = lacking(snap, skill, &have, present, true);
     let (marks, all) = marks(&have, present);
-    let risk = Risk::of(&skill.flags);
+    let href = format!("/skills/{}/{}", skill.home.key(), skill.name);
+    let risk = Risk::for_item(
+        &skill.flags,
+        crate::flag_acks::skill_key(&skill.home, &skill.name),
+        href.clone(),
+        &snap.dismissed_flags,
+    );
     SkillRow {
         home: skill.home.key().to_owned(),
         scope_label: String::new(),
@@ -1131,7 +1149,7 @@ fn global_row(snap: &Snapshot, skill: &Skill, present: &[HarnessKind]) -> SkillR
         risk,
         name: skill.name.to_string(),
         description: skill.description.clone(),
-        href: Some(format!("/skills/{}/{}", skill.home.key(), skill.name)),
+        href: Some(href),
         marks,
         all,
         flag: skipped_flag(skill).unwrap_or_else(|| lack_flag(&have, &missing)),
@@ -1196,7 +1214,13 @@ fn project_section(
             let have = project_have(view, s.name.as_str(), &present);
             let missing = lacking(snap, s, &have, &present, false);
             let (marks, all) = marks(&have, &present);
-            let risk = Risk::of(&s.flags);
+            let href = format!("/skills/{}/{}", s.home.key(), s.name);
+            let risk = Risk::for_item(
+                &s.flags,
+                crate::flag_acks::skill_key(&s.home, &s.name),
+                href.clone(),
+                &snap.dismissed_flags,
+            );
             SkillRow {
                 home: s.home.key().to_owned(),
                 scope_label: if label_scope {
@@ -1211,7 +1235,7 @@ fn project_section(
                 risk,
                 name: s.name.to_string(),
                 description: s.description.clone(),
-                href: Some(format!("/skills/{}/{}", s.home.key(), s.name)),
+                href: Some(href),
                 marks,
                 all,
                 flag: skipped_flag(s).unwrap_or_else(|| lack_flag(&have, &missing)),
@@ -1620,7 +1644,12 @@ pub fn skill_detail(snap: &Snapshot, home: &str, name: &str) -> Option<SkillDeta
         agents,
         body_html: markdown::render(&skill.body, &memory_names(&snap.catalog)),
         raw_markdown: skill.body.raw().as_str().to_owned(),
-        risk: Risk::of(&skill.flags),
+        risk: Risk::for_item(
+            &skill.flags,
+            crate::flag_acks::skill_key(&skill.home, &skill.name),
+            format!("/skills/{}/{}", skill.home.key(), skill.name),
+            &snap.dismissed_flags,
+        ),
     })
 }
 
@@ -1761,7 +1790,14 @@ fn project_flags(snap: &Snapshot, project: &Slug, name: &str) -> Risk {
         .instructions
         .iter()
         .find(|f| f.scope == Scope::Project(project.clone()) && f.file_name == name)
-        .map_or_else(Risk::default, |f| Risk::of(&f.flags))
+        .map_or_else(Risk::default, |f| {
+            Risk::for_item(
+                &f.flags,
+                crate::flag_acks::instruction_key(&f.scope, &f.file_name),
+                format!("/instructions/{project}/{}", f.file_name),
+                &snap.dismissed_flags,
+            )
+        })
 }
 
 fn project_text<'a>(
@@ -1843,8 +1879,20 @@ fn global_instructions(
         .map(|f| {
             let href = format!("/instructions/global/{}", f.file_name);
             let lines = lines_of(f.body.raw().as_str());
-            let mut row = reach_row(&f.file_name, href, &reach, present, lines, snap.delivered);
-            row.risk = Risk::of(&f.flags);
+            let mut row = reach_row(
+                &f.file_name,
+                href.clone(),
+                &reach,
+                present,
+                lines,
+                snap.delivered,
+            );
+            row.risk = Risk::for_item(
+                &f.flags,
+                crate::flag_acks::instruction_key(&f.scope, &f.file_name),
+                href,
+                &snap.dismissed_flags,
+            );
             if label_scope {
                 "Global".clone_into(&mut row.scope_label);
             }
@@ -2093,7 +2141,12 @@ pub fn instruction_detail(
             raw_markdown: f.body.raw().as_str().to_owned(),
             actions,
             editable: true,
-            risk: Risk::of(&f.flags),
+            risk: Risk::for_item(
+                &f.flags,
+                crate::flag_acks::instruction_key(&f.scope, &f.file_name),
+                format!("/instructions/global/{}", f.file_name),
+                &snap.dismissed_flags,
+            ),
         });
     }
     let project = snap
@@ -2202,6 +2255,14 @@ fn memory_href(m: &MemoryPage) -> String {
     }
 }
 
+fn memory_back_href(m: &MemoryPage) -> String {
+    let name = crate::library::pct(&m.name);
+    match &m.scope {
+        Scope::Global => format!("/memory/{name}"),
+        Scope::Project(p) => format!("/memory/{name}?scope={p}"),
+    }
+}
+
 fn memory_list_href(scope: &Scope, q: &str, kind: &str, host: &str, select: bool) -> String {
     let mut query = Vec::new();
     if let Some(p) = scope.project() {
@@ -2224,6 +2285,15 @@ fn memory_list_href(scope: &Scope, q: &str, kind: &str, host: &str, select: bool
     } else {
         format!("/memory?{}", query.join("&"))
     }
+}
+
+fn memory_risk(snap: &Snapshot, m: &MemoryPage) -> Risk {
+    Risk::for_item(
+        &m.flags,
+        crate::flag_acks::memory_key(m),
+        memory_back_href(m),
+        &snap.dismissed_flags,
+    )
 }
 
 #[must_use]
@@ -2309,7 +2379,7 @@ pub fn memory(
                     other => short(other).to_owned(),
                 },
             }),
-            risk: Risk::of(&m.flags),
+            risk: memory_risk(snap, m),
         })
         .collect();
     let select = select && scope.project().is_none();
@@ -2677,7 +2747,7 @@ pub fn memory_detail(snap: &Snapshot, scope: &Scope, name: &str) -> Option<Memor
             .collect(),
         body_html: markdown::render(&page.body, &names),
         raw_markdown: page.body.raw().as_str().to_owned(),
-        risk: Risk::of(&page.flags),
+        risk: memory_risk(snap, page),
     })
 }
 
@@ -2725,6 +2795,15 @@ pub struct FoundHookRow {
 pub struct Hooks {
     pub mixtape: Vec<MixtapeHookRow>,
     pub found: Vec<FoundHookRow>,
+    /// Hook `<scope>/<name>` whose drawer should open on page load (after dismiss/restore).
+    pub open: String,
+}
+
+impl Hooks {
+    #[must_use]
+    pub fn is_open(&self, scope_key: &str, name: &str) -> bool {
+        self.open == format!("{scope_key}/{name}")
+    }
 }
 
 #[must_use]
@@ -2733,57 +2812,70 @@ pub fn hooks(snap: &Snapshot, paired: &[String]) -> Hooks {
         .catalog
         .hooks
         .iter()
-        .map(|h| MixtapeHookRow {
-            name: h.name.to_string(),
-            scope_key: match &h.scope {
+        .map(|h| {
+            let scope_key = match &h.scope {
                 Scope::Global => "global".to_owned(),
                 Scope::Project(p) => p.to_string(),
-            },
-            scope_label: match &h.scope {
-                Scope::Global => "Global".to_owned(),
-                Scope::Project(p) => p.to_string(),
-            },
-            description: h.manifest.description.clone(),
-            event: h.manifest.event.label(),
-            matcher: h
-                .manifest
-                .matcher
-                .clone()
-                .unwrap_or_else(|| "every tool".to_owned()),
-            run: h.manifest.run.clone(),
-            timeout: h
-                .manifest
-                .timeout
-                .map_or_else(|| "default".to_owned(), |t| format!("{t}s")),
-            harnesses: h.manifest.harnesses.as_ref().map_or_else(
-                || "every agent with this event".to_owned(),
-                |hs| join_names(hs),
-            ),
-            path: h.path.clone(),
-            ok: h.script_present,
-            machines: h
-                .manifest
-                .machines
-                .as_ref()
-                .map_or_else(String::new, |m| format!("{} only", m.join(", "))),
-            machines_problem: h
-                .manifest
-                .machines
-                .as_ref()
-                .and_then(|m| machines_problem(m, paired))
-                .unwrap_or_default(),
-            calls_outside: h.command().map_or_default(|c| {
-                c.scripts_outside()
-                    .map(|s| s.path.shown())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }),
-            also: h.command().map_or_default(|c| c.also.join(", ")),
-            script_preview: h
-                .script_preview
-                .as_deref()
-                .map_or_default(mask_script_lines),
-            risk: Risk::of(&h.flags),
+            };
+            let ack_back = format!(
+                "/hooks?open={scope_key}/{}#hook-{scope_key}-{}",
+                h.name, h.name
+            );
+            let risk = Risk::for_item(
+                &h.flags,
+                crate::flag_acks::hook_key(&h.scope, &h.name),
+                ack_back,
+                &snap.dismissed_flags,
+            );
+            MixtapeHookRow {
+                name: h.name.to_string(),
+                scope_key,
+                scope_label: match &h.scope {
+                    Scope::Global => "Global".to_owned(),
+                    Scope::Project(p) => p.to_string(),
+                },
+                description: h.manifest.description.clone(),
+                event: h.manifest.event.label(),
+                matcher: h
+                    .manifest
+                    .matcher
+                    .clone()
+                    .unwrap_or_else(|| "every tool".to_owned()),
+                run: h.manifest.run.clone(),
+                timeout: h
+                    .manifest
+                    .timeout
+                    .map_or_else(|| "default".to_owned(), |t| format!("{t}s")),
+                harnesses: h.manifest.harnesses.as_ref().map_or_else(
+                    || "every agent with this event".to_owned(),
+                    |hs| join_names(hs),
+                ),
+                path: h.path.clone(),
+                ok: h.script_present,
+                machines: h
+                    .manifest
+                    .machines
+                    .as_ref()
+                    .map_or_else(String::new, |m| format!("{} only", m.join(", "))),
+                machines_problem: h
+                    .manifest
+                    .machines
+                    .as_ref()
+                    .and_then(|m| machines_problem(m, paired))
+                    .unwrap_or_default(),
+                calls_outside: h.command().map_or_default(|c| {
+                    c.scripts_outside()
+                        .map(|s| s.path.shown())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }),
+                also: h.command().map_or_default(|c| c.also.join(", ")),
+                script_preview: h
+                    .script_preview
+                    .as_deref()
+                    .map_or_default(mask_script_lines),
+                risk,
+            }
         })
         .collect();
     let found = snap
@@ -2801,7 +2893,11 @@ pub fn hooks(snap: &Snapshot, paired: &[String]) -> Hooks {
             })
         })
         .collect();
-    Hooks { mixtape, found }
+    Hooks {
+        mixtape,
+        found,
+        open: String::new(),
+    }
 }
 
 /// Why a hook's `machines` limit holds no machine it can run on: an empty list, or names
@@ -3571,6 +3667,13 @@ pub struct Risk {
     pub summary: String,
     /// One per flag. Each says where a secret is, never what it is.
     pub items: Vec<RiskLine>,
+    /// True when this item has scanner flags the owner dismissed for its current SHA-256.
+    pub dismissed: bool,
+    /// Canonical item key (`crate::flag_acks`) for Dismiss / Restore forms; empty when not
+    /// dismissible (e.g. proposals or pre-send review).
+    pub ack_key: String,
+    /// Same-origin redirect target after Dismiss / Restore on detail pages.
+    pub ack_back: String,
 }
 
 /// One flag: "Line 6", "Overrides instructions", "Tells the agent …".
@@ -3605,7 +3708,37 @@ impl Risk {
                     reason: f.reason.clone(),
                 })
                 .collect(),
+            dismissed: false,
+            ack_key: String::new(),
+            ack_back: String::new(),
         }
+    }
+
+    /// Builds a catalog item's [`Risk`], suppressing active flag display when `ack_key` is in
+    /// `dismissed_flags` (current content SHA-256 matches the owner's persisted dismissal).
+    #[must_use]
+    pub fn for_item(
+        flags: &[Flag],
+        ack_key: String,
+        ack_back: String,
+        dismissed_flags: &BTreeSet<String>,
+    ) -> Self {
+        if flags.is_empty() {
+            return Self::default();
+        }
+        if dismissed_flags.contains(&ack_key) {
+            return Self {
+                summary: String::new(),
+                items: Vec::new(),
+                dismissed: true,
+                ack_key,
+                ack_back,
+            };
+        }
+        let mut r = Self::of(flags);
+        r.ack_key = ack_key;
+        r.ack_back = ack_back;
+        r
     }
 
     /// One line per flag: "Line 6 · Overrides instructions: Tells the agent …".
@@ -3623,10 +3756,13 @@ impl Risk {
     }
 }
 
-/// Every flagged item in the store, for Home's To review.
-fn flagged_items(c: &Catalog) -> Vec<FlaggedItem> {
-    let item = |what: &'static str, name: String, flags: &[Flag], href: String| {
-        (!flags.is_empty()).then(|| FlaggedItem {
+/// Every actively flagged (non-dismissed) item in the store, for Home's To review and
+/// `list_review_items`.
+fn flagged_items(snap: &Snapshot) -> Vec<FlaggedItem> {
+    let c = &snap.catalog;
+    let dismissed = &snap.dismissed_flags;
+    let item = |what: &'static str, name: String, flags: &[Flag], key: String, href: String| {
+        (!flags.is_empty() && !dismissed.contains(&key)).then(|| FlaggedItem {
             what,
             name,
             summary: Risk::of(flags).summary,
@@ -3638,6 +3774,7 @@ fn flagged_items(c: &Catalog) -> Vec<FlaggedItem> {
             "Skill",
             s.name.to_string(),
             &s.flags,
+            crate::flag_acks::skill_key(&s.home, &s.name),
             format!("/skills/{}/{}", s.home.key(), s.name),
         )
     });
@@ -3650,17 +3787,32 @@ fn flagged_items(c: &Catalog) -> Vec<FlaggedItem> {
             "Instructions",
             name,
             &f.flags,
+            crate::flag_acks::instruction_key(&f.scope, &f.file_name),
             format!("/instructions/{key}/{}", f.file_name),
         )
     });
-    let memory = c
-        .memory
-        .iter()
-        .filter_map(|m| item("Memory note", m.name.clone(), &m.flags, memory_href(m)));
-    let hooks = c
-        .hooks
-        .iter()
-        .filter_map(|h| item("Hook", h.name.to_string(), &h.flags, "/hooks".to_owned()));
+    let memory = c.memory.iter().filter_map(|m| {
+        item(
+            "Memory note",
+            m.name.clone(),
+            &m.flags,
+            crate::flag_acks::memory_key(m),
+            memory_href(m),
+        )
+    });
+    let hooks = c.hooks.iter().filter_map(|h| {
+        let sk = match &h.scope {
+            Scope::Global => "global".to_owned(),
+            Scope::Project(p) => p.to_string(),
+        };
+        item(
+            "Hook",
+            h.name.to_string(),
+            &h.flags,
+            crate::flag_acks::hook_key(&h.scope, &h.name),
+            format!("/hooks?open={sk}/{}#hook-{sk}-{}", h.name, h.name),
+        )
+    });
     skills
         .chain(instructions)
         .chain(memory)
@@ -3670,6 +3822,8 @@ fn flagged_items(c: &Catalog) -> Vec<FlaggedItem> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::{Risk, join_names, mask_secrets, paired, report_line};
     use mixtape_core::kernel::HarnessKind;
 
@@ -3823,6 +3977,7 @@ mod tests {
             projects: Vec::new(),
             library: crate::library::Index::default(),
             outside: mixtape_fs::outside::Outside::default(),
+            dismissed_flags: BTreeSet::new(),
         }
     }
 
@@ -4455,6 +4610,7 @@ mod tests {
             library: crate::library::Index::default(),
             outside: mixtape_fs::outside::Outside::default(),
             delivered: true,
+            dismissed_flags: BTreeSet::new(),
         };
         let list = super::tiles(&snap);
         let detail = |label: &str| {
@@ -4520,6 +4676,7 @@ mod tests {
             library: crate::library::Index::default(),
             outside: mixtape_fs::outside::Outside::default(),
             delivered: true,
+            dismissed_flags: BTreeSet::new(),
         };
         let list2 = super::tiles(&snap2);
         let detail2 = |label: &str| {
@@ -4629,6 +4786,7 @@ mod tests {
             library: crate::library::Index::default(),
             outside,
             delivered: true,
+            dismissed_flags: BTreeSet::new(),
         };
         let machine = Ok("hub".to_owned());
         let hooks_page = crate::import::hooks_outside(&snap, &machine);
@@ -4651,6 +4809,7 @@ mod tests {
             library: crate::library::Index::default(),
             outside: only_kept,
             delivered: true,
+            dismissed_flags: BTreeSet::new(),
         };
         let hooks_page_clean = crate::import::hooks_outside(&snap_clean, &machine);
         let tile_clean = super::tiles(&snap_clean)
@@ -4797,6 +4956,7 @@ mod tests {
             library: crate::library::Index::default(),
             outside: mixtape_fs::outside::Outside::default(),
             delivered: true,
+            dismissed_flags: BTreeSet::new(),
         };
         // Home tiles point to ?scope=all when projects exist, and counts match All scope.
         let tiles = super::tiles(&snap);
@@ -4945,6 +5105,7 @@ mod tests {
             library: crate::library::Index::default(),
             outside: mixtape_fs::outside::Outside::default(),
             delivered: false,
+            dismissed_flags: BTreeSet::new(),
         };
         let facts = crate::instructions_manage::InstructionFacts::default();
         let detail = super::instruction_detail(&snap, "global", "AGENTS.md", &facts).unwrap();

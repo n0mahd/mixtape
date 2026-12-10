@@ -1246,6 +1246,7 @@ mod tests {
             projects: Vec::new(),
             library: crate::library::Index::default(),
             outside: mixtape_fs::outside::Outside::default(),
+            dismissed_flags: BTreeSet::new(),
         }
     }
 

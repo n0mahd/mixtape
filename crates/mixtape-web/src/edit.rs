@@ -66,6 +66,8 @@ pub struct Writer {
     pub proposals: crate::proposals::Proposals,
     /// Recent background dreaming runs reported by paired machines.
     pub dream_runs: crate::dream::DreamRuns,
+    /// Owner-only, SHA-256-pinned content scanner flag dismissals (`flag-acks.json`).
+    pub flag_acks: crate::flag_acks::FlagAcks,
     /// Sent updates (signed releases).
     pub releases: crate::release::Store,
     /// Wakes paired machines' `mxtp wake` when an update is stored, and ends the
@@ -151,6 +153,7 @@ impl Writer {
             tokens: crate::tokens::CliTokens::open(state_dir),
             proposals: crate::proposals::Proposals::open(state_dir),
             dream_runs: crate::dream::DreamRuns::open(state_dir),
+            flag_acks: crate::flag_acks::FlagAcks::open(state_dir),
             releases: crate::release::Store::new(state_dir).waking(wake.clone()),
             wake,
             delegation: crate::delegation::DelegationStore::open(state_dir),
