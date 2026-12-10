@@ -1746,12 +1746,38 @@ fn spawn_local_hub_heal(
     }
 }
 
+/// Preserves the active `"hub"` webview when a passkey ceremony (or post-pair
+/// `SignInSync` settlement on the same origin) is in flight so Dock/tray/socket
+/// actions never abort an active login or recreate `"hub"` mid-ceremony.
+fn preserve_busy_hub_webview(app: &AppHandle, shared: &Shared, origin: &str) -> bool {
+    if app.get_webview(hub_window::LABEL).is_none() {
+        return false;
+    }
+    let same_origin = hub_window::active_origin()
+        .and_then(|active| canonical_origin(&active))
+        .zip(canonical_origin(origin))
+        .is_some_and(|(active, next)| active == next);
+    let busy = shared.is_passkey_busy()
+        || (same_origin && shared.local_hub_refresh_active.load(Ordering::SeqCst));
+    if !busy {
+        return false;
+    }
+    if !hub_window::present_existing(app) {
+        let _ = present_shell(app);
+    }
+    true
+}
+
 /// Opens `"This machine"` natively inside the single `"hub"` webview when paired (or heals
 /// an existing local Hub), falling back to full-window `"main"` only when unpaired with no
 /// local Hub or when `"hub"` cannot open.
 pub(crate) fn show_this_machine(app: &AppHandle, focus_cookies: bool) {
-    match app.state::<Handles>().startup_plan() {
+    let shared = app.state::<Handles>();
+    match shared.startup_plan() {
         StartupPlan::Paired { origin, client_id } => {
+            if preserve_busy_hub_webview(app, &shared, &origin) {
+                return;
+            }
             if hub_window::show_this_machine(app, &origin, client_id.as_deref(), focus_cookies)
                 .is_ok()
             {
@@ -1846,10 +1872,7 @@ fn show_hub(app: &AppHandle) -> bool {
     let shared = app.state::<Handles>();
     match shared.startup_plan() {
         StartupPlan::Paired { origin, client_id } => {
-            if app.get_webview(hub_window::LABEL).is_some() && shared.is_passkey_busy() {
-                if !hub_window::present_existing(app) {
-                    let _ = present_shell(app);
-                }
+            if preserve_busy_hub_webview(app, &shared, &origin) {
                 return true;
             }
             if let Err(e) = hub_window::show(app, &origin, client_id.as_deref()) {
@@ -1892,8 +1915,12 @@ fn open_hub_path_or_default(app: &AppHandle, path: &str) {
         show_mixtape(app);
         return;
     }
-    match app.state::<Handles>().startup_plan() {
+    let shared = app.state::<Handles>();
+    match shared.startup_plan() {
         StartupPlan::Paired { origin, client_id } => {
+            if preserve_busy_hub_webview(app, &shared, &origin) {
+                return;
+            }
             if let Err(e) = hub_window::show_path(app, &origin, client_id.as_deref(), path) {
                 eprintln!("mixtape: couldn't open hub path {path:?}: {e}");
                 show_mixtape(app);
