@@ -2,14 +2,17 @@ import SwiftUI
 import UIKit
 
 enum StudioColor {
-    static let ground = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x0D0C10) : UIColor(hex: 0xF5F2EB) })
+    static let groundUIColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x0D0C10) : UIColor(hex: 0xF5F2EB) }
+    static let accentUIColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x3EC6E0) : UIColor(hex: 0x1A6F82) }
+
+    static let ground = Color(groundUIColor)
     static let surface = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x18171D) : UIColor(hex: 0xFFFFFF) })
     static let surfaceHead = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x1F1E25) : UIColor(hex: 0xFAF7F0) })
     static let well = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x09080C) : UIColor(hex: 0xEAE5DA) })
     static let hair = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x2B2930) : UIColor(hex: 0xE4E0D7) })
     static let ink = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0xEDEAE4) : UIColor(hex: 0x17171A) })
     static let muted = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0xA29DAA) : UIColor(hex: 0x5C5866) })
-    static let accent = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x3EC6E0) : UIColor(hex: 0x1A6F82) })
+    static let accent = Color(accentUIColor)
     static let problem = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0xFF6B60) : UIColor(hex: 0xBA2A20) })
     static let primaryFill = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0xFFF4DC) : UIColor(hex: 0x17171A) })
     static let primaryInk = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x0A0A0C) : UIColor(hex: 0xFFF4DC) })

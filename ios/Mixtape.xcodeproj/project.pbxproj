@@ -15,6 +15,9 @@
 		AA0100010001000100000006 /* SafariSyncView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000006 /* SafariSyncView.swift */; };
 		AA0100010001000100000007 /* HubWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000007 /* HubWebView.swift */; };
 		AA0100010001000100000015 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000012 /* QRScannerView.swift */; };
+		AA0100010001000100000016 /* WebAuthnCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000013 /* WebAuthnCodec.swift */; };
+		AA0100010001000100000017 /* NativePasskeyAuthenticator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000014 /* NativePasskeyAuthenticator.swift */; };
+		AA0100010001000100000018 /* PasskeyBridgeScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000015 /* PasskeyBridgeScript.swift */; };
 		AA0100010001000100000008 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000008 /* Assets.xcassets */; };
 		AA0100010001000100000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000009 /* PrivacyInfo.xcprivacy */; };
 		AA0100010001000100000010 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0200010001000100000001 /* KeychainStore.swift */; };
@@ -36,6 +39,7 @@
 		AA0300010001000100000001 /* PairingParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0400010001000100000001 /* PairingParserTests.swift */; };
 		AA0300010001000100000002 /* CookieFilterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0400010001000100000002 /* CookieFilterTests.swift */; };
 		AA0300010001000100000003 /* HubClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0400010001000100000003 /* HubClientTests.swift */; };
+		AA0300010001000100000004 /* NativePasskeyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0400010001000100000004 /* NativePasskeyTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -80,6 +84,9 @@
 		BB0100010001000100000006 /* SafariSyncView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariSyncView.swift; sourceTree = "<group>"; };
 		BB0100010001000100000007 /* HubWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubWebView.swift; sourceTree = "<group>"; };
 		BB0100010001000100000012 /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
+		BB0100010001000100000013 /* WebAuthnCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebAuthnCodec.swift; sourceTree = "<group>"; };
+		BB0100010001000100000014 /* NativePasskeyAuthenticator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePasskeyAuthenticator.swift; sourceTree = "<group>"; };
+		BB0100010001000100000015 /* PasskeyBridgeScript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasskeyBridgeScript.swift; sourceTree = "<group>"; };
 		BB0100010001000100000008 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BB0100010001000100000009 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BB0100010001000100000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -100,6 +107,7 @@
 		BB0400010001000100000001 /* PairingParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingParserTests.swift; sourceTree = "<group>"; };
 		BB0400010001000100000002 /* CookieFilterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CookieFilterTests.swift; sourceTree = "<group>"; };
 		BB0400010001000100000003 /* HubClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubClientTests.swift; sourceTree = "<group>"; };
+		BB0400010001000100000004 /* NativePasskeyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePasskeyTests.swift; sourceTree = "<group>"; };
 		BB0500010001000100000001 /* Mixtape.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mixtape.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0500010001000100000002 /* MixtapeExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MixtapeExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0500010001000100000003 /* MixtapeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MixtapeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -162,12 +170,23 @@
 				BB0100010001000100000006 /* SafariSyncView.swift */,
 				BB0100010001000100000007 /* HubWebView.swift */,
 				BB0100010001000100000012 /* QRScannerView.swift */,
+				GG0000010001000100000009 /* Passkey */,
 				BB0100010001000100000008 /* Assets.xcassets */,
 				BB0100010001000100000009 /* PrivacyInfo.xcprivacy */,
 				BB0100010001000100000010 /* Info.plist */,
 				BB0100010001000100000011 /* Mixtape.entitlements */,
 			);
 			path = Mixtape;
+			sourceTree = "<group>";
+		};
+		GG0000010001000100000009 /* Passkey */ = {
+			isa = PBXGroup;
+			children = (
+				BB0100010001000100000013 /* WebAuthnCodec.swift */,
+				BB0100010001000100000014 /* NativePasskeyAuthenticator.swift */,
+				BB0100010001000100000015 /* PasskeyBridgeScript.swift */,
+			);
+			path = Passkey;
 			sourceTree = "<group>";
 		};
 		GG0000010001000100000004 /* MixtapeShared */ = {
@@ -211,6 +230,7 @@
 				BB0400010001000100000001 /* PairingParserTests.swift */,
 				BB0400010001000100000002 /* CookieFilterTests.swift */,
 				BB0400010001000100000003 /* HubClientTests.swift */,
+				BB0400010001000100000004 /* NativePasskeyTests.swift */,
 			);
 			path = MixtapeTests;
 			sourceTree = "<group>";
@@ -369,6 +389,9 @@
 				AA0100010001000100000006 /* SafariSyncView.swift in Sources */,
 				AA0100010001000100000007 /* HubWebView.swift in Sources */,
 				AA0100010001000100000015 /* QRScannerView.swift in Sources */,
+				AA0100010001000100000016 /* WebAuthnCodec.swift in Sources */,
+				AA0100010001000100000017 /* NativePasskeyAuthenticator.swift in Sources */,
+				AA0100010001000100000018 /* PasskeyBridgeScript.swift in Sources */,
 				AA0100010001000100000010 /* KeychainStore.swift in Sources */,
 				AA0100010001000100000011 /* PairingParser.swift in Sources */,
 				AA0100010001000100000012 /* CookieFilter.swift in Sources */,
@@ -395,6 +418,7 @@
 				AA0300010001000100000001 /* PairingParserTests.swift in Sources */,
 				AA0300010001000100000002 /* CookieFilterTests.swift in Sources */,
 				AA0300010001000100000003 /* HubClientTests.swift in Sources */,
+				AA0300010001000100000004 /* NativePasskeyTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

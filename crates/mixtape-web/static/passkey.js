@@ -16,16 +16,23 @@
     for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
     return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
-  // In Mixtape Desktop, newer builds inject a top-frame native passkey bridge
-  // (window.__MIXTAPE_NATIVE_PASSKEY__) over scoped Tauri IPC so passkey taps work
-  // directly in-app. When no local Desktop passkey is enrolled yet, the bridge rejects
-  // without prompting (err.mixtapeNoLocalPasskey === true) and sign-in/confirmations fall
-  // back seamlessly to the browser hand-off. Older Desktop builds without the bridge stay
-  // on the browser hand-off flow (decision "The desktop app shows the hub itself and signs
-  // in through the browser").
-  var inApp = /\bMixtapeDesktop\//.test(navigator.userAgent);
+  // In Mixtape Desktop and Mixtape iOS, newer builds inject a top-frame native passkey bridge
+  // (window.__MIXTAPE_NATIVE_PASSKEY__) over scoped native IPC so passkey taps work
+  // directly in-app. When no local app passkey is enrolled yet, the bridge rejects without
+  // prompting (err.mixtapeNoLocalPasskey === true) and sign-in/confirmations fall back
+  // seamlessly to the browser hand-off (in-app Safari sheet on iOS, system browser on Desktop).
+  var isIOSApp = /\bMixtapeIOS\//.test(navigator.userAgent);
+  var inApp = /\bMixtape(?:Desktop|IOS)\//.test(navigator.userAgent);
+  var appDisplayName = isIOSApp ? "Mixtape iOS" : "Mixtape Desktop";
+  var defaultPasskeyName = isIOSApp ? "Mixtape iPhone" : "Mixtape Desktop";
   function hasNativePasskey() {
     return !!(window.__MIXTAPE_NATIVE_PASSKEY__ && window.__MIXTAPE_NATIVE_PASSKEY__.available);
+  }
+  function notifyHandoffDone() {
+    try {
+      var api = window.__MIXTAPE_NATIVE_PASSKEY__;
+      if (api && typeof api.onHandoffDone === "function") api.onHandoffDone();
+    } catch (_) {}
   }
   function canTap() { return !!window.PublicKeyCredential && (!inApp || hasNativePasskey()); }
   function isNoLocalPasskey(err) { return !!(err && err.mixtapeNoLocalPasskey === true); }
@@ -210,7 +217,10 @@
     while (Date.now() < until) {
       await new Promise(function (r) { setTimeout(r, 1500); });
       var polled = await post("/auth/app/poll", { poll: start.poll });
-      if (polled.next) return location.assign(polled.next);
+      if (polled.next) {
+        notifyHandoffDone();
+        return location.assign(polled.next);
+      }
     }
     throw new Error("That sign-in expired. Try again.");
   }
@@ -266,6 +276,7 @@
       var polled = await post("/auth/app/confirm/poll", { poll: start.poll });
       if (polled.grant) {
         line.remove();
+        notifyHandoffDone();
         return polled.grant;
       }
     }
@@ -530,13 +541,15 @@
   });
 
   function backendLabel(backend) {
+    if (backend === "ios-secure-enclave") return "Face ID / Touch ID";
     if (backend === "secure-enclave" || backend === "macos-touch-id") return "Touch ID";
     if (backend === "linux-polkit-helper" || backend === "linux-polkit") return "Fingerprint / Touch ID";
     if (backend === "encrypted-vault") return "encrypted unlock PIN";
     return "";
   }
   function isBiometricBackend(backend) {
-    return backend === "secure-enclave"
+    return backend === "ios-secure-enclave"
+      || backend === "secure-enclave"
       || backend === "macos-touch-id"
       || backend === "linux-polkit-helper"
       || backend === "linux-polkit";
@@ -628,7 +641,7 @@
       upgradeBtn.setAttribute("data-desktop-upgrade", "");
       upgradeBtn.textContent = "Switch to " + activeLabel;
       upgradeBtn.addEventListener("click", function () {
-        triggerEnrol("Mixtape Desktop (" + activeLabel + ")");
+        triggerEnrol(defaultPasskeyName + " (" + activeLabel + ")");
       });
       row.append(main, upgradeBtn);
     } else if (hasCred) {
@@ -648,15 +661,15 @@
     } else {
       row.setAttribute("data-desktop-passkey", "prompt");
       title.className = "row-name";
-      title.textContent = "Mixtape Desktop passkey";
+      title.textContent = appDisplayName + " passkey";
       var desc = document.createElement("span");
       desc.className = "row-desc";
       if (isBiometricBackend(activeBackend)) {
-        desc.textContent = "Sign updates and changes right inside Mixtape Desktop with " + activeLabel + ".";
+        desc.textContent = "Sign updates and changes right inside " + appDisplayName + " with " + activeLabel + ".";
       } else if (canInstallHelper) {
-        desc.textContent = "Sign updates and changes right inside Mixtape Desktop. Enable Fingerprint / Touch ID first, or add with a PIN.";
+        desc.textContent = "Sign updates and changes right inside " + appDisplayName + ". Enable Fingerprint / Touch ID first, or add with a PIN.";
       } else {
-        desc.textContent = "Sign updates and changes right inside Mixtape Desktop without opening your browser.";
+        desc.textContent = "Sign updates and changes right inside " + appDisplayName + " without opening your browser.";
       }
       main.append(title, desc);
       var btn = document.createElement("button");
@@ -665,7 +678,7 @@
       btn.setAttribute("data-desktop-enrol", "");
       btn.textContent = "Add this app as a passkey";
       btn.addEventListener("click", function () {
-        triggerEnrol("Mixtape Desktop");
+        triggerEnrol(defaultPasskeyName);
       });
       if (canInstallHelper) {
         var actions = document.createElement("span");
