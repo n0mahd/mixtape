@@ -129,7 +129,18 @@ pub fn verify_ipc_origin(
             "Webview origin does not match the paired hub.".to_owned(),
         ));
     }
+    if is_untrusted_artifact_path(url.path()) {
+        return Err(PasskeyError::Security(
+            "Passkey IPC is disabled on artifact pages.".to_owned(),
+        ));
+    }
     Ok(expected.to_owned())
+}
+
+/// Returns true for user/agent-authored artifact serving paths (`/a`, `/a/...`,
+/// `/s`, `/s/...`) that must never be allowed to invoke Desktop passkey IPC.
+fn is_untrusted_artifact_path(path: &str) -> bool {
+    path == "/a" || path.starts_with("/a/") || path == "/s" || path.starts_with("/s/")
 }
 
 /// Verifies a live Tauri [`Webview`] before servicing any `passkey_*` IPC command.
@@ -320,7 +331,7 @@ fn show_existing_hub(
 ) -> tauri::Result<()> {
     crate::app::sync_webview_to_shell(shell, wv);
     crate::app::hide_main_webview(app);
-    wv.show()?;
+    crate::app::show_child_webview_widget(wv);
     if let Some(url) = target {
         wv.navigate(url)?;
     }
@@ -814,6 +825,30 @@ mod tests {
                 "accepted {bad}"
             );
         }
+        // User/agent-authored artifact paths (`/a`, `/a/...`, `/s`, `/s/...`) must fail closed.
+        for artifact in [
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/s",
+            "https://hub.example.ts.net:7443/s/token/index.html",
+        ] {
+            assert!(
+                matches!(
+                    verify_ipc_origin("hub", &at(artifact), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted artifact path {artifact}"
+            );
+        }
+        // Hub's own `/artifacts` management UI remains allowed.
+        assert_eq!(
+            verify_ipc_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/artifacts"),
+                Some(hub)
+            ),
+            Ok(hub.to_owned())
+        );
     }
 
     #[test]
@@ -849,6 +884,7 @@ mod tests {
             "https://hub.example.ts.net:7443/skills",
             "https://hub.example.ts.net:7443/cookies",
             "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/_desktop/this-machine/",
             "https://hub.example.ts.net:7443/_desktop/this-machine/extra",
         ] {
             assert!(
@@ -919,6 +955,7 @@ mod tests {
         for bad in [
             "https://hub.example.ts.net:7443/skills",
             "https://hub.example.ts.net:7443/cookies",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
             "https://evil.example/settings",
         ] {
             assert!(

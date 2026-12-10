@@ -1057,9 +1057,9 @@ fn protect_main_webview_from_show_all(wv: &Webview) {
     });
 }
 
-/// Shows the `"main"` child webview widget while keeping it excluded from GTK3's
-/// top-level `window.show_all()` on Linux (`gtk_widget_show` ignores `no_show_all`).
-fn show_main_webview_widget(wv: &Webview) {
+/// Shows a child webview widget while keeping it excluded from GTK3's top-level
+/// `window.show_all()` on Linux (`gtk_widget_show` ignores `no_show_all`).
+pub(crate) fn show_child_webview_widget(wv: &Webview) {
     #[cfg(target_os = "linux")]
     {
         use gtk::prelude::WidgetExt as _;
@@ -1076,9 +1076,9 @@ fn show_main_webview_widget(wv: &Webview) {
     }
 }
 
-/// Hides the `"main"` child webview widget and marks it `no_show_all` on Linux so a
-/// queued `tao` `Window::show()` (`window.show_all()`) can never unhide it.
-fn hide_main_webview_widget(wv: &Webview) {
+/// Hides a child webview widget and marks it `no_show_all` on Linux so a queued
+/// `tao` `Window::show()` (`window.show_all()`) can never unhide it.
+pub(crate) fn hide_child_webview_widget(wv: &Webview) {
     #[cfg(target_os = "linux")]
     {
         use gtk::prelude::WidgetExt as _;
@@ -1092,6 +1092,14 @@ fn hide_main_webview_widget(wv: &Webview) {
     {
         let _ = wv.hide();
     }
+}
+
+fn show_main_webview_widget(wv: &Webview) {
+    show_child_webview_widget(wv);
+}
+
+fn hide_main_webview_widget(wv: &Webview) {
+    hide_child_webview_widget(wv);
 }
 
 fn build_main_webview(app: &AppHandle, shell: &Window) -> tauri::Result<Webview> {
@@ -1387,11 +1395,15 @@ fn handle_control_command(app: &AppHandle, cmd: control_socket::ControlCommand) 
                 .pending_pair
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(input.clone());
-            // Hide `"hub"` if present so the full-window onboarding pairing view takes focus.
+            // Hide `"hub"` with `no_show_all` protection so Linux GTK3 `window.show_all()`
+            // cannot unhide `"hub"` over `"main"` when waking from the tray for `mixtape://pair`.
             if let Some(hub_wv) = app.get_webview(hub_window::LABEL) {
-                let _ = hub_wv.hide();
+                hide_child_webview_widget(&hub_wv);
             }
             show_main_full(app, false);
+            if let Some(hub_wv) = app.get_webview(hub_window::LABEL) {
+                hide_child_webview_widget(&hub_wv);
+            }
             let _ = app.emit_to(MAIN_LABEL, "prefill-pair", &input);
         }
     }

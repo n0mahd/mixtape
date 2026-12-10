@@ -7,6 +7,7 @@
   var desktop = window.__MIXTAPE_DESKTOP__;
   var status = null;
   var refreshing = false;
+  var refreshQueued = false;
   var cookieBusy = false;
   var t3Busy = false;
   var t3JustEnabled = false;
@@ -512,15 +513,22 @@
   }
 
   function refresh() {
-    if (refreshing || !desktop || typeof desktop.getStatus !== "function") return Promise.resolve();
+    if (!desktop || typeof desktop.getStatus !== "function") return Promise.resolve();
+    if (refreshing) {
+      refreshQueued = true;
+      return Promise.resolve();
+    }
     refreshing = true;
+    var finish = function () {
+      refreshing = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        return refresh();
+      }
+    };
     return desktop.getStatus().then(render, function (e) {
       showToast(errorText(e));
-    }).then(function () {
-      refreshing = false;
-    }, function () {
-      refreshing = false;
-    });
+    }).then(finish, finish);
   }
 
   function wireActions() {

@@ -562,6 +562,18 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
         )
         .is_err()
     );
+    for artifact in [
+        "https://hub.example.ts.net:7443/a",
+        "https://hub.example.ts.net:7443/a/demo/index.html",
+        "https://hub.example.ts.net:7443/s",
+        "https://hub.example.ts.net:7443/s/share-token/index.html",
+    ] {
+        assert!(
+            hub_window::verify_ipc_origin("hub", &Url::parse(artifact).unwrap(), Some(HUB_ORIGIN))
+                .is_err(),
+            "artifact path must not pass passkey IPC origin check: {artifact}"
+        );
+    }
 
     // Strictly path-gated `/_desktop/this-machine` IPC rejects other hub paths & foreign origins.
     assert!(
