@@ -27,7 +27,10 @@ enum PasskeyBridgeScript {
           var HANDLER_NAME = \(handlerJS);
 
           if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
-          var path = window.location.pathname || "/";
+          var rawPath = window.location.pathname || "/";
+          var path;
+          try { path = decodeURIComponent(rawPath); } catch (_) { path = rawPath; }
+          path = path.toLowerCase().replace(/\\/+/g, "/");
           if (path === "/a" || path.indexOf("/a/") === 0 || path === "/s" || path.indexOf("/s/") === 0) return;
           if (window.__MIXTAPE_NATIVE_PASSKEY__) return;
 
@@ -119,7 +122,11 @@ enum PasskeyBridgeScript {
           function nativeStatus(allowIds) {
             var msg = { action: "status" };
             if (ArrayIsArray(allowIds)) {
-              msg.allowIds = allowIds.map(toB64);
+              try {
+                msg.allowIds = allowIds.map(toB64);
+              } catch (e) {
+                return PromiseCtor.reject(e);
+              }
             }
             return callNative(msg);
           }

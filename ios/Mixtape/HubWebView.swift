@@ -165,7 +165,17 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
 
         // target="_blank" links: open inside in-app SFSafariViewController (never spawn a popup WKWebView).
         if navigationAction.targetFrame == nil {
-            openTargetBlankURL(url)
+            if navigationAction.navigationType == .other {
+                if PasskeySecurityGate.shouldAllowProgrammaticPopup(
+                    url: url,
+                    sourceIsMainFrame: navigationAction.sourceFrame.isMainFrame,
+                    pairedOrigin: pairedOrigin
+                ) {
+                    safariSheet = SafariSheetItem(url: url, isHandoff: true)
+                }
+            } else {
+                openTargetBlankURL(url)
+            }
             decisionHandler(.cancel)
             return
         }
@@ -193,9 +203,24 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            openTargetBlankURL(url)
+        guard navigationAction.sourceFrame.isMainFrame,
+              let url = navigationAction.request.url
+        else {
+            return nil
         }
+        if navigationAction.navigationType == .other {
+            // Programmatic JS `window.open(...)` (for example `passkey.js`'s `handOff()` after async hops):
+            // ONLY allow paired-origin hand-off / approval paths so scripts cannot spam external sheets.
+            if PasskeySecurityGate.shouldAllowProgrammaticPopup(
+                url: url,
+                sourceIsMainFrame: navigationAction.sourceFrame.isMainFrame,
+                pairedOrigin: pairedOrigin
+            ) {
+                safariSheet = SafariSheetItem(url: url, isHandoff: true)
+            }
+            return nil
+        }
+        openTargetBlankURL(url)
         return nil
     }
 
@@ -210,7 +235,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
 
     private func openExternalURL(_ url: URL) {
         let scheme = url.scheme?.lowercased() ?? ""
-        if scheme == "https" || scheme == "http" {
+        if PasskeySecurityGate.isValidSafariSheetURL(url) {
             safariSheet = SafariSheetItem(url: url, isHandoff: false)
         } else if scheme == "mailto" || scheme == "tel" {
             UIApplication.shared.open(url)
@@ -281,6 +306,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
                 frameScheme: frameOrigin.protocol,
                 frameHost: frameOrigin.host,
                 framePort: frameOrigin.port,
+                frameURL: message.frameInfo.request.url,
                 webViewURL: message.webView?.url,
                 pairedOrigin: pairedOrigin,
                 requestedRPId: requestedRPId
@@ -376,6 +402,7 @@ private struct MixtapeWebViewRepresentable: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.applicationNameForUserAgent = "MixtapeIOS/1"
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let rpId = PasskeySecurityGate.parseHTTPSOrigin(pairedOrigin)?.host ?? ""
         let initialStatus = NativePasskeyAuthenticator.shared.status(rpId: rpId)

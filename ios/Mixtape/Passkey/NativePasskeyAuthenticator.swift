@@ -182,6 +182,38 @@ struct StoredPasskeyRecord: Codable, Equatable {
     let requiresBiometryOnly: Bool?
 }
 
+/// Result of looking up a passkey private signing key in the Keychain.
+enum SigningKeyLookupResult {
+    case found(SecKey)
+    case failure(OSStatus)
+}
+
+/// FIFO async gate ensuring at most one passkey `create` or `get` ceremony executes at a time
+/// across `await` suspension points so concurrent `get()` calls never reuse the same `signCount`.
+private actor AsyncSerialGate {
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            isLocked = false
+        }
+    }
+}
+
 /// Injectable local user verification provider (Face ID / Touch ID / device passcode in production;
 /// deterministic stub in unit tests).
 protocol PasskeyUserVerificationProvider: Sendable {
@@ -234,12 +266,12 @@ final class LiveUserVerificationProvider: PasskeyUserVerificationProvider {
         } catch let laError as LAError {
             switch laError.code {
             case .userCancel, .appCancel, .systemCancel:
-                throw PasskeyError.notAllowed("Face ID verification was cancelled.")
+                throw PasskeyError.notAllowed("Authentication was cancelled.")
             default:
-                throw PasskeyError.notAllowed("Face ID verification failed.")
+                throw PasskeyError.notAllowed("Authentication failed.")
             }
         } catch {
-            throw PasskeyError.notAllowed("Face ID verification failed.")
+            throw PasskeyError.notAllowed("Authentication failed.")
         }
     }
 }
@@ -248,42 +280,217 @@ final class LiveUserVerificationProvider: PasskeyUserVerificationProvider {
 /// and the app's private Keychain on iOS Simulator.
 final class NativePasskeyAuthenticator {
     static let backendName = "ios-secure-enclave"
-    static let shared = NativePasskeyAuthenticator()
+    static let shared = NativePasskeyAuthenticator(bundle: .main)
+
+    private enum AccessGroupMode {
+        case fixed(String?)
+        case runtimePrivate(bundle: Bundle, prefixProvider: () -> String?)
+    }
 
     private let metadataService: String
     private let keyTagPrefix: String
-    private let accessGroup: String?
+    private let accessGroupMode: AccessGroupMode
     private let userVerification: PasskeyUserVerificationProvider
+    private let signingKeyLookupOverride: ((String, LAContext?) -> SigningKeyLookupResult)?
     private let stateLock = NSLock()
+    private let accessGroupLock = NSLock()
+    private var cachedRuntimeAccessGroup: String?
+    private let ceremonyGate = AsyncSerialGate()
 
+    /// Production initializer that resolves the app-private Keychain access group
+    /// (`"<TEAM_ID>.<bundleId>.passkeys"`) at runtime from the real App Identifier Prefix.
     init(
         metadataService: String = "dev.mixtape.ios.passkey.meta",
         keyTagPrefix: String = "dev.mixtape.ios.passkey.key.",
-        accessGroup: String? = NativePasskeyAuthenticator.defaultPrivateAccessGroup(),
-        userVerification: PasskeyUserVerificationProvider = LiveUserVerificationProvider.shared
+        bundle: Bundle,
+        userVerification: PasskeyUserVerificationProvider = LiveUserVerificationProvider.shared,
+        prefixProvider: @escaping () -> String? = NativePasskeyAuthenticator.probeAppIdentifierPrefix,
+        signingKeyLookupOverride: ((String, LAContext?) -> SigningKeyLookupResult)? = nil
     ) {
         self.metadataService = metadataService
         self.keyTagPrefix = keyTagPrefix
-        self.accessGroup = accessGroup
+        self.accessGroupMode = .runtimePrivate(bundle: bundle, prefixProvider: prefixProvider)
         self.userVerification = userVerification
+        self.signingKeyLookupOverride = signingKeyLookupOverride
     }
 
-    /// Resolves the app-private `MixtapePasskeyKeychainGroup` from `Info.plist`
-    /// (`$(AppIdentifierPrefix)$(MIXTAPE_BUNDLE_ID).passkeys`, NOT present in the Safari
-    /// extension entitlements). Returns `nil` when unexpanded.
-    static func defaultPrivateAccessGroup(bundle: Bundle = .main) -> String? {
-        guard let raw = bundle.object(forInfoDictionaryKey: "MixtapePasskeyKeychainGroup") as? String else {
-            return nil
-        }
+    /// Initializer with an explicit Keychain access group (primarily for isolated unit tests).
+    init(
+        metadataService: String = "dev.mixtape.ios.passkey.meta",
+        keyTagPrefix: String = "dev.mixtape.ios.passkey.key.",
+        accessGroup: String?,
+        userVerification: PasskeyUserVerificationProvider = LiveUserVerificationProvider.shared,
+        signingKeyLookupOverride: ((String, LAContext?) -> SigningKeyLookupResult)? = nil
+    ) {
+        self.metadataService = metadataService
+        self.keyTagPrefix = keyTagPrefix
+        self.accessGroupMode = .fixed(accessGroup)
+        self.userVerification = userVerification
+        self.signingKeyLookupOverride = signingKeyLookupOverride
+    }
+
+    /// Extracts the `<TEAM_ID>` App Identifier Prefix (the segment before the first `.`)
+    /// from a Keychain `kSecAttrAccessGroup` attribute such as `"ABCDE12345.dev.mixtape.ios"`.
+    static func extractAppIdentifierPrefix(fromAccessGroup raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("$(") else {
+        guard let dotIndex = trimmed.firstIndex(of: ".") else {
             return nil
         }
-        return trimmed
+        let prefix = String(trimmed[..<dotIndex])
+        let rest = String(trimmed[trimmed.index(after: dotIndex)...])
+        guard !prefix.isEmpty, !rest.isEmpty else {
+            return nil
+        }
+        guard isValidAppIdentifierPrefix(prefix) else {
+            return nil
+        }
+        return prefix
+    }
+
+    /// Composes `"<prefix>.<bundleId>.passkeys"` from a runtime App Identifier Prefix and
+    /// bundle-id suffix (avoiding double-prefixing if `suffix` already starts with `prefix.`).
+    static func composePrivateAccessGroup(prefix: String?, suffix: String?) -> String? {
+        guard let rawPrefix = prefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isValidAppIdentifierPrefix(rawPrefix),
+              let rawSuffix = suffix?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawSuffix.isEmpty,
+              !rawSuffix.contains("$("),
+              !rawSuffix.contains(where: { $0.isWhitespace })
+        else {
+            return nil
+        }
+        if rawSuffix.hasPrefix("\(rawPrefix).") {
+            return rawSuffix
+        }
+        return "\(rawPrefix).\(rawSuffix)"
+    }
+
+    /// Reads the unprefixed private Keychain group suffix from `Info.plist`
+    /// (`MixtapePasskeyKeychainGroup` = `$(MIXTAPE_BUNDLE_ID).passkeys`) or falls back
+    /// to `<bundleIdentifier>.passkeys`.
+    static func privateAccessGroupSuffix(bundle: Bundle = .main) -> String? {
+        if let raw = bundle.object(forInfoDictionaryKey: "MixtapePasskeyKeychainGroup") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.contains("$(") {
+                return trimmed
+            }
+        }
+        if let bundleId = bundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundleId.isEmpty
+        {
+            return "\(bundleId).passkeys"
+        }
+        return nil
+    }
+
+    /// Probes the real `<TEAM_ID>` App Identifier Prefix at runtime by reading `kSecAttrAccessGroup`
+    /// from a temporary non-sensitive Keychain item (immediately deleted).
+    ///
+    /// `$(AppIdentifierPrefix)` does not expand in `Info.plist` (it becomes `""`), which would
+    /// cause `-34018` (`errSecMissingEntitlement`) on physical iPhones / TestFlight.
+    static func probeAppIdentifierPrefix() -> String? {
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "dev.mixtape.ios.passkey.prefix-probe",
+            kSecAttrAccount as String: "app-identifier-prefix",
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+        ]
+
+        defer {
+            SecItemDelete(baseQuery as CFDictionary)
+        }
+
+        var readQuery = baseQuery
+        readQuery[kSecReturnAttributes as String] = kCFBooleanTrue
+        readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var existing: CFTypeRef?
+        if SecItemCopyMatching(readQuery as CFDictionary, &existing) == errSecSuccess,
+           let attrs = existing as? [String: Any],
+           let group = attrs[kSecAttrAccessGroup as String] as? String
+        {
+            return extractAppIdentifierPrefix(fromAccessGroup: group)
+        }
+
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = Data()
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        addQuery[kSecReturnAttributes as String] = kCFBooleanTrue
+
+        var added: CFTypeRef?
+        let addStatus = SecItemAdd(addQuery as CFDictionary, &added)
+        if addStatus == errSecSuccess,
+           let attrs = added as? [String: Any],
+           let group = attrs[kSecAttrAccessGroup as String] as? String
+        {
+            return extractAppIdentifierPrefix(fromAccessGroup: group)
+        }
+
+        if addStatus == errSecSuccess || addStatus == errSecDuplicateItem {
+            var retry: CFTypeRef?
+            if SecItemCopyMatching(readQuery as CFDictionary, &retry) == errSecSuccess,
+               let attrs = retry as? [String: Any],
+               let group = attrs[kSecAttrAccessGroup as String] as? String
+            {
+                return extractAppIdentifierPrefix(fromAccessGroup: group)
+            }
+        }
+
+        return nil
+    }
+
+    /// Resolves `"<TEAM_ID>.<bundleId>.passkeys"` using the runtime App Identifier Prefix and
+    /// `MixtapePasskeyKeychainGroup` from `Info.plist`.
+    static func defaultPrivateAccessGroup(
+        bundle: Bundle = .main,
+        prefixProvider: () -> String? = probeAppIdentifierPrefix
+    ) -> String? {
+        composePrivateAccessGroup(
+            prefix: prefixProvider(),
+            suffix: privateAccessGroupSuffix(bundle: bundle)
+        )
+    }
+
+    private static func isValidAppIdentifierPrefix(_ prefix: String) -> Bool {
+        guard !prefix.isEmpty else { return false }
+        return prefix.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57)      // 0-9
+                || (scalar.value >= 65 && scalar.value <= 90) // A-Z
+                || (scalar.value >= 97 && scalar.value <= 122) // a-z
+        }
+    }
+
+    private func resolvedAccessGroup() -> String? {
+        switch accessGroupMode {
+        case .fixed(let group):
+            return group
+        case .runtimePrivate(let bundle, let prefixProvider):
+            accessGroupLock.lock()
+            defer { accessGroupLock.unlock() }
+            if let cached = cachedRuntimeAccessGroup {
+                return cached
+            }
+            if let resolved = Self.defaultPrivateAccessGroup(bundle: bundle, prefixProvider: prefixProvider) {
+                cachedRuntimeAccessGroup = resolved
+                return resolved
+            }
+            return nil
+        }
     }
 
     /// Returns status for `rpId` (optionally filtered to `allowIds`) without ever prompting Face ID.
     func status(rpId: String, allowIds: [String]? = nil) -> PasskeyStatusResponse {
+        #if !targetEnvironment(simulator)
+        guard resolvedAccessGroup() != nil else {
+            return PasskeyStatusResponse(
+                available: false,
+                backend: Self.backendName,
+                hasCredential: false,
+                credentialBackend: nil,
+                credentialCount: 0
+            )
+        }
+        #endif
         let normalizedRP = rpId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedRP.isEmpty else {
             return PasskeyStatusResponse(
@@ -308,6 +515,18 @@ final class NativePasskeyAuthenticator {
 
     /// Creates a new hardware-backed ES256 passkey (`webauthn.create`).
     func create(origin: String, options: CreatePasskeyOptions) async throws -> CreatePasskeyResponse {
+        await ceremonyGate.acquire()
+        do {
+            let response = try await performCreate(origin: origin, options: options)
+            await ceremonyGate.release()
+            return response
+        } catch {
+            await ceremonyGate.release()
+            throw error
+        }
+    }
+
+    private func performCreate(origin: String, options: CreatePasskeyOptions) async throws -> CreatePasskeyResponse {
         let verified = try PasskeySecurityGate.validateOriginAndRP(
             origin: origin,
             requestedRPId: options.rp?.id
@@ -415,6 +634,18 @@ final class NativePasskeyAuthenticator {
     /// `PasskeyError.noLocalCredential` WITHOUT prompting Face ID so `passkey.js` can seamlessly
     /// hand off to 1Password / Safari.
     func get(origin: String, options: GetPasskeyOptions) async throws -> GetPasskeyResponse {
+        await ceremonyGate.acquire()
+        do {
+            let response = try await performGet(origin: origin, options: options)
+            await ceremonyGate.release()
+            return response
+        } catch {
+            await ceremonyGate.release()
+            throw error
+        }
+    }
+
+    private func performGet(origin: String, options: GetPasskeyOptions) async throws -> GetPasskeyResponse {
         let verified = try PasskeySecurityGate.validateOriginAndRP(
             origin: origin,
             requestedRPId: options.rpId
@@ -436,16 +667,23 @@ final class NativePasskeyAuthenticator {
             preferBiometryOnly: record.requiresBiometryOnly ?? false
         )
 
-        guard let privateKey = loadSigningKey(tag: record.keyTag, context: authContext) else {
-            // If the Secure Enclave key was invalidated (for example, Face ID enrollment changed
-            // with `.biometryCurrentSet`), remove the stale metadata record and return
-            // `noLocalCredential` so the user can fall back cleanly to 1Password hand-off.
+        let privateKey: SecKey
+        switch loadSigningKey(tag: record.keyTag, context: authContext) {
+        case .found(let key):
+            privateKey = key
+        case .failure(errSecItemNotFound):
+            // ONLY delete stale credential metadata when the Keychain explicitly reports
+            // the signing key does not exist; never delete on transient or auth errors.
             withLock {
                 var records = loadRecords(rpId: verified.rpId)
                 records.removeAll { $0.credentialId == record.credentialId }
                 try? saveRecords(records, rpId: verified.rpId)
             }
             throw PasskeyError.noLocalCredential
+        case .failure(errSecUserCanceled), .failure(errSecAuthFailed):
+            throw PasskeyError.notAllowed("Authentication was cancelled or failed.")
+        case .failure(let status):
+            throw PasskeyError.store("Could not access passkey signing key (\(status)).")
         }
 
         let nextCount: UInt32 = try withLock {
@@ -534,29 +772,29 @@ final class NativePasskeyAuthenticator {
         let pubData = try exportPublicKeySEC1(privateKey: key, tag: tag)
         return GeneratedKey(publicKeySEC1: pubData, biometryOnly: false)
         #else
-        // Physical iOS device: enforce Secure Enclave hardware custody.
-        let biometryAvailable = LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        let primaryFlags: SecAccessControlCreateFlags = biometryAvailable
-            ? [.privateKeyUsage, .biometryCurrentSet]
-            : [.privateKeyUsage, .userPresence]
-
-        if let key = try? generateSecureEnclaveP256Key(tagData: tagData, flags: primaryFlags) {
-            let pubData = try exportPublicKeySEC1(privateKey: key, tag: tag)
-            return GeneratedKey(publicKeySEC1: pubData, biometryOnly: biometryAvailable)
+        // Physical iOS device: enforce Secure Enclave hardware custody in the app-private
+        // passkeys Keychain access group (NEVER fall back to omitting kSecAttrAccessGroup,
+        // because index 0 in Mixtape.entitlements is shared with MixtapeExtension).
+        guard let privateGroup = resolvedAccessGroup() else {
+            throw PasskeyError.store("Could not resolve app-private passkey Keychain access group.")
         }
-        if biometryAvailable {
-            let key = try generateSecureEnclaveP256Key(tagData: tagData, flags: [.privateKeyUsage, .userPresence])
-            let pubData = try exportPublicKeySEC1(privateKey: key, tag: tag)
-            return GeneratedKey(publicKeySEC1: pubData, biometryOnly: false)
-        }
-        throw PasskeyError.store("Could not create Secure Enclave passkey.")
+        // Use `[.privateKeyUsage, .userPresence]` to match `.deviceOwnerAuthentication` so
+        // Face ID, Touch ID, "Use Passcode", and biometry lockout all work with a single prompt.
+        let key = try generateSecureEnclaveP256Key(
+            tagData: tagData,
+            flags: [.privateKeyUsage, .userPresence],
+            accessGroup: privateGroup
+        )
+        let pubData = try exportPublicKeySEC1(privateKey: key, tag: tag)
+        return GeneratedKey(publicKeySEC1: pubData, biometryOnly: false)
         #endif
     }
 
     #if !targetEnvironment(simulator)
     private func generateSecureEnclaveP256Key(
         tagData: Data,
-        flags: SecAccessControlCreateFlags
+        flags: SecAccessControlCreateFlags,
+        accessGroup: String
     ) throws -> SecKey {
         var acError: Unmanaged<CFError>?
         guard let accessControl = SecAccessControlCreateWithFlags(
@@ -568,14 +806,12 @@ final class NativePasskeyAuthenticator {
             throw PasskeyError.store("Could not configure Secure Enclave access control.")
         }
 
-        var privateKeyAttrs: [String: Any] = [
+        let privateKeyAttrs: [String: Any] = [
             kSecAttrIsPermanent as String: true,
             kSecAttrApplicationTag as String: tagData,
             kSecAttrAccessControl as String: accessControl,
+            kSecAttrAccessGroup as String: accessGroup,
         ]
-        if let accessGroup {
-            privateKeyAttrs[kSecAttrAccessGroup as String] = accessGroup
-        }
 
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
@@ -593,14 +829,16 @@ final class NativePasskeyAuthenticator {
     }
     #endif
 
+    #if targetEnvironment(simulator)
     private func generateSoftwareKeychainP256Key(tagData: Data) throws -> SecKey {
-        func makeAttrs(includeGroup: Bool) -> [String: Any] {
+        let group = resolvedAccessGroup()
+        func makeAttrs(accessGroup: String?) -> [String: Any] {
             var privateKeyAttrs: [String: Any] = [
                 kSecAttrIsPermanent as String: true,
                 kSecAttrApplicationTag as String: tagData,
                 kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             ]
-            if includeGroup, let accessGroup {
+            if let accessGroup {
                 privateKeyAttrs[kSecAttrAccessGroup as String] = accessGroup
             }
             return [
@@ -611,18 +849,19 @@ final class NativePasskeyAuthenticator {
         }
 
         var cfError: Unmanaged<CFError>?
-        if let key = SecKeyCreateRandomKey(makeAttrs(includeGroup: accessGroup != nil) as CFDictionary, &cfError) {
+        if let key = SecKeyCreateRandomKey(makeAttrs(accessGroup: group) as CFDictionary, &cfError) {
             return key
         }
-        if accessGroup != nil {
+        if group != nil {
             cfError = nil
-            if let fallback = SecKeyCreateRandomKey(makeAttrs(includeGroup: false) as CFDictionary, &cfError) {
+            if let fallback = SecKeyCreateRandomKey(makeAttrs(accessGroup: nil) as CFDictionary, &cfError) {
                 return fallback
             }
         }
         let desc = (cfError?.takeRetainedValue() as Error?)?.localizedDescription ?? "Unknown error"
         throw PasskeyError.store("P-256 key generation failed: \(desc)")
     }
+    #endif
 
     private func exportPublicKeySEC1(privateKey: SecKey, tag: String) throws -> Data {
         guard let pubKey = SecKeyCopyPublicKey(privateKey) else {
@@ -637,20 +876,35 @@ final class NativePasskeyAuthenticator {
         return pubData
     }
 
-    private func loadSigningKey(tag: String, context: LAContext?) -> SecKey? {
-        guard let tagData = tag.data(using: .utf8) else { return nil }
-        if let found = copySigningKey(tagData: tagData, context: context, includeGroup: accessGroup != nil) {
-            return found
+    private func loadSigningKey(tag: String, context: LAContext?) -> SigningKeyLookupResult {
+        if let override = signingKeyLookupOverride {
+            return override(tag, context)
+        }
+        guard let tagData = tag.data(using: .utf8) else {
+            return .failure(errSecParam)
         }
         #if targetEnvironment(simulator)
-        if accessGroup != nil {
-            return copySigningKey(tagData: tagData, context: context, includeGroup: false)
+        if let group = resolvedAccessGroup() {
+            let primary = copySigningKey(tagData: tagData, context: context, accessGroup: group)
+            switch primary {
+            case .found:
+                return primary
+            case .failure(let status) where status == errSecItemNotFound || status == errSecMissingEntitlement:
+                return copySigningKey(tagData: tagData, context: context, accessGroup: nil)
+            case .failure:
+                return primary
+            }
         }
+        return copySigningKey(tagData: tagData, context: context, accessGroup: nil)
+        #else
+        guard let group = resolvedAccessGroup() else {
+            return .failure(errSecMissingEntitlement)
+        }
+        return copySigningKey(tagData: tagData, context: context, accessGroup: group)
         #endif
-        return nil
     }
 
-    private func copySigningKey(tagData: Data, context: LAContext?, includeGroup: Bool) -> SecKey? {
+    private func copySigningKey(tagData: Data, context: LAContext?, accessGroup: String?) -> SigningKeyLookupResult {
         var query: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
@@ -658,7 +912,7 @@ final class NativePasskeyAuthenticator {
             kSecAttrApplicationTag as String: tagData,
             kSecReturnRef as String: true,
         ]
-        if includeGroup, let accessGroup {
+        if let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
         if let context {
@@ -667,59 +921,71 @@ final class NativePasskeyAuthenticator {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let ref = item else {
-            return nil
+            return .failure(status == errSecSuccess ? errSecInternalComponent : status)
         }
-        // Safe CoreFoundation downcast verified by kSecClassKey + kSecReturnRef.
-        return (ref as! SecKey)
+        guard CFGetTypeID(ref) == SecKeyGetTypeID() else {
+            return .failure(errSecInternalComponent)
+        }
+        return .found(ref as! SecKey)
     }
 
     private func deleteSigningKey(tag: String) {
         guard let tagData = tag.data(using: .utf8) else { return }
-        func delete(includeGroup: Bool) {
+        func delete(accessGroup: String?) {
             var query: [String: Any] = [
                 kSecClass as String: kSecClassKey,
                 kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
                 kSecAttrApplicationTag as String: tagData,
             ]
-            if includeGroup, let accessGroup {
+            if let accessGroup {
                 query[kSecAttrAccessGroup as String] = accessGroup
             }
             SecItemDelete(query as CFDictionary)
         }
-        delete(includeGroup: accessGroup != nil)
-        if accessGroup != nil {
-            delete(includeGroup: false)
+        #if targetEnvironment(simulator)
+        if let group = resolvedAccessGroup() {
+            delete(accessGroup: group)
         }
+        delete(accessGroup: nil)
+        #else
+        guard let group = resolvedAccessGroup() else { return }
+        delete(accessGroup: group)
+        #endif
     }
 
     // MARK: - Private Keychain Metadata Store
 
-    private func metadataQuery(rpId: String, includeGroup: Bool) -> [String: Any] {
+    private func metadataQuery(rpId: String, accessGroup: String?) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: metadataService,
             kSecAttrAccount as String: rpId,
         ]
-        if includeGroup, let accessGroup {
+        if let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
         return query
     }
 
     private func loadRecords(rpId: String) -> [StoredPasskeyRecord] {
-        if let found = loadRecords(rpId: rpId, includeGroup: accessGroup != nil) {
+        #if targetEnvironment(simulator)
+        if let group = resolvedAccessGroup(), let found = loadRecords(rpId: rpId, accessGroup: group) {
             return found
         }
-        #if targetEnvironment(simulator)
-        if accessGroup != nil, let fallback = loadRecords(rpId: rpId, includeGroup: false) {
+        if let fallback = loadRecords(rpId: rpId, accessGroup: nil) {
             return fallback
         }
-        #endif
         return []
+        #else
+        guard let group = resolvedAccessGroup() else {
+            return []
+        }
+        return loadRecords(rpId: rpId, accessGroup: group) ?? []
+        #endif
     }
 
-    private func loadRecords(rpId: String, includeGroup: Bool) -> [StoredPasskeyRecord]? {
-        var query = metadataQuery(rpId: rpId, includeGroup: includeGroup)
+    private func loadRecords(rpId: String, accessGroup: String?) -> [StoredPasskeyRecord]? {
+        var query = metadataQuery(rpId: rpId, accessGroup: accessGroup)
         query[kSecReturnData as String] = kCFBooleanTrue
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -737,24 +1003,42 @@ final class NativePasskeyAuthenticator {
         } catch {
             throw PasskeyError.store("Could not encode passkey metadata.")
         }
-        let status = writeMetadata(data, rpId: rpId, includeGroup: accessGroup != nil)
         #if targetEnvironment(simulator)
-        if status == errSecMissingEntitlement, accessGroup != nil {
-            let fallback = writeMetadata(data, rpId: rpId, includeGroup: false)
+        let group = resolvedAccessGroup()
+        let status = writeMetadata(data, rpId: rpId, accessGroup: group)
+        if status == errSecMissingEntitlement, group != nil {
+            let fallback = writeMetadata(data, rpId: rpId, accessGroup: nil)
             guard fallback == errSecSuccess else {
                 throw PasskeyError.store("Keychain write failed (\(fallback)).")
             }
             return
         }
-        #endif
         guard status == errSecSuccess else {
             throw PasskeyError.store("Keychain write failed (\(status)).")
         }
+        #else
+        guard let group = resolvedAccessGroup() else {
+            throw PasskeyError.store("Could not resolve app-private passkey Keychain access group.")
+        }
+        let status = writeMetadata(data, rpId: rpId, accessGroup: group)
+        guard status == errSecSuccess else {
+            throw PasskeyError.store("Keychain write failed (\(status)).")
+        }
+        #endif
     }
 
-    private func writeMetadata(_ data: Data, rpId: String, includeGroup: Bool) -> OSStatus {
-        let query = metadataQuery(rpId: rpId, includeGroup: includeGroup)
-        SecItemDelete(query as CFDictionary)
+    /// Atomically updates Keychain metadata using `SecItemUpdate` first, falling back to
+    /// `SecItemAdd` only when `errSecItemNotFound` (never `SecItemDelete` before `SecItemAdd`).
+    private func writeMetadata(_ data: Data, rpId: String, accessGroup: String?) -> OSStatus {
+        let query = metadataQuery(rpId: rpId, accessGroup: accessGroup)
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus != errSecItemNotFound {
+            return updateStatus
+        }
         var add = query
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -762,10 +1046,15 @@ final class NativePasskeyAuthenticator {
     }
 
     private func deleteMetadataItem(rpId: String) {
-        SecItemDelete(metadataQuery(rpId: rpId, includeGroup: true) as CFDictionary)
-        if accessGroup != nil {
-            SecItemDelete(metadataQuery(rpId: rpId, includeGroup: false) as CFDictionary)
+        #if targetEnvironment(simulator)
+        if let group = resolvedAccessGroup() {
+            SecItemDelete(metadataQuery(rpId: rpId, accessGroup: group) as CFDictionary)
         }
+        SecItemDelete(metadataQuery(rpId: rpId, accessGroup: nil) as CFDictionary)
+        #else
+        guard let group = resolvedAccessGroup() else { return }
+        SecItemDelete(metadataQuery(rpId: rpId, accessGroup: group) as CFDictionary)
+        #endif
     }
 
     // MARK: - Helpers

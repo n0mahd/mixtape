@@ -374,20 +374,91 @@ enum PasskeySecurityGate {
         return actual == expected
     }
 
+    /// Normalizes a URL path for fail-closed security checks:
+    /// percent-decodes (iteratively, handling invalid `%` sequences safely), normalizes backslashes,
+    /// lowercases, collapses repeated slashes, and lexically resolves `.` and `..` segments.
+    static func normalizePath(_ rawPath: String) -> String {
+        let withoutQuery = rawPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+            .first.map(String.init) ?? rawPath
+        let withoutFragment = withoutQuery.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            .first.map(String.init) ?? withoutQuery
+
+        var decoded = withoutFragment
+        for _ in 0..<3 {
+            let next = percentDecode(decoded)
+            if next == decoded { break }
+            decoded = next
+        }
+
+        let unified = decoded
+            .replacingOccurrences(of: "\\", with: "/")
+            .lowercased()
+
+        var segments: [String] = []
+        for part in unified.split(separator: "/", omittingEmptySubsequences: true) {
+            if part == "." {
+                continue
+            } else if part == ".." {
+                if !segments.isEmpty {
+                    segments.removeLast()
+                }
+            } else {
+                segments.append(String(part))
+            }
+        }
+        return "/" + segments.joined(separator: "/")
+    }
+
     /// Returns true for user/agent-authored artifact paths (`/a`, `/a/*`, `/s`, `/s/*`)
     /// where passkey IPC must always stay disabled.
     static func isUntrustedArtifactPath(_ path: String) -> Bool {
-        let p = path.isEmpty ? "/" : path
+        let p = normalizePath(path)
         return p == "/a" || p.hasPrefix("/a/") || p == "/s" || p.hasPrefix("/s/")
+    }
+
+    /// Checks a URL's raw percent-encoded path, decoded path, and standardized path
+    /// against untrusted artifact prefixes.
+    static func isUntrustedArtifactURL(_ url: URL) -> Bool {
+        if isUntrustedArtifactPath(url.path) || isUntrustedArtifactPath(url.standardized.path) {
+            return true
+        }
+        if let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedPath,
+           isUntrustedArtifactPath(rawPath)
+        {
+            return true
+        }
+        return false
     }
 
     /// Returns true for paired-hub sign-in / hand-off / approval paths that open inside
     /// an in-app `SFSafariViewController` sheet for one-time 1Password / iCloud Keychain bootstrap.
     static func isHandoffOrApprovalPath(_ path: String) -> Bool {
-        let p = path.isEmpty ? "/" : path
+        let p = normalizePath(path)
         return p == "/auth/app" || p.hasPrefix("/auth/app/")
             || p == "/send" || p.hasPrefix("/send/")
             || p == "/signin" || p.hasPrefix("/signin/")
+    }
+
+    /// Validates that a URL is safe to pass to `SFSafariViewController` (HTTP/HTTPS with a non-empty host).
+    static func isValidSafariSheetURL(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "https" || scheme == "http" else { return false }
+        guard let host = url.host, !host.isEmpty else { return false }
+        return true
+    }
+
+    /// Decides whether a programmatic popup (`window.open` / `navigationType == .other`)
+    /// from the Hub WKWebView is permitted to auto-present `SFSafariViewController`.
+    static func shouldAllowProgrammaticPopup(
+        url: URL,
+        sourceIsMainFrame: Bool,
+        pairedOrigin: String?
+    ) -> Bool {
+        guard sourceIsMainFrame else { return false }
+        guard matchesPairedOrigin(url: url, pairedOrigin: pairedOrigin) else { return false }
+        if isUntrustedArtifactURL(url) { return false }
+        let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedPath ?? url.path
+        return isHandoffOrApprovalPath(url.path) && isHandoffOrApprovalPath(rawPath)
     }
 
     /// Fail-closed gate invoked before every passkey IPC call.
@@ -396,6 +467,7 @@ enum PasskeySecurityGate {
         frameScheme: String,
         frameHost: String,
         framePort: Int,
+        frameURL: URL?,
         webViewURL: URL?,
         pairedOrigin: String?,
         requestedRPId: String? = nil
@@ -414,10 +486,19 @@ enum PasskeySecurityGate {
         guard actualFrame == expected else {
             throw PasskeyError.security("Frame origin does not match the paired hub.")
         }
+        guard let fURL = frameURL,
+              let actualFrameURLOrigin = parseHTTPSOrigin(url: fURL),
+              actualFrameURLOrigin == expected
+        else {
+            throw PasskeyError.security("Frame URL does not match the paired hub.")
+        }
+        if isUntrustedArtifactURL(fURL) {
+            throw PasskeyError.security("Passkey IPC is disabled on artifact pages.")
+        }
         guard let url = webViewURL, let actualURLOrigin = parseHTTPSOrigin(url: url), actualURLOrigin == expected else {
             throw PasskeyError.security("Webview URL does not match the paired hub.")
         }
-        if isUntrustedArtifactPath(url.path) || isUntrustedArtifactPath(url.standardized.path) {
+        if isUntrustedArtifactURL(url) {
             throw PasskeyError.security("Passkey IPC is disabled on artifact pages.")
         }
         if let rawRP = requestedRPId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRP.isEmpty {
@@ -444,6 +525,35 @@ enum PasskeySecurityGate {
             }
         }
         return VerifiedOrigin(canonicalOrigin: parsed.canonicalString, rpId: parsed.host)
+    }
+
+    private static func percentDecode(_ input: String) -> String {
+        let bytes = Array(input.utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25, i + 2 < bytes.count,
+               let hi = hexNibble(bytes[i + 1]),
+               let lo = hexNibble(bytes[i + 2])
+            {
+                out.append((hi << 4) | lo)
+                i += 3
+            } else {
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 48...57: return byte - 48       // 0-9
+        case 65...70: return byte - 65 + 10  // A-F
+        case 97...102: return byte - 97 + 10 // a-f
+        default: return nil
+        }
     }
 
     private static func isIPLiteral(_ host: String) -> Bool {

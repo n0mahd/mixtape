@@ -40,7 +40,7 @@
 	<key>MixtapeKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(MIXTAPE_BUNDLE_ID)</string>
 	<key>MixtapePasskeyKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)$(MIXTAPE_BUNDLE_ID).passkeys</string>
+	<string>$(MIXTAPE_BUNDLE_ID).passkeys</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the pairing QR code shown on your Mixtape hub's Machines page.</string>
 	<key>NSFaceIDUsageDescription</key>
