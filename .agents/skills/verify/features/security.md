@@ -1,6 +1,6 @@
 # Security
 
-The threats in `documents/architecture.md`, the trust model, `documents/guide/security.md`
+The threats in `documents/architecture.md`, the trust model, `docs/content/security.md`
 and the debt register's security notes, each driven against a real hub and a real mxtp.
 These journeys play attackers, so they use raw HTTP (`request`, `rawRequest`); each test
 says which attacker it plays. They assert through public interfaces only (HTTP, the UI,

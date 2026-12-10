@@ -64,10 +64,9 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/m
 3. Edit a skill in the hub and press Save. Your machines have it within a minute.
 
 The full documentation lives at [docs.mxtp.dev](https://docs.mxtp.dev/) (source in
-`docs/content/`, built with `node docs/build.mjs`), alongside the in-repo
-[user guide](documents/guide/README.md). The design is in `documents/` (strategy,
-architecture, decisions) and setup files are in `deploy/`. The public site (mxtp.dev)
-is in `site/`.
+`docs/content/`, built with `node docs/build.mjs`). The design is in `documents/`
+(strategy, architecture, decisions) and setup files are in `deploy/`. The public site
+(mxtp.dev) is in `site/`.
 
 ```sh
 cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
