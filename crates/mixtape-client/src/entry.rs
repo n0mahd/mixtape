@@ -40,13 +40,9 @@ usage:
                                                   the fallback); --trigger says how a pass is
                                                   started (default: the service manager)
   mxtp --version                                  print this build's version
-<<<<<<< HEAD
-  mxtp status                                     show the pairing and the pending plan
+  mxtp status [--json]                            show the pairing and the pending plan (or local machine status as JSON)
   mxtp mcp-stdio [--server <name>]                stdio-to-HTTP MCP bridge to <hub>/gateway/<name>
                                                   using this machine's gateway token (default: mixtape)
-=======
-  mxtp status [--json]                            show the pairing and the pending plan (or local machine status as JSON)
->>>>>>> a9e92dcc (refactor(core,client,desktop): add mxtp status --json and slim desktop status (T-79-W3a-status))
   mxtp mcp-proxy [server|all]                     stdio-to-HTTP MCP bridge to <hub>/gateway/<server>
                                                   using this machine's gateway token (default: all)
   mxtp sandbox-paths                              the ReadWritePaths= lines the Linux service
