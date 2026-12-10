@@ -8,7 +8,7 @@ import fs from "node:fs";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { git, machine } from "../../lib/world.mjs";
 import { commitFiles, confirmReview, installHarnesses, mxtp, pairMachine, remoteHead, sendNow, sendWithReview, updateCount } from "../../lib/distribute.mjs";
-import { ownerSecrets, request } from "../../lib/security.mjs";
+import { ownerSecrets, request, sessionCookieHeader } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { tag: "send" }, sync: false });
 test.describe.configure({ mode: "serial" });
@@ -34,7 +34,7 @@ const post = (world, route, body, { cookie, csrf }) =>
   request(world, {
     method: "POST",
     path: route,
-    headers: { "content-type": "application/json", origin: world.url, cookie: `__Host-mixtape=${cookie}`, "x-mixtape-csrf": csrf },
+    headers: { "content-type": "application/json", origin: world.url, cookie: sessionCookieHeader(cookie), "x-mixtape-csrf": csrf },
     body: JSON.stringify(body),
   });
 
@@ -46,7 +46,7 @@ test("Check before sending gates outside hooks and signs only what the page show
   // 1. Straight to /send/start gets review URL without challenge until the review page is served.
   commitHook(world, "outside", "A hook added outside Mixtape");
   const { cookie, csrf } = await ownerSecrets(owner);
-  const as = { cookie: cookie.value, csrf };
+  const as = { cookie, csrf };
   const start = await post(world, "/send/start", { next: "/settings" }, as);
   expect(start.status, start.body).toBe(200);
   const opts = JSON.parse(start.body);

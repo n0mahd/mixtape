@@ -7,7 +7,7 @@
 
 import { swapAuthenticator } from "../../lib/catalog.mjs";
 import { test, expect, shot, addAuthenticator, enrolFirstRun } from "../../lib/owner.mjs";
-import { advanceClock, hubCliWithClock, ownerSecrets, request, restartHubWithClock } from "../../lib/security.mjs";
+import { advanceClock, hubCliWithClock, ownerSecrets, request, restartHubWithClock, sessionCookieHeader } from "../../lib/security.mjs";
 
 test.use({ worldOptions: { label: "enrolment" }, enrol: false });
 test.describe.configure({ mode: "serial" });
@@ -93,7 +93,7 @@ test("a signed-in owner adds a second passkey; its session's CSRF token is requi
   const { cookie } = await ownerSecrets(owner);
   const swapped = await swapAuthenticator(owner, auth);
   try {
-    const wrong = await enrolStart(world, { token: "", name: "x" }, { cookie: `__Host-mixtape=${cookie.value}`, "x-mixtape-csrf": "0".repeat(64) });
+    const wrong = await enrolStart(world, { token: "", name: "x" }, { cookie: sessionCookieHeader(cookie), "x-mixtape-csrf": "0".repeat(64) });
     expect(wrong.status).toBe(403);
     await owner.goto("/settings");
     await owner.getByPlaceholder("Name the new passkey").fill("Owner phone");

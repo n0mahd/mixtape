@@ -8,7 +8,7 @@
 
 import http from "node:http";
 import { test, expect, shot } from "../../lib/owner.mjs";
-import { ownerSecrets, request } from "../../lib/security.mjs";
+import { ownerSecrets, request, sessionCookieHeader } from "../../lib/security.mjs";
 import { agentsOnHub } from "../../lib/library.mjs";
 
 // Claude Code on the hub, so pages draw agent marks from the sprite.
@@ -35,7 +35,9 @@ function expectHeaders(res, p) {
   expect(h["referrer-policy"], p).toBe("same-origin");
   expect(h["cross-origin-opener-policy"], p).toBe("same-origin");
   expect(h["cross-origin-resource-policy"], p).toBe("same-origin");
-  expect(h["strict-transport-security"], p).toBe("max-age=31536000");
+  // E2E hubs run on plain http://localhost where HSTS is intentionally omitted;
+  // HTTPS hubs emit `max-age=31536000` (covered by Rust unit/integration tests).
+  expect(h["strict-transport-security"], p).toBeUndefined();
   expect(h["permissions-policy"], p).toBe("camera=(), microphone=(), geolocation=(), interest-cohort=()");
   // Built-in files set their own caching (see the static files test below).
   if (p === "/sw.js") expect(h["cache-control"], p).toBe("no-cache");
@@ -54,7 +56,7 @@ function expectNoInline(html, p) {
 
 test("every page, signed in and signed out, carries the headers and no inline script", async ({ owner, world }) => {
   const { cookie } = await ownerSecrets(owner);
-  for (const session of [{ cookie: `__Host-mixtape=${cookie.value}` }, {}]) {
+  for (const session of [{ cookie: sessionCookieHeader(cookie) }, {}]) {
     for (const p of [...pages, ...others]) {
       const res = await request(world, { path: p, headers: session });
       expectHeaders(res, p);
@@ -127,7 +129,7 @@ const IMMUTABLE = "public, max-age=31536000, immutable";
 
 test("built-in files: versioned addresses are cached for good, plain ones revalidate", async ({ owner, world }) => {
   const { cookie } = await ownerSecrets(owner);
-  const session = { cookie: `__Host-mixtape=${cookie.value}` };
+  const session = { cookie: sessionCookieHeader(cookie) };
   const page = (await request(world, { path: "/skills/private/deploy", headers: session })).body;
   const urls = [...new Set([...page.matchAll(/"(\/static\/[0-9a-f]{8}\/[^"#]+)/g)].map((m) => m[1]))];
   for (const name of ["mixtape.css", "optimistic.css", "mixtape.js", "passkey.js", "optimistic.js", "mark.svg", "icons.svg"]) {
@@ -161,7 +163,7 @@ test("built-in files: versioned addresses are cached for good, plain ones revali
 
 test("pages are compressed only for the hub's own pages, never with a secret or a stream", async ({ owner, world }) => {
   const { cookie } = await ownerSecrets(owner);
-  const session = `__Host-mixtape=${cookie.value}`;
+  const session = sessionCookieHeader(cookie);
   const enc = { "accept-encoding": "br, gzip", cookie: session };
   const same = await request(world, { path: "/skills", headers: { ...enc, "sec-fetch-site": "same-origin" } });
   // Dynamic answers are gzip only; built-in files above still come as Brotli.
@@ -213,7 +215,7 @@ test("pages are compressed only for the hub's own pages, never with a secret or 
 
 test("the CSRF token is masked afresh in every answer, and each masked form is accepted", async ({ owner, world }) => {
   const { cookie } = await ownerSecrets(owner);
-  const session = `__Host-mixtape=${cookie.value}`;
+  const session = sessionCookieHeader(cookie);
   const meta = (html) => /<meta name="mixtape-csrf" content="([^"]+)"/.exec(html)[1];
   const a = meta((await request(world, { path: "/settings", headers: { cookie: session } })).body);
   const b = meta((await request(world, { path: "/settings", headers: { cookie: session } })).body);

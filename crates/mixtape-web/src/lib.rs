@@ -972,6 +972,10 @@ fn auth_settings_routes() -> Router<AppState> {
 /// Builds the hub's router.
 pub fn router(mut state: AppState, access: Access) -> Router {
     state.passkey_only = access.is_passkey_only();
+    let emit_hsts = !state
+        .writer
+        .as_ref()
+        .is_some_and(|w| auth::is_local_http_origin(w.origin()));
     let gate = Arc::new(Gate {
         access,
         state: state.clone(),
@@ -1040,7 +1044,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .layer(compress::layer())
         .layer(middleware::from_fn(compress::gate))
         .layer(middleware::from_fn_with_state(gate, require_login))
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(emit_hsts, security_headers))
 }
 
 /// The router as tests use it: every request arrives as if `tailscale serve` (a stand-in
@@ -1163,7 +1167,7 @@ img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; 
 const CSP_FRAMES_SELF: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
 img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'";
 
-async fn security_headers(req: Request, next: Next) -> Response {
+async fn security_headers(State(emit_hsts): State<bool>, req: Request, next: Next) -> Response {
     // Built-in files set their own caching (`assets`); everything else is never stored.
     let is_static = req.uri().path().starts_with("/static/") || req.uri().path() == "/sw.js";
     let mut res = next.run(req).await;
@@ -1173,6 +1177,9 @@ async fn security_headers(req: Request, next: Next) -> Response {
         .get::<artifacts::gate::ArtifactResponse>()
         .is_some()
     {
+        if !emit_hsts {
+            res.headers_mut().remove(header::STRICT_TRANSPORT_SECURITY);
+        }
         return res;
     }
     let csp = if res
@@ -1211,12 +1218,14 @@ async fn security_headers(req: Request, next: Next) -> Response {
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
     );
-    // The hub is reached only over HTTPS (`tailscale serve`); a browser that has seen it
-    // once never tries plain HTTP for a year. Browsers ignore it on plain HTTP.
-    h.insert(
-        header::STRICT_TRANSPORT_SECURITY,
-        HeaderValue::from_static("max-age=31536000"),
-    );
+    if emit_hsts {
+        // The hub is reached over HTTPS; a browser that has seen it once never tries plain
+        // HTTP for a year. Omitted on `http://localhost` local hubs.
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
     // A blob an artifact names never changes, so it keeps its own caching
     // (`artifacts_api`).
     let immutable = res.extensions().get::<artifacts_api::Immutable>().is_some();
@@ -2087,4 +2096,63 @@ pub(crate) async fn machines_page(
         confirm_forget,
         builds: has_builds(s),
     })
+}
+
+#[cfg(test)]
+mod security_header_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    fn artifact_app(emit_hsts: bool) -> Router {
+        let handler = || async {
+            let mut res = "<html>ok</html>".into_response();
+            artifacts::gate::apply(artifacts::gate::Surface::Hub, res.headers_mut());
+            res.extensions_mut()
+                .insert(artifacts::gate::ArtifactResponse);
+            res
+        };
+        Router::new()
+            .fallback(handler)
+            .layer(middleware::from_fn_with_state(emit_hsts, security_headers))
+    }
+
+    #[tokio::test]
+    async fn artifact_response_omits_hsts_on_local_http_and_keeps_it_on_https() {
+        let local = artifact_app(false)
+            .oneshot(
+                axum::http::Request::get("/a/demo")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            local
+                .headers()
+                .get(header::STRICT_TRANSPORT_SECURITY)
+                .is_none()
+        );
+        assert!(
+            local
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_some()
+        );
+
+        let https = artifact_app(true)
+            .oneshot(
+                axum::http::Request::get("/a/demo")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            https
+                .headers()
+                .get(header::STRICT_TRANSPORT_SECURITY)
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=31536000")
+        );
+    }
 }

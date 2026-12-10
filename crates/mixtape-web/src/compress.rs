@@ -83,7 +83,13 @@ fn trusted_origin(headers: &HeaderMap) -> bool {
             .get_all(header::COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .any(|c| c.contains(crate::auth::COOKIE)),
+            .any(|c| {
+                c.split(';').any(|pair| {
+                    pair.trim().split_once('=').is_some_and(|(k, _)| {
+                        k == crate::auth::COOKIE || k == crate::auth::LOCAL_COOKIE
+                    })
+                })
+            }),
     }
 }
 
@@ -178,10 +184,25 @@ mod tests {
             page,
             &headers(&[("cookie", "__Host-mixtape=abc")])
         ));
+        assert!(!may_compress(page, &headers(&[("cookie", "mixtape=abc")])));
+        assert!(!may_compress(
+            page,
+            &headers(&[("cookie", "other=1; mixtape=abc")])
+        ));
+        // Unrelated cookies whose name or value merely contains "mixtape" are not sessions.
+        assert!(may_compress(
+            page,
+            &headers(&[("cookie", "other=mixtape=abc; not_mixtape=1")])
+        ));
     }
 
     /// The gate and the compressor as the router stacks them, over routes answering 4 KB.
-    async fn answer(path: &str, sec_fetch_site: Option<&str>, secret: bool) -> Option<String> {
+    async fn answer_with_cookie(
+        path: &str,
+        sec_fetch_site: Option<&str>,
+        cookie: Option<&str>,
+        secret: bool,
+    ) -> Option<String> {
         use axum::response::IntoResponse as _;
         use tower::ServiceExt as _;
         let big = "x".repeat(4096);
@@ -207,6 +228,9 @@ mod tests {
         if let Some(site) = sec_fetch_site {
             req = req.header("sec-fetch-site", site);
         }
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, cookie);
+        }
         let res = app
             .oneshot(req.body(axum::body::Body::empty()).unwrap())
             .await
@@ -214,6 +238,33 @@ mod tests {
         res.headers()
             .get(header::CONTENT_ENCODING)
             .map(|v| v.to_str().unwrap().to_owned())
+    }
+
+    async fn answer(path: &str, sec_fetch_site: Option<&str>, secret: bool) -> Option<String> {
+        answer_with_cookie(path, sec_fetch_site, None, secret).await
+    }
+
+    #[tokio::test]
+    async fn local_session_cookie_without_sec_fetch_site_returns_identity() {
+        assert_eq!(
+            answer_with_cookie("/skills", None, Some("mixtape=session123"), false).await,
+            None
+        );
+        assert_eq!(
+            answer_with_cookie("/skills", None, Some("__Host-mixtape=session123"), false).await,
+            None
+        );
+        assert_eq!(
+            answer_with_cookie(
+                "/skills",
+                Some("same-origin"),
+                Some("mixtape=session123"),
+                false,
+            )
+            .await
+            .as_deref(),
+            Some("gzip")
+        );
     }
 
     #[tokio::test]
