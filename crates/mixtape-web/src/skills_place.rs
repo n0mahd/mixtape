@@ -404,6 +404,8 @@ pub enum Access {
 #[derive(Debug, Clone)]
 pub struct SkillPlace {
     pub name: String,
+    /// `<home>/<name>`, for bulk forms such as Move to Global.
+    pub key: String,
     /// `/skills/<home>/<name>`; the forms post below it.
     pub action: String,
     /// `<home>--<name>`, for element ids (slugs never hold `--`).
@@ -420,6 +422,8 @@ pub struct SkillPlace {
     /// "2 projects" for a global skill used only in some projects.
     pub badge: Option<String>,
     pub back: &'static str,
+    /// Safe `/skills...` URL to return to after moving a project skill to Global.
+    pub move_back: String,
     /// The scope the page shows, carried back after a change.
     pub scope: String,
     pub access: Access,
@@ -510,13 +514,12 @@ fn claude_gap_note(name: &str, gap: &ProjectClaudeGap) -> String {
     }
 }
 
-fn place_for(
+fn build_switches(
     solver: &mut Solver,
     skill: &Skill,
     placement: &Placement,
     claude_gap: Option<&ProjectClaudeGap>,
-    ctx: &Ctx<'_>,
-) -> SkillPlace {
+) -> Vec<Switch> {
     let mode = Mode::of(&skill.home, placement);
     let listed = solver.listed(mode);
     let wanted: BTreeSet<HarnessKind> = listed
@@ -525,7 +528,7 @@ fn place_for(
         .filter(|&k| placement.wants(k))
         .collect();
     let now = solver.solve(&wanted, mode);
-    let switches: Vec<Switch> = listed
+    listed
         .iter()
         .map(|&k| {
             let missing_project_claude = k == HarnessKind::ClaudeCode && claude_gap.is_some();
@@ -561,7 +564,17 @@ fn place_for(
                 note,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn place_for(
+    solver: &mut Solver,
+    skill: &Skill,
+    placement: &Placement,
+    claude_gap: Option<&ProjectClaudeGap>,
+    ctx: &Ctx<'_>,
+) -> SkillPlace {
+    let switches = build_switches(solver, skill, placement, claude_gap);
     let on_count = switches.iter().filter(|s| s.on).count();
     let summary = if on_count == switches.len() {
         "On for every agent here".to_owned()
@@ -575,8 +588,14 @@ fn place_for(
         SkillHome::Project(p) => Some(p.to_string()),
         _ => ctx.scope.project().map(ToString::to_string),
     };
+    let key = format!("{}/{}", skill.home.key(), skill.name);
+    let move_back = match ctx.back {
+        Back::Page => "/skills?scope=global".to_owned(),
+        Back::List => format!("/skills?scope={}", ctx.page.scope),
+    };
     SkillPlace {
         name: skill.name.to_string(),
+        key,
         action: format!("/skills/{}/{}", skill.home.key(), skill.name),
         dom: format!("{}--{}", skill.home.key(), skill.name),
         all_on: on_count == switches.len(),
@@ -602,6 +621,7 @@ fn place_for(
             n => format!("{n} projects"),
         }),
         back: ctx.back.as_str(),
+        move_back,
         scope: ctx.page.scope.clone(),
         access: if ctx.problem.is_some() {
             Access::Read

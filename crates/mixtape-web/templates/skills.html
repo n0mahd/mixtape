@@ -82,6 +82,16 @@
           <button class="mini" type="submit" name="action" value="off" aria-label="All off: every skill from {{ g.source }}">All off</button>
           <span class="warn-note switches-error" data-error hidden role="alert"></span>
         </form>
+        {% if s.is_project() %}
+        <form class="switches" method="post" action="/skills/bulk">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="back" value="{{ v.back }}">
+          <input type="hidden" name="action" value="move">
+          <input type="hidden" name="to" value="private">
+          {% for r in g.rows %}<input type="hidden" name="s" value="{{ r.key() }}">{% endfor %}
+          <button class="mini" type="submit" aria-label="Move every skill from {{ g.source }} to Global">Move to Global</button>
+        </form>
+        {% endif %}
         {% endif %}
         {% if page.signed_in %}
         <form class="switches" method="post" action="/skills/updates/check">

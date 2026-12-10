@@ -137,6 +137,42 @@ impl Updates {
         &self.global_lock
     }
 
+    /// Atomically upserts converted raw JSON records into the hub's out-of-git
+    /// `.skill-lock.json` file, serialized behind `global_lock_write`. Refuses symlinks
+    /// and newer lock versions cleanly (logging a warning without breaking commits).
+    pub(crate) async fn upsert_global_lock_raw_records(
+        &self,
+        entries: &[(String, serde_json::Value)],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let _guard = self.global_lock_write.lock().await;
+        let path = self.global_lock.clone();
+        let entries = entries.to_vec();
+        let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut lock_file =
+                lock::read_or_fresh(&path, LockKind::Global).map_err(|e| e.to_string())?;
+            if !lock_file.writable() {
+                return Err(format!(
+                    "global lock version {} is newer than supported",
+                    lock_file.version
+                ));
+            }
+            for (name, record) in entries {
+                lock_file.insert(&name, record);
+            }
+            let text = lock_file.text();
+            lock::write_global_lock(&path, &text).map_err(|e| e.to_string())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("global lock not updated: {e}"),
+            Err(e) => tracing::warn!("global lock update task failed: {e}"),
+        }
+    }
+
     /// Review items held before a restart are read back from `state_dir`.
     pub(crate) fn with(api: &str, global_lock: PathBuf, state_dir: Option<&Path>) -> Self {
         let review_file = state_dir.map(|d| d.join(batch::REVIEW_FILE));

@@ -15,8 +15,10 @@
 //! file is read and written only inside the change's apply step.
 //!
 //! The `skills` CLI's record of where a skill came from (`mixtape_fs::lock`) goes with it
-//! when both locks involved sit in repos Mixtape commits. A lock outside git (the global
-//! one usually is, in `~/.agents`) is never written; [`preview_move`] and
+//! when both locks involved sit in repos Mixtape commits, and also when moving a project
+//! skill to Global whose out-of-git `.skill-lock.json` can be written safely (updated
+//! atomically after the git commits land). Other out-of-git lock writes (such as deleting
+//! a global skill or moving Global → Project) are left alone; [`preview_move`] and
 //! [`preview_delete`] say so, for the confirmation page.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -545,6 +547,7 @@ struct Plan {
     repos: Vec<RepoChange>,
     writes: Vec<Write>,
     placements_at: Option<usize>,
+    outside_global_lock: Vec<(String, serde_json::Value)>,
     message: String,
     lines: Vec<String>,
     notes: Vec<String>,
@@ -556,6 +559,7 @@ impl Plan {
             repos: Vec::new(),
             writes: Vec::new(),
             placements_at: None,
+            outside_global_lock: Vec::new(),
             message,
             lines: Vec::new(),
             notes: Vec::new(),
@@ -638,13 +642,21 @@ impl Plan {
             return Ok(Outcome::Unchanged);
         }
         let writes = self.writes;
+        let outside_global_lock = self.outside_global_lock;
         let apply: Apply = Box::new(move || {
             for w in writes {
                 w.run()?;
             }
             Ok(())
         });
-        crate::change::commit_as(s, actor, self.repos, apply).await
+        let outcome = crate::change::commit_as(s, actor, self.repos, apply).await?;
+        if !outside_global_lock.is_empty() && matches!(outcome, Outcome::Committed { .. }) {
+            s.updates
+                .upsert_global_lock_raw_records(&outside_global_lock)
+                .await;
+            s.invalidate().await;
+        }
+        Ok(outcome)
     }
 }
 
@@ -953,8 +965,37 @@ fn plan_move(
     Ok(plan)
 }
 
+/// Matches `lock::write_global_lock`'s path and symlink safety checks before planning
+/// an out-of-git global lock upsert.
+fn outside_global_lock_writable(path: &Path) -> bool {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    let valid_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| !n.is_empty() && !n.contains('/') && n != "." && n != "..");
+    if !valid_name {
+        return false;
+    }
+    match std::fs::symlink_metadata(parent) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return false,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => return false,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    true
+}
+
 /// Moves `name`'s record from lock `fl` to lock `tl` when both are in repos Mixtape
-/// commits and both can be written; otherwise leaves both and says why.
+/// commits and both can be written, or when moving Project → Global and the out-of-git
+/// global lock can be updated safely after commit; otherwise leaves both and says why.
 fn carry_record(
     plan: &mut Plan,
     locks: &mut Locks,
@@ -980,7 +1021,15 @@ fn carry_record(
     if fl.abs == tl.abs {
         return;
     }
-    let outside = [fl, tl].into_iter().find(|l| l.repo.is_none());
+    let carry_to_outside_global = fl.kind == LockKind::Project
+        && tl.kind == LockKind::Global
+        && fl.repo.is_some()
+        && tl.repo.is_none();
+    let outside = if carry_to_outside_global {
+        None
+    } else {
+        [fl, tl].into_iter().find(|l| l.repo.is_none())
+    };
     if let Some(o) = outside {
         let why = if o.abs == fl.abs {
             ", which isn't in a repo Mixtape commits".to_owned()
@@ -995,7 +1044,7 @@ fn carry_record(
         ReadLock::Missing => true,
         ReadLock::Found(l) => l.writable(),
         ReadLock::Unusable => false,
-    };
+    } && (!carry_to_outside_global || outside_global_lock_writable(&tl.abs));
     if !from_ok || !to_ok {
         let bad = if from_ok { tl } else { fl };
         leave(
@@ -1009,13 +1058,17 @@ fn carry_record(
         .flatten();
     let converted = lock::convert_record(&entry, fl.kind, tl.kind, hashes.as_ref(), now);
     if let Some(record) = converted {
-        let slot = locks.get(tl);
-        if matches!(slot.1, ReadLock::Missing) {
-            slot.1 = ReadLock::Found(LockFile::fresh(&tl.abs, tl.kind));
-        }
-        if let ReadLock::Found(l) = &mut slot.1 {
-            l.insert(name.as_str(), record);
-            slot.2 = true;
+        if carry_to_outside_global {
+            plan.outside_global_lock.push((name.to_string(), record));
+        } else {
+            let slot = locks.get(tl);
+            if matches!(slot.1, ReadLock::Missing) {
+                slot.1 = ReadLock::Found(LockFile::fresh(&tl.abs, tl.kind));
+            }
+            if let ReadLock::Found(l) = &mut slot.1 {
+                l.insert(name.as_str(), record);
+                slot.2 = true;
+            }
         }
         plan.lines.push(format!(
             "The skills CLI's record of {name}{from_words}: {} → {}",
@@ -1192,5 +1245,108 @@ mod tests {
     fn names_read_as_a_list() {
         assert_eq!(list_names(&["a"]), "a");
         assert_eq!(list_names(&["a", "b", "c", "d"]), "a, b and 2 more");
+    }
+
+    #[test]
+    fn project_to_global_plans_outside_global_lock_carry_and_guards_unusable_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = state(tmp.path());
+        let shop = SkillHome::Project(Slug::new("shop").unwrap());
+        let stock = Slug::new("stock").unwrap();
+        std::fs::write(
+            tmp.path().join("shop/skills-lock.json"),
+            "{\n  \"version\": 1,\n  \"skills\": {\n    \"stock\": {\n      \"source\": \"acme/shop-tools\",\n      \"sourceType\": \"github\",\n      \"computedHash\": \"0000000000000000000000000000000000000000000000000000000000000000\"\n    }\n  }\n}\n",
+        )
+        .unwrap();
+
+        // Missing outside global lock is safely writable: carries record and removes project lock entry.
+        let plan = plan_move(&s, &[(shop.clone(), stock.clone())], &SkillHome::Private).unwrap();
+        assert_eq!(plan.outside_global_lock.len(), 1);
+        assert_eq!(plan.outside_global_lock[0].0, "stock");
+        assert_eq!(
+            plan.outside_global_lock[0].1["source"],
+            serde_json::Value::String("acme/shop-tools".to_owned())
+        );
+        assert!(
+            plan.lines.iter().any(|l| l
+                .contains("The skills CLI's record of stock (from acme/shop-tools):")
+                && l.contains("→")),
+            "{:?}",
+            plan.lines
+        );
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        assert!(
+            plan.repos
+                .iter()
+                .any(|r| r.paths.contains(&PathBuf::from("skills-lock.json"))),
+            "project lock should be updated in the project commit"
+        );
+
+        // Corrupt outside global lock is refused safely: leaves both locks untouched.
+        let outside = tmp.path().join("outside/.skill-lock.json");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "{not json").unwrap();
+        let corrupt = plan_move(&s, &[(shop.clone(), stock.clone())], &SkillHome::Private).unwrap();
+        assert_eq!(corrupt.outside_global_lock.len(), 0);
+        assert!(
+            corrupt
+                .notes
+                .iter()
+                .any(|n| n.contains("isn't a lock Mixtape can rewrite safely")),
+            "{:?}",
+            corrupt.notes
+        );
+        assert!(
+            !corrupt
+                .repos
+                .iter()
+                .any(|r| r.paths.contains(&PathBuf::from("skills-lock.json")))
+        );
+
+        // Symlinked outside global lock is refused safely even when target is valid v3 JSON.
+        let target = tmp.path().join("real-lock.json");
+        std::fs::write(
+            &target,
+            "{\n  \"version\": 3,\n  \"skills\": {},\n  \"dismissed\": {}\n}",
+        )
+        .unwrap();
+        std::fs::remove_file(&outside).unwrap();
+        std::os::unix::fs::symlink(&target, &outside).unwrap();
+        let linked = plan_move(&s, &[(shop.clone(), stock.clone())], &SkillHome::Private).unwrap();
+        assert_eq!(linked.outside_global_lock.len(), 0);
+        assert!(
+            linked
+                .notes
+                .iter()
+                .any(|n| n.contains("isn't a lock Mixtape can rewrite safely")),
+            "{:?}",
+            linked.notes
+        );
+        assert!(
+            !linked
+                .repos
+                .iter()
+                .any(|r| r.paths.contains(&PathBuf::from("skills-lock.json")))
+        );
+
+        // Global -> Project with outside global lock keeps existing fail-safe (neither lock touched).
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::write(
+            &outside,
+            "{\n  \"version\": 3,\n  \"skills\": {\n    \"pdf\": {\"source\": \"acme/tools\", \"sourceType\": \"github\", \"sourceUrl\": \"https://github.com/acme/tools.git\", \"skillFolderHash\": \"\"}\n  },\n  \"dismissed\": {}\n}",
+        )
+        .unwrap();
+        let pdf = Slug::new("pdf").unwrap();
+        let to_proj = plan_move(&s, &[(SkillHome::Private, pdf)], &shop).unwrap();
+        assert_eq!(to_proj.outside_global_lock.len(), 0);
+        assert!(
+            to_proj
+                .notes
+                .iter()
+                .any(|n| n
+                    .contains("isn't in a repo Mixtape commits, so Mixtape changes neither lock")),
+            "{:?}",
+            to_proj.notes
+        );
     }
 }
