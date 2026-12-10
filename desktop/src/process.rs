@@ -224,6 +224,20 @@ pub fn run(program: &Path, args: &[&str], limit: Duration, secrets: &[&str]) -> 
     }
 }
 
+/// Runs `program args` and returns its UTF-8 stdout when it exits 0 within `limit`.
+/// Keeps stdout separate from stderr so structured JSON output isn't polluted by warnings.
+#[must_use]
+pub fn run_stdout(program: &Path, args: &[&str], limit: Duration) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let out =
+        run_piped_with_reaper::<()>(&mut cmd, None, (4 * MAX_OUTPUT) as u64, limit, None).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).ok())
+        .flatten()
+}
+
 /// A tool's trimmed stdout when it exits 0 within five seconds (`systemctl`, `id`, …).
 #[must_use]
 pub fn output(program: &str, args: &[&str]) -> Option<String> {

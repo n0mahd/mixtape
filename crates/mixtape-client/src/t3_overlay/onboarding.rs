@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+pub use mixtape_core::status::{
+    OverlayServiceStatus as ServiceStatus, T3OverlayStatus as OverlayStatus,
+};
 
 use crate::config::{DEFAULT_T3_OVERLAY_PORT, Paths, T3Config};
 use crate::fsx;
@@ -42,39 +45,6 @@ usage:
   mxtp t3-overlay disable                         stop and remove the background service, disable [t3] overlay,
                                                   and remove Mixtape's customFrontend from T3 Code Desktop
   mxtp t3-overlay status [--json]                 show T3 Code detection, service, URL, fingerprint, and Desktop state";
-
-/// Whether the user-level background service for `mxtp t3-overlay` is running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServiceStatus {
-    Active,
-    Stopped,
-}
-
-impl ServiceStatus {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Stopped => "stopped",
-        }
-    }
-}
-
-/// Structured status returned by `mxtp t3-overlay status --json` (and consumed by Mixtape Desktop).
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OverlayStatus {
-    pub t3_detected: bool,
-    pub enabled: bool,
-    pub service: ServiceStatus,
-    pub service_installed: bool,
-    pub listening: bool,
-    pub port: u16,
-    pub url: String,
-    pub fingerprint: Option<String>,
-    pub desktop_configured: bool,
-}
 
 /// Outcome of configuring `~/.t3/userdata/desktop-settings.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

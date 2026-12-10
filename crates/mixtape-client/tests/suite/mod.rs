@@ -29,6 +29,7 @@ mod project_edit;
 mod projects;
 mod report;
 mod run;
+mod status;
 // `self_update` stays its own top-level binary (`tests/self_update.rs`) so its
 // `ONE_AT_A_TIME` mutex prevents Linux ETXTBSY / flock-inheritance races from
 // concurrent `Command::new` forks in the other integration test modules.

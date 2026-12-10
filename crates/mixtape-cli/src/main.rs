@@ -70,6 +70,10 @@ mod tests {
     fn routes_hub_relay_and_client_commands() {
         assert_eq!(dispatch(vec(&["status"])), Route::Client(vec(&["status"])));
         assert_eq!(
+            dispatch(vec(&["status", "--json"])),
+            Route::Client(vec(&["status", "--json"]))
+        );
+        assert_eq!(
             dispatch(vec(&["hub", "setup"])),
             Route::Hub(vec(&["setup"]))
         );
