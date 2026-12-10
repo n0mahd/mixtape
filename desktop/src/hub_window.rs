@@ -245,6 +245,47 @@ pub fn ensure_on_this_machine(
         .map_err(|e| format!("Couldn't open the hub view: {e}"))
 }
 
+/// Action for revealing an existing `"hub"` child webview when `"main"` is not meant to
+/// remain visible (`keep_main_visible == false`).
+#[derive(Debug, PartialEq, Eq)]
+enum ExistingHubAction {
+    /// Hide `"main"` immediately and focus `"hub"` (no navigation needed).
+    HideMainAndFocus,
+    /// `"main"` is already hidden: enforce hide immediately, navigate `"hub"`, and focus it.
+    HideMainAndNavigate(Url),
+    /// `"main"` is currently visible: keep it visible until `url` finishes loading (zero-flash).
+    ScheduleHideAndNavigate(Url),
+}
+
+fn plan_existing_hub_action(
+    cur_url: Option<&Url>,
+    target: Option<Url>,
+    last_hub_url: Option<Url>,
+    parsed_origin: Url,
+    canonical_origin: &str,
+    main_visible: bool,
+) -> ExistingHubAction {
+    let dest = match target {
+        Some(url) => Some(url),
+        None if cur_url.is_some_and(|u| is_this_machine(u, canonical_origin)) => {
+            Some(last_hub_url.unwrap_or(parsed_origin))
+        }
+        None => None,
+    };
+
+    if let Some(url) = dest {
+        if cur_url == Some(&url) {
+            return ExistingHubAction::HideMainAndFocus;
+        }
+        if main_visible {
+            return ExistingHubAction::ScheduleHideAndNavigate(url);
+        }
+        return ExistingHubAction::HideMainAndNavigate(url);
+    }
+
+    ExistingHubAction::HideMainAndFocus
+}
+
 fn show_existing_hub(
     app: &AppHandle,
     shell: &tauri::Window,
@@ -268,28 +309,29 @@ fn show_existing_hub(
     }
 
     let cur_url = wv.url().ok();
-    let dest = match target {
-        Some(url) => Some(url),
-        None if cur_url
-            .as_ref()
-            .is_some_and(|u| is_this_machine(u, canonical_origin)) =>
-        {
-            Some(last_hub_url_for(canonical_origin).unwrap_or(parsed_origin))
-        }
-        None => None,
-    };
-
-    if let Some(url) = dest {
-        if cur_url.as_ref() == Some(&url) {
+    let main_visible = crate::app::is_main_visible(app);
+    match plan_existing_hub_action(
+        cur_url.as_ref(),
+        target,
+        last_hub_url_for(canonical_origin),
+        parsed_origin,
+        canonical_origin,
+        main_visible,
+    ) {
+        ExistingHubAction::HideMainAndFocus => {
             crate::app::hide_main_webview(app);
-            return wv.set_focus();
+            wv.set_focus()
         }
-        crate::app::schedule_hide_main_on_hub_load(app);
-        return wv.navigate(url);
+        ExistingHubAction::HideMainAndNavigate(url) => {
+            crate::app::hide_main_webview(app);
+            wv.navigate(url)?;
+            wv.set_focus()
+        }
+        ExistingHubAction::ScheduleHideAndNavigate(url) => {
+            crate::app::schedule_hide_main_on_hub_load(app);
+            wv.navigate(url)
+        }
     }
-
-    crate::app::hide_main_webview(app);
-    wv.set_focus()
 }
 
 fn build_hub_webview(
@@ -416,7 +458,7 @@ fn show_url(
         crate::app::ensure_main_above_hub(app, &shell);
         Ok(())
     } else {
-        crate::app::ensure_main_above_hub_hidden(app, &shell);
+        crate::app::hide_main_webview(app);
         webview.set_focus()
     }
 }
@@ -906,5 +948,95 @@ mod tests {
             &at("https://evil.example/_desktop/this-machine"),
             hub
         ));
+    }
+
+    #[test]
+    fn plan_existing_hub_action_hides_immediately_when_main_hidden_and_schedules_when_visible() {
+        let hub = "https://hub.example.ts.net:7443";
+        let origin = Url::parse(hub).unwrap();
+        let skills = Url::parse("https://hub.example.ts.net:7443/skills").unwrap();
+        let settings = Url::parse("https://hub.example.ts.net:7443/settings").unwrap();
+        let this_machine =
+            Url::parse("https://hub.example.ts.net:7443/_desktop/this-machine").unwrap();
+
+        // Navigating to a different hub URL: hide immediately when main is already hidden,
+        // schedule zero-flash hide when main is visible.
+        assert_eq!(
+            plan_existing_hub_action(
+                Some(&skills),
+                Some(settings.clone()),
+                None,
+                origin.clone(),
+                hub,
+                false,
+            ),
+            ExistingHubAction::HideMainAndNavigate(settings.clone())
+        );
+        assert_eq!(
+            plan_existing_hub_action(
+                Some(&skills),
+                Some(settings.clone()),
+                None,
+                origin.clone(),
+                hub,
+                true,
+            ),
+            ExistingHubAction::ScheduleHideAndNavigate(settings.clone())
+        );
+
+        // Already at target URL: hide immediately and focus regardless of main_visible.
+        for visible in [false, true] {
+            assert_eq!(
+                plan_existing_hub_action(
+                    Some(&skills),
+                    Some(skills.clone()),
+                    None,
+                    origin.clone(),
+                    hub,
+                    visible,
+                ),
+                ExistingHubAction::HideMainAndFocus
+            );
+        }
+
+        // No explicit target while hub is parked on `/_desktop/this-machine`: return to
+        // last_hub_url (or origin) and respect main_visible for immediate vs scheduled hide.
+        assert_eq!(
+            plan_existing_hub_action(
+                Some(&this_machine),
+                None,
+                Some(skills.clone()),
+                origin.clone(),
+                hub,
+                true,
+            ),
+            ExistingHubAction::ScheduleHideAndNavigate(skills.clone())
+        );
+        assert_eq!(
+            plan_existing_hub_action(
+                Some(&this_machine),
+                None,
+                Some(skills.clone()),
+                origin.clone(),
+                hub,
+                false,
+            ),
+            ExistingHubAction::HideMainAndNavigate(skills.clone())
+        );
+        assert_eq!(
+            plan_existing_hub_action(Some(&this_machine), None, None, origin.clone(), hub, false,),
+            ExistingHubAction::HideMainAndNavigate(origin.clone())
+        );
+
+        // No explicit target while hub is already on a real hub page (or unknown URL):
+        // just hide main and focus hub.
+        assert_eq!(
+            plan_existing_hub_action(Some(&skills), None, None, origin.clone(), hub, false),
+            ExistingHubAction::HideMainAndFocus
+        );
+        assert_eq!(
+            plan_existing_hub_action(None, None, None, origin, hub, true),
+            ExistingHubAction::HideMainAndFocus
+        );
     }
 }

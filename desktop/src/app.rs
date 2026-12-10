@@ -309,6 +309,61 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = rect;
     }
 
+    pub(crate) fn is_main_visible(&self) -> bool {
+        self.main_visible.load(Ordering::SeqCst)
+    }
+
+    /// Cancels any armed hide handshake and invalidates in-flight fallback timers.
+    fn cancel_pending_hide_main(&self) {
+        self.pending_hide_main.store(false, Ordering::SeqCst);
+        self.hide_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Records `"main"` as hidden immediately and invalidates in-flight fallback timers.
+    fn mark_main_hidden(&self) {
+        self.main_visible.store(false, Ordering::SeqCst);
+        self.cancel_pending_hide_main();
+    }
+
+    /// Records `"main"` as visible and invalidates in-flight fallback timers.
+    fn mark_main_shown(&self) {
+        self.cancel_pending_hide_main();
+        self.main_visible.store(true, Ordering::SeqCst);
+    }
+
+    /// Arms a zero-flash hide handshake when `"main"` is currently visible, returning its
+    /// sequence number for the fallback timer, or `None` when `"main"` is already hidden.
+    fn arm_hide_main(&self) -> Option<u64> {
+        if !self.main_visible.load(Ordering::SeqCst) {
+            return None;
+        }
+        let seq = self.hide_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.pending_hide_main.store(true, Ordering::SeqCst);
+        Some(seq)
+    }
+
+    /// Consumes an armed hide handshake on `PageLoadEvent::Finished`.
+    fn consume_pending_hide_main(&self) -> bool {
+        if self.pending_hide_main.swap(false, Ordering::SeqCst) {
+            self.hide_seq.fetch_add(1, Ordering::SeqCst);
+            self.main_visible.store(false, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
+    /// Consumes an armed hide handshake from the fallback timer if no newer transition
+    /// invalidated `seq`.
+    fn consume_hide_main_if_seq(&self, seq: u64) -> bool {
+        if self.hide_seq.load(Ordering::SeqCst) == seq
+            && self.pending_hide_main.swap(false, Ordering::SeqCst)
+        {
+            self.main_visible.store(false, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
     fn replace_main_rect_if_changed(&self, rect: LogicalRect) -> bool {
         let mut guard = self
             .main_rect
@@ -1333,6 +1388,58 @@ fn emit_dock_state(app: &AppHandle) {
     let _ = app.emit_to(MAIN_LABEL, "dock-state", state);
 }
 
+/// Prevents GTK3's top-level `window.show_all()` (queued by `tao` on `Window::show()`)
+/// from recursively unhiding `"main"` while it is supposed to stay hidden.
+#[cfg(target_os = "linux")]
+fn protect_main_webview_from_show_all(wv: &Webview) {
+    use gtk::prelude::WidgetExt as _;
+    let _ = wv.with_webview(|pw| {
+        pw.inner().set_no_show_all(true);
+    });
+}
+
+/// Shows the `"main"` child webview widget while keeping it excluded from GTK3's
+/// top-level `window.show_all()` on Linux (`gtk_widget_show` ignores `no_show_all`).
+fn show_main_webview_widget(wv: &Webview) {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::WidgetExt as _;
+        let _ = wv.with_webview(|pw| {
+            let w = pw.inner();
+            w.set_no_show_all(true);
+            w.show();
+            w.queue_resize();
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = wv.show();
+    }
+}
+
+/// Hides the `"main"` child webview widget and marks it `no_show_all` on Linux so a
+/// queued `tao` `Window::show()` (`window.show_all()`) can never unhide it.
+fn hide_main_webview_widget(wv: &Webview) {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::WidgetExt as _;
+        let _ = wv.with_webview(|pw| {
+            let w = pw.inner();
+            w.set_no_show_all(true);
+            w.hide();
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = wv.hide();
+    }
+}
+
+/// Returns whether `"main"` is currently shown to the user.
+pub(crate) fn is_main_visible(app: &AppHandle) -> bool {
+    app.state::<Handles>().is_main_visible()
+}
+
 fn build_main_webview(
     app: &AppHandle,
     shell: &Window,
@@ -1349,6 +1456,8 @@ fn build_main_webview(
         LogicalPosition::new(placement.rect.x, placement.rect.y),
         LogicalSize::new(placement.rect.width, placement.rect.height),
     )?;
+    #[cfg(target_os = "linux")]
+    protect_main_webview_from_show_all(&wv);
     let shared = app.state::<Handles>();
     let target_gen = shared.hub_gen.load(Ordering::SeqCst).saturating_add(1);
     shared.main_gen.store(target_gen, Ordering::SeqCst);
@@ -1379,16 +1488,6 @@ pub(crate) fn ensure_main_above_hub(app: &AppHandle, shell: &Window) -> Option<W
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = placement.layout;
     build_main_webview(app, shell, placement).ok()
-}
-
-/// Ensures `"main"` exists above `"hub"` and stays hidden while the user is viewing `"hub"`.
-pub(crate) fn ensure_main_above_hub_hidden(app: &AppHandle, shell: &Window) {
-    if let Some(main_wv) = ensure_main_above_hub(app, shell) {
-        let shared = app.state::<Handles>();
-        shared.main_visible.store(false, Ordering::SeqCst);
-        shared.pending_hide_main.store(false, Ordering::SeqCst);
-        let _ = main_wv.hide();
-    }
 }
 
 /// Syncs one child webview's logical bounds to `"shell"` on non-Linux platforms.
@@ -1441,13 +1540,13 @@ fn sync_main_bounds_for_shell(shell: &Window) {
 }
 
 /// Hides the local `"main"` child webview immediately and clears any pending hide timer.
+///
+/// If `"main"` has not been created yet, this updates the visibility state without eagerly
+/// building `"main"`.
 pub(crate) fn hide_main_webview(app: &AppHandle) {
-    let shared = app.state::<Handles>();
-    shared.main_visible.store(false, Ordering::SeqCst);
-    shared.pending_hide_main.store(false, Ordering::SeqCst);
-    shared.hide_seq.fetch_add(1, Ordering::SeqCst);
+    app.state::<Handles>().mark_main_hidden();
     if let Some(wv) = app.get_webview(MAIN_LABEL) {
-        let _ = wv.hide();
+        hide_main_webview_widget(&wv);
     }
 }
 
@@ -1457,15 +1556,9 @@ pub(crate) fn hide_main_webview(app: &AppHandle) {
 /// `"main"` hides immediately in `on_page_load(PageLoadEvent::Finished)`, with a 350ms
 /// fallback timer so slow pages never feel unresponsive.
 pub(crate) fn schedule_hide_main_on_hub_load(app: &AppHandle) {
-    let shared = app.state::<Handles>();
-    if !shared.main_visible.load(Ordering::SeqCst) {
+    let Some(seq) = app.state::<Handles>().arm_hide_main() else {
         return;
-    }
-    let seq = shared
-        .hide_seq
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1);
-    shared.pending_hide_main.store(true, Ordering::SeqCst);
+    };
     let app_fallback = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(HIDE_MAIN_FALLBACK_DELAY);
@@ -1473,13 +1566,9 @@ pub(crate) fn schedule_hide_main_on_hub_load(app: &AppHandle) {
         // on the main thread so a rapid click back to `"This machine"` cannot race with it.
         let app_main = app_fallback.clone();
         let _ = app_fallback.run_on_main_thread(move || {
-            let shared = app_main.state::<Handles>();
-            if shared.hide_seq.load(Ordering::SeqCst) == seq
-                && shared.pending_hide_main.swap(false, Ordering::SeqCst)
-            {
-                shared.main_visible.store(false, Ordering::SeqCst);
+            if app_main.state::<Handles>().consume_hide_main_if_seq(seq) {
                 if let Some(main_wv) = app_main.get_webview(MAIN_LABEL) {
-                    let _ = main_wv.hide();
+                    hide_main_webview_widget(&main_wv);
                 }
                 if let Some(hub_wv) = app_main.get_webview(hub_window::LABEL) {
                     let _ = hub_wv.set_focus();
@@ -1492,12 +1581,9 @@ pub(crate) fn schedule_hide_main_on_hub_load(app: &AppHandle) {
 /// Consumes an armed hide request when `"hub"` finishes loading a real Hub page.
 /// Returns `true` if `"main"` was just hidden and `"hub"` should take focus.
 pub(crate) fn finish_pending_hide_main(app: &AppHandle) -> bool {
-    let shared = app.state::<Handles>();
-    if shared.pending_hide_main.swap(false, Ordering::SeqCst) {
-        shared.hide_seq.fetch_add(1, Ordering::SeqCst);
-        shared.main_visible.store(false, Ordering::SeqCst);
+    if app.state::<Handles>().consume_pending_hide_main() {
         if let Some(main_wv) = app.get_webview(MAIN_LABEL) {
-            let _ = main_wv.hide();
+            hide_main_webview_widget(&main_wv);
         }
         return true;
     }
@@ -1511,8 +1597,7 @@ pub(crate) fn dock_main_over_hub(app: &AppHandle, focus_cookies: bool) {
         return;
     };
     let shared = app.state::<Handles>();
-    shared.pending_hide_main.store(false, Ordering::SeqCst);
-    shared.hide_seq.fetch_add(1, Ordering::SeqCst);
+    shared.cancel_pending_hide_main();
 
     if app.get_webview(hub_window::LABEL).is_none() {
         show_main_undocked(app, &shell, focus_cookies);
@@ -1525,7 +1610,7 @@ pub(crate) fn dock_main_over_hub(app: &AppHandle, focus_cookies: bool) {
     let (room_w, room_h) = room_logical_size_for_main(app, &shell);
     let placement = compute_main_placement(room_w, room_h, true);
     shared.main_docked.store(true, Ordering::SeqCst);
-    shared.main_visible.store(true, Ordering::SeqCst);
+    shared.mark_main_shown();
     *shared
         .main_layout
         .lock()
@@ -1541,7 +1626,7 @@ pub(crate) fn dock_main_over_hub(app: &AppHandle, focus_cookies: bool) {
     } else {
         let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
     }
-    let _ = main_wv.show();
+    show_main_webview_widget(&main_wv);
     let _ = main_wv.set_focus();
 
     #[cfg(target_os = "linux")]
@@ -1552,15 +1637,13 @@ pub(crate) fn dock_main_over_hub(app: &AppHandle, focus_cookies: bool) {
 /// `"hub"` is not active).
 fn show_main_undocked(app: &AppHandle, shell: &Window, focus_cookies: bool) {
     let shared = app.state::<Handles>();
-    shared.pending_hide_main.store(false, Ordering::SeqCst);
-    shared.hide_seq.fetch_add(1, Ordering::SeqCst);
+    shared.cancel_pending_hide_main();
 
     // Resolve the full room BEFORE clearing `main_docked` so Linux falls through to
     // `cached_hub_room()` rather than reading `"main"`'s narrower docked bounds.
     let (room_w, room_h) = room_logical_size_for_main(app, shell);
     let was_docked = shared.main_docked.swap(false, Ordering::SeqCst);
     let placement = compute_main_placement(room_w, room_h, false);
-    shared.main_visible.store(true, Ordering::SeqCst);
     *shared
         .main_layout
         .lock()
@@ -1587,6 +1670,7 @@ fn show_main_undocked(app: &AppHandle, shell: &Window, focus_cookies: bool) {
         return;
     };
 
+    shared.mark_main_shown();
     let _ = main_wv.set_background_color(Some(current_ground_color(app)));
     emit_dock_state(app);
     if focus_cookies {
@@ -1594,7 +1678,7 @@ fn show_main_undocked(app: &AppHandle, shell: &Window, focus_cookies: bool) {
     } else {
         let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
     }
-    let _ = main_wv.show();
+    show_main_webview_widget(&main_wv);
     let _ = main_wv.set_focus();
 }
 
@@ -2267,5 +2351,110 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn main_visibility_state_machine_handles_hide_show_and_armed_handshake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = super::Shared::new(tmp.path().to_path_buf(), None);
+
+        // Fresh state starts hidden; arming or finishing a hide while hidden is a no-op.
+        assert!(!shared.is_main_visible());
+        assert_eq!(shared.arm_hide_main(), None);
+        assert!(!shared.consume_pending_hide_main());
+
+        // Showing `"main"` enables zero-flash hide arming; newer arms supersede older timers.
+        shared.mark_main_shown();
+        assert!(shared.is_main_visible());
+        let seq1 = shared.arm_hide_main().expect("armed when visible");
+        assert!(
+            shared.is_main_visible(),
+            "main stays visible until hub page finishes loading"
+        );
+        let seq2 = shared.arm_hide_main().expect("re-armed when visible");
+        assert_ne!(seq1, seq2);
+        assert!(
+            !shared.consume_hide_main_if_seq(seq1),
+            "superseded fallback timer must not hide main"
+        );
+        assert!(shared.is_main_visible());
+
+        // PageLoadEvent::Finished consumes the armed hide and invalidates the fallback timer.
+        assert!(shared.consume_pending_hide_main());
+        assert!(!shared.is_main_visible());
+        assert!(!shared.consume_hide_main_if_seq(seq2));
+        assert!(!shared.consume_pending_hide_main());
+
+        // Fallback timer consumes an armed hide when the sequence still matches.
+        shared.mark_main_shown();
+        let seq3 = shared.arm_hide_main().expect("armed for fallback");
+        assert!(shared.consume_hide_main_if_seq(seq3));
+        assert!(!shared.is_main_visible());
+        assert!(!shared.consume_pending_hide_main());
+
+        // Rapidly returning to `"This machine"` cancels any in-flight hide handshake.
+        shared.mark_main_shown();
+        let seq4 = shared.arm_hide_main().expect("armed before quick return");
+        shared.mark_main_shown();
+        assert!(!shared.consume_hide_main_if_seq(seq4));
+        assert!(!shared.consume_pending_hide_main());
+        assert!(shared.is_main_visible());
+
+        // Immediate hide clears both visibility and any pending handshake.
+        let seq5 = shared.arm_hide_main().expect("armed before immediate hide");
+        shared.mark_main_hidden();
+        assert!(!shared.is_main_visible());
+        assert!(!shared.consume_hide_main_if_seq(seq5));
+        assert!(!shared.consume_pending_hide_main());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gtk_no_show_all_shields_hidden_child_while_allowing_explicit_show_and_parent_toggle() {
+        use gtk::prelude::{ContainerExt as _, WidgetExt as _};
+
+        // Headless CI has no display server; skip cleanly when GTK cannot initialize.
+        if gtk::init().is_err() {
+            return;
+        }
+
+        // Use an unparented GtkFixed (exact container type Tauri uses for child webviews)
+        // so this verifies real GTK3 no_show_all semantics without mapping any OS window.
+        let fixed = gtk::Fixed::new();
+        let child = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        fixed.add(&child);
+
+        // (a) Calling show_all() on the parent while child is hidden with no_show_all(true)
+        //     must leave child hidden.
+        child.set_no_show_all(true);
+        child.hide();
+        assert!(!child.get_visible());
+        assert!(!child.is_visible());
+        fixed.show_all();
+        assert!(
+            !child.get_visible() && !child.is_visible(),
+            "parent show_all() must not unhide a child with no_show_all(true)"
+        );
+
+        // (b) Explicit child.show() + queue_resize() while no_show_all(true) is set DOES
+        //     make child visible (gtk_widget_show ignores no_show_all).
+        child.set_no_show_all(true);
+        child.show();
+        child.queue_resize();
+        assert!(
+            child.get_visible() && child.is_visible(),
+            "explicit show() must display child even with no_show_all(true)"
+        );
+
+        // (c) Hiding the parent container and calling parent.show_all() while child IS visible
+        //     preserves child's visible flag and makes child effectively visible again.
+        fixed.hide();
+        assert!(child.get_visible());
+        assert!(!child.is_visible());
+        fixed.show_all();
+        assert!(
+            child.get_visible() && child.is_visible(),
+            "parent hide() -> show_all() must keep an already-visible child visible"
+        );
     }
 }
