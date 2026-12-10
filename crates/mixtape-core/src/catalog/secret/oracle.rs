@@ -7,8 +7,9 @@
 #![allow(clippy::pedantic)]
 
 use super::{
-    auth_tuple, bot_token, command_credential, expansion_default, known_token, password_in_url,
-    private_key_block, scheme_literal, secret_key_name, typed, value_after, webhook_url, words,
+    Bare, auth_tuple, bot_token, command_credential, expansion_default, known_token,
+    password_in_url, private_key_block, scheme_literal, secret_key_name, typed, value_after,
+    webhook_url, words,
 };
 
 /// [`super::secret_lines`] without its fast paths.
@@ -185,7 +186,14 @@ fn assigned_literal(line: &str, shell: bool) -> bool {
         let header = colon && opened && !closed;
         let yaml = colon && !opened && first_word.starts_with(name);
         let shell_style = !spaced && b[at] == b'=';
-        if value_after(line, at + op, shell, &words, (shell_style || yaml, header)) {
+        let bare = if yaml {
+            Bare::Yaml
+        } else if shell_style {
+            Bare::Shell
+        } else {
+            Bare::None
+        };
+        if value_after(line, at + op, shell, &words, (bare, header)) {
             return true;
         }
     }
