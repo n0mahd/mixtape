@@ -157,13 +157,7 @@ pub fn preview(paths: &Paths, config: &Config, manifest: &Manifest) -> Result<Pr
     let mut desired = desired::read(dir(&SourceId::Knowledge), dir(&SourceId::PublicSkills));
     let mut problems = desired.problems.clone();
     crate::builtin::add(&paths.builtin_skills, &mut desired, false, &mut problems);
-    crate::builtin_t3::add(
-        &paths.home,
-        &paths.builtin_t3_themes,
-        &mut desired,
-        false,
-        &mut problems,
-    );
+    crate::builtin_t3::add(&paths.home, &mut desired);
     crate::builtin_artifacts::add(
         paths,
         dir(&SourceId::Knowledge),
@@ -321,6 +315,18 @@ fn rebase(action: &Action, from: &Path, to: &Path) -> Option<Action> {
             target: m(&target),
             keep,
         }),
+        Action::LinkToFile {
+            path,
+            target,
+            bytes,
+        } => {
+            let (path, target, bytes) = (m(&path), m(&target), moved_bytes(&bytes, from, to));
+            (!holds(&path, &bytes)).then_some(Action::LinkToFile {
+                path,
+                target,
+                bytes,
+            })
+        }
         other => rebase_write(other, from, to),
     }
 }
@@ -433,7 +439,10 @@ fn headline(number: u64, actions: &[Action]) -> String {
             | Action::RemoveFile { .. }
             | Action::RemoveDir { .. }
             | Action::RemoveRendered { .. } => removes += 1,
-            Action::WriteFile { .. } | Action::WriteInstruction { .. } | Action::Render { .. } => {
+            Action::WriteFile { .. }
+            | Action::WriteInstruction { .. }
+            | Action::Render { .. }
+            | Action::LinkToFile { .. } => {
                 writes += 1;
             }
             Action::AdoptDir { .. } | Action::FileToLink { .. } => replaces += 1,

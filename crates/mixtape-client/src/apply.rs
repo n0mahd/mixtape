@@ -145,29 +145,60 @@ fn step(action: &Action, keeper: &Keeper, kept: &mut Vec<(PathBuf, PathBuf)>) ->
             was,
             target,
             keep,
-        } => {
-            if *keep {
-                keep_file(keeper, path, kept)?;
-            }
-            if !still(path, Some(was))? {
-                return Err(changed());
-            }
-            // Planned without a copy only because the target held these very bytes, so it
-            // still must (a subagent definition identical to Mixtape's).
-            if !*keep && read_small_bytes(target)? != *was {
-                return Err(changed());
-            }
-            if !contained(&String::from_utf8_lossy(was), &read_small(target)?, |_| {
-                false
-            }) {
-                return Err(io::Error::other(
-                    "the global instructions no longer hold all its text, so it was kept",
-                ));
-            }
-            // A temp link renamed over the file: never a moment without either.
-            fsx::replace_link(path, target)
-        }
+        } => file_to_link(path, was, target, *keep, (keeper, kept)),
+        Action::LinkToFile {
+            path,
+            target,
+            bytes,
+        } => link_to_file(path, target, bytes),
     }
+}
+
+/// Replaces a regular file at `path` (holding `was`, whose text is all in `target`) with
+/// a symlink to `target`, keeping a copy first when `keep`.
+fn file_to_link(
+    path: &Path,
+    was: &[u8],
+    target: &Path,
+    keep: bool,
+    (keeper, kept): (&Keeper, &mut Vec<(PathBuf, PathBuf)>),
+) -> io::Result<()> {
+    let changed = || io::Error::other("it changed since the plan was made");
+    if keep {
+        keep_file(keeper, path, kept)?;
+    }
+    if !still(path, Some(was))? {
+        return Err(changed());
+    }
+    // Planned without a copy only because the target held these very bytes, so it
+    // still must (a subagent definition identical to Mixtape's).
+    if !keep && read_small_bytes(target)? != was {
+        return Err(changed());
+    }
+    if !contained(&String::from_utf8_lossy(was), &read_small(target)?, |_| {
+        false
+    }) {
+        return Err(io::Error::other(
+            "the global instructions no longer hold all its text, so it was kept",
+        ));
+    }
+    // A temp link renamed over the file: never a moment without either.
+    fsx::replace_link(path, target)
+}
+
+/// Replaces a Mixtape-managed symlink at `path` (still pointing to `target`) with a
+/// regular file holding `bytes`, atomically via rename.
+fn link_to_file(path: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let changed = || io::Error::other("it changed since the plan was made");
+    if !is_link(path) {
+        return Err(changed());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+    let cur = fs::read_link(path)?;
+    if crate::plan::normalize(&parent.join(&cur)) != *target {
+        return Err(changed());
+    }
+    fsx::write_atomic(path, bytes, None)
 }
 
 /// Writes `bytes` (`mode`, or the file's own) over a file planned from `was`, keeping a

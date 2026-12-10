@@ -1,0 +1,63 @@
+{
+  "name": "Mixtape",
+  "appearance": "dark",
+  "canvas": "#0D0C10",
+  "accent": "#3EC6E0",
+  "colors": {
+    "chrome": "#18171D",
+    "toolbar": "#18171D",
+    "toolbarForeground": "#EDEAE4",
+    "toolbarBorder": "#2B2930",
+    "text": "#EDEAE4",
+    "border": "#2B2930",
+    "focus": "#3EC6E0",
+    "sidebar": "#131217",
+    "sidebarForeground": "#D6D2DC",
+    "sidebarBorder": "#2B2930",
+    "sidebarRowHover": "#1E1D24",
+    "sidebarRowActive": "#26242E",
+    "sidebarRowSelected": "#2B2934",
+    "error": "#FF6B60",
+    "warning": "#FFB800",
+    "codeBackground": "#0A0A0C",
+    "codeForeground": "#EDEAE4",
+    "terminalBackground": "#0A0A0C",
+    "terminalForeground": "#EDEAE4",
+    "terminalCursor": "#3EC6E0",
+    "terminalSelection": "#1B4956",
+    "terminalScrollbar": "#3C3943",
+    "terminalScrollbarHover": "#6E6A78"
+  },
+  "variants": {
+    "light": {
+      "canvas": "#F5F2EB",
+      "accent": "#1A6F82",
+      "colors": {
+        "chrome": "#FAF7F0",
+        "toolbar": "#FAF7F0",
+        "toolbarForeground": "#17171A",
+        "toolbarBorder": "#E4E0D7",
+        "text": "#17171A",
+        "border": "#E4E0D7",
+        "focus": "#1A6F82",
+        "sidebar": "#E8E6E0",
+        "sidebarForeground": "#17171A",
+        "sidebarBorder": "#CFCAC0",
+        "sidebarRowHover": "#DFDDD6",
+        "sidebarRowActive": "#D6D3CB",
+        "sidebarRowSelected": "#D1CEC5",
+        "error": "#BA2A20",
+        "warning": "#8A5A00",
+        "codeBackground": "#17171A",
+        "codeForeground": "#EDEAE4",
+        "terminalBackground": "#17171A",
+        "terminalForeground": "#EDEAE4",
+        "terminalCursor": "#3EC6E0",
+        "terminalSelection": "#1E4D5A",
+        "terminalScrollbar": "#4A4752",
+        "terminalScrollbarHover": "#7A7685"
+      }
+    }
+  },
+  "css": ":root { --mixtape-radius: 6px; font-variant-numeric: tabular-nums; } ::selection { background: color-mix(in srgb, var(--accent, #3EC6E0) 28%, transparent); }"
+}

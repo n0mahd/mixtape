@@ -86,6 +86,16 @@ fn assert_clean(problems: &[String]) {
     assert!(other.is_empty(), "{other:?}");
 }
 
+fn assert_regular_file(path: &std::path::Path) {
+    let meta = fs::symlink_metadata(path)
+        .unwrap_or_else(|e| panic!("missing expected regular file {}: {e}", path.display()));
+    assert!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "{} must be a regular file (not a symlink; T3 Code uses O_NOFOLLOW)",
+        path.display()
+    );
+}
+
 #[test]
 fn t3_builtin_themes_custom_themes_overrides_and_malformed_handling() {
     let key = Key::new(2, "Laptop");
@@ -93,36 +103,18 @@ fn t3_builtin_themes_custom_themes_overrides_and_malformed_handling() {
     let h = w.home().to_path_buf();
     fs::create_dir_all(h.join(".t3")).unwrap();
 
-    // First pass installs both built-in themes and is idle on second pass.
+    // First pass installs all three built-in themes as regular files and is idle on second pass.
     let pass = w.apply(1, &key);
     assert_clean(&pass.problems);
     let themes_dir = h.join(".t3/userdata/themes");
-    assert_eq!(
-        link(&themes_dir.join("mixtape-light.json")),
-        builtin_t3::file(&w.paths.builtin_t3_themes, builtin_t3::LIGHT_SLUG)
-    );
-    assert_eq!(
-        link(&themes_dir.join("mixtape-dark.json")),
-        builtin_t3::file(&w.paths.builtin_t3_themes, builtin_t3::DARK_SLUG)
-    );
-    assert_eq!(
-        fs::read_to_string(themes_dir.join("mixtape-light.json")).unwrap(),
-        builtin_t3::LIGHT_JSON
-    );
-    assert_eq!(
-        fs::read_to_string(themes_dir.join("mixtape-dark.json")).unwrap(),
-        builtin_t3::DARK_JSON
-    );
-    assert_eq!(
-        fs::metadata(builtin_t3::file(
-            &w.paths.builtin_t3_themes,
-            builtin_t3::DARK_SLUG
-        ))
-        .unwrap()
-        .permissions()
-        .mode()
-            & 0o777,
-        0o444
+    for (slug, expected) in builtin_t3::THEMES {
+        let dest = themes_dir.join(format!("{slug}.json"));
+        assert_regular_file(&dest);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), expected);
+    }
+    assert!(
+        !exists(&w.paths.builtin_t3_themes),
+        "regular-file install needs no staging directory under builtin-t3-themes"
     );
 
     let before = snapshot(&h);
@@ -141,30 +133,31 @@ fn t3_builtin_themes_custom_themes_overrides_and_malformed_handling() {
         ("t3/themes/Bad_Name.json", Some(CUSTOM_THEME)),
     ]);
     let pass2 = w.apply(2, &key);
+    assert_regular_file(&themes_dir.join("custom.json"));
     assert_eq!(
-        link(&themes_dir.join("custom.json")),
-        w.copy("knowledge/t3/themes/custom.json")
+        fs::read_to_string(themes_dir.join("custom.json")).unwrap(),
+        CUSTOM_THEME
     );
+    assert_regular_file(&themes_dir.join("mixtape-dark.json"));
     assert_eq!(
-        link(&themes_dir.join("mixtape-dark.json")),
-        w.copy("knowledge/t3/themes/mixtape-dark.json"),
+        fs::read_to_string(themes_dir.join("mixtape-dark.json")).unwrap(),
+        OVERRIDE_DARK,
         "owner's knowledge override wins over built-in"
     );
+    assert_regular_file(&themes_dir.join("mixtape-light.json"));
     assert_eq!(
-        link(&themes_dir.join("mixtape-light.json")),
-        builtin_t3::file(&w.paths.builtin_t3_themes, builtin_t3::LIGHT_SLUG),
-        "non-overridden built-in stays linked"
+        fs::read_to_string(themes_dir.join("mixtape-light.json")).unwrap(),
+        builtin_t3::LIGHT_JSON,
+        "non-overridden built-in stays in place"
+    );
+    assert_regular_file(&themes_dir.join("mixtape.json"));
+    assert_eq!(
+        fs::read_to_string(themes_dir.join("mixtape.json")).unwrap(),
+        builtin_t3::DUAL_JSON
     );
     assert!(!exists(&themes_dir.join("broken.json")));
     assert!(!exists(&themes_dir.join("Bad_Name.json")));
-    assert!(
-        themes_dir.join("my-local.json").is_file()
-            && !fs::symlink_metadata(themes_dir.join("my-local.json"))
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-        "user's own theme file is untouched"
-    );
+    assert_regular_file(&themes_dir.join("my-local.json"));
     assert!(
         pass2
             .problems
@@ -182,16 +175,40 @@ fn t3_builtin_themes_custom_themes_overrides_and_malformed_handling() {
         pass2.problems
     );
 
-    // Removing the custom theme from Knowledge cleanly removes only its managed symlink.
+    // Hand-edited user file at a managed theme path is NOT overwritten by passive sync.
+    let hand_edited = r##"{"name":"My Local Edit","appearance":"dark","canvas":"#000","accent":"#fff","colors":{"text":"#fff"}}"##;
+    write(&themes_dir.join("custom.json"), hand_edited);
     w.change_knowledge(&[
-        ("t3/themes/custom.json", None),
+        ("t3/themes/custom.json", Some(OVERRIDE_DARK)),
         ("t3/themes/broken.json", None),
         ("t3/themes/Bad_Name.json", None),
     ]);
-    let pass3 = w.apply(3, &key);
+    let pass_conflict = w.apply(3, &key);
+    assert!(
+        pass_conflict
+            .problems
+            .iter()
+            .any(|p| p.contains("custom.json") && p.contains("your own file")),
+        "{:?}",
+        pass_conflict.problems
+    );
+    assert_eq!(
+        fs::read_to_string(themes_dir.join("custom.json")).unwrap(),
+        hand_edited,
+        "hand-edited regular file must not be clobbered"
+    );
+
+    // Restoring Mixtape's bytes lets passive sync track & later remove it cleanly.
+    write(&themes_dir.join("custom.json"), OVERRIDE_DARK);
+    let pass_adopt = w.apply(3, &key);
+    assert_clean(&pass_adopt.problems);
+
+    // Removing the custom theme from Knowledge cleanly removes only its tracked file.
+    w.change_knowledge(&[("t3/themes/custom.json", None)]);
+    let pass3 = w.apply(4, &key);
     assert_clean(&pass3.problems);
     assert!(!exists(&themes_dir.join("custom.json")));
-    assert!(themes_dir.join("my-local.json").is_file());
+    assert_regular_file(&themes_dir.join("my-local.json"));
 }
 
 #[test]
@@ -400,36 +417,32 @@ fn t3_only_machine_summary_counts_themes_keybindings_and_file_to_link() {
     }
     fs::create_dir_all(h.join(".t3")).unwrap();
 
-    // T3-only pass creating theme symlinks (no MCP) must report linked T3 Code themes,
-    // never "everything was already in place".
+    // T3-only pass writing regular theme files (no MCP) must report 4 T3 Code themes
+    // (mixtape, mixtape-light, mixtape-dark, custom), never "everything was already in place".
     let pass1 = w.apply(1, &key);
     assert_clean(&pass1.problems);
     assert_eq!(
-        pass1.summary[0], "Applied update 1 for T3 Code: linked 3 T3 Code themes.",
+        pass1.summary[0], "Applied update 1 for T3 Code: linked 4 T3 Code themes.",
         "{:?}",
         pass1.summary
     );
 
-    // Byte-identical local keybindings.json and custom.json become links via FileToLink
-    // and must report as T3 Code files — never "global instructions" or "(all of it is in Global)".
+    // Byte-identical local keybindings.json becomes a link via FileToLink and must report
+    // as T3 Code keybindings — never "global instructions" or "(all of it is in Global)".
+    // A byte-identical regular theme file stays a regular file (zero rewrite).
     let themes_dir = h.join(".t3/userdata/themes");
     let local_custom = themes_dir.join("custom.json");
-    fs::remove_file(&local_custom).unwrap();
-    write(&local_custom, CUSTOM_THEME);
+    assert_regular_file(&local_custom);
     let local_kb = h.join(".t3/userdata/keybindings.json");
     write(&local_kb, KEYBINDINGS);
     w.change_knowledge(&[("t3/keybindings.json", Some(KEYBINDINGS))]);
 
     let pass2 = w.apply(2, &key);
     assert_clean(&pass2.problems);
-    assert_eq!(
-        link(&local_custom),
-        w.copy("knowledge/t3/themes/custom.json")
-    );
+    assert_regular_file(&local_custom);
     assert_eq!(link(&local_kb), w.copy("knowledge/t3/keybindings.json"));
     assert_eq!(
-        pass2.summary[0],
-        "Applied update 2 for T3 Code: linked 1 T3 Code theme and T3 Code keybindings.",
+        pass2.summary[0], "Applied update 2 for T3 Code: linked T3 Code keybindings.",
         "{:?}",
         pass2.summary
     );
@@ -443,16 +456,12 @@ fn t3_only_machine_summary_counts_themes_keybindings_and_file_to_link() {
         "{full_summary}"
     );
     assert!(
-        full_summary.contains("~/.t3/userdata/themes/custom.json (a copy of Mixtape's)"),
-        "{full_summary}"
-    );
-    assert!(
         full_summary.contains("~/.t3/userdata/keybindings.json (a copy of Mixtape's)"),
         "{full_summary}"
     );
 
     // Replacing a built-in theme with an owner override on a T3-only machine also reports
-    // the updated theme rather than "everything was already in place".
+    // the updated theme rather than "everything was already in place" or "hooks".
     w.change_knowledge(&[("t3/themes/mixtape-dark.json", Some(OVERRIDE_DARK))]);
     let pass3 = w.apply(3, &key);
     assert_clean(&pass3.problems);
@@ -494,12 +503,34 @@ fn plan_t3_normalizes_relative_symlink_targets_for_ownership_checks() {
     )
     .unwrap();
 
+    // Legacy relative symlink into Mixtape's store or builtin-t3-themes is replaced
+    // atomically with a regular file (fixing T3 Code's O_NOFOLLOW rejection).
+    let legacy_builtin = themes_dir.join("mixtape-light.json");
+    symlink(
+        "../../../.local/share/mixtape/builtin-t3-themes/mixtape-light.json",
+        &legacy_builtin,
+    )
+    .unwrap();
+    let stale_legacy = themes_dir.join("retired-theme.json");
+    symlink(
+        "../../../.local/share/mixtape/sources/knowledge/t3/themes/retired-theme.json",
+        &stale_legacy,
+    )
+    .unwrap();
+
     let pass1 = w.apply(1, &key);
     assert_clean(&pass1.problems);
     assert_eq!(link(&kb), w.copy("knowledge/t3/keybindings.json"));
+    assert_regular_file(&custom_theme);
+    assert_eq!(fs::read_to_string(&custom_theme).unwrap(), CUSTOM_THEME);
+    assert_regular_file(&legacy_builtin);
     assert_eq!(
-        link(&custom_theme),
-        w.copy("knowledge/t3/themes/custom.json")
+        fs::read_to_string(&legacy_builtin).unwrap(),
+        builtin_t3::LIGHT_JSON
+    );
+    assert!(
+        !exists(&stale_legacy),
+        "stale legacy Mixtape theme symlink should be removed"
     );
 
     // Relative symlink pointing to the exact managed target is already in place (idle).

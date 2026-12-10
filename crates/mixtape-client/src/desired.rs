@@ -107,8 +107,8 @@ pub struct Desired {
     /// None when `mcp.toml` as a whole can't be read: Mixtape's MCP entries then stay as
     /// they are. No file is an empty list.
     pub mcp: Option<McpDesired>,
-    /// T3 Code themes (slug → file in the knowledge copy or built-in folder).
-    pub t3_themes: BTreeMap<String, PathBuf>,
+    /// T3 Code themes (slug → validated JSON bytes from the knowledge copy or built-ins).
+    pub t3_themes: BTreeMap<String, Vec<u8>>,
     /// Optional T3 Code `keybindings.json` in the knowledge copy.
     pub t3_keybindings: Option<PathBuf>,
     /// `t3/keybindings.json` exists in the knowledge copy but was invalid or skipped, so an
@@ -897,7 +897,7 @@ fn read_t3_themes(t3_dir: &Path, committed: &Committed, d: &mut Desired) {
                         .push(format!("T3 Code theme {name} skipped: {why}"));
                     continue;
                 }
-                d.t3_themes.insert(stem.to_owned(), path);
+                d.t3_themes.insert(stem.to_owned(), text.into_bytes());
             }
         }
         _ => {}

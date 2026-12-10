@@ -30,8 +30,10 @@ use crate::place::{Placed, Placer};
 use crate::{display, project, tree};
 
 mod mcp;
+mod t3;
 
 pub use mcp::{CODEX_RECORD, T3_RECORD, record_path as mcp_record_path};
+pub use t3::{T3_THEMES_RECORD, read_themes_record, sha256_hex, write_themes_record};
 
 const MAX_FILE: u64 = 1024 * 1024;
 
@@ -139,6 +141,13 @@ pub enum Action {
         target: PathBuf,
         keep: bool,
     },
+    /// A legacy Mixtape symlink (such as a T3 Code theme link rejected by `O_NOFOLLOW`)
+    /// is atomically replaced with a regular file holding `bytes`.
+    LinkToFile {
+        path: PathBuf,
+        target: PathBuf,
+        bytes: Vec<u8>,
+    },
 }
 
 impl Action {
@@ -169,7 +178,8 @@ impl Action {
             | Self::CreateLink { .. }
             | Self::ReplaceLink { .. }
             | Self::RemoveLink { .. }
-            | Self::RemoveDir { .. } => false,
+            | Self::RemoveDir { .. }
+            | Self::LinkToFile { .. } => false,
         }
     }
 
@@ -229,6 +239,11 @@ impl Action {
             ),
             Self::FileToLink { path, target, .. } => format!(
                 "replace {} with a link to {} (all its text is there)",
+                d(path),
+                d(target)
+            ),
+            Self::LinkToFile { path, target, .. } => format!(
+                "replace link {} (was {}) with a regular file",
                 d(path),
                 d(target)
             ),
@@ -485,7 +500,7 @@ pub fn plan_machine(
         }
     }
     // T3 Code themes and optional keybindings (only when ~/.t3 exists).
-    plan_t3(&mut plan, home, desired, managed, &mut digests);
+    t3::plan_t3(&mut plan, home, desired, managed);
     // MCP servers: Claude Code's plugin now; a step for each other agent's file, which
     // joins the skill switches when they share it (Codex's config.toml, OpenCode's .jsonc).
     let mcp_harnesses = present_mcp(home);
@@ -527,7 +542,7 @@ pub fn plan_machine(
 }
 
 /// Resolves `.` and `..` without touching the filesystem.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -539,106 +554,6 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// T3 Code user themes (`~/.t3/userdata/themes/<slug>.json`) and optional keybindings
-/// (`~/.t3/userdata/keybindings.json`), planned only when `~/.t3` exists on this machine.
-fn plan_t3(
-    plan: &mut Plan,
-    home: &Path,
-    desired: &Desired,
-    managed: &[PathBuf],
-    digests: &mut Digests,
-) {
-    if !home.join(".t3").exists() {
-        return;
-    }
-    let wanted_themes: BTreeMap<String, PathBuf> = desired
-        .t3_themes
-        .iter()
-        .map(|(slug, path)| (format!("{slug}.json"), path.clone()))
-        .collect();
-    link_dir(
-        plan,
-        home,
-        &home.join(mixtape_harness::t3::THEMES_DIR),
-        &wanted_themes,
-        managed,
-        digests,
-        "T3 Code theme",
-    );
-
-    let dest = home.join(mixtape_harness::t3::KEYBINDINGS_FILE);
-    let parent = dest.parent().unwrap_or(home);
-    let shown = display(home, &dest);
-    let is_managed = |p: &Path| managed.iter().any(|r| p.starts_with(normalize(r)));
-    match &desired.t3_keybindings {
-        None => {
-            if !desired.t3_keybindings_invalid
-                && let Ok(meta) = fs::symlink_metadata(&dest)
-                && meta.file_type().is_symlink()
-                && let Ok(target) = fs::read_link(&dest)
-            {
-                let resolved = normalize(&parent.join(&target));
-                if is_managed(&resolved) {
-                    plan.actions.push(Action::RemoveLink {
-                        path: dest,
-                        target: resolved,
-                    });
-                }
-            }
-        }
-        Some(source) => {
-            let source = normalize(source);
-            plan.look_for_leftovers(parent);
-            match fs::symlink_metadata(&dest) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    plan.ensure_dir(parent);
-                    plan.actions.push(Action::CreateLink {
-                        path: dest,
-                        target: source,
-                    });
-                }
-                Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
-                Ok(m) if m.file_type().is_symlink() => match fs::read_link(&dest) {
-                    Ok(cur) => {
-                        let resolved = normalize(&parent.join(&cur));
-                        if resolved == source {
-                        } else if is_managed(&resolved) {
-                            plan.actions.push(Action::ReplaceLink {
-                                path: dest,
-                                from: resolved,
-                                to: source,
-                            });
-                        } else {
-                            plan.conflicts.push(format!(
-                                "{shown} links to {}, which Mixtape doesn't manage, so it was left alone",
-                                display(home, &resolved)
-                            ));
-                        }
-                    }
-                    Err(e) => plan.conflicts.push(format!("can't read {shown}: {e}")),
-                },
-                Ok(m) if m.is_file() => {
-                    if let Some(was) = same_file(&dest, &source) {
-                        plan.actions.push(Action::FileToLink {
-                            path: dest,
-                            was,
-                            target: source,
-                            keep: false,
-                        });
-                    } else {
-                        plan.conflicts.push(format!(
-                            "{shown} is your own file, so Mixtape left it alone; move your bindings into t3/keybindings.json or remove it there to let Mixtape manage it"
-                        ));
-                    }
-                }
-                Ok(_) => plan.conflicts.push(format!(
-                    "{shown} isn't a regular file, so it was left alone"
-                )),
-            }
-        }
-    }
 }
 
 /// The home's skill links, and the removal of Mixtape's links from folders no skill goes
@@ -1091,7 +1006,7 @@ pub(crate) fn link_dir(
 
 /// The bytes of `path` when it is a regular file (not a link) of at most [`MAX_FILE`]
 /// holding exactly what `source` holds; None otherwise.
-fn same_file(path: &Path, source: &Path) -> Option<Vec<u8>> {
+pub(super) fn same_file(path: &Path, source: &Path) -> Option<Vec<u8>> {
     let small = |p: &Path, follow: bool| {
         let m = if follow {
             fs::metadata(p)

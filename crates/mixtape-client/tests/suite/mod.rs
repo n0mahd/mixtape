@@ -34,6 +34,7 @@ mod run;
 // concurrent `Command::new` forks in the other integration test modules.
 mod t3;
 mod t3_overlay;
+mod themes;
 mod ui;
 mod undo_exactly;
 mod updates_undone;
