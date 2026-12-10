@@ -1,19 +1,31 @@
 #!/bin/sh
-# Universal Mixtape (mxtp) installer for macOS and Linux:
+# Universal Mixtape installer for macOS and Linux:
 #
 #   curl -fsSL https://mxtp.dev/install.sh | sh
 #
-# Resolves the latest GitHub release tag once, verifies mxtp-<os>-<arch>
-# against SHA256SUMS from that release, and atomically installs mxtp into
-# ${MIXTAPE_INSTALL_DIR:-$HOME/.local/bin}/mxtp.
+# Resolves the latest GitHub release tag once, verifies every downloaded file
+# against SHA256SUMS from that release, and atomically installs:
+#   - mxtp into ${MIXTAPE_INSTALL_DIR:-$HOME/.local/bin}/mxtp
+#   - Mixtape.app on macOS into ${MIXTAPE_APP_DIR} (/Applications if writable,
+#     otherwise $HOME/Applications), unless MIXTAPE_CLI_ONLY=1
+#   - mixtape-desktop (+ passkey helper and .desktop entry) on graphical Linux
+#     sessions (DISPLAY or WAYLAND_DISPLAY set), unless MIXTAPE_CLI_ONLY=1
 set -eu
 
 tmp=""
 staged=""
+app_stage=""
+app_backup=""
 
 cleanup() {
   if [ -n "$staged" ]; then
     rm -f "$staged"
+  fi
+  if [ -n "$app_stage" ]; then
+    rm -rf "$app_stage"
+  fi
+  if [ -n "$app_backup" ]; then
+    rm -rf "$app_backup"
   fi
   if [ -n "$tmp" ]; then
     rm -rf "$tmp"
@@ -48,6 +60,54 @@ detect_arch() {
       die "Unsupported CPU architecture: $raw_arch. Mixtape provides prebuilt binaries for x86_64 and aarch64/arm64."
       ;;
   esac
+}
+
+lookup_sum() {
+  awk -v f="$1" '$2 == f && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ { print $1; exit }' "$tmp/SHA256SUMS"
+}
+
+atomic_install_file() {
+  src="$1"
+  dst_dir="$2"
+  dst_name="$3"
+  mode="$4"
+  mkdir -p "$dst_dir"
+  staged="$(mktemp "$dst_dir/.${dst_name}.tmp.XXXXXX")"
+  cp "$src" "$staged"
+  chmod "$mode" "$staged"
+  mv -f "$staged" "$dst_dir/$dst_name"
+  staged=""
+}
+
+validate_tar_entries() {
+  archive="$1"
+  mode="$2"
+  list_file="$tmp/tar-list"
+  tar -tzf "$archive" > "$list_file" 2>/dev/null || return 1
+  [ -s "$list_file" ] || return 1
+  while IFS= read -r entry; do
+    case "$entry" in
+      /*|..|../*|*/..|*/../*)
+        return 1
+        ;;
+    esac
+    if [ "$mode" = "macos-app" ]; then
+      case "$entry" in
+        Mixtape.app|Mixtape.app/*) ;;
+        *) return 1 ;;
+      esac
+    elif [ "$mode" = "linux-desktop" ]; then
+      case "$entry" in
+        */*) return 1 ;;
+        mixtape-desktop|mixtape-passkey-helper|mixtape.desktop|icon-512.png) ;;
+        *) return 1 ;;
+      esac
+    else
+      return 1
+    fi
+  done < "$list_file"
+  rm -f "$list_file"
+  return 0
 }
 
 main() {
@@ -99,7 +159,7 @@ main() {
     -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" ||
     die "Couldn't download SHA256SUMS from $base. Nothing was installed."
 
-  sum="$(awk -v f="$asset" '$2 == f && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ { print $1; exit }' "$tmp/SHA256SUMS")"
+  sum="$(lookup_sum "$asset")"
   [ -n "$sum" ] || die "SHA256SUMS has no entry for $asset. Nothing was installed."
 
   curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --speed-limit 1024 --speed-time 30 \
@@ -108,6 +168,69 @@ main() {
 
   verify "$sum" "$tmp/$asset" >/dev/null 2>&1 ||
     die "Checksum mismatch for $asset. Nothing was installed."
+
+  # Decide whether to also download and stage Mixtape Desktop before writing anything.
+  want_desktop=0
+  desktop_asset=""
+  desktop_sum=""
+  desktop_mode=""
+  desktop_skipped_note=""
+
+  if [ "${MIXTAPE_CLI_ONLY:-0}" != "1" ]; then
+    if [ "$os" = "macos" ]; then
+      desktop_asset="Mixtape-macos-${arch}.app.tar.gz"
+      desktop_mode="macos-app"
+      desktop_sum="$(lookup_sum "$desktop_asset")"
+      if [ -n "$desktop_sum" ]; then
+        want_desktop=1
+      else
+        desktop_skipped_note="Note: this release does not include Mixtape.app; installed mxtp CLI only."
+      fi
+    elif [ "$os" = "linux" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+      desktop_asset="mixtape-desktop-linux-${arch}.tar.gz"
+      desktop_mode="linux-desktop"
+      desktop_sum="$(lookup_sum "$desktop_asset")"
+      if [ -n "$desktop_sum" ]; then
+        want_desktop=1
+      else
+        desktop_skipped_note="Note: this release does not include Mixtape Desktop for Linux; installed mxtp CLI only."
+      fi
+    fi
+  fi
+
+  extract_dir=""
+  if [ "$want_desktop" -eq 1 ]; then
+    command -v tar >/dev/null 2>&1 || die "tar isn't installed, so $desktop_asset can't be extracted. Nothing was installed."
+    command -v find >/dev/null 2>&1 || die "find isn't installed, so $desktop_asset can't be verified. Nothing was installed."
+
+    curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --speed-limit 1024 --speed-time 30 \
+      -o "$tmp/$desktop_asset" "$base/$desktop_asset" ||
+      die "Couldn't download $desktop_asset from $base. Nothing was installed."
+
+    verify "$desktop_sum" "$tmp/$desktop_asset" >/dev/null 2>&1 ||
+      die "Checksum mismatch for $desktop_asset. Nothing was installed."
+
+    validate_tar_entries "$tmp/$desktop_asset" "$desktop_mode" ||
+      die "Refusing to extract unsafe archive $desktop_asset. Nothing was installed."
+
+    extract_dir="$tmp/desktop-extract"
+    mkdir -p "$extract_dir"
+    tar -xzf "$tmp/$desktop_asset" -C "$extract_dir" ||
+      die "Couldn't extract $desktop_asset. Nothing was installed."
+
+    if [ -n "$(find "$extract_dir" -type l 2>/dev/null)" ]; then
+      die "Refusing archive $desktop_asset containing symlinks. Nothing was installed."
+    fi
+
+    if [ "$desktop_mode" = "macos-app" ]; then
+      [ -d "$extract_dir/Mixtape.app" ] && [ ! -L "$extract_dir/Mixtape.app" ] &&
+        [ -f "$extract_dir/Mixtape.app/Contents/MacOS/mixtape-desktop" ] ||
+        die "Archive $desktop_asset did not contain a valid Mixtape.app bundle. Nothing was installed."
+    else
+      [ -f "$extract_dir/mixtape-desktop" ] && [ ! -L "$extract_dir/mixtape-desktop" ] ||
+        die "Archive $desktop_asset did not contain mixtape-desktop. Nothing was installed."
+    fi
+  fi
 
   if [ -n "${MIXTAPE_INSTALL_DIR:-}" ]; then
     install_dir="$MIXTAPE_INSTALL_DIR"
@@ -120,17 +243,97 @@ main() {
     /) ;;
     */) install_dir="${install_dir%/}" ;;
   esac
-  mkdir -p "$install_dir"
-  staged="$(mktemp "$install_dir/.mxtp.tmp.XXXXXX")"
-  cp "$tmp/$asset" "$staged"
-  chmod 755 "$staged"
-  mv -f "$staged" "$install_dir/mxtp"
-  staged=""
+
+  app_dir=""
+  if [ "$want_desktop" -eq 1 ] && [ "$desktop_mode" = "macos-app" ]; then
+    if [ -n "${MIXTAPE_APP_DIR:-}" ]; then
+      app_dir="$MIXTAPE_APP_DIR"
+    elif [ -d "/Applications" ] && [ -w "/Applications" ]; then
+      app_dir="/Applications"
+    elif [ -n "${HOME:-}" ]; then
+      app_dir="$HOME/Applications"
+    else
+      die "Neither MIXTAPE_APP_DIR nor HOME is set. Nothing was installed."
+    fi
+    case "$app_dir" in
+      /) ;;
+      */) app_dir="${app_dir%/}" ;;
+    esac
+    if [ -L "$app_dir/Mixtape.app" ]; then
+      die "Refusing to replace symlink at $app_dir/Mixtape.app. Nothing was installed."
+    fi
+  fi
+
+  # Atomically install mxtp.
+  atomic_install_file "$tmp/$asset" "$install_dir" "mxtp" 755
+
+  # Atomically install Mixtape Desktop when staged.
+  desktop_installed=0
+  if [ "$want_desktop" -eq 1 ] && [ "$desktop_mode" = "macos-app" ]; then
+    mkdir -p "$app_dir"
+    app_stage="$(mktemp -d "$app_dir/.Mixtape.app.tmp.XXXXXX")"
+    cp -R "$extract_dir/Mixtape.app/." "$app_stage/"
+    chmod 755 "$app_stage" "$app_stage/Contents/MacOS/mixtape-desktop"
+    if [ -e "$app_dir/Mixtape.app" ]; then
+      app_backup="$(mktemp -d "$app_dir/.Mixtape.app.old.XXXXXX")"
+      mv "$app_dir/Mixtape.app" "$app_backup/Mixtape.app"
+      if mv "$app_stage" "$app_dir/Mixtape.app"; then
+        app_stage=""
+        rm -rf "$app_backup"
+        app_backup=""
+      else
+        mv "$app_backup/Mixtape.app" "$app_dir/Mixtape.app" 2>/dev/null || true
+        rm -rf "$app_backup"
+        app_backup=""
+        die "Couldn't replace $app_dir/Mixtape.app."
+      fi
+    else
+      mv "$app_stage" "$app_dir/Mixtape.app"
+      app_stage=""
+    fi
+    desktop_installed=1
+  elif [ "$want_desktop" -eq 1 ] && [ "$desktop_mode" = "linux-desktop" ]; then
+    atomic_install_file "$extract_dir/mixtape-desktop" "$install_dir" "mixtape-desktop" 755
+    if [ -f "$extract_dir/mixtape-passkey-helper" ]; then
+      atomic_install_file "$extract_dir/mixtape-passkey-helper" "$install_dir" "mixtape-passkey-helper" 755
+    fi
+    data_home=""
+    if [ -n "${XDG_DATA_HOME:-}" ]; then
+      data_home="$XDG_DATA_HOME"
+    elif [ -n "${HOME:-}" ]; then
+      data_home="$HOME/.local/share"
+    fi
+    if [ -n "$data_home" ]; then
+      if [ -f "$extract_dir/mixtape.desktop" ]; then
+        awk -v dir="$install_dir" \
+          '{ if ($0 == "Exec=mixtape-desktop %u") print "Exec=" dir "/mixtape-desktop %u"; else print }' \
+          "$extract_dir/mixtape.desktop" > "$tmp/mixtape.desktop"
+        atomic_install_file "$tmp/mixtape.desktop" "$data_home/applications" "mixtape.desktop" 644
+        if command -v update-desktop-database >/dev/null 2>&1; then
+          update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
+        fi
+      fi
+      if [ -f "$extract_dir/icon-512.png" ]; then
+        atomic_install_file "$extract_dir/icon-512.png" "$data_home/icons/hicolor/512x512/apps" "mixtape.png" 644
+      fi
+    fi
+    desktop_installed=1
+  fi
 
   if [ -n "$tag" ]; then
     printf 'Installed mxtp %s (%s/%s) to %s/mxtp\n' "$tag" "$os" "$arch" "$install_dir"
   else
     printf 'Installed mxtp (%s/%s) to %s/mxtp\n' "$os" "$arch" "$install_dir"
+  fi
+
+  if [ "$desktop_installed" -eq 1 ]; then
+    if [ "$os" = "macos" ]; then
+      printf 'Installed Mixtape.app to %s/Mixtape.app\n' "$app_dir"
+    else
+      printf 'Installed Mixtape Desktop to %s/mixtape-desktop\n' "$install_dir"
+    fi
+  elif [ -n "$desktop_skipped_note" ]; then
+    printf '%s\n' "$desktop_skipped_note"
   fi
 
   case ":${PATH:-}:" in
@@ -141,15 +344,23 @@ main() {
       ;;
   esac
 
-  if [ "$os" = "linux" ]; then
+  if [ "$os" = "macos" ]; then
+    printf '\nNext steps:\n'
+    if [ "$desktop_installed" -eq 1 ]; then
+      printf '  Open Mixtape Desktop:       open -a Mixtape  (or from %s)\n' "$app_dir"
+      printf '                              Set up this Mac as its own hub, or pair with an existing hub.\n'
+    fi
+    printf '  Start a private hub (CLI):  mxtp hub init\n'
+    printf '  Pair with a hub (CLI):      mxtp pair <hub-url> <code>\n'
+    printf '\nQuick start: https://docs.mxtp.dev/quick-start/\n'
+  else
     printf '\nNext steps (the same mxtp binary runs both the client and the hub):\n'
+    if [ "$desktop_installed" -eq 1 ]; then
+      printf '  Open Mixtape Desktop:       %s/mixtape-desktop  (or from your app launcher)\n' "$install_dir"
+    fi
     printf '  Start a private hub here:   mxtp hub init\n'
     printf '  Pair with an existing hub:  mxtp pair <hub-url> <code>\n'
     printf '\nQuick start: https://docs.mxtp.dev/quick-start/\n'
-  else
-    printf '\nNext steps:\n'
-    printf '  Pair with your hub:  mxtp pair <hub-url> <code>\n'
-    printf '\nPairing guide: https://docs.mxtp.dev/add-a-machine/\n'
   fi
 }
 

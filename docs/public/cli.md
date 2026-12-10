@@ -4,7 +4,7 @@
 
 Source: https://docs.mxtp.dev/cli/
 
-Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …`. Add `--json` to hub read commands for structured output suitable for scripts and agents.
+Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On macOS and Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …`. Add `--json` to hub read commands for structured output suitable for scripts and agents.
 
 ## `mxtp` — local machine commands
 
@@ -185,7 +185,7 @@ mxtp artifacts restore <slug>
 > [!NOTE]
 > **`--as-owner`.** On a paired machine, `mxtp artifacts …` acts as the machine, with an agent's narrower powers: its publishes to public or shared artifacts land in preview, and it can't change visibility, share links or domains, delete, restore, or resolve comments. Add `--as-owner` from an interactive terminal to use your saved CLI token instead. On a workstation that only has a CLI token and isn't paired, the CLI token is used.
 
-## `mxtp hub` — hub server commands (Linux)
+## `mxtp hub` — hub server commands (macOS & Linux)
 
 Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`):
 
@@ -220,4 +220,6 @@ Run on a public Linux host behind TLS termination (Caddy, nginx, or Cloudflare) 
 | `MIXTAPE_CLOUDFLARED` | `mxtp hub` | Override path to the `cloudflared` binary when `[tunnel] provider = "cloudflare"` is enabled. |
 | `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` | `mxtp` | Skip Linux `timedatectl` clock-sync verification before accepting delegated updates (for machines whose clock sync is not reported to systemd). |
 | `MIXTAPE_RELEASE_URL` | `mxtp.dev/install.sh`, `deploy/get.sh` | Override the HTTPS base URL used to download release artifacts. |
-| `MIXTAPE_INSTALL_DIR` | `mxtp.dev/install.sh` | Override the installation directory for the `mxtp` binary (default `~/.local/bin`). |
+| `MIXTAPE_INSTALL_DIR` | `mxtp.dev/install.sh` | Override the installation directory for `mxtp` (and Linux `mixtape-desktop`; default `~/.local/bin`). |
+| `MIXTAPE_APP_DIR` | `mxtp.dev/install.sh` | Override the macOS installation directory for `Mixtape.app` (default `/Applications` if writable, otherwise `~/Applications`). |
+| `MIXTAPE_CLI_ONLY` | `mxtp.dev/install.sh` | Set to `1` to install only the `mxtp` CLI binary and skip Mixtape Desktop (`Mixtape.app` / `mixtape-desktop`). |

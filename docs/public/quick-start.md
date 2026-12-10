@@ -1,38 +1,41 @@
 # Quick Start
 
-> Set up a Mixtape hub on Linux, enrol your passkey, pair your first machine, and verify your first synced update.
+> Set up a Mixtape hub on macOS or Linux, enrol your passkey, pair your first machine, and verify your first synced update.
 
 Source: https://docs.mxtp.dev/quick-start/
 
-Mixtape takes about five minutes to set up. You install the hub once on a Linux machine that stays on, then pair each laptop, desktop, or server you use.
+Mixtape takes about five minutes to set up. You install the hub once on a Mac or Linux machine that stays on, then pair each laptop, desktop, or server you use.
 
 ## Prerequisites
 
-- **Hub machine:** Linux (x86_64 or ARM) with systemd user services, `git` (with `user.name` and `user.email` configured), `curl`, `tar`, and `sha256sum`.
-- **Tailscale:** signed in on both the hub and each client machine, with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page). Passkeys require HTTPS.
-- **Browser:** any current browser that supports WebAuthn passkeys (Touch ID, Face ID, security key, or password manager).
-- **Optional:** `bubblewrap` (`bwrap`) on the hub machine if you want to run sandboxed `hub` MCP servers, and a private git remote (such as GitHub) as an off-machine backup for your knowledge repo.
+- **Hub machine:** macOS (Apple Silicon or Intel) or Linux (`x86_64` or `aarch64`), with `git` (`user.name` and `user.email` configured), `curl`, `tar`, and `sha256sum` (or `shasum` on macOS).
+- **HTTPS transport:** either **Tailscale** signed in with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page), or a stable HTTPS domain / tunnel in standalone passkey mode. Passkeys require HTTPS (or `localhost` for local testing).
+- **Browser or Mixtape Desktop:** Mixtape Desktop (`Mixtape.app` on macOS, `mixtape-desktop` on Linux) or any current browser that supports WebAuthn passkeys (Touch ID, Face ID, security key, or password manager).
+- **Optional:** `bubblewrap` (`bwrap`) on a Linux hub if you want to run sandboxed `hub` MCP servers, and a private git remote (such as GitHub) as an off-machine backup for your knowledge repo.
 
-## 1. Install `mxtp` and start your hub
+## 1. Install Mixtape and start your hub
 
-One single `mxtp` binary works on macOS and Linux — and on Linux, the same binary runs both your private hub (`mxtp hub init`) and the client (`mxtp pair`).
+One installer works on both macOS and Linux — installing both `mxtp` (which runs both your private hub via `mxtp hub init` and local agent sync via `mxtp pair`) and **Mixtape Desktop** (`Mixtape.app` on macOS; `mixtape-desktop` on graphical Linux sessions).
 
 ### Option A: Universal one-line installer (macOS & Linux)
 
-Install `mxtp` on any Mac or Linux machine (auto-detects OS and CPU, verifies `SHA256SUMS`, installs `~/.local/bin/mxtp`):
+Install Mixtape Desktop and `mxtp` on any Mac or Linux machine (auto-detects OS and CPU, verifies `SHA256SUMS`, installs `~/.local/bin/mxtp` plus `Mixtape.app` on macOS or `mixtape-desktop` on graphical Linux; pass `MIXTAPE_CLI_ONLY=1` for CLI only):
 
 ```sh
 curl -fsSL https://mxtp.dev/install.sh | sh
 ```
 
-Then on your Linux hub machine, initialize and start a standalone passkey hub (behind a reverse proxy, Cloudflare Tunnel, `mxtp relay`, or `--local` for local testing):
+You can also download `Mixtape.app` or `mixtape-desktop` directly from [mxtp.dev/download](https://mxtp.dev/download/).
+
+- **Guided setup in Mixtape Desktop (zero terminal):** open **Mixtape** (`open -a Mixtape` on macOS, or from Applications / your Linux launcher) to set up this computer as its own hub or pair with an existing hub.
+- **CLI setup (macOS or Linux):** initialize and start a standalone passkey hub (behind a reverse proxy, Cloudflare Tunnel, `mxtp relay`, or `--local` for local testing):
 
 ```sh
 mxtp hub init --public-url https://hub.example.com
 mxtp hub
 ```
 
-See [Standalone passkey mode](/install-hub/#standalone-passkey-mode-without-tailscale) for tunnel and systemd options.
+See [Standalone passkey mode](/install-hub/#standalone-passkey-mode-without-tailscale) for tunnel, launchd, and systemd options.
 
 ### Option B: Guided Tailscale hub service (Linux)
 

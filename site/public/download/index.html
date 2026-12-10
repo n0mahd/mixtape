@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download Mixtape — macOS, Linux, iPhone &amp; WSL 2</title>
-<meta name="description" content="One package for macOS and Linux. Paste one line in your terminal to install mxtp — run your private hub on Linux or keep your AI agents' skills, instructions, memory, hooks, and MCP servers in sync across every machine.">
+<meta name="description" content="Download Mixtape Desktop and mxtp for macOS and Linux. Run your private hub on Mac or Linux, or keep your AI agents' skills, instructions, memory, hooks, and MCP servers in sync across every machine.">
 <meta name="theme-color" content="#0D0C10">
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -13,7 +13,7 @@
 <meta property="og:site_name" content="Mixtape">
 <meta property="og:url" content="https://mxtp.dev/download/">
 <meta property="og:title" content="Download Mixtape — macOS, Linux, iPhone &amp; WSL 2">
-<meta property="og:description" content="One package for macOS and Linux. Paste one line in your terminal to install mxtp, or download the direct binary for your OS and CPU.">
+<meta property="og:description" content="Download Mixtape Desktop and mxtp for macOS and Linux. Paste one line in your terminal to install both, or grab the direct download for your OS and CPU.">
 <meta property="og:image" content="https://mxtp.dev/logo-512.png">
 <meta property="og:image:width" content="512">
 <meta property="og:image:height" content="512">
@@ -410,9 +410,9 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
 <section class="hero" aria-labelledby="dl-h1">
   <div class="wrap">
     <div class="hero-intro">
-      <p class="eyebrow">download · one package</p>
-      <h1 id="dl-h1">One package for Mac &amp; Linux.</h1>
-      <p class="hero-sub">Grab the direct binary for your OS and CPU, or paste one line in a terminal anywhere. On Linux, the same <code>mxtp</code> binary runs your private hub (<code>mxtp hub init</code>) or syncs as a client (<code>mxtp pair</code>).</p>
+      <p class="eyebrow">download · desktop &amp; cli</p>
+      <h1 id="dl-h1">Mixtape for Mac &amp; Linux.</h1>
+      <p class="hero-sub">Download Mixtape Desktop or paste one line in your terminal to install both the app and <code>mxtp</code>. On both macOS and Linux, the same setup can run your private hub (<code>mxtp hub init</code>) or sync with an existing hub (<code>mxtp pair</code>).</p>
     </div>
 
     <div class="switcher-row">
@@ -437,12 +437,12 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
         </div>
       </div>
       <div class="spot-body">
-        <p class="spot-lead" id="spot-lead">Grab the prebuilt <code>mxtp</code> binary for macOS or Linux below. On Linux, the same file runs both your private hub (<code>mxtp hub init</code>) and local agent sync (<code>mxtp pair</code>).</p>
+        <p class="spot-lead" id="spot-lead">Download Mixtape Desktop and <code>mxtp</code> for macOS or Linux below. Both platforms can run as their own private hub (<code>mxtp hub init</code>) or pair with another hub (<code>mxtp pair</code>).</p>
         <div class="spot-actions" id="spot-actions">
-          <a class="btn btn-primary" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download for Mac (Apple Silicon)</a>
-          <a class="btn btn-cap" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download for Linux (x86_64)</a>
+          <a class="btn btn-primary" href="https://github.com/n0mahd/mixtape/releases/latest/download/Mixtape-macos-aarch64.app.tar.gz"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download Mixtape.app (Apple Silicon)</a>
+          <a class="btn btn-cap" href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-desktop-linux-x86_64.tar.gz"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download Mixtape Desktop (Linux x86_64)</a>
         </div>
-        <p class="spot-secondary-note" id="spot-note">Need another CPU or device? <a href="#all-devices">View every platform below</a>, or read the <a href="https://docs.mxtp.dev/quick-start/">Quick Start guide</a>.</p>
+        <p class="spot-secondary-note" id="spot-note">Need another CPU or CLI-only binary? <a href="#all-devices">View every platform below</a>, or read the <a href="https://docs.mxtp.dev/quick-start/">Quick Start guide</a>.</p>
         <div class="spot-foot">
           <span><svg aria-hidden="true"><use href="#ic-check"/></svg>Free &amp; open source (MIT)</span>
           <span><svg aria-hidden="true"><use href="#ic-check"/></svg>Passkey-signed updates</span>
@@ -462,7 +462,7 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
           <pre><code>curl -fsSL https://mxtp.dev/install.sh | sh</code></pre>
           <button class="copy-btn" type="button" id="hero-copy-btn" data-copy="curl -fsSL https://mxtp.dev/install.sh | sh" aria-label="Copy universal install command"><svg aria-hidden="true"><use href="#ic-copy"/></svg><span>Copy</span></button>
         </div>
-        <p class="qi-caption">Auto-detects macOS &amp; Linux (Apple Silicon / ARM64 &amp; Intel / x86_64), verifies <code>SHA256SUMS</code>, and installs <code>mxtp</code> into <code>~/.local/bin/mxtp</code>.</p>
+        <p class="qi-caption">Auto-detects macOS &amp; Linux (Apple Silicon / ARM64 &amp; Intel / x86_64), verifies <code>SHA256SUMS</code>, and installs both <code>mxtp</code> (<code>~/.local/bin/mxtp</code>) and Mixtape Desktop (<code>Mixtape.app</code> on macOS; <code>mixtape-desktop</code> on graphical Linux). Set <code>MIXTAPE_CLI_ONLY=1</code> for CLI only.</p>
       </div>
     </div>
 
@@ -484,7 +484,7 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
       <div class="section-head">
         <p class="eyebrow">mac · linux · ios · wsl 2</p>
         <h2 id="all-devices-h">Every device in your setup</h2>
-        <p class="section-lede">Install the same <code>mxtp</code> binary across your computers. Pick one Linux machine to host your private hub, and pair every other Mac, Linux machine, or WSL 2 workspace with it.</p>
+        <p class="section-lede">Install Mixtape Desktop and <code>mxtp</code> across your computers. Pick any Mac or Linux machine to host your private hub, and pair every other Mac, Linux machine, or WSL 2 workspace with it.</p>
       </div>
 
       <div class="grid-platforms">
@@ -494,13 +494,16 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
             <span class="badge badge-ok">Available</span>
           </div>
           <div class="card-body">
-            <p class="card-desc">Keeps every installed AI agent on your MacBook or Mac desktop in sync with your hub. Runs quietly in the background and keeps working offline when you travel.</p>
-            <p class="card-meta">Native binary for Apple Silicon (M1–M4) and Intel Macs.</p>
+            <p class="card-desc">Run your Mac as its own private hub (<code>mxtp hub init</code> or inside Mixtape Desktop) or pair it with another hub. Includes Touch ID passkeys and keeps working offline when you travel.</p>
+            <p class="card-meta"><code>Mixtape.app</code> + <code>mxtp</code> for Apple Silicon (M1–M4) and Intel Macs.</p>
             <div class="card-actions">
-              <a class="btn btn-primary btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Apple Silicon</a>
-              <a class="btn btn-cap btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Intel Mac</a>
+              <a class="btn btn-primary btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/Mixtape-macos-aarch64.app.tar.gz"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Mixtape.app (Apple Silicon)</a>
+              <a class="btn btn-cap btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/Mixtape-macos-x86_64.app.tar.gz"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Mixtape.app (Intel)</a>
             </div>
             <div class="card-links">
+              <a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64">mxtp CLI (Apple Silicon)</a>
+              <a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-x86_64">mxtp CLI (Intel)</a>
+              <a href="https://docs.mxtp.dev/quick-start/">Quick Start</a>
               <a href="https://docs.mxtp.dev/add-a-machine/">Pairing guide</a>
             </div>
           </div>
@@ -512,14 +515,16 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
             <span class="badge badge-ok">Available</span>
           </div>
           <div class="card-body">
-            <p class="card-desc">One static binary for Linux laptops, desktops, and servers. The same single package handles both running your private hub (<code>mxtp hub init</code>) and syncing local agents (<code>mxtp pair</code>).</p>
-            <p class="card-meta">Self-contained static builds for Intel/AMD (x86_64) and ARM64.</p>
+            <p class="card-desc">Native Mixtape Desktop app plus one static <code>mxtp</code> binary for laptops, desktops, and servers. The same single CLI handles both running your private hub (<code>mxtp hub init</code>) and syncing local agents (<code>mxtp pair</code>).</p>
+            <p class="card-meta">Desktop app + self-contained static CLI builds for Intel/AMD (x86_64) and ARM64.</p>
             <div class="card-actions">
-              <a class="btn btn-primary btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Linux x86_64</a>
-              <a class="btn btn-cap btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Linux ARM64</a>
+              <a class="btn btn-primary btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-desktop-linux-x86_64.tar.gz"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Mixtape Desktop (x86_64)</a>
+              <a class="btn btn-cap btn-sm" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>mxtp CLI (x86_64)</a>
             </div>
             <div class="card-links">
-              <a href="https://docs.mxtp.dev/quick-start/">Quick Start guide</a>
+              <a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-desktop-linux-aarch64.tar.gz">Desktop ARM64</a>
+              <a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64">mxtp CLI ARM64</a>
+              <a href="https://docs.mxtp.dev/quick-start/">Quick Start</a>
               <a href="https://docs.mxtp.dev/add-a-machine/">Add a machine</a>
             </div>
           </div>
@@ -562,7 +567,7 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
       </div>
 
       <div class="companion-strip">
-        <p><strong>Prefer a dedicated desktop window?</strong> Install your hub as a web app from Chrome, Brave, or Edge on any OS, or try the early native tray app from source.</p>
+        <p><strong>Mixtape Desktop is included in every release.</strong> Prefer a browser window instead? Install your hub as a web app (PWA) from Chrome, Brave, or Edge on any OS, or inspect the native desktop app source.</p>
         <a href="https://github.com/n0mahd/mixtape/tree/main/desktop">Desktop app source on GitHub</a>
       </div>
     </section>
@@ -578,7 +583,7 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
         <li class="step">
           <span class="step-num" aria-hidden="true">1</span>
           <h3>Start one private hub</h3>
-          <p>Install <code>mxtp</code> on a Linux machine you already own, run <code>mxtp hub init</code> (or the guided Tailscale setup), and enrol a passkey.</p>
+          <p>Install Mixtape on a Mac or Linux machine you already own, set up your hub inside Mixtape Desktop or with <code>mxtp hub init</code>, and enrol a passkey.</p>
         </li>
         <li class="step">
           <span class="step-num" aria-hidden="true">2</span>
@@ -611,7 +616,7 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
           </summary>
           <div class="dev-body">
             <h3>Universal one-line installer (macOS &amp; Linux)</h3>
-            <p>Auto-detects OS and CPU (<code>x86_64</code> / <code>aarch64</code>), resolves the latest GitHub release once, checks <code>SHA256SUMS</code>, and atomically installs <code>~/.local/bin/mxtp</code> (override the destination with <code>MIXTAPE_INSTALL_DIR</code>). <a href="/install.sh">Inspect install.sh</a>.</p>
+            <p>Auto-detects OS and CPU (<code>x86_64</code> / <code>aarch64</code>), resolves the latest GitHub release once, checks <code>SHA256SUMS</code>, and atomically installs <code>~/.local/bin/mxtp</code> plus <code>Mixtape.app</code> on macOS (into <code>/Applications</code> or <code>~/Applications</code>; override with <code>MIXTAPE_APP_DIR</code>) and <code>mixtape-desktop</code> on graphical Linux sessions. Pass <code>MIXTAPE_CLI_ONLY=1</code> to install only <code>mxtp</code>, or override the binary folder with <code>MIXTAPE_INSTALL_DIR</code>. <a href="/install.sh">Inspect install.sh</a>.</p>
             <div class="cmd-box">
               <pre><code>curl -fsSL https://mxtp.dev/install.sh | sh</code></pre>
               <button class="copy-btn" type="button" data-copy="curl -fsSL https://mxtp.dev/install.sh | sh" aria-label="Copy universal install command"><svg aria-hidden="true"><use href="#ic-copy"/></svg><span>Copy</span></button>
@@ -641,15 +646,19 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
             <svg class="dev-chev" aria-hidden="true"><use href="#ic-chev"/></svg>
           </summary>
           <div class="dev-body">
-            <p>Every tagged release on <a href="https://github.com/n0mahd/mixtape/releases">GitHub Releases</a> publishes the single <code>mxtp</code> binary for each supported platform alongside <code>SHA256SUMS</code> and GitHub build-provenance attestations.</p>
+            <p>Every tagged release on <a href="https://github.com/n0mahd/mixtape/releases">GitHub Releases</a> publishes Mixtape Desktop bundles and the single <code>mxtp</code> binary for each supported platform alongside <code>SHA256SUMS</code> and GitHub build-provenance attestations.</p>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr><th scope="col">Platform</th><th scope="col">Target</th><th scope="col">Includes</th><th scope="col">File</th></tr>
                 </thead>
                 <tbody>
-                  <tr><td>macOS Apple Silicon</td><td><code>aarch64-apple-darwin</code></td><td>Client (<code>mxtp</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><code>mxtp-macos-aarch64</code></a></td></tr>
-                  <tr><td>macOS Intel</td><td><code>x86_64-apple-darwin</code></td><td>Client (<code>mxtp</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-x86_64"><code>mxtp-macos-x86_64</code></a></td></tr>
+                  <tr><td>macOS Apple Silicon</td><td><code>aarch64-apple-darwin</code></td><td>Desktop app (<code>Mixtape.app</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/Mixtape-macos-aarch64.app.tar.gz"><code>Mixtape-macos-aarch64.app.tar.gz</code></a></td></tr>
+                  <tr><td>macOS Intel</td><td><code>x86_64-apple-darwin</code></td><td>Desktop app (<code>Mixtape.app</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/Mixtape-macos-x86_64.app.tar.gz"><code>Mixtape-macos-x86_64.app.tar.gz</code></a></td></tr>
+                  <tr><td>macOS Apple Silicon</td><td><code>aarch64-apple-darwin</code></td><td>CLI (<code>mxtp</code> + <code>mxtp hub</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><code>mxtp-macos-aarch64</code></a></td></tr>
+                  <tr><td>macOS Intel</td><td><code>x86_64-apple-darwin</code></td><td>CLI (<code>mxtp</code> + <code>mxtp hub</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-x86_64"><code>mxtp-macos-x86_64</code></a></td></tr>
+                  <tr><td>Linux x86_64</td><td><code>x86_64-unknown-linux-gnu</code></td><td>Desktop app + passkey helper</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-desktop-linux-x86_64.tar.gz"><code>mixtape-desktop-linux-x86_64.tar.gz</code></a></td></tr>
+                  <tr><td>Linux ARM64</td><td><code>aarch64-unknown-linux-gnu</code></td><td>Desktop app + passkey helper</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-desktop-linux-aarch64.tar.gz"><code>mixtape-desktop-linux-aarch64.tar.gz</code></a></td></tr>
                   <tr><td>Linux x86_64 (static)</td><td><code>x86_64-unknown-linux-musl</code></td><td>Client + Hub (<code>mxtp hub</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><code>mxtp-linux-x86_64</code></a></td></tr>
                   <tr><td>Linux ARM64 (static)</td><td><code>aarch64-unknown-linux-musl</code></td><td>Client + Hub (<code>mxtp hub</code>)</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-aarch64"><code>mxtp-linux-aarch64</code></a></td></tr>
                   <tr><td>Linux Hub bundle</td><td>systemd + example config</td><td>Installer archive</td><td><a href="https://github.com/n0mahd/mixtape/releases/latest/download/mixtape-deploy.tar.gz"><code>mixtape-deploy.tar.gz</code></a></td></tr>
@@ -720,15 +729,15 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
         status: "Available",
         statusClass: "badge-ok",
         deviceLabel: isMacIntel ? "Intel Mac" : "Apple Silicon",
-        leadHtml: "Keep every AI agent on your Mac in sync with your private hub. After installing, run <code>mxtp pair &lt;hub-url&gt; &lt;code&gt;</code> or pair from your hub's Machines page.",
+        leadHtml: "Install <strong>Mixtape.app</strong> and <code>mxtp</code> on your Mac. Set up this Mac as its own private hub (<code>mxtp hub init</code>) or pair it with an existing hub — works offline when you travel.",
         actions: isMacIntel ? [
-          { label: "Download for Intel Mac", href: BASE + "mxtp-macos-x86_64", icon: ICONS.dl, primary: true },
-          { label: "Apple Silicon (M1–M4)", href: BASE + "mxtp-macos-aarch64", icon: ICONS.dl, primary: false }
+          { label: "Download Mixtape.app (Intel)", href: BASE + "Mixtape-macos-x86_64.app.tar.gz", icon: ICONS.dl, primary: true },
+          { label: "Mixtape.app (Apple Silicon)", href: BASE + "Mixtape-macos-aarch64.app.tar.gz", icon: ICONS.dl, primary: false }
         ] : [
-          { label: "Download for Apple Silicon", href: BASE + "mxtp-macos-aarch64", icon: ICONS.dl, primary: true },
-          { label: "Intel Mac", href: BASE + "mxtp-macos-x86_64", icon: ICONS.dl, primary: false }
+          { label: "Download Mixtape.app (Apple Silicon)", href: BASE + "Mixtape-macos-aarch64.app.tar.gz", icon: ICONS.dl, primary: true },
+          { label: "Mixtape.app (Intel Mac)", href: BASE + "Mixtape-macos-x86_64.app.tar.gz", icon: ICONS.dl, primary: false }
         ],
-        noteHtml: 'Need a hub first? Any Linux machine running the same <code>mxtp</code> package can host one — <a href="https://docs.mxtp.dev/quick-start/">read the Quick Start guide</a>.'
+        noteHtml: 'Or run the one-line installer below to install both <code>Mixtape.app</code> and <code>mxtp</code>. CLI only: <a href="' + BASE + 'mxtp-macos-aarch64">Apple Silicon</a> &middot; <a href="' + BASE + 'mxtp-macos-x86_64">Intel</a> &middot; <a href="https://docs.mxtp.dev/quick-start/">Quick Start guide</a>.'
       },
       linux: {
         icon: ICONS.linux,
@@ -736,15 +745,18 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
         status: "Available",
         statusClass: "badge-ok",
         deviceLabel: isArm ? "ARM64 (aarch64)" : "Intel / AMD (x86_64)",
-        leadHtml: "One standalone static binary handles both roles on Linux: start your private hub with <code>mxtp hub init</code> or sync local AI agents with <code>mxtp pair</code>.",
+        leadHtml: "Native <strong>Mixtape Desktop</strong> plus one standalone static <code>mxtp</code> binary that runs both your private hub (<code>mxtp hub init</code>) and local AI agent sync (<code>mxtp pair</code>).",
         actions: isArm ? [
-          { label: "Download for Linux (ARM64)", href: BASE + "mxtp-linux-aarch64", icon: ICONS.dl, primary: true },
-          { label: "Linux x86_64", href: BASE + "mxtp-linux-x86_64", icon: ICONS.dl, primary: false }
+          { label: "Download Mixtape Desktop (ARM64)", href: BASE + "mixtape-desktop-linux-aarch64.tar.gz", icon: ICONS.dl, primary: true },
+          { label: "Download mxtp CLI (ARM64)", href: BASE + "mxtp-linux-aarch64", icon: ICONS.dl, primary: false }
         ] : [
-          { label: "Download for Linux (x86_64)", href: BASE + "mxtp-linux-x86_64", icon: ICONS.dl, primary: true },
-          { label: "Linux ARM64", href: BASE + "mxtp-linux-aarch64", icon: ICONS.dl, primary: false }
+          { label: "Download Mixtape Desktop (x86_64)", href: BASE + "mixtape-desktop-linux-x86_64.tar.gz", icon: ICONS.dl, primary: true },
+          { label: "Download mxtp CLI (x86_64)", href: BASE + "mxtp-linux-x86_64", icon: ICONS.dl, primary: false }
         ],
-        noteHtml: 'Same single package for hub and client — <a href="https://docs.mxtp.dev/quick-start/">read the Quick Start guide</a>.'
+        noteHtml: (isArm
+          ? 'Need x86_64 instead? <a href="' + BASE + 'mixtape-desktop-linux-x86_64.tar.gz">Desktop x86_64</a> &middot; <a href="' + BASE + 'mxtp-linux-x86_64"><code>mxtp-linux-x86_64</code></a> &middot; '
+          : 'Need ARM64 instead? <a href="' + BASE + 'mixtape-desktop-linux-aarch64.tar.gz">Desktop ARM64</a> &middot; <a href="' + BASE + 'mxtp-linux-aarch64"><code>mxtp-linux-aarch64</code></a> &middot; ')
+          + '<a href="https://docs.mxtp.dev/quick-start/">Read the Quick Start guide</a>.'
       },
       ios: {
         icon: ICONS.ios,

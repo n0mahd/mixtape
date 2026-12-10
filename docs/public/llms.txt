@@ -11,8 +11,8 @@ Mixtape runs as a single binary (`mxtp`): a private web hub (`mxtp hub`) over Ta
 ## Start here
 
 - [Mixtape Documentation](https://docs.mxtp.dev/index.md): One self-hosted git hub for your AI agents' skills, instructions, memory, hooks, and MCP servers — written into each agent's own files on every machine.
-- [Quick Start](https://docs.mxtp.dev/quick-start.md): Set up a Mixtape hub on Linux, enrol your passkey, pair your first machine, and verify your first synced update.
-- [Installing the Hub](https://docs.mxtp.dev/install-hub.md): Full guide to installing, configuring, backing up, and removing mixtape-hub on Linux.
+- [Quick Start](https://docs.mxtp.dev/quick-start.md): Set up a Mixtape hub on macOS or Linux, enrol your passkey, pair your first machine, and verify your first synced update.
+- [Installing the Hub](https://docs.mxtp.dev/install-hub.md): Full guide to installing, configuring, backing up, and removing a Mixtape hub on macOS and Linux.
 - [Adding a Machine](https://docs.mxtp.dev/add-a-machine.md): Pair Linux and macOS machines with your hub, configure client.toml and local overrides, run Local Mixtape, and uninstall cleanly.
 
 ## Using Mixtape

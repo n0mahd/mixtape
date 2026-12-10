@@ -23,10 +23,10 @@ Two optional features build on the hub. Both are off until you turn them on in *
 
 | Component | Where it runs | What it does |
 |---|---|---|
-| **mixtape-hub** | One Linux machine with systemd | Serves the private web UI over Tailscale HTTPS, commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore. |
+| **mixtape-hub** (`mxtp hub`) | One macOS or Linux machine | Serves the private web UI (over Tailscale HTTPS or standalone passkey mode), commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore. |
 | **mxtp** | Every Linux or macOS machine (one per login) | Pulls and verifies updates, checks out read-only local copies, writes only the entries Mixtape manages in each agent's own config files, and reports machine status. |
 | **Local Mixtape** (`mxtp ui`) | On any paired machine (`127.0.0.1`) | Shows what Mixtape manages locally, previews pending updates, toggles machine-only overrides, and sends local items back to the hub as proposals. |
-| **Mixtape desktop** | Optional tray app (`desktop/`) | Tray indicator, first-run pairing window, and local browser sign-in opt-in toggles built with Tauri v2 that delegate all work to `mxtp` and open the hub in your system browser. |
+| **Mixtape desktop** (`Mixtape.app` / `mixtape-desktop`) | Native macOS & Linux desktop app | Runs your Hub in a native window with a tray indicator, first-run Hub setup or machine pairing, Touch ID / Polkit passkeys, and **This machine** controls backed by `mxtp`. Installed automatically by `mxtp.dev/install.sh` or downloadable from [mxtp.dev/download](https://mxtp.dev/download/). |
 
 ## For AI agents reading these docs
 
@@ -42,39 +42,42 @@ If you are an agent running on a paired machine and the user asks you to add or 
 
 # Quick Start
 
-> Set up a Mixtape hub on Linux, enrol your passkey, pair your first machine, and verify your first synced update.
+> Set up a Mixtape hub on macOS or Linux, enrol your passkey, pair your first machine, and verify your first synced update.
 
 Source: https://docs.mxtp.dev/quick-start/
 
-Mixtape takes about five minutes to set up. You install the hub once on a Linux machine that stays on, then pair each laptop, desktop, or server you use.
+Mixtape takes about five minutes to set up. You install the hub once on a Mac or Linux machine that stays on, then pair each laptop, desktop, or server you use.
 
 ## Prerequisites
 
-- **Hub machine:** Linux (x86_64 or ARM) with systemd user services, `git` (with `user.name` and `user.email` configured), `curl`, `tar`, and `sha256sum`.
-- **Tailscale:** signed in on both the hub and each client machine, with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page). Passkeys require HTTPS.
-- **Browser:** any current browser that supports WebAuthn passkeys (Touch ID, Face ID, security key, or password manager).
-- **Optional:** `bubblewrap` (`bwrap`) on the hub machine if you want to run sandboxed `hub` MCP servers, and a private git remote (such as GitHub) as an off-machine backup for your knowledge repo.
+- **Hub machine:** macOS (Apple Silicon or Intel) or Linux (`x86_64` or `aarch64`), with `git` (`user.name` and `user.email` configured), `curl`, `tar`, and `sha256sum` (or `shasum` on macOS).
+- **HTTPS transport:** either **Tailscale** signed in with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page), or a stable HTTPS domain / tunnel in standalone passkey mode. Passkeys require HTTPS (or `localhost` for local testing).
+- **Browser or Mixtape Desktop:** Mixtape Desktop (`Mixtape.app` on macOS, `mixtape-desktop` on Linux) or any current browser that supports WebAuthn passkeys (Touch ID, Face ID, security key, or password manager).
+- **Optional:** `bubblewrap` (`bwrap`) on a Linux hub if you want to run sandboxed `hub` MCP servers, and a private git remote (such as GitHub) as an off-machine backup for your knowledge repo.
 
-## 1. Install `mxtp` and start your hub
+## 1. Install Mixtape and start your hub
 
-One single `mxtp` binary works on macOS and Linux — and on Linux, the same binary runs both your private hub (`mxtp hub init`) and the client (`mxtp pair`).
+One installer works on both macOS and Linux — installing both `mxtp` (which runs both your private hub via `mxtp hub init` and local agent sync via `mxtp pair`) and **Mixtape Desktop** (`Mixtape.app` on macOS; `mixtape-desktop` on graphical Linux sessions).
 
 ### Option A: Universal one-line installer (macOS & Linux)
 
-Install `mxtp` on any Mac or Linux machine (auto-detects OS and CPU, verifies `SHA256SUMS`, installs `~/.local/bin/mxtp`):
+Install Mixtape Desktop and `mxtp` on any Mac or Linux machine (auto-detects OS and CPU, verifies `SHA256SUMS`, installs `~/.local/bin/mxtp` plus `Mixtape.app` on macOS or `mixtape-desktop` on graphical Linux; pass `MIXTAPE_CLI_ONLY=1` for CLI only):
 
 ```sh
 curl -fsSL https://mxtp.dev/install.sh | sh
 ```
 
-Then on your Linux hub machine, initialize and start a standalone passkey hub (behind a reverse proxy, Cloudflare Tunnel, `mxtp relay`, or `--local` for local testing):
+You can also download `Mixtape.app` or `mixtape-desktop` directly from [mxtp.dev/download](https://mxtp.dev/download/).
+
+- **Guided setup in Mixtape Desktop (zero terminal):** open **Mixtape** (`open -a Mixtape` on macOS, or from Applications / your Linux launcher) to set up this computer as its own hub or pair with an existing hub.
+- **CLI setup (macOS or Linux):** initialize and start a standalone passkey hub (behind a reverse proxy, Cloudflare Tunnel, `mxtp relay`, or `--local` for local testing):
 
 ```sh
 mxtp hub init --public-url https://hub.example.com
 mxtp hub
 ```
 
-See [Standalone passkey mode](/install-hub/#standalone-passkey-mode-without-tailscale) for tunnel and systemd options.
+See [Standalone passkey mode](/install-hub/#standalone-passkey-mode-without-tailscale) for tunnel, launchd, and systemd options.
 
 ### Option B: Guided Tailscale hub service (Linux)
 
@@ -155,21 +158,21 @@ git -C ~/Knowledge push -u origin main
 
 # Installing the Hub
 
-> Full guide to installing, configuring, backing up, and removing mixtape-hub on Linux.
+> Full guide to installing, configuring, backing up, and removing a Mixtape hub on macOS and Linux.
 
 Source: https://docs.mxtp.dev/install-hub/
 
-The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface (over Tailscale or in standalone passkey-only mode behind any HTTPS proxy/tunnel), signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Linux machine that stays on.
+The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-backed setup, serves the private web interface (over Tailscale or in standalone passkey-only mode behind any HTTPS proxy/tunnel), signs and distributes updates, and runs the MCP gateway and encrypted keystore. Pick a Mac or Linux machine that stays on.
 
 ## Requirements
 
-- **Linux with systemd user services** (for the managed service; `mxtp hub` can also be run directly in standalone passkey mode on Linux). The hub does not run on macOS or Windows.
+- **macOS or Linux:** runs on **macOS** (Apple Silicon or Intel, via Mixtape Desktop or `mxtp hub init`) and **Linux** (`x86_64` or `aarch64`, with systemd user services or standalone `mxtp hub`). Windows requires WSL 2.
 - **HTTPS transport (choose one):**
   - **Tailscale mode (`auth = "tailscale"`, default):** Tailscale signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page).
   - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — run `mxtp hub init` to generate `hub.toml` and a starter `~/Knowledge` repo in one command, then front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with a reverse proxy (Caddy, nginx), a named Cloudflare Tunnel (`provider = "cloudflare"`), a self-hosted `mxtp relay` (`provider = "relay"`), or `http://localhost:<port>` for local testing. Passkeys require a **stable** HTTPS domain (or `localhost`).
 - **`git`** with `user.name` and `user.email` configured (`git config --global user.name …` and `user.email`), because every save creates a commit.
-- **`curl`, `tar`, and `sha256sum`** for prebuilt releases (or Rust via [rustup](https://rustup.rs) matching `rust-toolchain.toml` if building from source).
-- **`bubblewrap` (`bwrap`)** if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap, the hub starts no hub-run MCP servers.
+- **`curl`, `tar`, and `sha256sum`** (or `shasum` on macOS) for prebuilt releases (or Rust via [rustup](https://rustup.rs) matching `rust-toolchain.toml` if building from source).
+- **`bubblewrap` (`bwrap`)** on Linux if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap (including on macOS), the hub starts no hub-run MCP servers; `remote` and `local` MCP servers work everywhere.
 
 ## The knowledge repo layout
 
@@ -190,15 +193,15 @@ Any of these paths can be absent. If `~/Knowledge` does not exist, the install s
 
 ## Installing from a prebuilt release
 
-### Universal `mxtp` installer (standalone passkey or manual systemd)
+### Universal installer (macOS & Linux — Desktop + `mxtp`)
 
-To install the single `mxtp` binary on Linux (auto-detects `x86_64` / `aarch64`, verifies `SHA256SUMS`, and atomically installs `~/.local/bin/mxtp`):
+To install `mxtp` and **Mixtape Desktop** (`Mixtape.app` on macOS, `mixtape-desktop` on graphical Linux sessions — auto-detects `x86_64` / `aarch64`, verifies `SHA256SUMS`, and atomically installs `~/.local/bin/mxtp`; set `MIXTAPE_CLI_ONLY=1` for CLI only, or `MIXTAPE_APP_DIR` to choose where `Mixtape.app` lands):
 
 ```sh
 curl -fsSL https://mxtp.dev/install.sh | sh
 ```
 
-From there, run `mxtp hub init` to configure standalone passkey mode (see [Standalone passkey mode](#standalone-passkey-mode-without-tailscale) below) or pair the machine as a client with `mxtp pair <hub-url> <code>`.
+From there, open **Mixtape Desktop** (`open -a Mixtape` on macOS) for guided hub setup, run `mxtp hub init` in your terminal to configure standalone passkey mode (see [Standalone passkey mode](#standalone-passkey-mode-without-tailscale) below), or pair the machine as a client with `mxtp pair <hub-url> <code>`.
 
 ### Guided Tailscale + systemd hub bootstrap
 
@@ -491,7 +494,7 @@ Every machine and user account whose agents Mixtape should manage runs `mxtp` �
 
 Sign in to the hub, open **Machines**, and press **Add a machine**:
 
-1. **Mac or Linux desktop:** install **Mixtape Desktop** from [mxtp.dev/download](https://mxtp.dev/download/), then paste the **Hub address** and **Pairing code** shown on the page (or click **Open in Mixtape Desktop** to launch the `mixtape://pair?...` deep link directly).
+1. **Mac or Linux desktop:** install **Mixtape Desktop** and `mxtp` from [mxtp.dev/download](https://mxtp.dev/download/) (or `curl -fsSL https://mxtp.dev/install.sh | sh`, which installs `Mixtape.app` on macOS and `mixtape-desktop` on graphical Linux), then paste the **Hub address** and **Pairing code** shown on the page (or click **Open in Mixtape Desktop** to launch the `mixtape://pair?...` deep link directly).
 2. **iPhone or iPad:** scan the **Pair an iPhone** QR code shown alongside the desktop steps with your iPhone's Camera or the Mixtape iOS app.
 
 Codes work once and expire after 15 minutes (letter case and dashes do not matter).
@@ -587,10 +590,10 @@ It shuts down automatically after an hour of inactivity. Pass `--print` to print
 
 ## Desktop app
 
-The optional Tauri v2 desktop app (`desktop/`) runs your Hub in a single native webview with a persistent navigation rail and tray icon (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). When paired, **This machine** (`/_desktop/this-machine`) renders natively inside the same Hub webview over a strictly origin- and path-scoped IPC bridge, and drives the real `mxtp` binary for every action on this machine.
+Mixtape Desktop (`Mixtape.app` on macOS, `mixtape-desktop` on Linux — shipped in every GitHub release and installed alongside `mxtp` by `https://mxtp.dev/install.sh`) runs your Hub in a single native webview with a persistent navigation rail and tray icon (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). When paired, **This machine** (`/_desktop/this-machine`) renders natively inside the same Hub webview over a strictly origin- and path-scoped IPC bridge, and drives the real `mxtp` binary for every action on this machine.
 
 - **Zero-terminal onboarding**: paste a `mixtape://pair?...` link or enter your Hub URL and pairing code, then press **Connect & Set Up**. If `mxtp` is not installed yet, Desktop downloads the verified binary from your Hub (SHA-256 checked), pairs this machine, runs the first sync, and enables background sync automatically.
-- **Guided Linux Hub setup**: on an unpaired Linux computer, choose **Set up this computer as my Hub** to pick Tailscale, Cloudflare Tunnel, or local-only mode, download `mxtp` if needed, start the Hub service, and open passkey setup directly inside Desktop.
+- **Guided Hub setup (macOS & Linux)**: on an unpaired Mac or Linux computer, choose **Set up this computer as my Hub** to pick Tailscale, Cloudflare Tunnel, or local-only mode, download `mxtp` if needed, start the Hub service, and open passkey setup directly inside Desktop.
 - **1-click Browser sign-ins**: on **This machine**, flip **Share this browser's sign-ins** or click **Open synced browser** (and **Manage sites** to jump straight to `/cookies` in your Hub).
 - **1-click App themes**: on **This machine**, when **Herdr Desktop** or **T3 Code** is detected locally, click **Apply Mixtape theme** to install Mixtape's Tactile Studio Light & Dark themes (plus the full native **Mixtape** Tactile Studio Look — 3px 5-stripe cassette trim, cassette emblem, micro-grain faceplate, beveled hardware keycaps, recessed wells, spectral tabs & spaces, and elevated rounded pane cards — for Herdr Desktop) and follow your system theme live without restarting (or switch **Auto | Light | Dark**, **Add to picker**, or **Remove**; CLI equivalent: `mxtp themes apply herdr-desktop` / `mxtp themes apply t3`).
 
@@ -1987,7 +1990,7 @@ Deletes a subagent definition (`<knowledge>/agents/<name>.md`) in one git commit
 
 Source: https://docs.mxtp.dev/cli/
 
-Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …`. Add `--json` to hub read commands for structured output suitable for scripts and agents.
+Everything the hub web UI changes can also be managed from the terminal with `mxtp`, using the exact same hub operations. On macOS and Linux, the same `mxtp` binary also runs hub commands via `mxtp hub …`. Add `--json` to hub read commands for structured output suitable for scripts and agents.
 
 ## `mxtp` — local machine commands
 
@@ -2168,7 +2171,7 @@ mxtp artifacts restore <slug>
 > [!NOTE]
 > **`--as-owner`.** On a paired machine, `mxtp artifacts …` acts as the machine, with an agent's narrower powers: its publishes to public or shared artifacts land in preview, and it can't change visibility, share links or domains, delete, restore, or resolve comments. Add `--as-owner` from an interactive terminal to use your saved CLI token instead. On a workstation that only has a CLI token and isn't paired, the CLI token is used.
 
-## `mxtp hub` — hub server commands (Linux)
+## `mxtp hub` — hub server commands (macOS & Linux)
 
 Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`):
 
@@ -2203,7 +2206,9 @@ Run on a public Linux host behind TLS termination (Caddy, nginx, or Cloudflare) 
 | `MIXTAPE_CLOUDFLARED` | `mxtp hub` | Override path to the `cloudflared` binary when `[tunnel] provider = "cloudflare"` is enabled. |
 | `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` | `mxtp` | Skip Linux `timedatectl` clock-sync verification before accepting delegated updates (for machines whose clock sync is not reported to systemd). |
 | `MIXTAPE_RELEASE_URL` | `mxtp.dev/install.sh`, `deploy/get.sh` | Override the HTTPS base URL used to download release artifacts. |
-| `MIXTAPE_INSTALL_DIR` | `mxtp.dev/install.sh` | Override the installation directory for the `mxtp` binary (default `~/.local/bin`). |
+| `MIXTAPE_INSTALL_DIR` | `mxtp.dev/install.sh` | Override the installation directory for `mxtp` (and Linux `mixtape-desktop`; default `~/.local/bin`). |
+| `MIXTAPE_APP_DIR` | `mxtp.dev/install.sh` | Override the macOS installation directory for `Mixtape.app` (default `/Applications` if writable, otherwise `~/Applications`). |
+| `MIXTAPE_CLI_ONLY` | `mxtp.dev/install.sh` | Set to `1` to install only the `mxtp` CLI binary and skip Mixtape Desktop (`Mixtape.app` / `mixtape-desktop`). |
 
 ---
 
