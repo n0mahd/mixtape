@@ -50,6 +50,10 @@ usage:
   mxtp t3-overlay [enable [--configure-t3-desktop] [--port 47391] | disable | status [--json] | serve [--port 47391]]
                                                   manage or run the loopback Mixtape overlay proxy
                                                   for T3 Code (View → Use Custom Frontend…)
+  mxtp themes status [--json]                     show Mixtape theme status for Herdr Desktop & T3 Code
+  mxtp themes apply <herdr-desktop|t3> [--mode auto|light|dark] [--install-only]
+                                                  install & activate Mixtape Light & Dark themes
+  mxtp themes remove <herdr-desktop|t3>           remove Mixtape themes and clear Mixtape theme keys
   mxtp dream status                               show Memory Dreaming status and due state
   mxtp dream run [--light|--deep] [--agent A] [--dry-run]
                                                   run one Memory Dreaming pass now
@@ -129,6 +133,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             ["ui"] => ui(&paths, crate::ui::Open::Browser),
             ["ui", "--print"] => ui(&paths, crate::ui::Open::Print),
             ["t3-overlay", rest @ ..] => t3_overlay(&paths, rest),
+            ["themes", rest @ ..] => crate::themes::run_cli(&paths, rest),
             ["dream", rest @ ..] => crate::dream::run_cli(&paths, rest),
             ["auth" | "login", hub, token] => auth(&paths, hub, token),
             ["login", hub] => {

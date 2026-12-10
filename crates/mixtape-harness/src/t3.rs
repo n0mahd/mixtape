@@ -54,11 +54,26 @@ pub fn is_valid_hex_color(value: &str) -> bool {
     matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Validates a `"colors"` object whose values must all be non-empty strings.
+fn validate_colors_map(
+    colors: &serde_json::Map<String, Value>,
+    prefix: &str,
+) -> Result<(), String> {
+    for (k, v) in colors {
+        if v.as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(format!("`{prefix}.{k}` must be a non-empty string"));
+        }
+    }
+    Ok(())
+}
+
 /// Validates a T3 Code theme JSON file (`t3/themes/<slug>.json`).
 ///
 /// Requires a JSON object with non-empty string `"name"`, `"appearance"` (`"light"` or
 /// `"dark"`), non-empty string `"canvas"`, non-empty string `"accent"`, and a `"colors"`
-/// object whose values are non-empty strings.
+/// object whose values are non-empty strings. Optionally validates `"css"` (string) and
+/// `"variants"` (an object keyed by `"light"`/`"dark"` whose values are override objects
+/// containing optional `"canvas"`, `"accent"`, `"colors"`, and `"css"`).
 ///
 /// # Errors
 /// Plain-English description of why the theme JSON is invalid.
@@ -84,9 +99,45 @@ pub fn validate_theme_json(text: &str) -> Result<(), String> {
     let Some(colors) = obj.get("colors").and_then(Value::as_object) else {
         return Err("missing or non-object `colors`".to_owned());
     };
-    for (k, v) in colors {
-        if v.as_str().is_none_or(|s| s.trim().is_empty()) {
-            return Err(format!("`colors.{k}` must be a non-empty string"));
+    validate_colors_map(colors, "colors")?;
+    if let Some(css) = obj.get("css")
+        && !css.is_string()
+    {
+        return Err("`css` must be a string".to_owned());
+    }
+    if let Some(variants_val) = obj.get("variants") {
+        let Some(variants) = variants_val.as_object() else {
+            return Err("`variants` must be an object".to_owned());
+        };
+        for (mode, variant_val) in variants {
+            if !matches!(mode.as_str(), "light" | "dark") {
+                return Err(format!(
+                    "`variants.{mode}` key must be \"light\" or \"dark\""
+                ));
+            }
+            let Some(variant) = variant_val.as_object() else {
+                return Err(format!("`variants.{mode}` must be an object"));
+            };
+            for field in ["canvas", "accent"] {
+                if let Some(v) = variant.get(field)
+                    && v.as_str().is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(format!(
+                        "`variants.{mode}.{field}` must be a non-empty string"
+                    ));
+                }
+            }
+            if let Some(v_colors_val) = variant.get("colors") {
+                let Some(v_colors) = v_colors_val.as_object() else {
+                    return Err(format!("`variants.{mode}.colors` must be an object"));
+                };
+                validate_colors_map(v_colors, &format!("variants.{mode}.colors"))?;
+            }
+            if let Some(v_css) = variant.get("css")
+                && !v_css.is_string()
+            {
+                return Err(format!("`variants.{mode}.css` must be a string"));
+            }
         }
     }
     Ok(())
@@ -153,6 +204,69 @@ mod tests {
         assert!(
             validate_theme_json(r##"{"name":"X","appearance":"light","canvas":"#000","accent":"#fff","colors":{"text":123}}"##)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn theme_validation_supports_dual_variants_and_css() {
+        let dual = r##"{
+            "name": "Mixtape",
+            "appearance": "dark",
+            "canvas": "#0D0C10",
+            "accent": "#3EC6E0",
+            "colors": { "text": "#EDEAE4" },
+            "variants": {
+                "light": {
+                    "canvas": "#F5F2EB",
+                    "accent": "#1A6F82",
+                    "colors": { "text": "#17171A" },
+                    "css": ":root { color-scheme: light; }"
+                }
+            },
+            "css": ":root { --mixtape-radius: 6px; }"
+        }"##;
+        assert!(validate_theme_json(dual).is_ok());
+        assert!(
+            validate_theme_json(
+                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"css":42}"##
+            )
+            .is_err()
+        );
+        assert!(
+            validate_theme_json(
+                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":[]}"##
+            )
+            .is_err()
+        );
+        assert!(
+            validate_theme_json(
+                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"sepia":{}}}"##
+            )
+            .is_err()
+        );
+        assert!(
+            validate_theme_json(
+                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"light":"bad"}}"##
+            )
+            .is_err()
+        );
+        assert!(
+            validate_theme_json(
+                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"light":{"canvas":""}}}"##
+            )
+            .is_err()
+        );
+        assert!(
+            validate_theme_json(
+                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"light":{"colors":{"text":false}}}}"##
+            )
+            .is_err()
+        );
+        assert!(
+            validate_theme_json(
+                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"light":{"css":[]}}}"##
+            )
+            .is_err()
         );
     }
 

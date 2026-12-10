@@ -742,13 +742,7 @@ fn add_builtins(
     out: &mut Outcome,
 ) {
     crate::builtin::add(&paths.builtin_skills, desired, write, &mut out.problems);
-    crate::builtin_t3::add(
-        &paths.home,
-        &paths.builtin_t3_themes,
-        desired,
-        write,
-        &mut out.problems,
-    );
+    crate::builtin_t3::add(&paths.home, desired);
     out.artifacts_on = crate::builtin_artifacts::enabled(knowledge);
     crate::builtin_artifacts::add(paths, knowledge, desired, write, &mut out.problems);
     crate::builtin_dream::add(paths, knowledge, desired, write, &mut out.problems);
@@ -1175,7 +1169,8 @@ fn summarise(
             | Action::RemoveLink { path, .. }
             | Action::WriteFile { path, .. }
             | Action::RemoveFile { path, .. }
-            | Action::FileToLink { path, .. } => path.starts_with(home.join(".t3")),
+            | Action::FileToLink { path, .. }
+            | Action::LinkToFile { path, .. } => path.starts_with(home.join(".t3")),
             _ => false,
         });
     if agents.is_empty() && !t3_touched {
@@ -1266,6 +1261,14 @@ impl Tally {
                 self.instructions = true;
                 self.imports.push(display(home, path));
             }
+            Action::WriteFile { path, .. } | Action::LinkToFile { path, .. }
+                if folders.of(path) == Some(Linked::T3Theme) =>
+            {
+                self.link(Linked::T3Theme, path);
+            }
+            Action::WriteFile { path, .. } | Action::RemoveFile { path, .. }
+                if *path == home.join(plan::T3_THEMES_RECORD) => {}
+            Action::RemoveFile { path, .. } if folders.of(path) == Some(Linked::T3Theme) => {}
             Action::WriteFile { why, .. } if why.contains("MCP") => self.mcp = true,
             Action::WriteFile { .. } | Action::RemoveFile { .. } => {
                 self.hooks = true;
@@ -1307,6 +1310,7 @@ impl Tally {
             }
             Action::RemoveDir { .. } => self.mcp = true,
             Action::RemoveLink { .. }
+            | Action::LinkToFile { .. }
             | Action::CreateDir(_)
             | Action::Render { .. }
             | Action::RemoveRendered { .. } => {}
