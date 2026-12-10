@@ -133,7 +133,7 @@ enum StoredSessions {
 
 /// Sessions are kept under the SHA-256 of their cookie token, so the file on disk can't
 /// be replayed as a cookie.
-fn stored_key(id: &str) -> String {
+pub(crate) fn stored_key(id: &str) -> String {
     Sha256::digest(id.as_bytes())
         .iter()
         .fold(String::with_capacity(64), |mut out, b| {

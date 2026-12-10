@@ -74,7 +74,7 @@ enum Polled<P, A> {
 }
 
 fn hashed(secret: &str) -> String {
-    mixtape_fs::edit::content_hash(secret)
+    crate::auth::stored_key(secret)
 }
 
 /// Six digits from fresh randomness, shown as `123 456`.
