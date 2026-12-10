@@ -316,8 +316,7 @@ fn read_t3_fallback_status(t3_base: &Path, detected: bool) -> AppThemeStatus {
     let installed = is_regular_file_no_symlinks(t3_base, &["userdata", "themes", "mixtape.json"]);
     let settings_path = t3_base.join("userdata/settings.json");
     let settings = if is_regular_file_no_symlinks(t3_base, &["userdata", "settings.json"])
-        && std::fs::symlink_metadata(&settings_path)
-            .is_ok_and(|m| m.len() <= MAX_SETTINGS_BYTES)
+        && std::fs::symlink_metadata(&settings_path).is_ok_and(|m| m.len() <= MAX_SETTINGS_BYTES)
     {
         std::fs::read(&settings_path)
             .ok()
@@ -335,7 +334,7 @@ fn read_t3_fallback_status(t3_base: &Path, detected: bool) -> AppThemeStatus {
         .and_then(|m| m.get("defaultAppearance"))
         .and_then(serde_json::Value::as_str);
     let (active, mode) = match default_theme {
-        Some("mixtape") => {
+        Some("mixtape") if installed => {
             let mode = match default_appearance {
                 Some("light") => "light",
                 Some("dark") => "dark",
@@ -1282,5 +1281,7 @@ project_roots = ["~/Projects"]
         );
         assert!(symlinked.t3.detected);
         assert!(!symlinked.t3.installed);
+        assert!(!symlinked.t3.active);
+        assert!(symlinked.t3.mode.is_none());
     }
 }

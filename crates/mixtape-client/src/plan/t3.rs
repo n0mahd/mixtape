@@ -314,13 +314,17 @@ fn prune_removed_themes(
 /// Removes stale legacy `mixtape-light.json` and `mixtape-dark.json` staging files under
 /// `~/.local/share/mixtape/builtin-t3-themes/` left behind by older builds.
 fn prune_stale_builtin_staging(plan: &mut Plan, home: &Path) {
-    let staging_dir = home.join(".local/share/mixtape/builtin-t3-themes");
-    let Ok(meta) = fs::symlink_metadata(&staging_dir) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return;
+    let mut cur = home.to_path_buf();
+    for segment in [".local", "share", "mixtape", "builtin-t3-themes"] {
+        cur.push(segment);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
     }
+    let staging_dir = cur;
     for (slug, _) in crate::builtin_t3::LEGACY_SPLIT_THEMES {
         let stale = staging_dir.join(format!("{slug}.json"));
         if let Ok(m) = fs::symlink_metadata(&stale)

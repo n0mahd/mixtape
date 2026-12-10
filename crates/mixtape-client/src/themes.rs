@@ -514,7 +514,7 @@ fn t3_status(env: &ThemeEnv) -> AppThemeStatus {
         .and_then(Value::as_str);
 
     let (active, mode) = match default_theme {
-        Some(builtin_t3::DUAL_SLUG) => {
+        Some(builtin_t3::DUAL_SLUG) if installed => {
             let mode = match default_appearance {
                 Some("light") => "light",
                 Some("dark") => "dark",
@@ -894,12 +894,16 @@ fn cleanup_legacy_t3_split_themes(
 }
 
 /// Clears stale built-in T3 theme conflict lines from `last-update.json` after an explicit
-/// `mxtp themes apply t3` succeeds. Leaves all other problems and missing/symlinked files intact.
-fn clear_stale_t3_theme_problems(last_update_path: &Path) {
+/// `mxtp themes apply t3` succeeds. Leaves all other problems and missing/symlinked/oversized
+/// files (including symlinked ancestor directories) intact.
+fn clear_stale_t3_theme_problems(home: &Path, last_update_path: &Path) {
+    if reject_symlinks_along(home, last_update_path, false).is_err() {
+        return;
+    }
     let Ok(meta) = fs::symlink_metadata(last_update_path) else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
         return;
     }
     let Some(mut last) = LastUpdate::load(last_update_path) else {
@@ -961,7 +965,7 @@ fn apply_t3(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, String> 
     if is_default_t3 {
         // Keep mxtp's passive-sync ownership record aligned when operating on ~/.t3.
         let _ = write_themes_record(&env.home, &record);
-        clear_stale_t3_theme_problems(&paths.last_update);
+        clear_stale_t3_theme_problems(&env.home, &paths.last_update);
     }
 
     let mut settings_updated = false;
@@ -1813,5 +1817,38 @@ mod tests {
         symlink(&outside, userdata.join("themes/mixtape.json")).unwrap();
         let err = apply_app(&env, ThemeApp::T3, ApplyOptions::default()).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn t3_status_not_active_when_theme_missing_or_symlinked() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = ThemeEnv::isolated(home);
+        let userdata = env.t3_userdata();
+        let themes_dir = userdata.join("themes");
+        fs::create_dir_all(&themes_dir).unwrap();
+        fs::write(
+            userdata.join("settings.json"),
+            "{\n  \"defaultTheme\": \"mixtape\",\n  \"defaultAppearance\": \"dark\"\n}\n",
+        )
+        .unwrap();
+
+        let missing = collect_status(&env).t3;
+        assert!(missing.detected);
+        assert!(!missing.installed);
+        assert!(!missing.active);
+        assert!(missing.mode.is_none());
+
+        let target = home.join("other-theme.json");
+        fs::write(&target, builtin_t3::DUAL_JSON).unwrap();
+        symlink(&target, themes_dir.join("mixtape.json")).unwrap();
+
+        let symlinked = collect_status(&env).t3;
+        assert!(symlinked.detected);
+        assert!(!symlinked.installed);
+        assert!(!symlinked.active);
+        assert!(symlinked.mode.is_none());
     }
 }
