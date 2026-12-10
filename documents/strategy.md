@@ -245,7 +245,7 @@ Structure first, ranked by what it costs the next change (measured 2026-11-27 on
 skills work about to land):
 1. Write logic lives in `mixtape-web`: about 3,300 lines of saving, importing, placing,
    instruction moves, update checks and pairing sit in modules whose entry points take
-   HTTP types, and `mixtape-core` defines one port so far. A second front end (Local Mixtape, an MCP
+   HTTP types, and `mixtape-core` defines two ports so far. A second front end (Local Mixtape, an MCP
    server) would have to copy them. Fix in steps: split each module into operations with
    no axum types and pages; then move the operations behind traits in an application
    crate; then build `mixtape-testkit`. First moves, for Local Mixtape: the commit pipeline
@@ -257,9 +257,14 @@ skills work about to land):
    instructions, hooks, MCP servers, proposals, updates); the rest still take HTTP types.
    Artifacts (decision 0111) went straight to the target: `ArtifactStore`
    (`crates/mixtape-core/src/artifacts/port.rs`) is the core's first port, implemented
-   in `mixtape-fs`, so its pages, API and MCP tools share one store and one policy. It is
-   the pattern for the next moves; cookie sync's store (`crates/mixtape-web/src/cookies/store.rs`)
-   is split from axum but not yet behind a port.
+   in `mixtape-fs`, so its pages, API and MCP tools share one store and one policy.
+   Cookie sync now follows the same pattern: `CookieStore`
+   (`crates/mixtape-core/src/cookies/port.rs`) is the core's second port (metadata,
+   policy, roles, and vault-absent domain operations only; cookie values never enter
+   `mixtape-core`), implemented by `mixtape-web`'s `CookieHub`
+   (`crates/mixtape-web/src/cookies/store.rs`), so `/cookies`, `/api/admin/cookies*` and
+   `/api/cookies/policy` talk to `dyn CookieStore` while raw values stay quarantined in
+   the hub's vault and `/api/cookies/sync`.
 2. Eleven source files are over 800 lines; `mixtape-web`'s `views.rs`, `edit.rs` and
    `distribute.rs` are over 1,500 each and hold four or more jobs apiece.
 3. Retired (decision "Unified hook validation, data-driven MCP schema, single commit

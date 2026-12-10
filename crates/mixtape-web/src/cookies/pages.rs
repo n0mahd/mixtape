@@ -16,7 +16,7 @@ use axum::response::Response;
 use mixtape_core::cookies::{Browser, CookieMeta, KeyringIssue, Mode, Role, Status};
 use serde::Deserialize;
 
-use super::{CookieHub, Index, entry_name, store};
+use super::{CookieStore, CookieTarget, Index, StoreError, entry_name};
 use crate::change::{Owner, csrf_form, form_error, render_html, respond_local};
 use crate::edit::{Writer, forbidden};
 use crate::views::{Choice, Page};
@@ -683,11 +683,13 @@ pub(crate) async fn home(s: &AppState) -> Option<HomeFacts> {
     if !enabled(s) {
         return None;
     }
-    let hub = s.cookies.as_ref()?;
+    let store = store_of(s).ok()?;
     let w = s.writer.as_ref()?;
-    let idx = hub.read().await;
+    let idx = super::blocking(Arc::clone(&store), CookieStore::index)
+        .await
+        .ok()?;
     let clients = w.clients.list();
-    let v = view(&idx, hub.hub_host(), &clients, "", "all", None);
+    let v = view(&idx, store.hub_host(), &clients, "", "all", None);
     let mut per: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for r in v.rows.iter().filter(|r| r.new) {
         if let Some(s) = idx.seen.get(&r.domain) {
@@ -785,14 +787,21 @@ pub(crate) async fn page(
     let w = crate::edit::writer(&s)?;
     let frame = s.frame().await?;
     let mut page = s.page_frame(&headers, "/cookies", "Cookies", &frame);
-    let Some(hub) = s.cookies.as_ref().filter(|_| w.settings().cookies) else {
+    let Some(store) = s
+        .cookies
+        .as_ref()
+        .filter(|_| w.settings().cookies)
+        .map(|h| Arc::clone(h) as Arc<dyn CookieStore>)
+    else {
         return render_html(OffPage { page });
     };
-    let idx = hub.read().await;
+    let idx = super::blocking(Arc::clone(&store), CookieStore::index)
+        .await
+        .map_err(|e| AppError::Bad(e.message().to_owned()))?;
     let local_client = desktop_client_id(&headers);
     let v = view(
         &idx,
-        hub.hub_host(),
+        store.hub_host(),
         &w.clients.list(),
         &q.q,
         &q.show,
@@ -824,20 +833,23 @@ pub(crate) async fn drawer(
     Path(domain): Path<String>,
 ) -> Result<Response, AppError> {
     let w = crate::edit::writer(&s)?;
-    let hub = s
+    let store: Arc<dyn CookieStore> = s
         .cookies
         .as_ref()
         .filter(|_| w.settings().cookies)
+        .map(|h| Arc::clone(h) as Arc<dyn CookieStore>)
         .ok_or(AppError::NotFound)?;
     let domain =
         mixtape_core::cookies::normalize_domain(&domain).map_err(|_| AppError::NotFound)?;
-    let idx = hub.read().await;
+    let idx = super::blocking(Arc::clone(&store), CookieStore::index)
+        .await
+        .map_err(|e| AppError::Bad(e.message().to_owned()))?;
     let mut h = headers;
     h.insert(crate::fragments::INTERNAL, HeaderValue::from_static("1"));
     let frame = s.frame().await?;
     let page = s.page_frame(&h, "/cookies", "Cookies", &frame);
     let now = super::now();
-    let hard = [hub.hub_host()];
+    let hard = [store.hub_host()];
     let entry = idx.domains.get(&domain);
     let rows = entry.map_or_else(Vec::new, |e| {
         e.cookies
@@ -891,7 +903,7 @@ pub(crate) async fn drawer(
         revoked,
         id: format!("cd-{}", entry_name(&domain)),
         status: idx.policy.domain_status(&domain, &hard),
-        locked: mixtape_core::cookies::rule_matches(hub.hub_host(), &domain),
+        locked: mixtape_core::cookies::rule_matches(store.hub_host(), &domain),
         domain,
         rows,
         seen_line,
@@ -915,8 +927,11 @@ async fn done(s: &AppState, headers: &HeaderMap, next: &str) -> Response {
     respond_local(s, headers, next).await
 }
 
-fn hub_of(s: &AppState) -> Result<&Arc<CookieHub>, AppError> {
-    s.cookies.as_ref().ok_or(AppError::NotFound)
+fn store_of(s: &AppState) -> Result<Arc<dyn CookieStore>, AppError> {
+    s.cookies
+        .as_ref()
+        .map(|h| Arc::clone(h) as Arc<dyn CookieStore>)
+        .ok_or(AppError::NotFound)
 }
 
 fn need_on(w: &Writer) -> Result<(), AppError> {
@@ -929,7 +944,7 @@ fn need_on(w: &Writer) -> Result<(), AppError> {
     }
 }
 
-fn failed(headers: &HeaderMap, e: &store::StoreError) -> Response {
+fn failed(headers: &HeaderMap, e: &StoreError) -> Response {
     form_error(headers, AppError::Bad(e.message().to_owned()))
 }
 
@@ -995,7 +1010,7 @@ pub(crate) async fn toggle(
     headers: HeaderMap,
     owner: Owner<Form<ToggleForm>>,
 ) -> Result<Response, AppError> {
-    let hub = Arc::clone(hub_of(&s)?);
+    let store = store_of(&s)?;
     let f = &owner.body.0;
     let next = if f.next.is_empty() {
         "/settings#browser-signins".to_owned()
@@ -1019,7 +1034,7 @@ pub(crate) async fn toggle(
         if let Err(e) = w.save_settings(settings) {
             return Ok(form_error(&headers, AppError::Bad(e)));
         }
-        if let Err(e) = hub.run(store::on).await {
+        if let Err(e) = super::blocking(store, CookieStore::on).await {
             return Ok(failed(&headers, &e));
         }
         tracing::warn!("cookie sync turned on");
@@ -1028,7 +1043,7 @@ pub(crate) async fn toggle(
         if let Err(e) = w.save_settings(settings) {
             return Ok(form_error(&headers, AppError::Bad(e)));
         }
-        if let Err(e) = hub.run(store::off).await {
+        if let Err(e) = super::blocking(store, CookieStore::off).await {
             return Ok(failed(&headers, &e));
         }
         tracing::warn!("cookie sync turned off; the vault was emptied");
@@ -1037,10 +1052,10 @@ pub(crate) async fn toggle(
     Ok(done(&s, &headers, &next).await)
 }
 
-fn cookie_of(f: &DomainForm) -> Option<(String, String)> {
+fn cookie_of(f: &DomainForm) -> Option<CookieTarget> {
     (!f.name.is_empty()).then(|| {
         let path = if f.path.is_empty() { "/" } else { &f.path };
-        (f.name.clone(), path.to_owned())
+        CookieTarget::new(f.name.clone(), path)
     })
 }
 
@@ -1052,16 +1067,13 @@ pub(crate) async fn keep(
         w, body: Form(f), ..
     }: Owner<Form<DomainForm>>,
 ) -> Result<Response, AppError> {
-    let hub = Arc::clone(hub_of(&s)?);
+    let store = store_of(&s)?;
     if let Err(e) = need_on(&w) {
         return Ok(form_error(&headers, e));
     }
     let cookie = cookie_of(&f);
     let domain = f.domain.clone();
-    match hub
-        .run(move |idx, cx| store::keep(idx, cx, &domain, cookie))
-        .await
-    {
+    match super::blocking(store, move |st| st.keep(&domain, cookie)).await {
         Ok(()) => Ok(done(&s, &headers, &next_of(&f.next)).await),
         Err(e) => Ok(failed(&headers, &e)),
     }
@@ -1073,12 +1085,9 @@ pub(crate) async fn remove(
     headers: HeaderMap,
     Owner { body: Form(f), .. }: Owner<Form<DomainForm>>,
 ) -> Result<Response, AppError> {
-    let hub = Arc::clone(hub_of(&s)?);
+    let store = store_of(&s)?;
     let domain = f.domain.clone();
-    match hub
-        .run(move |idx, cx| store::remove(idx, cx, &domain))
-        .await
-    {
+    match super::blocking(store, move |st| st.remove(&domain).map(|_| ())).await {
         Ok(()) => Ok(done(&s, &headers, &next_of(&f.next)).await),
         Err(e) => Ok(failed(&headers, &e)),
     }
@@ -1090,13 +1099,10 @@ pub(crate) async fn revoke(
     headers: HeaderMap,
     Owner { body: Form(f), .. }: Owner<Form<DomainForm>>,
 ) -> Result<Response, AppError> {
-    let hub = Arc::clone(hub_of(&s)?);
+    let store = store_of(&s)?;
     let cookie = cookie_of(&f);
     let domain = f.domain.clone();
-    match hub
-        .run(move |idx, cx| store::revoke(idx, cx, &domain, cookie))
-        .await
-    {
+    match super::blocking(store, move |st| st.revoke(&domain, cookie)).await {
         Ok(()) => Ok(done(&s, &headers, &next_of(&f.next)).await),
         Err(e) => Ok(failed(&headers, &e)),
     }
@@ -1108,14 +1114,14 @@ pub(crate) async fn revoke_all(
     headers: HeaderMap,
     owner: Owner<Form<RevokeAllForm>>,
 ) -> Result<Response, AppError> {
-    let hub = Arc::clone(hub_of(&s)?);
+    let store = store_of(&s)?;
     if !owner.use_grant(&headers, &owner.body.0.grant, CONFIRM_COOKIES_REVOKE_ALL) {
         return Ok(form_error(
             &headers,
             AppError::Bad("Confirm with your passkey to revoke every cookie.".to_owned()),
         ));
     }
-    match hub.run(store::revoke_all).await {
+    match super::blocking(store, CookieStore::revoke_all).await {
         Ok(n) => {
             tracing::warn!("every synced cookie revoked ({n} domains)");
             Ok(done(&s, &headers, "/cookies").await)
@@ -1131,7 +1137,7 @@ pub(crate) async fn policy(
     headers: HeaderMap,
     owner: Owner<Form<ModeForm>>,
 ) -> Result<Response, AppError> {
-    let hub = Arc::clone(hub_of(&s)?);
+    let store = store_of(&s)?;
     if let Err(e) = need_on(&owner.w) {
         return Ok(form_error(&headers, e));
     }
@@ -1146,7 +1152,11 @@ pub(crate) async fn policy(
             ));
         }
     };
-    if mode == Mode::Blocklist && hub.read().await.policy.mode != Mode::Blocklist {
+    let current_mode = match super::blocking(Arc::clone(&store), CookieStore::index).await {
+        Ok(idx) => idx.policy.mode,
+        Err(e) => return Ok(failed(&headers, &e)),
+    };
+    if mode == Mode::Blocklist && current_mode != Mode::Blocklist {
         if !owner.use_grant(&headers, &f.grant, CONFIRM_COOKIES_BLOCKLIST) {
             return Ok(forbidden(
                 "Confirm with your passkey to sync all sites except blocked ones.\n",
@@ -1154,7 +1164,7 @@ pub(crate) async fn policy(
         }
         tracing::warn!("cookie policy widened to a blocklist");
     }
-    match hub.run(move |idx, cx| store::set_mode(idx, cx, mode)).await {
+    match super::blocking(store, move |st| st.set_mode(mode)).await {
         Ok(()) => Ok(done(&s, &headers, "/cookies#policy").await),
         Err(e) => Ok(failed(&headers, &e)),
     }
@@ -1170,7 +1180,7 @@ pub(crate) async fn role(
         w, body: Form(f), ..
     }: Owner<Form<RoleForm>>,
 ) -> Result<Response, AppError> {
-    let hub = Arc::clone(hub_of(&s)?);
+    let store = store_of(&s)?;
     if let Err(e) = need_on(&w) {
         return Ok(form_error(&headers, e));
     }
@@ -1200,10 +1210,7 @@ pub(crate) async fn role(
             }
         },
     };
-    match hub
-        .run(move |idx, cx| store::set_role(idx, cx, &id, role, browser))
-        .await
-    {
+    match super::blocking(store, move |st| st.set_role(&id, role, browser)).await {
         Ok(()) => Ok(done(&s, &headers, "/cookies#machines").await),
         Err(e) => Ok(failed(&headers, &e)),
     }
