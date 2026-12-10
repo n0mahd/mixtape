@@ -388,7 +388,7 @@
       });
   }
 
-  // ---------------------------------------------------------------- onboarding: Guided Linux Hub Wizard
+  // ---------------------------------------------------------------- onboarding: Guided Hub Wizard (macOS & Linux)
   function checkItem(ok, what, why) {
     var li = document.createElement("li");
     li.setAttribute("data-ok", ok ? "yes" : "no");
@@ -464,7 +464,7 @@
       hubInfo = h;
       list.textContent = "";
       if (!h.os_supported) {
-        list.appendChild(checkItem(false, "The Mixtape Hub runs on Linux", "Set up your Hub on a Linux computer or server, then use Connect to my Hub here."));
+        list.appendChild(checkItem(false, "The Mixtape Hub runs on macOS and Linux", "Set up your Hub on a Mac or Linux computer, then use Connect to my Hub here."));
         show($("hub-wizard"), false);
         return;
       }
@@ -477,7 +477,7 @@
       list.appendChild(checkItem(
         h.hub_installed,
         h.hub_installed ? "mxtp is installed" : "mxtp not installed yet",
-        h.hub_installed ? "Ready to initialize and start your Hub." : "Desktop will download and verify the Linux release binary automatically."
+        h.hub_installed ? "Ready to initialize and start your Hub." : "Desktop will download and verify the release binary automatically."
       ));
       if (h.hub_configured) {
         list.appendChild(checkItem(

@@ -1,8 +1,8 @@
-//! Setting up a new hub on this Linux machine: checking what is in place (Tailscale,
-//! `mxtp`, its config and service), running the guided zero-terminal Hub wizard
-//! (`mxtp hub init ...` -> systemd user service -> `mxtp hub setup`), and opening the
-//! one-time setup link directly inside Mixtape Desktop (the `"main"` webview never sees
-//! the one-time setup token).
+//! Setting up a new hub on this macOS or Linux machine: checking what is in place
+//! (Tailscale, `mxtp`, its config and service), running the guided zero-terminal Hub wizard
+//! (`mxtp hub init ...` -> systemd user service on Linux / launchd agent on macOS ->
+//! `mxtp hub setup`), and opening the one-time setup link directly inside Mixtape Desktop
+//! (the `"main"` webview never sees the one-time setup token).
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -10,10 +10,10 @@ use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 use std::time::Duration;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Instant;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -29,7 +29,7 @@ const GET_SH: &str = "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubus
 /// The default hub port.
 pub const DEFAULT_PORT: u16 = 7443;
 
-/// Reachability mode selected in the guided Linux Hub Setup Wizard.
+/// Reachability mode selected in the guided Hub Setup Wizard (macOS & Linux).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HubReachMode {
@@ -48,7 +48,7 @@ where
     String::deserialize(deserializer).map(Zeroizing::new)
 }
 
-/// Request sent from the `"main"` webview to initialize and start a local Linux Hub.
+/// Request sent from the `"main"` webview to initialize and start a local Hub.
 #[derive(Clone, Deserialize)]
 pub struct HubInitRequest {
     pub mode: HubReachMode,
@@ -108,7 +108,7 @@ pub struct HubInitPlan {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HubSetup {
-    /// The hub runs on Linux only.
+    /// The hub runs on macOS and Linux.
     pub os_supported: bool,
     pub tailscale_installed: bool,
     pub tailscale_running: bool,
@@ -166,11 +166,53 @@ pub fn read_public_url(text: &str) -> Option<String> {
         .and_then(|u| hub_origin(&u).ok())
 }
 
+#[cfg(target_os = "macos")]
+const TRUSTED_TAILSCALE_PATHS: &[&str] = &[
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+];
+
+#[cfg(target_os = "linux")]
+const TRUSTED_TAILSCALE_PATHS: &[&str] = &[
+    "/usr/bin/tailscale",
+    "/usr/local/bin/tailscale",
+    "/bin/tailscale",
+    "/usr/sbin/tailscale",
+    "/sbin/tailscale",
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const TRUSTED_TAILSCALE_PATHS: &[&str] = &[];
+
+/// Resolves `tailscale` from fixed trusted paths first, falling back to a hardened `$PATH`
+/// lookup only when no trusted path matches.
+fn find_tailscale_with<P: AsRef<Path>>(
+    trusted: &[P],
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    for candidate in trusted {
+        let p = candidate.as_ref();
+        if process::is_safe_executable(p) {
+            return Some(p.to_path_buf());
+        }
+    }
+    path_env.and_then(|p| process::find_in_path_var(p, "tailscale"))
+}
+
+/// Locates the `tailscale` CLI by checking fixed trusted OS locations first (macOS bundle /
+/// Homebrew paths or standard Linux system binary paths), falling back to hardened `$PATH`
+/// lookup only if none match.
+fn find_tailscale() -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    find_tailscale_with(TRUSTED_TAILSCALE_PATHS, path_env.as_deref())
+}
+
 /// Looks at this machine.
 #[must_use]
 pub fn check(home: &Path) -> HubSetup {
-    let os_supported = cfg!(target_os = "linux");
-    let tailscale = process::find_on_path("tailscale");
+    let os_supported = cfg!(any(target_os = "linux", target_os = "macos"));
+    let tailscale = find_tailscale();
     let (tailscale_running, tailscale_name) = tailscale.as_ref().map_or((false, None), |t| {
         let out = process::run(t, &["status", "--json"], Duration::from_secs(5), &[]);
         read_tailscale(&out.text)
@@ -185,16 +227,10 @@ pub fn check(home: &Path) -> HubSetup {
             .as_ref()
             .map(|n| format!("https://{n}:{DEFAULT_PORT}"))
     });
-    let hub_service = if !os_supported {
-        ServiceState::Unknown
-    } else if home
-        .join(".config/systemd/user/mixtape-hub.service")
-        .exists()
-    {
-        process::output("systemctl", &["--user", "is-active", "mixtape-hub.service"])
-            .map_or(ServiceState::Unknown, |w| ServiceState::from_systemctl(&w))
+    let hub_service = if os_supported {
+        crate::services::check_hub(home)
     } else {
-        ServiceState::Missing
+        ServiceState::Unknown
     };
     HubSetup {
         os_supported,
@@ -426,23 +462,30 @@ pub fn first_run_setup_path(home: &Path) -> Result<(String, String), String> {
     Ok((origin, path))
 }
 
-/// Starts the hub in the background on Linux (preferring `mixtape-hub.service` via systemd,
-/// falling back to a detached reaped `mxtp hub` child when systemd user services aren't up),
-/// optionally configures `tailscale serve`, and waits briefly for `127.0.0.1:7443`.
+/// Starts the hub in the background on Linux (`mixtape-hub.service` via systemd) or macOS
+/// (`dev.mxtp.hub` via launchd), falling back to a detached reaped `mxtp hub` child when
+/// the user service manager isn't available, optionally configures `tailscale serve`, and
+/// waits briefly for `127.0.0.1:7443`.
 ///
 /// # Errors
-/// Returns an error if neither systemd nor direct `mxtp hub` startup succeeded.
-#[cfg(target_os = "linux")]
+/// Returns an error if neither the OS user service manager nor direct `mxtp hub` startup
+/// succeeded.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn start_local_hub(
     home: &Path,
     mxtp: &Path,
     plan: &HubInitPlan,
 ) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
-    match crate::install::enable_linux_hub_service(home) {
+    #[cfg(target_os = "linux")]
+    let service_result = crate::install::enable_linux_hub_service(home);
+    #[cfg(target_os = "macos")]
+    let service_result = crate::install::enable_macos_hub_service(home, mxtp);
+
+    match service_result {
         Ok(msg) => notes.push(msg),
         Err(service_err) => {
-            // Fallback for sessions without systemd user services (e.g. containers/minimal WMs):
+            // Fallback for sessions without a user service manager (e.g. containers/minimal WMs):
             // spawn `mxtp hub` detached and reap it on a background thread so no zombies linger.
             let mut child = Command::new(mxtp)
                 .arg("hub")
@@ -473,7 +516,7 @@ pub fn start_local_hub(
     }
 
     if let Some(port) = plan.tailscale_port
-        && let Some(ts) = process::find_on_path("tailscale")
+        && let Some(ts) = find_tailscale()
     {
         let https_arg = format!("--https={port}");
         let upstream = format!("http://127.0.0.1:{DEFAULT_PORT}");
@@ -677,5 +720,111 @@ mod tests {
         symlink(outside.path(), &sym_parent).unwrap();
         let err = write_private_token_file(&sym_parent.join("tok"), "secret").unwrap_err();
         assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn builds_hub_init_plans_for_macos_home_paths_and_reports_os_support() {
+        let mac_home = Path::new("/Users/alex");
+        let cf = build_hub_init_plan(
+            mac_home,
+            &HubInitRequest {
+                mode: HubReachMode::Cloudflare,
+                public_url: "https://mac-hub.example.com".to_owned(),
+                cloudflare_token: Zeroizing::new("cf-mac-token-999".to_owned()),
+                force: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(cf.public_url, "https://mac-hub.example.com");
+        assert_eq!(
+            cf.cloudflare_token_path,
+            Some(PathBuf::from(
+                "/Users/alex/.config/mixtape/cloudflare-tunnel.token"
+            ))
+        );
+        assert!(cf.args.iter().all(|a| !a.contains("cf-mac-token-999")));
+
+        let ts = build_hub_init_plan(
+            mac_home,
+            &HubInitRequest {
+                mode: HubReachMode::Tailscale,
+                public_url: String::new(),
+                cloudflare_token: Zeroizing::new(String::new()),
+                force: false,
+            },
+            Some("macbook.tailnet.ts.net"),
+        )
+        .unwrap();
+        assert_eq!(ts.public_url, "https://macbook.tailnet.ts.net:7443");
+        assert_eq!(ts.tailscale_port, Some(7443));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let setup_info = check(tmp.path());
+        assert_eq!(
+            setup_info.os_supported,
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        );
+        assert_eq!(setup_info.hub_service, ServiceState::Missing);
+        assert!(!setup_info.hub_configured);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_tailscale_prefers_trusted_paths_and_refuses_unsafe_path_entries() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let trusted_dir = root.path().join("trusted");
+        let cellar_dir = root.path().join("cellar");
+        let path_safe_dir = root.path().join("path-safe");
+        let path_world_dir = root.path().join("path-world");
+        for d in [&trusted_dir, &cellar_dir, &path_safe_dir, &path_world_dir] {
+            fs::create_dir(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::set_permissions(&path_world_dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let make_bin = |path: &Path, mode: u32| {
+            fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        let path_safe_bin = path_safe_dir.join("tailscale");
+        make_bin(&path_safe_bin, 0o755);
+        make_bin(&path_world_dir.join("tailscale"), 0o755);
+
+        // 1. Trusted path (including a Homebrew-style symlink) wins over any $PATH entry.
+        let cellar_bin = cellar_dir.join("tailscale");
+        make_bin(&cellar_bin, 0o755);
+        let trusted_link = trusted_dir.join("tailscale");
+        symlink(&cellar_bin, &trusted_link).unwrap();
+
+        let path_with_safe = std::env::join_paths([&path_safe_dir]).unwrap();
+        assert_eq!(
+            find_tailscale_with(&[trusted_link.as_path()], Some(path_with_safe.as_os_str())),
+            Some(trusted_link.clone())
+        );
+
+        // 2. World-writable trusted binary is refused and falls back to safe $PATH entry.
+        fs::set_permissions(&cellar_bin, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            find_tailscale_with(&[trusted_link.as_path()], Some(path_with_safe.as_os_str())),
+            Some(path_safe_bin)
+        );
+
+        // 3. When no trusted path matches, relative and world-writable $PATH entries are refused.
+        let unsafe_path = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("relative/tailscale-dir"),
+            &path_world_dir,
+        ])
+        .unwrap();
+        let missing = root.path().join("missing/tailscale");
+        assert_eq!(
+            find_tailscale_with(&[missing.as_path()], Some(unsafe_path.as_os_str())),
+            None
+        );
     }
 }

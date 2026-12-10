@@ -705,7 +705,7 @@ async fn open_hub_first_run(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_setup_local_hub(
     app_steps: &AppHandle,
     s: &Shared,
@@ -800,18 +800,18 @@ async fn setup_local_hub(
     request: HubInitRequest,
 ) -> Result<HubInitResult, String> {
     verify_main_only_ipc(&webview)?;
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return Err(
-            "Setting up a Hub directly is supported on Linux only. Pair this computer with your Linux Hub instead."
+            "Setting up a Hub directly is supported on macOS and Linux only. Pair this computer with your Hub instead."
                 .to_owned(),
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (app, shared, request);
         unreachable!()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let s = Arc::clone(&shared);
         let app_steps = app.clone();

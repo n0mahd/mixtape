@@ -39,7 +39,7 @@ pub const MAX_TEXT_BYTES: u64 = 256 * 1024;
 const META_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for downloading the `mxtp` binary.
 const BINARY_TIMEOUT: Duration = Duration::from_secs(120);
-/// Official GitHub releases endpoint for Linux Hub self-setup when `mxtp` isn't installed yet.
+/// Official GitHub releases endpoint for Hub self-setup when `mxtp` isn't installed yet.
 const GITHUB_RELEASES_LATEST: &str = "https://github.com/n0mahd/mixtape/releases/latest";
 const GITHUB_RELEASE_TAG_PREFIX: &str = "https://github.com/n0mahd/mixtape/releases/tag/";
 const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/n0mahd/mixtape/releases/download/";
@@ -1102,6 +1102,292 @@ pub fn enable_linux_hub_service(home: &Path) -> Result<String, String> {
     Ok("Started mixtape-hub.service.".to_owned())
 }
 
+/// Escapes XML text special characters for macOS launchd plists.
+#[cfg(unix)]
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Path to the macOS launchd Hub agent plist (`~/Library/LaunchAgents/dev.mxtp.hub.plist`).
+#[must_use]
+pub fn macos_hub_plist_path(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents")
+        .join(crate::services::MACOS_HUB_PLIST)
+}
+
+/// Renders the macOS launchd agent plist for `dev.mxtp.hub`
+/// (`~/Library/LaunchAgents/dev.mxtp.hub.plist`).
+///
+/// `mxtp hub` reads its config path from `MIXTAPE_HUB_CONFIG` (defaulting to
+/// `~/.config/mixtape/hub.toml`), so `ProgramArguments` invokes `[<mxtp>, "hub"]` and
+/// `EnvironmentVariables` pins `HOME`, `MIXTAPE_HUB_CONFIG`, and a Homebrew-aware `PATH`.
+///
+/// # Errors
+/// Returns an error if any path is relative, non-UTF-8, or contains ASCII control characters.
+#[cfg(unix)]
+pub fn render_macos_hub_plist(
+    home: &Path,
+    mxtp: &Path,
+    hub_config: &Path,
+) -> Result<String, String> {
+    let validate = |p: &Path, name: &str| -> Result<String, String> {
+        if !p.is_absolute() {
+            return Err(format!("{name} must be an absolute path: {}", p.display()));
+        }
+        let s = p
+            .to_str()
+            .ok_or_else(|| format!("{name} isn't valid UTF-8: {}", p.display()))?;
+        if s.chars().any(char::is_control) {
+            return Err(format!(
+                "{name} contains control characters: {}",
+                p.display()
+            ));
+        }
+        Ok(s.to_owned())
+    };
+    let home_raw = validate(home, "HOME")?;
+    let home_trimmed = home_raw.trim_end_matches('/');
+    if home_trimmed.is_empty() {
+        return Err("HOME cannot be the root directory.".to_owned());
+    }
+    let mxtp_raw = validate(mxtp, "mxtp binary path")?;
+    let cfg_raw = validate(hub_config, "hub config path")?;
+
+    let home_xml = xml_escape(home_trimmed);
+    let mxtp_xml = xml_escape(&mxtp_raw);
+    let cfg_xml = xml_escape(&cfg_raw);
+    let label = crate::services::MACOS_HUB_LABEL;
+
+    Ok(format!(
+        "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<!-- Mixtape Hub on macOS: launchd user agent managed by Mixtape Desktop. -->
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{mxtp_xml}</string>
+    <string>hub</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{home_xml}</string>
+    <key>MIXTAPE_HUB_CONFIG</key>
+    <string>{cfg_xml}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>{home_xml}/Library/Logs/mixtape-hub.log</string>
+  <key>StandardErrorPath</key>
+  <string>{home_xml}/Library/Logs/mixtape-hub.log</string>
+</dict>
+</plist>
+"
+    ))
+}
+
+/// Atomically writes `~/Library/LaunchAgents/dev.mxtp.hub.plist` with mode `0600`,
+/// refusing symlinks along `~/Library`, `~/Library/LaunchAgents`, `~/Library/Logs`,
+/// `~/Library/Logs/mixtape-hub.log`, and the plist destination itself.
+///
+/// # Errors
+/// Returns an error if any path is invalid, a symlink or non-regular file is encountered,
+/// or writing fails.
+#[cfg(unix)]
+pub fn write_macos_hub_plist(
+    home: &Path,
+    mxtp: &Path,
+    hub_config: &Path,
+) -> Result<PathBuf, String> {
+    let plist = render_macos_hub_plist(home, mxtp, hub_config)?;
+    let library = home.join("Library");
+    let agents = library.join("LaunchAgents");
+    let logs = library.join("Logs");
+    ensure_real_dir(&library, 0o755)?;
+    ensure_real_dir(&agents, 0o755)?;
+    ensure_real_dir(&logs, 0o755)?;
+
+    let log_path = logs.join("mixtape-hub.log");
+    match fs::symlink_metadata(&log_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "Refusing to use symlink or non-regular file for hub log {}.",
+                    log_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Couldn't inspect {}: {e}", log_path.display())),
+    }
+
+    let plist_path = macos_hub_plist_path(home);
+    match fs::symlink_metadata(&plist_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "Refusing to overwrite symlink or non-regular file {}.",
+                    plist_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Couldn't inspect {}: {e}", plist_path.display())),
+    }
+    let tmp = random_tmp_path(&agents);
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("Couldn't create {}: {e}", tmp.display()))?;
+    if let Err(e) = file
+        .write_all(plist.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Couldn't write {}: {e}", plist_path.display()));
+    }
+    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Couldn't secure permissions on {}: {e}",
+            plist_path.display()
+        ));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, &plist_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Couldn't install {}: {e}", plist_path.display()));
+    }
+    Ok(plist_path)
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_LAUNCHCTL: &str = "/bin/launchctl";
+#[cfg(target_os = "macos")]
+const MACOS_ID: &str = "/usr/bin/id";
+
+/// Installs and starts `dev.mxtp.hub` via `launchctl` on macOS.
+///
+/// # Errors
+/// Returns an error if the plist cannot be written or `launchctl` fails to load or start it.
+#[cfg(target_os = "macos")]
+pub fn enable_macos_hub_service(home: &Path, mxtp: &Path) -> Result<String, String> {
+    let launchctl = Path::new(MACOS_LAUNCHCTL);
+    if !process::is_safe_executable(launchctl) {
+        return Err(format!("{MACOS_LAUNCHCTL} isn't available on this Mac."));
+    }
+    let id_bin = Path::new(MACOS_ID);
+    if !process::is_safe_executable(id_bin) {
+        return Err(format!("{MACOS_ID} isn't available on this Mac."));
+    }
+    let uid_out = process::run(id_bin, &["-u"], Duration::from_secs(5), &[]);
+    if !uid_out.ok {
+        return Err("Couldn't determine your user ID for launchd.".to_owned());
+    }
+    let uid = uid_out.text.trim();
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Unexpected user ID for launchd: {uid:?}."));
+    }
+    let hub_config = home.join(".config/mixtape/hub.toml");
+    let plist_path = write_macos_hub_plist(home, mxtp, &hub_config)?;
+    let plist_str = plist_path
+        .to_str()
+        .ok_or_else(|| format!("{} isn't valid UTF-8.", plist_path.display()))?;
+
+    let label = crate::services::MACOS_HUB_LABEL;
+    let gui_domain = format!("gui/{uid}");
+    let user_domain = format!("user/{uid}");
+    let _ = process::run(
+        launchctl,
+        &["bootout", &format!("{gui_domain}/{label}")],
+        Duration::from_secs(10),
+        &[],
+    );
+    let _ = process::run(
+        launchctl,
+        &["bootout", &format!("{user_domain}/{label}")],
+        Duration::from_secs(10),
+        &[],
+    );
+
+    let gui_boot = process::run(
+        launchctl,
+        &["bootstrap", &gui_domain, plist_str],
+        Duration::from_secs(10),
+        &[],
+    );
+    let domain = if gui_boot.ok {
+        gui_domain
+    } else {
+        let user_boot = process::run(
+            launchctl,
+            &["bootstrap", &user_domain, plist_str],
+            Duration::from_secs(10),
+            &[],
+        );
+        if !user_boot.ok {
+            let detail = if user_boot.text.trim().is_empty() {
+                gui_boot.text.trim()
+            } else {
+                user_boot.text.trim()
+            };
+            return Err(if detail.is_empty() {
+                format!("Couldn't load {label} with launchctl.")
+            } else {
+                format!("Couldn't load {label} with launchctl: {detail}")
+            });
+        }
+        user_domain
+    };
+
+    let target = format!("{domain}/{label}");
+    let kick = process::run(
+        launchctl,
+        &["kickstart", &target],
+        Duration::from_secs(10),
+        &[],
+    );
+    if !kick.ok {
+        let detail = kick.text.trim();
+        return Err(if detail.is_empty() {
+            format!("Couldn't start {label} with launchctl.")
+        } else {
+            format!("Couldn't start {label} with launchctl: {detail}")
+        });
+    }
+    Ok(format!("Started {label} launchd service."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1498,5 +1784,126 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("SHA256SUMS"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_hub_plist_renders_escaped_xml_and_validates_paths() {
+        let home = Path::new("/Users/alice/");
+        let mxtp = Path::new("/Users/alice/.local/bin/mxtp");
+        let cfg = Path::new("/Users/alice/.config/mixtape/hub.toml");
+        let plist = render_macos_hub_plist(home, mxtp, cfg).unwrap();
+
+        assert!(plist.contains("<string>dev.mxtp.hub</string>"));
+        assert!(plist.contains(
+            "<key>ProgramArguments</key>\n  <array>\n    <string>/Users/alice/.local/bin/mxtp</string>\n    <string>hub</string>\n  </array>"
+        ));
+        assert!(plist.contains("<key>HOME</key>\n    <string>/Users/alice</string>"));
+        assert!(
+            plist.contains(
+                "<key>MIXTAPE_HUB_CONFIG</key>\n    <string>/Users/alice/.config/mixtape/hub.toml</string>"
+            )
+        );
+        assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
+        assert!(plist.contains("<key>KeepAlive</key>\n  <true/>"));
+        assert!(plist.contains("<key>Umask</key>\n  <integer>63</integer>"));
+        assert!(plist.contains("<string>/Users/alice/Library/Logs/mixtape-hub.log</string>"));
+
+        // XML special characters in user/binary/config paths are strictly escaped.
+        let special_home = Path::new("/Users/a&b<c>\"d'e");
+        let special_mxtp = special_home.join(".local/bin/mxtp");
+        let special_cfg = special_home.join(".config/mixtape/hub.toml");
+        let escaped = render_macos_hub_plist(special_home, &special_mxtp, &special_cfg).unwrap();
+        let want = "/Users/a&amp;b&lt;c&gt;&quot;d&apos;e";
+        assert!(escaped.contains(&format!("<string>{want}/.local/bin/mxtp</string>")));
+        assert!(escaped.contains(&format!("<string>{want}/.config/mixtape/hub.toml</string>")));
+        assert!(escaped.contains(&format!(
+            "<string>{want}/Library/Logs/mixtape-hub.log</string>"
+        )));
+        assert!(!escaped.contains("<c>"));
+
+        // Relative paths, root HOME, and control characters are rejected.
+        assert!(render_macos_hub_plist(Path::new("relative"), mxtp, cfg).is_err());
+        assert!(render_macos_hub_plist(Path::new("/"), mxtp, cfg).is_err());
+        assert!(render_macos_hub_plist(home, Path::new("mxtp"), cfg).is_err());
+        assert!(render_macos_hub_plist(home, mxtp, Path::new("hub.toml")).is_err());
+        assert!(render_macos_hub_plist(Path::new("/Users/bad\nname"), mxtp, cfg).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_hub_plist_writer_enforces_0600_and_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let mxtp = home.path().join(".local/bin/mxtp");
+        let cfg = home.path().join(".config/mixtape/hub.toml");
+
+        let plist_path = write_macos_hub_plist(home.path(), &mxtp, &cfg).unwrap();
+        assert_eq!(
+            plist_path,
+            home.path().join("Library/LaunchAgents/dev.mxtp.hub.plist")
+        );
+        assert_eq!(
+            fs::metadata(&plist_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let body = fs::read_to_string(&plist_path).unwrap();
+        assert!(body.contains("<string>dev.mxtp.hub</string>"));
+        assert!(body.contains(&mxtp.to_string_lossy().into_owned()));
+
+        // Re-writing atomically replaces an existing regular plist file.
+        let mxtp2 = home.path().join(".local/bin/mxtp-new");
+        write_macos_hub_plist(home.path(), &mxtp2, &cfg).unwrap();
+        assert!(
+            fs::read_to_string(&plist_path)
+                .unwrap()
+                .contains("mxtp-new")
+        );
+
+        // Symlink at ~/Library/LaunchAgents/dev.mxtp.hub.plist is refused.
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.plist");
+        fs::write(&victim, "keep-me").unwrap();
+        fs::remove_file(&plist_path).unwrap();
+        symlink(&victim, &plist_path).unwrap();
+        let err = write_macos_hub_plist(home.path(), &mxtp, &cfg).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        // Symlinked ~/Library/LaunchAgents directory is refused.
+        let home2 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home2.path().join("Library")).unwrap();
+        symlink(outside.path(), home2.path().join("Library/LaunchAgents")).unwrap();
+        let err2 = write_macos_hub_plist(home2.path(), &mxtp, &cfg).unwrap_err();
+        assert!(err2.contains("symlink"), "{err2}");
+
+        // Symlinked ~/Library directory is refused.
+        let home3 = tempfile::tempdir().unwrap();
+        symlink(outside.path(), home3.path().join("Library")).unwrap();
+        let err3 = write_macos_hub_plist(home3.path(), &mxtp, &cfg).unwrap_err();
+        assert!(err3.contains("symlink"), "{err3}");
+
+        // Existing regular ~/Library/Logs/mixtape-hub.log is allowed.
+        let home4 = tempfile::tempdir().unwrap();
+        let logs4 = home4.path().join("Library/Logs");
+        fs::create_dir_all(&logs4).unwrap();
+        fs::write(logs4.join("mixtape-hub.log"), "existing log\n").unwrap();
+        assert!(write_macos_hub_plist(home4.path(), &mxtp, &cfg).is_ok());
+
+        // Symlink at ~/Library/Logs/mixtape-hub.log is refused.
+        let log_victim = outside.path().join("log-victim");
+        fs::write(&log_victim, "do-not-touch").unwrap();
+        fs::remove_file(logs4.join("mixtape-hub.log")).unwrap();
+        symlink(&log_victim, logs4.join("mixtape-hub.log")).unwrap();
+        let err4 = write_macos_hub_plist(home4.path(), &mxtp, &cfg).unwrap_err();
+        assert!(err4.contains("symlink"), "{err4}");
+        assert_eq!(fs::read_to_string(&log_victim).unwrap(), "do-not-touch");
+
+        // Non-regular file (directory) at ~/Library/Logs/mixtape-hub.log is refused.
+        fs::remove_file(logs4.join("mixtape-hub.log")).unwrap();
+        fs::create_dir(logs4.join("mixtape-hub.log")).unwrap();
+        let err5 = write_macos_hub_plist(home4.path(), &mxtp, &cfg).unwrap_err();
+        assert!(err5.contains("non-regular"), "{err5}");
     }
 }
