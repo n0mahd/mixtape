@@ -106,6 +106,9 @@
       setT3Overlay: function (enabled) {
         return callDesktopIpc("set_t3_overlay", { enabled: !!enabled });
       },
+      setHerdrOverlay: function (enabled) {
+        return callDesktopIpc("set_herdr_overlay", { enabled: !!enabled });
+      },
       applyAppTheme: function (appId, mode, installOnly) {
         return callDesktopIpc("apply_app_theme", {
           appId: appId,

@@ -52,6 +52,9 @@ usage:
   mxtp t3-overlay [enable [--configure-t3-desktop] [--port 47391] | disable | status [--json] | serve [--port 47391]]
                                                   manage or run the loopback Mixtape overlay proxy
                                                   for T3 Code (View → Use Custom Frontend…)
+  mxtp herdr-overlay [enable [--port 47391] | disable | status [--json]]
+                                                  install or remove the native Mixtape GPUI mod for
+                                                  Herdr Desktop, sharing the local overlay service
   mxtp themes status [--json]                     show Mixtape theme status for Herdr Desktop & T3 Code
   mxtp themes apply <herdr-desktop|t3> [--mode auto|light|dark] [--install-only]
                                                   install & activate Mixtape Light & Dark themes
@@ -121,6 +124,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             ["ui"] => ui(&paths, crate::ui::Open::Browser),
             ["ui", "--print"] => ui(&paths, crate::ui::Open::Print),
             ["t3-overlay", rest @ ..] => t3_overlay(&paths, rest),
+            ["herdr-overlay", rest @ ..] => crate::herdr_overlay::run_cli(&paths, rest),
             ["themes", rest @ ..] => crate::themes::run_cli(&paths, rest),
             ["dream", rest @ ..] => crate::dream::run_cli(&paths, rest),
             ["auth" | "login", hub, token] => auth(&paths, hub, token),
@@ -526,9 +530,9 @@ fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
         let paths = paths.clone();
         std::thread::spawn(move || crate::cookies::serve(&paths));
     }
-    // Zero-fork T3 Code overlay proxy, when opted into via `[t3] overlay = true` in client.toml.
+    // Zero-fork overlay server, when opted into via `[t3] overlay = true` or Herdr Desktop overlay.
     if let Ok(t3) = client_config::T3Config::load(&paths.config)
-        && t3.overlay
+        && (t3.overlay || crate::herdr_overlay::is_enabled(paths))
     {
         crate::t3_overlay::spawn_in_daemon(paths.clone(), t3.overlay_port);
     }

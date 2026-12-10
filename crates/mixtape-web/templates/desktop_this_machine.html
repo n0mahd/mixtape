@@ -41,6 +41,11 @@
         <pre class="ink-block wrap">mxtp themes apply herdr-desktop</pre>
         <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp themes apply herdr-desktop">Copy</button>
       </div>
+      <p class="editor-note">Enable the native Mixtape overlay in Herdr Desktop:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp herdr-overlay enable</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp herdr-overlay enable">Copy</button>
+      </div>
     </div>
   </details>
 </section>
@@ -129,6 +134,48 @@
         <span class="cli-disclosure-body" id="tm-themes-cli-body"></span>
       </details>
     </div>
+  </section>
+
+  <section class="section" id="herdr-overlay" aria-labelledby="tm-herdr-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-herdr-head">Herdr Desktop overlay</h2>
+      <span class="badge" id="tm-herdr-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name" id="tm-herdr-row-title">Add Mixtape to Herdr Desktop</span>
+        <span class="row-desc" id="tm-herdr-desc">Herdr Desktop is installed — add Mixtape as a native panel and Command Palette overlay in one click.</span>
+      </span>
+      <button type="button" class="button-ink" id="tm-herdr-toggle">Add Mixtape to Herdr Desktop</button>
+    </div>
+    <div id="tm-herdr-facts" hidden>
+      <div class="setting-row">
+        <dl class="facts tm-facts">
+          <dt>Service</dt><dd id="tm-herdr-service">—</dd>
+          <dt>Access</dt><dd id="tm-herdr-access">Command Palette</dd>
+        </dl>
+      </div>
+    </div>
+    <p class="marginalia tm-pair-hint" id="tm-herdr-pair-hint" hidden>Connect this machine first.</p>
+    <p class="marginalia" id="tm-herdr-hint" role="status" hidden>Open Mixtape from Herdr's Command Palette or the Mixtape panel tab.</p>
+    <div class="setting-row tm-cli-row">
+      <details class="cli-disclosure">
+        <summary>CLI</summary>
+        <span class="cli-disclosure-body">
+          <code class="mono">mxtp herdr-overlay enable</code>
+          <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp herdr-overlay enable">Copy</button>
+        </span>
+      </details>
+    </div>
+    <details class="row" id="tm-herdr-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-herdr-output-summary">Herdr Desktop overlay</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-herdr-output"></pre>
+      </div>
+    </details>
   </section>
 
   <section class="section" id="t3-overlay" aria-labelledby="tm-t3-head" hidden>

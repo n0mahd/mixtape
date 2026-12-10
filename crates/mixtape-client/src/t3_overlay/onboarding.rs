@@ -191,26 +191,16 @@ fn run_enable(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
 }
 
 fn run_disable(paths: &Paths) -> Result<ExitCode, String> {
-    let current_cfg = T3Config::load(&paths.config).unwrap_or_default();
-    let existing_pub = OverlayIdentity::load_existing_public(&paths.t3_overlay_key)
-        .ok()
-        .flatten()
-        .map(|(pk, _)| pk);
+    let outcome = disable_t3_overlay_with(paths, stop_and_remove_service)?;
 
-    stop_and_remove_service(&paths.home)?;
-
-    T3Config::update(&paths.config, |c| {
-        c.overlay = false;
-    })?;
-
-    let desktop_outcome = unconfigure_t3_desktop(
-        &paths.home,
-        current_cfg.overlay_port,
-        existing_pub.as_deref(),
-    )?;
-
-    println!("Disabled T3 Code Mixtape overlay and stopped its background service.");
-    match desktop_outcome {
+    if outcome.kept_shared_service {
+        println!(
+            "Disabled T3 Code Mixtape overlay. Kept the shared local overlay service running because Herdr Desktop overlay is still enabled."
+        );
+    } else {
+        println!("Disabled T3 Code Mixtape overlay and stopped its background service.");
+    }
+    match outcome.desktop_outcome {
         UnconfigureDesktopOutcome::Removed => {
             println!("Removed Mixtape's customFrontend entry from ~/{T3_DESKTOP_SETTINGS_REL}.");
             println!("Reload T3 Code to return to the stock frontend.");
@@ -223,6 +213,52 @@ fn run_disable(paths: &Paths) -> Result<ExitCode, String> {
         UnconfigureDesktopOutcome::NotPresent | UnconfigureDesktopOutcome::NotConfigured => {}
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Outcome of disabling T3 Code overlay (exported for coexistence tests).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisableT3Outcome {
+    pub kept_shared_service: bool,
+    pub desktop_outcome: UnconfigureDesktopOutcome,
+}
+
+/// Disables T3 Code overlay while keeping the shared local overlay service running if Herdr
+/// Desktop overlay is still enabled.
+///
+/// # Errors
+/// If updating `client.toml`, unconfiguring T3 desktop settings, or stopping the service fails.
+pub fn disable_t3_overlay_with<F>(
+    paths: &Paths,
+    stop_service: F,
+) -> Result<DisableT3Outcome, String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let current_cfg = T3Config::load(&paths.config).unwrap_or_default();
+    let existing_pub = OverlayIdentity::load_existing_public(&paths.t3_overlay_key)
+        .ok()
+        .flatten()
+        .map(|(pk, _)| pk);
+
+    let kept_shared_service = crate::herdr_overlay::is_enabled(paths);
+    if !kept_shared_service {
+        stop_service(&paths.home)?;
+    }
+
+    T3Config::update(&paths.config, |c| {
+        c.overlay = false;
+    })?;
+
+    let desktop_outcome = unconfigure_t3_desktop(
+        &paths.home,
+        current_cfg.overlay_port,
+        existing_pub.as_deref(),
+    )?;
+
+    Ok(DisableT3Outcome {
+        kept_shared_service,
+        desktop_outcome,
+    })
 }
 
 fn run_status(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
@@ -325,7 +361,7 @@ pub fn collect_status(paths: &Paths) -> OverlayStatus {
     }
 }
 
-fn is_loopback_listening(port: u16) -> bool {
+pub(crate) fn is_loopback_listening(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
@@ -717,6 +753,22 @@ fn with_foreground_hint(mut err: String) -> String {
     err
 }
 
+/// Ensures the shared local overlay service (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`)
+/// is installed and active. When `restart_if_active` is `false` and the service is already
+/// installed and active, leaves the running daemon undisturbed.
+///
+/// # Errors
+/// If writing the service definition or invoking the user service manager fails.
+pub(crate) fn ensure_shared_service_running(
+    home: &Path,
+    restart_if_active: bool,
+) -> Result<(), String> {
+    if !restart_if_active && matches!(probe_service(home), (true, ServiceStatus::Active)) {
+        return Ok(());
+    }
+    install_and_start_service(home)
+}
+
 fn install_and_start_service(home: &Path) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         let plist_path = launchd_plist_path(home);
@@ -777,7 +829,7 @@ fn install_and_start_service(home: &Path) -> Result<(), String> {
     }
 }
 
-fn stop_and_remove_service(home: &Path) -> Result<(), String> {
+pub(crate) fn stop_and_remove_service(home: &Path) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         if let Ok(uid) = current_uid() {
             for domain in ["gui", "user"] {
@@ -806,7 +858,7 @@ fn stop_and_remove_service(home: &Path) -> Result<(), String> {
     }
 }
 
-fn probe_service(home: &Path) -> (bool, ServiceStatus) {
+pub(crate) fn probe_service(home: &Path) -> (bool, ServiceStatus) {
     if cfg!(target_os = "macos") {
         let installed = launchd_plist_path(home).exists();
         if !installed {

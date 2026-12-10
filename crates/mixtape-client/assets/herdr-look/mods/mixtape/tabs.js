@@ -372,7 +372,12 @@ export class MixtapeTabs {
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
 
+    const panel = findNode(root, "panel");
+    const body = findNode(root, "panel-body");
+    const hasMixtapePanel = Boolean(findNode(body, "mixtape"));
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
+    const allowedPanels =
+      hasMixtapePanel && !enabled.includes("mixtape") ? [...enabled, "mixtape"] : enabled;
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / zoom;
     const captionSize = 24;
@@ -383,9 +388,14 @@ export class MixtapeTabs {
     const right = compact ? 4 : 8;
     const captionWidth = w?.buttons && compact ? 3 * 22 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 36;
-    const panelWidths = (enabled.includes("files") ? 68 : 0) + (enabled.includes("changes") ? 88 : 0);
+    const panelWidths =
+      (enabled.includes("files") ? 68 : 0) +
+      (enabled.includes("changes") ? 88 : 0) +
+      (hasMixtapePanel ? 82 : 0);
     const iconWidths =
-      enabled.filter((panel) => panel === "files" || panel === "changes").length * 32;
+      (enabled.filter((panelId) => panelId === "files" || panelId === "changes").length +
+        (hasMixtapePanel ? 1 : 0)) *
+      32;
     const panelLabels = tabRoom >= 115 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 115 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
@@ -629,12 +639,11 @@ export class MixtapeTabs {
             .inset_0(),
         );
 
-    const panel = findNode(root, "panel");
-    const body = findNode(root, "panel-body");
-    this.syncPanel(space, panel, body, enabled, cx);
+    this.syncPanel(space, panel, body, allowedPanels, cx);
 
     const showFiles = panelIcons && enabled.includes("files");
     const showChanges = panelIcons && enabled.includes("changes");
+    const showMixtape = panelIcons && hasMixtapePanel;
 
     const panelSegment = (id, textLabel, iconPath) => {
       const on = Boolean(panel && !panel.hidden && body?.active === id);
@@ -774,7 +783,7 @@ export class MixtapeTabs {
           .flex_none()
           .items_center()
           .gap(compact ? 6 : 10)
-          .when(showFiles || showChanges, (el) =>
+          .when(showFiles || showChanges || showMixtape, (el) =>
             el.child(
               well(
                 P,
@@ -785,6 +794,9 @@ export class MixtapeTabs {
                   .when(showFiles, (g) => g.child(panelSegment("files", "Files", "mods/files/file.svg")))
                   .when(showChanges, (g) =>
                     g.child(panelSegment("changes", "Changes", "mods/changes/changes.svg")),
+                  )
+                  .when(showMixtape, (g) =>
+                    g.child(panelSegment("mixtape", "Mixtape", "mods/mixtape/mark.svg")),
                   ),
                 { h: 30, px: 3, rounded: 7 },
               ),

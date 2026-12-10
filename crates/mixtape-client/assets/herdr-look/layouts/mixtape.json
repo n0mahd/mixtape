@@ -514,6 +514,16 @@
                                   "bare": true
                                 }
                               }
+                            },
+                            {
+                              "id": "mixtape",
+                              "type": "block",
+                              "content": {
+                                "mod": "mixtape-overlay",
+                                "props": {
+                                  "bare": true
+                                }
+                              }
                             }
                           ]
                         }
