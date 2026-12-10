@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Mixtape</title>
+  <defs>
+    <!-- Exact Apple macOS HIG continuous squircle: 824x824 centered at (100, 100), r = 185.4 -->
+    <path id="squircle" d="M 924 512 L 924 640.586 C 924 722.194 924 762.997 910.111 806.921 C 892.656 854.878 854.878 892.656 806.921 910.111 C 762.997 924 722.194 924 640.586 924 L 383.414 924 C 301.806 924 261.003 924 217.079 910.111 C 169.122 892.656 131.344 854.878 113.889 806.921 C 100 762.997 100 722.194 100 640.586 L 100 383.414 C 100 301.806 100 261.003 113.889 217.079 C 131.344 169.122 169.122 131.344 217.079 113.889 C 261.003 100 301.806 100 383.414 100 L 640.586 100 C 722.194 100 762.997 100 806.921 113.889 C 854.878 131.344 892.656 169.122 910.111 217.079 C 924 261.003 924 301.806 924 383.414 Z"/>
+    <clipPath id="squircle-clip">
+      <use href="#squircle"/>
+    </clipPath>
+
+    <!-- Cassette shell path: 620x420 centered at (512, 512), rx = 36 -->
+    <rect id="shell-shape" x="202" y="302" width="620" height="420" rx="36" ry="36"/>
+    <clipPath id="shell-clip">
+      <use href="#shell-shape"/>
+    </clipPath>
+
+    <!-- Recessed dark tape window: 344x112 pill centered at (512, 588) -->
+    <rect id="window-shape" x="340" y="532" width="344" height="112" rx="56" ry="56"/>
+    <clipPath id="window-clip">
+      <use href="#window-shape"/>
+    </clipPath>
+
+    <!-- Subtle macOS Dock drop shadow staying cleanly inside the 100px transparent margin -->
+    <filter id="dock-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="#000000" flood-opacity="0.32"/>
+    </filter>
+
+    <!-- Cassette shell tactile studio drop shadow onto obsidian chassis -->
+    <filter id="shell-shadow" filterUnits="userSpaceOnUse" x="140" y="250" width="744" height="540">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.52"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000000" flood-opacity="0.38"/>
+    </filter>
+
+    <!-- Inner top shadow for the recessed dark tape window -->
+    <filter id="window-inner-shadow" filterUnits="userSpaceOnUse" x="320" y="512" width="384" height="152">
+      <feOffset dx="0" dy="7"/>
+      <feGaussianBlur stdDeviation="6" result="offset-blur"/>
+      <feComposite operator="out" in="SourceGraphic" in2="offset-blur" result="inverse"/>
+      <feFlood flood-color="#000000" flood-opacity="0.72" result="color"/>
+      <feComposite operator="in" in="color" in2="inverse" result="shadow"/>
+      <feComposite operator="over" in="shadow" in2="SourceGraphic"/>
+    </filter>
+
+    <!-- Soft drop shadow for the two cream reel hubs inside the tape window -->
+    <filter id="hub-shadow" filterUnits="userSpaceOnUse" x="360" y="530" width="304" height="120">
+      <feDropShadow dx="0" dy="2" stdDeviation="3.5" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Anodized obsidian studio chassis gradients -->
+    <linearGradient id="chassis-grad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#25232B"/>
+      <stop offset="46%" stop-color="#18171E"/>
+      <stop offset="100%" stop-color="#100F14"/>
+    </linearGradient>
+
+    <radialGradient id="chassis-sheen" cx="512" cy="170" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="chassis-bevel-top" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="16%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+
+    <linearGradient id="chassis-bevel-bottom" x1="512" y1="924" x2="512" y2="700" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Warm vintage cream cassette shell gradients -->
+    <linearGradient id="shell-grad" x1="512" y1="302" x2="512" y2="722" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF9EC"/>
+      <stop offset="52%" stop-color="#FAF0D9"/>
+      <stop offset="100%" stop-color="#F3E7CC"/>
+    </linearGradient>
+
+    <linearGradient id="shell-top-edge" x1="512" y1="302" x2="512" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="shell-bottom-edge" x1="512" y1="722" x2="512" y2="650" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B4828" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#5B4828" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Subtle satin sheen across the 5 spectral stripes -->
+    <linearGradient id="stripe-satin-v" x1="512" y1="340" x2="512" y2="495" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.11"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.05"/>
+    </linearGradient>
+
+    <linearGradient id="stripe-satin-h" x1="202" y1="417" x2="822" y2="417" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.08"/>
+      <stop offset="4%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="96%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.08"/>
+    </linearGradient>
+
+    <!-- Recessed dark tape window interior -->
+    <linearGradient id="window-grad" x1="512" y1="532" x2="512" y2="644" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111015"/>
+      <stop offset="60%" stop-color="#131217"/>
+      <stop offset="100%" stop-color="#1B1A22"/>
+    </linearGradient>
+
+    <linearGradient id="window-catchlight" x1="512" y1="532" x2="512" y2="646" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.18"/>
+      <stop offset="68%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+    </linearGradient>
+
+    <!-- Warm cream reel hub gradient -->
+    <linearGradient id="hub-grad" x1="0" y1="-35" x2="0" y2="35" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBF2"/>
+      <stop offset="55%" stop-color="#F8EED8"/>
+      <stop offset="100%" stop-color="#ECE0C2"/>
+    </linearGradient>
+
+    <!-- Reusable high-precision 6-tooth cassette sprocket reel hub -->
+    <g id="reel-hub">
+      <circle cx="0" cy="0" r="35" fill="url(#hub-grad)"/>
+      <circle cx="0" cy="0" r="34.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="1.5"/>
+      <circle cx="0" cy="0" r="22" fill="none" stroke="#7A6542" stroke-opacity="0.22" stroke-width="1.5"/>
+      <!-- Center spindle bore + 6 precision sprocket cutouts -->
+      <circle cx="0" cy="0" r="10.2" fill="#131217"/>
+      <g fill="#131217">
+        <rect x="-2.1" y="-15.2" width="4.2" height="6.2" rx="1.2" transform="rotate(0)"/>
+        <rect x="-2.1" y="-15.2" width="4.2" height="6.2" rx="1.2" transform="rotate(60)"/>
+        <rect x="-2.1" y="-15.2" width="4.2" height="6.2" rx="1.2" transform="rotate(120)"/>
+        <rect x="-2.1" y="-15.2" width="4.2" height="6.2" rx="1.2" transform="rotate(180)"/>
+        <rect x="-2.1" y="-15.2" width="4.2" height="6.2" rx="1.2" transform="rotate(240)"/>
+        <rect x="-2.1" y="-15.2" width="4.2" height="6.2" rx="1.2" transform="rotate(300)"/>
+      </g>
+    </g>
+  </defs>
+
+  <!-- 1. macOS Dock squircle body with soft drop shadow -->
+  <use href="#squircle" fill="#100F14" filter="url(#dock-shadow)"/>
+
+  <!-- 2. Anodized obsidian chassis surface + specular bevels clipped strictly to squircle -->
+  <g clip-path="url(#squircle-clip)">
+    <use href="#squircle" fill="url(#chassis-grad)"/>
+    <use href="#squircle" fill="url(#chassis-sheen)"/>
+    <!-- Crisp 1.5px inner top specular highlight + subtle rim (3px stroke halved by clip) -->
+    <use href="#squircle" fill="none" stroke="url(#chassis-bevel-top)" stroke-width="3"/>
+    <!-- Subtle dark inner bottom lip (4px stroke halved by clip) -->
+    <use href="#squircle" fill="none" stroke="url(#chassis-bevel-bottom)" stroke-width="4"/>
+  </g>
+
+  <!-- 3. Tactile vintage cream Mixtape cassette shell -->
+  <use href="#shell-shape" fill="#100F14" filter="url(#shell-shadow)"/>
+  <g clip-path="url(#shell-clip)">
+    <use href="#shell-shape" fill="url(#shell-grad)"/>
+
+    <!-- 5-stripe spectral tape band -->
+    <g>
+      <rect x="202" y="340" width="620" height="27" fill="#F04438"/>
+      <rect x="202" y="372" width="620" height="27" fill="#F97316"/>
+      <rect x="202" y="404" width="620" height="27" fill="#F59E0B"/>
+      <rect x="202" y="436" width="620" height="27" fill="#16A34A"/>
+      <rect x="202" y="468" width="620" height="27" fill="#06B6D4"/>
+      <!-- Subtle satin ink sheen -->
+      <rect x="202" y="340" width="620" height="155" fill="url(#stripe-satin-v)"/>
+      <rect x="202" y="340" width="620" height="155" fill="url(#stripe-satin-h)"/>
+    </g>
+
+    <!-- Subtle bottom cassette grip trapezoid + two alignment screw dots -->
+    <g>
+      <path d="M 322 724 L 343 682 Q 347 674 356 674 L 668 674 Q 677 674 681 682 L 702 724 Z"
+            fill="#121116" fill-opacity="0.08"/>
+      <path d="M 323 724 L 344 682.5 Q 347.5 675 356 675 L 668 675 Q 676.5 675 680 682.5 L 701 724"
+            fill="none" stroke="#121116" stroke-opacity="0.07" stroke-width="1.5"/>
+      <path d="M 356 676.5 L 668 676.5"
+            fill="none" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.2"/>
+      <!-- Left alignment screw dot -->
+      <circle cx="404" cy="700" r="6.2" fill="#121116" fill-opacity="0.16"/>
+      <path d="M 399.5 704 A 6.2 6.2 0 0 0 408.5 704" fill="none" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.2"/>
+      <!-- Right alignment screw dot -->
+      <circle cx="620" cy="700" r="6.2" fill="#121116" fill-opacity="0.16"/>
+      <path d="M 615.5 704 A 6.2 6.2 0 0 0 624.5 704" fill="none" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.2"/>
+    </g>
+
+    <!-- Shell molded top specular edge & warm bottom inner lip -->
+    <use href="#shell-shape" fill="none" stroke="url(#shell-top-edge)" stroke-width="3"/>
+    <use href="#shell-shape" fill="none" stroke="url(#shell-bottom-edge)" stroke-width="3"/>
+  </g>
+
+  <!-- 4. Recessed dark tape window + crisp bottom catchlight -->
+  <rect x="340" y="533" width="344" height="112" rx="56" ry="56"
+        fill="none" stroke="url(#window-catchlight)" stroke-width="2"/>
+  <g clip-path="url(#window-clip)">
+    <use href="#window-shape" fill="url(#window-grad)" filter="url(#window-inner-shadow)"/>
+    <!-- Subtle dark magnetic spool flanges inside the window -->
+    <circle cx="426" cy="588" r="46" fill="none" stroke="#FFF9EC" stroke-opacity="0.055" stroke-width="2"/>
+    <circle cx="598" cy="588" r="46" fill="none" stroke="#FFF9EC" stroke-opacity="0.055" stroke-width="2"/>
+    <!-- Subtle inner recessed well lip -->
+    <use href="#window-shape" fill="none" stroke="#000000" stroke-opacity="0.55" stroke-width="2"/>
+    <!-- Two razor-sharp warm-cream reel hubs with 6-tooth sprockets -->
+    <g filter="url(#hub-shadow)">
+      <use href="#reel-hub" transform="translate(426, 588)"/>
+      <use href="#reel-hub" transform="translate(598, 588)"/>
+    </g>
+  </g>
+</svg>

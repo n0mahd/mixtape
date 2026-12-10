@@ -110,7 +110,7 @@ jobs:
 
           iconset="$stage/icon.iconset"
           mkdir -p "$iconset"
-          src_icon="crates/mixtape-web/static/icon-512.png"
+          src_icon="desktop/icons/icon-macos-1024.png"
           sips -z 16 16     "$src_icon" --out "$iconset/icon_16x16.png" >/dev/null
           sips -z 32 32     "$src_icon" --out "$iconset/icon_16x16@2x.png" >/dev/null
           sips -z 32 32     "$src_icon" --out "$iconset/icon_32x32.png" >/dev/null
@@ -119,7 +119,8 @@ jobs:
           sips -z 256 256   "$src_icon" --out "$iconset/icon_128x128@2x.png" >/dev/null
           sips -z 256 256   "$src_icon" --out "$iconset/icon_256x256.png" >/dev/null
           sips -z 512 512   "$src_icon" --out "$iconset/icon_256x256@2x.png" >/dev/null
-          cp "$src_icon"                      "$iconset/icon_512x512.png"
+          sips -z 512 512   "$src_icon" --out "$iconset/icon_512x512.png" >/dev/null
+          cp "$src_icon"                      "$iconset/icon_512x512@2x.png"
           iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/icon.icns"
           chmod 644 "$bundle/Contents/Resources/icon.icns"
 
