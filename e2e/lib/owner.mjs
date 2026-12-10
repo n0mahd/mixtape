@@ -123,6 +123,24 @@ export async function signIn(page, world, next = "/") {
   await page.waitForURL((u) => !u.pathname.startsWith("/signin"));
 }
 
+/** Opens the mobile navigation drawer when on a phone viewport (<= 720px); no-op on desktop. */
+export async function openNav(page) {
+  const toggle = page.locator(".rail-toggle");
+  if (await toggle.isVisible()) {
+    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+    await expect(page.locator("#nav-rail")).toBeVisible();
+    await expect.poll(() => page.locator("#nav-rail").evaluate((el) => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(-1);
+  }
+}
+
+/** Closes the mobile navigation drawer when open on a phone viewport; no-op on desktop. */
+export async function closeNav(page) {
+  if ((await page.locator("html").getAttribute("data-nav-open")) === "true") {
+    await page.keyboard.press("Escape");
+    await expect(page.locator("html")).not.toHaveAttribute("data-nav-open", "true");
+  }
+}
+
 /**
  * Test with one world per spec file (serial), and `owner`: a page signed in with a fresh
  * passkey, with background sync on (the enrolment's check turns it on). Use

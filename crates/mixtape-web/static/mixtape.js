@@ -82,7 +82,70 @@
     });
   }
 
+  // Mobile collapsible left navigation drawer (<= 720px).
+  var mobileNavMQ = window.matchMedia ? window.matchMedia("(max-width: 720px)") : null;
+  function isMobileNav() {
+    return mobileNavMQ ? mobileNavMQ.matches : window.innerWidth <= 720;
+  }
+  function navIsOpen() {
+    return root.getAttribute("data-nav-open") === "true";
+  }
+  function syncNavInert() {
+    var rail = document.getElementById("nav-rail");
+    if (!rail) return;
+    var mobile = isMobileNav();
+    var open = navIsOpen();
+    var hidden = mobile && !open;
+    rail.inert = hidden;
+    if (hidden) rail.setAttribute("aria-hidden", "true");
+    else rail.removeAttribute("aria-hidden");
+    var bgInert = mobile && open;
+    document.querySelectorAll(".skip, .mobile-bar, #main").forEach(function (el) {
+      el.inert = bgInert;
+      if (bgInert) el.setAttribute("aria-hidden", "true");
+      else el.removeAttribute("aria-hidden");
+    });
+  }
+  function setNavOpen(open, restoreFocus) {
+    var shouldOpen = !!open && isMobileNav();
+    var wasOpen = navIsOpen();
+    if (shouldOpen) root.setAttribute("data-nav-open", "true");
+    else root.removeAttribute("data-nav-open");
+    var toggle = document.querySelector(".rail-toggle");
+    if (toggle) toggle.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+    syncNavInert();
+    if (shouldOpen && !wasOpen) {
+      var closeBtn = document.querySelector(".rail-close");
+      if (closeBtn) closeBtn.focus();
+    } else if (!shouldOpen && wasOpen) {
+      if (restoreFocus && toggle) toggle.focus();
+      document.dispatchEvent(new CustomEvent("mixtape:nav-close"));
+    }
+  }
+  if (mobileNavMQ) {
+    var onMobileMQ = function () {
+      if (!isMobileNav() && navIsOpen()) setNavOpen(false, false);
+      else syncNavInert();
+    };
+    if (mobileNavMQ.addEventListener) mobileNavMQ.addEventListener("change", onMobileMQ);
+    else if (mobileNavMQ.addListener) mobileNavMQ.addListener(onMobileMQ);
+  }
+
   document.addEventListener("click", function (event) {
+    var navToggle = event.target.closest(".rail-toggle");
+    if (navToggle) {
+      setNavOpen(!navIsOpen(), true);
+      return;
+    }
+    var navClose = event.target.closest("[data-nav-close]");
+    if (navClose) {
+      var insideRail = !!(document.activeElement && document.activeElement.closest && document.activeElement.closest("#nav-rail"));
+      setNavOpen(false, insideRail || navClose.classList.contains("rail-close"));
+      return;
+    }
+    if (navIsOpen() && event.target.closest("#nav-rail a[href]")) {
+      setNavOpen(false, false);
+    }
     var foldBtn = event.target.closest("[data-fold-toggle]");
     if (foldBtn) {
       var section = foldBtn.closest("[data-fold]");
@@ -371,7 +434,36 @@
       }
       return;
     }
+    if (event.key === "Tab" && navIsOpen()) {
+      var rail = document.getElementById("nav-rail");
+      if (rail) {
+        var focusables = Array.prototype.filter.call(
+          rail.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'),
+          function (el) { return el.offsetParent !== null; }
+        );
+        if (focusables.length > 0) {
+          var first = focusables[0];
+          var last = focusables[focusables.length - 1];
+          var cur = document.activeElement;
+          if (event.shiftKey) {
+            if (!rail.contains(cur) || cur === first) {
+              event.preventDefault();
+              last.focus();
+            }
+          } else if (!rail.contains(cur) || cur === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
+      }
+      return;
+    }
     if (event.key === "Escape") {
+      if (navIsOpen()) {
+        event.preventDefault();
+        setNavOpen(false, true);
+        return;
+      }
       var active = document.activeElement;
       if (active && active.matches && active.matches("[data-filter-list]") && active.value !== "") {
         active.value = "";
@@ -679,32 +771,19 @@
     });
   }
 
-  // Mobile nav overflow edge fade affordance: marks .rail .nav when icons scroll horizontally.
-  function syncNavOverflow() {
-    var nav = document.querySelector(".rail .nav");
-    if (!nav) return;
-    var left = nav.scrollLeft > 1;
-    var right = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 1;
-    if (left) nav.setAttribute("data-overflow-left", "");
-    else nav.removeAttribute("data-overflow-left");
-    if (right) nav.setAttribute("data-overflow-right", "");
-    else nav.removeAttribute("data-overflow-right");
-  }
-
   document.addEventListener("DOMContentLoaded", function () {
     applyTheme(currentTheme());
     settle(document);
-    var nav = document.querySelector(".rail .nav");
-    if (nav) {
-      var active = nav.querySelector("a.active");
-      if (active && nav.scrollWidth > nav.clientWidth + 1 && active.scrollIntoView) {
-        active.scrollIntoView({ inline: "nearest", block: "nearest" });
-      }
-      syncNavOverflow();
-      nav.addEventListener("scroll", syncNavOverflow, { passive: true });
-      window.addEventListener("resize", syncNavOverflow, { passive: true });
-    }
+    syncNavInert();
   });
+  window.addEventListener("pageshow", function () {
+    if (navIsOpen()) setNavOpen(false, false);
+    else syncNavInert();
+  });
+  window.addEventListener("resize", function () {
+    if (!isMobileNav() && navIsOpen()) setNavOpen(false, false);
+    else syncNavInert();
+  }, { passive: true });
 })();
 
 // Clipboard copy buttons: [data-copy="literal"] and [data-copy-from="#target"].
@@ -1119,6 +1198,7 @@
       if (Date.now() < interactionUntil) return true;
       if (isFocusedEditable()) return true;
       if (document.documentElement.hasAttribute("data-saving")) return true;
+      if (document.documentElement.getAttribute("data-nav-open") === "true") return true;
       if (document.querySelector("dialog[open]")) return true;
       if (document.querySelector("[data-handoff], [data-sending], [data-delegation-unlock]:disabled")) return true;
       if (document.querySelector('form[aria-busy="true"], form[data-busy] button[type="submit"]:disabled')) return true;
@@ -1359,6 +1439,22 @@
       window.setTimeout(function () {
         if (pendingRefresh && !isBlocked()) scheduleRefresh();
       }, 0);
+    });
+
+    // If a refresh waited while the mobile navigation drawer was open, resume once any
+    // closing click interaction guard has elapsed.
+    document.addEventListener("mixtape:nav-close", function () {
+      if (!pendingRefresh || dirty || navigating || document.hidden) return;
+      var wait = interactionUntil - Date.now();
+      if (wait > 0) {
+        cancelReload();
+        reloadTimer = window.setTimeout(function () {
+          reloadTimer = 0;
+          if (pendingRefresh && !isBlocked()) scheduleRefresh();
+        }, wait + 20);
+      } else if (!isBlocked()) {
+        scheduleRefresh();
+      }
     });
 
     window.addEventListener("blur", function () {

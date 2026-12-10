@@ -3,7 +3,7 @@
 // with a visible focus ring; an edit is saved and a
 // passkey sign-in started without a pointer. Every nav item and icon button has a name.
 
-import { test, expect, shot } from "../../lib/owner.mjs";
+import { test, expect, shot, openNav, closeNav } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import { SCREENS, settle, strangerPage, screensSeed } from "../../lib/screens.mjs";
 
@@ -71,6 +71,17 @@ async function tabJourney(owner) {
   expect(skip.ring).toBe(true);
   await shot(owner, "skip link focused");
 
+  const phone = (owner.viewportSize()?.width ?? 1280) <= 720;
+  if (phone) {
+    // Tab reaches the mobile drawer toggle; Enter opens the full left drawer.
+    await owner.keyboard.press("Tab");
+    const toggle = await focused(owner);
+    expect(toggle.text).toBe("Open navigation");
+    expect(toggle.ring).toBe(true);
+    await owner.keyboard.press("Enter");
+    await expect(owner.locator("html")).toHaveAttribute("data-nav-open", "true");
+  }
+
   // Every section's link takes focus in order, each with a ring.
   const stops = await tabTo(owner, (f) => f.inNav && f.href === "/machines");
   for (const name of SECTIONS) {
@@ -80,17 +91,45 @@ async function tabJourney(owner) {
   }
   await shot(owner, "nav link focused");
 
-  // The page's own controls follow: the scope picker and the filter.
-  const main = await tabTo(owner, (f) => f.inMain);
-  expect(main.at(-1).ring).toBe(true);
-  // The appearance switch in the rail is on the way, each button with a ring (on a phone
-  // it is in Settings instead, so the top bar keeps room for its links).
-  const phone = (owner.viewportSize()?.width ?? 1280) <= 720;
-  for (const name of phone ? [] : ["System theme", "Light theme", "Dark theme"]) {
-    const stop = [...stops, ...main].find((s) => s.inNav && s.text === name);
+  // The appearance switch in the rail is on the way, each button with a ring.
+  const themeStops = await tabTo(owner, (f) => f.inNav && f.text === "Dark theme");
+  for (const name of ["System theme", "Light theme", "Dark theme"]) {
+    const stop = [...stops, ...themeStops].find((s) => s.inNav && s.text === name);
     expect(stop, `${name} is reachable by Tab`).toBeTruthy();
     expect(stop.ring, `${name} shows a focus ring`).toBe(true);
   }
+
+  if (phone) {
+    // While the drawer is open, background landmarks are inert and hidden from AT, and Tab
+    // stays inside #nav-rail instead of leaking into .skip, .mobile-bar, or #main.
+    for (const sel of [".skip", ".mobile-bar", "#main"]) {
+      await expect(owner.locator(sel), `${sel} is inert while drawer open`).toHaveJSProperty("inert", true);
+      await expect(owner.locator(sel), `${sel} is aria-hidden while drawer open`).toHaveAttribute("aria-hidden", "true");
+    }
+    await expect(owner.locator("#nav-rail")).toHaveJSProperty("inert", false);
+    await expect(owner.locator("#nav-rail")).not.toHaveAttribute("aria-hidden", "true");
+
+    await owner.keyboard.press("Tab");
+    const wrapped = await focused(owner);
+    expect(wrapped.inNav, `Tab past end of open drawer stays inside #nav-rail (got ${wrapped.tag} "${wrapped.text}")`).toBe(true);
+    expect(wrapped.inMain).toBe(false);
+
+    // Escape closes the mobile drawer and returns focus to the toggle; background inertness
+    // clears cleanly while the collapsed drawer becomes inert, so Tab lands directly in main.
+    await owner.keyboard.press("Escape");
+    await expect(owner.locator("html")).not.toHaveAttribute("data-nav-open", "true");
+    expect((await focused(owner)).text).toBe("Open navigation");
+    for (const sel of [".skip", ".mobile-bar", "#main"]) {
+      await expect(owner.locator(sel), `${sel} clears inert on close`).toHaveJSProperty("inert", false);
+      await expect(owner.locator(sel), `${sel} clears aria-hidden on close`).not.toHaveAttribute("aria-hidden", "true");
+    }
+    await expect(owner.locator("#nav-rail")).toHaveJSProperty("inert", true);
+    await expect(owner.locator("#nav-rail")).toHaveAttribute("aria-hidden", "true");
+  }
+
+  // The page's own controls follow: the scope picker and the filter.
+  const main = await tabTo(owner, (f) => f.inMain);
+  expect(main.at(-1).ring).toBe(true);
   await shot(owner, "first control in main focused");
   await tabTo(owner, (f) => f.inMain && f.tag === "input");
   await shot(owner, "filter focused");
@@ -166,9 +205,11 @@ test("every nav item and icon button has an accessible name", async ({ owner }) 
 
 test("Settings and sign-out can be reached from every page", async ({ owner }) => {
   await owner.goto("/skills");
+  await openNav(owner);
   await shot(owner, "skills");
   await expect(owner.getByRole("link", { name: /Settings/ })).toBeVisible();
   await expect(owner.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+  await closeNav(owner);
 });
 
 test("an (i) opens by keyboard, one at a time, closes on Escape, and stays on screen at 390px", async ({ owner }, info) => {
@@ -207,6 +248,69 @@ test("an (i) opens by keyboard, one at a time, closes on Escape, and stays on sc
       await expect(pop).toBeVisible();
       await owner.locator("h1").click();
       await expect(pop).toBeHidden();
+    }
+  } finally {
+    await owner.setViewportSize(full);
+  }
+});
+
+test("mobile drawer makes background inert while open, traps Tab inside #nav-rail, and clears on close or desktop widen", async ({ owner }, info) => {
+  const full = info.project.use.viewport;
+  try {
+    await owner.setViewportSize({ width: 390, height: 844 });
+    await owner.goto("/skills");
+    await settle(owner);
+
+    const bg = [".skip", ".mobile-bar", "#main"];
+    const rail = owner.locator("#nav-rail");
+    const toggle = owner.locator(".rail-toggle");
+
+    // Collapsed on phone: drawer is inert, background is active.
+    await expect(rail).toHaveJSProperty("inert", true);
+    await expect(rail).toHaveAttribute("aria-hidden", "true");
+    for (const sel of bg) {
+      await expect(owner.locator(sel)).toHaveJSProperty("inert", false);
+      await expect(owner.locator(sel)).not.toHaveAttribute("aria-hidden", "true");
+    }
+
+    // Open drawer by keyboard: background becomes inert/aria-hidden, Tab stays in #nav-rail.
+    await toggle.focus();
+    await owner.keyboard.press("Enter");
+    await expect(owner.locator("html")).toHaveAttribute("data-nav-open", "true");
+    await expect(rail).toHaveJSProperty("inert", false);
+    await expect(rail).not.toHaveAttribute("aria-hidden", "true");
+    for (const sel of bg) {
+      await expect(owner.locator(sel)).toHaveJSProperty("inert", true);
+      await expect(owner.locator(sel)).toHaveAttribute("aria-hidden", "true");
+    }
+    for (let i = 0; i < 20; i++) {
+      await owner.keyboard.press("Tab");
+      const f = await focused(owner);
+      expect(f.inNav, `Tab step ${i + 1} stays inside #nav-rail (got ${f.tag} "${f.text}")`).toBe(true);
+      expect(f.inMain).toBe(false);
+    }
+
+    // Close drawer: background clears inert/aria-hidden cleanly and focus returns to toggle.
+    await owner.keyboard.press("Escape");
+    await expect(owner.locator("html")).not.toHaveAttribute("data-nav-open", "true");
+    await expect(toggle).toBeFocused();
+    await expect(rail).toHaveJSProperty("inert", true);
+    await expect(rail).toHaveAttribute("aria-hidden", "true");
+    for (const sel of bg) {
+      await expect(owner.locator(sel)).toHaveJSProperty("inert", false);
+      await expect(owner.locator(sel)).not.toHaveAttribute("aria-hidden", "true");
+    }
+
+    // Widening above 720px while open closes the drawer and clears inert/aria-hidden everywhere.
+    await toggle.click();
+    await expect(owner.locator("html")).toHaveAttribute("data-nav-open", "true");
+    await owner.setViewportSize({ width: 1280, height: 900 });
+    await expect(owner.locator("html")).not.toHaveAttribute("data-nav-open", "true");
+    await expect(rail).toHaveJSProperty("inert", false);
+    await expect(rail).not.toHaveAttribute("aria-hidden", "true");
+    for (const sel of bg) {
+      await expect(owner.locator(sel)).toHaveJSProperty("inert", false);
+      await expect(owner.locator(sel)).not.toHaveAttribute("aria-hidden", "true");
     }
   } finally {
     await owner.setViewportSize(full);

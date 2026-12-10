@@ -24,6 +24,13 @@ Add a second passkey, such as your phone or a security key, so losing one doesn'
 Add a passkeyiAdd a backup passkey on your phone, laptop, or security key so losing one device won't lock you out.Backup device or security key
 Name the new passkey
 Add a passkey
+Sensitive-action verificationiHow long one passkey tap covers sensitive actions such as adding or removing passkeys, creating CLI tokens, changing MCP secrets, or enabling cookie sync. Shortening takes effect right away; lengthening asks for your passkey.
+Applies across your browser and Mixtape Desktop. Signing a new mxtp build or passkey list still uses a hardware passkey signature.
+Sensitive-action verification window
+Always ask1 hour8 hours24 hours7 days
+Save
+Unlocked for sensitive actions (1d left)
+Lock now
 Sign out everywhereiEnds every passkey session, this one too. Each browser signs in again with a passkey.
 Sign out all
 IIICLI tokens0
@@ -36,8 +43,12 @@ CookiesOff
 Sync browser sign-insOffiCopies the sign-in cookies of sites you allow from a machine that shares sign-ins to your agent machines' browsers, encrypted on the hub. Each sharing machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.
 ArtifactsOff
 ArtifactsOffiPublish HTML and Markdown pages from the hub, keep their versions, and share them. Off hides every artifact page and stops serving them; nothing is deleted.
-Public listener[masked]
-Share links[masked]
+Public servingiRuns a separate local listener on loopback (127.0.0.1) behind your reverse proxy or tunnel. It serves only public artifacts and share links — never the hub, its pages, or cookies.
+[masked]
+Listener address
+Share-link address (optional)
+Stays on loopback (127.0.0.1) behind your reverse proxy or tunnel and never serves the hub or cookies. Custom domains work without a share-link address.
+Turn on public listener
 Storage0 B of 5.4 GB (0%)
 IVGateway use0
 No tool calls yet

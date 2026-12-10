@@ -3,7 +3,8 @@ MCP
 Activity log
 Mixtape connects your agents to your MCP tools through one shared hub endpoint while keeping API keys on the hub.
 Shared hub endpoint: [masked] Copy
-Terminal command: mxtp mcp-proxy all Copy
+Advanced / CLI
+Terminal proxy command: mxtp mcp-proxy all Copy
 SecretsiEncrypted on the hub and never committed to git. Store API keys, tokens or sensitive env vars here, then reference one as {secret:name}. Plain non-secret env vars go directly in a server's Env field.0
 Add secret
 Name
@@ -14,7 +15,8 @@ IIn Mixtape0
 iOnPending syncSkippedProblemNot for this agent
 Add a server
 No MCP servers in Mixtape yetHow to add one
-Add one here, import one from below, or write it in mcp.toml in your knowledge repo:
+Add a local, remote, or hub server with Add a server above, or import one from your agents below.
+Config file example
 mcp.toml
 version = 1
 [servers.browser]

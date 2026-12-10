@@ -38,7 +38,7 @@
 - The Keys button is shown disabled: keys arrive with the gateway.
 
 ## How to get to it (owner's view)
-Rail **MCP** (also in the phone top bar). Signed in: **Add a server** in the In Mixtape
+Rail **MCP** (on phones, inside the collapsible left drawer). Signed in: **Add a server** in the In Mixtape
 header, or open a row for **Edit** / **Remove** (then **Remove** in its confirm), or open an
 Outside Mixtape row for **Import**. The form's agents choice is one segmented control
 (Every agent / Only / All except) over the agent checkboxes.

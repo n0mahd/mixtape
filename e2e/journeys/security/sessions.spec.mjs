@@ -5,7 +5,7 @@
 
 import crypto from "node:crypto";
 import http from "node:http";
-import { test, expect, shot, signIn } from "../../lib/owner.mjs";
+import { test, expect, shot, signIn, openNav, closeNav } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import { form, ownerSecrets, pairCodeFromUi, pairedMachine, request, unmaskCsrf } from "../../lib/security.mjs";
 
@@ -189,12 +189,15 @@ test("a cross-site form in the owner's own browser can't write", async ({ owner,
 
 test("the owner can find Sign out on every width", async ({ owner }) => {
   await owner.goto("/skills");
+  await openNav(owner);
   await expect(owner.getByRole("button", { name: "Sign out", exact: true })).toBeVisible({ timeout: 3000 });
+  await closeNav(owner);
 });
 
 test("signing out ends the session: the old cookie replayed is refused", async ({ owner, world }) => {
   const { cookie, csrf } = await ownerSecrets(owner);
   await owner.goto("/settings");
+  await openNav(owner);
   const out = owner.waitForResponse((r) => r.url().endsWith("/auth/signout"));
   await owner.getByRole("button", { name: "Sign out", exact: true }).click();
   const cleared = await (await out).headerValue("set-cookie");

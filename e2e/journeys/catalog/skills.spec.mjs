@@ -3,7 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { test, expect, shot, allowConsole } from "../../lib/owner.mjs";
+import { test, expect, shot, allowConsole, openNav, closeNav } from "../../lib/owner.mjs";
 import { git } from "../../lib/world.mjs";
 import {
   SNAPSHOT_TTL_MS,
@@ -22,7 +22,8 @@ const rowNames = (page, section) => page.locator(`section#${section} .row-name`)
 
 test("the list shows every global skill, and the filter narrows it", async ({ owner }) => {
   await owner.goto("/");
-  await owner.getByRole("link", { name: "Skills" }).first().click();
+  await openNav(owner);
+  await owner.locator("nav.rail").getByRole("link", { name: "Skills" }).click();
   await expect(owner.getByRole("heading", { level: 1, name: "Skills" })).toBeVisible();
   await expect(owner.locator(".title-totals")).toContainText("3 skills");
   await expect(rowNames(owner, "global")).toHaveCount(3);
@@ -69,7 +70,9 @@ test("Showing picks a project's skills; non-switchable machine renders as muted 
   await expect(rowNames(owner, "global")).toHaveCount(3);
   await expect(owner.locator(".title-totals")).toContainText("4 skills");
   // Scoped sections keep the project as the owner moves between them.
+  await openNav(owner);
   await expect(owner.getByRole("link", { name: "Instructions" }).first()).toHaveAttribute("href", "/instructions?scope=shop");
+  await closeNav(owner);
   await shot(owner, "skills for shop");
 
   const stock = owner.locator('li[data-row="shop/stock"] > details.row');

@@ -1,10 +1,10 @@
-// The System / Light / Dark switch, in the rail on wider screens and in Settings on phones
-// (documents/design.md): pressing one marks it
+// The System / Light / Dark switch, in the rail (and collapsible left drawer on phones,
+// plus Settings on phones, documents/design.md): pressing one marks it
 // pressed and sets data-theme on <html> (System removes it and follows the device), the
 // choice survives a reload and other pages (localStorage mixtape.theme), and the page really
 // changes colour: the ground is warm in light, near-black in dark.
 
-import { test, expect, shot } from "../../lib/owner.mjs";
+import { test, expect, shot, openNav, closeNav } from "../../lib/owner.mjs";
 import { settle, screensSeed } from "../../lib/screens.mjs";
 
 test.use({ worldOptions: { purpose: "visual", seedWith: screensSeed } });
@@ -12,14 +12,11 @@ test.use({ worldOptions: { purpose: "visual", seedWith: screensSeed } });
 const STONE = "rgb(245, 242, 235)"; // --ground light, #F5F2EB
 const GRAPHITE = "rgb(13, 12, 16)"; // --ground dark, #0D0C10
 
-/** The switch's button that can be pressed here: the rail's, or Settings' on a phone. */
-const pick = (page, mode) => page.locator(`[data-theme-pick="${mode.toLowerCase()}"]:visible`);
-/** On a phone the switch is in Settings: go there before pressing it. */
+/** The switch's button inside the rail (visible directly on desktop, or in the open drawer on phones). */
+const pick = (page, mode) => page.locator(`.rail [data-theme-pick="${mode.toLowerCase()}"]:visible`);
+/** Opens the mobile drawer on phones so the rail's theme switch is interactive. */
 const toSwitch = async (page) => {
-  if ((page.viewportSize()?.width ?? 1280) <= 720) {
-    await page.goto("/settings");
-    await settle(page);
-  }
+  await openNav(page);
 };
 const ground = (page) => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
 const ink = (page) => page.evaluate(() => getComputedStyle(document.body).color);
@@ -93,13 +90,14 @@ test("the theme switch is reachable and named on every width", async ({ owner },
       await owner.setViewportSize({ width, height: 800 });
       await owner.goto("/");
       await toSwitch(owner);
-      const group = owner.getByRole("group", { name: "Appearance" }).locator("visible=true");
+      const group = owner.locator(".rail").getByRole("group", { name: "Appearance" });
       await expect(group).toBeVisible();
       for (const mode of ["System", "Light", "Dark"]) await expect(pick(owner, mode)).toBeVisible();
       await pick(owner, "Dark").click();
       expect(await ground(owner)).toBe(GRAPHITE);
       await shot(owner, `dark at ${width}px`);
       await pick(owner, "System").click();
+      await closeNav(owner);
     }
   } finally {
     await owner.setViewportSize(full);

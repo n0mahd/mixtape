@@ -33,7 +33,7 @@ const ALWAYS = [
   { sel: ".theme-switch", check: (s) => s.display === "grid", what: "the System / Light / Dark switch is in the side banner" },
   { sel: ".nav a", check: (s) => /flex/.test(s.display) && s.textTransform === "none" && /linear-gradient/.test(s.backgroundImage), what: "nav links are beveled hardware keys" },
   { sel: ".nav .stripe-skills", check: (s) => s.width === "12px" && s.display === "block", what: "section keys carry their 12px stripe lamp" },
-  { sel: ".brand-word", check: (s) => SLAB(s) && s.color === "rgb(22, 22, 26)", what: "the brand wordmark is the ink slab on light plate" },
+  { sel: ".rail .brand-word", check: (s) => SLAB(s) && s.color === "rgb(22, 22, 26)", what: "the brand wordmark is the ink slab on light plate" },
 ];
 const WHEN_PRESENT = [
   { sel: ".masthead h1:not(.detail-title)", check: (s) => s.fontSize === "24px" && SLAB(s) && s.textTransform === "uppercase", what: "section masthead title is a 24px uppercase Alfa Slab One h1" },

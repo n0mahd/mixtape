@@ -241,7 +241,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
 a:hover { color: var(--accent-deep); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.skip { position: absolute; left: -999px; top: 8px; background: var(--ink); color: var(--ground); padding: 8px 14px; border-radius: var(--rad-sm); z-index: 20; }
+.skip { position: absolute; left: -999px; top: 8px; background: var(--ink); color: var(--ground); padding: 8px 14px; border-radius: var(--rad-sm); z-index: 65; }
 .skip:focus { left: 8px; }
 .mono { font-family: var(--mono); font-size: 12px; }
 .muted { color: var(--muted); }
@@ -251,7 +251,7 @@ a:hover { color: var(--accent-deep); }
 
 /* The cassette trim: the five brand cassette colours, 3px along the top edge of every page. */
 body::before {
-  content: ""; position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 40; pointer-events: none;
+  content: ""; position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 70; pointer-events: none;
   background: linear-gradient(90deg,
     var(--brand-1) 0 20%, var(--brand-2) 20% 40%, var(--brand-3) 40% 60%,
     var(--brand-4) 60% 80%, var(--brand-5) 80% 100%);
@@ -269,6 +269,7 @@ body::before {
 /* ------------------------------------------------------------ frame and side banner */
 
 .frame { display: flex; flex-direction: row; min-height: calc(100vh - 3px); }
+.mobile-bar, .rail-backdrop, .rail-close { display: none; }
 .rail {
   flex: 0 0 var(--rail-w); width: var(--rail-w);
   position: sticky; top: 3px; height: calc(100vh - 3px); overflow-y: auto; z-index: 30;
@@ -1259,73 +1260,86 @@ form.row.static { margin: 0; }
 }
 @media (max-width: 720px) {
   .frame { flex-direction: column; }
-  .rail {
-    flex: none; width: 100%; height: auto;
-    border-right: 0; border-bottom: 1px solid var(--nav-bezel);
+  html.js { scrollbar-gutter: stable; }
+  html.js .mobile-bar {
+    display: flex; align-items: center; gap: 10px;
+    position: sticky; top: 3px; z-index: 30;
+    height: 48px; padding: 0 12px;
+    background: var(--nav-plate); color: var(--ink);
+    border-bottom: 1px solid var(--nav-bezel);
     box-shadow: inset 0 1px 0 var(--bevel), 0 1px 4px rgba(0, 0, 0, 0.06);
-    overflow: hidden;
   }
-  .rail-inner { flex-direction: row; align-items: center; min-height: 0; padding: 0 6px; gap: 3px; height: 48px; }
-  .rail-head { flex: none; border-bottom: 0; padding: 0; }
-  .brand-mark { width: 24px; height: 24px; }
-  .brand-word, .rail .live-pill, .rail [data-install] { display: none; }
-  .rail .brand { min-width: 32px; height: 46px; padding: 0; justify-content: center; }
-  .rail .rail-foot {
-    flex: none; margin-top: 0; padding-top: 0; border-top: 0; margin-left: 0;
-    flex-direction: row; align-items: center; gap: 2px;
+  .mobile-bar .brand { gap: 8px; padding: 2px 0; min-width: 0; }
+  .mobile-bar .brand-mark { width: 24px; height: 24px; }
+  .mobile-bar .brand-word { font-size: 16px; }
+  .rail-toggle {
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+    width: 36px; height: 34px; padding: 0;
+    background: var(--key-bg); color: var(--ink);
+    border: 1px solid var(--key-border); border-radius: var(--rad-xs);
+    box-shadow: var(--key-shadow); cursor: pointer;
+    transition: background 0.1s, border-color 0.1s, transform 0.08s, box-shadow 0.08s;
   }
-  /* On a phone the appearance switch lives in Settings, so every top-bar target stays wide. */
-  .rail .theme-switch { display: none; }
-  .rail .foot-form { display: inline-flex; width: auto; }
-  .rail .foot-link, .rail .foot-button {
-    width: auto; height: 44px; min-width: 36px; padding: 0 4px; flex-direction: column; justify-content: center; gap: 2px;
-    background: transparent; border-color: transparent; box-shadow: none; color: var(--muted); font-weight: 500;
+  .rail-toggle:hover { background: var(--key-bg-hover); border-color: var(--key-border-hover); color: var(--ink); }
+  .rail-toggle:active, .rail-toggle[aria-expanded="true"] {
+    background: var(--key-active-bg); box-shadow: var(--key-active-shadow); transform: translateY(1px);
   }
-  .rail .foot-link:hover, .rail .foot-button:hover {
-    background: var(--well); border-color: transparent; box-shadow: none; transform: none; color: var(--ink);
+  .mobile-sync, .mobile-signin {
+    margin-left: auto; flex: none;
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 30px; padding: 0 10px;
+    background: var(--key-bg); color: var(--ink); text-decoration: none;
+    border: 1px solid var(--key-border); border-radius: var(--rad-xs);
+    box-shadow: var(--key-shadow);
+    font-family: var(--ui); font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap;
+    transition: background 0.1s, border-color 0.1s, transform 0.08s, box-shadow 0.08s;
   }
-  .rail .foot-link.active {
-    background: var(--surface); border-color: var(--nav-bezel);
-    box-shadow: inset 0 1px 0 var(--bevel), 0 1px 2px rgba(0, 0, 0, 0.12);
-    transform: none; color: var(--ink);
+  .mobile-sync:hover, .mobile-signin:hover { background: var(--key-bg-hover); border-color: var(--key-border-hover); color: var(--ink); }
+  .mobile-sync:active, .mobile-signin:active { background: var(--key-active-bg); box-shadow: var(--key-active-shadow); transform: translateY(1px); }
+  html.js .rail-backdrop {
+    display: block; position: fixed; top: 3px; right: 0; bottom: 0; left: 0; z-index: 55;
+    background: rgba(13, 12, 16, 0.48);
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: opacity 200ms ease, visibility 0s linear 200ms;
   }
-  .nav {
-    flex-direction: row; align-items: center; flex: 1 1 auto; min-width: 0;
-    justify-content: flex-start; gap: 2px;
-    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
+  html.js[data-nav-open="true"] .rail-backdrop {
+    opacity: 1; visibility: visible; pointer-events: auto;
+    transition: opacity 200ms ease, visibility 0s;
   }
-  .nav::-webkit-scrollbar { display: none; }
-  .nav[data-overflow-right]:not([data-overflow-left]) {
-    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent);
-    mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent);
+  html.js .rail {
+    position: fixed; top: 3px; left: 0; bottom: 0;
+    width: 256px; max-width: 82vw; height: auto; flex: none; z-index: 60;
+    overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+    transform: translateX(-100%); visibility: hidden; pointer-events: none;
+    box-shadow: none;
+    transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s linear 200ms;
   }
-  .nav[data-overflow-left]:not([data-overflow-right]) {
-    -webkit-mask-image: linear-gradient(90deg, transparent, #000 18px);
-    mask-image: linear-gradient(90deg, transparent, #000 18px);
+  html.js[data-nav-open="true"] .rail {
+    transform: translateX(0); visibility: visible; pointer-events: auto;
+    box-shadow: inset 1px 0 0 var(--bevel), 6px 0 28px rgba(0, 0, 0, 0.32);
+    transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s;
   }
-  .nav[data-overflow-left][data-overflow-right] {
-    -webkit-mask-image: linear-gradient(90deg, transparent, #000 18px, #000 calc(100% - 18px), transparent);
-    mask-image: linear-gradient(90deg, transparent, #000 18px, #000 calc(100% - 18px), transparent);
+  html.js[data-nav-open="true"], html.js[data-nav-open="true"] body { overflow: hidden; }
+  html.js .rail-head { justify-content: space-between; gap: 8px; }
+  html.js .rail .brand { min-height: 32px; }
+  html.js .rail-close {
+    display: inline-flex; align-items: center; justify-content: center; flex: none; margin-left: auto;
+    width: 32px; height: 32px; padding: 0;
+    background: var(--key-bg); color: var(--ink);
+    border: 1px solid var(--key-border); border-radius: var(--rad-xs);
+    box-shadow: var(--key-shadow); cursor: pointer;
+    transition: background 0.1s, border-color 0.1s, transform 0.08s, box-shadow 0.08s;
   }
-  .nav li { flex: 1 0 auto; display: flex; align-items: center; justify-content: center; }
-  .nav li.nav-sep { margin-top: 0; padding-top: 0; border-top: 0; }
-  .nav a {
-    width: auto; height: 44px; min-width: 36px; padding: 0 5px; flex-direction: column; justify-content: center; gap: 3px;
-    background: transparent; border-color: transparent; box-shadow: none; color: var(--muted); font-weight: 500;
+  html.js .rail-close:hover { background: var(--key-bg-hover); border-color: var(--key-border-hover); color: var(--ink); }
+  html.js .rail-close:active { background: var(--key-active-bg); box-shadow: var(--key-active-shadow); transform: translateY(1px); }
+  .rail .nav a, .rail .foot-link, .rail .foot-button, .rail .live-pill { height: 36px; }
+  .rail .theme-switch { height: 34px; }
+  /* Graceful no-JS fallback: keep the full vertical rail accessible above main. */
+  html:not(.js) .rail {
+    position: static; flex: none; width: 100%; height: auto;
+    border-right: 0; border-bottom: 1px solid var(--nav-bezel); overflow: visible;
   }
-  .nav a:hover {
-    background: var(--well); border-color: transparent; box-shadow: none; transform: none; color: var(--ink);
-  }
-  .nav a.active {
-    background: var(--surface); border-color: var(--nav-bezel);
-    box-shadow: inset 0 1px 0 var(--bevel), 0 1px 2px rgba(0, 0, 0, 0.12);
-    transform: none; color: var(--ink); font-weight: 600;
-  }
-  .nav a:has(.stripe[class*="stripe-"]) .nav-icon, .nav .nav-icon { display: block; }
-  .stripe { width: 12px; height: 3px; order: 2; opacity: 1; }
-  .stripe:not([class*="stripe-"]) { display: block; opacity: 0; }
-  .rail .label { order: 3; display: block; font-size: 10px; }
+  html:not(.js) .rail-inner { min-height: 0; }
   main { padding: 14px 16px 40px; }
   .tiles, .tiles:has(> :nth-child(6)) { grid-template-columns: 1fr 1fr; gap: 10px; }
   .tile { padding: 14px; }
@@ -1372,21 +1386,6 @@ form.row.static { margin: 0; }
 @media (max-width: 640px) {
   .instr-go { display: none; }
 }
-@media (max-width: 520px) {
-  .rail-inner { padding: 0 3px; gap: 0; }
-  .rail .rail-foot { gap: 0; }
-  .rail .label { display: none; }
-  .nav { gap: 0; }
-  .nav a, .rail .foot-link, .rail .foot-button { min-width: 32px; height: 44px; padding: 0; }
-  .nav a { width: 100%; }
-}
-@media (max-width: 389px) {
-  /* Ten targets at least 32px wide fit at 320px; with Cookies + Artifacts enabled, .nav scrolls while Brand, Settings and Sign out stay pinned. */
-  .rail-inner { padding: 0; gap: 0; }
-  .nav { gap: 0; }
-  .rail .rail-foot { gap: 0; }
-  .nav a, .rail .foot-link, .rail .foot-button { min-width: 32px; padding: 0; }
-}
 
 /* Installed PWA window (Window Controls Overlay): leave titlebar clearance above the frame. */
 @media (display-mode: window-controls-overlay) {
@@ -1399,14 +1398,15 @@ form.row.static { margin: 0; }
 @media (display-mode: window-controls-overlay) and (max-width: 720px) {
   body { padding-top: 0; }
   body::before { display: none; }
-  .rail {
-    top: 0; height: auto;
-    padding-left: env(titlebar-area-x, 0px);
-    padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
-    min-height: env(titlebar-area-height, 44px);
+  html.js .mobile-bar {
+    top: 0;
+    padding-left: max(12px, env(titlebar-area-x, 0px));
+    padding-right: max(12px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)));
+    min-height: env(titlebar-area-height, 48px);
     -webkit-app-region: drag;
   }
-  .rail a, .rail button, .rail input, .rail .theme-switch { -webkit-app-region: no-drag; }
+  .mobile-bar a, .mobile-bar button { -webkit-app-region: no-drag; }
+  html.js .rail, html.js .rail-backdrop { top: 0; }
 }
 
 /* Appearance in Settings: shown on phones, where the compact top bar has no room for it. */
@@ -1889,7 +1889,8 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
   .button-ink:active, .button-plain:active, .tool:active, .tool.on, .mini:active, .edit-button:active, .icon-button:active,
-  .nav a:active, .nav a.active, .foot-link:active, .foot-link.active, .foot-button:active, .live-pill:active { transform: none; }
+  .nav a:active, .nav a.active, .foot-link:active, .foot-link.active, .foot-button:active, .live-pill:active,
+  .rail-toggle:active, .rail-toggle[aria-expanded="true"], .rail-close:active, .mobile-sync:active, .mobile-signin:active { transform: none; }
 }
 
 /* ---------------------------------------------------------------- artifacts */

@@ -3,7 +3,7 @@
 // each done through the real UI, and the checklist gone once all three are (decision
 // 0108). Starts signed out with no passkey, in the first-run window.
 
-import { test, expect, shot } from "../../lib/owner.mjs";
+import { test, expect, shot, openNav, closeNav } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import { pairMachine, updateCount } from "../../lib/distribute.mjs";
 
@@ -51,7 +51,9 @@ test("Get started leads a new hub through its steps and is gone once it is set u
   await pairMachine(owner, world, machine(world, "laptop"));
   await owner.goto("/");
   await expect(start, "gone once the hub is set up").toHaveCount(0);
+  await openNav(owner);
   await expect(owner.locator("nav.rail")).toBeVisible();
+  await closeNav(owner);
   await expect(owner.locator(".tiles .tile")).toHaveCount(5);
   expect((await auth.credentials())[0].signCount, "no tap after the first check").toBe(2);
   await shot(owner, "home once set up");
