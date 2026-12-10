@@ -6,25 +6,20 @@
 //! `*.after.*` files from the current output, then review the diff.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::PathBuf;
 
-use mixtape_core::kernel::HarnessKind::{self, Antigravity, Codex, OpenCode, Pi};
+use mixtape_core::kernel::HarnessKind::{self, Antigravity, Codex, OpenCode, Pi, T3};
 use mixtape_core::kernel::Slug;
 use mixtape_harness::Change;
 use mixtape_harness::mcp::{
-    ClaudePlugin, McpEntry, McpRender, claude_plugin, claude_user_servers, is_mixtape_plugin,
-    managed_servers, opencode_servers, render_mcp,
+    ClaudePlugin, Known, McpEntry, McpRender, claude_plugin, claude_user_servers, fingerprint,
+    is_mixtape_plugin, managed_servers, managed_servers_known, opencode_servers,
+    outside_servers_known, render_mcp, render_mcp_known,
 };
 
-fn fixture(path: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/mcp")
-        .join(path)
-}
+use super::common::{assert_golden, read as read_fixture, text, written};
 
 fn read(path: &str) -> Vec<u8> {
-    fs::read(fixture(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    read_fixture(&format!("mcp/{path}"))
 }
 
 fn entry(name: &str, command: &str, args: &[&str], env: &[(&str, &str)]) -> McpEntry {
@@ -62,15 +57,20 @@ fn render(kind: HarnessKind, current: Option<&[u8]>, servers: &[McpEntry]) -> Mc
     render_mcp(kind, current, servers, &none()).unwrap()
 }
 
-fn written(change: Change) -> Vec<u8> {
-    match change {
-        Change::Write(bytes) => bytes,
-        other => panic!("expected a write, got {other:?}"),
-    }
+fn render_known(
+    kind: HarnessKind,
+    current: Option<&[u8]>,
+    servers: &[McpEntry],
+    known: &Known,
+) -> McpRender {
+    render_mcp_known(kind, current, servers, &none(), known).unwrap()
 }
 
-fn text(bytes: &[u8]) -> &str {
-    std::str::from_utf8(bytes).unwrap()
+fn known_of(servers: &[McpEntry]) -> Known {
+    servers
+        .iter()
+        .map(|s| (s.name.to_string(), BTreeSet::from([fingerprint(s)])))
+        .collect()
 }
 
 struct Case {
@@ -109,10 +109,7 @@ fn golden_files_keep_the_owners_entries_and_report_the_same_name() {
         let out = render(case.kind, Some(&before), &wanted());
         assert_eq!(out.hand_made, ["github"], "{:?}", case.kind);
         let got = written(out.change);
-        if std::env::var_os("BLESS").is_some() {
-            fs::write(fixture(case.after), &got).unwrap();
-        }
-        assert_eq!(text(&got), text(&read(case.after)), "{}", case.after);
+        assert_golden(&format!("mcp/{}", case.after), &got);
         assert_eq!(
             managed_servers(case.kind, &got),
             ["cua-driver", "notes"],
@@ -336,7 +333,6 @@ fn hand_made_servers_elsewhere_are_listed() {
 
 #[test]
 fn codex_rewriting_its_file_drops_the_marks_and_mixtape_still_knows_its_tables() {
-    use mixtape_harness::mcp::{Known, fingerprint, render_mcp_known};
     let notes = entry(
         "notes",
         "notes-mcp",
@@ -345,15 +341,13 @@ fn codex_rewriting_its_file_drops_the_marks_and_mixtape_still_knows_its_tables()
     );
     // What `codex mcp add other` leaves of Mixtape's file (checked on Codex 0.172.0).
     let rewritten = "[mcp_servers.notes]\ncommand = \"notes-mcp\"\nargs = [\"--root\", \"/home/u/notes\"]\n\n[mcp_servers.notes.env]\nLEVEL = \"info\"\n\n[mcp_servers.other]\ncommand = \"/bin/true\"\n";
-    let known: Known = [("notes".to_owned(), [fingerprint(&notes)].into())].into();
-    let out = render_mcp_known(
+    let known = known_of(std::slice::from_ref(&notes));
+    let out = render_known(
         Codex,
         Some(rewritten.as_bytes()),
         std::slice::from_ref(&notes),
-        &none(),
         &known,
-    )
-    .unwrap();
+    );
     assert!(out.hand_made.is_empty(), "{:?}", out.hand_made);
     let got = written(out.change);
     let text = text(&got);
@@ -367,45 +361,33 @@ fn codex_rewriting_its_file_drops_the_marks_and_mixtape_still_knows_its_tables()
     );
     assert_eq!(managed_servers(Codex, &got), ["notes"]);
     assert_eq!(
-        render_mcp_known(
-            Codex,
-            Some(&got),
-            std::slice::from_ref(&notes),
-            &none(),
-            &known
-        )
-        .unwrap()
-        .change,
+        render_known(Codex, Some(&got), std::slice::from_ref(&notes), &known).change,
         Change::Unchanged
     );
     // Without the record it reads as the owner's.
-    let out = render_mcp_known(
+    let out = render_known(
         Codex,
         Some(rewritten.as_bytes()),
         std::slice::from_ref(&notes),
-        &none(),
         &Known::new(),
-    )
-    .unwrap();
+    );
     assert_eq!(out.hand_made, ["notes"]);
     // A setting the owner added (`enabled = false`) makes it theirs, even if listed.
     let disabled = rewritten.replace(
         "args = [\"--root\", \"/home/u/notes\"]\n",
         "args = [\"--root\", \"/home/u/notes\"]\nenabled = false\n",
     );
-    let out = render_mcp_known(
+    let out = render_known(
         Codex,
         Some(disabled.as_bytes()),
         std::slice::from_ref(&notes),
-        &none(),
         &known,
-    )
-    .unwrap();
+    );
     assert_eq!(out.hand_made, ["notes"]);
     assert_eq!(out.change, Change::Unchanged);
     // A table the owner changed after Codex's rewrite is theirs, even if listed.
     let changed = rewritten.replace("notes-mcp", "my-notes");
-    let out = render_mcp_known(Codex, Some(changed.as_bytes()), &[notes], &none(), &known).unwrap();
+    let out = render_known(Codex, Some(changed.as_bytes()), &[notes], &known);
     assert_eq!(out.hand_made, ["notes"]);
     assert_eq!(out.change, Change::Unchanged);
 }
@@ -480,35 +462,30 @@ fn builtin_mixtape_entry_renders_for_claude_opencode_and_pi() {
 
 #[test]
 fn t3_golden_lifecycle_known_adoption_leave_and_sorted_env() {
-    use mixtape_core::kernel::HarnessKind::T3;
-    use mixtape_harness::mcp::{Known, fingerprint, managed_servers_known, render_mcp_known};
-
     let before = read("t3/settings.before.json");
     let servers = wanted();
-    let out = render_mcp_known(T3, Some(&before), &servers, &none(), &Known::new()).unwrap();
+    let out = render_known(T3, Some(&before), &servers, &Known::new());
     assert_eq!(out.hand_made, ["github"]);
     let got = written(out.change);
-    if std::env::var_os("BLESS").is_some() {
-        fs::write(fixture("t3/settings.after.json"), &got).unwrap();
-    }
-    assert_eq!(text(&got), text(&read("t3/settings.after.json")));
+    assert_golden("mcp/t3/settings.after.json", &got);
     assert!(
         !text(&got).contains("mixtape:mcpServers"),
         "zero foreign keys in settings.json"
     );
 
-    let known: Known = servers
+    let managed: Vec<McpEntry> = servers
         .iter()
         .filter(|s| s.name.as_str() != "github")
-        .map(|s| (s.name.to_string(), BTreeSet::from([fingerprint(s)])))
+        .cloned()
         .collect();
+    let known = known_of(&managed);
     assert_eq!(
         managed_servers_known(T3, &got, &known),
         ["cua-driver", "notes"]
     );
 
     // Idempotent on its own output.
-    let again = render_mcp_known(T3, Some(&got), &servers, &none(), &known).unwrap();
+    let again = render_known(T3, Some(&got), &servers, &known);
     assert_eq!(again.change, Change::Unchanged);
     assert_eq!(again.hand_made, ["github"]);
 
@@ -516,8 +493,7 @@ fn t3_golden_lifecycle_known_adoption_leave_and_sorted_env() {
     let mut updated = servers.clone();
     updated[0].env.insert("AAA_FIRST".into(), "1".into());
     updated[0].env.insert("ZZZ_LAST".into(), "2".into());
-    let out = render_mcp_known(T3, Some(&got), &updated, &none(), &known).unwrap();
-    let upd_bytes = written(out.change);
+    let upd_bytes = written(render_known(T3, Some(&got), &updated, &known).change);
     let upd_json: serde_json::Value = serde_json::from_slice(&upd_bytes).unwrap();
     assert_eq!(
         upd_json["mcpServers"]["cua-driver"]["transport"]["env"],
@@ -539,19 +515,12 @@ fn t3_golden_lifecycle_known_adoption_leave_and_sorted_env() {
     assert_eq!(kept.change, Change::Unchanged);
 
     // Removing all desired servers removes only Mixtape's entries and restores `before`.
-    let back = written(
-        render_mcp_known(T3, Some(&got), &[], &none(), &known)
-            .unwrap()
-            .change,
-    );
+    let back = written(render_known(T3, Some(&got), &[], &known).change);
     assert_eq!(text(&back), text(&before));
 }
 
 #[test]
 fn t3_adopts_identical_entries_protects_divergent_and_handles_missing_and_invalid() {
-    use mixtape_core::kernel::HarnessKind::T3;
-    use mixtape_harness::mcp::{Known, fingerprint, render_mcp_known};
-
     // Adopting an already-configured identical entry (e.g. `mxtp mcp-proxy mixtape`) reports
     // zero hand_made conflicts and stays Unchanged when already canonical.
     let proxy = entry(
@@ -575,72 +544,49 @@ fn t3_adopts_identical_entries_protects_divergent_and_handles_missing_and_invali
         }
     });
     let existing_bytes = format!("{}\n", serde_json::to_string_pretty(&existing).unwrap());
-    let adopted = render_mcp_known(
+    let adopted = render_known(
         T3,
         Some(existing_bytes.as_bytes()),
         std::slice::from_ref(&proxy),
-        &none(),
         &Known::new(),
-    )
-    .unwrap();
+    );
     assert!(adopted.hand_made.is_empty(), "{:?}", adopted.hand_made);
     assert_eq!(adopted.change, Change::Unchanged);
 
     // A user-disabled entry or one with extra fields counts as hand_made even if in `known`.
     let disabled = existing_bytes.replace("\"enabled\": true", "\"enabled\": false");
-    let proxy_known: Known = [("mixtape".to_owned(), BTreeSet::from([fingerprint(&proxy)]))].into();
-    let out = render_mcp_known(
+    let proxy_known = known_of(std::slice::from_ref(&proxy));
+    let out = render_known(
         T3,
         Some(disabled.as_bytes()),
         std::slice::from_ref(&proxy),
-        &none(),
         &proxy_known,
-    )
-    .unwrap();
+    );
     assert_eq!(out.hand_made, ["mixtape"]);
     assert_eq!(out.change, Change::Unchanged);
 
     // Missing/empty files.
     assert_eq!(
-        render_mcp_known(T3, None, &[], &none(), &Known::new())
-            .unwrap()
-            .change,
+        render_known(T3, None, &[], &Known::new()).change,
         Change::Unchanged
     );
     assert_eq!(
-        render_mcp_known(T3, Some(b""), &[], &none(), &Known::new())
-            .unwrap()
-            .change,
+        render_known(T3, Some(b""), &[], &Known::new()).change,
         Change::Unchanged
     );
-    let created = written(
-        render_mcp_known(
-            T3,
-            None,
-            std::slice::from_ref(&proxy),
-            &none(),
-            &Known::new(),
-        )
-        .unwrap()
-        .change,
-    );
+    let created =
+        written(render_known(T3, None, std::slice::from_ref(&proxy), &Known::new()).change);
     assert_eq!(
-        render_mcp_known(
+        render_known(
             T3,
             Some(&created),
             std::slice::from_ref(&proxy),
-            &none(),
             &proxy_known
         )
-        .unwrap()
         .change,
         Change::Unchanged
     );
-    let emptied = written(
-        render_mcp_known(T3, Some(&created), &[], &none(), &proxy_known)
-            .unwrap()
-            .change,
-    );
+    let emptied = written(render_known(T3, Some(&created), &[], &proxy_known).change);
     assert_eq!(text(&emptied), "{}\n");
 
     // Invalid shapes refused.
@@ -687,15 +633,17 @@ fn t3_cua_settings(env: &serde_json::Value) -> String {
     )
 }
 
+fn canonical_cua_env() -> serde_json::Value {
+    serde_json::json!([
+        {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
+        {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
+    ])
+}
+
 #[test]
 fn t3_reserialized_sensitive_false_stays_owned_and_idempotent() {
-    use mixtape_core::kernel::HarnessKind::T3;
-    use mixtape_harness::mcp::{
-        Known, fingerprint, managed_servers_known, outside_servers_known, render_mcp_known,
-    };
-
     let srv = t3_cua_entry();
-    let known: Known = [("cua-driver".to_owned(), BTreeSet::from([fingerprint(&srv)]))].into();
+    let known = known_of(std::slice::from_ref(&srv));
     let reserialized = t3_cua_settings(&serde_json::json!([
         {"sensitive": false, "value": "0", "name": "CUA_TELEMETRY_ENABLED"},
         {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
@@ -711,42 +659,32 @@ fn t3_reserialized_sensitive_false_stays_owned_and_idempotent() {
         &known,
     );
     assert!(outside.is_empty(), "{outside:?}");
-    let out = render_mcp_known(
+    let out = render_known(
         T3,
         Some(reserialized.as_bytes()),
         std::slice::from_ref(&srv),
-        &none(),
         &known,
-    )
-    .unwrap();
+    );
     assert!(out.hand_made.is_empty(), "{:?}", out.hand_made);
     assert_eq!(out.change, Change::Unchanged);
 }
 
 #[test]
 fn t3_adopts_hand_fixed_two_key_env_without_conflict() {
-    use mixtape_core::kernel::HarnessKind::T3;
-    use mixtape_harness::mcp::{Known, fingerprint, render_mcp_known};
-
     let srv = t3_cua_entry();
-    let known: Known = [("cua-driver".to_owned(), BTreeSet::from([fingerprint(&srv)]))].into();
-    let canonical_env = serde_json::json!([
-        {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
-        {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
-    ]);
+    let known = known_of(std::slice::from_ref(&srv));
+    let canonical_env = canonical_cua_env();
     let hand_fixed = t3_cua_settings(&serde_json::json!([
         {"name": "CUA_TELEMETRY_ENABLED", "value": "0"},
         {"name": "LOG_LEVEL", "value": "warn"},
     ]));
     for rec in [Known::new(), known.clone()] {
-        let adopted = render_mcp_known(
+        let adopted = render_known(
             T3,
             Some(hand_fixed.as_bytes()),
             std::slice::from_ref(&srv),
-            &none(),
             &rec,
-        )
-        .unwrap();
+        );
         assert!(adopted.hand_made.is_empty(), "{:?}", adopted.hand_made);
         let bytes = written(adopted.change);
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -754,14 +692,7 @@ fn t3_adopts_hand_fixed_two_key_env_without_conflict() {
             parsed["mcpServers"]["cua-driver"]["transport"]["env"],
             canonical_env
         );
-        let idle = render_mcp_known(
-            T3,
-            Some(&bytes),
-            std::slice::from_ref(&srv),
-            &none(),
-            &known,
-        )
-        .unwrap();
+        let idle = render_known(T3, Some(&bytes), std::slice::from_ref(&srv), &known);
         assert!(idle.hand_made.is_empty(), "{:?}", idle.hand_made);
         assert_eq!(idle.change, Change::Unchanged);
     }
@@ -769,11 +700,8 @@ fn t3_adopts_hand_fixed_two_key_env_without_conflict() {
 
 #[test]
 fn t3_protects_owner_customized_sensitive_and_stored_env_vars() {
-    use mixtape_core::kernel::HarnessKind::T3;
-    use mixtape_harness::mcp::{Known, fingerprint, managed_servers_known, render_mcp_known};
-
     let srv = t3_cua_entry();
-    let known: Known = [("cua-driver".to_owned(), BTreeSet::from([fingerprint(&srv)]))].into();
+    let known = known_of(std::slice::from_ref(&srv));
     let customized_cases = [
         serde_json::json!([
             {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": true},
@@ -812,32 +740,24 @@ fn t3_protects_owner_customized_sensitive_and_stored_env_vars() {
             managed_servers_known(T3, custom.as_bytes(), &known).is_empty(),
             "customized entry must not count as managed: {custom}"
         );
-        let kept = render_mcp_known(
+        let kept = render_known(
             T3,
             Some(custom.as_bytes()),
             std::slice::from_ref(&srv),
-            &none(),
             &known,
-        )
-        .unwrap();
+        );
         assert_eq!(kept.hand_made, ["cua-driver"], "{custom}");
         assert_eq!(kept.change, Change::Unchanged, "{custom}");
-        let removed = render_mcp_known(T3, Some(custom.as_bytes()), &[], &none(), &known).unwrap();
+        let removed = render_known(T3, Some(custom.as_bytes()), &[], &known);
         assert_eq!(removed.change, Change::Unchanged, "{custom}");
     }
 }
 
 #[test]
 fn t3_self_heals_legacy_key_env_tracked_in_known() {
-    use mixtape_core::kernel::HarnessKind::T3;
-    use mixtape_harness::mcp::{Known, fingerprint, managed_servers_known, render_mcp_known};
-
     let srv = t3_cua_entry();
-    let known: Known = [("cua-driver".to_owned(), BTreeSet::from([fingerprint(&srv)]))].into();
-    let canonical_env = serde_json::json!([
-        {"name": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
-        {"name": "LOG_LEVEL", "value": "warn", "sensitive": false},
-    ]);
+    let known = known_of(std::slice::from_ref(&srv));
+    let canonical_env = canonical_cua_env();
     let legacy = t3_cua_settings(&serde_json::json!([
         {"key": "CUA_TELEMETRY_ENABLED", "value": "0"},
         {"key": "LOG_LEVEL", "value": "warn"},
@@ -846,14 +766,12 @@ fn t3_self_heals_legacy_key_env_tracked_in_known() {
         managed_servers_known(T3, legacy.as_bytes(), &known),
         ["cua-driver"]
     );
-    let healed = render_mcp_known(
+    let healed = render_known(
         T3,
         Some(legacy.as_bytes()),
         std::slice::from_ref(&srv),
-        &none(),
         &known,
-    )
-    .unwrap();
+    );
     assert!(healed.hand_made.is_empty(), "{:?}", healed.hand_made);
     let healed_bytes = written(healed.change);
     let healed_json: serde_json::Value = serde_json::from_slice(&healed_bytes).unwrap();
@@ -862,15 +780,7 @@ fn t3_self_heals_legacy_key_env_tracked_in_known() {
         canonical_env
     );
     assert_eq!(
-        render_mcp_known(
-            T3,
-            Some(&healed_bytes),
-            std::slice::from_ref(&srv),
-            &none(),
-            &known,
-        )
-        .unwrap()
-        .change,
+        render_known(T3, Some(&healed_bytes), std::slice::from_ref(&srv), &known).change,
         Change::Unchanged
     );
 
@@ -879,14 +789,12 @@ fn t3_self_heals_legacy_key_env_tracked_in_known() {
         {"key": "CUA_TELEMETRY_ENABLED", "value": "0", "sensitive": false},
         {"key": "LOG_LEVEL", "value": "warn"},
     ]));
-    let rejected = render_mcp_known(
+    let rejected = render_known(
         T3,
         Some(legacy_extra.as_bytes()),
         std::slice::from_ref(&srv),
-        &none(),
         &known,
-    )
-    .unwrap();
+    );
     assert_eq!(rejected.hand_made, ["cua-driver"]);
     assert_eq!(rejected.change, Change::Unchanged);
 }

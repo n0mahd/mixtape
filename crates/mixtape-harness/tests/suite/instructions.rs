@@ -2,8 +2,7 @@
 //! mxtp swap an agent's own file for the link or import, the merge format, Claude
 //! Code's AGENTS.md setting and Mixtape's block in `.git/info/exclude`.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mixtape_core::catalog::ClaudeAgentsMd;
 use mixtape_harness::Change;
@@ -14,17 +13,9 @@ use mixtape_harness::instructions::{
     read_claude_agents_md, without_imports_of,
 };
 
+use super::common::{assert_golden, p, read, written};
+
 const STORE: &str = "/srv/knowledge/AGENTS.md";
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
-}
-
-fn fixture(path: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(path)
-}
 
 fn codex(current: &str, global: &str) -> InstructionAction {
     plan_instruction_link(
@@ -166,19 +157,9 @@ fn import_lines_of_agents_md_are_dropped_from_a_merge() {
 
 #[test]
 fn claude_setting_golden_keeps_everything_else() {
-    let before = fs::read(fixture("claude/settings.before.json")).unwrap();
-    let Change::Write(out) =
-        claude_agents_md_setting(Some(&before), ClaudeAgentsMd::Alongside).unwrap()
-    else {
-        panic!("expected a write")
-    };
-    if std::env::var_os("BLESS").is_some() {
-        fs::write(fixture("claude/settings.agents-md.json"), &out).unwrap();
-    }
-    assert_eq!(
-        String::from_utf8(out.clone()).unwrap(),
-        fs::read_to_string(fixture("claude/settings.agents-md.json")).unwrap()
-    );
+    let before = read("claude/settings.before.json");
+    let out = written(claude_agents_md_setting(Some(&before), ClaudeAgentsMd::Alongside).unwrap());
+    assert_golden("claude/settings.agents-md.json", &out);
     assert_eq!(
         read_claude_agents_md(Some(&out)).as_deref(),
         Some("claude-md-and-agents-md")

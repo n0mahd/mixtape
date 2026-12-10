@@ -6,22 +6,16 @@
 //! files from the current output, then review the diff.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::PathBuf;
 
 use mixtape_core::kernel::HarnessKind::{self, ClaudeCode, Codex, Copilot, Gemini, OpenCode, Pi};
 use mixtape_harness::placement::Reach::{self, Home, Project};
 use mixtape_harness::switches::{SwitchOff, render_switches};
 use mixtape_harness::{Change, FormatError};
 
-fn fixture(path: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/switches")
-        .join(path)
-}
+use super::common::{assert_golden, read as read_fixture, text, written};
 
 fn read(path: &str) -> Vec<u8> {
-    fs::read(fixture(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    read_fixture(&format!("switches/{path}"))
 }
 
 /// Skills by name, each loaded from the folder it is linked into for Codex (the other
@@ -43,17 +37,6 @@ fn render(
     off: &[&str],
 ) -> Result<Change, FormatError> {
     render_switches(kind, reach, current, &skills(off))
-}
-
-fn written(change: Change) -> Vec<u8> {
-    match change {
-        Change::Write(bytes) => bytes,
-        other => panic!("expected a write, got {other:?}"),
-    }
-}
-
-fn text(bytes: &[u8]) -> &str {
-    std::str::from_utf8(bytes).unwrap()
 }
 
 /// The owner already has entries for `deploy` (off) and `legacy-context` (on): Mixtape
@@ -93,10 +76,7 @@ const CASES: [Case; 4] = [
 fn adding_matches_the_golden_files() {
     for case in CASES {
         let got = written(render(case.kind, Home, Some(&read(case.before)), &OFF).unwrap());
-        if std::env::var_os("BLESS").is_some() {
-            fs::write(fixture(case.after), &got).unwrap();
-        }
-        assert_eq!(text(&got), text(&read(case.after)), "{}", case.after);
+        assert_golden(&format!("switches/{}", case.after), &got);
     }
 }
 
@@ -546,11 +526,8 @@ const LISTED_OFF: [&str; 3] = ["deploy", "pdf-tools", "release-notes"];
 fn listed_formats_match_the_golden_files_and_round_trip() {
     for case in LISTED {
         let got = written(render(case.kind, Home, Some(&read(case.before)), &LISTED_OFF).unwrap());
-        if std::env::var_os("BLESS").is_some() {
-            fs::write(fixture(case.after), &got).unwrap();
-        }
+        assert_golden(&format!("switches/{}", case.after), &got);
         let after = read(case.after);
-        assert_eq!(text(&got), text(&after), "{}", case.after);
         assert_eq!(
             render(case.kind, Home, Some(&after), &LISTED_OFF).unwrap(),
             Change::Unchanged,

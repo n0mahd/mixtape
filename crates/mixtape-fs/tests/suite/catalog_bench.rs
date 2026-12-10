@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use mixtape_fs::{Sources, load_catalog};
 
+use super::common::write;
+
 const TARGET_BYTES: usize = 4 * 1024 * 1024;
 
 fn texts() -> Vec<String> {
@@ -50,11 +52,6 @@ fn texts() -> Vec<String> {
                 .collect::<Vec<_>>()
         })
         .collect()
-}
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
 }
 
 /// A store of about [`TARGET_BYTES`]: skills (a `SKILL.md`, a reference and a script),

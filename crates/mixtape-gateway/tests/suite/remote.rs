@@ -7,7 +7,6 @@
     reason = "test handlers and assertions"
 )]
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -18,6 +17,8 @@ use axum::routing::post;
 use mixtape_gateway::Gateway;
 use mixtape_gateway::parse;
 use mixtape_keystore::Secret;
+
+use super::common::{TOOLS_LIST as LIST, authed_headers, listen, post_authed, send};
 
 const KEY: &str = "test-key-not-real-0001";
 
@@ -67,13 +68,6 @@ async fn upstream(seen: Seen, headers: HeaderMap, body: Bytes) -> impl IntoRespo
         ],
         body,
     )
-}
-
-async fn listen(app: Router) -> SocketAddr {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    addr
 }
 
 struct World {
@@ -172,20 +166,10 @@ impl World {
         body: &str,
         extra: &[(&str, &str)],
     ) -> (StatusCode, HeaderMap, String) {
-        let mut h = HeaderMap::new();
-        h.insert(
-            "authorization",
-            format!("Bearer {}", self.token).parse().unwrap(),
-        );
-        h.insert("content-type", "application/json".parse().unwrap());
-        h.insert("cookie", "__Host-mixtape=abc".parse().unwrap());
-        for (k, v) in extra {
-            h.insert(
-                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                v.parse().unwrap(),
-            );
-        }
-        self.send(server, Method::POST, h, body).await
+        let mut headers = Vec::with_capacity(extra.len() + 1);
+        headers.push(("cookie", "__Host-mixtape=abc"));
+        headers.extend_from_slice(extra);
+        post_authed(&self.gw, &self.token, server, body, &headers).await
     }
 
     async fn send(
@@ -195,20 +179,7 @@ impl World {
         h: HeaderMap,
         body: &str,
     ) -> (StatusCode, HeaderMap, String) {
-        let res = self
-            .gw
-            .handle(server, m, h, Bytes::from(body.to_owned()))
-            .await;
-        let status = res.status();
-        let headers = res.headers().clone();
-        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (
-            status,
-            headers,
-            String::from_utf8_lossy(&bytes).into_owned(),
-        )
+        send(&self.gw, server, m, h, body).await
     }
 
     fn last_up(&self) -> (HeaderMap, String) {
@@ -217,11 +188,8 @@ impl World {
 }
 
 fn call(tool: &str) -> String {
-    format!(
-        r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{tool}","arguments":{{"q":"secret question"}}}}}}"#
-    )
+    super::common::tool_call(9, tool, &serde_json::json!({"q": "secret question"}))
 }
-const LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
 
 #[tokio::test]
 async fn a_token_is_needed_and_checked() {
@@ -403,13 +371,7 @@ async fn the_key_never_appears_outside_the_upstream_request() {
 }
 
 fn authed(w: &World) -> HeaderMap {
-    let mut h = HeaderMap::new();
-    h.insert(
-        "authorization",
-        format!("Bearer {}", w.token).parse().unwrap(),
-    );
-    h.insert("content-type", "application/json".parse().unwrap());
-    h
+    authed_headers(&w.token)
 }
 
 /// Only POST carries messages, checked in full; GET and DELETE pass only without a body;

@@ -27,6 +27,8 @@ pub mod review;
 pub mod skill_files;
 pub mod skill_folder;
 pub mod subagents;
+#[cfg(test)]
+pub(crate) mod test_util;
 
 pub use catalog::{load_catalog, load_catalog_with, parse_skill_frontmatter};
 pub use harness::{scan_harnesses, scan_projects};

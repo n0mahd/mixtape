@@ -5,20 +5,13 @@
 //! The expected `OpenCode` and Codex files were loaded by `OpenCode` 2.4.2 (`opencode debug
 //! agents`) and Codex 0.172.0 (`codex debug prompt-input`) in a throwaway home.
 
-use std::fs;
-use std::path::PathBuf;
-
 use mixtape_core::catalog::DefKind::{self, Agent, Command};
 use mixtape_harness::commands::{Format, Rendered, parse, render, to_store};
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/commands")
-        .join(name)
-}
+use super::common::{assert_golden, read_string};
 
 fn rendered(kind: DefKind, format: Format, name: &str) -> Rendered {
-    let text = fs::read_to_string(fixture(&format!("{name}.md"))).unwrap();
+    let text = read_string(&format!("commands/{name}.md"));
     render(kind, format, name, &parse(&text).unwrap())
 }
 
@@ -31,17 +24,7 @@ fn golden(kind: DefKind, format: Format, name: &str) {
     } else {
         "md"
     };
-    let path = fixture(&format!("{name}.{}.{ext}", format.id()));
-    if std::env::var_os("BLESS").is_some() {
-        fs::write(&path, &bytes).unwrap();
-    }
-    let want = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert_eq!(
-        String::from_utf8_lossy(&bytes),
-        String::from_utf8_lossy(&want),
-        "{}",
-        path.display()
-    );
+    assert_golden(&format!("commands/{name}.{}.{ext}", format.id()), &bytes);
 }
 
 #[test]
@@ -108,7 +91,7 @@ fn what_mixtape_wrote_comes_back_as_the_store_file_minus_what_it_dropped() {
         } else {
             "md"
         };
-        let text = fs::read_to_string(fixture(&format!("{name}.{}.{ext}", format.id()))).unwrap();
+        let text = read_string(&format!("commands/{name}.{}.{ext}", format.id()));
         to_store(kind, format, name, &text).unwrap()
     };
     let reviewer = back(Agent, Format::Codex, "reviewer");
@@ -124,7 +107,7 @@ fn what_mixtape_wrote_comes_back_as_the_store_file_minus_what_it_dropped() {
     let Rendered::File(again) = render(Agent, Format::Codex, "reviewer", &def) else {
         panic!()
     };
-    let want = fs::read_to_string(fixture("reviewer.codex.toml")).unwrap();
+    let want = read_string("commands/reviewer.codex.toml");
     assert_eq!(String::from_utf8(again).unwrap(), want);
     let review = back(Command, Format::OpenCode, "review");
     assert!(
@@ -133,7 +116,7 @@ fn what_mixtape_wrote_comes_back_as_the_store_file_minus_what_it_dropped() {
         ),
         "{review}"
     );
-    let claude = fs::read_to_string(fixture("review.md")).unwrap();
+    let claude = read_string("commands/review.md");
     assert_eq!(
         to_store(Command, Format::Claude, "review", &claude).unwrap(),
         claude

@@ -1,37 +1,20 @@
 //! The keystore against a real folder: round trips, what is on disk, permissions and
 //! backups.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+use common::{
+    LEGACY_X25519_PK, LEGACY_X25519_SK, assert_legacy_age, assert_pq_age, contains,
+    generate_pq_identity, get_key, legacy_identity_file, mode, open_ks, open_legacy_ks, secret,
+};
 use mixtape_keystore::{BackupTo, Keystore, KeystoreError, RestoreWith, Secret};
 
 const KEY: &str = "test-key-not-real-0001";
 const OTHER: &str = "test-key-not-real-0002";
 const THIRD: &str = "test-key-not-real-0003";
-
-// Standard `age` test vector X25519 keypair (never used in production).
-const LEGACY_X25519_SK: &str =
-    "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
-const LEGACY_X25519_PK: &str = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
-
-fn legacy_identity_file() -> String {
-    format!("# legacy test identity\n# public key: {LEGACY_X25519_PK}\n{LEGACY_X25519_SK}\n")
-}
-
-fn write_legacy_identity(ks: &Keystore) {
-    let path = ks.dir().join("identity.txt");
-    std::fs::write(&path, legacy_identity_file()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-}
-
-fn secret(s: &str) -> Secret<String> {
-    Secret::new(s.to_owned())
-}
-
-fn mode(p: &Path) -> u32 {
-    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
-}
 
 /// Every file under `dir`, read as bytes.
 fn all_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -44,19 +27,14 @@ fn all_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-fn contains(hay: &[u8], needle: &str) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
-}
-
 #[test]
 fn a_key_round_trips_and_can_be_replaced_and_removed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
+    let (tmp, ks) = open_ks();
     assert!(ks.get("search").unwrap().is_none());
     ks.set("search", &secret(KEY)).unwrap();
-    assert_eq!(ks.get("search").unwrap().unwrap().expose(), KEY);
+    assert_eq!(get_key(&ks, "search"), KEY);
     ks.set("search", &secret(OTHER)).unwrap();
-    assert_eq!(ks.get("search").unwrap().unwrap().expose(), OTHER);
+    assert_eq!(get_key(&ks, "search"), OTHER);
     ks.set("github.token", &secret(KEY)).unwrap();
     assert_eq!(ks.names().unwrap(), ["github.token", "search"]);
     assert!(ks.has("search"));
@@ -66,16 +44,18 @@ fn a_key_round_trips_and_can_be_replaced_and_removed() {
 
     // A second handle (the CLI while the hub runs) reads the same keys.
     let again = Keystore::open(tmp.path()).unwrap();
-    assert_eq!(again.get("github.token").unwrap().unwrap().expose(), KEY);
+    assert_eq!(get_key(&again, "github.token"), KEY);
 }
 
 #[test]
 fn files_on_disk_never_hold_the_plaintext() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
+    let (_tmp, ks) = open_ks();
     ks.set("search", &secret(KEY)).unwrap();
     for (path, bytes) in all_bytes(ks.dir()) {
-        assert!(!contains(&bytes, KEY), "{path} holds the key in plain text");
+        assert!(
+            !contains(&bytes, KEY.as_bytes()),
+            "{path} holds the key in plain text"
+        );
     }
     let file = std::fs::read(ks.dir().join("search.age")).unwrap();
     assert!(file.starts_with(b"age-encryption.org/v1\n"));
@@ -83,8 +63,7 @@ fn files_on_disk_never_hold_the_plaintext() {
 
 #[test]
 fn the_folder_and_every_file_are_private() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
+    let (tmp, ks) = open_ks();
     ks.set("search", &secret(KEY)).unwrap();
     assert_eq!(mode(ks.dir()), 0o700);
     assert_eq!(mode(&ks.dir().join("identity.txt")), 0o600);
@@ -104,8 +83,7 @@ fn the_folder_and_every_file_are_private() {
 
 #[test]
 fn names_must_be_plain_and_values_one_line() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
+    let (_tmp, ks) = open_ks();
     for bad in [
         "",
         "../x",
@@ -137,8 +115,7 @@ fn names_must_be_plain_and_values_one_line() {
 
 #[test]
 fn errors_never_carry_the_value() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
+    let (_tmp, ks) = open_ks();
     let e = ks.set("ok", &secret(&format!("{KEY}\n"))).unwrap_err();
     assert!(!e.to_string().contains(KEY));
     assert!(!format!("{e:?}").contains(KEY));
@@ -146,18 +123,16 @@ fn errors_never_carry_the_value() {
 
 #[test]
 fn a_passphrase_backup_restores_on_another_hub() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let from = Keystore::open(a.path()).unwrap();
+    let (_a, from) = open_ks();
     from.set("search", &secret(KEY)).unwrap();
     from.set("github", &secret(OTHER)).unwrap();
     let (bundle, count) = from
         .export(&BackupTo::Passphrase(secret("correct horse battery")))
         .unwrap();
     assert_eq!(count, 2);
-    assert!(!contains(&bundle, KEY) && !contains(&bundle, OTHER));
+    assert!(!contains(&bundle, KEY.as_bytes()) && !contains(&bundle, OTHER.as_bytes()));
 
-    let to = Keystore::open(b.path()).unwrap();
+    let (_b, to) = open_ks();
     assert!(matches!(
         to.restore(&bundle, &RestoreWith::Passphrase(secret("wrong"))),
         Err(KeystoreError::WrongBackupKey)
@@ -169,8 +144,8 @@ fn a_passphrase_backup_restores_on_another_hub() {
         )
         .unwrap();
     assert_eq!(names, ["github", "search"]);
-    assert_eq!(to.get("search").unwrap().unwrap().expose(), KEY);
-    assert_eq!(to.get("github").unwrap().unwrap().expose(), OTHER);
+    assert_eq!(get_key(&to, "search"), KEY);
+    assert_eq!(get_key(&to, "github"), OTHER);
     // The new hub has its own identity: the restored files aren't copies of the old ones.
     assert_ne!(
         std::fs::read(from.dir().join("identity.txt")).unwrap(),
@@ -180,20 +155,11 @@ fn a_passphrase_backup_restores_on_another_hub() {
 
 #[test]
 fn a_recipient_backup_opens_only_with_that_identity() {
-    let a = tempfile::tempdir().unwrap();
-    let from = Keystore::open(a.path()).unwrap();
+    let (_a, from) = open_ks();
     from.set("search", &secret(KEY)).unwrap();
 
     // The owner's own age identity, kept offline.
-    let owner = tempfile::tempdir().unwrap();
-    let offline = Keystore::open(owner.path()).unwrap();
-    offline.set("x", &secret(OTHER)).unwrap();
-    let identity_text = std::fs::read_to_string(offline.dir().join("identity.txt")).unwrap();
-    let recipient = identity_text
-        .lines()
-        .find_map(|l| l.strip_prefix("# public key: "))
-        .unwrap()
-        .to_owned();
+    let (identity_text, recipient) = generate_pq_identity();
 
     assert!(matches!(
         from.export(&BackupTo::Recipient("age1notarecipient".into())),
@@ -201,8 +167,7 @@ fn a_recipient_backup_opens_only_with_that_identity() {
     ));
     let (bundle, _) = from.export(&BackupTo::Recipient(recipient)).unwrap();
 
-    let b = tempfile::tempdir().unwrap();
-    let to = Keystore::open(b.path()).unwrap();
+    let (_b, to) = open_ks();
     // This hub's own identity doesn't open it.
     let wrong = std::fs::read_to_string(from.dir().join("identity.txt")).unwrap();
     assert!(
@@ -211,13 +176,12 @@ fn a_recipient_backup_opens_only_with_that_identity() {
     );
     to.restore(&bundle, &RestoreWith::Identity(secret(&identity_text)))
         .unwrap();
-    assert_eq!(to.get("search").unwrap().unwrap().expose(), KEY);
+    assert_eq!(get_key(&to, "search"), KEY);
 }
 
 #[test]
 fn an_empty_keystore_exports_and_a_stranger_file_is_refused() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
+    let (_tmp, ks) = open_ks();
     assert!(matches!(
         ks.export(&BackupTo::Passphrase(secret(""))),
         Err(KeystoreError::EmptyPassphrase)
@@ -236,8 +200,7 @@ fn an_empty_keystore_exports_and_a_stranger_file_is_refused() {
 
 #[test]
 fn a_new_keystore_uses_hybrid_post_quantum_identity() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
+    let (_tmp, ks) = open_ks();
     assert!(ks.is_post_quantum().unwrap());
     // Brand-new keystore with no identity.txt yet is a no-op to upgrade.
     assert!(!ks.upgrade_to_post_quantum().unwrap());
@@ -251,27 +214,22 @@ fn a_new_keystore_uses_hybrid_post_quantum_identity() {
     assert!(id_text.contains("AGE-SECRET-KEY-PQ-1"));
     assert!(!id_text.contains("AGE-SECRET-KEY-1"));
 
-    let ct = std::fs::read(ks.dir().join("search.age")).unwrap();
-    assert!(contains(&ct, "-> mlkem768x25519 "));
-    assert!(!contains(&ct, "-> X25519 "));
-    assert_eq!(ks.get("search").unwrap().unwrap().expose(), KEY);
+    assert_pq_age(&ks.dir().join("search.age"));
+    assert_eq!(get_key(&ks, "search"), KEY);
 }
 
 #[test]
 fn legacy_x25519_keystore_loads_transparently_and_upgrades_to_pq() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
-    write_legacy_identity(&ks);
+    let (_tmp, ks) = open_legacy_ks();
 
     assert!(!ks.is_post_quantum().unwrap());
     ks.set("search", &secret(KEY)).unwrap();
     ks.set("github", &secret(OTHER)).unwrap();
 
     // Before upgrade: files are X25519-encrypted and readable transparently.
-    let search_before = std::fs::read(ks.dir().join("search.age")).unwrap();
-    assert!(contains(&search_before, "-> X25519 "));
-    assert_eq!(ks.get("search").unwrap().unwrap().expose(), KEY);
-    assert_eq!(ks.get("github").unwrap().unwrap().expose(), OTHER);
+    assert_legacy_age(&ks.dir().join("search.age"));
+    assert_eq!(get_key(&ks, "search"), KEY);
+    assert_eq!(get_key(&ks, "github"), OTHER);
 
     // Export works before upgrade.
     let (pre_bundle, count) = ks
@@ -297,18 +255,15 @@ fn legacy_x25519_keystore_loads_transparently_and_upgrades_to_pq() {
 
     // Every `.age` file is now pure PQ and matches byte-for-byte on decrypt.
     for name in ["search", "github"] {
-        let ct = std::fs::read(ks.dir().join(format!("{name}.age"))).unwrap();
-        assert!(contains(&ct, "-> mlkem768x25519 "));
-        assert!(!contains(&ct, "-> X25519 "));
-        assert_eq!(mode(&ks.dir().join(format!("{name}.age"))), 0o600);
+        let p = ks.dir().join(format!("{name}.age"));
+        assert_pq_age(&p);
+        assert_eq!(mode(&p), 0o600);
     }
-    assert_eq!(ks.get("search").unwrap().unwrap().expose(), KEY);
-    assert_eq!(ks.get("github").unwrap().unwrap().expose(), OTHER);
+    assert_eq!(get_key(&ks, "search"), KEY);
+    assert_eq!(get_key(&ks, "github"), OTHER);
 
     // Old X25519-only identity can no longer decrypt the upgraded `.age` ciphertexts.
-    let old_only = tempfile::tempdir().unwrap();
-    let old_ks = Keystore::open(old_only.path()).unwrap();
-    write_legacy_identity(&old_ks);
+    let (_old_only, old_ks) = open_legacy_ks();
     std::fs::copy(ks.dir().join("search.age"), old_ks.dir().join("search.age")).unwrap();
     assert!(matches!(
         old_ks.get("search"),
@@ -321,18 +276,14 @@ fn legacy_x25519_keystore_loads_transparently_and_upgrades_to_pq() {
         .restore(&pre_bundle, &RestoreWith::Passphrase(secret("before-pw")))
         .unwrap();
     assert_eq!(restored, ["github", "search"]);
-    assert_eq!(ks.get("search").unwrap().unwrap().expose(), KEY);
-    let restored_ct = std::fs::read(ks.dir().join("search.age")).unwrap();
-    assert!(contains(&restored_ct, "-> mlkem768x25519 "));
+    assert_eq!(get_key(&ks, "search"), KEY);
+    assert_pq_age(&ks.dir().join("search.age"));
 }
 
 #[test]
 fn interrupted_upgrade_stays_readable_and_resumes_with_same_pq_key() {
     // Prepare a PQ identity from a scratch keystore to simulate Phase 1 already written.
-    let scratch = tempfile::tempdir().unwrap();
-    let pq_source = Keystore::open(scratch.path()).unwrap();
-    pq_source.set("seed", &secret(KEY)).unwrap();
-    let pq_id_text = std::fs::read_to_string(pq_source.dir().join("identity.txt")).unwrap();
+    let (pq_id_text, _) = generate_pq_identity();
     let pq_secret_line = pq_id_text
         .lines()
         .find(|l| l.starts_with("AGE-SECRET-KEY-PQ-1"))
@@ -340,9 +291,7 @@ fn interrupted_upgrade_stays_readable_and_resumes_with_same_pq_key() {
         .to_owned();
 
     // Start with a legacy keystore holding two keys: `old_one` and `already_pq`.
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
-    write_legacy_identity(&ks);
+    let (_tmp, ks) = open_legacy_ks();
     ks.set("old_one", &secret(KEY)).unwrap();
 
     // Simulate a crash right after Phase 1 + re-encrypting `already_pq` (leaving `old_one`
@@ -355,26 +304,17 @@ fn interrupted_upgrade_stays_readable_and_resumes_with_same_pq_key() {
     // 1. Not pure PQ yet.
     assert!(!ks.is_post_quantum().unwrap());
     // 2. Both legacy and PQ ciphertexts decrypt seamlessly.
-    assert!(contains(
-        &std::fs::read(ks.dir().join("old_one.age")).unwrap(),
-        "-> X25519 "
-    ));
-    assert!(contains(
-        &std::fs::read(ks.dir().join("already_pq.age")).unwrap(),
-        "-> mlkem768x25519 "
-    ));
-    assert_eq!(ks.get("old_one").unwrap().unwrap().expose(), KEY);
-    assert_eq!(ks.get("already_pq").unwrap().unwrap().expose(), OTHER);
+    assert_legacy_age(&ks.dir().join("old_one.age"));
+    assert_pq_age(&ks.dir().join("already_pq.age"));
+    assert_eq!(get_key(&ks, "old_one"), KEY);
+    assert_eq!(get_key(&ks, "already_pq"), OTHER);
     // 3. Export & restore work seamlessly mid-upgrade.
     let (mid_bundle, count) = ks
         .export(&BackupTo::Passphrase(secret("mid-upgrade")))
         .unwrap();
     assert_eq!(count, 2);
     ks.set("third", &secret(THIRD)).unwrap();
-    assert!(contains(
-        &std::fs::read(ks.dir().join("third.age")).unwrap(),
-        "-> mlkem768x25519 "
-    ));
+    assert_pq_age(&ks.dir().join("third.age"));
 
     // Resume upgrade: reuses the SAME PQ secret key, upgrades `old_one`, drops legacy.
     assert!(ks.upgrade_to_post_quantum().unwrap());
@@ -382,29 +322,23 @@ fn interrupted_upgrade_stays_readable_and_resumes_with_same_pq_key() {
     let final_id = std::fs::read_to_string(ks.dir().join("identity.txt")).unwrap();
     assert!(final_id.contains(&pq_secret_line));
     assert!(!final_id.contains(LEGACY_X25519_SK));
-    assert_eq!(ks.get("old_one").unwrap().unwrap().expose(), KEY);
-    assert_eq!(ks.get("already_pq").unwrap().unwrap().expose(), OTHER);
-    assert_eq!(ks.get("third").unwrap().unwrap().expose(), THIRD);
-    assert!(contains(
-        &std::fs::read(ks.dir().join("old_one.age")).unwrap(),
-        "-> mlkem768x25519 "
-    ));
+    assert_eq!(get_key(&ks, "old_one"), KEY);
+    assert_eq!(get_key(&ks, "already_pq"), OTHER);
+    assert_eq!(get_key(&ks, "third"), THIRD);
+    assert_pq_age(&ks.dir().join("old_one.age"));
 
     // Mid-upgrade backup restores cleanly after upgrade.
-    let dest = tempfile::tempdir().unwrap();
-    let dest_ks = Keystore::open(dest.path()).unwrap();
+    let (_dest, dest_ks) = open_ks();
     dest_ks
         .restore(&mid_bundle, &RestoreWith::Passphrase(secret("mid-upgrade")))
         .unwrap();
-    assert_eq!(dest_ks.get("old_one").unwrap().unwrap().expose(), KEY);
-    assert_eq!(dest_ks.get("already_pq").unwrap().unwrap().expose(), OTHER);
+    assert_eq!(get_key(&dest_ks, "old_one"), KEY);
+    assert_eq!(get_key(&dest_ks, "already_pq"), OTHER);
 }
 
 #[test]
 fn failed_upgrade_keeps_legacy_fallback_so_no_secrets_are_lost() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
-    write_legacy_identity(&ks);
+    let (_tmp, ks) = open_legacy_ks();
     ks.set("good", &secret(KEY)).unwrap();
     // Place an undecryptable `.age` file that aborts Phase 2.
     std::fs::write(ks.dir().join("corrupt.age"), b"not valid age ciphertext").unwrap();
@@ -415,40 +349,30 @@ fn failed_upgrade_keeps_legacy_fallback_so_no_secrets_are_lost() {
     ));
     // Legacy fallback is still present, so `good` is completely intact and readable.
     assert!(!ks.is_post_quantum().unwrap());
-    assert_eq!(ks.get("good").unwrap().unwrap().expose(), KEY);
+    assert_eq!(get_key(&ks, "good"), KEY);
 
     // Removing the bad file lets a retry complete cleanly.
     std::fs::remove_file(ks.dir().join("corrupt.age")).unwrap();
     assert!(ks.upgrade_to_post_quantum().unwrap());
     assert!(ks.is_post_quantum().unwrap());
-    assert_eq!(ks.get("good").unwrap().unwrap().expose(), KEY);
+    assert_eq!(get_key(&ks, "good"), KEY);
 }
 
 #[test]
 fn backup_and_restore_support_both_pq_and_classical_x25519_recipients() {
-    let src = tempfile::tempdir().unwrap();
-    let from = Keystore::open(src.path()).unwrap();
+    let (_src, from) = open_ks();
     from.set("search", &secret(KEY)).unwrap();
     from.set("github", &secret(OTHER)).unwrap();
 
     // (a) Hybrid PQ recipient (`age1pq1…`) + PQ identity (`AGE-SECRET-KEY-PQ-1…`).
-    let pq_owner = tempfile::tempdir().unwrap();
-    let pq_offline = Keystore::open(pq_owner.path()).unwrap();
-    pq_offline.set("init", &secret(KEY)).unwrap();
-    let pq_id_text = std::fs::read_to_string(pq_offline.dir().join("identity.txt")).unwrap();
-    let pq_recipient = pq_id_text
-        .lines()
-        .find_map(|l| l.strip_prefix("# public key: "))
-        .unwrap()
-        .to_owned();
+    let (pq_id_text, pq_recipient) = generate_pq_identity();
     assert!(pq_recipient.starts_with("age1pq1"));
 
     let (pq_bundle, count) = from.export(&BackupTo::Recipient(pq_recipient)).unwrap();
     assert_eq!(count, 2);
-    assert!(contains(&pq_bundle, "-> mlkem768x25519 "));
+    assert!(contains(&pq_bundle, b"-> mlkem768x25519 "));
 
-    let dst_pq = tempfile::tempdir().unwrap();
-    let to_pq = Keystore::open(dst_pq.path()).unwrap();
+    let (_dst_pq, to_pq) = open_ks();
     assert!(matches!(
         to_pq.restore(
             &pq_bundle,
@@ -460,18 +384,17 @@ fn backup_and_restore_support_both_pq_and_classical_x25519_recipients() {
         .restore(&pq_bundle, &RestoreWith::Identity(secret(&pq_id_text)))
         .unwrap();
     assert_eq!(restored, ["github", "search"]);
-    assert_eq!(to_pq.get("search").unwrap().unwrap().expose(), KEY);
-    assert_eq!(to_pq.get("github").unwrap().unwrap().expose(), OTHER);
+    assert_eq!(get_key(&to_pq, "search"), KEY);
+    assert_eq!(get_key(&to_pq, "github"), OTHER);
 
     // (b) Classical X25519 recipient (`age1…`) + X25519 identity (`AGE-SECRET-KEY-1…`).
     let (x25519_bundle, count) = from
         .export(&BackupTo::Recipient(LEGACY_X25519_PK.to_owned()))
         .unwrap();
     assert_eq!(count, 2);
-    assert!(contains(&x25519_bundle, "-> X25519 "));
+    assert!(contains(&x25519_bundle, b"-> X25519 "));
 
-    let dst_x = tempfile::tempdir().unwrap();
-    let to_x = Keystore::open(dst_x.path()).unwrap();
+    let (_dst_x, to_x) = open_ks();
     assert!(matches!(
         to_x.restore(&x25519_bundle, &RestoreWith::Identity(secret(&pq_id_text))),
         Err(KeystoreError::WrongBackupKey)
@@ -483,20 +406,19 @@ fn backup_and_restore_support_both_pq_and_classical_x25519_recipients() {
         )
         .unwrap();
     assert_eq!(restored, ["github", "search"]);
-    assert_eq!(to_x.get("search").unwrap().unwrap().expose(), KEY);
-    assert_eq!(to_x.get("github").unwrap().unwrap().expose(), OTHER);
+    assert_eq!(get_key(&to_x, "search"), KEY);
+    assert_eq!(get_key(&to_x, "github"), OTHER);
 
     // (c) Combined multi-identity file opens both PQ and classical backups.
     let combined = format!("{pq_id_text}\n{}\n", legacy_identity_file());
-    let dst_both = tempfile::tempdir().unwrap();
-    let to_both = Keystore::open(dst_both.path()).unwrap();
+    let (_dst_both, to_both) = open_ks();
     to_both
         .restore(&pq_bundle, &RestoreWith::Identity(secret(&combined)))
         .unwrap();
     to_both
         .restore(&x25519_bundle, &RestoreWith::Identity(secret(&combined)))
         .unwrap();
-    assert_eq!(to_both.get("search").unwrap().unwrap().expose(), KEY);
+    assert_eq!(get_key(&to_both, "search"), KEY);
 
     // Bad recipient error mentions both formats.
     let err = from
@@ -508,35 +430,23 @@ fn backup_and_restore_support_both_pq_and_classical_x25519_recipients() {
 
 #[test]
 fn restore_identity_ignores_plugin_lines_while_hub_identity_stays_strict() {
-    let src = tempfile::tempdir().unwrap();
-    let from = Keystore::open(src.path()).unwrap();
+    let (_src, from) = open_ks();
     from.set("search", &secret(KEY)).unwrap();
 
-    let owner = tempfile::tempdir().unwrap();
-    let offline = Keystore::open(owner.path()).unwrap();
-    offline.set("init", &secret(KEY)).unwrap();
-    let pq_id = std::fs::read_to_string(offline.dir().join("identity.txt")).unwrap();
-    let pq_recipient = pq_id
-        .lines()
-        .find_map(|l| l.strip_prefix("# public key: "))
-        .unwrap()
-        .to_owned();
-
+    let (pq_id, pq_recipient) = generate_pq_identity();
     let (bundle, _) = from.export(&BackupTo::Recipient(pq_recipient)).unwrap();
 
     // Owner's personal keys.txt containing a hardware plugin line alongside the PQ key.
     let personal_keys = format!(
         "# hardware key\nAGE-PLUGIN-YUBIKEY-1FAKEPLUGINENTRY0000000000000000000000\n{pq_id}"
     );
-    let dst = tempfile::tempdir().unwrap();
-    let to = Keystore::open(dst.path()).unwrap();
+    let (_dst, to) = open_ks();
     to.restore(&bundle, &RestoreWith::Identity(secret(&personal_keys)))
         .unwrap();
-    assert_eq!(to.get("search").unwrap().unwrap().expose(), KEY);
+    assert_eq!(get_key(&to, "search"), KEY);
 
     // By contrast, the hub's own identity.txt stays strict and fails closed on unknown lines.
-    let corrupt = tempfile::tempdir().unwrap();
-    let corrupt_ks = Keystore::open(corrupt.path()).unwrap();
+    let (_corrupt, corrupt_ks) = open_ks();
     std::fs::write(corrupt_ks.dir().join("identity.txt"), &personal_keys).unwrap();
     assert!(matches!(
         corrupt_ks.is_post_quantum(),
@@ -546,7 +456,7 @@ fn restore_identity_ignores_plugin_lines_while_hub_identity_stays_strict() {
 
 #[test]
 fn upgrade_never_follows_symlinks_in_keystore_or_cookies_vault() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, ks) = open_legacy_ks();
     let outside = tempfile::tempdir().unwrap();
     let victim_key = outside.path().join("victim.age");
     std::fs::write(&victim_key, b"untouched-outside-file").unwrap();
@@ -555,8 +465,6 @@ fn upgrade_never_follows_symlinks_in_keystore_or_cookies_vault() {
     let victim_vault_entry = victim_vault_dir.join("0123456789abcdef0123456789abcdef.age");
     std::fs::write(&victim_vault_entry, b"untouched-outside-vault").unwrap();
 
-    let ks = Keystore::open(tmp.path()).unwrap();
-    write_legacy_identity(&ks);
     ks.set("real", &secret(KEY)).unwrap();
 
     // Symlink a `.age` entry inside keystore and symlink `<state>/cookies` outside.
@@ -567,7 +475,7 @@ fn upgrade_never_follows_symlinks_in_keystore_or_cookies_vault() {
     assert_eq!(ks.names().unwrap(), ["real"]);
     assert!(ks.upgrade_to_post_quantum().unwrap());
     assert!(ks.is_post_quantum().unwrap());
-    assert_eq!(ks.get("real").unwrap().unwrap().expose(), KEY);
+    assert_eq!(get_key(&ks, "real"), KEY);
     assert_eq!(
         std::fs::read(&victim_key).unwrap(),
         b"untouched-outside-file"
@@ -578,9 +486,7 @@ fn upgrade_never_follows_symlinks_in_keystore_or_cookies_vault() {
     );
 
     // Also test a real `<state>/cookies` directory whose `vault` child is a symlink.
-    let tmp2 = tempfile::tempdir().unwrap();
-    let ks2 = Keystore::open(tmp2.path()).unwrap();
-    write_legacy_identity(&ks2);
+    let (tmp2, ks2) = open_legacy_ks();
     ks2.set("real", &secret(KEY)).unwrap();
     std::fs::create_dir_all(tmp2.path().join("cookies")).unwrap();
     std::os::unix::fs::symlink(&victim_vault_dir, tmp2.path().join("cookies/vault")).unwrap();
@@ -598,9 +504,7 @@ fn concurrent_reads_writes_and_vault_puts_serialize_safely_across_pq_upgrade() {
     const ENTRY_A: &str = "0123456789abcdef0123456789abcdef";
     const ENTRY_B: &str = "fedcba9876543210fedcba9876543210";
 
-    let tmp = tempfile::tempdir().unwrap();
-    let ks = Keystore::open(tmp.path()).unwrap();
-    write_legacy_identity(&ks);
+    let (tmp, ks) = open_legacy_ks();
     ks.set("alpha", &secret("val-init")).unwrap();
     ks.set("beta", &secret("val-init")).unwrap();
     let vault = ks
@@ -680,9 +584,9 @@ fn concurrent_reads_writes_and_vault_puts_serialize_safely_across_pq_upgrade() {
     // Final state: pure PQ, zero lost writes, zero stranded legacy ciphertexts, private lock.
     assert!(ks.is_post_quantum().unwrap());
     assert_eq!(mode(&ks.dir().join(".lock")), 0o600);
-    assert_eq!(ks.get("alpha").unwrap().unwrap().expose(), "val-39");
-    assert_eq!(ks.get("beta").unwrap().unwrap().expose(), "val-init");
-    assert_eq!(ks.get("gamma").unwrap().unwrap().expose(), "val-39");
+    assert_eq!(get_key(&ks, "alpha"), "val-39");
+    assert_eq!(get_key(&ks, "beta"), "val-init");
+    assert_eq!(get_key(&ks, "gamma"), "val-39");
     assert_eq!(
         vault.get(ENTRY_A).unwrap().unwrap().expose().as_slice(),
         b"vault-init"
@@ -692,13 +596,9 @@ fn concurrent_reads_writes_and_vault_puts_serialize_safely_across_pq_upgrade() {
         b"vault-39"
     );
     for name in ["alpha", "beta", "gamma"] {
-        let ct = std::fs::read(ks.dir().join(format!("{name}.age"))).unwrap();
-        assert!(contains(&ct, "-> mlkem768x25519 "));
-        assert!(!contains(&ct, "-> X25519 "));
+        assert_pq_age(&ks.dir().join(format!("{name}.age")));
     }
     for entry in [ENTRY_A, ENTRY_B] {
-        let ct = std::fs::read(vault.dir().join(format!("{entry}.age"))).unwrap();
-        assert!(contains(&ct, "-> mlkem768x25519 "));
-        assert!(!contains(&ct, "-> X25519 "));
+        assert_pq_age(&vault.dir().join(format!("{entry}.age")));
     }
 }

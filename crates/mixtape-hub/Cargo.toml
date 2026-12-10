@@ -19,20 +19,20 @@ mixtape-tailscale = { path = "../mixtape-tailscale" }
 mixtape-web = { path = "../mixtape-web" }
 axum.workspace = true
 base64.workspace = true
-bytes = "1"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+reqwest = { workspace = true, features = ["stream"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 rustls-platform-verifier = "0.7"
 serde.workspace = true
 serde_json.workspace = true
-sha1 = "0.11"
+sha1.workspace = true
 sha2.workspace = true
 subtle = "2"
 tokio = { workspace = true, features = ["process", "time", "io-util"] }

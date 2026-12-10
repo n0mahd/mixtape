@@ -2,7 +2,6 @@
 //! report instead of overwriting.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use mixtape_harness::instructions::{
@@ -12,18 +11,13 @@ use mixtape_harness::skills::{
     Entry, SkillConflict, SkillOp, SkillPlan, plan_skill_links, plan_skill_links_adopting,
 };
 
+use super::common::{assert_golden, p, read_string};
+
 const FOLDER: &str = "/u/.claude/skills";
 const STORE: &str = "/srv/knowledge";
 
 fn roots() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/srv/knowledge/skills"),
-        PathBuf::from("/srv/skills"),
-    ]
-}
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
+    vec![p("/srv/knowledge/skills"), p("/srv/skills")]
 }
 
 fn plan(current: &[(&str, Entry)], desired: &[(&str, &str)]) -> SkillPlan {
@@ -272,26 +266,14 @@ fn claude_plan(current: &InstructionFile) -> InstructionAction {
     )
 }
 
-fn fixture(path: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(path)
-}
-
 #[test]
 fn claude_md_golden_appends_the_import_and_keeps_the_rest() {
-    let before = fs::read_to_string(fixture("claude/CLAUDE.before.md")).unwrap();
+    let before = read_string("claude/CLAUDE.before.md");
     let InstructionAction::Write(out) = claude_plan(&InstructionFile::File(before.clone())) else {
         panic!("expected a write");
     };
-    if std::env::var_os("BLESS").is_some() {
-        fs::write(fixture("claude/CLAUDE.after.md"), &out).unwrap();
-    }
+    assert_golden("claude/CLAUDE.after.md", &out);
     let out = String::from_utf8(out).unwrap();
-    assert_eq!(
-        out,
-        fs::read_to_string(fixture("claude/CLAUDE.after.md")).unwrap()
-    );
     assert!(out.starts_with(&before));
     assert_eq!(
         claude_plan(&InstructionFile::File(out)),

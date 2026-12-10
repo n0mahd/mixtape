@@ -559,24 +559,9 @@ fn url_origin(url: &str) -> Option<String> {
 }
 
 fn form_urlencoded(pairs: &[(&str, String)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", pct(k), pct(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-fn pct(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
+    let mut url = reqwest::Url::parse("http://x").expect("valid static base URL");
+    url.query_pairs_mut().extend_pairs(pairs);
+    url.query().unwrap_or_default().to_owned()
 }
 
 #[cfg(test)]
@@ -606,5 +591,31 @@ mod tests {
         assert!(!mgr.get_connect_link(&link.id).unwrap().used);
         mgr.mark_connect_link_used(&link.id);
         assert!(mgr.get_connect_link(&link.id).unwrap().used);
+    }
+
+    #[test]
+    fn form_urlencoded_and_authorize_url_encode_reserved_chars() {
+        let encoded = form_urlencoded(&[
+            ("grant_type", "authorization_code".to_owned()),
+            ("redirect_uri", "https://hub.example/cb?x=1&y=2".to_owned()),
+            ("scope", "read write".to_owned()),
+        ]);
+        assert_eq!(
+            encoded,
+            "grant_type=authorization_code&redirect_uri=https%3A%2F%2Fhub.example%2Fcb%3Fx%3D1%26y%3D2&scope=read+write"
+        );
+        let url = build_authorize_url(
+            "https://auth.example/authorize?prompt=consent",
+            "cid",
+            "https://hub.example/cb",
+            "st_1",
+            "chal",
+            &["read".to_owned(), "write".to_owned()],
+        );
+        assert!(
+            url.starts_with("https://auth.example/authorize?prompt=consent&response_type=code&")
+        );
+        assert!(url.contains("redirect_uri=https%3A%2F%2Fhub.example%2Fcb"));
+        assert!(url.contains("&scope=read+write"));
     }
 }

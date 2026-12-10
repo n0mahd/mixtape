@@ -4,24 +4,13 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::Path;
 
 use mixtape_core::catalog::SkillHome;
 use mixtape_core::kernel::{HarnessKind, Slug};
 use mixtape_fs::outside::{self, HookOwner, NoteState, Origin, Rules};
 use mixtape_fs::{Project, Sources};
 
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn skill(dir: &Path, body: &str) {
-    write(
-        &dir.join("SKILL.md"),
-        &format!("---\ndescription: x\n---\n{body}\n"),
-    );
-}
+use super::common::{write, write_skill as skill};
 
 struct Home {
     _tmp: tempfile::TempDir,
