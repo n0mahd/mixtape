@@ -41,24 +41,16 @@ fn claude(current: &str, global: &str) -> InstructionAction {
 #[test]
 fn containment_is_exact_per_non_blank_line() {
     let global = "# Global\n\nBe brief.\n- Use tabs\n";
-    assert!(contained("Be brief.\n\n\n- Use tabs\n", global, |_| false));
-    assert!(
-        contained("Be brief.   \r\n", global, |_| false),
-        "line endings and trailing spaces"
-    );
-    assert!(
-        contained("", global, |_| false),
-        "an empty file says nothing"
-    );
-    assert!(
-        !contained("Be brief\n", global, |_| false),
-        "a missing full stop counts"
-    );
-    assert!(
-        !contained("  Be brief.\n", global, |_| false),
-        "indentation counts"
-    );
-    assert!(!contained("Be brief. Always.\n", global, |_| false));
+    for (name, text, want) in [
+        ("blank_lines_ignored", "Be brief.\n\n\n- Use tabs\n", true),
+        ("crlf_and_trailing_spaces", "Be brief.   \r\n", true),
+        ("empty_file", "", true),
+        ("missing_period", "Be brief\n", false),
+        ("indentation_counts", "  Be brief.\n", false),
+        ("extra_word", "Be brief. Always.\n", false),
+    ] {
+        assert_eq!(contained(text, global, |_| false), want, "case {name}");
+    }
 }
 
 #[test]
@@ -232,56 +224,59 @@ fn claude_setting_keeps_a_legacy_entry_in_step_and_refuses_odd_shapes() {
 }
 
 #[test]
-fn exclude_block_is_shared_and_leaves_other_lines() {
+fn exclude_block_cases() {
     let own = "# git ls-files --others --exclude-from=.git/info/exclude\n*.swp\n";
-    let once = exclude_with(own, &["/CLAUDE.local.md"]);
-    assert_eq!(
-        once,
-        "# git ls-files --others --exclude-from=.git/info/exclude\n*.swp\n# mixtape:begin\n/CLAUDE.local.md\n# mixtape:end\n"
-    );
-    assert_eq!(
-        exclude_with(&once, &["/CLAUDE.local.md"]),
-        once,
-        "idempotent"
-    );
     let with_skill = format!("{own}# mixtape:begin\n/.claude/skills/x\n# mixtape:end\nlast\n");
-    assert_eq!(
-        exclude_with(&with_skill, &["/CLAUDE.local.md"]),
-        format!("{own}# mixtape:begin\n/.claude/skills/x\n/CLAUDE.local.md\n# mixtape:end\nlast\n"),
-        "added to the existing block; lines after it stay"
-    );
-    assert_eq!(
-        exclude_with("", &["/a"]),
-        "# mixtape:begin\n/a\n# mixtape:end\n"
-    );
-}
-
-#[test]
-fn an_unclosed_exclude_block_ends_at_the_end_of_the_file() {
-    // A hand-edited file lost Mixtape's closing line: the block runs to the end and is
-    // closed there, never opened a second time.
     let unclosed = "*.swp\n# mixtape:begin\n/a\nmine\n";
-    let fixed = exclude_with(unclosed, &["/b"]);
-    assert_eq!(
-        fixed,
-        "*.swp\n# mixtape:begin\n/a\nmine\n/b\n# mixtape:end\n"
-    );
-    assert_eq!(fixed.matches("# mixtape:begin").count(), 1);
-    // A later edit finds one closed block, so the owner's lines stay where they are.
+    let fixed = "*.swp\n# mixtape:begin\n/a\nmine\n/b\n# mixtape:end\n";
     let owner_after = format!("{fixed}*.log\n");
-    assert_eq!(
-        exclude_with(&owner_after, &["/c"]),
-        "*.swp\n# mixtape:begin\n/a\nmine\n/b\n/c\n# mixtape:end\n*.log\n"
-    );
-    assert_eq!(
-        exclude_with(unclosed, &["/a"]),
-        "*.swp\n# mixtape:begin\n/a\nmine\n# mixtape:end\n"
-    );
-}
-
-#[test]
-fn nothing_to_exclude_and_no_block_leaves_the_file_alone() {
+    let cases: &[(&str, &str, &[&str], String)] = &[
+        (
+            "append_new_block",
+            own,
+            &["/CLAUDE.local.md"],
+            format!("{own}# mixtape:begin\n/CLAUDE.local.md\n# mixtape:end\n"),
+        ),
+        (
+            "add_to_existing_block",
+            &with_skill,
+            &["/CLAUDE.local.md"],
+            format!(
+                "{own}# mixtape:begin\n/.claude/skills/x\n/CLAUDE.local.md\n# mixtape:end\nlast\n"
+            ),
+        ),
+        (
+            "from_empty",
+            "",
+            &["/a"],
+            "# mixtape:begin\n/a\n# mixtape:end\n".into(),
+        ),
+        (
+            "unclosed_adds_entry_and_closes",
+            unclosed,
+            &["/b"],
+            fixed.into(),
+        ),
+        (
+            "closed_keeps_owner_tail",
+            &owner_after,
+            &["/c"],
+            "*.swp\n# mixtape:begin\n/a\nmine\n/b\n/c\n# mixtape:end\n*.log\n".into(),
+        ),
+        (
+            "unclosed_existing_entry_closes",
+            unclosed,
+            &["/a"],
+            "*.swp\n# mixtape:begin\n/a\nmine\n# mixtape:end\n".into(),
+        ),
+    ];
+    for (name, input, add, want) in cases {
+        let got = exclude_with(input, add);
+        assert_eq!(got, *want, "case {name}");
+        assert_eq!(got.matches("# mixtape:begin").count(), 1, "case {name}");
+        assert_eq!(exclude_with(&got, add), got, "case {name}: idempotent");
+    }
     for text in ["", "*.swp\n", "*.swp", "# just a comment"] {
-        assert_eq!(exclude_with(text, &[]), text);
+        assert_eq!(exclude_with(text, &[]), text, "case empty add {text:?}");
     }
 }

@@ -178,104 +178,77 @@ mod tests {
     }
 
     #[test]
-    fn theme_validation_checks_required_fields() {
-        let ok = r##"{
-            "name": "Custom",
-            "appearance": "dark",
-            "canvas": "#0D0C10",
-            "accent": "#3EC6E0",
-            "colors": { "text": "#EDEAE4" }
-        }"##;
-        assert!(validate_theme_json(ok).is_ok());
-        assert!(validate_theme_json("[]").is_err());
-        assert!(validate_theme_json("{broken").is_err());
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"sepia","canvas":"#000","accent":"#fff","colors":{}}"##
-            )
-            .is_err()
-        );
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"light","canvas":"#000","accent":"#fff","colors":[]}"##
-            )
-            .is_err()
-        );
-        assert!(
-            validate_theme_json(r##"{"name":"X","appearance":"light","canvas":"#000","accent":"#fff","colors":{"text":123}}"##)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn theme_validation_supports_dual_variants_and_css() {
-        let dual = r##"{
-            "name": "Mixtape",
-            "appearance": "dark",
-            "canvas": "#0D0C10",
-            "accent": "#3EC6E0",
-            "colors": { "text": "#EDEAE4" },
-            "variants": {
-                "light": {
-                    "canvas": "#F5F2EB",
-                    "accent": "#1A6F82",
-                    "colors": { "text": "#17171A" },
-                    "css": ":root { color-scheme: light; }"
-                }
-            },
-            "css": ":root { --mixtape-radius: 6px; }"
-        }"##;
-        assert!(validate_theme_json(dual).is_ok());
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"css":42}"##
-            )
-            .is_err()
-        );
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":[]}"##
-            )
-            .is_err()
-        );
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"sepia":{}}}"##
-            )
-            .is_err()
-        );
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"light":"bad"}}"##
-            )
-            .is_err()
-        );
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"light":{"canvas":""}}}"##
-            )
-            .is_err()
-        );
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"light":{"colors":{"text":false}}}}"##
-            )
-            .is_err()
-        );
-        assert!(
-            validate_theme_json(
-                r##"{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{},"variants":{"light":{"css":[]}}}"##
-            )
-            .is_err()
-        );
+    fn theme_validation_cases() {
+        const VALID: &[(&str, &str)] = &[
+            (
+                "minimal",
+                r##"{"name":"Custom","appearance":"dark","canvas":"#0D0C10","accent":"#3EC6E0","colors":{"text":"#EDEAE4"}}"##,
+            ),
+            (
+                "dual_variants_and_css",
+                r##"{"name":"Mixtape","appearance":"dark","canvas":"#0D0C10","accent":"#3EC6E0","colors":{"text":"#EDEAE4"},"variants":{"light":{"canvas":"#F5F2EB","accent":"#1A6F82","colors":{"text":"#17171A"},"css":":root { color-scheme: light; }"}},"css":":root { --mixtape-radius: 6px; }"}"##,
+            ),
+        ];
+        const INVALID_RAW: &[(&str, &str)] = &[
+            ("array", "[]"),
+            ("broken_json", "{broken"),
+            (
+                "bad_appearance",
+                r##"{"name":"X","appearance":"sepia","canvas":"#000","accent":"#fff","colors":{}}"##,
+            ),
+            (
+                "colors_array",
+                r##"{"name":"X","appearance":"light","canvas":"#000","accent":"#fff","colors":[]}"##,
+            ),
+            (
+                "colors_non_string",
+                r##"{"name":"X","appearance":"light","canvas":"#000","accent":"#fff","colors":{"text":123}}"##,
+            ),
+        ];
+        const INVALID_EXTRAS: &[(&str, &str)] = &[
+            ("css_number", r#""css":42"#),
+            ("variants_array", r#""variants":[]"#),
+            ("variant_bad_name", r#""variants":{"sepia":{}}"#),
+            ("variant_not_object", r#""variants":{"light":"bad"}"#),
+            (
+                "variant_empty_canvas",
+                r#""variants":{"light":{"canvas":""}}"#,
+            ),
+            (
+                "variant_bad_color",
+                r#""variants":{"light":{"colors":{"text":false}}}"#,
+            ),
+            ("variant_bad_css", r#""variants":{"light":{"css":[]}}"#),
+        ];
+        for &(name, json) in VALID {
+            assert!(validate_theme_json(json).is_ok(), "case {name}");
+        }
+        for &(name, json) in INVALID_RAW {
+            assert!(validate_theme_json(json).is_err(), "case {name}");
+        }
+        for &(name, extra) in INVALID_EXTRAS {
+            let json = format!(
+                r##"{{"name":"X","appearance":"dark","canvas":"#000","accent":"#fff","colors":{{}},{extra}}}"##
+            );
+            assert!(validate_theme_json(&json).is_err(), "case {name}");
+        }
     }
 
     #[test]
     fn keybindings_validation_requires_array_of_objects() {
-        assert!(validate_keybindings_json("[]").is_ok());
-        assert!(validate_keybindings_json(r#"[{"key":"mod+k","command":"palette.open"}]"#).is_ok());
-        assert!(validate_keybindings_json("{}").is_err());
-        assert!(validate_keybindings_json(r#"["bad"]"#).is_err());
-        assert!(validate_keybindings_json("[broken").is_err());
+        const CASES: &[(&str, &str, bool)] = &[
+            ("empty_array", "[]", true),
+            (
+                "valid_entry",
+                r#"[{"key":"mod+k","command":"palette.open"}]"#,
+                true,
+            ),
+            ("object", "{}", false),
+            ("non_object_item", r#"["bad"]"#, false),
+            ("broken_json", "[broken", false),
+        ];
+        for &(name, json, ok) in CASES {
+            assert_eq!(validate_keybindings_json(json).is_ok(), ok, "case {name}");
+        }
     }
 }

@@ -81,14 +81,112 @@ const CLAUDE_USER_COMMANDS: [&str; 4] = [
     "echo 'remember the style guide'",
 ];
 
-#[test]
-fn claude_settings_golden() {
-    golden(
+const GOLDEN_CASES: &[(&str, Format, &str, &str)] = &[
+    (
+        "claude",
         claude_settings,
         "claude/settings.before.json",
         "claude/settings.after.json",
-        &desired(),
-    );
+    ),
+    (
+        "codex",
+        codex_hooks,
+        "codex/hooks.before.json",
+        "codex/hooks.after.json",
+    ),
+    (
+        "antigravity",
+        antigravity_hooks,
+        "antigravity/hooks.before.json",
+        "antigravity/hooks.after.json",
+    ),
+    (
+        "gemini",
+        gemini_settings,
+        "gemini/settings.before.json",
+        "gemini/settings.after.json",
+    ),
+    (
+        "copilot",
+        copilot_hooks,
+        "copilot/mixtape.before.json",
+        "copilot/mixtape.after.json",
+    ),
+];
+
+#[test]
+fn golden_outputs_match_and_are_idempotent() {
+    let want = desired();
+    for &(name, format, before, after) in GOLDEN_CASES {
+        let out = golden(format, before, after, &want);
+        assert_eq!(
+            format(Some(&out), &want).unwrap(),
+            Change::Unchanged,
+            "case {name}: idempotence"
+        );
+    }
+}
+
+#[test]
+fn missing_file_is_created_then_removed() {
+    let want = desired();
+    for (name, format) in [
+        ("claude", claude_settings as Format),
+        ("gemini", gemini_settings),
+        ("copilot", copilot_hooks),
+    ] {
+        assert_eq!(format(None, &[]).unwrap(), Change::Unchanged, "case {name}");
+        let created = written(format(None, &want).unwrap());
+        assert_eq!(
+            format(Some(&created), &want).unwrap(),
+            Change::Unchanged,
+            "case {name}: idempotent"
+        );
+        if name == "gemini" {
+            let text = gemini_text(&created);
+            assert!(text.starts_with("{\n  \"hooks\": {"), "{text}");
+        } else if name == "copilot" {
+            assert_eq!(json(&created)["version"], 1);
+        }
+        assert_eq!(
+            format(Some(&created), &[]).unwrap(),
+            Change::Remove,
+            "case {name}: remove"
+        );
+    }
+}
+
+#[test]
+fn formats_refuse_files_they_cannot_read() {
+    let want = desired();
+    for (name, bytes, is_json_err) in [
+        ("claude_truncated", b"{ \"hooks\": ".as_slice(), true),
+        ("claude_array_hooks", b"{ \"hooks\": [] }", false),
+        ("claude_array_root", b"[]", false),
+    ] {
+        let err = claude_settings(Some(bytes), &want).unwrap_err();
+        if is_json_err {
+            assert!(
+                matches!(err, FormatError::InvalidJson(_)),
+                "case {name}: {err}"
+            );
+        } else {
+            assert!(
+                matches!(err, FormatError::UnexpectedShape { .. }),
+                "case {name}: {err}"
+            );
+        }
+    }
+    for bad in [
+        "{\"hooks\": []}",
+        "{\"hooks\": {\"BeforeTool\": {}}}",
+        "{ nope",
+    ] {
+        assert!(
+            gemini_settings(Some(bad.as_bytes()), &want).is_err(),
+            "case gemini {bad}"
+        );
+    }
 }
 
 #[test]
@@ -117,15 +215,6 @@ fn claude_keeps_everything_that_isnt_mixtape() {
     assert!(
         after["hooks"].get("Stop").is_none(),
         "emptied event dropped"
-    );
-}
-
-#[test]
-fn claude_is_idempotent() {
-    let after = read("claude/settings.after.json");
-    assert_eq!(
-        claude_settings(Some(&after), &desired()).unwrap(),
-        Change::Unchanged
     );
 }
 
@@ -164,20 +253,6 @@ fn claude_file_with_only_mixtape_hooks_is_removed() {
 }
 
 #[test]
-fn claude_missing_file_is_created_then_removed() {
-    assert_eq!(claude_settings(None, &[]).unwrap(), Change::Unchanged);
-    let created = written(claude_settings(None, &desired()).unwrap());
-    assert_eq!(
-        claude_settings(Some(&created), &desired()).unwrap(),
-        Change::Unchanged
-    );
-    assert_eq!(
-        claude_settings(Some(&created), &[]).unwrap(),
-        Change::Remove
-    );
-}
-
-#[test]
 fn claude_moves_a_hook_whose_event_changed() {
     let after = read("claude/settings.after.json");
     let mut moved = desired();
@@ -196,51 +271,15 @@ fn claude_keeps_a_users_empty_hooks_object() {
 }
 
 #[test]
-fn claude_refuses_files_it_cannot_read() {
-    assert!(matches!(
-        claude_settings(Some(b"{ \"hooks\": "), &desired()),
-        Err(FormatError::InvalidJson(_))
-    ));
-    assert!(matches!(
-        claude_settings(Some(b"{ \"hooks\": [] }"), &desired()),
-        Err(FormatError::UnexpectedShape { .. })
-    ));
-    assert!(matches!(
-        claude_settings(Some(b"[]"), &desired()),
-        Err(FormatError::UnexpectedShape { .. })
-    ));
-}
-
-#[test]
-fn codex_hooks_golden_and_idempotent() {
-    let out = golden(
-        codex_hooks,
-        "codex/hooks.before.json",
-        "codex/hooks.after.json",
-        &desired(),
-    );
-    assert_eq!(
-        codex_hooks(Some(&out), &desired()).unwrap(),
-        Change::Unchanged
-    );
-    let cmds = commands(&json(&out));
+fn codex_keeps_user_hooks_and_drops_stale_mixtape_hooks() {
+    let cmds = commands(&json(&read("codex/hooks.after.json")));
     assert!(cmds.contains(&"python3 ~/.codex/hooks/pre_tool_use_policy.py".to_owned()));
     assert!(!cmds.iter().any(|c| c.contains("mixtape:old-reminder")));
 }
 
 #[test]
-fn antigravity_hooks_golden_and_idempotent() {
-    let out = golden(
-        antigravity_hooks,
-        "antigravity/hooks.before.json",
-        "antigravity/hooks.after.json",
-        &desired(),
-    );
-    assert_eq!(
-        antigravity_hooks(Some(&out), &desired()).unwrap(),
-        Change::Unchanged
-    );
-    let v = json(&out);
+fn antigravity_keeps_user_hooks_in_place_and_skips_user_prompt() {
+    let v = json(&read("antigravity/hooks.after.json"));
     let keys: Vec<_> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
         keys,
@@ -360,13 +399,8 @@ fn a_group_emptied_by_an_imported_hook_goes() {
 // ---------------------------------------------------------------- Gemini CLI
 
 #[test]
-fn gemini_settings_golden_keeps_the_owners_comments_and_hooks() {
-    let out = golden(
-        gemini_settings,
-        "gemini/settings.before.json",
-        "gemini/settings.after.json",
-        &desired(),
-    );
+fn gemini_settings_keeps_the_owners_comments_and_hooks() {
+    let out = read("gemini/settings.after.json");
     let text = gemini_text(&out);
     // The owner's comments and hook stay where they were; the stale Mixtape hook goes.
     assert!(text.contains("// Set up by hand. Gemini CLI keeps these comments when it saves."));
@@ -386,12 +420,8 @@ fn gemini_settings_golden_keeps_the_owners_comments_and_hooks() {
 }
 
 #[test]
-fn gemini_is_idempotent_and_removing_restores_the_owners_hooks() {
+fn gemini_removing_restores_the_owners_hooks() {
     let after = read("gemini/settings.after.json");
-    assert_eq!(
-        gemini_settings(Some(&after), &desired()).unwrap(),
-        Change::Unchanged
-    );
     let gone = written(gemini_settings(Some(&after), &[]).unwrap());
     let text = gemini_text(&gone);
     assert!(
@@ -414,15 +444,6 @@ fn gemini_reads_its_own_rewrite_as_unchanged() {
         gemini_settings(Some(&rewritten), &desired()).unwrap(),
         Change::Unchanged
     );
-}
-
-#[test]
-fn gemini_missing_file_is_created_then_removed() {
-    let made = written(gemini_settings(None, &desired()).unwrap());
-    let text = gemini_text(&made);
-    assert!(text.starts_with("{\n  \"hooks\": {"), "{text}");
-    assert_eq!(gemini_settings(Some(&made), &[]).unwrap(), Change::Remove);
-    assert_eq!(gemini_settings(None, &[]).unwrap(), Change::Unchanged);
 }
 
 #[test]
@@ -469,31 +490,11 @@ fn gemini_keeps_hooks_disabled_list() {
     assert_eq!(gemini_text(&back), gemini_text(before));
 }
 
-#[test]
-fn gemini_refuses_hooks_it_cannot_read() {
-    for bad in [
-        "{\"hooks\": []}",
-        "{\"hooks\": {\"BeforeTool\": {}}}",
-        "{ nope",
-    ] {
-        assert!(
-            gemini_settings(Some(bad.as_bytes()), &desired()).is_err(),
-            "{bad}"
-        );
-    }
-}
-
 // ---------------------------------------------------------------- Copilot CLI
 
 #[test]
-fn copilot_hooks_golden_and_idempotent() {
-    let out = golden(
-        copilot_hooks,
-        "copilot/mixtape.before.json",
-        "copilot/mixtape.after.json",
-        &desired(),
-    );
-    let v = json(&out);
+fn copilot_hooks_keep_owner_entry_and_drop_only_mixtape() {
+    let v = json(&read("copilot/mixtape.after.json"));
     assert_eq!(v["version"], 1);
     // Claude Code's event names and tool names, timeout in seconds.
     assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash");
@@ -501,17 +502,7 @@ fn copilot_hooks_golden_and_idempotent() {
     // Someone's own entry in the file stays.
     assert_eq!(v["hooks"]["sessionStart"][0]["bash"], "echo added by hand");
     assert!(!commands(&v).iter().any(|c| c.contains("old-guard")));
-    assert_eq!(
-        copilot_hooks(Some(&out), &desired()).unwrap(),
-        Change::Unchanged
-    );
-}
 
-#[test]
-fn copilot_file_mixtape_made_goes_with_its_hooks() {
-    let made = written(copilot_hooks(None, &desired()).unwrap());
-    assert_eq!(json(&made)["version"], 1);
-    assert_eq!(copilot_hooks(Some(&made), &[]).unwrap(), Change::Remove);
     let kept = written(copilot_hooks(Some(&read("copilot/mixtape.after.json")), &[]).unwrap());
     let v = json(&kept);
     assert_eq!(v["hooks"]["sessionStart"][0]["bash"], "echo added by hand");

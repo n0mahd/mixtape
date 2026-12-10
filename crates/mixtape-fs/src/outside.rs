@@ -1621,74 +1621,62 @@ mod tests {
     #[test]
     fn places_tell_the_owners_files_from_tools() {
         let home = Path::new("/home/u");
-        let at = |p: &str| place_of(home, &rules(), Path::new(p));
-        assert_eq!(at("/home/u/Projects/app/skills/x"), Place::Owner);
-        assert_eq!(at("/home/u/.claude/skills/x"), Place::Owner);
-        assert_eq!(at("/home/u/.config/opencode/skills/x"), Place::Owner);
-        assert_eq!(at("/home/u/.agents/skills/x"), Place::Owner);
-        assert_eq!(
-            at("/home/u/.cua-driver/skills/cua"),
-            Place::Tool(Some("cua-driver".into()))
-        );
-        assert_eq!(
-            at("/home/u/.local/share/omarchy/skills/x"),
-            Place::Tool(Some("omarchy".into()))
-        );
-        assert_eq!(
-            at("/home/u/.config/herdr/skills/x"),
-            Place::Tool(Some("herdr".into()))
-        );
-        assert_eq!(at("/home/u/.t3/skills/x"), Place::Tool(Some("t3".into())));
-        assert_eq!(
-            at("/home/u/code/node_modules/pkg/skills/x"),
-            Place::Tool(None)
-        );
-        assert_eq!(
-            at("/usr/share/omarchy/skills/x"),
-            Place::Tool(Some("omarchy".into()))
-        );
-        assert_eq!(
-            at("/nix/store/0123456789abcdef0123456789abcdef-tool-1.0/skills/x"),
-            Place::Tool(Some("tool-1.0".into()))
-        );
-        assert_eq!(at("/srv/elsewhere/x"), Place::Tool(None));
-        assert_eq!(
-            at("/home/u/.claude/plugins/cache/m/p/1/skills/x"),
-            Place::ClaudePlugin
-        );
-        assert_eq!(at("/home/u/.codex/skills/.system/x"), Place::CodexSystem);
+        let rules = rules();
+        let tool = |s: &str| Place::Tool(Some(s.into()));
+        for (path, want) in [
+            ("/home/u/Projects/app/skills/x", Place::Owner),
+            ("/home/u/.claude/skills/x", Place::Owner),
+            ("/home/u/.config/opencode/skills/x", Place::Owner),
+            ("/home/u/.agents/skills/x", Place::Owner),
+            ("/home/u/.cua-driver/skills/cua", tool("cua-driver")),
+            ("/home/u/.local/share/omarchy/skills/x", tool("omarchy")),
+            ("/home/u/.config/herdr/skills/x", tool("herdr")),
+            ("/home/u/.t3/skills/x", tool("t3")),
+            ("/home/u/code/node_modules/pkg/skills/x", Place::Tool(None)),
+            ("/usr/share/omarchy/skills/x", tool("omarchy")),
+            (
+                "/nix/store/0123456789abcdef0123456789abcdef-tool-1.0/skills/x",
+                tool("tool-1.0"),
+            ),
+            ("/srv/elsewhere/x", Place::Tool(None)),
+            (
+                "/home/u/.claude/plugins/cache/m/p/1/skills/x",
+                Place::ClaudePlugin,
+            ),
+            ("/home/u/.codex/skills/.system/x", Place::CodexSystem),
+        ] {
+            assert_eq!(place_of(home, &rules, Path::new(path)), want, "case {path}");
+        }
     }
 
     #[test]
     fn hook_owners() {
         let home = Path::new("/home/u");
-        let who = |c: &str| hook_owner(home, &rules(), c);
-        assert_eq!(
-            who("python3 ~/.claude/hooks/no-worktrees.py"),
-            HookOwner::Owner
-        );
-        assert_eq!(who("echo done"), HookOwner::Owner);
-        // System paths in a hand-made command are arguments, not a tool's install.
-        assert_eq!(
-            who("grep -q 'rm -rf /' && exit 2 || exit 0"),
-            HookOwner::Owner
-        );
-        assert_eq!(
-            who("/bin/sh -c 'cargo fmt >/dev/null 2>&1; cp x /tmp/y'"),
-            HookOwner::Owner
-        );
-        assert_eq!(
-            who("/home/u/.claude/hooks/herdr-agent-state.sh"),
-            HookOwner::Tool("Herdr".into())
-        );
-        assert_eq!(
-            who("bash $HOME/.cua-driver/hook.sh"),
-            HookOwner::Tool("cua-driver".into())
-        );
-        assert_eq!(
-            who("/opt/mixtape/hooks/guard/run.sh # mixtape:guard"),
-            HookOwner::Mixtape("guard".into())
-        );
+        let rules = rules();
+        for (cmd, want) in [
+            ("python3 ~/.claude/hooks/no-worktrees.py", HookOwner::Owner),
+            ("echo done", HookOwner::Owner),
+            // System paths in a hand-made command are arguments, not a tool's install.
+            ("grep -q 'rm -rf /' && exit 2 || exit 0", HookOwner::Owner),
+            (
+                "/bin/sh -c 'cargo fmt >/dev/null 2>&1; cp x /tmp/y'",
+                HookOwner::Owner,
+            ),
+            (
+                "/home/u/.claude/hooks/herdr-agent-state.sh",
+                HookOwner::Tool("Herdr".into()),
+            ),
+            (
+                "bash $HOME/.cua-driver/hook.sh",
+                HookOwner::Tool("cua-driver".into()),
+            ),
+            (
+                "/opt/mixtape/hooks/guard/run.sh # mixtape:guard",
+                HookOwner::Mixtape("guard".into()),
+            ),
+        ] {
+            assert_eq!(hook_owner(home, &rules, cmd), want, "case {cmd}");
+        }
     }
 
     #[test]

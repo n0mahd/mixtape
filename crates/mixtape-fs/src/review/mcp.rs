@@ -429,117 +429,106 @@ mod tests {
         toml::from_str(text).unwrap()
     }
 
+    fn assert_facts(name: &str, toml_text: &str, must_contain: &[&str], must_omit: &[&str]) {
+        let shown = as_lines(&facts(&table(toml_text)));
+        for needle in must_contain {
+            assert!(
+                shown.contains(needle),
+                "case {name}: missing {needle:?} in {shown}"
+            );
+        }
+        for needle in must_omit {
+            assert!(
+                !shown.contains(needle),
+                "case {name}: leaked {needle:?} in {shown}"
+            );
+        }
+    }
+
     #[test]
     fn gateway_servers_show_key_names_and_what_agents_get() {
-        let t = table(
-            r#"kind = "remote"
-url = "https://mcp.example.com/mcp"
-key = "search"
-header = "X-Api-Key"
-tools = ["search"]"#,
+        assert_facts(
+            "remote_key",
+            "kind = \"remote\"\nurl = \"https://mcp.example.com/mcp\"\nkey = \"search\"\nheader = \"X-Api-Key\"\ntools = [\"search\"]",
+            &[
+                "url: \"https://mcp.example.com/mcp\"",
+                "key: search from the hub's keystore, sent as X-Api-Key",
+                "tools: search",
+                "machines: All",
+                "agents get: Gateway address and token file",
+            ],
+            &["runs:"],
         );
-        let shown = as_lines(&facts(&t));
-        assert!(
-            shown.contains("url: \"https://mcp.example.com/mcp\""),
-            "{shown}"
+        assert_facts(
+            "hub_secret_ref",
+            "kind = \"hub\"\ncommand = \"github-mcp\"\nenv = { GITHUB_TOKEN = \"{secret:github}\", MODE = \"read\" }",
+            &[
+                "env: \"GITHUB_TOKEN\" = key github from the hub's keystore",
+                "env: \"MODE\" = \"read\"",
+            ],
+            &[],
         );
-        assert!(
-            shown.contains("key: search from the hub's keystore, sent as X-Api-Key"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("tools: search") && shown.contains("machines: All"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("agents get: Gateway address and token file"),
-            "{shown}"
-        );
-        assert!(!shown.contains("runs:"), "{shown}");
-
-        let t = table(
-            r#"kind = "hub"
-command = "github-mcp"
-env = { GITHUB_TOKEN = "{secret:github}", MODE = "read" }"#,
-        );
-        let shown = as_lines(&facts(&t));
-        assert!(
-            shown.contains("env: \"GITHUB_TOKEN\" = key github from the hub's keystore"),
-            "{shown}"
-        );
-        assert!(shown.contains("env: \"MODE\" = \"read\""), "{shown}");
         // Made up; not a real credential. A literal key in a hub server stays hidden.
-        let t = table(
+        assert_facts(
+            "hub_literal_key",
             "kind = \"hub\"\ncommand = \"x\"\nenv = { GITHUB_TOKEN = \"ghp_000000000000000000000000000000000000\" }",
-        );
-        let shown = as_lines(&facts(&t));
-        assert!(
-            !shown.contains("ghp_0000") && shown.contains(HIDDEN),
-            "{shown}"
+            &[HIDDEN],
+            &["ghp_0000"],
         );
     }
 
     #[test]
     fn facts_hide_keys_and_name_unknown_fields() {
         // Made-up values; none is a real credential.
-        let t = table(
-            r#"kind = "local"
-command = "gh-mcp"
-args = ["--token", "abc123", "--port", "80"]
-env = { GITHUB_TOKEN = "made-up", LEVEL = "info" }
-headers = { Authorization = "Bearer made-up" }
-"#,
+        assert_facts(
+            "local_masked",
+            "kind = \"local\"\ncommand = \"gh-mcp\"\nargs = [\"--token\", \"abc123\", \"--port\", \"80\"]\nenv = { GITHUB_TOKEN = \"made-up\", LEVEL = \"info\" }\nheaders = { Authorization = \"Bearer made-up\" }\n",
+            &[
+                "runs: \"gh-mcp\"",
+                "args: \"--token\", ••••, \"--port\", \"80\"",
+                "env: \"GITHUB_TOKEN\" = ••••",
+                "env: \"LEVEL\" = \"info\"",
+                "also: headers (not shown)",
+                "agents: Every agent",
+            ],
+            &["made-up", "abc123"],
         );
-        let shown = as_lines(&facts(&t));
-        assert!(
-            !shown.contains("made-up") && !shown.contains("abc123"),
-            "{shown}"
-        );
-        assert!(shown.contains("runs: \"gh-mcp\""), "{shown}");
-        assert!(
-            shown.contains("args: \"--token\", ••••, \"--port\", \"80\""),
-            "{shown}"
-        );
-        assert!(shown.contains("env: \"GITHUB_TOKEN\" = ••••"), "{shown}");
-        assert!(shown.contains("env: \"LEVEL\" = \"info\""), "{shown}");
-        assert!(shown.contains("also: headers (not shown)"), "{shown}");
-        assert!(shown.contains("agents: Every agent"), "{shown}");
     }
 
     #[test]
     fn what_runs_is_shown_exactly() {
-        assert_eq!(quoted("a b"), "\"a b\"");
-        assert_eq!(quoted("x\ny"), "\"x\\ny\"");
-        assert_eq!(quoted("a\u{202E}b"), "\"a\\u{202E}b\"");
-        assert_eq!(
-            quoted("K\u{200B}n\u{2060}o\u{FEFF}w"),
-            "\"K\\u{200B}n\\u{2060}o\\u{FEFF}w\""
-        );
-        assert_eq!(quoted("say \"hi\""), "\"say \\\"hi\\\"\"");
+        for (raw, want) in [
+            ("a b", "\"a b\""),
+            ("x\ny", "\"x\\ny\""),
+            ("a\u{202E}b", "\"a\\u{202E}b\""),
+            (
+                "K\u{200B}n\u{2060}o\u{FEFF}w",
+                "\"K\\u{200B}n\\u{2060}o\\u{FEFF}w\"",
+            ),
+            ("say \"hi\"", "\"say \\\"hi\\\"\""),
+        ] {
+            assert_eq!(quoted(raw), want, "quoted {raw:?}");
+        }
         assert_eq!(
             escaped("Notes \u{2066}x\u{2069}", false),
             "Notes \\u{2066}x\\u{2069}"
         );
         assert_eq!(escaped("say \"hi\"", false), "say \"hi\"");
-        let needs = table("command = \"x\"\nrequires = [\"~/bin/a\u{202E}b\"]\n");
-        assert!(
-            as_lines(&facts(&needs)).contains("needs: \"~/bin/a\\u{202E}b\""),
-            "{}",
-            as_lines(&facts(&needs))
+        assert_facts(
+            "bidi_requires",
+            "command = \"x\"\nrequires = [\"~/bin/a\u{202E}b\"]\n",
+            &["needs: \"~/bin/a\\u{202E}b\""],
+            &[],
         );
-        let t = table(
+        assert_facts(
+            "empty_and_filled_in",
             "kind = \"local\"\ncommand = \"x\"\nargs = [\"--token=\", \"${HOME}\"]\nenv = { A = \"{env:B}\" }\n",
-        );
-        let shown = as_lines(&facts(&t));
-        // An empty value holds nothing, so it shows as empty.
-        assert!(shown.contains("\"--token=\","), "{shown}");
-        assert!(
-            shown.contains("\"${HOME}\" (filled in by the agent)"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("\"A\" = \"{env:B}\" (filled in by the agent)"),
-            "{shown}"
+            &[
+                "\"--token=\",",
+                "\"${HOME}\" (filled in by the agent)",
+                "\"A\" = \"{env:B}\" (filled in by the agent)",
+            ],
+            &[],
         );
     }
 
@@ -559,25 +548,25 @@ headers = { Authorization = "Bearer made-up" }
 
     #[test]
     fn local_server_machines_appear_in_review_facts_and_hide_secrets() {
-        let t = table(
-            r#"kind = "local"
-command = "~/.local/bin/cua-driver"
-machines = ["macbook", "work-laptop"]"#,
+        assert_facts(
+            "scoped",
+            "kind = \"local\"\ncommand = \"~/.local/bin/cua-driver\"\nmachines = [\"macbook\", \"work-laptop\"]",
+            &["machines: macbook, work-laptop"],
+            &[],
         );
-        let shown = as_lines(&facts(&t));
-        assert!(shown.contains("machines: macbook, work-laptop"), "{shown}");
-
-        let unscoped = table("kind = \"local\"\ncommand = \"notes-mcp\"\n");
-        assert!(!as_lines(&facts(&unscoped)).contains("machines:"));
-
+        assert_facts(
+            "unscoped",
+            "kind = \"local\"\ncommand = \"notes-mcp\"\n",
+            &[],
+            &["machines:"],
+        );
         // A secret-shaped machine entry is masked in the pre-send review too.
-        let leaky =
-            table("kind = \"local\"\ncommand = \"x\"\nmachines = [\"AKIAIOSFODNN7EXAMPLE\"]\n");
-        let shown = as_lines(&facts(&leaky));
-        assert!(
-            shown.contains(&format!("machines: {HIDDEN}"))
-                && !shown.contains("AKIAIOSFODNN7EXAMPLE"),
-            "{shown}"
+        let masked = format!("machines: {HIDDEN}");
+        assert_facts(
+            "secret_machine",
+            "kind = \"local\"\ncommand = \"x\"\nmachines = [\"AKIAIOSFODNN7EXAMPLE\"]\n",
+            &[&masked],
+            &["AKIAIOSFODNN7EXAMPLE"],
         );
     }
 }

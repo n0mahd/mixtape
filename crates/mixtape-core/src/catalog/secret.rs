@@ -1545,19 +1545,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_key_on_its_own_line_counts() {
-        assert!(looks_secret(
-            "notes\nghp_000000000000000000000000000000000000"
-        ));
-        assert!(looks_secret("a\tsk-test0000000000000000"));
-        assert!(looks_secret("x\u{a0}sk-test0000000000000000"));
+    fn assert_script(flagged: &[&str], clean: &[&str]) {
+        for text in flagged {
+            assert!(secret_in_script(text), "missed: {text:?}");
+        }
+        for text in clean {
+            assert!(!secret_in_script(text), "flagged: {text:?}");
+        }
     }
 
     // Every value here is made up and only shaped like the real formats.
     #[test]
     fn known_shapes_are_secret() {
         for v in [
+            "notes\nghp_000000000000000000000000000000000000",
+            "a\tsk-test0000000000000000",
+            "x\u{a0}sk-test0000000000000000",
             "sk-test0000000000000000",
             "ghp_000000000000000000000000000000000000",
             "github_pat_00000000000000000000",
@@ -1631,30 +1634,41 @@ mod tests {
 
     #[test]
     fn masked_args_keep_the_shape() {
-        assert_eq!(
-            mask_args(&args(&[
-                "mcp",
-                "--api-key",
-                "abc",
-                "--token=xyz",
-                "--token=",
-                "--port",
-                "80",
-                "-k",
-                "abc"
-            ])),
-            [
-                "mcp",
-                "--api-key",
-                HIDDEN,
-                "--token=••••",
-                "--token=",
-                "--port",
-                "80",
-                "-k",
-                HIDDEN
-            ]
-        );
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "long_and_short_flags",
+                &[
+                    "mcp",
+                    "--api-key",
+                    "abc",
+                    "--token=xyz",
+                    "--token=",
+                    "--port",
+                    "80",
+                    "-k",
+                    "abc",
+                ],
+                &[
+                    "mcp",
+                    "--api-key",
+                    HIDDEN,
+                    "--token=••••",
+                    "--token=",
+                    "--port",
+                    "80",
+                    "-k",
+                    HIDDEN,
+                ],
+            ),
+            (
+                "attached_and_user_creds",
+                &["-kabc123", "--user=admin:pw", "--token="],
+                &["-k••••", "--user=••••", "--token="],
+            ),
+        ];
+        for &(name, input, want) in cases {
+            assert_eq!(mask_args(&args(input)), want, "case {name}");
+        }
     }
 
     /// Real servers and flags that hold no key: none may be refused.
@@ -1738,76 +1752,46 @@ mod tests {
     }
 
     #[test]
-    fn attached_and_scoped_values() {
-        for a in [
-            &["-k=abc123"][..],
-            &["-kabc123"],
-            &["-pabc123"],
-            &["-uadmin:hunter2"],
-            &["--user=admin:hunter2"],
-            &["--auth", "Zx8Qw3Lp"],
-            &["--api-key", "ABCD1234EFGH5678IJKL90"],
-            &["--license-key", "0f8fad5b-d9cb-469f-a165-70867728950e"],
-            &["-H", "Authorization:   Bearer", "abc"],
-        ] {
-            assert!(secret_in_args(&args(a)), "{a:?}");
-        }
-        // `-p` is a password for a database client, not for npx.
-        assert!(secret_in_command(Some("mysql"), &args(&["-p", "hunter2"])));
-        assert!(!secret_in_command(
-            Some("/usr/bin/npx"),
-            &args(&["-p", "hunter2"])
-        ));
-        assert!(!secret_in_args(&args(&["-p3000"])));
-        assert_eq!(
-            mask_args(&args(&["-kabc123", "--user=admin:pw", "--token="])),
-            ["-k••••", "--user=••••", "--token="]
-        );
-        assert!(secret_env(
-            "API_TOKEN",
-            "0f8fad5b-d9cb-469f-a165-70867728950e"
-        ));
-        assert!(!looks_secret("0f8fad5b-d9cb-469f-a165-70867728950e"));
-        // Under a credential name, a key that starts with `/` isn't a path.
-        assert!(secret_env(
-            "AWS_SECRET_ACCESS_KEY",
-            "/K7MDENG/bPxRfiCY/EXAMPLEKEY/wJalrXUtnF"
-        ));
-        assert!(secret_env("DB_PASSWORD", "/hunter2"));
-        assert!(secret_in_args(&args(&["--password", "/hunter2"])));
-        assert!(!secret_env("DB_PASSWORD_FILE", "/run/secrets/db"));
-    }
-
-    #[test]
     fn env_by_name_and_value() {
-        assert!(secret_env("GITHUB_TOKEN", "abc"));
-        assert!(secret_env("OPENAI_API_KEY", "x"));
-        assert!(secret_env("DB_PW", "hunter2"));
-        assert!(secret_env("MY_CREDS", "hunter2"));
-        assert!(secret_env("HEADERS", "x"));
-        assert!(secret_env(
-            "PLAIN",
-            "ghp_000000000000000000000000000000000000"
-        ));
-        assert!(
-            secret_env("QWxhZGRpbjpvcGVuIHNlc2FtZQ", ""),
-            "a key pasted as a name"
-        );
-        assert!(
-            key_like_name("QWxhZGRpbjpvcGVuIHNlcmFtZQ"),
-            "mixed case, no digit"
-        );
-        assert!(!key_like_name("CUA_TELEMETRY_ENABLED"));
-        assert!(!key_like_name("Path"));
-        assert!(!secret_env("API_KEY_FILE", "~/.config/key.pem"));
-        assert!(secret_env(
-            "AWS_SECRET_ACCESS_KEY",
-            "/K7MDENG/bPxRfiCYEXAMPLEKEYwJalrXUtnFEMIab"
-        ));
-        assert!(!secret_env("KEY_FILE", "/etc/ssl/private/server.pem"));
-        assert!(!secret_env("TOKEN_LIMIT", ""));
-        assert!(!secret_env("CUA_TELEMETRY_ENABLED", "0"));
-        assert!(!secret_env("LEVEL", "info"));
+        const ENV_CASES: &[(&str, &str, bool)] = &[
+            ("GITHUB_TOKEN", "abc", true),
+            ("OPENAI_API_KEY", "x", true),
+            ("DB_PW", "hunter2", true),
+            ("MY_CREDS", "hunter2", true),
+            ("HEADERS", "x", true),
+            ("PLAIN", "ghp_000000000000000000000000000000000000", true),
+            ("QWxhZGRpbjpvcGVuIHNlc2FtZQ", "", true),
+            ("API_TOKEN", "0f8fad5b-d9cb-469f-a165-70867728950e", true),
+            // Under a credential name, a key that starts with `/` isn't a path.
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "/K7MDENG/bPxRfiCY/EXAMPLEKEY/wJalrXUtnF",
+                true,
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "/K7MDENG/bPxRfiCYEXAMPLEKEYwJalrXUtnFEMIab",
+                true,
+            ),
+            ("DB_PASSWORD", "/hunter2", true),
+            ("DB_PASSWORD_FILE", "/run/secrets/db", false),
+            ("API_KEY_FILE", "~/.config/key.pem", false),
+            ("KEY_FILE", "/etc/ssl/private/server.pem", false),
+            ("TOKEN_LIMIT", "", false),
+            ("CUA_TELEMETRY_ENABLED", "0", false),
+            ("LEVEL", "info", false),
+        ];
+        for &(name, value, want) in ENV_CASES {
+            assert_eq!(secret_env(name, value), want, "case {name}={value:?}");
+        }
+        assert!(!looks_secret("0f8fad5b-d9cb-469f-a165-70867728950e"));
+        for &(name, want) in &[
+            ("QWxhZGRpbjpvcGVuIHNlcmFtZQ", true),
+            ("CUA_TELEMETRY_ENABLED", false),
+            ("Path", false),
+        ] {
+            assert_eq!(key_like_name(name), want, "case key_like_name({name})");
+        }
     }
 
     #[test]
@@ -1818,9 +1802,19 @@ mod tests {
             &["-H", "Authorization: Bearer abc"],
             &["-H", "x-api-key: abc"],
             &["-k", "abc123"],
+            &["-k=abc123"],
+            &["-kabc123"],
             &["-p", "hunter2"],
+            &["-pabc123"],
+            &["-uadmin:hunter2"],
+            &["--user=admin:hunter2"],
+            &["--auth", "Zx8Qw3Lp"],
+            &["--api-key", "ABCD1234EFGH5678IJKL90"],
+            &["--license-key", "0f8fad5b-d9cb-469f-a165-70867728950e"],
+            &["-H", "Authorization:   Bearer", "abc"],
             &["--key-file-contents", "abc"],
             &["--password", "48213977"],
+            &["--password", "/hunter2"],
             &["-u", "admin:hunter2"],
             &["-H", "Authorization: Bearer", "abc"],
             &["Bearer", "abc"],
@@ -1834,12 +1828,19 @@ mod tests {
             &["--auth", "--verbose"],
             &["--port", "9222"],
             &["-p", "9222"],
+            &["-p3000"],
             &["-u", "admin"],
             &["--key-file", "/etc/ssl/private/server.pem"],
             &["--stdio"],
         ] {
             assert!(!secret_in_args(&args(a)), "{a:?}");
         }
+        // `-p` is a password for a database client, not for npx.
+        assert!(secret_in_command(Some("mysql"), &args(&["-p", "hunter2"])));
+        assert!(!secret_in_command(
+            Some("/usr/bin/npx"),
+            &args(&["-p", "hunter2"])
+        ));
     }
     /// Keys as they sit in scripts are found; ordinary code isn't taken for one.
     #[test]
@@ -1853,7 +1854,7 @@ mod tests {
             "const token = '{}-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx';\n",
             "xoxb"
         );
-        let secrets: Vec<&str> = vec![
+        let secrets = [
             "import os\nAPI_KEY = \"abc123def456\"\n",
             "PASSWORD = 'hunter2hunter2'\n",
             webhook.as_str(),
@@ -1868,27 +1869,15 @@ mod tests {
             "BOT = \"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw\"\n",
             "#!/bin/sh\ncurl -s -H \"Authorization: Bearer ghp_abcdefghijklmnop1234567890\" https://x\n",
             "aws_access_key_id: AKIAIOSFODNN7EXAMPLE\n",
+            "github_pat = \"x9y8z7w6v5\"\n",
+            // A `$` that isn't an expansion is part of the password.
+            "password = \"Pa$$w0rd!23\"\n",
+            "db_pass = 'Summer2024$'\n",
+            "#!/bin/sh\nDB_PASSWORD='Pa$word99'\n",
         ];
-        for text in &secrets {
-            assert!(secret_in_script(text), "missed: {text:?}");
-        }
-        assert!(secret_in_script("github_pat = \"x9y8z7w6v5\"\n"));
-        // A `$` that isn't an expansion is part of the password.
-        assert!(secret_in_script("password = \"Pa$$w0rd!23\"\n"));
-        assert!(secret_in_script("db_pass = 'Summer2024$'\n"));
-        assert!(secret_in_script("#!/bin/sh\nDB_PASSWORD='Pa$word99'\n"));
-        // In a shell script, `$name` in double quotes is an expansion.
-        assert!(!secret_in_script("#!/bin/sh\nDB_PASSWORD=\"$PREFIX-99\"\n"));
-        assert_eq!(
-            secret_line("import os\n\nAPI_KEY = \"abc123def456\"\n"),
-            Some(3)
-        );
-        assert_eq!(
-            secret_line("x = 1\nKEY = \"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKC\n\"\n"),
-            Some(2)
-        );
-        assert_eq!(secret_line("print(1)\n"), None);
         let ordinary = [
+            // In a shell script, `$name` in double quotes is an expansion.
+            "#!/bin/sh\nDB_PASSWORD=\"$PREFIX-99\"\n",
             "import sys\nitems = sorted(sys.argv, key=len)\n",
             "resp = client.messages.create(model=m, max_tokens=1024)\n",
             "def login(user, password=None):\n    pass\n",
@@ -1913,9 +1902,16 @@ mod tests {
             "PATTERN=\"(?i)^ab[0-9]{4}$\"\n",
             "token_re = \"^[A-Za-z0-9_]{20,}$\"\n",
         ];
-        for text in ordinary {
-            assert!(!secret_in_script(text), "flagged: {text:?}");
-        }
+        assert_script(&secrets, &ordinary);
+        assert_eq!(
+            secret_line("import os\n\nAPI_KEY = \"abc123def456\"\n"),
+            Some(3)
+        );
+        assert_eq!(
+            secret_line("x = 1\nKEY = \"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKC\n\"\n"),
+            Some(2)
+        );
+        assert_eq!(secret_line("print(1)\n"), None);
     }
 
     /// The newer prefixes: each fake key is found in a script, in a markdown note and as
@@ -1971,109 +1967,107 @@ mod tests {
     #[test]
     fn system_paths_in_flags_and_env_values_are_not_flagged_as_secrets() {
         let mac_tmp = "/var/folders/_v/mv538smd58d3jsq7vq9k4t100000gn/T/tmp.abc123/mcp";
-        assert!(!looks_secret(mac_tmp));
-        assert!(!looks_secret(&format!("--root={mac_tmp}")));
-        assert!(!secret_env(
-            "NODE_OPTIONS",
-            &format!("--require {mac_tmp}/x.js")
-        ));
-        assert!(!looks_secret(
-            "--bin=/nix/store/0123456789abcdefghij1234567890ab-pkg/bin/mcp"
-        ));
-        // Explicit key shapes inside a path or non-path flag values are still caught.
-        assert!(looks_secret(&format!(
-            "--root={mac_tmp}/sk-1234567890abcdef1234"
-        )));
-        assert!(looks_secret("--root=a1b2c3d4e5f6g7h8i9j0k1l2m3n4"));
-        assert!(secret_env(
-            "NODE_OPTIONS",
-            &format!("--require {mac_tmp}/x.js --flag=a1b2c3d4e5f6g7h8i9j0k1l2")
-        ));
+        for (val, want) in [
+            (mac_tmp.to_owned(), false),
+            (format!("--root={mac_tmp}"), false),
+            (
+                "--bin=/nix/store/0123456789abcdefghij1234567890ab-pkg/bin/mcp".to_owned(),
+                false,
+            ),
+            // Explicit key shapes inside a path or non-path flag values are still caught.
+            (format!("--root={mac_tmp}/sk-1234567890abcdef1234"), true),
+            ("--root=a1b2c3d4e5f6g7h8i9j0k1l2m3n4".to_owned(), true),
+        ] {
+            assert_eq!(looks_secret(&val), want, "case {val}");
+        }
+        for (val, want) in [
+            (format!("--require {mac_tmp}/x.js"), false),
+            (
+                format!("--require {mac_tmp}/x.js --flag=a1b2c3d4e5f6g7h8i9j0k1l2"),
+                true,
+            ),
+        ] {
+            assert_eq!(secret_env("NODE_OPTIONS", &val), want, "case {val}");
+        }
     }
 
     #[test]
     fn bearer_prose_and_env_names_are_not_secrets_while_real_tokens_are() {
-        for benign in [
-            "This endpoint uses a bearer token for auth.\n",
-            "Supports bearer authentication and OAuth.\n",
-            "Send the bearer header with each request.\n",
-            "Never log bearer credentials.\n",
-            "## Bearer Authentication\n",
-            "The docs describe \"bearer authentication\" in detail.\n",
-            "Enforces bearer authentication.\n",
-            "ringbearer a1b2c3d4\n",
-            "foo_bearer a1b2c3d4\n",
-            "Bearer MIXTAPE_TOKEN\n",
-            "Authorization: Bearer MIXTAPE_TOKEN\n",
-            "Bearer API_KEY\n",
-            "Authorization: Bearer API_KEY\n",
-            "Authorization: Bearer YOUR_TOKEN\n",
-            "Authorization: Bearer changeme\n",
-            "Bearer placeholder-token\n",
-            "Bearer xxxxxxxx\n",
-            "curl -H \"Authorization: Bearer $MIXTAPE_TOKEN\" https://x.example\n",
-            "curl -H \"Authorization: Bearer <token>\" https://x.example\n",
-        ] {
-            assert!(!secret_in_script(benign), "false positive: {benign:?}");
-        }
-        for real in [
-            "Bearer sk-abcdef123456\n",
-            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl\n",
-            "Bearer a1b2c3d4\n",
-            "Bearer mySecret\n",
-            "Bearer abc_def_ghi\n",
-            "Bearer abc.def.ghi\n",
-            "Bearer abcdefgh=\n",
-            "Bearer superlongopaquevaluehere\n",
-            "Authorization: Bearer secret123\n",
-            "Authorization: Bearer abcdef\n",
-            "curl -H \"Authorization: Bearer abcdef\" https://x.example\n",
-            "curl -H \"Bearer abcdef\" https://x.example\n",
-            "curl --header \"bearer abcdef\" https://x.example\n",
-            "headers['Authorization'] = 'Bearer abcdef'\n",
-            "const auth = \"Bearer abcdef\";\n",
-        ] {
-            assert!(
-                secret_in_script(real),
-                "missed real bearer secret: {real:?}"
-            );
-        }
+        assert_script(
+            &[
+                "Bearer sk-abcdef123456\n",
+                "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl\n",
+                "Bearer a1b2c3d4\n",
+                "Bearer mySecret\n",
+                "Bearer abc_def_ghi\n",
+                "Bearer abc.def.ghi\n",
+                "Bearer abcdefgh=\n",
+                "Bearer superlongopaquevaluehere\n",
+                "Authorization: Bearer secret123\n",
+                "Authorization: Bearer abcdef\n",
+                "curl -H \"Authorization: Bearer abcdef\" https://x.example\n",
+                "curl -H \"Bearer abcdef\" https://x.example\n",
+                "curl --header \"bearer abcdef\" https://x.example\n",
+                "headers['Authorization'] = 'Bearer abcdef'\n",
+                "const auth = \"Bearer abcdef\";\n",
+            ],
+            &[
+                "This endpoint uses a bearer token for auth.\n",
+                "Supports bearer authentication and OAuth.\n",
+                "Send the bearer header with each request.\n",
+                "Never log bearer credentials.\n",
+                "## Bearer Authentication\n",
+                "The docs describe \"bearer authentication\" in detail.\n",
+                "Enforces bearer authentication.\n",
+                "ringbearer a1b2c3d4\n",
+                "foo_bearer a1b2c3d4\n",
+                "Bearer MIXTAPE_TOKEN\n",
+                "Authorization: Bearer MIXTAPE_TOKEN\n",
+                "Bearer API_KEY\n",
+                "Authorization: Bearer API_KEY\n",
+                "Authorization: Bearer YOUR_TOKEN\n",
+                "Authorization: Bearer changeme\n",
+                "Bearer placeholder-token\n",
+                "Bearer xxxxxxxx\n",
+                "curl -H \"Authorization: Bearer $MIXTAPE_TOKEN\" https://x.example\n",
+                "curl -H \"Authorization: Bearer <token>\" https://x.example\n",
+            ],
+        );
     }
 
     #[test]
     fn yaml_in_markdown_prose_is_not_secret_while_real_yaml_secrets_are() {
-        for prose in [
-            "- CUA_VNC_PASSWORD: Password for VNC\n",
-            "- API_KEY: Required to call the API\n",
-            "API_KEY: Required to call the API\n",
-            "  - DB_PASSWORD: Optional, defaults to local socket\n",
-            "- AUTH_TOKEN: Automatically refreshed on startup\n",
-        ] {
-            assert!(!secret_in_script(prose), "false positive: {prose:?}");
-        }
-        for real in [
-            "password: hunter2\n",
-            "api_key: s3cr3tVal\n",
-            "api_key: MySecretValue # prod\n",
-            "api_key: s3cr3tVal # prod\n",
-            "api_key: Password # prod\n",
-            "api_key: my-secret-value # prod\n",
-            "password: Password\n",
-            "- API_KEY: s3cr3tVal for production\n",
-            "- API_KEY: MySecretValue for production\n",
-            "- API_KEY: \"Required\"\n",
-            "API_KEY=Password for VNC\n",
-            "password: verify-pass-123\n",
-            "PASSWORD=\"journey-pass-2026\"\n",
-        ] {
-            assert!(secret_in_script(real), "missed real secret: {real:?}");
-        }
+        assert_script(
+            &[
+                "password: hunter2\n",
+                "api_key: s3cr3tVal\n",
+                "api_key: MySecretValue # prod\n",
+                "api_key: s3cr3tVal # prod\n",
+                "api_key: Password # prod\n",
+                "api_key: my-secret-value # prod\n",
+                "password: Password\n",
+                "- API_KEY: s3cr3tVal for production\n",
+                "- API_KEY: MySecretValue for production\n",
+                "- API_KEY: \"Required\"\n",
+                "API_KEY=Password for VNC\n",
+                "password: verify-pass-123\n",
+                "PASSWORD=\"journey-pass-2026\"\n",
+            ],
+            &[
+                "- CUA_VNC_PASSWORD: Password for VNC\n",
+                "- API_KEY: Required to call the API\n",
+                "API_KEY: Required to call the API\n",
+                "  - DB_PASSWORD: Optional, defaults to local socket\n",
+                "- AUTH_TOKEN: Automatically refreshed on startup\n",
+            ],
+        );
     }
 
     #[test]
     fn git_shas_are_not_secrets_while_real_tokens_and_hex_keys_are() {
         let sha = "42747ffd1ee1b47b6d7ca676f8d47030a25246e7";
-        for name in [
+        let api_sha = format!("API_KEY = \"{sha}\"\n");
+        let sha_lines: Vec<String> = [
             "REF_TOKEN",
             "GIT_REV_KEY",
             "REVISION_SECRET",
@@ -2081,36 +2075,39 @@ mod tests {
             "TREE_KEY",
             "BLOB_SECRET",
             "OID_TOKEN",
-        ] {
-            let line = format!("{name} = \"{sha}\"\n");
-            assert!(!secret_in_script(&line), "false positive: {line:?}");
-        }
-        for bot_fp in [
+        ]
+        .iter()
+        .map(|name| format!("{name} = \"{sha}\"\n"))
+        .chain([
             format!("20261209:{sha}\n"),
             "1700000000:a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4\n".to_owned(),
+        ])
+        .collect();
+        let clean_refs: Vec<&str> = sha_lines.iter().map(String::as_str).collect();
+        assert_script(
+            &[
+                "BOT = \"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw\"\n",
+                "BOT = \"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw12345\"\n",
+                api_sha.as_str(),
+            ],
+            &clean_refs,
+        );
+        for (val, want) in [
+            (format!("sha1:{sha}"), false),
+            (format!("git:{sha}"), false),
+            (format!("commit:{sha}"), false),
+            (format!("SHA1:{sha}"), false),
+            (sha.to_owned(), true),
+            (
+                "git:sk-ant-api03-abcdefGHIJKL0123456789-xyz".to_owned(),
+                true,
+            ),
+            (
+                "commit:ghp_000000000000000000000000000000000000".to_owned(),
+                true,
+            ),
         ] {
-            assert!(!secret_in_script(&bot_fp), "false positive: {bot_fp:?}");
+            assert_eq!(looks_secret(&val), want, "case {val}");
         }
-        for digest in [
-            format!("sha1:{sha}"),
-            format!("git:{sha}"),
-            format!("commit:{sha}"),
-            format!("SHA1:{sha}"),
-        ] {
-            assert!(!looks_secret(&digest), "false positive: {digest:?}");
-        }
-        // Real Telegram bot tokens, non-ID hex keys, and prefixed non-hex keys still trigger.
-        assert!(secret_in_script(
-            "BOT = \"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw\"\n"
-        ));
-        assert!(secret_in_script(
-            "BOT = \"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw12345\"\n"
-        ));
-        assert!(secret_in_script(&format!("API_KEY = \"{sha}\"\n")));
-        assert!(looks_secret(sha));
-        assert!(looks_secret("git:sk-ant-api03-abcdefGHIJKL0123456789-xyz"));
-        assert!(looks_secret(
-            "commit:ghp_000000000000000000000000000000000000"
-        ));
     }
 }

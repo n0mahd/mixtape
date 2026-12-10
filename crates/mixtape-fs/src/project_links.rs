@@ -550,14 +550,24 @@ mod tests {
         git(dir, &["commit", "-q", "-m", "init"]);
     }
 
-    #[test]
-    fn links_excludes_is_idempotent_and_unlinks_cleanly() {
+    fn shop(skills: &[&str]) -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("shop");
-        init_project(&proj, &["labels"]);
+        init_project(&proj, skills);
+        (tmp, proj)
+    }
+
+    fn write_exclude(proj: &Path, text: &str) -> PathBuf {
         let exclude = proj.join(".git/info/exclude");
         fs::create_dir_all(exclude.parent().unwrap()).unwrap();
-        fs::write(&exclude, "# local ignores\n*.tmp\n").unwrap();
+        fs::write(&exclude, text).unwrap();
+        exclude
+    }
+
+    #[test]
+    fn links_excludes_is_idempotent_and_unlinks_cleanly() {
+        let (_tmp, proj) = shop(&["labels"]);
+        let exclude = write_exclude(&proj, "# local ignores\n*.tmp\n");
 
         assert_eq!(
             project_claude_link_state(&proj, "labels"),
@@ -617,9 +627,7 @@ mod tests {
 
     #[test]
     fn refuses_git_tracked_paths_and_leaves_them_untouched() {
-        let tmp = tempfile::tempdir().unwrap();
-        let proj = tmp.path().join("shop");
-        init_project(&proj, &["team"]);
+        let (tmp, proj) = shop(&["team"]);
 
         // Commit a tracked symlink at .claude/skills/team.
         fs::create_dir_all(proj.join(".claude/skills")).unwrap();
@@ -641,13 +649,10 @@ mod tests {
         );
 
         // Even if someone manually listed it in exclude, unlink refuses to delete a tracked link.
-        let exclude = proj.join(".git/info/exclude");
-        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
-        fs::write(
-            &exclude,
-            format!("{EXCLUDE_BEGIN}\n/.claude/skills/team\n{EXCLUDE_END}\n"),
-        )
-        .unwrap();
+        write_exclude(
+            &proj,
+            &format!("{EXCLUDE_BEGIN}\n/.claude/skills/team\n{EXCLUDE_END}\n"),
+        );
         assert_eq!(
             unlink_project_skill_for_claude(&proj, "team").unwrap(),
             UnlinkOutcome::NotLinked
@@ -673,35 +678,30 @@ mod tests {
 
     #[test]
     fn refuses_foreign_folders_files_and_symlinks_without_modifying_them() {
-        let tmp = tempfile::tempdir().unwrap();
-        let proj = tmp.path().join("shop");
-        init_project(&proj, &["real-dir", "foreign-link"]);
+        let (_tmp, proj) = shop(&["real-dir", "foreign-link"]);
 
-        // Real folder in the way.
+        // Real folder and foreign symlink in the way.
         let real = proj.join(".claude/skills/real-dir");
         fs::create_dir_all(&real).unwrap();
         fs::write(real.join("notes.txt"), "mine").unwrap();
-        assert_eq!(
-            project_claude_link_state(&proj, "real-dir"),
-            ClaudeLinkState::Blocked(ClaudeLinkBlock::Exists)
-        );
-        assert!(matches!(
-            link_project_skill_for_claude(&proj, "real-dir"),
-            Err(LinkError::Conflict(_))
-        ));
-        assert_eq!(fs::read_to_string(real.join("notes.txt")).unwrap(), "mine");
-
-        // Foreign symlink in the way.
         let foreign = proj.join(".claude/skills/foreign-link");
         std::os::unix::fs::symlink("/somewhere/else", &foreign).unwrap();
-        assert_eq!(
-            project_claude_link_state(&proj, "foreign-link"),
-            ClaudeLinkState::Blocked(ClaudeLinkBlock::Exists)
-        );
-        assert!(matches!(
-            link_project_skill_for_claude(&proj, "foreign-link"),
-            Err(LinkError::Conflict(_))
-        ));
+
+        for name in ["real-dir", "foreign-link"] {
+            assert_eq!(
+                project_claude_link_state(&proj, name),
+                ClaudeLinkState::Blocked(ClaudeLinkBlock::Exists),
+                "case {name}"
+            );
+            assert!(
+                matches!(
+                    link_project_skill_for_claude(&proj, name),
+                    Err(LinkError::Conflict(_))
+                ),
+                "case {name}"
+            );
+        }
+        assert_eq!(fs::read_to_string(real.join("notes.txt")).unwrap(), "mine");
         assert_eq!(
             fs::read_link(&foreign).unwrap(),
             PathBuf::from("/somewhere/else")
@@ -719,9 +719,7 @@ mod tests {
 
     #[test]
     fn unlink_refuses_unlisted_symlink_and_preserves_other_exclude_entries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let proj = tmp.path().join("shop");
-        init_project(&proj, &["a", "b"]);
+        let (_tmp, proj) = shop(&["a", "b"]);
 
         // Symlink created outside Mixtape (not in exclude block) is never removed by unlink.
         fs::create_dir_all(proj.join(".claude/skills")).unwrap();
@@ -734,13 +732,10 @@ mod tests {
         assert!(fs::symlink_metadata(proj.join(".claude/skills/a")).is_ok());
 
         // Preserves /CLAUDE.local.md in the shared Mixtape block when unlinking skill b.
-        let exclude = proj.join(".git/info/exclude");
-        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
-        fs::write(
-            &exclude,
-            format!("{EXCLUDE_BEGIN}\n/CLAUDE.local.md\n{EXCLUDE_END}\n"),
-        )
-        .unwrap();
+        let exclude = write_exclude(
+            &proj,
+            &format!("{EXCLUDE_BEGIN}\n/CLAUDE.local.md\n{EXCLUDE_END}\n"),
+        );
         assert_eq!(
             link_project_skill_for_claude(&proj, "b").unwrap(),
             LinkOutcome::Linked
@@ -757,9 +752,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_names_missing_skills_and_non_git_dirs() {
-        let tmp = tempfile::tempdir().unwrap();
-        let proj = tmp.path().join("shop");
-        init_project(&proj, &["good"]);
+        let (tmp, proj) = shop(&["good"]);
 
         for bad in ["", "../escape", "a/b", ".hidden", "BadName"] {
             assert!(matches!(

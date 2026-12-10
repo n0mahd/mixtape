@@ -574,89 +574,78 @@ mod tests {
     }
 
     #[test]
-    fn claude_reads_agents_md_only_as_its_setting_says() {
-        let only_agents = present(&["AGENTS.md"]);
-        let both = present(&["AGENTS.md", "CLAUDE.md"]);
-        let claude = HarnessKind::ClaudeCode;
-        let d = ClaudeAgentsMd::WhenNoClaudeMd;
-        assert_eq!(
-            project_access(claude, "AGENTS.md", &only_agents, d),
-            Access::Setting
-        );
-        assert_eq!(
-            project_access(claude, "AGENTS.md", &both, d),
-            Access::None(Why::ClaudeFiles("CLAUDE.md".into()))
-        );
-        assert_eq!(
-            project_access(claude, "AGENTS.md", &both, ClaudeAgentsMd::Alongside),
-            Access::Setting
-        );
-        assert_eq!(
-            project_access(claude, "AGENTS.md", &only_agents, ClaudeAgentsMd::Never),
-            Access::None(Why::SettingOff)
-        );
-        assert_eq!(
-            project_access(claude, "CLAUDE.md", &both, d),
-            Access::Direct
-        );
-    }
+    fn project_access_cases() {
+        use ClaudeAgentsMd::{Alongside, Never, WhenNoClaudeMd as Default};
+        use HarnessKind::{ClaudeCode as Claude, Codex, Grok, OpenCode};
 
-    #[test]
-    fn a_claude_md_that_imports_or_links_agents_md_reaches_it() {
-        let mut p = present(&["AGENTS.md", "CLAUDE.md"]);
-        p.get_mut("CLAUDE.md")
+        let only_agents = present(&["AGENTS.md"]);
+        let only_claude = present(&["CLAUDE.md"]);
+        let both = present(&["AGENTS.md", "CLAUDE.md"]);
+        let mut imp = both.clone();
+        imp.get_mut("CLAUDE.md")
             .unwrap()
             .imports
             .insert("AGENTS.md".into());
-        let claude = HarnessKind::ClaudeCode;
-        assert_eq!(
-            project_access(claude, "AGENTS.md", &p, ClaudeAgentsMd::Never),
-            Access::Import("CLAUDE.md".into())
-        );
-        let mut p = present(&["AGENTS.md", "CLAUDE.md"]);
-        p.get_mut("CLAUDE.md").unwrap().links_to = Some("AGENTS.md".into());
-        assert_eq!(
-            project_access(claude, "AGENTS.md", &p, ClaudeAgentsMd::WhenNoClaudeMd),
-            Access::Link("CLAUDE.md".into())
-        );
-        // Codex doesn't read CLAUDE.md, so the link doesn't matter to it.
-        assert_eq!(
-            project_access(HarnessKind::Codex, "AGENTS.md", &p, ClaudeAgentsMd::Never),
-            Access::Direct
-        );
-    }
+        let mut lnk = both.clone();
+        lnk.get_mut("CLAUDE.md").unwrap().links_to = Some("AGENTS.md".into());
+        let mut ign = present(&["CLAUDE.local.md"]);
+        ign.get_mut("CLAUDE.local.md").unwrap().ignored = true;
 
-    #[test]
-    fn first_name_agents_skip_later_names() {
-        let both = present(&["AGENTS.md", "CLAUDE.md"]);
-        let d = ClaudeAgentsMd::WhenNoClaudeMd;
-        assert_eq!(
-            project_access(HarnessKind::OpenCode, "CLAUDE.md", &both, d),
-            Access::None(Why::Earlier("AGENTS.md".into()))
+        let check = |k, f, p, s, want| assert_eq!(project_access(k, f, p, s), want, "{k} {f}");
+        check(Claude, "AGENTS.md", &only_agents, Default, Access::Setting);
+        check(
+            Claude,
+            "AGENTS.md",
+            &both,
+            Default,
+            Access::None(Why::ClaudeFiles("CLAUDE.md".into())),
         );
-        assert_eq!(
-            project_access(
-                HarnessKind::OpenCode,
-                "CLAUDE.md",
-                &present(&["CLAUDE.md"]),
-                d
-            ),
-            Access::Direct
+        check(Claude, "AGENTS.md", &both, Alongside, Access::Setting);
+        check(
+            Claude,
+            "AGENTS.md",
+            &only_agents,
+            Never,
+            Access::None(Why::SettingOff),
         );
-        assert_eq!(
-            project_access(HarnessKind::Codex, "CLAUDE.md", &both, d),
-            Access::None(Why::NotItsName)
+        check(Claude, "CLAUDE.md", &both, Default, Access::Direct);
+        check(
+            Claude,
+            "AGENTS.md",
+            &imp,
+            Never,
+            Access::Import("CLAUDE.md".into()),
         );
-        // Grok reads every file, but not one git ignores.
-        assert_eq!(
-            project_access(HarnessKind::Grok, "CLAUDE.md", &both, d),
-            Access::Direct
+        check(
+            Claude,
+            "AGENTS.md",
+            &lnk,
+            Default,
+            Access::Link("CLAUDE.md".into()),
         );
-        let mut local = present(&["CLAUDE.local.md"]);
-        local.get_mut("CLAUDE.local.md").unwrap().ignored = true;
-        assert_eq!(
-            project_access(HarnessKind::Grok, "CLAUDE.local.md", &local, d),
-            Access::None(Why::Ignored)
+        check(Codex, "AGENTS.md", &lnk, Never, Access::Direct);
+        check(
+            OpenCode,
+            "CLAUDE.md",
+            &both,
+            Default,
+            Access::None(Why::Earlier("AGENTS.md".into())),
+        );
+        check(OpenCode, "CLAUDE.md", &only_claude, Default, Access::Direct);
+        check(
+            Codex,
+            "CLAUDE.md",
+            &both,
+            Default,
+            Access::None(Why::NotItsName),
+        );
+        check(Grok, "CLAUDE.md", &both, Default, Access::Direct);
+        check(
+            Grok,
+            "CLAUDE.local.md",
+            &ign,
+            Default,
+            Access::None(Why::Ignored),
         );
     }
 

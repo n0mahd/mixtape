@@ -962,35 +962,21 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_line_keeps_the_rest() {
-        let text = "{\n  \"a\": 1, // keep\n  \"b\": 2, // go\n  \"c\": 3\n}\n";
-        assert_eq!(
-            remove_member(text, &root(text), 1),
-            "{\n  \"a\": 1, // keep\n  \"c\": 3\n}\n"
-        );
-        // The last member leaves no trailing comma behind.
-        assert_eq!(
-            remove_member(text, &root(text), 2),
-            "{\n  \"a\": 1, // keep\n  \"b\": 2 // go\n}\n"
-        );
+    fn removing_a_line_keeps_the_rest_and_its_own_line_ending() {
+        let multi = "{\n  \"a\": 1, // keep\n  \"b\": 2, // go\n  \"c\": 3\n}\n";
         let one_line = "{\"a\": 1, \"b\": 2}";
-        assert_eq!(remove_member(one_line, &root(one_line), 1), "{\"a\": 1}");
-        assert_eq!(remove_member(one_line, &root(one_line), 0), "{\"b\": 2}");
-    }
-
-    #[test]
-    fn removing_a_line_takes_only_its_own_line_ending() {
-        // A file with both endings: each line goes with the ending it actually has.
         for (text, index, want) in [
+            (multi, 1, "{\n  \"a\": 1, // keep\n  \"c\": 3\n}\n"),
+            (multi, 2, "{\n  \"a\": 1, // keep\n  \"b\": 2 // go\n}\n"),
+            (one_line, 1, "{\"a\": 1}"),
+            (one_line, 0, "{\"b\": 2}"),
             (
                 "{\r\n  \"a\": 1,\n  \"b\": 2\r\n}\r\n",
                 0,
                 "{\r\n  \"b\": 2\r\n}\r\n",
             ),
             ("{\n  \"a\": 1,\r\n  \"b\": 2\n}\n", 0, "{\n  \"b\": 2\n}\n"),
-            // The member's line is the last before the closing brace at the end of the file.
             ("{\r\n  \"a\": 1,\n  \"b\": 2\n}", 1, "{\r\n  \"a\": 1\n}"),
-            // The next line starts with a multi-byte character.
             (
                 "{\r\n\"a\": 1,\n\"\u{e9}\": 2\r\n}",
                 0,

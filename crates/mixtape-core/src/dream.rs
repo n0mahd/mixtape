@@ -637,14 +637,25 @@ mod tests {
 
     #[test]
     fn cadence_choice_labels_omit_numbers_while_summary_labels_include_threshold() {
-        assert_eq!(
-            DreamCadence::Both.choice_label(),
-            "Weekly or by session count"
-        );
-        assert_eq!(DreamCadence::Daily.choice_label(), "Daily");
-        assert_eq!(DreamCadence::Weekly.choice_label(), "Weekly");
-        assert_eq!(DreamCadence::Sessions.choice_label(), "By session count");
-        assert_eq!(DreamCadence::Manual.choice_label(), "Manual only");
+        const CHOICE_CASES: &[(DreamCadence, &str)] = &[
+            (DreamCadence::Both, "Weekly or by session count"),
+            (DreamCadence::Daily, "Daily"),
+            (DreamCadence::Weekly, "Weekly"),
+            (DreamCadence::Sessions, "By session count"),
+            (DreamCadence::Manual, "Manual only"),
+        ];
+        const LABEL_CASES: &[(DreamCadence, u32, &str)] = &[
+            (DreamCadence::Both, 1, "Weekly or every session"),
+            (DreamCadence::Both, 15, "Weekly or every 15 sessions"),
+            (DreamCadence::Sessions, 1, "Every session"),
+            (DreamCadence::Sessions, 13, "Every 13 sessions"),
+            (DreamCadence::Daily, 15, "Daily"),
+            (DreamCadence::Weekly, 15, "Weekly"),
+            (DreamCadence::Manual, 15, "Manual only"),
+        ];
+        for &(cadence, want) in CHOICE_CASES {
+            assert_eq!(cadence.choice_label(), want, "case {cadence:?}");
+        }
         for cadence in DreamCadence::ALL {
             assert!(
                 !cadence.choice_label().chars().any(|c| c.is_ascii_digit()),
@@ -652,14 +663,13 @@ mod tests {
                 cadence.choice_label()
             );
         }
-
-        assert_eq!(DreamCadence::Both.label(1), "Weekly or every session");
-        assert_eq!(DreamCadence::Both.label(15), "Weekly or every 15 sessions");
-        assert_eq!(DreamCadence::Sessions.label(1), "Every session");
-        assert_eq!(DreamCadence::Sessions.label(13), "Every 13 sessions");
-        assert_eq!(DreamCadence::Daily.label(15), "Daily");
-        assert_eq!(DreamCadence::Weekly.label(15), "Weekly");
-        assert_eq!(DreamCadence::Manual.label(15), "Manual only");
+        for &(cadence, threshold, want) in LABEL_CASES {
+            assert_eq!(
+                cadence.label(threshold),
+                want,
+                "case {cadence:?}/{threshold}"
+            );
+        }
     }
 
     #[test]
@@ -751,127 +761,106 @@ mod tests {
 
     #[test]
     fn validation_enforces_bounds() {
-        let mut cfg = DreamConfig {
-            session_threshold: 0,
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_err());
-        cfg.session_threshold = 501;
-        assert!(cfg.validate().is_err());
-        cfg.session_threshold = 1;
-        assert!(cfg.validate().is_ok());
-        cfg.session_threshold = 500;
-        assert!(cfg.validate().is_ok());
-
-        cfg.deep_interval_days = 0;
-        assert!(cfg.validate().is_err());
-        cfg.deep_interval_days = 366;
-        assert!(cfg.validate().is_err());
-        cfg.deep_interval_days = 1;
-        assert!(cfg.validate().is_ok());
-        cfg.deep_interval_days = 365;
-        assert!(cfg.validate().is_ok());
-
-        cfg.machine = Some(String::new());
-        assert!(cfg.validate().is_err());
-        cfg.machine = Some(" laptop ".to_owned());
-        assert!(cfg.validate().is_err());
-        cfg.machine = Some("bad\nname".to_owned());
-        assert!(cfg.validate().is_err());
-        cfg.machine = Some("a".repeat(65));
-        assert!(cfg.validate().is_err());
-        cfg.machine = Some("workstation-1".to_owned());
-        assert!(cfg.validate().is_ok());
+        for (threshold, ok) in [(0, false), (501, false), (1, true), (500, true)] {
+            let cfg = DreamConfig {
+                session_threshold: threshold,
+                ..Default::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), ok, "case threshold={threshold}");
+        }
+        for (days, ok) in [(0, false), (366, false), (1, true), (365, true)] {
+            let cfg = DreamConfig {
+                deep_interval_days: days,
+                ..Default::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), ok, "case deep_interval_days={days}");
+        }
+        let long = "a".repeat(65);
+        for (name, machine, ok) in [
+            ("empty", "", false),
+            ("padded", " laptop ", false),
+            ("newline", "bad\nname", false),
+            ("too_long", long.as_str(), false),
+            ("valid", "workstation-1", true),
+        ] {
+            let cfg = DreamConfig {
+                machine: Some(machine.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), ok, "case machine={name}");
+        }
     }
+
+    type DueCase = (
+        &'static str,
+        bool,
+        DreamCadence,
+        u32,
+        Option<u64>,
+        u32,
+        bool,
+    );
 
     #[test]
     fn is_due_handles_all_cadences() {
-        let now = 1_700_000_000;
-
-        // Disabled is never due.
-        let disabled = DreamConfig {
-            enabled: false,
-            cadence: DreamCadence::Daily,
-            ..Default::default()
-        };
-        assert!(!disabled.is_due(now, None, 100));
-
-        // Manual is never auto-due.
-        let manual = DreamConfig {
-            enabled: true,
-            cadence: DreamCadence::Manual,
-            ..Default::default()
-        };
-        assert!(!manual.is_due(now, None, 100));
-
-        // Daily.
-        let daily = DreamConfig {
-            enabled: true,
-            cadence: DreamCadence::Daily,
-            ..Default::default()
-        };
-        assert!(daily.is_due(now, None, 0));
-        assert!(!daily.is_due(now, Some(now - DAY_SECS + 1), 100));
-        assert!(daily.is_due(now, Some(now - DAY_SECS), 0));
-        // Future clock skew does not panic or trigger spuriously.
-        assert!(!daily.is_due(now, Some(now + 600), 100));
-
-        // Weekly.
-        let weekly = DreamConfig {
-            enabled: true,
-            cadence: DreamCadence::Weekly,
-            ..Default::default()
-        };
-        assert!(weekly.is_due(now, None, 0));
-        assert!(!weekly.is_due(now, Some(now - WEEK_SECS + 1), 100));
-        assert!(weekly.is_due(now, Some(now - WEEK_SECS), 0));
-
-        // Sessions.
-        let sessions = DreamConfig {
-            enabled: true,
-            cadence: DreamCadence::Sessions,
-            session_threshold: 10,
-            ..Default::default()
-        };
-        assert!(!sessions.is_due(now, None, 9));
-        assert!(sessions.is_due(now, None, 10));
-        assert!(sessions.is_due(now, Some(now - 60), 15));
-
-        // Both: weekly OR N sessions.
-        let both = DreamConfig {
-            enabled: true,
-            cadence: DreamCadence::Both,
-            session_threshold: 15,
-            ..Default::default()
-        };
-        assert!(both.is_due(now, None, 0));
-        assert!(!both.is_due(now, Some(now - DAY_SECS), 14));
-        assert!(both.is_due(now, Some(now - DAY_SECS), 15));
-        assert!(both.is_due(now, Some(now - WEEK_SECS), 0));
+        use DreamCadence::{Both, Daily, Manual, Sessions, Weekly};
+        const T: u64 = 1_700_000_000;
+        const D: u64 = DAY_SECS;
+        const W: u64 = WEEK_SECS;
+        const CASES: &[DueCase] = &[
+            ("disabled", false, Daily, 15, None, 100, false),
+            ("manual", true, Manual, 15, None, 100, false),
+            ("daily_first", true, Daily, 15, None, 0, true),
+            ("daily_before", true, Daily, 15, Some(T - D + 1), 100, false),
+            ("daily_at", true, Daily, 15, Some(T - D), 0, true),
+            ("daily_skew", true, Daily, 15, Some(T + 600), 100, false),
+            ("weekly_first", true, Weekly, 15, None, 0, true),
+            (
+                "weekly_before",
+                true,
+                Weekly,
+                15,
+                Some(T - W + 1),
+                100,
+                false,
+            ),
+            ("weekly_at", true, Weekly, 15, Some(T - W), 0, true),
+            ("sessions_below", true, Sessions, 10, None, 9, false),
+            ("sessions_exact", true, Sessions, 10, None, 10, true),
+            ("sessions_above", true, Sessions, 10, Some(T - 60), 15, true),
+            ("both_first", true, Both, 15, None, 0, true),
+            ("both_neither", true, Both, 15, Some(T - D), 14, false),
+            ("both_sessions", true, Both, 15, Some(T - D), 15, true),
+            ("both_week", true, Both, 15, Some(T - W), 0, true),
+        ];
+        for &(name, enabled, cadence, session_threshold, last_run, sessions, want) in CASES {
+            let cfg = DreamConfig {
+                enabled,
+                cadence,
+                session_threshold,
+                ..Default::default()
+            };
+            assert_eq!(cfg.is_due(T, last_run, sessions), want, "case {name}");
+        }
     }
 
     #[test]
     fn recommended_mode_switches_at_deep_interval() {
-        let now = 1_700_000_000;
+        const T: u64 = 1_700_000_000;
+        const CASES: &[(&str, Option<u64>, DreamMode)] = &[
+            ("first_run", None, DreamMode::Deep),
+            ("before", Some(T - 30 * DAY_SECS + 1), DreamMode::Light),
+            ("at_interval", Some(T - 30 * DAY_SECS), DreamMode::Deep),
+            ("future_skew", Some(T + 3600), DreamMode::Light),
+        ];
         let cfg = DreamConfig {
             enabled: true,
             deep_interval_days: 30,
             ..Default::default()
         };
-        assert_eq!(cfg.recommended_mode(now, None), DreamMode::Deep);
-        assert_eq!(
-            cfg.recommended_mode(now, Some(now - 30 * DAY_SECS + 1)),
-            DreamMode::Light
-        );
-        assert_eq!(
-            cfg.recommended_mode(now, Some(now - 30 * DAY_SECS)),
-            DreamMode::Deep
-        );
-        // Clock skew in the future stays Light.
-        assert_eq!(
-            cfg.recommended_mode(now, Some(now + 3600)),
-            DreamMode::Light
-        );
+        for &(name, last_deep, want) in CASES {
+            assert_eq!(cfg.recommended_mode(T, last_deep), want, "case {name}");
+        }
     }
 
     #[test]
@@ -895,94 +884,98 @@ mod tests {
         assert!(r.validate().is_err());
     }
 
-    #[test]
-    fn sanitize_summary_redacts_multiline_pem_and_strips_ansi() {
-        let raw = "\x1b[32mBefore key\x1b[0m\n\
+    const SANITIZE_CASES: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "ansi_and_openssh_pem",
+            "\x1b[32mBefore key\x1b[0m\n\
             \x1b]0;Window Title\x07\
             -----BEGIN OPENSSH PRIVATE KEY-----\n\
             b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
             QyNTUxOQAAACB/aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789+/==\n\
             -----END OPENSSH PRIVATE KEY-----\n\
-            After key cleanly preserved.";
-        let cleaned = sanitize_summary(raw, MAX_SUMMARY_BYTES);
-        assert!(cleaned.contains("Before key"), "{cleaned}");
-        assert!(
-            cleaned.contains("After key cleanly preserved."),
-            "{cleaned}"
-        );
-        assert!(cleaned.contains("[redacted secret]"), "{cleaned}");
-        assert!(!cleaned.contains("[32m"), "ANSI CSI leaked: {cleaned}");
-        assert!(
-            !cleaned.contains("Window Title"),
-            "ANSI OSC leaked: {cleaned}"
-        );
-        assert!(!cleaned.contains("BEGIN OPENSSH"), "{cleaned}");
-        assert!(!cleaned.contains("b3BlbnNzaC1rZXktdjE"), "{cleaned}");
-        assert!(!cleaned.contains("aBcDeFgHiJkLmNoPqRsTuVwXyZ"), "{cleaned}");
-        assert!(!cleaned.contains("END OPENSSH"), "{cleaned}");
-
-        // PEM block without an END footer still redacts until blank line.
-        let truncated_pem =
-            "Head\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA/abc+def==\n\nTail";
-        let cleaned2 = sanitize_summary(truncated_pem, MAX_SUMMARY_BYTES);
-        assert!(cleaned2.contains("Head"), "{cleaned2}");
-        assert!(cleaned2.contains("Tail"), "{cleaned2}");
-        assert!(!cleaned2.contains("MIIEowIBAAKCAQEA"), "{cleaned2}");
-
-        // ESC followed by multi-byte UTF-8 characters must never panic or corrupt UTF-8.
-        let esc_utf8 = "ok \x1b—emdash and \x1béaccent and trailing\x1b";
-        let cleaned_utf8 = sanitize_summary(esc_utf8, MAX_SUMMARY_BYTES);
-        assert_eq!(cleaned_utf8, "ok —emdash and éaccent and trailing");
-
-        // RFC 4880 PGP private key block with headers and mandatory blank line before base64 body.
-        let pgp = "Start\n\
+            After key cleanly preserved.",
+            &[
+                "Before key",
+                "After key cleanly preserved.",
+                "[redacted secret]",
+            ],
+            &[
+                "[32m",
+                "Window Title",
+                "BEGIN OPENSSH",
+                "b3BlbnNzaC1rZXktdjE",
+                "aBcDeFgHiJkLmNoPqRsTuVwXyZ",
+                "END OPENSSH",
+            ],
+        ),
+        (
+            "truncated_pem",
+            "Head\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA/abc+def==\n\nTail",
+            &["Head", "Tail"],
+            &["MIIEowIBAAKCAQEA"],
+        ),
+        (
+            "pgp_with_headers",
+            "Start\n\
             -----BEGIN PGP PRIVATE KEY BLOCK-----\n\
             Version: GnuPG v2\n\
             \n\
             lQOYBGX1234BCAD/aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789+/==\n\
             =aB3c\n\
             -----END PGP PRIVATE KEY BLOCK-----\n\
-            Done";
-        let cleaned_pgp = sanitize_summary(pgp, MAX_SUMMARY_BYTES);
-        assert!(cleaned_pgp.contains("Start"), "{cleaned_pgp}");
-        assert!(cleaned_pgp.contains("Done"), "{cleaned_pgp}");
-        assert!(cleaned_pgp.contains("[redacted secret]"), "{cleaned_pgp}");
-        assert!(!cleaned_pgp.contains("GnuPG"), "{cleaned_pgp}");
-        assert!(!cleaned_pgp.contains("lQOYBGX1234BCAD"), "{cleaned_pgp}");
-        assert!(!cleaned_pgp.contains("=aB3c"), "{cleaned_pgp}");
-
-        // RFC 1421 encrypted RSA PEM with headers and mandatory blank line before base64 body.
-        let enc_pem = "Before\n\
+            Done",
+            &["Start", "Done", "[redacted secret]"],
+            &["GnuPG", "lQOYBGX1234BCAD", "=aB3c"],
+        ),
+        (
+            "encrypted_rsa_pem",
+            "Before\n\
             -----BEGIN RSA PRIVATE KEY-----\n\
             Proc-Type: 4,ENCRYPTED\n\
             DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\
             \n\
             MIIEowIBAAKCAQEA/encrypted+body/line+1234567890==\n\
             -----END RSA PRIVATE KEY-----\n\
-            After";
-        let cleaned_enc = sanitize_summary(enc_pem, MAX_SUMMARY_BYTES);
-        assert!(cleaned_enc.contains("Before"), "{cleaned_enc}");
-        assert!(cleaned_enc.contains("After"), "{cleaned_enc}");
-        assert!(cleaned_enc.contains("[redacted secret]"), "{cleaned_enc}");
-        assert!(!cleaned_enc.contains("Proc-Type"), "{cleaned_enc}");
-        assert!(!cleaned_enc.contains("DEK-Info"), "{cleaned_enc}");
-        assert!(!cleaned_enc.contains("encrypted+body"), "{cleaned_enc}");
-
-        // Truncated encrypted PEM (no END footer): still redacts past header blank line into base64 body,
-        // then resumes after the post-body blank line.
-        let trunc_enc = "Pre\n\
+            After",
+            &["Before", "After", "[redacted secret]"],
+            &["Proc-Type", "DEK-Info", "encrypted+body"],
+        ),
+        (
+            "truncated_encrypted_pem",
+            "Pre\n\
             -----BEGIN RSA PRIVATE KEY-----\n\
             Proc-Type: 4,ENCRYPTED\n\
             \n\
             MIIEowIBAAKCAQEA/truncated+body/line+1234567890==\n\
             \n\
-            Post";
-        let cleaned_trunc_enc = sanitize_summary(trunc_enc, MAX_SUMMARY_BYTES);
-        assert!(cleaned_trunc_enc.contains("Pre"), "{cleaned_trunc_enc}");
-        assert!(cleaned_trunc_enc.contains("Post"), "{cleaned_trunc_enc}");
-        assert!(
-            !cleaned_trunc_enc.contains("truncated+body"),
-            "{cleaned_trunc_enc}"
+            Post",
+            &["Pre", "Post"],
+            &["truncated+body"],
+        ),
+    ];
+
+    #[test]
+    fn sanitize_summary_redacts_multiline_pem_and_strips_ansi() {
+        for &(name, raw, keep, strip) in SANITIZE_CASES {
+            let cleaned = sanitize_summary(raw, MAX_SUMMARY_BYTES);
+            for needle in keep {
+                assert!(
+                    cleaned.contains(needle),
+                    "case {name}: missing {needle:?} in {cleaned:?}"
+                );
+            }
+            for needle in strip {
+                assert!(
+                    !cleaned.contains(needle),
+                    "case {name}: leaked {needle:?} in {cleaned:?}"
+                );
+            }
+        }
+        // ESC followed by multi-byte UTF-8 characters must never panic or corrupt UTF-8.
+        let esc_utf8 = "ok \x1b—emdash and \x1béaccent and trailing\x1b";
+        assert_eq!(
+            sanitize_summary(esc_utf8, MAX_SUMMARY_BYTES),
+            "ok —emdash and éaccent and trailing"
         );
     }
 }
