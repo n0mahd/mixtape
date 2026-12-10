@@ -1,0 +1,21 @@
+{
+  "name": "mixtape-launch-video",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Mixtape 80s retro Tactile Studio launch video built with Remotion",
+  "scripts": {
+    "dev": "remotion studio",
+    "build": "remotion render src/index.ts MixtapeLaunch out/mixtape-launch.mp4",
+    "audio": "uv run --with edge-tts --with numpy --with scipy python3 scripts/generate_audio.py"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.290",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "remotion": "^4.0.290"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "typescript": "^5.8.0"
+  }
+}
