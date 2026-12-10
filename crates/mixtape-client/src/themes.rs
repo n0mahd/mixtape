@@ -54,6 +54,24 @@ pub const HERDR_MOD_MANIFEST_JSON: &str =
 /// This build's Herdr Desktop `Mixtape` mod entry (`mods/mixtape/main.js`).
 pub const HERDR_MOD_MAIN_JS: &str = include_str!("../assets/herdr-look/mods/mixtape/main.js");
 
+/// This build's Herdr Desktop `Mixtape` shared GPUI kit (`mods/mixtape/kit.js`).
+pub const HERDR_MOD_KIT_JS: &str = include_str!("../assets/herdr-look/mods/mixtape/kit.js");
+
+/// This build's Herdr Desktop `Mixtape` sidebar state helpers (`mods/mixtape/sidebar.js`).
+pub const HERDR_MOD_SIDEBAR_JS: &str = include_str!("../assets/herdr-look/mods/mixtape/sidebar.js");
+
+/// This build's Herdr Desktop `Mixtape` sidebar views (`mods/mixtape/side.js`).
+pub const HERDR_MOD_SIDE_JS: &str = include_str!("../assets/herdr-look/mods/mixtape/side.js");
+
+/// This build's Herdr Desktop `Mixtape` tab deck view (`mods/mixtape/tabs.js`).
+pub const HERDR_MOD_TABS_JS: &str = include_str!("../assets/herdr-look/mods/mixtape/tabs.js");
+
+/// This build's Herdr Desktop `Mixtape` pane header view (`mods/mixtape/pane.js`).
+pub const HERDR_MOD_PANE_JS: &str = include_str!("../assets/herdr-look/mods/mixtape/pane.js");
+
+/// This build's Herdr Desktop `Mixtape` cassette emblem SVG (`mods/mixtape/mark.svg`).
+pub const HERDR_MOD_MARK_SVG: &str = include_str!("../assets/herdr-look/mods/mixtape/mark.svg");
+
 /// This build's Herdr Desktop `Mixtape` Look preview SVG (`mods/mixtape/preview.svg`).
 pub const HERDR_MOD_PREVIEW_SVG: &str =
     include_str!("../assets/herdr-look/mods/mixtape/preview.svg");
@@ -66,9 +84,15 @@ pub const HERDR_THEMES: [(&str, &str); 2] = [
 
 /// All built-in Herdr Desktop Look files as `(relative_path, content)` pairs under
 /// `~/.config/herdr-app/`.
-pub const HERDR_LOOK_FILES: [(&str, &str); 4] = [
+pub const HERDR_LOOK_FILES: [(&str, &str); 10] = [
     ("mods/mixtape/mod.json", HERDR_MOD_MANIFEST_JSON),
     ("mods/mixtape/main.js", HERDR_MOD_MAIN_JS),
+    ("mods/mixtape/kit.js", HERDR_MOD_KIT_JS),
+    ("mods/mixtape/sidebar.js", HERDR_MOD_SIDEBAR_JS),
+    ("mods/mixtape/side.js", HERDR_MOD_SIDE_JS),
+    ("mods/mixtape/tabs.js", HERDR_MOD_TABS_JS),
+    ("mods/mixtape/pane.js", HERDR_MOD_PANE_JS),
+    ("mods/mixtape/mark.svg", HERDR_MOD_MARK_SVG),
     ("mods/mixtape/preview.svg", HERDR_MOD_PREVIEW_SVG),
     ("layouts/mixtape.json", HERDR_LAYOUT_JSON),
 ];
@@ -492,20 +516,22 @@ fn read_settings_object_ro(anchor: &Path, path: &Path) -> Option<Map<String, Val
 fn herdr_status(env: &ThemeEnv) -> AppThemeStatus {
     let anchor = safety_anchor(&env.home, &env.herdr_app_home);
     let themes_dir = env.herdr_app_home.join("themes");
+    let mod_dir = env.herdr_app_home.join("mods").join(HERDR_LAYOUT_NAME);
     let required_files = [
         themes_dir.join(format!("{HERDR_LIGHT_SLUG}.json")),
         themes_dir.join(format!("{HERDR_DARK_SLUG}.json")),
         env.herdr_app_home
             .join("layouts")
             .join(format!("{HERDR_LAYOUT_NAME}.json")),
-        env.herdr_app_home
-            .join("mods")
-            .join(HERDR_LAYOUT_NAME)
-            .join("mod.json"),
-        env.herdr_app_home
-            .join("mods")
-            .join(HERDR_LAYOUT_NAME)
-            .join("main.js"),
+        mod_dir.join("mod.json"),
+        mod_dir.join("main.js"),
+        mod_dir.join("kit.js"),
+        mod_dir.join("sidebar.js"),
+        mod_dir.join("side.js"),
+        mod_dir.join("tabs.js"),
+        mod_dir.join("pane.js"),
+        mod_dir.join("mark.svg"),
+        mod_dir.join("preview.svg"),
     ];
     let installed = required_files
         .iter()
@@ -860,6 +886,31 @@ fn switch_herdr_away_before_remove(
     write_settings_if_changed(anchor, shared_path, &shared.map, shared.original.as_deref())
 }
 
+fn herdr_managed_files(env: &ThemeEnv) -> [PathBuf; 15] {
+    let themes_dir = env.herdr_app_home.join("themes");
+    let layouts_dir = env.herdr_app_home.join("layouts");
+    let layouts_state_dir = layouts_dir.join(".state");
+    let mod_mixtape_dir = env.herdr_app_home.join("mods").join(HERDR_LAYOUT_NAME);
+    [
+        layouts_dir.join(format!("{HERDR_LAYOUT_NAME}.json")),
+        layouts_state_dir.join(format!("{HERDR_LAYOUT_NAME}.json")),
+        mod_mixtape_dir.join("mod.json"),
+        mod_mixtape_dir.join("main.js"),
+        mod_mixtape_dir.join("kit.js"),
+        mod_mixtape_dir.join("sidebar.js"),
+        mod_mixtape_dir.join("side.js"),
+        mod_mixtape_dir.join("tabs.js"),
+        mod_mixtape_dir.join("pane.js"),
+        mod_mixtape_dir.join("mark.svg"),
+        mod_mixtape_dir.join("preview.svg"),
+        // Herdr 0.1.21 auto-generates these editor-typing files inside loaded mod folders.
+        mod_mixtape_dir.join("gpui-kit.d.ts"),
+        mod_mixtape_dir.join("jsconfig.json"),
+        themes_dir.join(format!("{HERDR_LIGHT_SLUG}.json")),
+        themes_dir.join(format!("{HERDR_DARK_SLUG}.json")),
+    ]
+}
+
 fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
     let anchor = safety_anchor(&env.home, &env.herdr_app_home);
     let themes_dir = env.herdr_app_home.join("themes");
@@ -869,19 +920,7 @@ fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
     let mod_mixtape_dir = mods_dir.join(HERDR_LAYOUT_NAME);
     let settings_path = env.herdr_app_home.join("settings.json");
     let shared_path = env.herdr_app_home.join("shared.json");
-
-    let managed_files = [
-        layouts_dir.join(format!("{HERDR_LAYOUT_NAME}.json")),
-        layouts_state_dir.join(format!("{HERDR_LAYOUT_NAME}.json")),
-        mod_mixtape_dir.join("mod.json"),
-        mod_mixtape_dir.join("main.js"),
-        mod_mixtape_dir.join("preview.svg"),
-        // Herdr 0.1.21 auto-generates these editor-typing files inside loaded mod folders.
-        mod_mixtape_dir.join("gpui-kit.d.ts"),
-        mod_mixtape_dir.join("jsconfig.json"),
-        themes_dir.join(format!("{HERDR_LIGHT_SLUG}.json")),
-        themes_dir.join(format!("{HERDR_DARK_SLUG}.json")),
-    ];
+    let managed_files = herdr_managed_files(env);
 
     // Pre-flight all managed directories, files, shared.json, and settings.json before
     // switching layouts or removing anything.
@@ -911,13 +950,48 @@ fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
     } else {
         None
     };
+    let main_state_path = layouts_state_dir.join(format!("{HERDR_DEFAULT_LAYOUT_NAME}.json"));
+    let loaded_main_state = if reject_symlinks_along(anchor, &main_state_path, false)? {
+        Some(read_settings_for_edit(anchor, &main_state_path)?)
+    } else {
+        None
+    };
 
-    // Step 1: Switch away from `mixtape` layout BEFORE deleting `layouts/mixtape.json` or
+    // Step 1: Clear Mixtape theme & layout entries from settings.json (and any legacy
+    // Mixtape theme pick saved in `layouts/.state/main.json`) BEFORE switching to `main`
+    // and deleting theme files so a live Herdr instance never reloads a missing theme.
+    let mut settings_updated = false;
+    if let Some(mut loaded) = loaded_settings {
+        let theme_changed = clear_herdr_mixtape_theme(&mut loaded.map);
+        let layout_changed = clear_herdr_mixtape_layout(&mut loaded.map);
+        if theme_changed || layout_changed {
+            let changed = write_settings_if_changed(
+                anchor,
+                &settings_path,
+                &loaded.map,
+                loaded.original.as_deref(),
+            )?;
+            settings_updated = settings_updated || changed;
+        }
+    }
+    if let Some(mut main_state) = loaded_main_state
+        && clear_herdr_mixtape_theme(&mut main_state.map)
+    {
+        let _ = write_settings_if_changed(
+            anchor,
+            &main_state_path,
+            &main_state.map,
+            main_state.original.as_deref(),
+        )?;
+    }
+
+    // Step 2: Switch away from `mixtape` layout BEFORE deleting `layouts/mixtape.json` or
     // `mods/mixtape/` so a live Herdr instance never reloads a missing layout.
-    let mut settings_updated =
+    let switched =
         switch_herdr_away_before_remove(env, anchor, &shared_path, loaded_shared, layout_existed)?;
+    settings_updated = settings_updated || switched;
 
-    // Step 2: Symlink-safely remove all managed files and the empty `mods/mixtape` folder.
+    // Step 3: Symlink-safely remove all managed files and the empty `mods/mixtape` folder.
     let mut files_removed = Vec::new();
     for dest in managed_files {
         if reject_symlinks_along(anchor, &dest, false)? {
@@ -940,22 +1014,6 @@ fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
                     mod_mixtape_dir.display()
                 ));
             }
-        }
-    }
-
-    // Step 3: Clean Mixtape theme & layout entries from settings.json while preserving all
-    // other user settings.
-    if let Some(mut loaded) = loaded_settings {
-        let theme_changed = clear_herdr_mixtape_theme(&mut loaded.map);
-        let layout_changed = clear_herdr_mixtape_layout(&mut loaded.map);
-        if theme_changed || layout_changed {
-            let changed = write_settings_if_changed(
-                anchor,
-                &settings_path,
-                &loaded.map,
-                loaded.original.as_deref(),
-            )?;
-            settings_updated = settings_updated || changed;
         }
     }
 
@@ -1756,6 +1814,7 @@ mod tests {
         let options = layout["options"].as_object().expect("options object");
         for opt in [
             "brand_trim",
+            "tactile_texture",
             "pane_gaps",
             "sidebar_button",
             "space_marks",
@@ -1769,6 +1828,9 @@ mod tests {
             options["brand_trim"]["set"]["off"]["brand-trim"]["hidden"],
             true
         );
+        assert_eq!(options["tactile_texture"]["kind"], "switch");
+        assert_eq!(options["tactile_texture"]["default"], true);
+        assert_eq!(options["pane_gaps"]["default"], "8");
 
         let mut ids = Vec::new();
         collect_layout_node_ids(&layout, &mut ids);
@@ -1798,20 +1860,66 @@ mod tests {
             "shell row must omit resizable so sidebar drag-resize works"
         );
 
-        let trim = find_layout_node(&layout, "brand-trim").expect("brand-trim node");
-        assert_eq!(trim["size"]["px"], 3);
-        assert_eq!(trim["content"]["mod"], HERDR_LAYOUT_NAME);
+        assert_herdr_builtin_look_nodes_and_mod(&layout, options);
+    }
 
-        let sheet = find_layout_node(&layout, "sheet").expect("sheet node");
-        assert_eq!(sheet["corners"]["radii"], json!([8, 8, 8, 8]));
-        assert_eq!(sheet["corners"]["outside"], "chrome");
+    fn assert_herdr_builtin_look_nodes_and_mod(layout: &Value, options: &Map<String, Value>) {
+        for (node_id, expected_part) in [
+            ("brand-trim", "trim"),
+            ("sidebar-top", "top"),
+            ("spaces", "spaces"),
+            ("agents", "agents"),
+            ("sidebar-footer", "foot"),
+            ("tabs", "tabs"),
+        ] {
+            let node = find_layout_node(layout, node_id)
+                .unwrap_or_else(|| panic!("missing node `{node_id}`"));
+            assert_eq!(node["content"]["mod"], HERDR_LAYOUT_NAME, "{node_id}");
+            assert_eq!(
+                node["content"]["props"]["part"], expected_part,
+                "{node_id} part"
+            );
+        }
+        let trim = find_layout_node(layout, "brand-trim").expect("brand-trim node");
+        assert_eq!(trim["size"]["px"], 3);
+
+        let main = find_layout_node(layout, "main").expect("main node");
+        assert_eq!(main["background"], "chrome");
+        assert_eq!(main["content"]["pane"]["gap"], 8);
+        assert_eq!(
+            main["content"]["pane"]["corners"]["radii"],
+            json!([8, 8, 8, 8])
+        );
+        assert_eq!(main["content"]["pane"]["corners"]["outside"], "chrome");
+        assert_eq!(
+            main["content"]["pane"]["header"]["content"]["mod"],
+            HERDR_LAYOUT_NAME
+        );
+        assert_eq!(
+            main["content"]["pane"]["header"]["content"]["props"]["part"],
+            "pane"
+        );
+        assert_eq!(main["content"]["pane"]["header"]["height"], 34);
+
+        let sheet = find_layout_node(layout, "sheet").expect("sheet node");
+        assert_eq!(sheet["background"], "chrome");
+        assert_eq!(sheet["gap"], 8);
         assert!(
-            sheet.get("border").is_none()
+            sheet.get("corners").is_none()
+                && sheet.get("border").is_none()
                 && sheet.get("shadow").is_none()
                 && sheet.get("radius").is_none(),
-            "sheet node must not combine corners with conflicting border/shadow/radius"
+            "sheet node must not combine conflicting border/shadow/radius/corners in card mode"
         );
 
+        let panel = find_layout_node(layout, "panel").expect("panel node");
+        assert_eq!(panel["corners"]["radii"], json!([8, 8, 8, 8]));
+        assert_eq!(panel["corners"]["outside"], "chrome");
+
+        assert_eq!(
+            options["pane_gaps"]["set"]["off"]["sheet"]["corners"]["radii"],
+            json!([8, 8, 8, 8])
+        );
         for gap in ["4", "8", "12"] {
             assert_eq!(
                 options["pane_gaps"]["set"][gap]["main"]["content"]["pane"]["corners"]["radii"],
@@ -1827,14 +1935,18 @@ mod tests {
             serde_json::from_str(HERDR_MOD_MANIFEST_JSON).expect("valid mod.json");
         assert_eq!(manifest["id"], "mixtape");
         assert_eq!(manifest["name"], "Mixtape");
-        assert_eq!(manifest["version"], "0.1.0");
+        assert_eq!(manifest["version"], "0.2.0");
         assert_eq!(manifest["entry"], "main.js");
         assert_eq!(manifest["place"], "none");
 
         for stripe in ["#FF4436", "#FF8A1F", "#FFB800", "#3DBE7A", "#3EC6E0"] {
             assert!(
-                HERDR_MOD_MAIN_JS.contains(stripe),
-                "main.js missing brand stripe {stripe}"
+                HERDR_MOD_KIT_JS.contains(stripe),
+                "kit.js missing brand stripe {stripe}"
+            );
+            assert!(
+                HERDR_MOD_MARK_SVG.contains(stripe),
+                "mark.svg missing brand stripe {stripe}"
             );
             assert!(
                 HERDR_MOD_PREVIEW_SVG.contains(stripe),
@@ -1842,7 +1954,17 @@ mod tests {
             );
         }
         assert!(HERDR_MOD_MAIN_JS.contains("brand_trim"));
+        assert!(HERDR_MOD_KIT_JS.contains("tactile_texture"));
+        assert!(HERDR_MOD_KIT_JS.contains("globalThis.window.paint_path"));
         assert!(HERDR_MOD_PREVIEW_SVG.contains("viewBox=\"0 0 162 86\""));
+        assert!(
+            !HERDR_MOD_PREVIEW_SVG.contains("<clipPath"),
+            "preview.svg must not use <clipPath> (unsupported in GPUI SVG renderer)"
+        );
+        assert!(
+            !HERDR_MOD_MARK_SVG.contains("<clipPath"),
+            "mark.svg must not use <clipPath> (unsupported in GPUI SVG renderer)"
+        );
     }
 
     #[test]
@@ -1900,7 +2022,7 @@ mod tests {
         )
         .unwrap();
 
-        // --install-only writes all 6 managed files (2 themes + 4 Look files) and leaves
+        // --install-only writes all 12 managed files (2 themes + 10 Look files) and leaves
         // settings.json and shared.json untouched.
         let install_only = apply_app(
             &env,
@@ -1911,7 +2033,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(install_only.files_written.len(), 6);
+        assert_eq!(install_only.files_written.len(), 12);
         assert!(!install_only.settings_updated);
         assert!(!env.herdr_app_home.join("themes/mixtape.json").exists());
         assert!(!env.herdr_app_home.join("shared.json").exists());
@@ -1988,18 +2110,28 @@ mod tests {
         apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap();
         assert_eq!(read_json(&shared)["layout"], HERDR_LAYOUT_NAME);
 
-        // Simulate runtime layout state file and an unrelated custom theme.
+        // Simulate runtime layout state files (including a legacy Mixtape theme saved in
+        // layouts/.state/main.json) and an unrelated custom theme.
         let layout_state = env.herdr_app_home.join("layouts/.state/mixtape.json");
         fs::create_dir_all(layout_state.parent().unwrap()).unwrap();
         fs::write(&layout_state, "{}\n").unwrap();
+        let main_state = env.herdr_app_home.join("layouts/.state/main.json");
+        fs::write(
+            &main_state,
+            "{\n  \"theme\": { \"light\": \"mixtape-light\", \"dark\": \"mixtape-dark\" },\n  \"file\": { \"id\": \"root\" }\n}\n",
+        )
+        .unwrap();
         let custom = env.herdr_app_home.join("themes/other.json");
         fs::write(&custom, "{}\n").unwrap();
 
         let rem = remove_app(&env, ThemeApp::HerdrDesktop).unwrap();
-        assert_eq!(rem.files_removed.len(), 7);
+        assert_eq!(rem.files_removed.len(), 13);
         assert!(rem.settings_updated);
         assert!(custom.is_file());
         assert!(!layout_state.exists());
+        let main_state_after = read_json(&main_state);
+        assert!(main_state_after.get("theme").is_none());
+        assert_eq!(main_state_after["file"]["id"], "root");
         assert!(!env.herdr_app_home.join("layouts/mixtape.json").exists());
         assert!(
             !env.herdr_app_home.join("mods/mixtape").exists(),

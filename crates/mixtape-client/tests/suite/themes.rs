@@ -14,8 +14,8 @@ use mixtape_client::builtin_t3;
 use mixtape_client::config::Paths;
 use mixtape_client::themes::{
     ApplyOptions, HERDR_DARK_JSON, HERDR_DARK_SLUG, HERDR_LAYOUT_JSON, HERDR_LIGHT_JSON,
-    HERDR_LIGHT_SLUG, HERDR_MOD_MAIN_JS, HERDR_MOD_MANIFEST_JSON, HERDR_MOD_PREVIEW_SVG, ThemeApp,
-    ThemeEnv, ThemeMode, ThemesStatus, apply_app, collect_status, remove_app, run_cli,
+    HERDR_LIGHT_SLUG, HERDR_LOOK_FILES, ThemeApp, ThemeEnv, ThemeMode, ThemesStatus, apply_app,
+    collect_status, remove_app, run_cli,
 };
 use serde_json::Value;
 
@@ -44,7 +44,7 @@ fn herdr_live_socket_switches_layout_before_applying_themes_and_before_removing(
     fs::write(env.herdr_app_home.join("herdr-app.sock"), "").unwrap();
 
     let out = apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap();
-    assert_eq!(out.files_written.len(), 6);
+    assert_eq!(out.files_written.len(), 12);
     assert!(out.settings_updated);
     assert!(out.live_notified);
 
@@ -70,18 +70,13 @@ fn herdr_live_socket_switches_layout_before_applying_themes_and_before_removing(
         fs::read_to_string(env.herdr_app_home.join("layouts/mixtape.json")).unwrap(),
         HERDR_LAYOUT_JSON
     );
-    assert_eq!(
-        fs::read_to_string(env.herdr_app_home.join("mods/mixtape/mod.json")).unwrap(),
-        HERDR_MOD_MANIFEST_JSON
-    );
-    assert_eq!(
-        fs::read_to_string(env.herdr_app_home.join("mods/mixtape/main.js")).unwrap(),
-        HERDR_MOD_MAIN_JS
-    );
-    assert_eq!(
-        fs::read_to_string(env.herdr_app_home.join("mods/mixtape/preview.svg")).unwrap(),
-        HERDR_MOD_PREVIEW_SVG
-    );
+    for (rel, expected) in HERDR_LOOK_FILES {
+        assert_eq!(
+            fs::read_to_string(env.herdr_app_home.join(rel)).unwrap(),
+            expected,
+            "Look file {rel} content mismatch"
+        );
+    }
     assert!(
         !env.herdr_app_home.join("themes/mixtape.json").exists(),
         "must NEVER create themes/mixtape.json alongside layouts/mixtape.json"
@@ -92,7 +87,7 @@ fn herdr_live_socket_switches_layout_before_applying_themes_and_before_removing(
     fs::create_dir_all(state_file.parent().unwrap()).unwrap();
     fs::write(&state_file, "{}\n").unwrap();
     let rem = remove_app(&env, ThemeApp::HerdrDesktop).unwrap();
-    assert_eq!(rem.files_removed.len(), 7);
+    assert_eq!(rem.files_removed.len(), 13);
     let logged_after = fs::read_to_string(&log_file).unwrap();
     assert_eq!(
         logged_after.lines().last(),

@@ -377,6 +377,13 @@ fn read_herdr_fallback_status(home: &Path, herdr_base: &Path, detected: bool) ->
         herdr_base.join("layouts/mixtape.json"),
         herdr_base.join("mods/mixtape/mod.json"),
         herdr_base.join("mods/mixtape/main.js"),
+        herdr_base.join("mods/mixtape/kit.js"),
+        herdr_base.join("mods/mixtape/sidebar.js"),
+        herdr_base.join("mods/mixtape/side.js"),
+        herdr_base.join("mods/mixtape/tabs.js"),
+        herdr_base.join("mods/mixtape/pane.js"),
+        herdr_base.join("mods/mixtape/mark.svg"),
+        herdr_base.join("mods/mixtape/preview.svg"),
     ];
     let installed = required
         .iter()
@@ -1433,8 +1440,19 @@ project_roots = ["~/Projects"]
 
         // Complete Mixtape Look + shared.json layout = "mixtape" => installed & active ("dark").
         write(&herdr.join("layouts/mixtape.json"), "{}\n");
-        write(&herdr.join("mods/mixtape/mod.json"), "{}\n");
-        write(&herdr.join("mods/mixtape/main.js"), "//\n");
+        for rel in [
+            "mods/mixtape/mod.json",
+            "mods/mixtape/main.js",
+            "mods/mixtape/kit.js",
+            "mods/mixtape/sidebar.js",
+            "mods/mixtape/side.js",
+            "mods/mixtape/tabs.js",
+            "mods/mixtape/pane.js",
+            "mods/mixtape/mark.svg",
+            "mods/mixtape/preview.svg",
+        ] {
+            write(&herdr.join(rel), "//\n");
+        }
         write(&herdr.join("shared.json"), r#"{"layout":"mixtape"}"#);
         let full =
             AppThemesStatus::fallback_detect_with(home, None, None, false, &[]).herdr_desktop;
