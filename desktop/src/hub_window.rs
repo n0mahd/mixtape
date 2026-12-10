@@ -45,6 +45,10 @@ const MAX_CLIENT_ID_LEN: usize = 32;
 /// Cleared on [`reset`].
 static ACTIVE_HUB_ORIGIN: Mutex<Option<String>> = Mutex::new(None);
 
+/// Sanitized paired `client_id` currently embedded in the `hub` child webview's
+/// `User-Agent` (`MixtapeClient/<id>`). Cleared on [`reset`].
+static ACTIVE_CLIENT_ID: Mutex<Option<String>> = Mutex::new(None);
+
 /// Validates a non-secret paired `client_id` for inclusion in a User-Agent product token.
 #[must_use]
 pub fn sanitize_client_id(raw: &str) -> Option<&str> {
@@ -260,6 +264,42 @@ fn set_active_origin(origin: Option<String>) {
     drop(old);
 }
 
+/// Returns the sanitized paired `client_id` currently bound to the `hub` window, if any.
+#[must_use]
+pub fn active_client_id() -> Option<String> {
+    ACTIVE_CLIENT_ID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn set_active_client_id(client_id: Option<String>) {
+    let old = {
+        let mut guard = ACTIVE_CLIENT_ID
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, client_id)
+    };
+    drop(old);
+}
+
+/// Pure decision helper for [`show_url`]: returns `true` when the existing `"hub"` child
+/// webview must be recreated because either the hub origin changed or the paired
+/// `client_id` embedded in its `User-Agent` changed (e.g. `None -> Some(id)` after local
+/// auto-pairing or `Some(old) -> Some(new)` after re-pairing).
+#[must_use]
+pub fn should_recreate_hub_webview(
+    active_origin: Option<&str>,
+    next_origin: &str,
+    active_client_id: Option<&str>,
+    next_client_id: Option<&str>,
+) -> bool {
+    let origin_matches = active_origin == Some(next_origin);
+    let active_id = active_client_id.and_then(sanitize_client_id);
+    let next_id = next_client_id.and_then(sanitize_client_id);
+    !origin_matches || active_id != next_id
+}
+
 /// Opens `url` in the system browser when it may be opened from here.
 fn elsewhere(url: &Url) {
     if let Err(e) = browser::open(url.as_str()) {
@@ -271,9 +311,11 @@ fn elsewhere(url: &Url) {
 }
 
 /// Closes an existing `hub` child webview (for example after re-pairing or switching hubs)
-/// and clears the bound hub origin so the next [`show`] opens fresh inside `"shell"`.
+/// and clears the bound hub origin and client ID so the next [`show`] opens fresh inside
+/// `"shell"`.
 pub fn reset(app: &AppHandle) {
     set_active_origin(None);
+    set_active_client_id(None);
     if let Some(wv) = app.get_webview(LABEL) {
         let _ = wv.close();
     }
@@ -402,21 +444,46 @@ fn show_url(
         .map_or_default(str::to_ascii_lowercase);
     let shell = crate::app::present_shell(app).ok_or(tauri::Error::WebviewNotFound)?;
 
+    let normalized_client_id = client_id.and_then(sanitize_client_id).map(str::to_owned);
+    let mut preserved_url: Option<Url> = None;
     if let Some(wv) = app.get_webview(LABEL) {
-        if active_origin().as_deref() == Some(canonical_origin.as_str()) {
+        if !should_recreate_hub_webview(
+            active_origin().as_deref(),
+            &canonical_origin,
+            active_client_id().as_deref(),
+            normalized_client_id.as_deref(),
+        ) {
             return show_existing_hub(app, &shell, &wv, target);
         }
-        // Origin changed externally (for example, re-pairing from CLI): reset so the
-        // child webview and its init script bind cleanly to the new hub origin.
+        if target.is_none()
+            && active_origin().as_deref() == Some(canonical_origin.as_str())
+            && let Ok(cur) = wv.url()
+            && on_hub(&cur, &canonical_origin)
+            && !cur.path().starts_with("/setup/")
+        {
+            preserved_url = Some(cur);
+        }
+        // Origin or paired client_id changed (for example, auto-pairing a local hub or
+        // re-pairing from CLI): reset so the child webview binds cleanly to the new
+        // origin, init script, and `MixtapeClient/<id>` User-Agent.
         reset(app);
     }
-    let url = target.unwrap_or(parsed_origin);
+    let url = target.or(preserved_url).unwrap_or(parsed_origin);
 
     set_active_origin(Some(canonical_origin.clone()));
-    let webview = match build_hub_webview(app, &shell, &canonical_origin, &rp_id, client_id, url) {
+    set_active_client_id(normalized_client_id.clone());
+    let webview = match build_hub_webview(
+        app,
+        &shell,
+        &canonical_origin,
+        &rp_id,
+        normalized_client_id.as_deref(),
+        url,
+    ) {
         Ok(w) => w,
         Err(e) => {
             set_active_origin(None);
+            set_active_client_id(None);
             return Err(e);
         }
     };
@@ -683,6 +750,7 @@ mod tests {
         assert!(script.contains("__MIXTAPE_DESKTOP__"));
         assert!(script.contains("apply_app_theme"));
         assert!(script.contains("remove_app_theme"));
+        assert!(script.contains("connect_local_hub"));
         assert!(!script.contains("sync_hub_theme"));
         assert!(!script.contains("__MIXTAPE_DESKTOP_THEME__"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));
@@ -763,6 +831,61 @@ mod tests {
         assert!(!is_this_machine(
             &at("https://evil.example/_desktop/this-machine"),
             hub
+        ));
+    }
+
+    #[test]
+    fn should_recreate_hub_webview_detects_origin_and_client_id_changes() {
+        let hub = "https://hub.example.ts.net:7443";
+        let other = "https://other.example.ts.net:7443";
+
+        // Same origin + same client_id -> reuse existing webview.
+        assert!(!should_recreate_hub_webview(
+            Some(hub),
+            hub,
+            Some("a1b2c3d4"),
+            Some("a1b2c3d4")
+        ));
+        assert!(!should_recreate_hub_webview(
+            Some(hub),
+            hub,
+            Some(" a1b2c3d4 "),
+            Some("a1b2c3d4")
+        ));
+        assert!(!should_recreate_hub_webview(Some(hub), hub, None, None));
+
+        // Client ID transitions (None -> Some, Some(a) -> Some(b), Some(a) -> None) -> recreate!
+        assert!(should_recreate_hub_webview(
+            Some(hub),
+            hub,
+            None,
+            Some("a1b2c3d4")
+        ));
+        assert!(should_recreate_hub_webview(
+            Some(hub),
+            hub,
+            Some("a1b2c3d4"),
+            Some("deadbeef")
+        ));
+        assert!(should_recreate_hub_webview(
+            Some(hub),
+            hub,
+            Some("a1b2c3d4"),
+            None
+        ));
+
+        // Origin change or cleared active origin -> recreate!
+        assert!(should_recreate_hub_webview(
+            Some(other),
+            hub,
+            Some("a1b2c3d4"),
+            Some("a1b2c3d4")
+        ));
+        assert!(should_recreate_hub_webview(
+            None,
+            hub,
+            Some("a1b2c3d4"),
+            Some("a1b2c3d4")
         ));
     }
 }

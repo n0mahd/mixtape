@@ -116,6 +116,7 @@
       removeAppTheme: function (appId) {
         return callDesktopIpc("remove_app_theme", { appId: appId });
       },
+      connectLocalHub: function () { return callDesktopIpc("connect_local_hub", {}); },
       installLinuxHelper: function () { return callIpc("install_linux_passkey_helper", {}); }
     });
     try {

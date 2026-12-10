@@ -20,6 +20,7 @@
     "allow-set-t3-overlay",
     "allow-apply-app-theme",
     "allow-remove-app-theme",
+    "allow-connect-local-hub",
     "allow-hub-setup-checks",
     "allow-open-hub-first-run",
     "allow-setup-local-hub",

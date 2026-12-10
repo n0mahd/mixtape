@@ -18,6 +18,7 @@ fn main() {
             "set_t3_overlay",
             "apply_app_theme",
             "remove_app_theme",
+            "connect_local_hub",
             "hub_setup_checks",
             "open_hub_first_run",
             "setup_local_hub",

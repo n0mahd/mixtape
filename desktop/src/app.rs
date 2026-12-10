@@ -2,9 +2,9 @@
 //! window to the tray. Every command that runs something runs off the main thread.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::image::Image;
@@ -73,8 +73,84 @@ const RUN_LIMIT: Duration = Duration::from_secs(300);
 const STATUS_LIMIT: Duration = Duration::from_secs(120);
 /// How often the tray rereads mxtp's files (a few small reads, no processes).
 const TRAY_POLL: Duration = Duration::from_secs(15);
+/// How often the post-passkey local Hub watcher checks `<state_dir>/passkeys.json`.
+const LOCAL_HUB_WATCH_POLL: Duration = Duration::from_millis(1500);
+/// Maximum lifetime of a post-passkey local Hub watcher thread.
+const LOCAL_HUB_WATCH_MAX: Duration = Duration::from_mins(30);
+/// Grace period to wait for `SignInSync` (`delegation.json`) before refreshing `"hub"`.
+const POST_PAIR_DELEGATION_GRACE: Duration = Duration::from_secs(10);
+/// Upper bound to wait for an in-flight passkey ceremony or PIN modal before refreshing `"hub"`.
+const POST_PAIR_PROMPT_MAX_WAIT: Duration = Duration::from_secs(120);
+/// Maximum transient local-hub auto-pair retries before the watcher stops.
+const LOCAL_HUB_WATCH_MAX_ATTEMPTS: usize = 3;
 /// The event the window listens for to fetch the status again.
 const STATUS_CHANGED: &str = "status-changed";
+
+/// RAII guard that resets an [`AtomicBool`] flag to `false` on any exit path.
+struct AtomicFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard that tracks an active native passkey ceremony so background watchers never
+/// recreate `"hub"` while a Touch ID / Polkit / PIN prompt is open.
+struct PasskeyCeremonyGuard(Arc<Shared>);
+
+impl Drop for PasskeyCeremonyGuard {
+    fn drop(&mut self) {
+        self.0.passkey_ceremonies.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Pure startup / reopen / navigation decision for what Mixtape Desktop should display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupPlan {
+    /// Machine is paired (`client.toml` has a valid hub URL); open the paired hub directly.
+    Paired {
+        origin: String,
+        client_id: Option<String>,
+    },
+    /// Machine is unpaired, but a local Hub exists and already has at least one enrolled
+    /// owner passkey: ensure the service is running, auto-pair, and open the local Hub.
+    UnpairedLocalHubReadyToPair(setup::LocalHubInfo),
+    /// Machine is unpaired and a local Hub exists with no passkey enrolled yet: ensure the
+    /// service is running, mint a fresh `/setup/<hex>` link, open it, and watch for passkey.
+    UnpairedLocalHubNeedsPasskey(setup::LocalHubInfo),
+    /// Machine is neither paired nor hosting a local Hub: show local onboarding (`"main"`).
+    UnpairedNoHub,
+}
+
+/// Decides what Mixtape Desktop should open on startup, dock reopen, tray click, or hub
+/// navigation without performing any I/O.
+#[must_use]
+pub fn plan_startup_state(
+    paired_origin: Option<String>,
+    paired_client_id: Option<String>,
+    local_hub: Option<setup::LocalHubInfo>,
+    local_hub_has_passkey: bool,
+) -> StartupPlan {
+    if let Some(origin) = paired_origin {
+        return StartupPlan::Paired {
+            origin,
+            client_id: paired_client_id,
+        };
+    }
+    match local_hub {
+        Some(info) if local_hub_has_passkey => StartupPlan::UnpairedLocalHubReadyToPair(info),
+        Some(info) => StartupPlan::UnpairedLocalHubNeedsPasskey(info),
+        None => StartupPlan::UnpairedNoHub,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum HubTarget {
+    Default,
+    ThisMachine { focus_cookies: bool },
+    Path(String),
+}
 
 /// What every command shares.
 #[derive(Debug)]
@@ -82,6 +158,10 @@ pub struct Shared {
     home: PathBuf,
     files: Files,
     syncing: AtomicBool,
+    local_hub_watcher_active: AtomicBool,
+    local_hub_heal_active: AtomicBool,
+    local_hub_pairing: AtomicBool,
+    passkey_ceremonies: AtomicUsize,
     passkeys: Mutex<Option<Arc<PasskeyStore>>>,
     pending_pair: Mutex<Option<PairInput>>,
     /// Origin opened for local Hub passkey setup before this machine is paired.
@@ -94,6 +174,10 @@ impl Shared {
             files: Files::new(&home),
             home,
             syncing: AtomicBool::new(false),
+            local_hub_watcher_active: AtomicBool::new(false),
+            local_hub_heal_active: AtomicBool::new(false),
+            local_hub_pairing: AtomicBool::new(false),
+            passkey_ceremonies: AtomicUsize::new(0),
             passkeys: Mutex::new(None),
             pending_pair: Mutex::new(pending_pair),
             local_setup_origin: Mutex::new(None),
@@ -101,9 +185,26 @@ impl Shared {
     }
 
     fn local_hub_url(&self) -> Option<String> {
-        std::fs::read_to_string(self.home.join(".config/mixtape/hub.toml"))
-            .ok()
-            .and_then(|t| setup::read_public_url(&t))
+        setup::local_hub_info(&self.home).map(|info| info.origin)
+    }
+
+    fn is_passkey_busy(&self) -> bool {
+        self.passkey_ceremonies.load(Ordering::SeqCst) > 0 || passkey_prompt::is_active()
+    }
+
+    fn startup_plan(&self) -> StartupPlan {
+        let snap = self.pairing_snapshot();
+        let paired_origin = snap.hub_url();
+        let paired_client_id = snap.client_id().map(str::to_owned);
+        let local_hub = if paired_origin.is_none() {
+            setup::local_hub_info(&self.home)
+        } else {
+            None
+        };
+        let has_passkey = local_hub
+            .as_ref()
+            .is_some_and(|info| setup::local_hub_has_passkey(&info.state_dir));
+        plan_startup_state(paired_origin, paired_client_id, local_hub, has_passkey)
     }
 
     fn local_setup_origin(&self) -> Option<String> {
@@ -445,12 +546,24 @@ async fn open_hub_path(
     path: String,
 ) -> Result<(), String> {
     verify_main_only_ipc(&webview)?;
-    let snap = shared.pairing_snapshot();
-    let Some(url) = snap.hub_url() else {
-        reset_hub_if_unpaired(&app, None);
-        return Err("This machine isn't paired with a hub yet.".to_owned());
-    };
-    hub_window::show_path(&app, &url, snap.client_id(), &path)
+    match shared.startup_plan() {
+        StartupPlan::Paired { origin, client_id } => {
+            hub_window::show_path(&app, &origin, client_id.as_deref(), &path)
+        }
+        StartupPlan::UnpairedLocalHubReadyToPair(info) => {
+            let _ = hub_window::hub_path_url(&info.origin, &path)?;
+            spawn_local_hub_heal(app, info, true, HubTarget::Path(path));
+            Ok(())
+        }
+        StartupPlan::UnpairedLocalHubNeedsPasskey(info) => {
+            spawn_local_hub_heal(app, info, false, HubTarget::Default);
+            Ok(())
+        }
+        StartupPlan::UnpairedNoHub => {
+            reset_hub_if_unpaired(&app, None);
+            Err("This machine isn't paired with a hub yet.".to_owned())
+        }
+    }
 }
 
 fn friendly_cookie_output(out: RunOutput) -> RunOutput {
@@ -646,6 +759,39 @@ async fn remove_app_theme(
 }
 
 #[tauri::command]
+async fn connect_local_hub(
+    app: AppHandle,
+    webview: Webview,
+    shared: State<'_, Handles>,
+) -> Result<Status, String> {
+    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    let s = Arc::clone(&shared);
+    let status = blocking(move || {
+        let info = setup::local_hub_info(&s.home)
+            .ok_or_else(|| "No local hub is configured on this machine.".to_owned())?;
+        if !setup::local_hub_has_passkey(&info.state_dir) {
+            return Err(
+                "Enroll your first passkey on the hub before connecting this machine.".to_owned(),
+            );
+        }
+        if s.local_hub_pairing.swap(true, Ordering::SeqCst) {
+            return Err("Connecting to the local hub is already in progress.".to_owned());
+        }
+        let _guard = AtomicFlagGuard(&s.local_hub_pairing);
+        let mxtp = s
+            .mxtp()
+            .ok_or_else(|| "mxtp isn't installed on this machine yet.".to_owned())?;
+        let _ = setup::ensure_local_hub_running(&s.home, &mxtp, info.listen_port);
+        setup::pair_local_hub(&s.home, &mxtp)?;
+        s.set_local_setup_origin(None);
+        Ok::<Status, String>(s.status())
+    })
+    .await??;
+    changed(&app);
+    Ok(status)
+}
+
+#[tauri::command]
 async fn hub_setup_checks(
     webview: Webview,
     shared: State<'_, Handles>,
@@ -666,10 +812,15 @@ async fn open_hub_first_run(
     let (origin, setup_path) = blocking(move || setup::first_run_setup_path(&s.home)).await??;
     shared.set_local_setup_origin(Some(origin.clone()));
     if hub_window::show_path(&app, &origin, None, &setup_path).is_ok() {
+        spawn_local_hub_auto_pair_watcher(app);
         Ok(())
     } else {
         shared.set_local_setup_origin(None);
-        browser::open(&format!("{origin}{setup_path}"))
+        let opened = browser::open(&format!("{origin}{setup_path}"));
+        if opened.is_ok() {
+            spawn_local_hub_auto_pair_watcher(app);
+        }
+        opened
     }
 }
 
@@ -800,6 +951,9 @@ async fn setup_local_hub(
                 if opened { "done" } else { "failed" },
             );
             res.setup_opened = opened;
+            if opened {
+                spawn_local_hub_auto_pair_watcher(app.clone());
+            }
         } else if res.ok {
             emit_step(&app, "hub-setup-step", "open", "failed");
         }
@@ -841,8 +995,11 @@ async fn passkey_create(
 ) -> Result<CreateResponse, IpcErrorPayload> {
     let origin = hub_window::verify_hub_ipc(&webview).map_err(|e| e.to_ipc_payload())?;
     let s = Arc::clone(&shared);
+    s.passkey_ceremonies.fetch_add(1, Ordering::SeqCst);
+    let ceremony = PasskeyCeremonyGuard(Arc::clone(&s));
     let provider = TauriPinProvider::new(app);
     blocking(move || {
+        let _ceremony = ceremony;
         let store = s.passkey_store()?;
         store.create(&origin, &options, &provider)
     })
@@ -860,8 +1017,11 @@ async fn passkey_get(
 ) -> Result<GetResponse, IpcErrorPayload> {
     let origin = hub_window::verify_hub_ipc(&webview).map_err(|e| e.to_ipc_payload())?;
     let s = Arc::clone(&shared);
+    s.passkey_ceremonies.fetch_add(1, Ordering::SeqCst);
+    let ceremony = PasskeyCeremonyGuard(Arc::clone(&s));
     let provider = TauriPinProvider::new(app);
     blocking(move || {
+        let _ceremony = ceremony;
         let store = s.passkey_store()?;
         store.get(&origin, &options, &provider)
     })
@@ -1131,16 +1291,303 @@ fn show_main_full(app: &AppHandle, focus_cookies: bool) {
     let _ = main_wv.set_focus();
 }
 
-/// Opens `"This machine"` natively inside the single `"hub"` webview when paired, or falls
-/// back to full-window `"main"` when unpaired / when `"hub"` cannot open.
-pub(crate) fn show_this_machine(app: &AppHandle, focus_cookies: bool) {
-    let snap = app.state::<Handles>().pairing_snapshot();
-    if let Some(url) = snap.hub_url()
-        && hub_window::show_this_machine(app, &url, snap.client_id(), focus_cookies).is_ok()
-    {
+fn open_hub_target(
+    app: &AppHandle,
+    origin: &str,
+    client_id: Option<&str>,
+    target: &HubTarget,
+) -> bool {
+    match target {
+        HubTarget::Default => hub_window::show(app, origin, client_id).is_ok(),
+        HubTarget::ThisMachine { focus_cookies } => {
+            hub_window::show_this_machine(app, origin, client_id, *focus_cookies).is_ok()
+        }
+        HubTarget::Path(path) => hub_window::show_path(app, origin, client_id, path).is_ok(),
+    }
+}
+
+/// Waits safely after auto-pairing a local Hub so an immediate `SignInSync` passkey prompt
+/// is never interrupted, then refreshes `"hub"` with the new `MixtapeClient/<id>` User-Agent
+/// once `delegation.json` appears (or the grace period ends with no passkey prompt active).
+fn wait_and_refresh_hub_after_local_pair(
+    app: &AppHandle,
+    shared: &Shared,
+    state_dir: &std::path::Path,
+) {
+    let grace_deadline = Instant::now() + POST_PAIR_DELEGATION_GRACE;
+    let mut delegation_seen = false;
+    while Instant::now() < grace_deadline {
+        if setup::local_hub_has_delegation(state_dir) {
+            delegation_seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let prompt_deadline = Instant::now() + POST_PAIR_PROMPT_MAX_WAIT;
+    while shared.is_passkey_busy() && Instant::now() < prompt_deadline {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    if delegation_seen {
+        // Brief settle so the hub's post-SignInSync session cookie & redirect commit cleanly.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if shared.is_passkey_busy() {
         return;
     }
-    show_main_full(app, focus_cookies);
+
+    let snap = shared.pairing_snapshot();
+    let Some(origin) = snap.hub_url() else {
+        return;
+    };
+    let client_id = snap.client_id().map(str::to_owned);
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if app_ui.get_webview(hub_window::LABEL).is_none() {
+            return;
+        }
+        if hub_window::active_client_id().as_deref() == client_id.as_deref() {
+            return;
+        }
+        let shell_visible = app_ui
+            .get_window(SHELL_LABEL)
+            .is_some_and(|shell| shell.is_visible().unwrap_or(false));
+        if shell_visible {
+            let _ = hub_window::show(&app_ui, &origin, client_id.as_deref());
+        } else {
+            // Hidden in tray: reset quietly so the next reopen creates `"hub"` with the
+            // new client ID without popping up a hidden window.
+            hub_window::reset(&app_ui);
+        }
+    });
+}
+
+/// Spawns a deduplicated, bounded-lifetime background watcher during local Hub first-run
+/// passkey setup. Once `<state_dir>/passkeys.json` records at least one owner passkey,
+/// automatically runs `setup::pair_local_hub`, refreshes the tray, and safely upgrades the
+/// `"hub"` webview's `User-Agent` once `SignInSync` settles.
+fn spawn_local_hub_auto_pair_watcher(app: AppHandle) {
+    let shared = app.state::<Handles>().inner().clone();
+    if shared.local_hub_watcher_active.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let shared_reset = Arc::clone(&shared);
+    let spawned = std::thread::Builder::new()
+        .name("local-hub-watch".to_owned())
+        .spawn(move || {
+            let _watch_guard = AtomicFlagGuard(&shared.local_hub_watcher_active);
+            let started = Instant::now();
+            let mut attempts = 0_usize;
+
+            while started.elapsed() < LOCAL_HUB_WATCH_MAX {
+                if shared.pairing_snapshot().paired() {
+                    shared.set_local_setup_origin(None);
+                    changed(&app);
+                    return;
+                }
+                let Some(info) = setup::local_hub_info(&shared.home) else {
+                    return;
+                };
+                if setup::local_hub_has_passkey(&info.state_dir) {
+                    if shared.local_hub_pairing.swap(true, Ordering::SeqCst) {
+                        std::thread::sleep(LOCAL_HUB_WATCH_POLL);
+                        continue;
+                    }
+                    let pair_res = {
+                        let _pair_guard = AtomicFlagGuard(&shared.local_hub_pairing);
+                        if shared.pairing_snapshot().paired() {
+                            Ok(())
+                        } else if let Some(mxtp) = shared.mxtp() {
+                            setup::pair_local_hub(&shared.home, &mxtp)
+                        } else {
+                            return;
+                        }
+                    };
+                    match pair_res {
+                        Ok(()) => {
+                            shared.set_local_setup_origin(None);
+                            changed(&app);
+                            wait_and_refresh_hub_after_local_pair(&app, &shared, &info.state_dir);
+                            return;
+                        }
+                        Err(err) => {
+                            attempts += 1;
+                            eprintln!(
+                                "mixtape: post-passkey local hub auto-pair attempt {attempts} failed: {err}"
+                            );
+                            if attempts >= LOCAL_HUB_WATCH_MAX_ATTEMPTS {
+                                return;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(LOCAL_HUB_WATCH_POLL);
+            }
+        });
+    if spawned.is_err() {
+        shared_reset
+            .local_hub_watcher_active
+            .store(false, Ordering::SeqCst);
+    }
+}
+
+fn heal_local_hub_ready_to_pair(
+    app: &AppHandle,
+    shared: &Shared,
+    info: &setup::LocalHubInfo,
+    target: HubTarget,
+) {
+    // Wait briefly if another local-hub pair attempt (e.g. watcher) is already running so
+    // startup and watcher never race each other.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while shared.local_hub_pairing.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    if !shared.pairing_snapshot().paired() && !shared.local_hub_pairing.swap(true, Ordering::SeqCst)
+    {
+        let _pair_guard = AtomicFlagGuard(&shared.local_hub_pairing);
+        if let Some(mxtp) = shared.mxtp() {
+            if let Err(err) = setup::ensure_local_hub_running(&shared.home, &mxtp, info.listen_port)
+            {
+                eprintln!("mixtape: couldn't start local hub service: {err}");
+            }
+            match setup::pair_local_hub(&shared.home, &mxtp) {
+                Ok(()) => shared.set_local_setup_origin(None),
+                Err(err) => {
+                    eprintln!("mixtape: local hub auto-pair failed: {err}");
+                    shared.set_local_setup_origin(Some(info.origin.clone()));
+                }
+            }
+        } else {
+            shared.set_local_setup_origin(Some(info.origin.clone()));
+        }
+    }
+
+    changed(app);
+    let snap = shared.pairing_snapshot();
+    let (origin, client_id) = if let Some(url) = snap.hub_url() {
+        shared.set_local_setup_origin(None);
+        (url, snap.client_id().map(str::to_owned))
+    } else {
+        shared.set_local_setup_origin(Some(info.origin.clone()));
+        (info.origin.clone(), None)
+    };
+
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !open_hub_target(&app_ui, &origin, client_id.as_deref(), &target) {
+            let focus_cookies = matches!(
+                target,
+                HubTarget::ThisMachine {
+                    focus_cookies: true
+                }
+            );
+            show_main_full(&app_ui, focus_cookies);
+        }
+    });
+}
+
+fn heal_local_hub_needs_passkey(app: AppHandle, shared: &Shared, info: &setup::LocalHubInfo) {
+    if let Some(mxtp) = shared.mxtp()
+        && let Err(err) = setup::ensure_local_hub_running(&shared.home, &mxtp, info.listen_port)
+    {
+        eprintln!("mixtape: couldn't start local hub service: {err}");
+    }
+    match setup::first_run_setup_path(&shared.home) {
+        Ok((origin, setup_path)) => {
+            shared.set_local_setup_origin(Some(origin.clone()));
+            changed(&app);
+            let app_ui = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if hub_window::show_path(&app_ui, &origin, None, &setup_path).is_err() {
+                    let _ = browser::open(&format!("{origin}{setup_path}"));
+                }
+            });
+            spawn_local_hub_auto_pair_watcher(app);
+        }
+        Err(err) => {
+            eprintln!("mixtape: couldn't mint local hub setup link: {err}");
+            shared.set_local_setup_origin(Some(info.origin.clone()));
+            changed(&app);
+            let origin = info.origin.clone();
+            let app_ui = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if hub_window::show(&app_ui, &origin, None).is_err() {
+                    show_main_full(&app_ui, false);
+                }
+            });
+            spawn_local_hub_auto_pair_watcher(app);
+        }
+    }
+}
+
+/// Async startup / reopen / tray auto-heal for an existing local Hub that isn't paired in
+/// `client.toml` yet: ensures the local Hub service is running, either auto-pairs (when a
+/// passkey is already enrolled) or mints a fresh `/setup/<hex>` link (when no passkey exists
+/// yet), and opens the local Hub without dumping the user back onto the onboarding wizard.
+fn spawn_local_hub_heal(
+    app: AppHandle,
+    info: setup::LocalHubInfo,
+    has_passkey: bool,
+    target: HubTarget,
+) {
+    let shared = app.state::<Handles>().inner().clone();
+    if shared.local_hub_heal_active.swap(true, Ordering::SeqCst) {
+        let _ = present_shell(&app);
+        return;
+    }
+    let _ = present_shell(&app);
+    let shared_reset = Arc::clone(&shared);
+    let spawned = std::thread::Builder::new()
+        .name("local-hub-heal".to_owned())
+        .spawn(move || {
+            let _heal_guard = AtomicFlagGuard(&shared.local_hub_heal_active);
+            if has_passkey {
+                heal_local_hub_ready_to_pair(&app, &shared, &info, target);
+            } else {
+                heal_local_hub_needs_passkey(app, &shared, &info);
+            }
+        });
+    if spawned.is_err() {
+        shared_reset
+            .local_hub_heal_active
+            .store(false, Ordering::SeqCst);
+    }
+}
+
+/// Opens `"This machine"` natively inside the single `"hub"` webview when paired (or heals
+/// an existing local Hub), falling back to full-window `"main"` only when unpaired with no
+/// local Hub or when `"hub"` cannot open.
+pub(crate) fn show_this_machine(app: &AppHandle, focus_cookies: bool) {
+    match app.state::<Handles>().startup_plan() {
+        StartupPlan::Paired { origin, client_id } => {
+            if hub_window::show_this_machine(app, &origin, client_id.as_deref(), focus_cookies)
+                .is_ok()
+            {
+                return;
+            }
+            show_main_full(app, focus_cookies);
+        }
+        StartupPlan::UnpairedLocalHubReadyToPair(info) => {
+            spawn_local_hub_heal(
+                app.clone(),
+                info,
+                true,
+                HubTarget::ThisMachine { focus_cookies },
+            );
+        }
+        StartupPlan::UnpairedLocalHubNeedsPasskey(info) => {
+            spawn_local_hub_heal(
+                app.clone(),
+                info,
+                false,
+                HubTarget::ThisMachine { focus_cookies },
+            );
+        }
+        StartupPlan::UnpairedNoHub => show_main_full(app, focus_cookies),
+    }
 }
 
 fn canonical_origin(raw: &str) -> Option<String> {
@@ -1204,21 +1651,33 @@ fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
     }
 }
 
-/// Shows the `hub` child webview; returns `false` when there's no paired hub to show.
+/// Shows the `hub` child webview (or starts local-Hub auto-heal when a local Hub exists);
+/// returns `false` only when there is neither a paired hub nor a local Hub to show.
 fn show_hub(app: &AppHandle) -> bool {
-    let snap = app.state::<Handles>().pairing_snapshot();
-    let Some(url) = snap.hub_url() else {
-        reset_hub_if_unpaired(app, None);
-        return false;
-    };
-    if let Err(e) = hub_window::show(app, &url, snap.client_id()) {
-        eprintln!("mixtape: couldn't open the hub view: {e}");
-        return false;
+    match app.state::<Handles>().startup_plan() {
+        StartupPlan::Paired { origin, client_id } => {
+            if let Err(e) = hub_window::show(app, &origin, client_id.as_deref()) {
+                eprintln!("mixtape: couldn't open the hub view: {e}");
+                return false;
+            }
+            true
+        }
+        StartupPlan::UnpairedLocalHubReadyToPair(info) => {
+            spawn_local_hub_heal(app.clone(), info, true, HubTarget::Default);
+            true
+        }
+        StartupPlan::UnpairedLocalHubNeedsPasskey(info) => {
+            spawn_local_hub_heal(app.clone(), info, false, HubTarget::Default);
+            true
+        }
+        StartupPlan::UnpairedNoHub => {
+            reset_hub_if_unpaired(app, None);
+            false
+        }
     }
-    true
 }
 
-/// Shows the hub once paired, else the local onboarding webview.
+/// Shows the hub once paired (or heals an existing local Hub), else the local onboarding webview.
 fn show_mixtape(app: &AppHandle) {
     if !show_hub(app) {
         show_main_full(app, false);
@@ -1226,7 +1685,8 @@ fn show_mixtape(app: &AppHandle) {
 }
 
 /// Opens a validated relative hub path (or default hub view for `"/"`) in the running
-/// desktop app, falling back to local onboarding if this machine isn't paired yet.
+/// desktop app, healing an existing local Hub when present or falling back to local
+/// onboarding if this machine has no hub yet.
 fn open_hub_path_or_default(app: &AppHandle, path: &str) {
     if path == hub_window::THIS_MACHINE_PATH {
         show_this_machine(app, false);
@@ -1236,15 +1696,23 @@ fn open_hub_path_or_default(app: &AppHandle, path: &str) {
         show_mixtape(app);
         return;
     }
-    let snap = app.state::<Handles>().pairing_snapshot();
-    let Some(url) = snap.hub_url() else {
-        reset_hub_if_unpaired(app, None);
-        show_main_full(app, false);
-        return;
-    };
-    if let Err(e) = hub_window::show_path(app, &url, snap.client_id(), path) {
-        eprintln!("mixtape: couldn't open hub path {path:?}: {e}");
-        show_mixtape(app);
+    match app.state::<Handles>().startup_plan() {
+        StartupPlan::Paired { origin, client_id } => {
+            if let Err(e) = hub_window::show_path(app, &origin, client_id.as_deref(), path) {
+                eprintln!("mixtape: couldn't open hub path {path:?}: {e}");
+                show_mixtape(app);
+            }
+        }
+        StartupPlan::UnpairedLocalHubReadyToPair(info) => {
+            spawn_local_hub_heal(app.clone(), info, true, HubTarget::Path(path.to_owned()));
+        }
+        StartupPlan::UnpairedLocalHubNeedsPasskey(info) => {
+            spawn_local_hub_heal(app.clone(), info, false, HubTarget::Default);
+        }
+        StartupPlan::UnpairedNoHub => {
+            reset_hub_if_unpaired(app, None);
+            show_main_full(app, false);
+        }
     }
 }
 
@@ -1252,13 +1720,17 @@ fn refresh_tray(app: &AppHandle) {
     let shared = app.state::<Handles>();
     let syncing = shared.syncing.load(Ordering::SeqCst);
     let summary = shared.tray_summary(syncing);
+    let hub_origin = summary.hub_url.clone().or_else(|| shared.local_hub_url());
     reset_hub_if_unpaired(app, summary.hub_url.as_deref());
     let (Some(items), Some(tray)) = (app.try_state::<TrayItems>(), app.tray_by_id("main")) else {
         return;
     };
     let key = format!(
-        "{}|{:?}|{:?}|{syncing}",
-        summary.headline, summary.hub_host, summary.machine_name
+        "{}|{:?}|{:?}|{syncing}|{}",
+        summary.headline,
+        summary.hub_host,
+        summary.machine_name,
+        hub_origin.is_some()
     );
     let mut last = items
         .last
@@ -1269,7 +1741,7 @@ fn refresh_tray(app: &AppHandle) {
     }
     *last = key;
     let _ = items.status.set_text(&summary.headline);
-    let _ = items.hub.set_enabled(summary.hub_url.is_some());
+    let _ = items.hub.set_enabled(hub_origin.is_some());
     let _ = items.sync.set_enabled(summary.paired && !syncing);
     let _ = items
         .sync
@@ -1311,7 +1783,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "open" => show_mixtape(app),
             "machine" => show_this_machine(app, false),
             "hub" => {
-                let url = app.state::<Handles>().pairing_snapshot().hub_url();
+                let shared = app.state::<Handles>();
+                let url = shared
+                    .pairing_snapshot()
+                    .hub_url()
+                    .or_else(|| shared.local_hub_url());
                 if let Some(url) = url {
                     let _ = browser::open(&url);
                 }
@@ -1506,6 +1982,7 @@ pub fn run() {
             set_t3_overlay,
             apply_app_theme,
             remove_app_theme,
+            connect_local_hub,
             hub_setup_checks,
             open_hub_first_run,
             setup_local_hub,
@@ -1560,14 +2037,17 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use tauri::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Rect, Theme};
 
     use super::{
-        DARK_GROUND, LIGHT_GROUND, app_context, friendly_themes_output, resolve_ground_color,
-        room_logical_size_from_bounds, should_reset_hub, validate_app_theme_app,
-        validate_app_theme_mode,
+        DARK_GROUND, LIGHT_GROUND, StartupPlan, app_context, friendly_themes_output,
+        plan_startup_state, resolve_ground_color, room_logical_size_from_bounds, should_reset_hub,
+        validate_app_theme_app, validate_app_theme_mode,
     };
     use crate::process::RunOutput;
+    use crate::setup::LocalHubInfo;
 
     #[test]
     fn default_window_icon_is_high_resolution_for_cmd_tab_and_windows() {
@@ -1686,6 +2166,51 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn startup_planner_distinguishes_paired_local_hub_and_unpaired_states() {
+        let local = LocalHubInfo {
+            origin: "http://localhost:7443".to_owned(),
+            state_dir: PathBuf::from("/home/alice/.local/state/mixtape-hub"),
+            listen_port: 7443,
+        };
+
+        // 1. Paired always wins (even if a local hub is also configured on this machine).
+        assert_eq!(
+            plan_startup_state(
+                Some("https://hub.example.ts.net:7443".to_owned()),
+                Some("client-1".to_owned()),
+                Some(local.clone()),
+                true,
+            ),
+            StartupPlan::Paired {
+                origin: "https://hub.example.ts.net:7443".to_owned(),
+                client_id: Some("client-1".to_owned()),
+            }
+        );
+
+        // 2. Unpaired + local hub with passkey enrolled -> ready to auto-pair & heal.
+        assert_eq!(
+            plan_startup_state(None, None, Some(local.clone()), true),
+            StartupPlan::UnpairedLocalHubReadyToPair(local.clone())
+        );
+
+        // 3. Unpaired + local hub without passkey -> resume first-run passkey setup.
+        assert_eq!(
+            plan_startup_state(None, None, Some(local.clone()), false),
+            StartupPlan::UnpairedLocalHubNeedsPasskey(local)
+        );
+
+        // 4. Unpaired + no local hub -> onboarding wizard.
+        assert_eq!(
+            plan_startup_state(None, None, None, false),
+            StartupPlan::UnpairedNoHub
+        );
+        assert_eq!(
+            plan_startup_state(None, None, None, true),
+            StartupPlan::UnpairedNoHub
+        );
     }
 
     #[cfg(target_os = "linux")]
