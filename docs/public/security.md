@@ -65,7 +65,7 @@ Mixtape iOS embeds your hub directly in a chromeless native Hub tab with hardwar
 
 ## MCP gateway and hub-run sandbox
 
-- **Secrets stay on the hub (post-quantum encrypted at rest and in transit):** MCP API keys (and synced cookie vault blobs) are encrypted one-per-file using hybrid post-quantum `ML-KEM-768 + X25519` (`age` 0.13, with transparent decryption and crash-safe upgrade of legacy X25519 files) in `<state_dir>/keystore/` and read only into zero-on-drop `Secret<T>` wrappers in memory. HTTPS transport uses `rustls` + `aws-lc-rs` with hybrid `X25519MLKEM768` key exchange by default. Agents receive only their machine's gateway token (stored mode `0600` in `~/.local/state/mixtape-client/gateway/`), never upstream API keys.
+- **Secrets stay on the hub (post-quantum encrypted at rest and in transit):** MCP API keys (and synced cookie vault blobs) are encrypted one-per-file using hybrid post-quantum `ML-KEM-768 + X25519` (`age` 0.13, with transparent decryption and automatic crash-safe upgrade of legacy X25519 files on hub startup) in `<state_dir>/keystore/` and read only into zero-on-drop `Secret<T>` wrappers in memory. HTTPS transport uses `rustls` + `aws-lc-rs` with hybrid `X25519MLKEM768` key exchange by default. Agents receive only their machine's gateway token (stored mode `0600` in `~/.local/state/mixtape-client/gateway/`), never upstream API keys.
 - **Signed configs only:** the hub serves and starts user MCP servers only from the `mcp.toml` pinned by the latest cryptographically verified update — never uncommitted edits.
 - **Bubblewrap sandbox for `kind = "hub"` servers:**
   - Read-only system binaries/libraries and the command's install directory; private writable server folder and `/tmp`.
