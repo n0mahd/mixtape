@@ -115,11 +115,12 @@ It shuts down automatically after an hour of inactivity. Pass `--print` to print
 
 ## Desktop app
 
-The optional Tauri v2 desktop app (`desktop/`) runs your Hub and **This machine** side-by-side inside one window with a persistent navigation rail and tray icon (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). It drives the real `mxtp` binary for every action on this machine.
+The optional Tauri v2 desktop app (`desktop/`) runs your Hub in a single native webview with a persistent navigation rail and tray icon (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). When paired, **This machine** (`/_desktop/this-machine`) renders natively inside the same Hub webview over a strictly origin- and path-scoped IPC bridge, and drives the real `mxtp` binary for every action on this machine.
 
 - **Zero-terminal onboarding**: paste a `mixtape://pair?...` link or enter your Hub URL and pairing code, then press **Connect & Set Up**. If `mxtp` is not installed yet, Desktop downloads the verified binary from your Hub (SHA-256 checked), pairs this machine, runs the first sync, and enables background sync automatically.
 - **Guided Linux Hub setup**: on an unpaired Linux computer, choose **Set up this computer as my Hub** to pick Tailscale, Cloudflare Tunnel, or local-only mode, download `mxtp` if needed, start the Hub service, and open passkey setup directly inside Desktop.
 - **1-click Browser sign-ins**: on **This machine**, flip **Share this browser's sign-ins** or click **Open synced browser** (and **Manage sites** to jump straight to `/cookies` in your Hub).
+- **1-click App themes**: on **This machine**, when **Herdr Desktop** or **T3 Code** is detected locally, click **Apply Mixtape theme** to install Mixtape Light & Dark and follow your system theme live without restarting (or switch **Auto | Light | Dark**, **Add to picker**, or **Remove**; CLI equivalent: `mxtp themes apply herdr-desktop` / `mxtp themes apply t3`).
 
 Mixtape Desktop supports native platform passkeys inside the app window (macOS Touch ID, Linux Fingerprint/Polkit helper, or encrypted vault PIN) and falls back to browser hand-off when you want to use another device's passkey. Links to other sites open in your system browser.
 

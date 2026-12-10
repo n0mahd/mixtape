@@ -19,14 +19,11 @@
     document.querySelectorAll("[data-theme-pick]").forEach(function (b) {
       b.setAttribute("aria-pressed", b.getAttribute("data-theme-pick") === mode ? "true" : "false");
     });
-    if (typeof window.__MIXTAPE_DESKTOP_THEME__ === "function") {
-      try { window.__MIXTAPE_DESKTOP_THEME__(mode); } catch (e) { /* desktop bridge optional */ }
-    }
   }
 
   // Apply the remembered theme state and desktop-app marker before first paint.
-  // Only MixtapeDesktop/2+ intercepts /_desktop/this-machine locally, so older v1 desktop
-  // builds never see a link they can't handle.
+  // Only MixtapeDesktop/2+ loads the native /_desktop/this-machine bridge, so older v1
+  // desktop builds never see a link they can't handle.
   applyTheme(currentTheme());
   root.classList.add("js");
   if (/\bMixtapeDesktop\/([2-9]|\d{2,})\b/.test(navigator.userAgent)) root.classList.add("in-desktop-app");

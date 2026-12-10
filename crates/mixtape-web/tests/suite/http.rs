@@ -363,8 +363,7 @@ async fn machines_lists_cursor_gemini_copilot_and_kiro_with_their_marks() {
 }
 
 #[tokio::test]
-async fn desktop_this_machine_renders_active_rail_empty_canvas_for_desktop_v2_and_fallback_for_browsers()
- {
+async fn desktop_this_machine_renders_native_tab_for_desktop_v2_and_fallback_for_browsers() {
     let (_tmp, app) = app();
     let get_with_ua = |ua: &str| {
         let app = app.clone();
@@ -382,7 +381,8 @@ async fn desktop_this_machine_renders_active_rail_empty_canvas_for_desktop_v2_an
         }
     };
 
-    // Real MixtapeDesktop/2+: active "This machine" rail link, full sidebar intact, empty canvas.
+    // Real MixtapeDesktop/2+: active "This machine" rail link, full native page + this-machine.js,
+    // with graceful fallback hidden unless the bridge is absent.
     let (status, body) = get_with_ua(
         "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 MixtapeDesktop/2",
     )
@@ -399,15 +399,24 @@ async fn desktop_this_machine_renders_active_rail_empty_canvas_for_desktop_v2_an
         "Machines must not be active on /_desktop/this-machine:\n{body}"
     );
     assert!(
-        !body.contains("this-machine-fallback"),
-        "fallback card must not flash behind docked desktop webview:\n{body}"
+        body.contains("<header class=\"masthead\" id=\"tm-masthead\">"),
+        "native masthead missing for desktop v2:\n{body}"
     );
     assert!(
-        !body.contains("<header class=\"masthead\">"),
-        "masthead must be omitted for docked desktop canvas:\n{body}"
+        body.contains("/this-machine.js"),
+        "this-machine.js script missing for desktop v2:\n{body}"
+    );
+    assert!(
+        body.contains(r#"id="app-themes""#) && body.contains(r#"id="browser-signins""#),
+        "native sections missing for desktop v2:\n{body}"
+    );
+    assert!(
+        body.contains(r#"id="tm-fallback" aria-labelledby="this-machine-fallback" hidden"#),
+        "fallback card must be hidden by default for desktop v2:\n{body}"
     );
 
-    // Regular browser and legacy MixtapeDesktop/1 keep the plain-English fallback instructions.
+    // Regular browser and legacy MixtapeDesktop/1 keep the plain-English fallback instructions
+    // without loading the desktop bridge script.
     for ua in [
         "Mozilla/5.0 Chrome/130.0",
         "Mozilla/5.0 AppleWebKit/605.1.15 MixtapeDesktop/1",
@@ -415,8 +424,12 @@ async fn desktop_this_machine_renders_active_rail_empty_canvas_for_desktop_v2_an
         let (status, body) = get_with_ua(ua).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.contains("this-machine-fallback"),
-            "fallback card missing for {ua}:\n{body}"
+            body.contains(r#"id="tm-fallback" aria-labelledby="this-machine-fallback">"#),
+            "visible fallback card missing for {ua}:\n{body}"
+        );
+        assert!(
+            !body.contains("/this-machine.js"),
+            "this-machine.js must not load for {ua}:\n{body}"
         );
         assert!(
             body.contains("Browser sign-in controls live in Mixtape Desktop"),

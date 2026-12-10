@@ -102,6 +102,7 @@ fn the_real_scripts_keep_every_code_line_in_order() {
         "passkey.js",
         "home-tip.js",
         "optimistic.js",
+        "this-machine.js",
         "sw.js",
     ] {
         let src = read(name);
