@@ -1,30 +1,7 @@
 {# A skill row's drawer, on the Skills list (skill_row.html) or alone for a drawer opened
    later (`GET /skills/{home}/{name}/drawer`). Needs r, place_row, place, auto, v and page. #}
       {% if !r.description.is_empty() %}<p class="drawer-desc">{{ r.description }}</p>{% endif %}
-      {% if !r.risk.is_empty() %}
-      <ul class="risk-lines">{% for l in r.risk.items %}<li><span class="risk-place">{{ l.place }}</span><span class="risk-label">{{ l.label }}</span><span class="risk-why">{{ l.reason }}</span></li>{% endfor %}</ul>
-      {% if page.signed_in && !r.risk.ack_key.is_empty() %}
-      <form method="post" action="/flags/dismiss" class="risk-ack-row">
-        <input type="hidden" name="csrf" value="{{ page.csrf }}">
-        <input type="hidden" name="key" value="{{ r.risk.ack_key }}">
-        <input type="hidden" name="back" value="{{ v.open_href(r.key().as_str()) }}">
-        <button type="submit" class="button-plain button-small" title="Dismiss this scanner alert for the current file contents. Re-checks automatically if any file changes.">Dismiss alert</button>
-        <span class="risk-ack-hint">Re-checks automatically if the file changes.</span>
-      </form>
-      {% endif %}
-      {% else if r.risk.dismissed %}
-      <div class="risk-dismissed">
-        <span class="risk-dismissed-text">Scanner alert dismissed for this version</span>
-        {% if page.signed_in && !r.risk.ack_key.is_empty() %}
-        <form method="post" action="/flags/restore" class="inline-form">
-          <input type="hidden" name="csrf" value="{{ page.csrf }}">
-          <input type="hidden" name="key" value="{{ r.risk.ack_key }}">
-          <input type="hidden" name="back" value="{{ v.open_href(r.key().as_str()) }}">
-          <button type="submit" class="button-plain button-small">Restore alert</button>
-        </form>
-        {% endif %}
-      </div>
-      {% endif %}
+      {% let risk_item = &r.risk %}{% let risk_back = v.open_href(r.key().as_str()) %}{% let risk_wrap = false %}{% include "_risk_ack.html" %}
       {% if !r.other_reasons().is_empty() %}<ul class="reasons">{% for why in r.other_reasons() %}<li>{{ why }}</li>{% endfor %}</ul>{% endif %}
       {% if let Some(p) = place_row %}
       {% include "skill_place.html" %}

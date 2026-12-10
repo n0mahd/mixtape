@@ -8,79 +8,62 @@
 @font-face { font-family: "IBM Plex Mono"; src: url("fonts/ibm-plex-mono-500.woff2") format("woff2"); font-weight: 500; font-display: swap; }
 
 :root {
+  color-scheme: light dark;
   --ground: #F5F2EB;
-  --surface: #FFFFFF;
-  --surface-head: #FAF7F0;
-  --track: #EAE5DA;
-  --track-on: #FFFFFF;
+  --surface: light-dark(#FFFFFF, #18171D);
+  --surface-head: light-dark(#FAF7F0, #1F1E25);
+  --track: light-dark(#EAE5DA, #09080C);
+  --track-on: light-dark(#FFFFFF, #2A282F);
   /* Tactile Studio (decision "Tactile Studio visual refresh"): paper grain on the ground,
      a bevel on each sheet, recessed wells for switches, counts and segmented controls. */
-  --grain: rgba(23, 23, 26, 0.028);
-  --wash: rgba(255, 255, 255, 0.5);
-  --bevel: rgba(255, 255, 255, 0.9);
+  --grain: light-dark(rgba(23, 23, 26, 0.028), rgba(255, 244, 220, 0.032));
+  --wash: light-dark(rgba(255, 255, 255, 0.5), rgba(255, 236, 200, 0.035));
+  --bevel: light-dark(rgba(255, 255, 255, 0.9), rgba(255, 244, 220, 0.085));
   --sheet-shadow: inset 0 1px 0 var(--bevel), 0 2px 8px rgba(23, 23, 26, 0.06);
-  --well: #EAE5DA;
+  --well: light-dark(#EAE5DA, #09080C);
   --well-shadow: inset 0 1.5px 3px rgba(23, 23, 26, 0.10), 0 1px 0 rgba(255, 255, 255, 0.8);
-  --button-rim: rgba(255, 255, 255, 0.16);
-  --button-edge: rgba(0, 0, 0, 0.32);
-  --plain-edge: rgba(23, 23, 26, 0.08);
-  --thumb: #FFFFFF;
-  --notch: rgba(23, 23, 26, 0.22);
-  --field: #FFFFFF;
-  --ink: #17171A;
-  --ink-soft: #3B3842;
-  --muted: #5C5866;
-  --hair: #E4E0D7;
-  --hair-strong: #CFCAC0;
-  --accent: #1A6F82;
-  --accent-deep: #12505E;
-  --accent-soft: rgba(26, 111, 130, 0.09);
-  --problem: #BA2A20;
-  --problem-soft: rgba(186, 42, 32, 0.08);
-  --warn-ink: #8A5A00;
+  --thumb: light-dark(#FFFFFF, #EDEAE4);
+  --notch: light-dark(rgba(23, 23, 26, 0.22), rgba(10, 10, 12, 0.35));
+  --field: light-dark(#FFFFFF, #131217);
+  --ink: light-dark(#17171A, #EDEAE4);
+  --ink-soft: light-dark(#3B3842, #CBC6CF);
+  --muted: light-dark(#5C5866, #A29DAA);
+  --hair: light-dark(#E4E0D7, #2B2930);
+  --hair-strong: light-dark(#CFCAC0, #3C3943);
+  --accent: light-dark(#1A6F82, #3EC6E0);
+  --accent-deep: light-dark(#12505E, #7FD9EA);
+  --accent-soft: light-dark(rgba(26, 111, 130, 0.09), rgba(62, 198, 224, 0.10));
+  --problem: light-dark(#BA2A20, #FF6B60);
+  --problem-soft: light-dark(rgba(186, 42, 32, 0.08), rgba(255, 107, 96, 0.12));
+  --warn-ink: light-dark(#8A5A00, #FFCB47);
   --warn-bg: rgba(255, 184, 0, 0.14);
-  --warn-border: rgba(180, 122, 0, 0.55);
-  --button-bg: #17171A;
-  --button-fg: #FFF4DC;
-  --button-hover: #34323A;
-  --danger-fill: #C62F24;
-  --nav-plate: #E8E6E0;
-  --nav-bezel: #BDBAB2;
-  --brand-ink: #16161A;
-  --key-bg: linear-gradient(180deg, #F8F7F4, #E5E3DC);
-  --key-bg-hover: linear-gradient(180deg, #FFFFFF, #ECEAE3);
-  --key-border: #B5B2AA;
-  --key-border-hover: #9C988F;
+  --warn-border: light-dark(rgba(180, 122, 0, 0.55), rgba(255, 203, 71, 0.50));
+  --button-fg: light-dark(#FFF4DC, #0A0A0C);
+  --nav-plate: light-dark(#E8E6E0, #19191E);
+  --nav-bezel: light-dark(#BDBAB2, #2F2E37);
+  --brand-ink: light-dark(#16161A, #FFF4DC);
+  --key-bg: linear-gradient(180deg, light-dark(#F8F7F4, #2A2A32), light-dark(#E5E3DC, #1F1F26));
+  --key-bg-hover: linear-gradient(180deg, light-dark(#FFFFFF, #33333D), light-dark(#ECEAE3, #25252E));
+  --key-border: light-dark(#B5B2AA, #383742);
+  --key-border-hover: light-dark(#9C988F, #4C4B59);
   --key-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 2px 0 #9D9A91, 0 3px 5px rgba(0, 0, 0, 0.10);
-  --key-active-bg: linear-gradient(180deg, #E2E0D9, #ECEAE3);
+  --key-active-bg: linear-gradient(180deg, light-dark(#E2E0D9, #16161B), light-dark(#ECEAE3, #1D1D24));
   --key-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.16);
-  --btn-ink-bg: linear-gradient(180deg, #28272E, #16161A);
-  --btn-ink-hover: linear-gradient(180deg, #35343D, #222128);
-  --btn-ink-border: #121114;
+  --btn-ink-bg: linear-gradient(180deg, light-dark(#28272E, #FFF7E6), light-dark(#16161A, #EBDDC0));
+  --btn-ink-hover: linear-gradient(180deg, light-dark(#35343D, #FFFFFF), light-dark(#222128, #F5E9CE));
+  --btn-ink-border: light-dark(#121114, #FFF4DC);
   --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 0 #070709, 0 3px 5px rgba(0, 0, 0, 0.18);
-  --btn-ink-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.45);
-  --rail: #E8E6E0;
-  --rail-border: #BDBAB2;
-  --icon: rgba(23, 23, 26, 0.72);
-  --code-bg: #17171A;
+  --btn-ink-active-shadow: inset 0 1.5px 3px light-dark(rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0.25));
+  --rail: light-dark(#E8E6E0, #19191E);
+  --icon: light-dark(rgba(23, 23, 26, 0.72), rgba(237, 234, 228, 0.78));
+  --code-bg: light-dark(#17171A, #0A0A0C);
   --code-fg: #EDEAE4;
-  color-scheme: light;
-  /* The same in both themes: the brand and the rail sit on tape black. */
-  --cream: #FFF4DC;
-  --tape: #0A0A0C;
-  --tape-text: #D6D2DC;
   /* Diff lines sit on --code-bg, which is dark in both themes. */
   --diff-add: #8FDCEB;
   --diff-del: #FF9C94;
   --diff-hunk: #A29DAA;
   --diff-add-bg: rgba(62, 198, 224, 0.18);
   --diff-del-bg: rgba(255, 107, 96, 0.22);
-  --rail-text: #D6D2DC;
-  --rail-muted: #ADA8B5;
-  --rail-active-bg: #232127;
-  --rail-active-fg: #FFFFFF;
-  --rail-accent: #3EC6E0;
-  --rail-problem: #FF6B60;
   /* The five brand cassette colours, always in this order on the emblem and 3px top trim. */
   --brand-1: #FF4436;
   --brand-2: #FF8A1F;
@@ -104,122 +87,29 @@
   --rail-w: 204px;
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --ground: #0D0C10;
-    --surface: #18171D;
-    --surface-head: #1F1E25;
-    --track: #09080C;
-    --track-on: #2A282F;
-    --field: #131217;
-    --grain: rgba(255, 244, 220, 0.032);
-    --wash: rgba(255, 236, 200, 0.035);
-    --bevel: rgba(255, 244, 220, 0.085);
     --sheet-shadow: inset 0 1px 0 var(--bevel), 0 6px 18px rgba(0, 0, 0, 0.48);
-    --well: #09080C;
     --well-shadow: inset 0 1.5px 4px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 244, 220, 0.04);
-    --button-rim: rgba(255, 255, 255, 0.7);
-    --button-edge: rgba(0, 0, 0, 0.6);
-    --plain-edge: rgba(0, 0, 0, 0.45);
-    --thumb: #EDEAE4;
-    --notch: rgba(10, 10, 12, 0.35);
-    --ink: #EDEAE4;
-    --ink-soft: #CBC6CF;
-    --muted: #A29DAA;
-    --hair: #2B2930;
-    --hair-strong: #3C3943;
-    --accent: #3EC6E0;
-    --accent-deep: #7FD9EA;
-    --accent-soft: rgba(62, 198, 224, 0.10);
-    --problem: #FF6B60;
-    --problem-soft: rgba(255, 107, 96, 0.12);
-    --warn-ink: #FFCB47;
-    --warn-bg: rgba(255, 184, 0, 0.14);
-    --warn-border: rgba(255, 203, 71, 0.50);
-    --button-bg: #FFF4DC;
-    --button-fg: #0A0A0C;
-    --button-hover: #FFFFFF;
-    --danger-fill: #C62F24;
-    --nav-plate: #19191E;
-    --nav-bezel: #2F2E37;
-    --brand-ink: #FFF4DC;
-    --key-bg: linear-gradient(180deg, #2A2A32, #1F1F26);
-    --key-bg-hover: linear-gradient(180deg, #33333D, #25252E);
-    --key-border: #383742;
-    --key-border-hover: #4C4B59;
     --key-shadow: inset 0 1px 0 rgba(255, 244, 220, 0.10), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, 0.45);
-    --key-active-bg: linear-gradient(180deg, #16161B, #1D1D24);
     --key-active-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.65);
-    --btn-ink-bg: linear-gradient(180deg, #FFF7E6, #EBDDC0);
-    --btn-ink-hover: linear-gradient(180deg, #FFFFFF, #F5E9CE);
-    --btn-ink-border: #FFF4DC;
     --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, 0.45);
-    --btn-ink-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.25);
-    --rail: #19191E;
-    --rail-border: #2F2E37;
-    --icon: rgba(237, 234, 228, 0.78);
-    --code-bg: #0A0A0C;
-    --code-fg: #EDEAE4;
-    color-scheme: dark;
   }
 }
 
 :root[data-theme="dark"] {
-  --ground: #0D0C10;
-  --surface: #18171D;
-  --surface-head: #1F1E25;
-  --track: #09080C;
-  --track-on: #2A282F;
-  --field: #131217;
-  --grain: rgba(255, 244, 220, 0.032);
-  --wash: rgba(255, 236, 200, 0.035);
-  --bevel: rgba(255, 244, 220, 0.085);
-  --sheet-shadow: inset 0 1px 0 var(--bevel), 0 6px 18px rgba(0, 0, 0, 0.48);
-  --well: #09080C;
-  --well-shadow: inset 0 1.5px 4px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 244, 220, 0.04);
-  --button-rim: rgba(255, 255, 255, 0.7);
-  --button-edge: rgba(0, 0, 0, 0.6);
-  --plain-edge: rgba(0, 0, 0, 0.45);
-  --thumb: #EDEAE4;
-  --notch: rgba(10, 10, 12, 0.35);
-  --ink: #EDEAE4;
-  --ink-soft: #CBC6CF;
-  --muted: #A29DAA;
-  --hair: #2B2930;
-  --hair-strong: #3C3943;
-  --accent: #3EC6E0;
-  --accent-deep: #7FD9EA;
-  --accent-soft: rgba(62, 198, 224, 0.10);
-  --problem: #FF6B60;
-  --problem-soft: rgba(255, 107, 96, 0.12);
-  --warn-ink: #FFCB47;
-  --warn-bg: rgba(255, 184, 0, 0.14);
-  --warn-border: rgba(255, 203, 71, 0.50);
-  --button-bg: #FFF4DC;
-  --button-fg: #0A0A0C;
-  --button-hover: #FFFFFF;
-  --danger-fill: #C62F24;
-  --nav-plate: #19191E;
-  --nav-bezel: #2F2E37;
-  --brand-ink: #FFF4DC;
-  --key-bg: linear-gradient(180deg, #2A2A32, #1F1F26);
-  --key-bg-hover: linear-gradient(180deg, #33333D, #25252E);
-  --key-border: #383742;
-  --key-border-hover: #4C4B59;
-  --key-shadow: inset 0 1px 0 rgba(255, 244, 220, 0.10), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, 0.45);
-  --key-active-bg: linear-gradient(180deg, #16161B, #1D1D24);
-  --key-active-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.65);
-  --btn-ink-bg: linear-gradient(180deg, #FFF7E6, #EBDDC0);
-  --btn-ink-hover: linear-gradient(180deg, #FFFFFF, #F5E9CE);
-  --btn-ink-border: #FFF4DC;
-  --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, 0.45);
-  --btn-ink-active-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.25);
-  --rail: #19191E;
-  --rail-border: #2F2E37;
-  --icon: rgba(237, 234, 228, 0.78);
-  --code-bg: #0A0A0C;
-  --code-fg: #EDEAE4;
   color-scheme: dark;
+  --ground: #0D0C10;
+  --sheet-shadow: inset 0 1px 0 var(--bevel), 0 6px 18px rgba(0, 0, 0, 0.48);
+  --well-shadow: inset 0 1.5px 4px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 244, 220, 0.04);
+  --key-shadow: inset 0 1px 0 rgba(255, 244, 220, 0.10), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, 0.45);
+  --key-active-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.65);
+  --btn-ink-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 2px 0 #09090B, 0 3px 6px rgba(0, 0, 0, 0.45);
 }
 
 * { box-sizing: border-box; }
@@ -1591,9 +1481,7 @@ a.button-ink, a.button-plain { text-decoration: none; }
 .gateway-row { padding-top: 0; }
 .gateway-row .row-desc { white-space: normal; }
 
-/* MCP keys: section actions under the header, write-only key fields. */
-.section-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px 12px; }
-.section-actions > details[open] { flex-basis: 100%; }
+/* MCP keys: write-only key fields and disclosure toggles. */
 .section-head.with-panel { flex-wrap: wrap; }
 .section-head.with-panel > .panel-toggle { margin-left: auto; }
 .section-head.with-panel > .panel-toggle[open] { flex: 1 1 100%; margin-left: 0; }
@@ -1877,8 +1765,6 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
   }
 }
 /* A setting's name with its (i) and, on the right, its control. */
-.switch-line { display: flex; align-items: center; gap: 6px; flex: 1 1 280px; min-width: 0; }
-.switch-line > .switch { flex: 0 1 auto; }
 .row-name label { cursor: pointer; }
 .toggle-line { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 

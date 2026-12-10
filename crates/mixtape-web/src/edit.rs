@@ -1015,7 +1015,6 @@ struct SettingsPage {
     /// New mxtp builds waiting for the next passkey-signed update.
     builds_waiting: Option<String>,
     updates: Vec<crate::distribute::UpdateRow>,
-    flash: String,
     /// Concise summary of recent MCP gateway calls (full table lives on `/mcp/activity`).
     gateway_summary: crate::gateway::GatewaySummary,
     /// Background sync (timed delegation), for the signed-in owner.
@@ -1221,6 +1220,7 @@ async fn render_settings(
     let w = writer(s)?;
     let frame = s.frame().await?;
     let mut page = s.page_frame(headers, "/settings", "Settings", &frame);
+    page.flash = flash.to_owned();
     if flash == SENT {
         page.flash_more = crate::distribute::sent_others(s);
     }
@@ -1297,7 +1297,6 @@ async fn render_settings(
             needs_tap,
             builds_waiting,
             updates,
-            flash: flash.to_owned(),
             gateway_summary: crate::gateway::log_summary(s, GATEWAY_LOG_ROWS),
             sync,
             auto_update_all: mixtape_fs::library::read_placements(&s.sources.knowledge)
@@ -1531,18 +1530,18 @@ pub(crate) async fn remove_key(
 
 #[derive(Template)]
 #[template(path = "edit.html")]
-struct EditPage {
-    page: Page,
-    shown: String,
-    text: String,
-    base: String,
-    back: String,
-    error: String,
-    note: String,
+pub(crate) struct EditPage {
+    pub(crate) page: Page,
+    pub(crate) shown: String,
+    pub(crate) text: String,
+    pub(crate) base: String,
+    pub(crate) back: String,
+    pub(crate) error: String,
+    pub(crate) note: String,
     /// Saving also sends the change (the page's script asks for the passkey).
-    send_on_save: bool,
+    pub(crate) send_on_save: bool,
     /// Whether to offer the Edit / Preview toggle for rendered markdown.
-    preview: bool,
+    pub(crate) preview: bool,
 }
 
 /// Where an edit's form lives and where to go after saving.

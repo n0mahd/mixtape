@@ -19,72 +19,31 @@
     }
   }
 
-  // Generic one-time dismissible tips (`data-dismiss-tip="<storage-key>"`).
-  document.querySelectorAll("[data-dismiss-tip]").forEach(function (el) {
-    var key = el.getAttribute("data-dismiss-tip");
-    if (!key) return;
+  function wireTip(el, key, btnSelector) {
+    if (!el || !key) return;
     if (isDismissed(key)) {
       el.hidden = true;
       return;
     }
     el.hidden = false;
-    var btn = el.querySelector("[data-tip-dismiss]");
+    var btn = el.querySelector(btnSelector);
     if (btn) {
       btn.addEventListener("click", function () {
         markDismissed(key);
         el.hidden = true;
       });
     }
+  }
+
+  // Generic one-time dismissible tips (`data-dismiss-tip="<storage-key>"`).
+  document.querySelectorAll("[data-dismiss-tip]").forEach(function (el) {
+    wireTip(el, el.getAttribute("data-dismiss-tip"), "[data-tip-dismiss]");
   });
 
-  var STORAGE_KEY = "mixtape.homeAgentTipDismissed";
-  var tip = document.querySelector("[data-home-tip]");
-  if (!tip) return;
-
-  if (isDismissed(STORAGE_KEY)) {
-    tip.hidden = true;
-    return;
-  }
-
-  tip.hidden = false;
-
-  var dismissBtn = tip.querySelector("[data-home-tip-dismiss]");
-  if (dismissBtn) {
-    dismissBtn.addEventListener("click", function () {
-      markDismissed(STORAGE_KEY);
-      tip.hidden = true;
-    });
-  }
-
-  var copyBtn = tip.querySelector("[data-home-tip-copy]");
-  var promptEl = tip.querySelector("[data-home-tip-prompt]");
-  if (copyBtn && promptEl) {
-    var origLabel = copyBtn.textContent;
-    var timer = 0;
-    if (!navigator.clipboard || !navigator.clipboard.writeText) {
-      copyBtn.hidden = true;
-    } else {
-      copyBtn.addEventListener("click", function () {
-        var text = (promptEl.textContent || "").trim();
-        if (!text) return;
-        function flash(label) {
-          if (timer) window.clearTimeout(timer);
-          copyBtn.textContent = label;
-          timer = window.setTimeout(function () {
-            timer = 0;
-            copyBtn.textContent = origLabel;
-          }, 1500);
-        }
-        try {
-          navigator.clipboard.writeText(text).then(function () {
-            flash("Copied");
-          }).catch(function () {
-            flash("Couldn't copy");
-          });
-        } catch (e) {
-          flash("Couldn't copy");
-        }
-      });
-    }
-  }
+  // Home agent cleanup tip (copy button is handled by mixtape.js via data-copy-from).
+  wireTip(
+    document.querySelector("[data-home-tip]"),
+    "mixtape.homeAgentTipDismissed",
+    "[data-home-tip-dismiss]"
+  );
 })();

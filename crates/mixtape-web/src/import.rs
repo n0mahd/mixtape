@@ -1539,9 +1539,9 @@ pub(crate) struct CompareQuery {
 
 #[derive(Template)]
 #[template(path = "compare.html")]
-struct ComparePage {
-    page: Page,
-    v: Compare,
+pub(crate) struct ComparePage {
+    pub(crate) page: Page,
+    pub(crate) v: Compare,
 }
 
 /// Mixtape's copy of a skill beside the outside one of the same name.

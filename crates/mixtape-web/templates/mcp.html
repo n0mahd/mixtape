@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_confirm_remove.html" as confirm %}
 {% block content %}
 <div class="toolbar mcp-bar">
   {% if !v.keys.is_empty() || !v.servers.is_empty() || !v.gateway.is_empty() || !v.outside.is_empty() %}
@@ -71,16 +72,7 @@
             </form>
           </details>
           {% if k.set %}
-          <details class="confirm-remove" data-key="key-remove/{{ k.name }}">
-            <summary class="button-plain button-small warn-btn">Remove</summary>
-            <form method="post" action="/mcp/keys/{{ k.name }}/remove" class="confirm-box" data-confirm="drop_key:{{ k.name }}">
-              <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="grant" value="">
-              <span class="confirm-text">Remove <strong>{{ k.name }}</strong>? Servers using it stop.</span>
-              <button class="button-plain button-small" type="button" data-close-details>Cancel</button>
-              <button class="button-ink button-small danger" type="submit">Remove</button>
-              <p class="warn-note" data-error hidden role="alert"></p>
-            </form>
-          </details>
+          {{ confirm::confirm_cancel(format!("key-remove/{}", k.name), "Remove", format!("/mcp/keys/{}/remove", k.name), page.csrf, "Remove ", k.name, "? Servers using it stop.", "Remove", confirm_attr = format!("drop_key:{}", k.name), with_error = true) }}
           {% endif %}
         </span>
         {% endif %}
@@ -168,15 +160,7 @@ tools = ["search"]</pre>
                 <summary class="button-plain button-small">Config file</summary>
                 <p class="drawer-note mono">mcp.toml · [servers.{{ r.name }}]</p>
               </details>
-              <details class="confirm-remove">
-                <summary class="button-plain button-small warn-btn">Remove</summary>
-                <form method="post" action="/mcp/{{ r.name }}/remove" class="confirm-box" data-send-on-save>
-                  <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="base" value="{{ v.base }}">
-                  <span class="confirm-text">Remove <strong>{{ r.name }}</strong> from Mixtape? Git keeps the history, and Mixtape removes it from your machines.</span>
-                  <button class="button-ink button-small danger" type="submit">Remove</button>
-                  <p class="marginalia warn-note" data-error hidden role="alert"></p>
-                </form>
-              </details>
+              {{ confirm::send_remove("Remove", format!("/mcp/{}/remove", r.name), page.csrf, "Remove ", r.name, " from Mixtape? Git keeps the history, and Mixtape removes it from your machines.", "Remove", extra_name = "base", extra_val = v.base) }}
             </div>
             {% endif %}
           </div>
@@ -232,15 +216,7 @@ tools = ["search"]</pre>
                 <summary class="button-plain button-small">Config file</summary>
                 <p class="drawer-note mono">mcp.toml · [servers.{{ r.name }}]</p>
               </details>
-              <details class="confirm-remove">
-                <summary class="button-plain button-small warn-btn">Remove</summary>
-                <form method="post" action="/mcp/{{ r.name }}/remove" class="confirm-box" data-send-on-save>
-                  <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="base" value="{{ v.base }}">
-                  <span class="confirm-text">Remove <strong>{{ r.name }}</strong> from Mixtape? Its secret stays under Secrets.</span>
-                  <button class="button-ink button-small danger" type="submit">Remove</button>
-                  <p class="marginalia warn-note" data-error hidden role="alert"></p>
-                </form>
-              </details>
+              {{ confirm::send_remove("Remove", format!("/mcp/{}/remove", r.name), page.csrf, "Remove ", r.name, " from Mixtape? Its secret stays under Secrets.", "Remove", extra_name = "base", extra_val = v.base) }}
             </div>
             {% endif %}
           </div>

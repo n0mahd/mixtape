@@ -1,8 +1,8 @@
 {% extends "base.html" %}
+{% import "_confirm_remove.html" as confirm %}
 {% block scripts %}{% if artifacts.is_some() %}<script src="{{ crate::assets::url("artifacts.js")|safe }}" defer></script>
 {% endif %}{% endblock %}
 {% block content %}
-{% if !flash.is_empty() %}<div class="marginalia flash" role="status">{{ flash }}{% if let Some(o) = page.flash_more %}<details class="others"><summary>{{ o.line }}</summary><ul class="list-plain mono">{% for n in o.names %}<li>{{ n }}</li>{% endfor %}</ul></details>{% endif %}</div>{% endif %}
 <div class="sections">
   <section class="section" id="appearance">
     <div class="section-head"><h2>App</h2></div>
@@ -177,15 +177,7 @@
       <li{% if loop.index0 >= 10 %} hidden{% endif %}><div class="row static token-row">
         <span class="row-main"><span class="row-name wrap">{{ t.name }}</span><span class="row-desc mono wrap">created {{ t.created }} · last used {{ t.last_used }}</span></span>
         <span class="row-actions">
-          <details class="confirm-remove" data-key="revoke-token/{{ t.id }}">
-            <summary class="button-plain button-small warn-btn" aria-label="Revoke {{ t.name }}">Revoke</summary>
-            <form method="post" action="/settings/tokens/{{ t.id }}/remove" class="confirm-box">
-              <input type="hidden" name="csrf" value="{{ page.csrf }}">
-              <span class="confirm-text">Revoke <strong>{{ t.name }}</strong>? Terminals using it stop working immediately.</span>
-              <button class="button-plain button-small" type="button" data-close-details>Cancel</button>
-              <button class="button-ink button-small danger" type="submit" aria-label="Confirm revoke {{ t.name }}">Confirm revoke</button>
-            </form>
-          </details>
+          {{ confirm::confirm_cancel(format!("revoke-token/{}", t.id), "Revoke", format!("/settings/tokens/{}/remove", t.id), page.csrf, "Revoke ", t.name, "? Terminals using it stop working immediately.", "Confirm revoke", summary_aria = format!("Revoke {}", t.name), submit_aria = format!("Confirm revoke {}", t.name)) }}
         </span>
       </div></li>
       {% endfor %}

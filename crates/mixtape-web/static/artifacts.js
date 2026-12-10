@@ -12,22 +12,9 @@
     return m ? m.getAttribute("content") : "";
   }
 
-  // ---- Copy link, confirmations, preview widths
+  // ---- Confirmations, preview widths (Copy link is handled by mixtape.js)
 
-  document.querySelectorAll("[data-copy-href]").forEach(function (b) {
-    if (navigator.clipboard) b.hidden = false;
-  });
   document.addEventListener("click", function (event) {
-    var copy = event.target.closest("[data-copy-href]");
-    if (copy && navigator.clipboard) {
-      var url = new URL(copy.getAttribute("data-copy-href"), location.href).href;
-      navigator.clipboard.writeText(url).then(function () {
-        var was = copy.textContent;
-        copy.textContent = "Copied";
-        setTimeout(function () { copy.textContent = was; }, 1500);
-      });
-      return;
-    }
     var width = event.target.closest("[data-art-width]");
     if (width) {
       var frame = document.querySelector("[data-art-frame]");

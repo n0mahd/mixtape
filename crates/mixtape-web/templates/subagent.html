@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_confirm_remove.html" as confirm %}
 {% block content %}
 <div class="split">
   <article class="prose">
@@ -18,15 +19,7 @@
       <dt>Links</dt><dd class="mono">~/.claude/agents/{{ v.name }}.md</dd>
     </dl>
     {% if page.signed_in %}
-    <details class="confirm-remove aside-remove">
-      <summary class="button-plain button-small warn-btn">Delete subagent</summary>
-      <form method="post" action="/subagents/{{ v.name }}/delete" class="confirm-box" data-send-on-save>
-        <input type="hidden" name="csrf" value="{{ page.csrf }}">
-        <span class="confirm-text">Delete <strong>{{ v.name }}</strong>? Git keeps the history, and Mixtape removes it from your machines.</span>
-        <button class="button-ink button-small danger" type="submit">Delete</button>
-        <p class="marginalia warn-note" data-error hidden role="alert"></p>
-      </form>
-    </details>
+    {{ confirm::send_remove("Delete subagent", format!("/subagents/{}/delete", self.v.name), page.csrf, "Delete ", v.name, "? Git keeps the history, and Mixtape removes it from your machines.", "Delete", details_cls = "aside-remove") }}
     {% endif %}
     <a class="link-cap" href="/subagents">All subagents</a>
   </aside>

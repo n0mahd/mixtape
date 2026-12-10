@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_confirm_remove.html" as confirm %}
 {% block content %}
 {% if page.signed_in || !v.mixtape.is_empty() || !outside.rows.is_empty() %}
 <div class="toolbar toolbar-end">
@@ -59,30 +60,7 @@ harnesses = ["claude-code"]</pre>
           <div class="drawer">
             {% if !h.enabled %}<p class="drawer-note">Paused — kept in Mixtape, not installed on machines.</p>{% endif %}
             {% if !h.description.is_empty() %}<p class="drawer-desc">{{ h.description }}</p>{% endif %}
-            {% if !h.risk.is_empty() %}
-            <ul class="risk-lines">{% for l in h.risk.items %}<li><span class="risk-place">{{ l.place }}</span><span class="risk-label">{{ l.label }}</span><span class="risk-why">{{ l.reason }}</span></li>{% endfor %}</ul>
-            {% if page.signed_in && !h.risk.ack_key.is_empty() %}
-            <form method="post" action="/flags/dismiss" class="risk-ack-row">
-              <input type="hidden" name="csrf" value="{{ page.csrf }}">
-              <input type="hidden" name="key" value="{{ h.risk.ack_key }}">
-              <input type="hidden" name="back" value="{{ h.risk.ack_back }}">
-              <button type="submit" class="button-plain button-small" title="Dismiss this scanner alert for the current file contents. Re-checks automatically if any file changes.">Dismiss alert</button>
-              <span class="risk-ack-hint">Re-checks automatically if the file changes.</span>
-            </form>
-            {% endif %}
-            {% else if h.risk.dismissed %}
-            <div class="risk-dismissed">
-              <span class="risk-dismissed-text">Scanner alert dismissed for this version</span>
-              {% if page.signed_in && !h.risk.ack_key.is_empty() %}
-              <form method="post" action="/flags/restore" class="inline-form">
-                <input type="hidden" name="csrf" value="{{ page.csrf }}">
-                <input type="hidden" name="key" value="{{ h.risk.ack_key }}">
-                <input type="hidden" name="back" value="{{ h.risk.ack_back }}">
-                <button type="submit" class="button-plain button-small">Restore alert</button>
-              </form>
-              {% endif %}
-            </div>
-            {% endif %}
+            {% let risk_item = &h.risk %}{% let risk_back = h.risk.ack_back.as_str() %}{% let risk_wrap = false %}{% include "_risk_ack.html" %}
             <dl class="facts">
               <dt>When</dt><dd>{{ h.event }}</dd>
               <dt>Scope</dt><dd>{{ h.scope_label }}</dd>
@@ -104,15 +82,7 @@ harnesses = ["claude-code"]</pre>
             {% if page.signed_in %}
             <div class="drawer-foot">
               {% if h.scope_key == "global" %}<a class="button-plain button-small" href="/hooks/global/{{ h.name }}/edit">Edit hook</a>{% endif %}
-              <details class="confirm-remove">
-                <summary class="button-plain button-small warn-btn">Delete hook</summary>
-                <form method="post" action="/hooks/{{ h.scope_key }}/{{ h.name }}/delete" class="confirm-box" data-send-on-save>
-                  <input type="hidden" name="csrf" value="{{ page.csrf }}">
-                  <span class="confirm-text">Delete <strong>{{ h.name }}</strong>? Git keeps the history, and Mixtape removes it from your machines.</span>
-                  <button class="button-ink button-small danger" type="submit">Delete</button>
-                  <p class="marginalia warn-note" data-error hidden role="alert"></p>
-                </form>
-              </details>
+              {{ confirm::send_remove("Delete hook", format!("/hooks/{}/{}/delete", h.scope_key, h.name), page.csrf, "Delete ", h.name, "? Git keeps the history, and Mixtape removes it from your machines.", "Delete") }}
             </div>
             {% endif %}
           </div>

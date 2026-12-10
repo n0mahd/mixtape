@@ -41,20 +41,6 @@ impl Client {
     }
 }
 
-/// The paired machines (by name, once each, sorted) whose mxtp build won't accept a
-/// never-expiring delegation yet ([`Client::needs_newer_client`]).
-#[must_use]
-pub fn older_machines(list: &[Client]) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for c in list.iter().filter(|c| c.needs_newer_client()) {
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(&c.machine)) {
-            names.push(c.machine.clone());
-        }
-    }
-    names.sort_by_key(|n| n.to_ascii_lowercase());
-    names
-}
-
 /// Which mxtp build a request came from, as its headers say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Build {
@@ -742,7 +728,6 @@ mod tests {
             on_disk(&silent.id).needs_newer_client(),
             "unknown counts as older"
         );
-        assert_eq!(older_machines(&clients.list()), ["laptop", "pi"]);
 
         // Updated on the laptop: its report says so, and it drops off the list.
         let report = Report {
@@ -754,7 +739,7 @@ mod tests {
             .record(&old.id, Some(report), &Build::default())
             .unwrap();
         assert_eq!(on_disk(&old.id).protocol_version, Some(2));
-        assert_eq!(older_machines(&clients.list()), ["pi"]);
+        assert!(!on_disk(&old.id).needs_newer_client());
 
         // Something that isn't a version is never kept.
         assert_eq!(Build::of(&headers("mxtp/<script>", None)).version, None);
